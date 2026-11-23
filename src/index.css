@@ -1,0 +1,95 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    font-family: var(--font-sans);
+  }
+}
+
+/* Crisp custom scrollbars for the PDF workspace */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.55);
+}
+
+/* PDF.js transparent selectable text layer */
+.pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  line-height: 1;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  user-select: text;
+  pointer-events: auto;
+}
+
+.pdf-text-layer span {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+  pointer-events: auto;
+}
+
+.pdf-text-layer span::selection {
+  background: rgba(37, 99, 235, 0.3);
+  color: transparent;
+}
+
+.pdf-text-layer.highlight-mode span::selection {
+  background: var(--hl-selection-bg, rgba(255, 237, 0, 0.55));
+  color: transparent;
+}
+
+.pdf-text-layer.hand-mode {
+  pointer-events: none;
+  user-select: text;
+}
+
+.pdf-text-layer.hand-mode.selecting {
+  pointer-events: auto;
+}
+
+.pdf-text-layer.hand-mode span {
+  pointer-events: auto;
+  cursor: text;
+}
+
+.pdf-text-layer.hand-mode.annot-hover,
+.pdf-text-layer.hand-mode.annot-hover span {
+  pointer-events: none;
+  cursor: inherit;
+  user-select: none;
+}
+
+.pdf-text-layer.disabled,
+.pdf-text-layer.disabled span {
+  pointer-events: none;
+  user-select: none;
+}

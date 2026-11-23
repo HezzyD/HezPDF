@@ -1,0 +1,767 @@
+import {
+  DistanceScale,
+  FormatPreset,
+  LineCapAlign,
+  LineCapStyle,
+  LineCapLinkSettings,
+  MeasureSettings,
+  PredefinedStamp,
+  SavedTextEntry,
+  ToolActivePresetMap,
+  ToolCapLinkSettingsMap,
+  ToolId,
+  ToolLineCapListMap,
+  ToolPresetsMap,
+  ToolSnapSettings,
+  ToolSnapSettingsMap,
+  ToolStyleMap,
+  SnapOffsetSettings,
+  SnapProximitySettings,
+} from '../types/pdf';
+import {
+  DEFAULT_SNAP_OFFSET_SETTINGS,
+  DEFAULT_SNAP_PROXIMITY,
+  DEFAULT_TOOL_SNAP,
+  INITIAL_TOOL_SNAP_SETTINGS,
+} from './snapEngine';
+import {
+  DEFAULT_CAP_LINK_SETTINGS,
+  DEFAULT_MEASURE_SETTINGS,
+  DEFAULT_SYMBOL_ALIGNMENTS,
+  INITIAL_TOOL_CAP_LINK_SETTINGS,
+  getLineCapListConfigForTool,
+} from './lineCaps';
+import { createDefaultSavedTextEntries, sanitizeDateConfig } from './savedText';
+import {
+  LEGACY_STOCK_PRESET_NAMES,
+  LOCKED_TYPEWRITER_PRESET,
+  generatePresetAutoName,
+  normalizeToStandardPdfFontFamily,
+} from './styleCapabilities';
+
+const KEYS = {
+  toolSnap: 'hezpdf.toolSnapSettings.v1',
+  globalSnap: 'hezpdf.globalSnapEnabled.v1',
+  proximity: 'hezpdf.snapProximity.v1',
+  snapOffsets: 'hezpdf.snapOffsets.v1',
+  toolStyles: 'hezpdf.toolStyles.v1',
+  nudgeStep: 'hezpdf.nudgeStepPt.v1',
+  calNudgeStep: 'hezpdf.calNudgeStepPx.v1',
+  distanceScale: 'hezpdf.distanceScale.v1',
+  measureSettings: 'hezpdf.measureSettings.v1',
+  capLinkSettings: 'hezpdf.capLinkSettings.v1',
+  toolCapLinkSettings: 'hezpdf.toolCapLinkSettings.v1',
+  toolLineCapLists: 'hezpdf.toolLineCapLists.v1',
+  symbolAlignments: 'hezpdf.symbolAlignments.v1',
+  formatPresets: 'hezpdf.formatPresets.v1',
+  activePresetId: 'hezpdf.activePresetId.v1',
+  toolPresets: 'hezpdf.toolPresets.v1',
+  toolActivePresets: 'hezpdf.toolActivePresets.v1',
+  savedTextEntries: 'hezpdf.savedTextEntries.v1',
+  savedTextPins: 'hezpdf.savedTextPins.v1',
+  stamps: 'hezpdf.stamps.v1',
+  defaultsV2Applied: 'hezpdf.defaultsMigration.v2',
+  defaultsV3Applied: 'hezpdf.defaultsMigration.v3',
+} as const;
+
+function needsV2DefaultsMigration(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    return window.localStorage.getItem(KEYS.defaultsV2Applied) !== '1';
+  } catch {
+    return false;
+  }
+}
+
+function needsV3DefaultsMigration(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    return window.localStorage.getItem(KEYS.defaultsV3Applied) !== '1';
+  } catch {
+    return false;
+  }
+}
+
+function markV2DefaultsMigratedIfReady(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(KEYS.defaultsV2Applied, '1');
+  } catch {
+    // ignore
+  }
+}
+
+function markV3DefaultsMigrated(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(KEYS.defaultsV3Applied, '1');
+  } catch {
+    // ignore
+  }
+}
+
+function safeReadJson<T>(key: string): T | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function safeWriteJson(key: string, value: unknown): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
+export function loadToolSnapSettings(): ToolSnapSettingsMap {
+  const saved = safeReadJson<ToolSnapSettingsMap>(KEYS.toolSnap);
+  if (!saved || typeof saved !== 'object') {
+    return { ...INITIAL_TOOL_SNAP_SETTINGS };
+  }
+  const merged: ToolSnapSettingsMap = {};
+  const allKeys = new Set<ToolId>([
+    ...(Object.keys(INITIAL_TOOL_SNAP_SETTINGS) as ToolId[]),
+    ...(Object.keys(saved) as ToolId[]),
+  ]);
+  allKeys.forEach((k) => {
+    const base = INITIAL_TOOL_SNAP_SETTINGS[k] || DEFAULT_TOOL_SNAP;
+    const stored = saved[k];
+    if (stored && typeof stored === 'object') {
+      const next = {
+        ...base,
+        ...stored,
+        snapUnderscoreLines: stored.snapUnderscoreLines ?? base.snapUnderscoreLines ?? true,
+      };
+      // Upgrade legacy stamp defaults created before signature smart alignment & writing-line snap
+      if (k === 'stamp' && stored.smartAlignEnabled === undefined) {
+        next.snapBaseline = true;
+        next.smartAlignEnabled = true;
+      }
+      if ((k === 'typewriter' || k === 'stamp') && !next.snapBaseline) {
+        next.smartAlignEnabled = false;
+      }
+      merged[k] = next;
+    } else {
+      merged[k] = { ...base };
+    }
+  });
+  return merged;
+}
+
+export function saveToolSnapSettings(settings: ToolSnapSettingsMap): void {
+  safeWriteJson(KEYS.toolSnap, settings);
+}
+
+export function loadGlobalSnapEnabled(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return true;
+    const raw = window.localStorage.getItem(KEYS.globalSnap);
+    if (raw === null) return true;
+    return raw !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function saveGlobalSnapEnabled(enabled: boolean): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(KEYS.globalSnap, enabled ? 'true' : 'false');
+  } catch {
+    // ignore
+  }
+}
+
+export function loadSnapProximity(): SnapProximitySettings {
+  const saved = safeReadJson<Partial<SnapProximitySettings>>(KEYS.proximity);
+  if (!saved || typeof saved !== 'object') {
+    return { ...DEFAULT_SNAP_PROXIMITY };
+  }
+  const num = (v: unknown, fallback: number, min: number, max: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+  return {
+    textLineRadiusPx: num(saved.textLineRadiusPx, DEFAULT_SNAP_PROXIMITY.textLineRadiusPx, 1, 60),
+    textEdgeRadiusPx: num(saved.textEdgeRadiusPx, DEFAULT_SNAP_PROXIMITY.textEdgeRadiusPx, 1, 60),
+    lineSnapRadiusPx: num(saved.lineSnapRadiusPx, DEFAULT_SNAP_PROXIMITY.lineSnapRadiusPx, 1, 60),
+    textBandReachPt: num(saved.textBandReachPt, DEFAULT_SNAP_PROXIMITY.textBandReachPt, 0, 300),
+    lineExtensionReachPt: num(
+      saved.lineExtensionReachPt,
+      DEFAULT_SNAP_PROXIMITY.lineExtensionReachPt,
+      0,
+      300
+    ),
+  };
+}
+
+export function saveSnapProximity(settings: SnapProximitySettings): void {
+  safeWriteJson(KEYS.proximity, settings);
+}
+
+export function loadSnapOffsetSettings(): SnapOffsetSettings {
+  const saved = safeReadJson<Partial<SnapOffsetSettings>>(KEYS.snapOffsets);
+  if (!saved || typeof saved !== 'object') {
+    return {
+      typewriter: { ...DEFAULT_SNAP_OFFSET_SETTINGS.typewriter },
+      signature: { ...DEFAULT_SNAP_OFFSET_SETTINGS.signature },
+    };
+  }
+  const pct = (v: unknown, fb = 0) => {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return fb;
+    return Math.round(Math.max(-200, Math.min(200, v)) * 100) / 100;
+  };
+  return {
+    typewriter: {
+      underscoreOffsetPct: pct(
+        saved.typewriter?.underscoreOffsetPct,
+        DEFAULT_SNAP_OFFSET_SETTINGS.typewriter.underscoreOffsetPct
+      ),
+      vectorOffsetPct: pct(
+        saved.typewriter?.vectorOffsetPct,
+        DEFAULT_SNAP_OFFSET_SETTINGS.typewriter.vectorOffsetPct
+      ),
+    },
+    signature: {
+      underscoreOffsetPct: pct(
+        saved.signature?.underscoreOffsetPct,
+        DEFAULT_SNAP_OFFSET_SETTINGS.signature.underscoreOffsetPct
+      ),
+      vectorOffsetPct: pct(
+        saved.signature?.vectorOffsetPct,
+        DEFAULT_SNAP_OFFSET_SETTINGS.signature.vectorOffsetPct
+      ),
+    },
+  };
+}
+
+export function saveSnapOffsetSettings(settings: SnapOffsetSettings): void {
+  safeWriteJson(KEYS.snapOffsets, settings);
+}
+
+export function loadToolStyles(defaults: ToolStyleMap): ToolStyleMap {
+  const saved = safeReadJson<ToolStyleMap>(KEYS.toolStyles);
+  if (!saved || typeof saved !== 'object') {
+    return { ...defaults };
+  }
+  const migrateV2 = needsV2DefaultsMigration();
+  const migrateV3 = needsV3DefaultsMigration();
+  const merged: ToolStyleMap = { ...defaults };
+  (Object.keys(saved) as ToolId[]).forEach((k) => {
+    const base = defaults[k];
+    const stored = saved[k];
+    if (stored && typeof stored === 'object') {
+      const combined = base ? { ...base, ...stored } : { ...stored };
+      if (combined.fontFamily) {
+        combined.fontFamily = normalizeToStandardPdfFontFamily(combined.fontFamily);
+      }
+      if (migrateV2) {
+        if (k === 'checkmark') {
+          if (combined.strokeColor?.toUpperCase() === '#16A34A') combined.strokeColor = '#000000';
+          if (combined.textColor?.toUpperCase() === '#16A34A') combined.textColor = '#000000';
+        } else if (k === 'rect') {
+          if (combined.fillOpacity === 0.35) combined.fillOpacity = 1;
+          combined.opacity = 1;
+        } else if (k === 'textbox') {
+          if (combined.fillOpacity === 0.95) combined.fillOpacity = 1;
+          combined.opacity = 1;
+        } else if (k === 'stamp') {
+          combined.opacity = 1;
+          combined.borderOpacity = 1;
+          combined.fillOpacity = 1;
+          combined.textOpacity = 1;
+        }
+      }
+      if (migrateV3 && combined.lineHeight === 1.25) {
+        combined.lineHeight = 1;
+      }
+      if (k === 'typewriter') {
+        delete combined.autoGrowRight;
+        delete combined.autoGrowDown;
+      } else {
+        delete combined.baselinePaddingPct;
+      }
+      merged[k] = combined;
+    }
+  });
+  if (migrateV3) {
+    markV3DefaultsMigrated();
+    safeWriteJson(KEYS.toolStyles, merged);
+  }
+  return merged;
+}
+
+export function saveToolStyles(styles: ToolStyleMap): void {
+  safeWriteJson(KEYS.toolStyles, styles);
+}
+
+export function loadNudgeStepPt(fallback = 2): number {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return fallback;
+    const raw = window.localStorage.getItem(KEYS.nudgeStep);
+    if (!raw) return fallback;
+    const parsed = parseFloat(raw);
+    return Number.isFinite(parsed) && parsed > 0 && parsed <= 200 ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveNudgeStepPt(stepPt: number): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(KEYS.nudgeStep, String(stepPt));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadCalNudgeStepPx(fallback = 2): number {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return fallback;
+    const raw = window.localStorage.getItem(KEYS.calNudgeStep);
+    if (!raw) return fallback;
+    const parsed = parseFloat(raw);
+    return Number.isFinite(parsed) && parsed > 0 && parsed <= 50 ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveCalNudgeStepPx(stepPx: number): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(KEYS.calNudgeStep, String(stepPx));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadDistanceScale(fallback: DistanceScale): DistanceScale {
+  const saved = safeReadJson<Partial<DistanceScale>>(KEYS.distanceScale);
+  if (!saved || typeof saved !== 'object') return fallback;
+  if (
+    typeof saved.paperValue === 'number' &&
+    saved.paperValue > 0 &&
+    typeof saved.realValue === 'number' &&
+    saved.realValue > 0 &&
+    typeof saved.paperUnit === 'string' &&
+    typeof saved.realUnit === 'string'
+  ) {
+    return saved as DistanceScale;
+  }
+  return fallback;
+}
+
+export function saveDistanceScale(scale: DistanceScale): void {
+  safeWriteJson(KEYS.distanceScale, scale);
+}
+
+export function loadMeasureSettings(fallback: MeasureSettings = DEFAULT_MEASURE_SETTINGS): MeasureSettings {
+  const saved = safeReadJson<Partial<MeasureSettings>>(KEYS.measureSettings);
+  if (!saved || typeof saved !== 'object') return { ...fallback };
+  const validPrecisions = new Set(['none', '64', '32', '16', '8', '4', '2', '1']);
+  const validFont = (v: unknown, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 6 && v <= 96 ? v : fb;
+  const scaleWithZoom =
+    typeof saved.scaleWithZoom === 'boolean' ? saved.scaleWithZoom : fallback.scaleWithZoom;
+  const baseFontSize = validFont(saved.fontSize, fallback.fontSize);
+  const pdfFontSize = validFont(
+    saved.pdfFontSize,
+    scaleWithZoom ? baseFontSize : fallback.pdfFontSize ?? 12
+  );
+  const screenFontSize = validFont(
+    saved.screenFontSize,
+    !scaleWithZoom ? baseFontSize : fallback.screenFontSize ?? 12
+  );
+  return {
+    displayMode: saved.displayMode === 'fraction' ? 'fraction' : 'decimal',
+    fractionPrecision:
+      typeof saved.fractionPrecision === 'string' && validPrecisions.has(saved.fractionPrecision)
+        ? saved.fractionPrecision
+        : fallback.fractionPrecision,
+    fontSize: scaleWithZoom ? pdfFontSize : screenFontSize,
+    pdfFontSize,
+    screenFontSize,
+    scaleWithZoom,
+    textRotationMode: saved.textRotationMode === 'upright' ? 'upright' : 'line',
+    recalculateOnRotate:
+      typeof saved.recalculateOnRotate === 'boolean'
+        ? saved.recalculateOnRotate
+        : fallback.recalculateOnRotate,
+  };
+}
+
+export function saveMeasureSettings(settings: MeasureSettings): void {
+  safeWriteJson(KEYS.measureSettings, settings);
+}
+
+export function sanitizeToolSnapPatch(
+  tool: ToolId,
+  patch: Partial<ToolSnapSettings>,
+  current?: ToolSnapSettings
+): ToolSnapSettings {
+  const base = current || INITIAL_TOOL_SNAP_SETTINGS[tool] || DEFAULT_TOOL_SNAP;
+  const next = { ...base, ...patch };
+  if (tool === 'typewriter' || tool === 'stamp') {
+    if (!next.snapBaseline) {
+      next.smartAlignEnabled = false;
+    }
+  }
+  return next;
+}
+
+export function loadFormatPresets(defaults: FormatPreset[]): FormatPreset[] {
+  const saved = safeReadJson<FormatPreset[]>(KEYS.formatPresets);
+  if (!Array.isArray(saved) || saved.length === 0) {
+    return defaults.map((p) => ({
+      ...p,
+      overrideKeys: [...p.overrideKeys],
+      overrideValues: { ...p.overrideValues },
+    }));
+  }
+  return saved.map((p) => ({
+    ...p,
+    saveMoreOptions: Boolean(p.saveMoreOptions),
+    allowMainTabSync: Boolean(p.allowMainTabSync),
+    overrideKeys: Array.isArray(p.overrideKeys) ? p.overrideKeys : [],
+    overrideValues: p.overrideValues && typeof p.overrideValues === 'object' ? p.overrideValues : {},
+  }));
+}
+
+export function saveFormatPresets(presets: FormatPreset[]): void {
+  safeWriteJson(KEYS.formatPresets, presets);
+}
+
+export function loadActivePresetId(): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    return window.localStorage.getItem(KEYS.activePresetId) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveActivePresetId(id: string | null): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (id) {
+      window.localStorage.setItem(KEYS.activePresetId, id);
+    } else {
+      window.localStorage.removeItem(KEYS.activePresetId);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function loadToolPresets(defaults: ToolPresetsMap): ToolPresetsMap {
+  const saved = safeReadJson<ToolPresetsMap>(KEYS.toolPresets);
+  const migrateV2 = needsV2DefaultsMigration();
+  const result: ToolPresetsMap = {};
+  const allKeys = new Set<ToolId>([
+    ...(Object.keys(defaults) as ToolId[]),
+    ...(saved && typeof saved === 'object' ? (Object.keys(saved) as ToolId[]) : []),
+  ]);
+
+  allKeys.forEach((k) => {
+    const defList = defaults[k] || [];
+    const savedList = saved && typeof saved === 'object' ? saved[k] : undefined;
+    if (Array.isArray(savedList) && savedList.length > 0) {
+      result[k] = savedList.map((p) => {
+        const borderOpacity = p.borderOpacity ?? 1;
+        let fillOpacity = p.fillOpacity ?? (p.fillColor === 'transparent' ? 0 : 1);
+        if (migrateV2 && p.isDefault) {
+          if (k === 'rect' && fillOpacity === 0.45) fillOpacity = 1;
+          if (k === 'textbox' && fillOpacity === 0.95) fillOpacity = 1;
+        }
+        const overrideValues =
+          p.overrideValues && typeof p.overrideValues === 'object' ? { ...p.overrideValues } : {};
+        if (overrideValues.fontFamily) {
+          overrideValues.fontFamily = normalizeToStandardPdfFontFamily(overrideValues.fontFamily);
+        }
+        const autoName = generatePresetAutoName(p.borderColor, p.fillColor, fillOpacity);
+        const isLocked = Boolean(p.isLocked);
+        const shouldMigrateLegacyName =
+          !isLocked && !p.isCustomName && (!p.name || LEGACY_STOCK_PRESET_NAMES.has(p.name));
+        const shouldRefreshAutoName =
+          !isLocked && migrateV2 && Boolean(p.isDefault) && !p.isCustomName;
+        return {
+          ...p,
+          name: shouldMigrateLegacyName || shouldRefreshAutoName ? autoName : p.name || autoName,
+          isCustomName:
+            typeof p.isCustomName === 'boolean'
+              ? p.isCustomName
+              : !isLocked && Boolean(p.name) && !LEGACY_STOCK_PRESET_NAMES.has(p.name) && p.name !== autoName,
+          borderOpacity,
+          fillOpacity,
+          saveMoreOptions: Boolean(p.saveMoreOptions),
+          allowMainTabSync: Boolean(p.allowMainTabSync),
+          overrideKeys: Array.isArray(p.overrideKeys) ? p.overrideKeys : [],
+          overrideValues,
+        };
+      });
+      if (k === 'typewriter') {
+        const secondaryPresets = result[k]!.filter((p) => p.id !== LOCKED_TYPEWRITER_PRESET.id);
+        result[k] = [
+          {
+            ...LOCKED_TYPEWRITER_PRESET,
+            overrideKeys: [...LOCKED_TYPEWRITER_PRESET.overrideKeys],
+            overrideValues: { ...LOCKED_TYPEWRITER_PRESET.overrideValues },
+          },
+          ...secondaryPresets,
+        ];
+      }
+    } else {
+      result[k] = defList.map((p) => ({
+        ...p,
+        overrideKeys: [...p.overrideKeys],
+        overrideValues: { ...p.overrideValues },
+      }));
+    }
+  });
+
+  if (migrateV2) {
+    markV2DefaultsMigratedIfReady();
+  }
+  return result;
+}
+
+export function saveToolPresets(presetsMap: ToolPresetsMap): void {
+  safeWriteJson(KEYS.toolPresets, presetsMap);
+}
+
+export function loadToolActivePresets(): ToolActivePresetMap {
+  const saved = safeReadJson<ToolActivePresetMap>(KEYS.toolActivePresets);
+  if (!saved || typeof saved !== 'object') return {};
+  return { ...saved };
+}
+
+export function saveToolActivePresets(activePresets: ToolActivePresetMap): void {
+  safeWriteJson(KEYS.toolActivePresets, activePresets);
+}
+
+function sanitizeCapLinkEntry(
+  raw: Partial<LineCapLinkSettings> | undefined,
+  fallback: LineCapLinkSettings
+): LineCapLinkSettings {
+  if (!raw || typeof raw !== 'object') return { ...fallback };
+  return {
+    linked: typeof raw.linked === 'boolean' ? raw.linked : fallback.linked,
+    linkCapType: typeof raw.linkCapType === 'boolean' ? raw.linkCapType : fallback.linkCapType,
+    linkCapAlign: typeof raw.linkCapAlign === 'boolean' ? raw.linkCapAlign : fallback.linkCapAlign,
+    ribbonButtonAction:
+      raw.ribbonButtonAction === 'type-only' || raw.ribbonButtonAction === 'align-only'
+        ? raw.ribbonButtonAction
+        : 'both',
+  };
+}
+
+export function loadCapLinkSettings(
+  fallback = DEFAULT_CAP_LINK_SETTINGS
+): LineCapLinkSettings {
+  const saved = safeReadJson<Partial<LineCapLinkSettings>>(KEYS.capLinkSettings);
+  return sanitizeCapLinkEntry(saved || undefined, fallback);
+}
+
+export function saveCapLinkSettings(settings: LineCapLinkSettings): void {
+  safeWriteJson(KEYS.capLinkSettings, settings);
+}
+
+export function loadToolCapLinkSettings(
+  fallback: ToolCapLinkSettingsMap = INITIAL_TOOL_CAP_LINK_SETTINGS
+): ToolCapLinkSettingsMap {
+  const saved = safeReadJson<ToolCapLinkSettingsMap>(KEYS.toolCapLinkSettings);
+  const result: ToolCapLinkSettingsMap = {};
+  const allKeys = new Set<ToolId>([
+    ...(Object.keys(fallback) as ToolId[]),
+    ...(saved && typeof saved === 'object' ? (Object.keys(saved) as ToolId[]) : []),
+  ]);
+  allKeys.forEach((k) => {
+    const base = fallback[k] || DEFAULT_CAP_LINK_SETTINGS;
+    const stored = saved && typeof saved === 'object' ? saved[k] : undefined;
+    result[k] = sanitizeCapLinkEntry(stored, base);
+  });
+  return result;
+}
+
+export function saveToolCapLinkSettings(settings: ToolCapLinkSettingsMap): void {
+  safeWriteJson(KEYS.toolCapLinkSettings, settings);
+}
+
+export function loadSymbolAlignments(
+  fallback = DEFAULT_SYMBOL_ALIGNMENTS
+): Record<LineCapStyle, LineCapAlign> {
+  const saved = safeReadJson<Partial<Record<LineCapStyle, LineCapAlign>>>(KEYS.symbolAlignments);
+  if (!saved || typeof saved !== 'object') return { ...fallback };
+  const merged: Record<LineCapStyle, LineCapAlign> = { ...fallback };
+  (Object.keys(fallback) as LineCapStyle[]).forEach((k) => {
+    if (saved[k] === 'center' || saved[k] === 'edge') {
+      merged[k] = saved[k]!;
+    }
+  });
+  return merged;
+}
+
+export function saveSymbolAlignments(alignments: Record<LineCapStyle, LineCapAlign>): void {
+  safeWriteJson(KEYS.symbolAlignments, alignments);
+}
+
+const CAP_TOOLS: ToolId[] = ['line', 'arrow', 'distance'];
+
+export function loadToolLineCapLists(): ToolLineCapListMap {
+  const saved = safeReadJson<ToolLineCapListMap>(KEYS.toolLineCapLists);
+  const result: ToolLineCapListMap = {};
+  const keys = new Set<ToolId>([
+    ...CAP_TOOLS,
+    ...(saved && typeof saved === 'object' ? (Object.keys(saved) as ToolId[]) : []),
+  ]);
+  keys.forEach((t) => {
+    result[t] = getLineCapListConfigForTool(saved || {}, t);
+  });
+  return result;
+}
+
+export function saveToolLineCapLists(map: ToolLineCapListMap): void {
+  safeWriteJson(KEYS.toolLineCapLists, map);
+}
+
+export function loadSavedTextEntries(): SavedTextEntry[] {
+  const saved = safeReadJson<SavedTextEntry[]>(KEYS.savedTextEntries);
+  if (!Array.isArray(saved) || saved.length === 0) {
+    return createDefaultSavedTextEntries();
+  }
+  return saved
+    .filter((item) => item && typeof item === 'object' && typeof item.id === 'string')
+    .map((item) => {
+      const kind: SavedTextEntry['kind'] =
+        item.kind === 'date' ? 'date' : item.kind === 'address' ? 'address' : 'text';
+      const rawParts = Array.isArray(item.addressParts) ? item.addressParts : [];
+      const addressParts =
+        kind === 'address'
+          ? Array.from({ length: 6 }, (_, i) => (typeof rawParts[i] === 'string' ? rawParts[i] : ''))
+          : undefined;
+      return {
+        id: item.id,
+        kind,
+        text: typeof item.text === 'string' ? item.text : '',
+        dateFormat: item.dateFormat || 'MM/DD/YYYY',
+        ...(kind === 'date' ? { dateConfig: sanitizeDateConfig(item.dateConfig) } : {}),
+        ...(addressParts ? { addressParts } : {}),
+        visible: typeof item.visible === 'boolean' ? item.visible : true,
+        allowSplitting: typeof item.allowSplitting === 'boolean' ? item.allowSplitting : true,
+      };
+    });
+}
+
+export function saveSavedTextEntries(entries: SavedTextEntry[]): void {
+  safeWriteJson(KEYS.savedTextEntries, entries);
+}
+
+export interface SavedTextPinSettings {
+  docked: boolean;
+  detached: boolean;
+}
+
+export const DEFAULT_SAVED_TEXT_PINS: SavedTextPinSettings = {
+  docked: false,
+  detached: true,
+};
+
+export function loadSavedTextPins(): SavedTextPinSettings {
+  const saved = safeReadJson<Partial<SavedTextPinSettings>>(KEYS.savedTextPins);
+  if (!saved || typeof saved !== 'object') {
+    return { ...DEFAULT_SAVED_TEXT_PINS };
+  }
+  return {
+    docked: typeof saved.docked === 'boolean' ? saved.docked : DEFAULT_SAVED_TEXT_PINS.docked,
+    detached:
+      typeof saved.detached === 'boolean' ? saved.detached : DEFAULT_SAVED_TEXT_PINS.detached,
+  };
+}
+
+export function saveSavedTextPins(pins: SavedTextPinSettings): void {
+  safeWriteJson(KEYS.savedTextPins, pins);
+}
+
+export function loadStamps(defaults: PredefinedStamp[]): PredefinedStamp[] {
+  const saved = safeReadJson<PredefinedStamp[]>(KEYS.stamps);
+  if (!Array.isArray(saved) || saved.length === 0) {
+    return defaults.map((s) => ({
+      ...s,
+      visible: s.visible !== false,
+      borderOpacity: s.borderOpacity ?? 1,
+      fillOpacity: s.fillOpacity ?? 1,
+      textOpacity: s.textOpacity ?? 1,
+      defaultWidthPt:
+        s.defaultWidthPt ?? (s.kind === 'signature-image' ? 150 : s.kind === 'symbol-stamp' ? 48 : 120),
+      defaultHeightPt:
+        s.defaultHeightPt ?? (s.kind === 'signature-image' ? 54 : s.kind === 'symbol-stamp' ? 48 : 30),
+      writingLineOffsetY: s.writingLineOffsetY ?? (s.kind === 'signature-image' ? 0.85 : 1.0),
+      centerOffsetX: s.centerOffsetX ?? 0.5,
+      autoShrink: s.autoShrink ?? (s.kind === 'signature-image'),
+      autoExpand: s.autoExpand ?? false,
+      updateSizeOnPdfResize: s.updateSizeOnPdfResize ?? true,
+      dimensionsLinked: s.dimensionsLinked ?? true,
+    }));
+  }
+  return saved
+    .filter((s) => s && typeof s === 'object' && typeof s.id === 'string')
+    .map((s) => {
+      const kind: PredefinedStamp['kind'] =
+        s.kind === 'signature-image' || s.kind === 'checkmark' || s.kind === 'symbol-stamp'
+          ? s.kind
+          : 'text-stamp';
+      return {
+        ...s,
+        kind,
+        label: typeof s.label === 'string' && s.label.trim() ? s.label : 'Signature / Stamp',
+        visible: typeof s.visible === 'boolean' ? s.visible : true,
+        borderOpacity: typeof s.borderOpacity === 'number' ? s.borderOpacity : 1,
+        fillOpacity: typeof s.fillOpacity === 'number' ? s.fillOpacity : 1,
+        textOpacity: typeof s.textOpacity === 'number' ? s.textOpacity : 1,
+        defaultWidthPt:
+          typeof s.defaultWidthPt === 'number' && Number.isFinite(s.defaultWidthPt) && s.defaultWidthPt >= 12
+            ? s.defaultWidthPt
+            : kind === 'signature-image'
+            ? 150
+            : kind === 'symbol-stamp'
+            ? 48
+            : 120,
+        defaultHeightPt:
+          typeof s.defaultHeightPt === 'number' && Number.isFinite(s.defaultHeightPt) && s.defaultHeightPt >= 4
+            ? s.defaultHeightPt
+            : kind === 'signature-image'
+            ? 54
+            : kind === 'symbol-stamp'
+            ? 48
+            : 30,
+        writingLineOffsetY:
+          typeof s.writingLineOffsetY === 'number' && Number.isFinite(s.writingLineOffsetY)
+            ? Math.max(0.05, Math.min(1.25, s.writingLineOffsetY))
+            : kind === 'signature-image'
+            ? 0.85
+            : 1.0,
+        centerOffsetX:
+          typeof s.centerOffsetX === 'number' && Number.isFinite(s.centerOffsetX)
+            ? Math.max(0.05, Math.min(0.95, s.centerOffsetX))
+            : 0.5,
+        autoShrink: typeof s.autoShrink === 'boolean' ? s.autoShrink : kind === 'signature-image',
+        autoExpand: typeof s.autoExpand === 'boolean' ? s.autoExpand : false,
+        updateSizeOnPdfResize:
+          typeof s.updateSizeOnPdfResize === 'boolean' ? s.updateSizeOnPdfResize : true,
+        dimensionsLinked:
+          typeof s.dimensionsLinked === 'boolean' ? s.dimensionsLinked : true,
+      };
+    });
+}
+
+export function saveStamps(stamps: PredefinedStamp[]): void {
+  safeWriteJson(KEYS.stamps, stamps);
+}
+
