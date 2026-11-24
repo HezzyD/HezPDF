@@ -94,6 +94,197 @@ if (fs.existsSync(distIndexHtml)) {
     console.log('[Offline Prepare] Injected offline runtime fetch interceptor into dist/index.html');
   }
 
+  // Inject Chrome-style custom title bar script
+  const titlebarScript = `
+    <script id="tauri-titlebar-runtime">
+      (function initCustomTitlebar() {
+        if (window.__hezpdf_titlebar_injected) return;
+        window.__hezpdf_titlebar_injected = true;
+
+        const CSS = \`
+          #tauri-caption-controls {
+            position: fixed;
+            top: 0;
+            right: 0;
+            height: 44px;
+            display: flex;
+            align-items: center;
+            z-index: 99999;
+            background: transparent;
+            user-select: none;
+            -webkit-app-region: no-drag;
+            app-region: no-drag;
+          }
+          .tauri-caption-btn {
+            width: 46px;
+            height: 100%;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            background: transparent;
+            border: none;
+            outline: none;
+            color: #94a3b8;
+            cursor: pointer;
+            padding: 0;
+            margin: 0;
+            transition: background-color 0.12s ease, color 0.12s ease;
+            -webkit-app-region: no-drag;
+            app-region: no-drag;
+          }
+          .tauri-caption-btn:hover {
+            background-color: rgba(255, 255, 255, 0.09);
+            color: #ffffff;
+          }
+          .tauri-caption-btn:active {
+            background-color: rgba(255, 255, 255, 0.18);
+          }
+          .tauri-caption-btn.close-btn:hover {
+            background-color: #e81123 !important;
+            color: #ffffff !important;
+          }
+          .tauri-caption-btn.close-btn:active {
+            background-color: #bf0f1d !important;
+            color: #ffffff !important;
+          }
+          .tauri-no-drag {
+            -webkit-app-region: no-drag !important;
+            app-region: no-drag !important;
+          }
+        \`;
+
+        if (!document.getElementById('tauri-titlebar-styles')) {
+          const styleEl = document.createElement('style');
+          styleEl.id = 'tauri-titlebar-styles';
+          styleEl.textContent = CSS;
+          document.head.appendChild(styleEl);
+        }
+
+        function invoke(cmd) {
+          if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
+            return window.__TAURI_INTERNALS__.invoke(cmd);
+          }
+          return Promise.reject(new Error('Tauri IPC not available'));
+        }
+
+        function minimize() {
+          invoke('app_minimize').catch(function() { return invoke('plugin:window|minimize'); }).catch(function() {});
+        }
+
+        function toggleMaximize() {
+          invoke('app_toggle_maximize').catch(function() { return invoke('plugin:window|toggle_maximize'); }).catch(function() {});
+        }
+
+        function closeWindow() {
+          invoke('app_close').catch(function() { return invoke('plugin:window|close'); }).catch(function() {});
+        }
+
+        function startDragging() {
+          invoke('app_start_dragging').catch(function() { return invoke('plugin:window|start_dragging'); }).catch(function() {});
+        }
+
+        var MIN_SVG = '<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1"><path d="M1 5.5h8" stroke-linecap="round"/></svg>';
+        var MAX_SVG = '<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1"><rect x="1" y="1" width="8" height="8" rx="1"/></svg>';
+        var RESTORE_SVG = '<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1"><path d="M3 1h6v6"/><rect x="1" y="3" width="6" height="6" rx="0.5"/></svg>';
+        var CLOSE_SVG = '<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke-linecap="round"/></svg>';
+
+        function setupHeader() {
+          var header = document.querySelector('header');
+          if (!header) return false;
+
+          // 1. Shift header contents left to prevent overlap with top-right caption controls
+          header.style.paddingRight = '140px';
+
+          // 2. Mark header as draggable
+          header.setAttribute('data-tauri-drag-region', '');
+
+          // 3. Mark interactive elements non-draggable
+          function protectChildren() {
+            header.querySelectorAll('button, a, input, select, textarea, [role="tab"], .shrink-0').forEach(function(el) {
+              el.setAttribute('data-tauri-drag-region', 'false');
+              el.classList.add('tauri-no-drag');
+            });
+          }
+          protectChildren();
+
+          var observer = new MutationObserver(protectChildren);
+          observer.observe(header, { childList: true, subtree: true });
+
+          header.addEventListener('mousedown', function(e) {
+            if (e.target.closest('button, a, input, select, textarea, [role="tab"], #tauri-caption-controls, .tauri-no-drag')) {
+              return;
+            }
+            if (e.buttons === 1) {
+              if (e.detail === 2) {
+                toggleMaximize();
+              } else {
+                startDragging();
+              }
+            }
+          });
+
+          // 4. Create and append Windows caption controls
+          if (!document.getElementById('tauri-caption-controls')) {
+            var controls = document.createElement('div');
+            controls.id = 'tauri-caption-controls';
+
+            var minBtn = document.createElement('button');
+            minBtn.type = 'button';
+            minBtn.className = 'tauri-caption-btn';
+            minBtn.title = 'Minimize';
+            minBtn.setAttribute('aria-label', 'Minimize');
+            minBtn.innerHTML = MIN_SVG;
+            minBtn.onclick = minimize;
+
+            var maxBtn = document.createElement('button');
+            maxBtn.type = 'button';
+            maxBtn.className = 'tauri-caption-btn';
+            maxBtn.title = 'Maximize';
+            maxBtn.setAttribute('aria-label', 'Maximize');
+            maxBtn.innerHTML = MAX_SVG;
+            maxBtn.onclick = toggleMaximize;
+
+            var closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.className = 'tauri-caption-btn close-btn';
+            closeBtn.title = 'Close';
+            closeBtn.setAttribute('aria-label', 'Close');
+            closeBtn.innerHTML = CLOSE_SVG;
+            closeBtn.onclick = closeWindow;
+
+            controls.appendChild(minBtn);
+            controls.appendChild(maxBtn);
+            controls.appendChild(closeBtn);
+            document.body.appendChild(controls);
+
+            function updateMaxState() {
+              invoke('app_is_maximized').then(function(isMax) {
+                maxBtn.innerHTML = isMax ? RESTORE_SVG : MAX_SVG;
+                maxBtn.title = isMax ? 'Restore' : 'Maximize';
+              }).catch(function() {});
+            }
+            window.addEventListener('resize', updateMaxState);
+            updateMaxState();
+          }
+
+          return true;
+        }
+
+        if (!setupHeader()) {
+          var timer = setInterval(function() {
+            if (setupHeader()) clearInterval(timer);
+          }, 50);
+          setTimeout(function() { clearInterval(timer); }, 10000);
+        }
+      })();
+    </script>
+  `;
+
+  if (!html.includes('id="tauri-titlebar-runtime"')) {
+    html = html.replace('</head>', titlebarScript + '\n</head>');
+    console.log('[Offline Prepare] Injected custom titlebar runtime into dist/index.html');
+  }
+
   fs.writeFileSync(distIndexHtml, html, 'utf-8');
 }
 

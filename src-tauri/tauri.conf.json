@@ -10,6 +10,7 @@
     "beforeBuildCommand": "npm run build && node src-tauri/scripts/prepare-offline-dist.mjs"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",
@@ -17,8 +18,10 @@
         "width": 1280,
         "height": 800,
         "dragDropEnabled": false,
+        "decorations": false,
         "resizable": true,
-        "fullscreen": false
+        "fullscreen": false,
+        "visible": false
       }
     ],
     "security": {
