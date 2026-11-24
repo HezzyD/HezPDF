@@ -16,7 +16,7 @@
         "title": "HezPDF Studio",
         "width": 1280,
         "height": 800,
-        "dragDropEnabled": true,
+        "dragDropEnabled": false,
         "resizable": true,
         "fullscreen": false
       }
