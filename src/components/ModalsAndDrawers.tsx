@@ -1,0 +1,8938 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
+import {
+  X,
+  RotateCw,
+  RotateCcw,
+  RefreshCw,
+  FilePlus2,
+  Trash2,
+  FileOutput,
+  Upload,
+  Check,
+  Copy,
+  Download,
+  Highlighter,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  ChevronDown,
+  Search,
+  PenTool,
+  Eraser,
+  Eye,
+  EyeOff,
+  SlidersHorizontal,
+  Bug,
+  GripHorizontal,
+  GripVertical,
+  Crosshair,
+  Pin,
+  PinOff,
+  AlertTriangle,
+  Power,
+  Lock,
+  Calendar,
+  ArrowUpDown,
+  Plus,
+  FileJson,
+  ScanText,
+  Loader2,
+  Scan,
+  FolderKanban,
+  FileText,
+  ExternalLink,
+  Printer,
+  Settings,
+} from 'lucide-react';
+import {
+  AnnotationStyle,
+  ClipboardPayload,
+  DebugHighlightSelection,
+  DeskewBatchSummary,
+  DeskewJobState,
+  DeskewRunDiagnostics,
+  ExportDiagnosticReport,
+  ExportSanitizationSummary,
+  FormFieldConfig,
+  GeneralAppSettings,
+  ImportedPageGroup,
+  LineCapListConfig,
+  LineCapStyle,
+  LineStyle,
+  OcrJobState,
+  OcrModelAssetStatus,
+  OcrPageState,
+  OcrResultBlock,
+  OcrRunDiagnostics,
+  OcrSpeedMode,
+  PageDebugSnapshot,
+  PageSnapTargets,
+  PdfAnnotation,
+  PredefinedStamp,
+  SavedTextDateConfig,
+  SavedTextDateFormat,
+  SavedTextEntry,
+  SnapOffsetSettings,
+  SnapProximitySettings,
+  StraightenInspectionState,
+  TextAlignment,
+  TextVerticalAlign,
+  ToolId,
+  ToolLineCapListMap,
+  VectorLineSnapTarget,
+} from '../types/pdf';
+import { getOcrGeometryEngine } from '../utils/ocrEngine';
+import { getOcrModelConfig, inspectOcrAssetCache } from '../utils/ocrModelConfig';
+import { buildNormalizedOcrTextLayout } from '../utils/ocrTextLayout';
+import { formatPageGroupRanges } from '../utils/pageGroups';
+import { parsePageRange } from '../utils/pdfOperations';
+import {
+  DEFAULT_SNAP_OFFSET_SETTINGS,
+  DEFAULT_SNAP_PROXIMITY,
+  SIGNATURE_REF_TEXT_HEIGHT_PT,
+  extractPageDebugData,
+  getFontDescentPt,
+  solveSmartStampSnap,
+  solveSmartTypewriterSnap,
+} from '../utils/snapEngine';
+import {
+  DEFAULT_GENERAL_APP_SETTINGS,
+  resolveOutputPdfFilename,
+} from '../utils/settingsPersistence';
+import { createDefaultLineCapListConfig, getLineCapListConfigForTool } from '../utils/lineCaps';
+import {
+  LINE_CAP_OPTIONS,
+  STANDARD_PDF_FONT_COURIER,
+  STANDARD_PDF_FONT_HELVETICA,
+  STANDARD_PDF_FONT_TIMES,
+  normalizeToStandardPdfFontFamily,
+} from '../utils/styleCapabilities';
+import {
+  SAVED_TEXT_DATE_FORMAT_OPTIONS,
+  exportSavedTextJson,
+  formatSavedTextDate,
+  getAddressUnits,
+  getEffectiveDateConfig,
+  getSavedTextDateBadge,
+  getSavedTextDateRuleSummary,
+  parseAndValidateSavedTextImport,
+  resolveHoveredTokenRange,
+  resolveSavedTextDateObject,
+  resolveSavedTextEntryValue,
+  sanitizeDateConfig,
+  splitSavedTextTokens,
+  stripEdgeCommas,
+  toIsoDateInputValue,
+} from '../utils/savedText';
+import { MsPaintColorPicker } from './MsPaintColorPicker';
+import { BASE_TIER_Z, OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
+
+interface ModalShellProps {
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+  maxWidth?: string;
+  overlayId?: string;
+}
+
+const ModalShell: React.FC<ModalShellProps> = ({
+  title,
+  onClose,
+  children,
+  maxWidth = 'max-w-md',
+  overlayId,
+}) => (
+  <OverlayPortal id={overlayId}>
+    {({ zIndex, bringToFront }) => (
+      <div
+        onPointerDownCapture={bringToFront}
+        style={{ zIndex }}
+        className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4"
+      >
+        <div
+          className={`w-full ${maxWidth} bg-white rounded-lg border border-slate-200 shadow-xl overflow-hidden`}
+        >
+          <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50">
+            <h3 className="text-sm font-semibold text-slate-900">{title}</h3>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="p-4">{children}</div>
+        </div>
+      </div>
+    )}
+  </OverlayPortal>
+);
+
+// =========================================================================
+// 1. ROTATE PAGES MODAL
+// =========================================================================
+export const RotatePagesModal: React.FC<{
+  currentPage: number;
+  numPages: number;
+  onClose: () => void;
+  onApply: (angle: number, scope: 'current' | 'all' | 'custom', customRange: string) => void;
+}> = ({ currentPage, numPages, onClose, onApply }) => {
+  const [angle, setAngle] = useState<number>(180);
+  const [scope, setScope] = useState<'current' | 'all' | 'custom'>('current');
+  const [customRange, setCustomRange] = useState<string>(`${currentPage}`);
+
+  return (
+    <ModalShell title="Rotate Pages" onClose={onClose}>
+      <div className="space-y-4">
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+            Rotation Direction
+          </label>
+          <div className="grid grid-cols-3 gap-2">
+            {[
+              { val: -90, label: '90° Left', icon: <RotateCcw className="w-4 h-4" /> },
+              { val: 90, label: '90° Right', icon: <RotateCw className="w-4 h-4" /> },
+              { val: 180, label: '180° Flip', icon: <RefreshCw className="w-4 h-4" /> },
+            ].map((opt) => (
+              <button
+                key={opt.val}
+                type="button"
+                onClick={() => setAngle(opt.val)}
+                className={`flex flex-col items-center gap-1 py-2.5 px-2 rounded-md border text-xs font-medium transition-colors ${
+                  angle === opt.val
+                    ? 'bg-blue-50 border-blue-500 text-blue-700'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                {opt.icon}
+                <span>{opt.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+            Page Range (Total: {numPages})
+          </label>
+          <div className="space-y-2 text-xs text-slate-700">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="radio"
+                checked={scope === 'current'}
+                onChange={() => setScope('current')}
+                className="accent-blue-600"
+              />
+              <span>Current page (Page {currentPage})</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="radio"
+                checked={scope === 'all'}
+                onChange={() => setScope('all')}
+                className="accent-blue-600"
+              />
+              <span>All pages (1–{numPages})</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="radio"
+                checked={scope === 'custom'}
+                onChange={() => setScope('custom')}
+                className="accent-blue-600"
+              />
+              <span>Custom range:</span>
+              <input
+                type="text"
+                value={customRange}
+                onFocus={() => setScope('custom')}
+                onChange={(e) => setCustomRange(e.target.value)}
+                placeholder="e.g. 1, 2-3"
+                className="flex-1 px-2 py-1 border border-slate-300 rounded font-mono text-xs focus:outline-none focus:border-blue-500"
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md whitespace-nowrap"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => onApply(angle, scope, customRange)}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md whitespace-nowrap"
+          >
+            Apply Rotation
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+// =========================================================================
+// 2. PAGE OPERATIONS MODAL (Insert / Delete / Extract)
+// =========================================================================
+export const PageActionModal: React.FC<{
+  mode: 'insert' | 'delete' | 'extract';
+  currentPage: number;
+  numPages: number;
+  onClose: () => void;
+  onInsertBlank: (position: 'before' | 'after') => void;
+  onMergePdf: (file: File, position: 'before' | 'after') => void;
+  onStartInsertionMode?: () => void;
+  onDeletePages: (range: string) => void;
+  onExtractPages: (range: string, destination: 'new-tab' | 'export') => void;
+}> = ({
+  mode,
+  currentPage,
+  numPages,
+  onClose,
+  onInsertBlank,
+  onMergePdf,
+  onStartInsertionMode,
+  onDeletePages,
+  onExtractPages,
+}) => {
+  const [position, setPosition] = useState<'before' | 'after'>('after');
+  const [range, setRange] = useState<string>(`${currentPage}`);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const titles = {
+    insert: 'Insert Pages',
+    delete: 'Delete Pages',
+    extract: 'Extract Pages',
+  };
+
+  return (
+    <ModalShell title={titles[mode]} onClose={onClose}>
+      {mode === 'insert' && (
+        <div className="space-y-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Insertion Point (Relative to Page {currentPage})
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              {(['before', 'after'] as const).map((pos) => (
+                <button
+                  key={pos}
+                  type="button"
+                  onClick={() => setPosition(pos)}
+                  className={`py-2 px-3 rounded-md border text-xs font-medium capitalize ${
+                    position === pos
+                      ? 'bg-blue-50 border-blue-500 text-blue-700'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {pos} Page {currentPage}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => onInsertBlank(position)}
+              className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold"
+            >
+              <FilePlus2 className="w-4 h-4" />
+              <span>Insert Blank Page</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold"
+            >
+              <Upload className="w-4 h-4" />
+              <span>From PDF File...</span>
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="application/pdf"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onMergePdf(file, position);
+              }}
+            />
+          </div>
+
+          {onStartInsertionMode && (
+            <div className="pt-3 border-t border-slate-200 space-y-2">
+              <div className="p-3 rounded-lg bg-blue-50/80 border border-blue-200 space-y-2.5">
+                <p className="text-[11px] text-slate-700 leading-relaxed">
+                  <strong className="text-slate-900">Quick Batch Append:</strong> Activate Insertion
+                  Mode to drag and drop PDF files directly onto the viewport to insert their pages
+                  at the end of this document.
+                </p>
+                <button
+                  type="button"
+                  onClick={onStartInsertionMode}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors"
+                >
+                  <FilePlus2 className="w-4 h-4" />
+                  <span>Start Insertion Mode</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {(mode === 'delete' || mode === 'extract') && (
+        <div className="space-y-4">
+          <p className="text-xs text-slate-600 leading-relaxed">
+            {mode === 'delete'
+              ? `Specify which pages to remove from the ${numPages}-page document. At least 1 page must remain.`
+              : `Specify which pages to extract from the ${numPages}-page document. All annotations and formatting on those pages are preserved.`}
+          </p>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Page Range (e.g. 1 or 1-2, 3)
+            </label>
+            <input
+              type="text"
+              value={range}
+              onChange={(e) => setRange(e.target.value)}
+              className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          {mode === 'delete' ? (
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => onDeletePages(range)}
+                className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white rounded-md bg-red-600 hover:bg-red-700"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Pages</span>
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2.5 pt-2 border-t border-slate-100">
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => onExtractPages(range, 'new-tab')}
+                  className="flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold text-white rounded-md bg-blue-600 hover:bg-blue-700 shadow-sm transition-colors"
+                >
+                  <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Extract to New Tab</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onExtractPages(range, 'export')}
+                  className="flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold text-white rounded-md bg-blue-600 hover:bg-blue-700 shadow-sm transition-colors"
+                >
+                  <FileOutput className="w-3.5 h-3.5 shrink-0" />
+                  <span>Export Pages</span>
+                </button>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-3 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </ModalShell>
+  );
+};
+
+// =========================================================================
+// 3. FILL & SIGN MODAL (Draw / Type Signature + Predefined Stamps)
+// =========================================================================
+export const FillSignModal: React.FC<{
+  stamps: PredefinedStamp[];
+  onClose: () => void;
+  onSaveAndSelectStamp: (stamp: PredefinedStamp) => void;
+}> = ({ stamps, onClose, onSaveAndSelectStamp }) => {
+  const [tab, setTab] = useState<'draw' | 'type' | 'stamps'>('draw');
+  const [typedName, setTypedName] = useState('Alex Mercer');
+  const [penColor, setPenColor] = useState('#0F172A');
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawingRef = useRef(false);
+
+  const clearPad = () => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const ctx = c.getContext('2d');
+    ctx?.clearRect(0, 0, c.width, c.height);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    const rect = c.getBoundingClientRect();
+    drawingRef.current = true;
+    ctx.strokeStyle = penColor;
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(e.clientX - rect.left, e.clientY - rect.top);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!drawingRef.current) return;
+    const c = canvasRef.current;
+    if (!c) return;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    const rect = c.getBoundingClientRect();
+    ctx.lineTo(e.clientX - rect.left, e.clientY - rect.top);
+    ctx.stroke();
+  };
+
+  const handlePointerUp = () => {
+    drawingRef.current = false;
+  };
+
+  const applyDrawnSignature = () => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const dataUrl = c.toDataURL('image/png');
+    onSaveAndSelectStamp({
+      id: `sig-${Date.now()}`,
+      label: 'Custom Signature',
+      kind: 'signature-image',
+      imageDataUrl: dataUrl,
+    });
+  };
+
+  const applyTypedSignature = () => {
+    const off = document.createElement('canvas');
+    off.width = 420;
+    off.height = 120;
+    const ctx = off.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = penColor;
+      ctx.font = 'italic 44px Georgia, "Times New Roman", serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(typedName.trim() || 'Signature', 18, 62);
+    }
+    onSaveAndSelectStamp({
+      id: `sig-type-${Date.now()}`,
+      label: typedName.trim() || 'Signature',
+      kind: 'signature-image',
+      imageDataUrl: off.toDataURL('image/png'),
+    });
+  };
+
+  return (
+    <ModalShell title="Fill & Sign — Signatures & Predefined Stamps" onClose={onClose} maxWidth="max-w-lg">
+      <div className="space-y-4">
+        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+          {[
+            { id: 'draw', label: 'Draw Signature' },
+            { id: 'type', label: 'Type Signature' },
+            { id: 'stamps', label: 'Predefined Stamps' },
+          ].map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id as 'draw' | 'type' | 'stamps')}
+              className={`flex-1 py-1.5 text-xs font-medium rounded transition-colors ${
+                tab === t.id
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {tab === 'draw' && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center gap-2">
+                <span className="text-slate-500">Ink:</span>
+                {['#0F172A', '#1D4ED8', '#DC2626'].map((col) => (
+                  <button
+                    key={col}
+                    type="button"
+                    onClick={() => setPenColor(col)}
+                    className={`w-5 h-5 rounded-full border ${
+                      penColor === col ? 'ring-2 ring-blue-500 ring-offset-1' : 'border-slate-300'
+                    }`}
+                    style={{ backgroundColor: col }}
+                  />
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={clearPad}
+                className="flex items-center gap-1 text-slate-600 hover:text-slate-900"
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                <span>Clear Pad</span>
+              </button>
+            </div>
+            <canvas
+              ref={canvasRef}
+              width={460}
+              height={150}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerLeave={handlePointerUp}
+              className="w-full h-[150px] border border-dashed border-slate-300 rounded-md bg-slate-50/50 cursor-crosshair touch-none"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={applyDrawnSignature}
+                className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+              >
+                <PenTool className="w-3.5 h-3.5" />
+                <span>Place Signature on Page</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {tab === 'type' && (
+          <div className="space-y-3">
+            <input
+              type="text"
+              value={typedName}
+              onChange={(e) => setTypedName(e.target.value)}
+              placeholder="Enter full name"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+            />
+            <div
+              className="h-24 border border-slate-200 rounded-md bg-slate-50 flex items-center justify-center px-4 italic text-3xl font-serif"
+              style={{ color: penColor }}
+            >
+              {typedName || 'Signature Preview'}
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={applyTypedSignature}
+                className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Use Typed Signature</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {tab === 'stamps' && (
+          <div className="grid grid-cols-2 gap-2.5">
+            {stamps.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => onSaveAndSelectStamp(s)}
+                className="p-3 border border-slate-200 rounded-md hover:bg-blue-50/50 hover:border-blue-400 text-left transition-colors"
+              >
+                <div className="text-[11px] text-slate-500 mb-1">{s.label}</div>
+                {s.imageDataUrl ? (
+                  <img src={s.imageDataUrl} alt={s.label} className="h-8 object-contain" />
+                ) : (
+                  <div
+                    className="inline-block px-2 py-0.5 border-2 rounded text-xs font-bold tracking-wider"
+                    style={{ borderColor: s.color || '#DC2626', color: s.color || '#DC2626' }}
+                  >
+                    {s.text}
+                  </div>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    </ModalShell>
+  );
+};
+
+// =========================================================================
+// 4. BACKGROUND OCR OPTIONS MODAL (> 5 pages) & NON-BLOCKING PROGRESS CARD
+// =========================================================================
+export const OcrOptionsModal: React.FC<{
+  currentPage: number;
+  numPages: number;
+  defaultSpeedMode?: OcrSpeedMode;
+  onClose: () => void;
+  onStart: (pages: number[], speedMode: OcrSpeedMode) => void;
+}> = ({ currentPage, numPages, defaultSpeedMode = 'accurate', onClose, onStart }) => {
+  const [scope, setScope] = useState<'all' | 'current' | 'custom'>('all');
+  const [customRange, setCustomRange] = useState<string>(`1-${Math.min(numPages, 5)}`);
+  const [speedMode, setSpeedMode] = useState<OcrSpeedMode>(defaultSpeedMode);
+
+  const resolvedPages = useMemo(() => {
+    if (scope === 'current') return [currentPage];
+    if (scope === 'all') return Array.from({ length: numPages }, (_, i) => i + 1);
+    return Array.from(new Set(parsePageRange(customRange, numPages))).sort((a, b) => a - b);
+  }, [scope, customRange, currentPage, numPages]);
+
+  return (
+    <ModalShell title="Recognize Text (OCR)" onClose={onClose} maxWidth="max-w-md" overlayId="ocr-options-modal">
+      <div className="space-y-4">
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+            Pages to Recognize (Total: {numPages})
+          </label>
+          <div className="space-y-2 text-xs text-slate-700">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="radio"
+                checked={scope === 'all'}
+                onChange={() => setScope('all')}
+                className="accent-blue-600"
+              />
+              <span>All pages (1–{numPages})</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="radio"
+                checked={scope === 'current'}
+                onChange={() => setScope('current')}
+                className="accent-blue-600"
+              />
+              <span>Current page (Page {currentPage})</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="radio"
+                checked={scope === 'custom'}
+                onChange={() => setScope('custom')}
+                className="accent-blue-600"
+              />
+              <span>Page range:</span>
+              <input
+                type="text"
+                value={customRange}
+                onFocus={() => setScope('custom')}
+                onChange={(e) => setCustomRange(e.target.value)}
+                placeholder="e.g. 1-5, 8"
+                className="flex-1 px-2 py-1 border border-slate-300 rounded font-mono text-xs focus:outline-none focus:border-blue-500"
+              />
+            </label>
+          </div>
+          <p className="mt-1.5 text-[11px] text-slate-500">
+            {resolvedPages.length} page{resolvedPages.length === 1 ? '' : 's'} selected
+          </p>
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+            Recognition Speed Tier
+          </label>
+          <div className="grid grid-cols-2 gap-2">
+            {(
+              [
+                {
+                  id: 'fast' as const,
+                  title: 'Fast',
+                  meta: '120 DPI · ~2–2.5s/pg',
+                  hint: 'Tuned for rapid multi-page OCR with readable text and compact crops.',
+                },
+                {
+                  id: 'accurate' as const,
+                  title: 'Accurate',
+                  meta: '240 DPI · crisp',
+                  hint: 'Full-resolution detection and un-squeezed text crops for fine print.',
+                },
+              ]
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setSpeedMode(opt.id)}
+                className={`p-2 rounded-md border text-left transition-colors ${
+                  speedMode === opt.id
+                    ? 'bg-blue-50 border-blue-500 text-blue-900'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <div className="text-xs font-semibold leading-tight">{opt.title}</div>
+                <div className="text-[10px] font-mono text-slate-500 mt-0.5">{opt.meta}</div>
+                <div className="text-[10px] text-slate-500 mt-1 leading-snug">{opt.hint}</div>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={resolvedPages.length === 0}
+            onClick={() => onStart(resolvedPages, speedMode)}
+            className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md disabled:opacity-40"
+          >
+            <ScanText className="w-3.5 h-3.5" />
+            <span>Start OCR</span>
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+export const FixScanModal: React.FC<{
+  currentPage: number;
+  numPages: number;
+  ocrPageMeta: Record<number, OcrPageState>;
+  deskewDiagnostics: Record<number, DeskewRunDiagnostics>;
+  rotatedPages?: number[];
+  hasOriginalBytes: boolean;
+  isBusy?: boolean;
+  onClose: () => void;
+  onRunFixScan: (params: {
+    pages: number[];
+    runOrientation: boolean;
+    runDeskew: boolean;
+    runOcr: boolean;
+    ocrSpeedMode: OcrSpeedMode;
+  }) => void;
+  onRevertScanFix: (params: {
+    pages: number[];
+    revertRotation: boolean;
+    revertDeskew: boolean;
+    revertOcr: boolean;
+  }) => void;
+}> = ({
+  currentPage,
+  numPages,
+  ocrPageMeta,
+  deskewDiagnostics,
+  rotatedPages = [],
+  hasOriginalBytes,
+  isBusy = false,
+  onClose,
+  onRunFixScan,
+  onRevertScanFix,
+}) => {
+  const [activeMode, setActiveMode] = useState<'run' | 'revert'>('run');
+  const [scope, setScope] = useState<'all' | 'current' | 'custom'>('all');
+  const [customRange, setCustomRange] = useState<string>(`${currentPage}`);
+
+  const [runOrientation, setRunOrientation] = useState<boolean>(true);
+  const [runDeskew, setRunDeskew] = useState<boolean>(true);
+  const [runOcr, setRunOcr] = useState<boolean>(true);
+  const [ocrSpeedMode, setOcrSpeedMode] = useState<OcrSpeedMode>('fast');
+
+  const [revertRotation, setRevertRotation] = useState<boolean>(true);
+  const [revertDeskew, setRevertDeskew] = useState<boolean>(true);
+  const [revertOcr, setRevertOcr] = useState<boolean>(true);
+
+  const resolvedPages = useMemo(() => {
+    if (scope === 'current') return [currentPage];
+    if (scope === 'all') return Array.from({ length: numPages }, (_, i) => i + 1);
+    return Array.from(new Set(parsePageRange(customRange, numPages))).sort((a, b) => a - b);
+  }, [scope, customRange, currentPage, numPages]);
+
+  const rotatedSet = useMemo(() => new Set(rotatedPages), [rotatedPages]);
+
+  const statusSummary = useMemo(() => {
+    let ocrCount = 0;
+    let deskewCount = 0;
+    let rotCount = 0;
+    for (const p of resolvedPages) {
+      if (ocrPageMeta[p]?.ocrCompleted) ocrCount++;
+      const d = deskewDiagnostics[p];
+      if (d && d.outcome === 'straightened' && !d.reverted) deskewCount++;
+      if ((d && d.coarseRotationAppliedDeg !== 0 && !d.reverted) || rotatedSet.has(p)) {
+        rotCount++;
+      }
+    }
+    return { ocrCount, deskewCount, rotCount };
+  }, [resolvedPages, ocrPageMeta, deskewDiagnostics, rotatedSet]);
+
+  const canRun = resolvedPages.length > 0 && (runOrientation || runDeskew || runOcr) && !isBusy;
+  const canRevert =
+    resolvedPages.length > 0 &&
+    (revertRotation || revertDeskew || revertOcr) &&
+    (!(revertRotation || revertDeskew) || hasOriginalBytes) &&
+    !isBusy;
+
+  return (
+    <ModalShell title="Fix Scan" onClose={onClose} maxWidth="max-w-lg" overlayId="fix-scan-modal">
+      <div className="space-y-4">
+        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+          <button
+            type="button"
+            onClick={() => setActiveMode('run')}
+            className={`flex-1 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+              activeMode === 'run'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Run Scan Fixes
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveMode('revert')}
+            className={`flex-1 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+              activeMode === 'revert'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Revert Changes
+          </button>
+        </div>
+
+        <div className="space-y-2">
+          <label className="block text-xs font-semibold text-slate-700">
+            Target Pages
+          </label>
+          <div className="space-y-2 text-xs text-slate-700">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="radio"
+                checked={scope === 'all'}
+                onChange={() => setScope('all')}
+                className="accent-blue-600"
+              />
+              <span className="tabular-nums">All pages (1–{numPages})</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="radio"
+                checked={scope === 'current'}
+                onChange={() => setScope('current')}
+                className="accent-blue-600"
+              />
+              <span className="tabular-nums">Current page (Page {currentPage})</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="radio"
+                checked={scope === 'custom'}
+                onChange={() => setScope('custom')}
+                className="accent-blue-600"
+              />
+              <span className="shrink-0">Selected pages:</span>
+              <input
+                type="text"
+                value={customRange}
+                onFocus={() => setScope('custom')}
+                onChange={(e) => setCustomRange(e.target.value)}
+                placeholder="e.g. 1, 3-5"
+                className="flex-1 px-2 py-1 border border-slate-300 rounded font-mono text-xs focus:outline-none focus:border-blue-500"
+              />
+            </label>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 tabular-nums">
+            <span>
+              {resolvedPages.length} page{resolvedPages.length === 1 ? '' : 's'} selected
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>{statusSummary.rotCount} rotated</span>
+            <span aria-hidden="true">·</span>
+            <span>{statusSummary.deskewCount} straightened</span>
+            <span aria-hidden="true">·</span>
+            <span>{statusSummary.ocrCount} OCR</span>
+          </div>
+        </div>
+
+        {activeMode === 'run' ? (
+          <div className="space-y-3 pt-2 border-t border-slate-100">
+            <label className="block text-xs font-semibold text-slate-700">
+              Steps to Run (Sequential)
+            </label>
+            <div className="space-y-2 text-xs text-slate-800">
+              <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={runOrientation}
+                  onChange={(e) => setRunOrientation(e.target.checked)}
+                  className="mt-0.5 accent-blue-600"
+                />
+                <div>
+                  <div className="font-semibold text-slate-900">
+                    Detect &amp; Fix Orientation (90° / 180° / 270°)
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Turns sideways or upside-down pages upright before skew or OCR.
+                  </div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={runDeskew}
+                  onChange={(e) => setRunDeskew(e.target.checked)}
+                  className="mt-0.5 accent-blue-600"
+                />
+                <div>
+                  <div className="font-semibold text-slate-900">Straighten Skew (Deskew)</div>
+                  <div className="text-[11px] text-slate-500">
+                    Levels tilted scans using detected lines with text-geometry fallback.
+                  </div>
+                </div>
+              </label>
+
+              <div className="p-2 rounded-md border border-slate-200 space-y-2">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={runOcr}
+                    onChange={(e) => setRunOcr(e.target.checked)}
+                    className="mt-0.5 accent-blue-600"
+                  />
+                  <div>
+                    <div className="font-semibold text-slate-900">Recognize Text (OCR)</div>
+                    <div className="text-[11px] text-slate-500">
+                      Makes scanned text selectable and searchable in the background.
+                    </div>
+                  </div>
+                </label>
+                {runOcr && (
+                  <div className="grid grid-cols-2 gap-2 pl-6">
+                    {(
+                      [
+                        {
+                          id: 'fast' as const,
+                          title: 'Fast (120 DPI)',
+                          desc: '~2–2.5s/page · readable multi-page scan',
+                        },
+                        {
+                          id: 'accurate' as const,
+                          title: 'Accurate (240 DPI)',
+                          desc: 'Full resolution for dense or small text',
+                        },
+                      ]
+                    ).map((tier) => (
+                      <button
+                        key={tier.id}
+                        type="button"
+                        onClick={() => setOcrSpeedMode(tier.id)}
+                        className={`p-2 rounded border text-left transition-colors ${
+                          ocrSpeedMode === tier.id
+                            ? 'bg-blue-50 border-blue-500 text-blue-900'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold leading-tight">{tier.title}</div>
+                        <div className="text-[10px] text-slate-500 mt-0.5 leading-snug">
+                          {tier.desc}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-3 pt-2 border-t border-slate-100">
+            <label className="block text-xs font-semibold text-slate-700">
+              Changes to Revert on Selected Pages
+            </label>
+            <div className="space-y-2 text-xs text-slate-800">
+              <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={revertRotation}
+                  onChange={(e) => setRevertRotation(e.target.checked)}
+                  className="mt-0.5 accent-blue-600"
+                />
+                <div>
+                  <div className="font-semibold text-slate-900">Revert Rotation</div>
+                  <div className="text-[11px] text-slate-500">
+                    Restores auto-oriented or manually rotated pages back to original angle.
+                  </div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={revertDeskew}
+                  onChange={(e) => setRevertDeskew(e.target.checked)}
+                  className="mt-0.5 accent-blue-600"
+                />
+                <div>
+                  <div className="font-semibold text-slate-900">Revert Deskew</div>
+                  <div className="text-[11px] text-slate-500">
+                    Restores un-straightened page raster/vectors for selected pages.
+                  </div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={revertOcr}
+                  onChange={(e) => setRevertOcr(e.target.checked)}
+                  className="mt-0.5 accent-blue-600"
+                />
+                <div>
+                  <div className="font-semibold text-slate-900">Revert OCR Text</div>
+                  <div className="text-[11px] text-slate-500">
+                    Clears recognized OCR text layers and OCR metadata on selected pages.
+                  </div>
+                </div>
+              </label>
+
+              {(revertRotation || revertDeskew) && !hasOriginalBytes && (
+                <p className="text-[11px] text-amber-700">
+                  Original PDF snapshot is unavailable for geometry revert on this document.
+                </p>
+              )}
+              {(revertRotation || revertDeskew) && !revertOcr && (
+                <p className="text-[11px] text-slate-500">
+                  Note: Changing page geometry also clears stale OCR and line overlays on those
+                  pages so alignment stays accurate.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md whitespace-nowrap"
+          >
+            Cancel
+          </button>
+          {activeMode === 'run' ? (
+            <button
+              type="button"
+              disabled={!canRun}
+              onClick={() =>
+                onRunFixScan({
+                  pages: resolvedPages,
+                  runOrientation,
+                  runDeskew,
+                  runOcr,
+                  ocrSpeedMode,
+                })
+              }
+              className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md disabled:opacity-40 whitespace-nowrap"
+            >
+              <ScanText className="w-3.5 h-3.5" />
+              <span>Run Selected Steps</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!canRevert}
+              onClick={() =>
+                onRevertScanFix({
+                  pages: resolvedPages,
+                  revertRotation,
+                  revertDeskew,
+                  revertOcr,
+                })
+              }
+              className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-md disabled:opacity-40 whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Revert Selected Changes</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+const FLOATING_DRAG_EDGE_MARGIN_PX = 8;
+
+function clampFloatingDragOffset(
+  rect: DOMRect,
+  currentOffset: { dx: number; dy: number },
+  rawDx: number,
+  rawDy: number
+): { dx: number; dy: number } {
+  if (typeof window === 'undefined') return { dx: rawDx, dy: rawDy };
+  const baseLeft = rect.left - currentOffset.dx;
+  const baseTop = rect.top - currentOffset.dy;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const minDx = FLOATING_DRAG_EDGE_MARGIN_PX - baseLeft;
+  const maxDx = Math.max(minDx, vw - FLOATING_DRAG_EDGE_MARGIN_PX - rect.width - baseLeft);
+  const minDy = FLOATING_DRAG_EDGE_MARGIN_PX - baseTop;
+  const maxDy = Math.max(minDy, vh - FLOATING_DRAG_EDGE_MARGIN_PX - rect.height - baseTop);
+  return {
+    dx: Math.round(Math.min(maxDx, Math.max(minDx, rawDx))),
+    dy: Math.round(Math.min(maxDy, Math.max(minDy, rawDy))),
+  };
+}
+
+function useDraggableFloatingPosition(resetKey?: string | number) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [offset, setOffset] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const [isDragging, setIsDragging] = useState<boolean>(false);
+  const offsetRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  offsetRef.current = offset;
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    dragCleanupRef.current?.();
+    dragCleanupRef.current = null;
+    setIsDragging(false);
+    setOffset({ dx: 0, dy: 0 });
+  }, [resetKey]);
+
+  useEffect(() => {
+    const handleResize = () => {
+      const el = containerRef.current;
+      const cur = offsetRef.current;
+      if (!el || (cur.dx === 0 && cur.dy === 0)) return;
+      const clamped = clampFloatingDragOffset(el.getBoundingClientRect(), cur, cur.dx, cur.dy);
+      if (clamped.dx !== cur.dx || clamped.dy !== cur.dy) {
+        setOffset(clamped);
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const handleDragPointerDown = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input, select, textarea, [data-no-drag="true"]')) {
+      return;
+    }
+    const el = containerRef.current;
+    if (!el) return;
+
+    e.preventDefault();
+    dragCleanupRef.current?.();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startOffset = offsetRef.current;
+    const rect = el.getBoundingClientRect();
+    setIsDragging(true);
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      const rawDx = startOffset.dx + (moveEvent.clientX - startX);
+      const rawDy = startOffset.dy + (moveEvent.clientY - startY);
+      setOffset(clampFloatingDragOffset(rect, startOffset, rawDx, rawDy));
+    };
+
+    const stopDragging = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', stopDragging);
+      window.removeEventListener('pointercancel', stopDragging);
+      dragCleanupRef.current = null;
+      setIsDragging(false);
+    };
+
+    dragCleanupRef.current = stopDragging;
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', stopDragging);
+    window.addEventListener('pointercancel', stopDragging);
+  }, []);
+
+  const dragStyle: React.CSSProperties = {
+    zIndex: BASE_TIER_Z.SEARCH_BAR,
+    ...(offset.dx !== 0 || offset.dy !== 0
+      ? { transform: `translate3d(${offset.dx}px, ${offset.dy}px, 0)` }
+      : {}),
+  };
+
+  return {
+    containerRef,
+    isDragging,
+    handleDragPointerDown,
+    dragStyle,
+  };
+}
+
+export const OcrProgressCard: React.FC<{
+  job: OcrJobState;
+  dragResetKey?: string | number;
+  onCancel: () => void;
+}> = ({ job, dragResetKey, onCancel }) => {
+  const { containerRef, isDragging, handleDragPointerDown, dragStyle } =
+    useDraggableFloatingPosition(dragResetKey);
+  const pct =
+    job.totalCount > 0 ? Math.min(100, Math.round((job.completedCount / job.totalCount) * 100)) : 0;
+  return (
+    <div
+      ref={containerRef}
+      style={dragStyle}
+      className={`fixed bottom-4 right-5 w-72 bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 ${
+        isDragging ? 'select-none ring-1 ring-blue-300' : ''
+      }`}
+    >
+      <div
+        onPointerDown={handleDragPointerDown}
+        title="Drag window"
+        className="flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none touch-none"
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
+          <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" />
+          <span className="text-xs font-semibold text-slate-900 truncate">
+            Recognizing Text
+          </span>
+        </div>
+        <span className="text-[11px] font-mono tabular-nums text-slate-600 shrink-0">
+          {job.completedCount} / {job.totalCount} pages
+        </span>
+      </div>
+
+      <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+        <div
+          className="h-full bg-blue-600 transition-all duration-200"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+
+      <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600">
+        <span className="truncate">
+          {job.status === 'cancelling'
+            ? 'Cancelling...'
+            : job.activePageNumber
+            ? `Active: Page ${job.activePageNumber}`
+            : 'Preparing...'}
+        </span>
+        <button
+          type="button"
+          disabled={job.status === 'cancelling'}
+          onClick={onCancel}
+          className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 disabled:opacity-40 shrink-0 whitespace-nowrap"
+        >
+          Cancel
+        </button>
+      </div>
+
+      <p className="text-[11px] text-slate-500 leading-tight">
+        Detected text will highlight when done; edit the pdf while you wait.
+      </p>
+    </div>
+  );
+};
+
+export const DeskewProgressCard: React.FC<{
+  job: DeskewJobState;
+  hasInspectionBar?: boolean;
+  dragResetKey?: string | number;
+  onCancel: () => void;
+}> = ({ job, dragResetKey, onCancel }) => {
+  const { containerRef, isDragging, handleDragPointerDown, dragStyle } =
+    useDraggableFloatingPosition(dragResetKey);
+  const pct =
+    job.totalCount > 0 ? Math.min(100, Math.round((job.completedCount / job.totalCount) * 100)) : 0;
+  return (
+    <div
+      ref={containerRef}
+      style={dragStyle}
+      className={`fixed bottom-4 right-5 w-72 bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 ${
+        isDragging ? 'select-none ring-1 ring-blue-300' : ''
+      }`}
+    >
+      <div
+        onPointerDown={handleDragPointerDown}
+        title="Drag window"
+        className="flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none touch-none"
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
+          <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" />
+          <span className="text-xs font-semibold text-slate-900 truncate">
+            {job.mode === 'auto-rotate' ? 'Auto-Rotating Scans' : 'Straightening Scans'}
+          </span>
+        </div>
+        <span className="text-[11px] font-mono tabular-nums text-slate-600 shrink-0">
+          {job.completedCount} / {job.totalCount} pages
+        </span>
+      </div>
+
+      <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+        <div
+          className="h-full bg-blue-600 transition-all duration-200"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+
+      <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600">
+        <span className="truncate">
+          {job.status === 'cancelling'
+            ? 'Cancelling...'
+            : job.activePageNumber
+            ? `Active: Page ${job.activePageNumber}`
+            : 'Preparing...'}
+          {job.straightenedCount > 0 ? ` · ${job.straightenedCount} straightened` : ''}
+        </span>
+        <button
+          type="button"
+          disabled={job.status === 'cancelling'}
+          onClick={onCancel}
+          className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 disabled:opacity-40 shrink-0 whitespace-nowrap"
+        >
+          Cancel
+        </button>
+      </div>
+
+      <p className="text-[11px] text-slate-500 leading-tight">
+        {job.keepAllWhenDone
+          ? 'Keep All When Done is armed for finished pages.'
+          : 'Keep or revert completed pages anytime while later pages finish.'}
+      </p>
+    </div>
+  );
+};
+
+// =========================================================================
+// 5. SEARCH & HIGHLIGHT FLOATING BAR (Top-Right + Optional OCR Banner)
+// =========================================================================
+export const SearchHighlightBar: React.FC<{
+  query: string;
+  onQueryChange: (q: string) => void;
+  matchCount: number;
+  activeMatchIndex: number;
+  onPrev: () => void;
+  onNext: () => void;
+  onConvertMatchesToHighlights: () => void;
+  onClose: () => void;
+  focusNonce?: number;
+  showScannedOcrPrompt?: boolean;
+  onRunOcrForSearch?: () => void;
+  onRunOcrModeForSearch?: (mode: OcrSpeedMode) => void;
+  ocrRunningForSearch?: boolean;
+}> = ({
+  query,
+  onQueryChange,
+  matchCount,
+  activeMatchIndex,
+  onPrev,
+  onNext,
+  onConvertMatchesToHighlights,
+  onClose,
+  focusNonce = 0,
+  showScannedOcrPrompt = false,
+  onRunOcrForSearch,
+  onRunOcrModeForSearch,
+  ocrRunningForSearch = false,
+}) => {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, [focusNonce]);
+
+  return (
+    <div
+      style={{ zIndex: BASE_TIER_Z.SEARCH_BAR }}
+      className="absolute top-3 right-5 flex flex-col items-end gap-1"
+    >
+      <div className="flex items-center gap-1.5 bg-white border border-slate-300 shadow-lg rounded-md px-2.5 py-1.5">
+        <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        <input
+          ref={inputRef}
+          type="text"
+          value={query}
+          onChange={(e) => onQueryChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              if (e.shiftKey) onPrev();
+              else onNext();
+            } else if (e.key === 'Escape') {
+              onClose();
+            }
+          }}
+          placeholder="Search document text..."
+          className="w-44 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none"
+        />
+        <span className="text-[11px] font-mono tabular-nums text-slate-500 min-w-[44px] text-right">
+          {matchCount > 0 ? `${activeMatchIndex + 1}/${matchCount}` : '0/0'}
+        </span>
+        <button
+          type="button"
+          onClick={onPrev}
+          disabled={matchCount === 0}
+          title="Previous match (Shift+Enter)"
+          className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+        >
+          <ChevronUp className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onNext}
+          disabled={matchCount === 0}
+          title="Next match (Enter)"
+          className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+        >
+          <ChevronDown className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onConvertMatchesToHighlights}
+          disabled={matchCount === 0}
+          title="Convert all matches into persistent Highlight annotations"
+          className="flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-amber-100 hover:bg-amber-200 text-amber-900 rounded disabled:opacity-40 whitespace-nowrap"
+        >
+          <Highlighter className="w-3 h-3" />
+          <span>Highlight All</span>
+        </button>
+        <button
+          type="button"
+          onClick={onClose}
+          className="p-1 rounded text-slate-500 hover:bg-slate-100"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      {showScannedOcrPrompt && (
+        <div className="flex items-center justify-between gap-2 bg-amber-50 border border-amber-300 shadow-md rounded-md px-2.5 py-1.5 text-[11px] text-amber-950">
+          <span>Run OCR to search scanned text</span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onRunOcrModeForSearch && (
+              <button
+                type="button"
+                disabled={ocrRunningForSearch}
+                onClick={() => onRunOcrModeForSearch('fast')}
+                className="px-2 py-0.5 rounded border border-amber-300 bg-white hover:bg-amber-100 text-amber-950 font-medium disabled:opacity-50 whitespace-nowrap"
+              >
+                {ocrRunningForSearch ? 'Running...' : 'Fast OCR'}
+              </button>
+            )}
+            {(onRunOcrModeForSearch || onRunOcrForSearch) && (
+              <button
+                type="button"
+                disabled={ocrRunningForSearch}
+                onClick={() =>
+                  onRunOcrModeForSearch ? onRunOcrModeForSearch('accurate') : onRunOcrForSearch?.()
+                }
+                className="flex items-center gap-1 px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-semibold disabled:opacity-50 whitespace-nowrap"
+              >
+                <ScanText className="w-3 h-3" />
+                <span>{ocrRunningForSearch ? 'Running...' : 'Run OCR'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const StraightenInspectionBar: React.FC<{
+  inspection: StraightenInspectionState;
+  isBusy?: boolean;
+  isBatchRunning?: boolean;
+  keepAllWhenDone?: boolean;
+  ocrRunning?: boolean;
+  dragResetKey?: string | number;
+  onKeep: () => void;
+  onRevert: () => void;
+  onKeepAll?: () => void;
+  onRevertAll?: () => void;
+  onToggleKeepAllWhenDone?: () => void;
+  onCyclePage?: (delta: -1 | 1) => void;
+  onRunOcr: (mode: OcrSpeedMode) => void;
+}> = ({
+  inspection,
+  isBusy = false,
+  isBatchRunning = false,
+  keepAllWhenDone = false,
+  ocrRunning = false,
+  dragResetKey,
+  onKeep,
+  onRevert,
+  onKeepAll,
+  onRevertAll,
+  onToggleKeepAllWhenDone,
+  onCyclePage,
+  onRunOcr,
+}) => {
+  const { containerRef, isDragging, handleDragPointerDown, dragStyle } =
+    useDraggableFloatingPosition(dragResetKey);
+  const totalItems = inspection.items.length;
+  const safeIndex = Math.max(0, Math.min(totalItems - 1, inspection.activeIndex));
+  const item = inspection.items[safeIndex];
+  if (!item) return null;
+
+  const isMild = item.severity === 'mild';
+  const appliedRounded = Number(item.appliedCorrectionDeg.toFixed(1));
+  const appliedStr =
+    appliedRounded > 0
+      ? `+${appliedRounded.toFixed(1)}°`
+      : `${appliedRounded.toFixed(1)}°`;
+  const postDeg =
+    item.postLineAngleDeg !== null
+      ? item.postLineAngleDeg
+      : item.postTextAngleDeg !== null
+      ? item.postTextAngleDeg
+      : null;
+
+  return (
+    <div
+      ref={containerRef}
+      style={dragStyle}
+      className={`fixed bottom-4 left-5 w-80 max-w-[calc(100vw-2.5rem)] bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 text-xs text-slate-800 ${
+        isDragging ? 'select-none ring-1 ring-blue-300' : ''
+      }`}
+    >
+      <div
+        onPointerDown={handleDragPointerDown}
+        title="Drag inspection window"
+        aria-label="Drag inspection window"
+        className="flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none touch-none"
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
+          <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          <Scan className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+          <span className="font-semibold text-slate-900 truncate">
+            Page {item.pageNumber} Straightened
+          </span>
+        </div>
+
+        {totalItems > 1 && onCyclePage ? (
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onCyclePage(-1)}
+              title="Previous straightened page"
+              aria-label="Previous straightened page"
+              className="p-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 disabled:opacity-40"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <span className="font-mono text-[11px] font-semibold tabular-nums text-slate-700 px-0.5 whitespace-nowrap">
+              {safeIndex + 1}/{totalItems}
+            </span>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onCyclePage(1)}
+              title="Next straightened page"
+              aria-label="Next straightened page"
+              className="p-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 disabled:opacity-40"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ) : (
+          <span className="font-mono text-[11px] font-semibold tabular-nums text-slate-600 shrink-0">
+            {appliedStr}
+          </span>
+        )}
+      </div>
+
+      <div className="space-y-0.5 text-[11px] text-slate-600 leading-snug">
+        <div className="font-mono tabular-nums text-slate-700 truncate">
+          Skew {appliedStr}
+          {item.coarseRotationAppliedDeg !== 0
+            ? ` · +${item.coarseRotationAppliedDeg}° orient`
+            : ''}
+          {postDeg !== null ? ` · residual ${postDeg.toFixed(1)}°` : ''}
+        </div>
+        <div className="truncate">
+          {isMild
+            ? 'Minor skew straightened (may not be noticeable)'
+            : `Source: ${
+                item.source === 'text-geometry'
+                  ? `Text geometry (${item.ocrBlockCountUsed} boxes)`
+                  : `Detected lines (${item.lineCountUsed})`
+              } · conf ${(item.confidence * 100).toFixed(0)}%`}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          disabled={isBusy}
+          onClick={onKeep}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold disabled:opacity-40 whitespace-nowrap"
+        >
+          <Check className="w-3 h-3" />
+          <span>Keep</span>
+        </button>
+        <button
+          type="button"
+          disabled={isBusy}
+          onClick={onRevert}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-medium disabled:opacity-40 whitespace-nowrap"
+        >
+          <RotateCcw className="w-3 h-3" />
+          <span>Revert</span>
+        </button>
+        {isBatchRunning && onToggleKeepAllWhenDone && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onToggleKeepAllWhenDone}
+            aria-pressed={keepAllWhenDone}
+            title={
+              keepAllWhenDone
+                ? 'Armed: automatically keep all non-reverted pages once batch finishes (click to disarm)'
+                : 'Queue automatic Keep All when the remaining pages finish'
+            }
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-semibold disabled:opacity-40 whitespace-nowrap transition-colors ${
+              keepAllWhenDone
+                ? 'bg-emerald-700 border-emerald-800 text-white shadow-sm'
+                : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-800'
+            }`}
+          >
+            {keepAllWhenDone && <Check className="w-3 h-3" />}
+            <span>{keepAllWhenDone ? 'Keep All When Done (Armed)' : 'Keep All When Done'}</span>
+          </button>
+        )}
+        {!isBatchRunning && totalItems > 1 && onKeepAll && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onKeepAll}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-800 text-[11px] font-semibold disabled:opacity-40 whitespace-nowrap"
+          >
+            <span>Keep All ({totalItems})</span>
+          </button>
+        )}
+        {!isBatchRunning && totalItems > 1 && onRevertAll && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onRevertAll}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-medium disabled:opacity-40 whitespace-nowrap"
+          >
+            <span>Revert All</span>
+          </button>
+        )}
+      </div>
+
+      <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+        <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 whitespace-nowrap">
+          Run OCR
+        </span>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {(
+            [
+              { id: 'fast' as const, label: 'Fast' },
+              { id: 'accurate' as const, label: 'Accurate' },
+            ]
+          ).map((tier) => (
+            <button
+              key={tier.id}
+              type="button"
+              disabled={isBusy || ocrRunning}
+              onClick={() => onRunOcr(tier.id)}
+              className={`px-2.5 py-0.5 rounded text-[11px] font-medium border disabled:opacity-40 whitespace-nowrap ${
+                tier.id === 'accurate'
+                  ? 'border-blue-300 bg-blue-50 hover:bg-blue-100 text-blue-800'
+                  : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-700'
+              }`}
+            >
+              {tier.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// =========================================================================
+// 6. CLIPBOARD & SNAPSHOT MODAL
+// =========================================================================
+export const ClipboardModal: React.FC<{
+  clipboard: ClipboardPayload | null;
+  onClose: () => void;
+  onPasteToPage: () => void;
+  onClear: () => void;
+}> = ({ clipboard, onClose, onPasteToPage, onClear }) => (
+  <ModalShell title="Workspace Clipboard" onClose={onClose}>
+    {!clipboard ? (
+      <div className="py-6 text-center space-y-2">
+        <p className="text-xs font-medium text-slate-700">Clipboard is empty</p>
+        <p className="text-[11px] text-slate-500">
+          Use Select Text, Snapshot, or Duplicate Annotation to copy content here.
+        </p>
+      </div>
+    ) : (
+      <div className="space-y-3">
+        <div className="flex items-center justify-between text-xs text-slate-500">
+          <span>
+            Type: {clipboard.label}
+            {clipboard.pdfWidth && clipboard.pdfHeight
+              ? ` (${Math.round(clipboard.pdfWidth)} × ${Math.round(clipboard.pdfHeight)} pt · 1:1)`
+              : ''}
+          </span>
+          <span className="font-mono text-[11px]">
+            {new Date(clipboard.timestamp).toLocaleTimeString()}
+          </span>
+        </div>
+
+        {clipboard.kind === 'image' && clipboard.imageDataUrl && (
+          <div className="border border-slate-200 rounded-md p-2 bg-slate-50 flex justify-center max-h-56 overflow-hidden">
+            <img
+              src={clipboard.imageDataUrl}
+              alt="Captured snapshot"
+              className="max-h-52 object-contain"
+            />
+          </div>
+        )}
+
+        {clipboard.kind === 'text' && clipboard.text && (
+          <div className="p-2.5 bg-slate-50 border border-slate-200 rounded text-xs text-slate-800 max-h-40 overflow-y-auto whitespace-pre-wrap">
+            {clipboard.text}
+          </div>
+        )}
+
+        <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={onClear}
+            className="px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 rounded-md"
+          >
+            Clear
+          </button>
+          <div className="flex items-center gap-2">
+            {clipboard.kind === 'image' && clipboard.imageDataUrl && (
+              <a
+                href={clipboard.imageDataUrl}
+                download={`snapshot-${Date.now()}.png`}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-md text-slate-700 hover:bg-slate-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Save PNG</span>
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={onPasteToPage}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+            >
+              Paste onto Page
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
+  </ModalShell>
+);
+
+// =========================================================================
+// 7. GLOBAL SNAPPING PROXIMITY SETTINGS & INTERACTIVE DEBUG INSPECTOR
+// =========================================================================
+type DebugFilterMode =
+  | 'all'
+  | 'prose'
+  | 'line-equivalent'
+  | 'horz-lines'
+  | 'vert-lines'
+  | 'raster-line';
+
+function formatByteSize(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '—';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+export const SnapSettingsModal: React.FC<{
+  proximity: SnapProximitySettings;
+  onChange: (next: SnapProximitySettings) => void;
+  onResetDefaults: () => void;
+  onClose: () => void;
+  pdfDoc?: PDFDocumentProxy | null;
+  currentPage?: number;
+  numPages?: number;
+  activeTab: 'proximity' | 'groups' | 'inspector' | 'ocr' | 'general';
+  onTabChange: (tab: 'proximity' | 'groups' | 'inspector' | 'ocr' | 'general') => void;
+  activeDebugHighlight: DebugHighlightSelection | null;
+  onSelectDebugHighlight: (sel: DebugHighlightSelection | null) => void;
+  detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+  showRasterLineDebugOverlay?: boolean;
+  onToggleRasterLineDebugOverlay?: () => void;
+  ocrBlocks?: OcrResultBlock[];
+  ocrPageMeta?: Record<number, OcrPageState>;
+  ocrPageDiagnostics?: OcrRunDiagnostics | null;
+  prevOcrPageDiagnostics?: OcrRunDiagnostics | null;
+  lastOcrDiagnostics?: OcrRunDiagnostics | null;
+  deskewPageDiagnostics?: DeskewRunDiagnostics | null;
+  deskewDiagnosticsByPage?: Record<number, DeskewRunDiagnostics>;
+  deskewBatchSummary?: DeskewBatchSummary | null;
+  activeOcrJob?: OcrJobState | null;
+  ocrSpaceGapMultiplier?: number;
+  onChangeOcrSpaceGapMultiplier?: (next: number) => void;
+  onRunPageOcr?: (mode: OcrSpeedMode) => void;
+  importedPageGroups?: ImportedPageGroup[];
+  onJumpToPage?: (page: number) => void;
+  onTogglePinPageGroup?: (groupId: string) => void;
+  onRotatePageGroup?: (groupId: string, deltaDeg: number) => void;
+  onExtractPageGroup?: (groupId: string) => void;
+  onDeletePageGroup?: (groupId: string) => void;
+  generalSettings?: GeneralAppSettings;
+  onChangeGeneralSettings?: (next: GeneralAppSettings) => void;
+  onResetGeneralSettings?: () => void;
+  sampleFileName?: string;
+}> = ({
+  proximity,
+  onChange,
+  onResetDefaults,
+  onClose,
+  pdfDoc = null,
+  currentPage = 1,
+  numPages = 0,
+  activeTab,
+  onTabChange,
+  activeDebugHighlight,
+  onSelectDebugHighlight,
+  detectedLinesByPage = {},
+  showRasterLineDebugOverlay = false,
+  onToggleRasterLineDebugOverlay,
+  ocrBlocks = [],
+  ocrPageMeta = {},
+  ocrPageDiagnostics = null,
+  prevOcrPageDiagnostics = null,
+  lastOcrDiagnostics = null,
+  deskewPageDiagnostics = null,
+  deskewDiagnosticsByPage = {},
+  deskewBatchSummary = null,
+  activeOcrJob = null,
+  ocrSpaceGapMultiplier = 0.75,
+  onChangeOcrSpaceGapMultiplier,
+  onRunPageOcr,
+  importedPageGroups = [],
+  onJumpToPage,
+  onTogglePinPageGroup,
+  onRotatePageGroup,
+  onExtractPageGroup,
+  onDeletePageGroup,
+  generalSettings = DEFAULT_GENERAL_APP_SETTINGS,
+  onChangeGeneralSettings,
+  onResetGeneralSettings,
+  sampleFileName = 'Document.pdf',
+}) => {
+  const [debugFilter, setDebugFilter] = useState<DebugFilterMode>('all');
+  const [debugSearch, setDebugSearch] = useState<string>('');
+  const [snapshot, setSnapshot] = useState<PageDebugSnapshot | null>(null);
+  const [loadingDebug, setLoadingDebug] = useState<boolean>(false);
+  const [copiedJson, setCopiedJson] = useState<boolean>(false);
+
+  // OCR Debug Tab state
+  const [liveModelCache, setLiveModelCache] = useState<OcrModelAssetStatus[]>([]);
+  const [loadingOcrCache, setLoadingOcrCache] = useState<boolean>(false);
+  const [ocrSearch, setOcrSearch] = useState<string>('');
+  const [ocrRawViewMode, setOcrRawViewMode] = useState<'table' | 'dump'>('table');
+  const [copiedOcrDiagnostics, setCopiedOcrDiagnostics] = useState<boolean>(false);
+  const [copiedOcrFullDiagnostics, setCopiedOcrFullDiagnostics] = useState<boolean>(false);
+  const [copiedRawDump, setCopiedRawDump] = useState<boolean>(false);
+
+  // Floating panel position (when activeTab === 'inspector') so canvas remains clickable
+  const [panelPos, setPanelPos] = useState<{ x: number; y: number }>(() => {
+    if (typeof window === 'undefined') return { x: 24, y: 100 };
+    return {
+      x: Math.max(16, window.innerWidth - 660),
+      y: 104,
+    };
+  });
+  const dragRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+  const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
+
+  const inspectPageNumber = activeDebugHighlight?.pageNumber ?? currentPage;
+  const pageRasterLines = detectedLinesByPage[inspectPageNumber] || [];
+
+  const loadDebugSnapshot = useCallback(async () => {
+    if (!pdfDoc) {
+      setSnapshot(null);
+      return;
+    }
+    setLoadingDebug(true);
+    try {
+      const safePage = Math.max(1, Math.min(pdfDoc.numPages, inspectPageNumber));
+      const page = await pdfDoc.getPage(safePage);
+      const data = await extractPageDebugData(page, detectedLinesByPage[safePage] || []);
+      setSnapshot(data);
+    } catch {
+      setSnapshot(null);
+    } finally {
+      setLoadingDebug(false);
+    }
+  }, [pdfDoc, inspectPageNumber, detectedLinesByPage]);
+
+  const refreshOcrCacheStatus = useCallback(async () => {
+    setLoadingOcrCache(true);
+    try {
+      const assets = await inspectOcrAssetCache();
+      setLiveModelCache(assets);
+    } catch {
+      setLiveModelCache([]);
+    } finally {
+      setLoadingOcrCache(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'inspector') {
+      loadDebugSnapshot();
+    } else if (activeTab === 'ocr') {
+      void refreshOcrCacheStatus();
+    }
+  }, [activeTab, loadDebugSnapshot, refreshOcrCacheStatus]);
+
+  // When a debug element is picked on the canvas, ensure its row is visible and scroll into view
+  useEffect(() => {
+    if (activeTab !== 'inspector' || !activeDebugHighlight || !snapshot) return;
+    if (snapshot.pageNumber !== activeDebugHighlight.pageNumber) return;
+
+    const rowKey = `${activeDebugHighlight.kind}-${activeDebugHighlight.index}`;
+    const existingEl = rowRefs.current[rowKey];
+    if (existingEl) {
+      existingEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      return;
+    }
+
+    // If hidden by current filter/search, reset filter & search so it appears on next frame
+    if (debugFilter !== 'all' || debugSearch.trim() !== '') {
+      setDebugFilter('all');
+      setDebugSearch('');
+    }
+  }, [activeTab, activeDebugHighlight, snapshot, debugFilter, debugSearch]);
+
+  useEffect(() => {
+    if (activeTab !== 'inspector' || !activeDebugHighlight || !snapshot) return;
+    if (snapshot.pageNumber !== activeDebugHighlight.pageNumber) return;
+    const rowKey = `${activeDebugHighlight.kind}-${activeDebugHighlight.index}`;
+    const raf = requestAnimationFrame(() => {
+      rowRefs.current[rowKey]?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeTab, activeDebugHighlight, snapshot, debugFilter, debugSearch]);
+
+  const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((activeTab !== 'inspector' && activeTab !== 'ocr') || e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: panelPos.x,
+      origY: panelPos.y,
+    };
+  };
+
+  const handleHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d) return;
+    const maxX = Math.max(16, window.innerWidth - 360);
+    const maxY = Math.max(16, window.innerHeight - 120);
+    setPanelPos({
+      x: Math.max(8, Math.min(maxX, d.origX + (e.clientX - d.startX))),
+      y: Math.max(8, Math.min(maxY, d.origY + (e.clientY - d.startY))),
+    });
+  };
+
+  const handleHeaderPointerUp = () => {
+    dragRef.current = null;
+  };
+
+  const fields: Array<{
+    key: keyof SnapProximitySettings;
+    label: string;
+    unit: 'px' | 'pt';
+    min: number;
+    max: number;
+    step: number;
+    description: string;
+  }> = [
+    {
+      key: 'textLineRadiusPx',
+      label: 'Text Line Snap Trigger Radius',
+      unit: 'px',
+      min: 1,
+      max: 60,
+      step: 0.5,
+      description: 'Screen-pixel capture distance for Writing Line, Below Text, and Top of Text targets.',
+    },
+    {
+      key: 'textEdgeRadiusPx',
+      label: 'Text Edge Proximity Threshold',
+      unit: 'px',
+      min: 1,
+      max: 60,
+      step: 0.5,
+      description: 'Screen-pixel proximity for left/right edges of text runs and word chunks.',
+    },
+    {
+      key: 'lineSnapRadiusPx',
+      label: 'Vector & Table Line Snap Distance',
+      unit: 'px',
+      min: 1,
+      max: 60,
+      step: 0.5,
+      description: 'Screen-pixel capture radius for PDF form lines, table borders, and column grids.',
+    },
+    {
+      key: 'textBandReachPt',
+      label: 'Text Alignment Guide Horizontal Reach',
+      unit: 'pt',
+      min: 0,
+      max: 300,
+      step: 2,
+      description: 'PDF-point horizontal margin beyond text blocks where text-line guides stay active.',
+    },
+    {
+      key: 'lineExtensionReachPt',
+      label: 'Line Extension Alignment Reach',
+      unit: 'pt',
+      min: 0,
+      max: 300,
+      step: 2,
+      description: 'PDF-point reach past vector line endpoints when projecting alignment guides.',
+    },
+  ];
+
+  const handleFieldChange = (
+    key: keyof SnapProximitySettings,
+    rawVal: string,
+    min: number,
+    max: number
+  ) => {
+    const parsed = parseFloat(rawVal);
+    if (Number.isNaN(parsed)) return;
+    const clamped = Math.max(min, Math.min(max, parsed));
+    onChange({ ...proximity, [key]: clamped });
+  };
+
+  const debugCounts = useMemo(() => {
+    if (!snapshot) {
+      return { prose: 0, lineEquiv: 0, horz: 0, vert: 0, raster: 0, totalText: 0 };
+    }
+    const prose = snapshot.textItems.filter((t) => t.classification === 'prose').length;
+    const lineEquiv = snapshot.textItems.filter((t) => t.classification === 'line-equivalent').length;
+    const horz = snapshot.vectorLines.filter((vl) => vl.orientation === 'h').length;
+    const vert = snapshot.vectorLines.filter((vl) => vl.orientation === 'v').length;
+    const raster = snapshot.vectorLines.filter((vl) => vl.origin === 'raster-line').length;
+    return {
+      prose,
+      lineEquiv,
+      horz,
+      vert,
+      raster,
+      totalText: snapshot.textItems.length,
+    };
+  }, [snapshot]);
+
+  const filteredTextItems = useMemo(() => {
+    if (!snapshot) return [];
+    if (
+      debugFilter === 'horz-lines' ||
+      debugFilter === 'vert-lines' ||
+      debugFilter === 'raster-line'
+    ) {
+      return [];
+    }
+    const q = debugSearch.trim().toLowerCase();
+    return snapshot.textItems.filter((t) => {
+      if (debugFilter === 'prose' && t.classification !== 'prose') return false;
+      if (debugFilter === 'line-equivalent' && t.classification !== 'line-equivalent') return false;
+      if (!q) return true;
+      return (
+        t.str.toLowerCase().includes(q) ||
+        t.fontName.toLowerCase().includes(q) ||
+        t.classification.includes(q) ||
+        `${t.xMinPt.toFixed(1)} ${t.yMinPt.toFixed(1)} ${t.xMaxPt.toFixed(1)} ${t.yMaxPt.toFixed(1)}`.includes(q)
+      );
+    });
+  }, [snapshot, debugFilter, debugSearch]);
+
+  const filteredVectorLines = useMemo(() => {
+    if (!snapshot) return [];
+    if (debugFilter === 'prose') return [];
+    const q = debugSearch.trim().toLowerCase();
+    if (debugFilter === 'horz-lines' || debugFilter === 'vert-lines') {
+      const targetOrientation = debugFilter === 'horz-lines' ? 'h' : 'v';
+      return snapshot.vectorLines
+        .filter((vl) => {
+          if (vl.orientation !== targetOrientation) return false;
+          if (!q) return true;
+          const thickStr =
+            typeof vl.thicknessPt === 'number' && Number.isFinite(vl.thicknessPt)
+              ? vl.thicknessPt.toFixed(2)
+              : '';
+          return (
+            vl.origin.includes(q) ||
+            vl.orientation.includes(q) ||
+            `${vl.posPt.toFixed(1)} ${vl.startPt.toFixed(1)} ${vl.endPt.toFixed(1)} ${vl.lengthPt.toFixed(1)} ${thickStr}`.includes(
+              q
+            )
+          );
+        })
+        .sort((a, b) => a.posPt - b.posPt || a.startPt - b.startPt);
+    }
+    if (debugFilter === 'line-equivalent') {
+      return snapshot.vectorLines.filter(
+        (vl) =>
+          vl.origin === 'line-equiv-text' &&
+          (!q ||
+            vl.origin.includes(q) ||
+            `${vl.posPt.toFixed(1)} ${vl.startPt.toFixed(1)} ${vl.endPt.toFixed(1)}`.includes(q))
+      );
+    }
+    if (debugFilter === 'raster-line') {
+      return snapshot.vectorLines.filter(
+        (vl) =>
+          vl.origin === 'raster-line' &&
+          (!q ||
+            vl.origin.includes(q) ||
+            vl.orientation.includes(q) ||
+            `${vl.posPt.toFixed(1)} ${vl.startPt.toFixed(1)} ${vl.endPt.toFixed(1)}`.includes(q))
+      );
+    }
+    return snapshot.vectorLines.filter((vl) => {
+      if (!q) return true;
+      return (
+        vl.origin.includes(q) ||
+        vl.orientation.includes(q) ||
+        `${vl.posPt.toFixed(1)} ${vl.startPt.toFixed(1)} ${vl.endPt.toFixed(1)}`.includes(q)
+      );
+    });
+  }, [snapshot, debugFilter, debugSearch]);
+
+  const pageOcrBlocks = useMemo(
+    () => ocrBlocks.filter((b) => b.pageNumber === currentPage),
+    [ocrBlocks, currentPage]
+  );
+
+  const pageOcrConfidenceStats = useMemo(() => {
+    if (pageOcrBlocks.length === 0) {
+      return { avg: null as number | null, min: null as number | null, max: null as number | null, withSpaces: 0 };
+    }
+    let sum = 0;
+    let min = Infinity;
+    let max = -Infinity;
+    let withSpaces = 0;
+    for (const b of pageOcrBlocks) {
+      const c = typeof b.confidence === 'number' && Number.isFinite(b.confidence) ? b.confidence : 0;
+      sum += c;
+      if (c < min) min = c;
+      if (c > max) max = c;
+      if (b.text.includes(' ')) withSpaces++;
+    }
+    return {
+      avg: sum / pageOcrBlocks.length,
+      min,
+      max,
+      withSpaces,
+    };
+  }, [pageOcrBlocks]);
+
+  const filteredPageOcrBlocks = useMemo(() => {
+    const q = ocrSearch.trim().toLowerCase();
+    if (!q) return pageOcrBlocks;
+    return pageOcrBlocks.filter(
+      (b) =>
+        b.text.toLowerCase().includes(q) ||
+        String(b.lineIndex ?? '').includes(q) ||
+        b.id.toLowerCase().includes(q)
+    );
+  }, [pageOcrBlocks, ocrSearch]);
+
+  const rawOcrTextDump = useMemo(() => {
+    if (filteredPageOcrBlocks.length === 0) return '';
+    let prevLine: number | undefined;
+    const parts: string[] = [];
+    for (const b of filteredPageOcrBlocks) {
+      if (parts.length > 0) {
+        if (
+          typeof b.lineIndex === 'number' &&
+          typeof prevLine === 'number' &&
+          b.lineIndex !== prevLine
+        ) {
+          parts.push('\n');
+        } else {
+          parts.push(' | ');
+        }
+      }
+      parts.push(b.text);
+      prevLine = b.lineIndex;
+    }
+    return parts.join('');
+  }, [filteredPageOcrBlocks]);
+
+  const effectiveOcrDiag = ocrPageDiagnostics ?? lastOcrDiagnostics;
+  const ocrModelConfig = useMemo(() => getOcrModelConfig(), []);
+  const ocrEngineRuntime = useMemo(() => getOcrGeometryEngine().runtimeId, []);
+
+  const pageParagraphLayoutStats = useMemo(() => {
+    if (pageOcrBlocks.length === 0) return null;
+    const pageW =
+      effectiveOcrDiag && effectiveOcrDiag.pageNumber === currentPage
+        ? effectiveOcrDiag.pageWidthPt
+        : 612;
+    const pageH =
+      effectiveOcrDiag && effectiveOcrDiag.pageNumber === currentPage
+        ? effectiveOcrDiag.pageHeightPt
+        : 792;
+    const { layoutStats } = buildNormalizedOcrTextLayout({
+      blocks: pageOcrBlocks,
+      pageNumber: currentPage,
+      pageWidthPt: pageW,
+      pageHeightPt: pageH,
+      nativeTextSpans: [],
+      measureTextWidthPt: (text, fontSizePt) => text.length * fontSizePt * 0.52,
+    });
+    return layoutStats ?? null;
+  }, [pageOcrBlocks, currentPage, effectiveOcrDiag]);
+
+  const mergedModelAssets = useMemo<OcrModelAssetStatus[]>(() => {
+    const workerAssets = effectiveOcrDiag?.modelAssets || [];
+    const liveMap = new Map(liveModelCache.map((a) => [a.asset, a]));
+    const workerMap = new Map(workerAssets.map((a) => [a.asset, a]));
+    return (['det', 'rec', 'dict'] as const).map((assetKey) => {
+      const w = workerMap.get(assetKey);
+      const l = liveMap.get(assetKey);
+      const urls =
+        assetKey === 'det'
+          ? ocrModelConfig.detUrls
+          : assetKey === 'rec'
+          ? ocrModelConfig.recUrls
+          : ocrModelConfig.dictUrls;
+      return {
+        asset: assetKey,
+        urls: w?.urls || l?.urls || [...urls],
+        source: w?.source && w.source !== 'unknown' ? w.source : l?.source || 'unknown',
+        cachedInIndexedDb: l ? l.cachedInIndexedDb : Boolean(w?.cachedInIndexedDb),
+        byteLength: w?.byteLength ?? l?.byteLength ?? null,
+        resolvedUrl: w?.resolvedUrl,
+        updatedAt: w?.updatedAt ?? l?.updatedAt ?? null,
+      };
+    });
+  }, [effectiveOcrDiag, liveModelCache, ocrModelConfig]);
+
+  const handleCopyOcrDiagnostics = (mode: 'compact' | 'full') => {
+    const stripModelAssets = (diag: OcrRunDiagnostics | null) => {
+      if (!diag) return null;
+      const { modelAssets: _omitAssets, ...rest } = diag;
+      return rest;
+    };
+
+    const summarizeDiag = (diag: OcrRunDiagnostics | null) => {
+      if (!diag) return null;
+      return {
+        pageNumber: diag.pageNumber,
+        requestedMode: diag.requestedMode,
+        effectiveDpi: diag.effectiveDpi,
+        renderedPx: `${diag.renderedWidthPx}x${diag.renderedHeightPx}`,
+        detMaxSide: diag.detMaxSide,
+        recMaxW: diag.recMaxW,
+        recBatchSize: diag.recBatchSize ?? null,
+        recBatchCount: diag.recBatchCount ?? null,
+        sessionCacheHit: diag.sessionCacheHit ?? null,
+        modelLoadMs: diag.modelLoadMs,
+        modelAssetReadMs: diag.modelAssetReadMs ?? null,
+        modelSessionCreateMs: diag.modelSessionCreateMs ?? null,
+        detMs: diag.detMs,
+        recMs: diag.recMs,
+        totalMs: diag.totalMs,
+        rawBoxCount: diag.rawBoxCount,
+        skippedNoiseBoxesCount: diag.skippedNoiseBoxesCount ?? 0,
+        cappedBoxesCount: diag.cappedBoxesCount ?? 0,
+        recognizedBlockCount: diag.recognizedBlockCount,
+        blocksWithSpacesCount: diag.blocksWithSpacesCount,
+        spaceGapMultiplier: diag.spaceGapMultiplier,
+        spaceEffectiveRatioThreshold: diag.spaceEffectiveRatioThreshold,
+        spaceOverSplitMergedCount: diag.spaceOverSplitMergedCount,
+        cacheHit: diag.cacheHit,
+      };
+    };
+
+    const activeDiag = effectiveOcrDiag;
+    const isFull = mode === 'full';
+    const sortedDeskewPages = Object.values(deskewDiagnosticsByPage).sort(
+      (a, b) => a.pageNumber - b.pageNumber
+    );
+    const sumPageMs = sortedDeskewPages.reduce((s, d) => s + d.totalMs, 0);
+    const deskewSummary =
+      sortedDeskewPages.length > 0
+        ? {
+            summary: {
+              totalPagesTargeted:
+                deskewBatchSummary?.totalPagesTargeted ?? sortedDeskewPages.length,
+              totalPagesEvaluated: sortedDeskewPages.length,
+              straightenedCount: sortedDeskewPages.filter((d) => d.outcome === 'straightened')
+                .length,
+              skippedDeadbandCount: sortedDeskewPages.filter(
+                (d) => d.outcome === 'skipped-deadband'
+              ).length,
+              autoRotatedOnlyCount: sortedDeskewPages.filter(
+                (d) => d.outcome === 'auto-rotated-only'
+              ).length,
+              revertedCount: sortedDeskewPages.filter((d) => d.outcome === 'reverted' || d.reverted)
+                .length,
+              keptCount: deskewBatchSummary?.keptCount ?? 0,
+              wallTotalMs: deskewBatchSummary?.wallTotalMs ?? sumPageMs,
+              sumPageMs,
+              cancelled: deskewBatchSummary?.cancelled ?? false,
+              keepAllWhenDoneApplied: deskewBatchSummary?.keepAllWhenDoneApplied ?? false,
+            },
+            pages: sortedDeskewPages.map((d) => ({
+              p: d.pageNumber,
+              outcome: d.outcome,
+              src: d.source,
+              detDeg: d.detectedAngleDeg,
+              appDeg: d.appliedAngleDeg,
+              preL: d.preLineAngleDeg,
+              preT: d.preTextAngleDeg,
+              postL: d.postLineAngleDeg,
+              postT: d.postTextAngleDeg,
+              loadMs: d.pageLoadMs,
+              renderMs: d.renderMs,
+              lineMs: d.lineDetectMs,
+              textMs: d.textSkewMs,
+              fallbackMs: d.fallbackDetectMs,
+              strMs: d.straightenMs,
+              verMs: d.verifyMs,
+              unaccMs: d.unaccountedMs,
+              ms: d.totalMs,
+            })),
+          }
+        : null;
+
+    const payload = {
+      capturedAt: new Date().toISOString(),
+      currentPage,
+      ocrPageMeta: ocrPageMeta[currentPage] ?? null,
+      deskew: deskewPageDiagnostics
+        ? {
+            pageNumber: deskewPageDiagnostics.pageNumber,
+            detectedAngleDeg: deskewPageDiagnostics.detectedAngleDeg,
+            rawDetectedAngleDeg: deskewPageDiagnostics.rawDetectedAngleDeg,
+            medianLineAngleDeg: deskewPageDiagnostics.medianLineAngleDeg,
+            appliedAngleDeg: deskewPageDiagnostics.appliedAngleDeg,
+            preLineAngleDeg: deskewPageDiagnostics.preLineAngleDeg,
+            preTextAngleDeg: deskewPageDiagnostics.preTextAngleDeg,
+            postLineAngleDeg: deskewPageDiagnostics.postLineAngleDeg,
+            postTextAngleDeg: deskewPageDiagnostics.postTextAngleDeg,
+            coarseRotationAppliedDeg: deskewPageDiagnostics.coarseRotationAppliedDeg,
+            source: deskewPageDiagnostics.source,
+            outcome: deskewPageDiagnostics.outcome,
+            reverted: deskewPageDiagnostics.reverted,
+            classification: deskewPageDiagnostics.classification,
+            confidence: deskewPageDiagnostics.confidence,
+            lineCountUsed: deskewPageDiagnostics.lineCountUsed,
+            boxCountUsed: deskewPageDiagnostics.boxCountUsed,
+            pageLoadMs: deskewPageDiagnostics.pageLoadMs,
+            coarseOrientMs: deskewPageDiagnostics.coarseOrientMs,
+            renderMs: deskewPageDiagnostics.renderMs,
+            lineDetectMs: deskewPageDiagnostics.lineDetectMs,
+            lineRenderMs: deskewPageDiagnostics.lineRenderMs,
+            lineWorkerMs: deskewPageDiagnostics.lineWorkerMs,
+            fallbackDetectMs: deskewPageDiagnostics.fallbackDetectMs,
+            textSkewMs: deskewPageDiagnostics.textSkewMs,
+            textSkewRenderMs: deskewPageDiagnostics.textSkewRenderMs,
+            textSkewDetMs: deskewPageDiagnostics.textSkewDetMs,
+            straightenMs: deskewPageDiagnostics.straightenMs,
+            straightenRenderMs: deskewPageDiagnostics.straightenRenderMs,
+            straightenCanvasMs: deskewPageDiagnostics.straightenCanvasMs,
+            straightenPdfMs: deskewPageDiagnostics.straightenPdfMs,
+            verifyMs: deskewPageDiagnostics.verifyMs,
+            verifyPreTextMs: deskewPageDiagnostics.verifyPreTextMs,
+            verifyPostLineMs: deskewPageDiagnostics.verifyPostLineMs,
+            verifyPostTextMs: deskewPageDiagnostics.verifyPostTextMs,
+            unaccountedMs: deskewPageDiagnostics.unaccountedMs,
+            totalMs: deskewPageDiagnostics.totalMs,
+          }
+        : null,
+      deskewAllPages: deskewSummary,
+      engineRuntimeId: ocrEngineRuntime,
+      assetVersion: ocrModelConfig.assetVersion,
+      wasmBaseUrl: ocrModelConfig.wasmBaseUrl,
+      modelAssets: mergedModelAssets.map((a) =>
+        isFull
+          ? a
+          : {
+              asset: a.asset,
+              source: a.source,
+              cachedInIndexedDb: a.cachedInIndexedDb,
+              byteLength: a.byteLength,
+              resolvedUrl: a.resolvedUrl ?? a.urls[0] ?? null,
+            }
+      ),
+      spaceGapTuning: {
+        activeSettingMultiplier: ocrSpaceGapMultiplier,
+        lastRunMultiplier: activeDiag?.spaceGapMultiplier ?? null,
+        baseRatioThreshold: activeDiag?.spaceBaseRatioThreshold ?? 0.45,
+        effectiveRatioThreshold:
+          activeDiag?.spaceEffectiveRatioThreshold ??
+          Number((0.45 * ocrSpaceGapMultiplier).toFixed(3)),
+        estimatedCharWidthPx: activeDiag?.spaceEstimatedCharWidthPx ?? null,
+        avgGlyphHeightPx: activeDiag?.spaceAvgGlyphHeightPx ?? null,
+        overSplitMergedCount: activeDiag?.spaceOverSplitMergedCount ?? null,
+        blocksWithSpacesCount:
+          activeDiag?.blocksWithSpacesCount ?? pageOcrConfidenceStats.withSpaces,
+      },
+      activePageDiagnostics: stripModelAssets(activeDiag),
+      previousPageDiagnostics: isFull
+        ? stripModelAssets(prevOcrPageDiagnostics)
+        : summarizeDiag(prevOcrPageDiagnostics),
+      pageBlockStats: {
+        totalBlocks: pageOcrBlocks.length,
+        blocksWithSpaces: pageOcrConfidenceStats.withSpaces,
+        confidenceAvg: pageOcrConfidenceStats.avg,
+        confidenceMin: pageOcrConfidenceStats.min,
+        confidenceMax: pageOcrConfidenceStats.max,
+      },
+      paragraphLayout: pageParagraphLayoutStats,
+      rawOcrBlocks: pageOcrBlocks.map((b, idx) =>
+        isFull
+          ? {
+              index: idx,
+              id: b.id,
+              lineIndex: b.lineIndex ?? null,
+              confidence: b.confidence,
+              box: { x: b.x, y: b.y, width: b.width, height: b.height },
+              source: b.source ?? null,
+              rawText: b.text,
+            }
+          : {
+              index: idx,
+              lineIndex: b.lineIndex ?? null,
+              confidence: b.confidence,
+              rawText: b.text,
+            }
+      ),
+    };
+    navigator.clipboard?.writeText(JSON.stringify(payload, null, 2)).catch(() => {});
+    if (isFull) {
+      setCopiedOcrFullDiagnostics(true);
+      setTimeout(() => setCopiedOcrFullDiagnostics(false), 1800);
+    } else {
+      setCopiedOcrDiagnostics(true);
+      setTimeout(() => setCopiedOcrDiagnostics(false), 1800);
+    }
+  };
+
+  const bodyContent = (
+    <div className="space-y-3.5">
+      {/* Top Mode Switcher */}
+      <div className="grid grid-cols-5 gap-1 p-1 bg-slate-100 rounded-md">
+        <button
+          type="button"
+          onClick={() => onTabChange('proximity')}
+          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+            activeTab === 'proximity'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">Snapping</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onTabChange('groups')}
+          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+            activeTab === 'groups'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <FolderKanban className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate tabular-nums">
+            Page Groups ({importedPageGroups.length})
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onTabChange('inspector')}
+          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+            activeTab === 'inspector'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <Bug className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">Inspector (P{inspectPageNumber})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onTabChange('ocr')}
+          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+            activeTab === 'ocr'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <ScanText className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">OCR (P{currentPage})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onTabChange('general')}
+          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+            activeTab === 'general'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <Settings className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">General</span>
+        </button>
+      </div>
+
+      {activeTab === 'general' ? (
+        <div className="space-y-3.5">
+          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
+            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={generalSettings.showExportButton}
+                onChange={(e) =>
+                  onChangeGeneralSettings?.({
+                    ...generalSettings,
+                    showExportButton: e.target.checked,
+                  })
+                }
+                className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900">
+                  Show Export PDF button in top bar
+                </div>
+                <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                  Hides the right-side Export PDF button when you prefer using Save and Save As in
+                  the top-left bar.
+                </div>
+              </div>
+            </label>
+
+            <div className="border-t border-slate-200/80 pt-3">
+              <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={generalSettings.showTagInput}
+                  onChange={(e) =>
+                    onChangeGeneralSettings?.({
+                      ...generalSettings,
+                      showTagInput: e.target.checked,
+                    })
+                  }
+                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900">
+                    Show Quick Tag input in Home ribbon
+                  </div>
+                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                    Places the Quick Tag box below Signatures and Stamps. Turn off to hide it and
+                    give Signatures and Stamps taller stacked buttons.
+                  </div>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
+            <div className="text-xs font-semibold text-slate-900">Default Output Filenames</div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="hez-general-saveas-template"
+                  className="text-xs font-medium text-slate-700"
+                >
+                  Save As Filename Template
+                </label>
+                <span
+                  title="Resolved filename preview"
+                  className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-mono text-slate-700 truncate max-w-[240px]"
+                >
+                  {resolveOutputPdfFilename(
+                    generalSettings.saveAsFilenameTemplate,
+                    sampleFileName || 'Document.pdf',
+                    '{name}'
+                  )}
+                </span>
+              </div>
+              <input
+                id="hez-general-saveas-template"
+                type="text"
+                value={generalSettings.saveAsFilenameTemplate}
+                onChange={(e) =>
+                  onChangeGeneralSettings?.({
+                    ...generalSettings,
+                    saveAsFilenameTemplate: e.target.value,
+                  })
+                }
+                placeholder="{name}"
+                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="hez-general-export-template"
+                  className="text-xs font-medium text-slate-700"
+                >
+                  Export PDF Filename Template
+                </label>
+                <span
+                  title="Resolved filename preview"
+                  className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-mono text-slate-700 truncate max-w-[240px]"
+                >
+                  {resolveOutputPdfFilename(
+                    generalSettings.exportFilenameTemplate,
+                    sampleFileName || 'Document.pdf',
+                    '{name}_edited'
+                  )}
+                </span>
+              </div>
+              <input
+                id="hez-general-export-template"
+                type="text"
+                value={generalSettings.exportFilenameTemplate}
+                onChange={(e) =>
+                  onChangeGeneralSettings?.({
+                    ...generalSettings,
+                    exportFilenameTemplate: e.target.value,
+                  })
+                }
+                placeholder="{name}_edited"
+                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <p className="text-[11px] text-slate-500 leading-snug">
+              Use <span className="font-mono text-slate-700">{'{name}'}</span> for the original file
+              name and <span className="font-mono text-slate-700">{'{date}'}</span> for today&apos;s
+              date (<span className="font-mono text-slate-700">.pdf</span> is added automatically).
+            </p>
+          </div>
+
+          <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => onResetGeneralSettings?.()}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reset Defaults</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      ) : activeTab === 'groups' ? (
+        <div className="space-y-3">
+          <div className="flex items-start justify-between gap-3 p-2.5 rounded-md bg-slate-50 border border-slate-200 text-xs text-slate-700">
+            <div className="flex items-start gap-2 min-w-0">
+              <FolderKanban className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+              <p className="leading-snug">
+                Every file opened or inserted via Insertion Mode is tracked as a page group so you
+                can inspect page ranges, pin batches against deletion, rotate, extract, or remove
+                them cleanly.
+              </p>
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
+              {numPages} {numPages === 1 ? 'pg' : 'pgs'}
+            </div>
+          </div>
+
+          {importedPageGroups.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-md bg-slate-50/60">
+              Open a PDF document to inspect and manage its imported page groups.
+            </div>
+          ) : (
+            <div className="max-h-72 overflow-y-auto space-y-2 pr-0.5">
+              {importedPageGroups.map((group) => {
+                const rangeLabel = formatPageGroupRanges(group.pageNumbers);
+                const isSplit =
+                  group.pageNumbers.length > 0 &&
+                  group.endPage - group.startPage + 1 !== group.pageNumbers.length;
+                const canDelete =
+                  !group.isPinned && numPages - group.pageCount >= 1 && group.pageCount > 0;
+                const deleteTitle = group.isPinned
+                  ? 'Unpin this group before deleting'
+                  : numPages - group.pageCount < 1
+                  ? 'Cannot delete the only remaining pages in the document'
+                  : `Delete ${group.pageCount} page(s) in "${group.fileName}"`;
+
+                return (
+                  <div
+                    key={group.id}
+                    className={`p-2.5 rounded-md border transition-colors ${
+                      group.isPinned
+                        ? 'border-amber-300 bg-amber-50/40'
+                        : 'border-slate-200 bg-white'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <span
+                            className="text-xs font-semibold text-slate-900 truncate"
+                            title={group.fileName}
+                          >
+                            {group.fileName}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
+                          <span>
+                            {group.isBaseDocument ? 'Base Document' : 'Inserted Batch'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono text-slate-700">
+                            pp. {rangeLabel} ({group.pageCount}{' '}
+                            {group.pageCount === 1 ? 'pg' : 'pgs'})
+                          </span>
+                          {isSplit && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-blue-700 font-medium">Split range</span>
+                            </>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {new Date(group.insertedAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onJumpToPage?.(group.startPage)}
+                          title={`Jump to Page ${group.startPage}`}
+                          className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors tabular-nums"
+                        >
+                          p. {group.startPage}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onTogglePinPageGroup?.(group.id)}
+                          title={group.isPinned ? 'Unpin group' : 'Pin group to protect from deletion'}
+                          className={`p-1.5 rounded border transition-colors ${
+                            group.isPinned
+                              ? 'border-amber-300 bg-amber-100 text-amber-800 hover:bg-amber-200'
+                              : 'border-slate-200 bg-white text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                          }`}
+                        >
+                          {group.isPinned ? (
+                            <PinOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <Pin className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRotatePageGroup?.(group.id, 90)}
+                          title={`Rotate all ${group.pageCount} page(s) 90° clockwise`}
+                          className="p-1.5 rounded border border-slate-200 bg-white text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition-colors"
+                        >
+                          <RotateCw className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onExtractPageGroup?.(group.id)}
+                          title={`Extract group into a new document tab`}
+                          className="p-1.5 rounded border border-slate-200 bg-white text-slate-600 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canDelete}
+                          onClick={() => onDeletePageGroup?.(group.id)}
+                          title={deleteTitle}
+                          className="p-1.5 rounded border border-slate-200 bg-white text-red-600 hover:bg-red-50 disabled:opacity-35 disabled:hover:bg-white transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      ) : activeTab === 'proximity' ? (
+        <>
+          <div className="flex items-start gap-2.5 p-2.5 rounded-md bg-cyan-50/70 border border-cyan-200/80 text-xs text-cyan-950">
+            <SlidersHorizontal className="w-4 h-4 text-cyan-700 shrink-0 mt-0.5" />
+            <p className="leading-snug">
+              Pixel (<span className="font-mono">px</span>) thresholds scale automatically with zoom;
+              point (<span className="font-mono">pt</span>) values are fixed in PDF document space (72 pt = 1 in). Changes save automatically.
+            </p>
+          </div>
+
+          <div className="space-y-2.5">
+            {fields.map((f) => (
+              <div
+                key={f.key}
+                className="flex items-center justify-between gap-4 p-2.5 rounded-md border border-slate-200 bg-slate-50/60"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900">{f.label}</div>
+                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">{f.description}</div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <input
+                    type="number"
+                    min={f.min}
+                    max={f.max}
+                    step={f.step}
+                    aria-label={f.label}
+                    value={proximity[f.key]}
+                    onChange={(e) => handleFieldChange(f.key, e.target.value, f.min, f.max)}
+                    className="w-20 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+                  />
+                  <span className="text-[11px] font-mono text-slate-500 w-5">{f.unit}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={onResetDefaults}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>
+                Reset Defaults ({DEFAULT_SNAP_PROXIMITY.textLineRadiusPx}px /{' '}
+                {DEFAULT_SNAP_PROXIMITY.textEdgeRadiusPx}px)
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+            >
+              Done
+            </button>
+          </div>
+        </>
+      ) : activeTab === 'inspector' ? (
+        <div className="space-y-2.5">
+          {/* Interactive Hint / Selected Highlight Banner */}
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-cyan-50/80 border border-cyan-200 text-[11px] text-cyan-950">
+            <div className="flex items-center gap-2 min-w-0">
+              <Crosshair className="w-3.5 h-3.5 text-cyan-700 shrink-0" />
+              {activeDebugHighlight ? (
+                <span className="truncate font-mono tabular-nums">
+                  <strong className="font-sans text-cyan-900">
+                    P{activeDebugHighlight.pageNumber} #{activeDebugHighlight.index}
+                  </strong>{' '}
+                  [{activeDebugHighlight.xMinPt.toFixed(1)}, {activeDebugHighlight.yMinPt.toFixed(1)},{' '}
+                  {activeDebugHighlight.xMaxPt.toFixed(1)}, {activeDebugHighlight.yMaxPt.toFixed(1)}]
+                </span>
+              ) : (
+                <span className="truncate">
+                  Click any row to highlight on canvas, or click any element directly on the PDF page.
+                </span>
+              )}
+            </div>
+            {activeDebugHighlight && (
+              <button
+                type="button"
+                onClick={() => onSelectDebugHighlight(null)}
+                className="px-1.5 py-0.5 text-[10px] font-semibold text-cyan-800 hover:bg-cyan-100 rounded shrink-0"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          {/* Inspector Summary Metrics */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-md bg-slate-50 border border-slate-200 text-[11px]">
+            <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums text-slate-700">
+              <span>
+                Page:{' '}
+                <strong className="text-slate-900">
+                  {snapshot
+                    ? `${snapshot.pageWidthPt.toFixed(0)} × ${snapshot.pageHeightPt.toFixed(0)} pt`
+                    : '—'}
+                </strong>
+              </span>
+              <span>
+                Prose: <strong className="text-blue-700">{debugCounts.prose}</strong>
+              </span>
+              <span>
+                Line-Equiv: <strong className="text-amber-700">{debugCounts.lineEquiv}</strong>
+              </span>
+              <span>
+                Horz: <strong className="text-cyan-700">{debugCounts.horz}</strong>
+              </span>
+              <span>
+                Vert: <strong className="text-cyan-700">{debugCounts.vert}</strong>
+              </span>
+              <span>
+                Raster: <strong className="text-emerald-700">{debugCounts.raster}</strong>
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              {onToggleRasterLineDebugOverlay && (
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={showRasterLineDebugOverlay}
+                    onChange={onToggleRasterLineDebugOverlay}
+                    className="accent-emerald-600"
+                  />
+                  <span>Overlay raster lines ({pageRasterLines.length})</span>
+                </label>
+              )}
+              <button
+                type="button"
+                onClick={loadDebugSnapshot}
+                disabled={loadingDebug || !pdfDoc}
+                className="flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 disabled:opacity-40"
+              >
+                <RefreshCw className={`w-3 h-3 ${loadingDebug ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Filter & Search Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex flex-wrap items-center rounded-md border border-slate-200 bg-slate-100 p-0.5 text-[11px]">
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'prose', label: `Prose (${debugCounts.prose})` },
+                  { id: 'line-equivalent', label: `Line-Equiv (${debugCounts.lineEquiv})` },
+                  { id: 'horz-lines', label: `Horz Lines (${debugCounts.horz})` },
+                  { id: 'vert-lines', label: `Vert Lines (${debugCounts.vert})` },
+                  { id: 'raster-line', label: `Raster (${debugCounts.raster})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setDebugFilter(tab.id)}
+                  className={`px-2 py-1 rounded font-medium whitespace-nowrap transition-colors ${
+                    debugFilter === tab.id
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative flex-1 min-w-[160px] max-w-[220px]">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={debugSearch}
+                onChange={(e) => setDebugSearch(e.target.value)}
+                placeholder="Filter text, font, or pt..."
+                className="w-full pl-8 pr-2.5 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+              />
+            </div>
+          </div>
+
+          {/* Parsed Elements List */}
+          {!pdfDoc ? (
+            <div className="py-10 text-center text-xs text-slate-500 border border-slate-200 rounded-md bg-slate-50/50">
+              Load a PDF document to inspect raw text and vector elements.
+            </div>
+          ) : loadingDebug ? (
+            <div className="py-10 text-center text-xs text-slate-500 border border-slate-200 rounded-md bg-slate-50/50">
+              Extracting page {inspectPageNumber} text items & path operators...
+            </div>
+          ) : (
+            <div className="max-h-[340px] overflow-auto border border-slate-200 rounded-md divide-y divide-slate-200 bg-white">
+              {filteredTextItems.length > 0 && (
+                <div>
+                  <div
+                    style={{ zIndex: OVERLAY_TIER_Z.LOCAL_STICKY }}
+                    className="sticky top-0 px-3 py-1.5 bg-slate-100 border-b border-slate-200 text-[10px] font-semibold uppercase tracking-wide text-slate-600 flex items-center justify-between"
+                  >
+                    <span>Segmented Text Items ({filteredTextItems.length})</span>
+                    <span className="font-mono">PDF pt (top-left origin)</span>
+                  </div>
+                  <table className="w-full text-left border-collapse text-[11px]">
+                    <thead className="bg-slate-50 text-[10px] text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th className="py-1.5 px-2 font-medium w-9">#</th>
+                        <th className="py-1.5 px-1.5 font-medium w-22">Class</th>
+                        <th className="py-1.5 px-1.5 font-medium">Text</th>
+                        <th className="py-1.5 px-1.5 font-medium">BBox [x1, y1, x2, y2]</th>
+                        <th className="py-1.5 px-1.5 font-medium text-right w-14">Base Y</th>
+                        <th className="py-1.5 px-2 font-medium text-right w-14">Size</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredTextItems.map((item) => {
+                        const isSelected =
+                          activeDebugHighlight?.kind === 'text' &&
+                          activeDebugHighlight.pageNumber === snapshot?.pageNumber &&
+                          activeDebugHighlight.index === item.index;
+                        return (
+                          <tr
+                            key={`ti-${item.index}`}
+                            ref={(el) => {
+                              rowRefs.current[`text-${item.index}`] = el;
+                            }}
+                            onClick={() => {
+                              if (!snapshot) return;
+                              onSelectDebugHighlight({
+                                pageNumber: snapshot.pageNumber,
+                                kind: 'text',
+                                index: item.index,
+                                xMinPt: item.xMinPt,
+                                yMinPt: item.yMinPt,
+                                xMaxPt: item.xMaxPt,
+                                yMaxPt: item.yMaxPt,
+                                label: `#${item.index} ${
+                                  item.classification === 'line-equivalent' ? 'Line-Equiv' : 'Prose'
+                                }: ${item.str}`,
+                                classification: item.classification,
+                              });
+                            }}
+                            className={`cursor-pointer transition-colors ${
+                              isSelected
+                                ? 'bg-cyan-100/80 ring-1 ring-inset ring-cyan-500'
+                                : 'hover:bg-slate-50/90'
+                            }`}
+                          >
+                            <td className="py-1.5 px-2 font-mono tabular-nums text-slate-400">
+                              {item.index}
+                            </td>
+                            <td className="py-1.5 px-1.5">
+                              <span
+                                className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                  item.classification === 'line-equivalent'
+                                    ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                    : 'bg-blue-50 text-blue-700 border border-blue-200/80'
+                                }`}
+                              >
+                                {item.classification === 'line-equivalent' ? 'Line-Equiv' : 'Prose'}
+                              </span>
+                            </td>
+                            <td
+                              className="py-1.5 px-1.5 font-mono text-slate-900 max-w-[155px] truncate"
+                              title={item.str}
+                            >
+                              {JSON.stringify(item.str)}
+                            </td>
+                            <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                              [{item.xMinPt.toFixed(1)}, {item.yMinPt.toFixed(1)},{' '}
+                              {item.xMaxPt.toFixed(1)}, {item.yMaxPt.toFixed(1)}]
+                            </td>
+                            <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 text-right">
+                              {item.baselineYPt.toFixed(1)}
+                            </td>
+                            <td className="py-1.5 px-2 font-mono tabular-nums text-slate-700 text-right">
+                              {item.fontSizePt.toFixed(1)}pt
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {filteredVectorLines.length > 0 && (
+                <div>
+                  <div
+                    style={{ zIndex: OVERLAY_TIER_Z.LOCAL_STICKY }}
+                    className="sticky top-0 px-3 py-1.5 bg-slate-100 border-b border-slate-200 text-[10px] font-semibold uppercase tracking-wide text-slate-600 flex items-center justify-between"
+                  >
+                    <span>
+                      {debugFilter === 'horz-lines'
+                        ? `Horizontal Lines (${filteredVectorLines.length})`
+                        : debugFilter === 'vert-lines'
+                        ? `Vertical Lines (${filteredVectorLines.length})`
+                        : `Extracted Line & Grid Targets (${filteredVectorLines.length})`}
+                    </span>
+                    <span className="font-mono">
+                      {debugFilter === 'horz-lines'
+                        ? 'Sorted Top → Bottom (pt)'
+                        : debugFilter === 'vert-lines'
+                        ? 'Sorted Left → Right (pt)'
+                        : 'Snapping Engine Routes'}
+                    </span>
+                  </div>
+                  {debugFilter === 'horz-lines' || debugFilter === 'vert-lines' ? (
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead className="bg-slate-50 text-[10px] text-slate-500 border-b border-slate-200">
+                        <tr>
+                          <th className="py-1.5 px-2 font-medium w-9">#</th>
+                          <th className="py-1.5 px-1.5 font-medium">
+                            {debugFilter === 'horz-lines' ? 'Y-Pos' : 'X-Pos'}
+                          </th>
+                          <th className="py-1.5 px-1.5 font-medium">
+                            {debugFilter === 'horz-lines' ? 'X-Start' : 'Y-Start'}
+                          </th>
+                          <th className="py-1.5 px-1.5 font-medium">
+                            {debugFilter === 'horz-lines' ? 'X-End' : 'Y-End'}
+                          </th>
+                          <th className="py-1.5 px-1.5 font-medium text-right">Length</th>
+                          <th className="py-1.5 px-1.5 font-medium text-right">Thickness</th>
+                          <th className="py-1.5 px-2 font-medium w-24">Origin</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredVectorLines.map((vl) => {
+                          const isSelected =
+                            activeDebugHighlight?.kind === 'line' &&
+                            activeDebugHighlight.pageNumber === snapshot?.pageNumber &&
+                            activeDebugHighlight.index === vl.index;
+                          const thicknessLabel =
+                            typeof vl.thicknessPt === 'number' && Number.isFinite(vl.thicknessPt)
+                              ? `${vl.thicknessPt.toFixed(2)} pt`
+                              : '—';
+                          return (
+                            <tr
+                              key={`vl-${vl.index}`}
+                              ref={(el) => {
+                                rowRefs.current[`line-${vl.index}`] = el;
+                              }}
+                              onClick={() => {
+                                if (!snapshot) return;
+                                onSelectDebugHighlight({
+                                  pageNumber: snapshot.pageNumber,
+                                  kind: 'line',
+                                  index: vl.index,
+                                  xMinPt: vl.orientation === 'h' ? vl.startPt : vl.posPt,
+                                  yMinPt: vl.orientation === 'h' ? vl.posPt : vl.startPt,
+                                  xMaxPt: vl.orientation === 'h' ? vl.endPt : vl.posPt,
+                                  yMaxPt: vl.orientation === 'h' ? vl.posPt : vl.endPt,
+                                  label: `#${vl.index} ${vl.orientation.toUpperCase()} (${vl.origin}) @ ${vl.posPt.toFixed(1)}pt`,
+                                  classification: vl.origin,
+                                });
+                              }}
+                              className={`cursor-pointer transition-colors ${
+                                isSelected
+                                  ? 'bg-cyan-100/80 ring-1 ring-inset ring-cyan-500'
+                                  : 'hover:bg-slate-50/90'
+                              }`}
+                            >
+                              <td className="py-1.5 px-2 font-mono tabular-nums text-slate-400">
+                                {vl.index}
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-800 font-medium whitespace-nowrap">
+                                {vl.posPt.toFixed(1)} pt
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                                {vl.startPt.toFixed(1)} pt
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                                {vl.endPt.toFixed(1)} pt
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-700 text-right whitespace-nowrap">
+                                {vl.lengthPt.toFixed(1)} pt
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 text-right whitespace-nowrap">
+                                {thicknessLabel}
+                              </td>
+                              <td className="py-1.5 px-2 whitespace-nowrap">
+                                <span
+                                  className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                    vl.origin === 'line-equiv-text'
+                                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                      : vl.origin === 'text-grid'
+                                      ? 'bg-purple-50 text-purple-700 border border-purple-200'
+                                      : vl.origin === 'raster-line'
+                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                      : 'bg-cyan-50 text-cyan-800 border border-cyan-200'
+                                  }`}
+                                >
+                                  {vl.origin === 'line-equiv-text'
+                                    ? 'Line-Equiv'
+                                    : vl.origin === 'text-grid'
+                                    ? 'Text Grid'
+                                    : vl.origin === 'raster-line'
+                                    ? 'Raster Line'
+                                    : 'PDF Vector'}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  ) : (
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead className="bg-slate-50 text-[10px] text-slate-500 border-b border-slate-200">
+                        <tr>
+                          <th className="py-1.5 px-2 font-medium w-9">#</th>
+                          <th className="py-1.5 px-1.5 font-medium w-12">Axis</th>
+                          <th className="py-1.5 px-1.5 font-medium w-24">Origin</th>
+                          <th className="py-1.5 px-1.5 font-medium">Axis Pos</th>
+                          <th className="py-1.5 px-1.5 font-medium">Span (start → end)</th>
+                          <th className="py-1.5 px-2 font-medium text-right w-18">Length</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredVectorLines.map((vl) => {
+                          const isSelected =
+                            activeDebugHighlight?.kind === 'line' &&
+                            activeDebugHighlight.pageNumber === snapshot?.pageNumber &&
+                            activeDebugHighlight.index === vl.index;
+                          return (
+                            <tr
+                              key={`vl-${vl.index}`}
+                              ref={(el) => {
+                                rowRefs.current[`line-${vl.index}`] = el;
+                              }}
+                              onClick={() => {
+                                if (!snapshot) return;
+                                onSelectDebugHighlight({
+                                  pageNumber: snapshot.pageNumber,
+                                  kind: 'line',
+                                  index: vl.index,
+                                  xMinPt: vl.orientation === 'h' ? vl.startPt : vl.posPt,
+                                  yMinPt: vl.orientation === 'h' ? vl.posPt : vl.startPt,
+                                  xMaxPt: vl.orientation === 'h' ? vl.endPt : vl.posPt,
+                                  yMaxPt: vl.orientation === 'h' ? vl.posPt : vl.endPt,
+                                  label: `#${vl.index} ${vl.orientation.toUpperCase()} (${vl.origin}) @ ${vl.posPt.toFixed(1)}pt`,
+                                  classification: vl.origin,
+                                });
+                              }}
+                              className={`cursor-pointer transition-colors ${
+                                isSelected
+                                  ? 'bg-cyan-100/80 ring-1 ring-inset ring-cyan-500'
+                                  : 'hover:bg-slate-50/90'
+                              }`}
+                            >
+                              <td className="py-1.5 px-2 font-mono tabular-nums text-slate-400">
+                                {vl.index}
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono font-semibold text-slate-800 uppercase">
+                                {vl.orientation === 'h' ? 'H' : 'V'}
+                              </td>
+                              <td className="py-1.5 px-1.5">
+                                <span
+                                  className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                    vl.origin === 'line-equiv-text'
+                                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                      : vl.origin === 'text-grid'
+                                      ? 'bg-purple-50 text-purple-700 border border-purple-200'
+                                      : vl.origin === 'raster-line'
+                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                      : 'bg-cyan-50 text-cyan-800 border border-cyan-200'
+                                  }`}
+                                >
+                                  {vl.origin === 'line-equiv-text'
+                                    ? 'Line-Equiv'
+                                    : vl.origin === 'text-grid'
+                                    ? 'Text Grid'
+                                    : vl.origin === 'raster-line'
+                                    ? 'Raster Line'
+                                    : 'PDF Vector'}
+                                </span>
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-700">
+                                {vl.orientation === 'h' ? 'y=' : 'x='}
+                                {vl.posPt.toFixed(1)} pt
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600">
+                                {vl.startPt.toFixed(1)} → {vl.endPt.toFixed(1)} pt
+                              </td>
+                              <td className="py-1.5 px-2 font-mono tabular-nums text-slate-700 text-right">
+                                {vl.lengthPt.toFixed(1)} pt
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              )}
+
+              {filteredTextItems.length === 0 && filteredVectorLines.length === 0 && (
+                <div className="py-10 text-center text-xs text-slate-500">
+                  No matching text items or line targets found on Page {inspectPageNumber}.
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              disabled={!snapshot}
+              onClick={() => {
+                if (!snapshot) return;
+                navigator.clipboard?.writeText(JSON.stringify(snapshot, null, 2)).catch(() => {});
+                setCopiedJson(true);
+                setTimeout(() => setCopiedJson(false), 1800);
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md disabled:opacity-40"
+            >
+              {copiedJson ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copiedJson ? 'Copied JSON' : 'Copy Snapshot JSON'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {/* Page OCR Status & Quick Mode Test Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-md bg-slate-50 border border-slate-200 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2 text-slate-700">
+              <span className="font-semibold text-slate-900">Page {currentPage}</span>
+              <span className="font-mono">
+                {ocrPageMeta[currentPage]?.ocrCompleted
+                  ? `Completed (${ocrPageMeta[currentPage]?.ocrSpeedMode ?? 'unknown'})`
+                  : 'Not OCR-indexed in metadata'}
+              </span>
+              {activeOcrJob && (
+                <span className="inline-flex items-center gap-1 text-blue-700 font-medium">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <span>
+                    Running ({activeOcrJob.completedCount}/{activeOcrJob.totalCount})
+                  </span>
+                </span>
+              )}
+            </div>
+            {onRunPageOcr && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={!pdfDoc || Boolean(activeOcrJob)}
+                  onClick={() => onRunPageOcr('fast')}
+                  className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 disabled:opacity-40 whitespace-nowrap"
+                >
+                  Run Fast (120 DPI)
+                </button>
+                <button
+                  type="button"
+                  disabled={!pdfDoc || Boolean(activeOcrJob)}
+                  onClick={() => onRunPageOcr('accurate')}
+                  className="px-2 py-0.5 rounded border border-blue-300 bg-blue-50 hover:bg-blue-100 text-[11px] font-medium text-blue-800 disabled:opacity-40 whitespace-nowrap"
+                >
+                  Run Accurate (240 DPI)
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="max-h-[410px] overflow-auto space-y-2.5 pr-0.5">
+            {/* Word-Spacing Threshold & Tuning */}
+            <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
+              <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                <span>Word-Spacing Threshold &amp; Tuning</span>
+                <span className="font-mono normal-case text-slate-700">
+                  blocksWithSpaces: <strong>{pageOcrConfidenceStats.withSpaces}</strong> /{' '}
+                  {pageOcrBlocks.length}
+                </span>
+              </div>
+              <div className="p-2.5 space-y-2 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 flex-1 min-w-[230px]">
+                    <span className="text-slate-700 font-medium shrink-0">
+                      Gap Multiplier
+                    </span>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={1.8}
+                      step={0.05}
+                      aria-label="OCR Space Gap Threshold Multiplier"
+                      value={ocrSpaceGapMultiplier}
+                      onChange={(e) =>
+                        onChangeOcrSpaceGapMultiplier?.(parseFloat(e.target.value))
+                      }
+                      className="flex-1 accent-blue-600 cursor-pointer"
+                    />
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={1.8}
+                      step={0.05}
+                      aria-label="OCR Space Gap Threshold Multiplier Value"
+                      value={ocrSpaceGapMultiplier}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        if (!Number.isNaN(v)) {
+                          onChangeOcrSpaceGapMultiplier?.(v);
+                        }
+                      }}
+                      className="w-16 px-1.5 py-0.5 text-[11px] font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+                    />
+                    <span className="font-mono text-[10px] text-slate-500">×</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onChangeOcrSpaceGapMultiplier?.(0.75)}
+                    disabled={Math.abs(ocrSpaceGapMultiplier - 0.75) < 0.001}
+                    className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[10px] font-medium text-slate-700 disabled:opacity-40"
+                  >
+                    Reset (0.75×)
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-4 gap-1.5 font-mono text-[10px]">
+                  <div className="px-2 py-1 rounded bg-slate-50 border border-slate-200">
+                    <div className="font-sans text-[9px] text-slate-500">Active Ratio</div>
+                    <div className="font-semibold text-slate-900">
+                      {(
+                        (effectiveOcrDiag?.spaceBaseRatioThreshold ?? 0.45) *
+                        ocrSpaceGapMultiplier
+                      ).toFixed(3)}{' '}
+                      <span className="font-normal text-slate-500">
+                        (base {(effectiveOcrDiag?.spaceBaseRatioThreshold ?? 0.45).toFixed(2)})
+                      </span>
+                    </div>
+                  </div>
+                  <div className="px-2 py-1 rounded bg-slate-50 border border-slate-200">
+                    <div className="font-sans text-[9px] text-slate-500">Est CharW / GlyphH</div>
+                    <div className="font-semibold text-slate-900">
+                      {effectiveOcrDiag?.spaceEstimatedCharWidthPx != null
+                        ? `${effectiveOcrDiag.spaceEstimatedCharWidthPx}px`
+                        : '—'}{' '}
+                      /{' '}
+                      {effectiveOcrDiag?.spaceAvgGlyphHeightPx != null
+                        ? `${effectiveOcrDiag.spaceAvgGlyphHeightPx}px`
+                        : '—'}
+                    </div>
+                  </div>
+                  <div className="px-2 py-1 rounded bg-slate-50 border border-slate-200">
+                    <div className="font-sans text-[9px] text-slate-500">Over-Splits Merged</div>
+                    <div className="font-semibold text-slate-900">
+                      {effectiveOcrDiag?.spaceOverSplitMergedCount ?? '—'}
+                    </div>
+                  </div>
+                  <div className="px-2 py-1 rounded bg-slate-50 border border-slate-200">
+                    <div className="font-sans text-[9px] text-slate-500">Last Run w/ Spaces</div>
+                    <div className="font-semibold text-slate-900">
+                      {effectiveOcrDiag
+                        ? `${effectiveOcrDiag.blocksWithSpacesCount}/${effectiveOcrDiag.recognizedBlockCount}`
+                        : '—'}
+                    </div>
+                  </div>
+                </div>
+
+                <p className="text-[10px] text-slate-500 leading-snug">
+                  Lower multiplier inserts spaces on tighter gaps; higher prevents loose-kerning splits.
+                  Threshold scales by <span className="font-mono">0.55×glyphH + 0.45×estCharW</span> and
+                  re-decodes cached page crops live (or click Run Fast / Run Accurate).
+                </p>
+              </div>
+            </div>
+
+            {/* 1. Speed Mode & Render Metrics */}
+            <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
+              <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                <span>1. Speed Mode & Render Metrics</span>
+                <span className="font-mono normal-case text-slate-500">
+                  {ocrPageDiagnostics
+                    ? `Page ${ocrPageDiagnostics.pageNumber} last run`
+                    : lastOcrDiagnostics
+                    ? `Showing last run (Page ${lastOcrDiagnostics.pageNumber})`
+                    : 'No OCR run in this session yet'}
+                </span>
+              </div>
+              {effectiveOcrDiag ? (
+                <div className="p-2.5 space-y-2 text-[11px]">
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="p-2 rounded bg-slate-50 border border-slate-200">
+                      <div className="text-[10px] text-slate-500">Requested Mode</div>
+                      <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                        {effectiveOcrDiag.requestedMode === 'fast' ? 'fast' : 'accurate'}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                        key: {effectiveOcrDiag.requestedMode} · cache:{' '}
+                        {effectiveOcrDiag.cacheHit ? 'hit' : 'fresh'}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-slate-50 border border-slate-200">
+                      <div className="text-[10px] text-slate-500">Effective Render DPI</div>
+                      <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                        {effectiveOcrDiag.effectiveDpi} DPI{' '}
+                        <span className="font-normal text-slate-500">
+                          (target {effectiveOcrDiag.targetDpi})
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                        scale {effectiveOcrDiag.renderScale}× · cap {effectiveOcrDiag.maxDimPxCap}px
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-slate-50 border border-slate-200">
+                      <div className="text-[10px] text-slate-500">Rendered Page Pixels</div>
+                      <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                        {effectiveOcrDiag.renderedWidthPx} × {effectiveOcrDiag.renderedHeightPx} px
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                        {effectiveOcrDiag.pageWidthPt.toFixed(0)} ×{' '}
+                        {effectiveOcrDiag.pageHeightPt.toFixed(0)} pt
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 font-mono text-[10px]">
+                    <div className="p-2 rounded bg-slate-50 border border-slate-200 space-y-0.5">
+                      <div className="font-sans text-[10px] font-semibold text-slate-600">
+                        DBNet Detection Tensor & Boxes
+                      </div>
+                      <div className="text-slate-700">
+                        det input: {effectiveOcrDiag.detWidthPx} × {effectiveOcrDiag.detHeightPx} px
+                        (maxSide {effectiveOcrDiag.detMaxSide})
+                      </div>
+                      <div className="text-slate-700">
+                        prob map: {effectiveOcrDiag.detProbMapWidth} ×{' '}
+                        {effectiveOcrDiag.detProbMapHeight} · raw boxes: {effectiveOcrDiag.rawBoxCount}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-slate-50 border border-slate-200 space-y-0.5">
+                      <div className="font-sans text-[10px] font-semibold text-slate-600">
+                        CRNN Recognition Crops & Batches
+                      </div>
+                      <div className="text-slate-700">
+                        targetH: {effectiveOcrDiag.recTargetH}px · maxRecW: {effectiveOcrDiag.recMaxW}px ·
+                        batch: {effectiveOcrDiag.recBatchSize ?? 1} ({effectiveOcrDiag.recBatchCount ?? '—'} runs)
+                      </div>
+                      <div className="text-slate-700">
+                        crops: {effectiveOcrDiag.recMinCropPx ?? '—'} →{' '}
+                        {effectiveOcrDiag.recMaxCropPx ?? '—'} · recW:{' '}
+                        {effectiveOcrDiag.recMinTensorW ?? '—'}–{effectiveOcrDiag.recMaxTensorW ?? '—'}{' '}
+                        (avg {effectiveOcrDiag.recAvgTensorW ?? '—'})
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-slate-50 border border-slate-200 font-mono text-[11px] tabular-nums text-slate-700">
+                    <span>
+                      Raster: <strong className="text-slate-900">{effectiveOcrDiag.rasterMs}ms</strong>
+                    </span>
+                    <span>
+                      Models:{' '}
+                      <strong className="text-slate-900">{effectiveOcrDiag.modelLoadMs}ms</strong>
+                    </span>
+                    <span>
+                      Det: <strong className="text-blue-700">{effectiveOcrDiag.detMs}ms</strong>
+                    </span>
+                    <span>
+                      Rec: <strong className="text-cyan-700">{effectiveOcrDiag.recMs}ms</strong>
+                    </span>
+                    <span>
+                      Worker:{' '}
+                      <strong className="text-slate-900">{effectiveOcrDiag.workerTotalMs}ms</strong>
+                    </span>
+                    <span>
+                      Total: <strong className="text-emerald-700">{effectiveOcrDiag.totalMs}ms</strong>
+                    </span>
+                  </div>
+
+                  {prevOcrPageDiagnostics && ocrPageDiagnostics && (
+                    <div className="px-2.5 py-1 rounded bg-amber-50/70 border border-amber-200 font-mono text-[10px] text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Prev Page {currentPage} run: <strong>{prevOcrPageDiagnostics.requestedMode}</strong>{' '}
+                        ({prevOcrPageDiagnostics.effectiveDpi} DPI,{' '}
+                        {prevOcrPageDiagnostics.renderedWidthPx}×{prevOcrPageDiagnostics.renderedHeightPx}
+                        px, detMax {prevOcrPageDiagnostics.detMaxSide})
+                      </span>
+                      <span>
+                        Det {prevOcrPageDiagnostics.detMs}ms · Rec {prevOcrPageDiagnostics.recMs}ms ·
+                        Total {prevOcrPageDiagnostics.totalMs}ms ·{' '}
+                        {prevOcrPageDiagnostics.recognizedBlockCount} blocks
+                      </span>
+                    </div>
+                  )}
+
+                </div>
+              ) : (
+                <div className="p-3 text-xs text-slate-500">
+                  Run OCR on this page (or click Run Fast / Run Accurate above) to capture DPI,
+                  tensor dimensions, and timing breakdown.
+                </div>
+              )}
+
+              {deskewPageDiagnostics && (
+                <div className="px-2.5 pb-2.5">
+                  <div className="px-2.5 py-1.5 rounded bg-slate-50 border border-slate-200 font-mono text-[10px] text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      Deskew (P{deskewPageDiagnostics.pageNumber}):{' '}
+                      <strong>{deskewPageDiagnostics.outcome}</strong> · detected{' '}
+                      {deskewPageDiagnostics.detectedAngleDeg.toFixed(1)}° · applied{' '}
+                      {deskewPageDiagnostics.appliedAngleDeg.toFixed(1)}° · src{' '}
+                      {deskewPageDiagnostics.source}
+                      {(deskewPageDiagnostics.preLineAngleDeg !== null ||
+                        deskewPageDiagnostics.preTextAngleDeg !== null ||
+                        deskewPageDiagnostics.postLineAngleDeg !== null ||
+                        deskewPageDiagnostics.postTextAngleDeg !== null) && (
+                        <>
+                          {' '}
+                          · pre L{' '}
+                          {deskewPageDiagnostics.preLineAngleDeg !== null
+                            ? `${deskewPageDiagnostics.preLineAngleDeg.toFixed(1)}°`
+                            : '—'}
+                          /T{' '}
+                          {deskewPageDiagnostics.preTextAngleDeg !== null
+                            ? `${deskewPageDiagnostics.preTextAngleDeg.toFixed(1)}°`
+                            : '—'}{' '}
+                          → post L{' '}
+                          {deskewPageDiagnostics.postLineAngleDeg !== null
+                            ? `${deskewPageDiagnostics.postLineAngleDeg.toFixed(1)}°`
+                            : '—'}
+                          /T{' '}
+                          {deskewPageDiagnostics.postTextAngleDeg !== null
+                            ? `${deskewPageDiagnostics.postTextAngleDeg.toFixed(1)}°`
+                            : '—'}
+                        </>
+                      )}
+                      {deskewPageDiagnostics.reverted ? ' · reverted' : ''}
+                    </span>
+                    <span>
+                      render {deskewPageDiagnostics.renderMs}ms · lines{' '}
+                      {deskewPageDiagnostics.lineDetectMs}ms · text{' '}
+                      {deskewPageDiagnostics.textSkewMs}ms · str{' '}
+                      {deskewPageDiagnostics.straightenMs}ms · verify{' '}
+                      {deskewPageDiagnostics.verifyMs}ms · unacc{' '}
+                      {deskewPageDiagnostics.unaccountedMs}ms · total{' '}
+                      {deskewPageDiagnostics.totalMs}ms
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 2. Engine, Backend & Model Status */}
+            <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
+              <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                <span>2. Engine, Backend & Model Status</span>
+                <button
+                  type="button"
+                  onClick={() => void refreshOcrCacheStatus()}
+                  disabled={loadingOcrCache}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[10px] font-medium normal-case text-slate-700"
+                >
+                  <RefreshCw className={`w-2.5 h-2.5 ${loadingOcrCache ? 'animate-spin' : ''}`} />
+                  <span>Check Cache</span>
+                </button>
+              </div>
+              <div className="p-2.5 space-y-2 text-[11px]">
+                <div className="grid grid-cols-2 gap-2 font-mono text-[10px]">
+                  <div className="p-2 rounded bg-slate-50 border border-slate-200 space-y-0.5">
+                    <div>
+                      <span className="text-slate-500">Engine:</span>{' '}
+                      <strong className="text-slate-900">
+                        {effectiveOcrDiag?.engineRuntimeId ?? ocrEngineRuntime}
+                      </strong>{' '}
+                      · provider:{' '}
+                      <strong className="text-slate-900">
+                        {effectiveOcrDiag?.backendProvider ?? 'wasm'}
+                      </strong>
+                    </div>
+                    <div className="text-slate-700">
+                      WASM: threads={effectiveOcrDiag?.wasmNumThreads ?? 1} · simd=
+                      {String(effectiveOcrDiag?.wasmSimd ?? true)} · proxy=
+                      {String(effectiveOcrDiag?.wasmProxy ?? false)}
+                    </div>
+                    <div className="text-slate-500 truncate" title={effectiveOcrDiag?.wasmUrl || ocrModelConfig.wasmBaseUrl}>
+                      path: {effectiveOcrDiag?.wasmUrl || ocrModelConfig.wasmBaseUrl}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-slate-50 border border-slate-200 space-y-0.5">
+                    <div>
+                      <span className="text-slate-500">Asset Version:</span>{' '}
+                      <strong className="text-slate-900">
+                        {effectiveOcrDiag?.assetVersion ?? ocrModelConfig.assetVersion}
+                      </strong>
+                    </div>
+                    <div className="text-slate-700">
+                      Dict entries:{' '}
+                      <strong>{effectiveOcrDiag?.dictLength ?? '—'}</strong> · Rec vocab:{' '}
+                      <strong>{effectiveOcrDiag?.recVocabSize ?? '—'}</strong>
+                    </div>
+                    <div className="text-slate-700">
+                      Trailing space token:{' '}
+                      <strong>
+                        {effectiveOcrDiag?.hasTrailingSpaceToken === null ||
+                        effectiveOcrDiag?.hasTrailingSpaceToken === undefined
+                          ? '—'
+                          : effectiveOcrDiag.hasTrailingSpaceToken
+                          ? `yes (idx ${effectiveOcrDiag.spaceTokenIndex})`
+                          : 'no'}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="border border-slate-200 rounded overflow-hidden">
+                  <table className="w-full text-left border-collapse text-[10px] font-mono">
+                    <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th className="py-1 px-2 font-medium w-12">Asset</th>
+                        <th className="py-1 px-2 font-medium w-28">Source / IDB</th>
+                        <th className="py-1 px-2 font-medium w-18 text-right">Size</th>
+                        <th className="py-1 px-2 font-medium">Configured / Resolved URL</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {mergedModelAssets.map((asset) => {
+                        const displayUrl = asset.resolvedUrl || asset.urls[0] || '—';
+                        return (
+                          <tr key={asset.asset}>
+                            <td className="py-1 px-2 font-semibold text-slate-800 uppercase">
+                              {asset.asset}
+                            </td>
+                            <td className="py-1 px-2 text-slate-700">
+                              {asset.source !== 'unknown'
+                                ? asset.source
+                                : asset.cachedInIndexedDb
+                                ? 'indexeddb-cached'
+                                : 'not-cached'}
+                            </td>
+                            <td className="py-1 px-2 text-right tabular-nums text-slate-700">
+                              {formatByteSize(asset.byteLength)}
+                            </td>
+                            <td className="py-1 px-2 text-slate-600 max-w-[260px] truncate" title={asset.urls.join('\n')}>
+                              {displayUrl}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            {/* 3. Recognized Blocks & Raw Text Inspection */}
+            <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
+              <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                <span>
+                  3. Recognized Blocks & Raw Worker Text (Page {currentPage}: {pageOcrBlocks.length})
+                </span>
+                <span className="font-mono normal-case text-slate-700">
+                  Conf avg:{' '}
+                  {pageOcrConfidenceStats.avg !== null
+                    ? `${(pageOcrConfidenceStats.avg * 100).toFixed(1)}%`
+                    : '—'}{' '}
+                  · min:{' '}
+                  {pageOcrConfidenceStats.min !== null
+                    ? `${(pageOcrConfidenceStats.min * 100).toFixed(1)}%`
+                    : '—'}{' '}
+                  · max:{' '}
+                  {pageOcrConfidenceStats.max !== null
+                    ? `${(pageOcrConfidenceStats.max * 100).toFixed(1)}%`
+                    : '—'}{' '}
+                  · w/spaces: {pageOcrConfidenceStats.withSpaces}
+                </span>
+              </div>
+
+              <div className="p-2.5 space-y-2">
+                {pageParagraphLayoutStats && (
+                  <div className="px-2.5 py-1 rounded bg-slate-50 border border-slate-200 font-mono text-[10px] text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      Paragraph Layout: <strong>{pageParagraphLayoutStats.lineCount}</strong> lines ·{' '}
+                      breaks <strong>{pageParagraphLayoutStats.paragraphBreakCount}</strong> (gap{' '}
+                      {pageParagraphLayoutStats.breaksBySignal.verticalGap} / indent{' '}
+                      {pageParagraphLayoutStats.breaksBySignal.indentOrMarginShift} / struct{' '}
+                      {pageParagraphLayoutStats.breaksBySignal.structuralTransition})
+                    </span>
+                    <span>
+                      suppressedEnds{' '}
+                      <strong className="text-blue-700">
+                        {pageParagraphLayoutStats.suppressedSentenceBreaksCount}
+                      </strong>{' '}
+                      · wraps {pageParagraphLayoutStats.lineWrapJoinCount} · hyphens{' '}
+                      {pageParagraphLayoutStats.hyphenJoinCount}
+                      {pageParagraphLayoutStats.medianLineStepPt !== null
+                        ? ` · step ${pageParagraphLayoutStats.medianLineStepPt}pt`
+                        : ''}
+                    </span>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setOcrRawViewMode('table')}
+                      className={`px-2 py-0.5 rounded font-medium ${
+                        ocrRawViewMode === 'table'
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Raw Blocks ({filteredPageOcrBlocks.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOcrRawViewMode('dump')}
+                      className={`px-2 py-0.5 rounded font-medium ${
+                        ocrRawViewMode === 'dump'
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Raw String Dump
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-1 min-w-[160px] max-w-[260px]">
+                    <div className="relative flex-1">
+                      <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={ocrSearch}
+                        onChange={(e) => setOcrSearch(e.target.value)}
+                        placeholder="Filter raw OCR blocks..."
+                        className="w-full pl-6 pr-2 py-0.5 text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+                    {ocrRawViewMode === 'dump' && rawOcrTextDump && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(rawOcrTextDump).catch(() => {});
+                          setCopiedRawDump(true);
+                          setTimeout(() => setCopiedRawDump(false), 1600);
+                        }}
+                        className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[10px] font-medium text-slate-700 shrink-0"
+                      >
+                        {copiedRawDump ? 'Copied' : 'Copy Text'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {pageOcrBlocks.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded bg-slate-50/60">
+                    No OCR blocks stored on Page {currentPage}.
+                  </div>
+                ) : ocrRawViewMode === 'dump' ? (
+                  <pre className="max-h-48 overflow-auto p-2.5 rounded border border-slate-200 bg-slate-50 font-mono text-[11px] text-slate-800 whitespace-pre-wrap break-words select-text">
+                    {rawOcrTextDump}
+                  </pre>
+                ) : (
+                  <div className="max-h-52 overflow-auto border border-slate-200 rounded">
+                    <table className="w-full text-left border-collapse text-[10px] font-mono">
+                      <thead className="bg-slate-50 text-slate-500 border-b border-slate-200 sticky top-0">
+                        <tr>
+                          <th className="py-1 px-2 font-medium w-8">#</th>
+                          <th className="py-1 px-1.5 font-medium w-10">Line</th>
+                          <th className="py-1 px-1.5 font-medium w-12 text-right">Conf</th>
+                          <th className="py-1 px-1.5 font-medium w-36">Norm [x, y, w, h]</th>
+                          <th className="py-1 px-2 font-medium">Raw Block String (JSON)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredPageOcrBlocks.map((b, idx) => (
+                          <tr key={b.id} className="hover:bg-slate-50">
+                            <td className="py-1 px-2 text-slate-400 tabular-nums">{idx}</td>
+                            <td className="py-1 px-1.5 text-slate-600 tabular-nums">
+                              {b.lineIndex ?? '—'}
+                            </td>
+                            <td className="py-1 px-1.5 text-right text-slate-700 tabular-nums">
+                              {(b.confidence * 100).toFixed(0)}%
+                            </td>
+                            <td className="py-1 px-1.5 text-slate-500 tabular-nums whitespace-nowrap">
+                              [{b.x.toFixed(3)}, {b.y.toFixed(3)}, {b.width.toFixed(3)},{' '}
+                              {b.height.toFixed(3)}]
+                            </td>
+                            <td
+                              className="py-1 px-2 text-slate-900 break-all select-text"
+                              title={b.text}
+                            >
+                              {JSON.stringify(b.text)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleCopyOcrDiagnostics('compact')}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-md"
+              >
+                {copiedOcrDiagnostics ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                <span>{copiedOcrDiagnostics ? 'Copied Compact' : 'Copy Compact'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleCopyOcrDiagnostics('full')}
+                title="Copy full diagnostics including box coordinates and all model URLs"
+                className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 border border-slate-200 bg-slate-50 hover:bg-slate-100 rounded-md"
+              >
+                {copiedOcrFullDiagnostics ? (
+                  <Check className="w-3 h-3 text-emerald-600" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
+                <span>{copiedOcrFullDiagnostics ? 'Copied Full' : 'Copy Full'}</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  // In Debug Inspector / OCR Diagnostics mode, render as a non-blocking draggable floating window so PDF canvas stays visible & clickable
+  if (activeTab === 'inspector' || activeTab === 'ocr') {
+    return (
+      <OverlayPortal id="snap-settings-modal">
+        {({ zIndex, bringToFront }) => (
+          <div
+            data-overlay-floating="true"
+            onPointerDownCapture={bringToFront}
+            style={{ left: panelPos.x, top: panelPos.y, zIndex }}
+            className="fixed w-[660px] max-w-[calc(100vw-2rem)] bg-white rounded-lg border border-slate-300 shadow-2xl overflow-hidden"
+          >
+            <div
+              onPointerDown={handleHeaderPointerDown}
+              onPointerMove={handleHeaderPointerMove}
+              onPointerUp={handleHeaderPointerUp}
+              className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
+            >
+              <div className="flex items-center gap-2">
+                <GripHorizontal className="w-4 h-4 text-slate-400" />
+                <h3 className="text-sm font-semibold text-slate-900">
+                  {activeTab === 'ocr'
+                    ? `OCR Diagnostics — Page ${currentPage}`
+                    : `Debug Inspector — Page ${snapshot?.pageNumber ?? inspectPageNumber}`}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4">{bodyContent}</div>
+          </div>
+        )}
+      </OverlayPortal>
+    );
+  }
+
+  return (
+    <ModalShell
+      overlayId="snap-settings-modal"
+      title="Document & Snapping Settings"
+      onClose={onClose}
+      maxWidth="max-w-xl"
+    >
+      {bodyContent}
+    </ModalShell>
+  );
+};
+
+// =========================================================================
+// 7. LINE CAP LIST CUSTOMIZATION MODAL (Per-Tool Order & Visibility)
+// =========================================================================
+const ModalCapPreviewSvg: React.FC<{ cap: LineCapStyle }> = ({ cap }) => {
+  const tipX = 23;
+  const isReverse = cap.startsWith('reverse-');
+  const lineStart = 2;
+  const lineEnd = cap === 'none' ? 24 : isReverse ? 17 : 20;
+  const dir = 1;
+
+  return (
+    <svg width="26" height="14" viewBox="0 0 26 14" className="shrink-0">
+      <line x1={lineStart} y1="7" x2={lineEnd} y2="7" stroke="currentColor" strokeWidth="1.75" />
+      {cap === 'closed-arrow' && (
+        <polygon points={`${tipX},7 ${tipX - dir * 6},3.5 ${tipX - dir * 6},10.5`} fill="currentColor" />
+      )}
+      {cap === 'open-arrow' && (
+        <polyline
+          points={`${tipX - dir * 5.5},3.5 ${tipX},7 ${tipX - dir * 5.5},10.5`}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinejoin="round"
+        />
+      )}
+      {cap === 'stealth-arrow' && (
+        <polygon
+          points={`${tipX},7 ${tipX - dir * 7},3 ${tipX - dir * 4.5},7 ${tipX - dir * 7},11`}
+          fill="currentColor"
+        />
+      )}
+      {cap === 'reverse-closed-arrow' && (
+        <polygon points={`${tipX - dir * 6},7 ${tipX},3.5 ${tipX},10.5`} fill="currentColor" />
+      )}
+      {cap === 'reverse-open-arrow' && (
+        <polyline
+          points={`${tipX},3.5 ${tipX - dir * 5.5},7 ${tipX},10.5`}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinejoin="round"
+        />
+      )}
+      {cap === 'reverse-stealth-arrow' && (
+        <polygon
+          points={`${tipX - dir * 6.5},7 ${tipX},3 ${tipX - dir * 2.2},7 ${tipX},11`}
+          fill="currentColor"
+        />
+      )}
+      {cap === 'dot' && <circle cx={tipX - dir * 1.5} cy="7" r="2.8" fill="currentColor" />}
+      {cap === 'open-dot' && (
+        <circle cx={tipX - dir * 1.5} cy="7" r="2.5" fill="#FFFFFF" stroke="currentColor" strokeWidth="1.5" />
+      )}
+      {cap === 'square' && (
+        <rect x={tipX - dir * 2 - 2.2} y="4.8" width="4.4" height="4.4" fill="currentColor" />
+      )}
+      {cap === 'diamond' && (
+        <polygon
+          points={`${tipX - dir * 2},3.8 ${tipX - dir * 2 + 3.2},7 ${tipX - dir * 2},10.2 ${
+            tipX - dir * 2 - 3.2
+          },7`}
+          fill="currentColor"
+        />
+      )}
+      {cap === 'tick' && (
+        <line x1={tipX - dir * 1.5} y1="2.5" x2={tipX - dir * 1.5} y2="11.5" stroke="currentColor" strokeWidth="1.8" />
+      )}
+      {cap === 'arch-slash' && (
+        <line
+          x1={tipX - dir * 1.5 - 3.5}
+          y1="11"
+          x2={tipX - dir * 1.5 + 3.5}
+          y2="3"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+        />
+      )}
+      {cap === 'half-stroke' && (
+        <line
+          x1={tipX}
+          y1="7"
+          x2={tipX - dir * 5}
+          y2="2.5"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+        />
+      )}
+    </svg>
+  );
+};
+
+const LINE_CAP_TOOL_TABS: Array<{ id: ToolId; label: string }> = [
+  { id: 'line', label: 'Line' },
+  { id: 'arrow', label: 'Arrow' },
+  { id: 'distance', label: 'Measure' },
+];
+
+export const LineCapListModal: React.FC<{
+  initialTool: ToolId;
+  toolLineCapLists: ToolLineCapListMap;
+  onUpdateToolCapList: (tool: ToolId, config: LineCapListConfig) => void;
+  onClose: () => void;
+}> = ({ initialTool, toolLineCapLists, onUpdateToolCapList, onClose }) => {
+  const [selectedTool, setSelectedTool] = useState<ToolId>(
+    LINE_CAP_TOOL_TABS.some((t) => t.id === initialTool) ? initialTool : 'line'
+  );
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+
+  const config = getLineCapListConfigForTool(toolLineCapLists, selectedTool);
+
+  const moveItem = (fromIdx: number, toIdx: number) => {
+    if (toIdx < 0 || toIdx >= config.order.length || fromIdx === toIdx) return;
+    const nextOrder = [...config.order];
+    const [moved] = nextOrder.splice(fromIdx, 1);
+    nextOrder.splice(toIdx, 0, moved);
+    onUpdateToolCapList(selectedTool, {
+      ...config,
+      order: nextOrder,
+    });
+  };
+
+  const toggleVisible = (cap: LineCapStyle) => {
+    onUpdateToolCapList(selectedTool, {
+      ...config,
+      visible: {
+        ...config.visible,
+        [cap]: !(config.visible[cap] !== false),
+      },
+    });
+  };
+
+  const activeCount = config.order.filter((c) => config.visible[c] !== false).length;
+
+  return (
+    <ModalShell title="Customize Line Caps List" onClose={onClose} maxWidth="max-w-lg">
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-md border border-slate-200">
+            {LINE_CAP_TOOL_TABS.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSelectedTool(tab.id)}
+                className={`px-3 py-1 rounded text-xs font-medium transition-colors ${
+                  selectedTool === tab.id
+                    ? 'bg-white text-blue-700 shadow-sm font-semibold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label} Tool
+              </button>
+            ))}
+          </div>
+          <span className="text-[11px] text-slate-500 font-medium">
+            {activeCount} / {config.order.length} visible
+          </span>
+        </div>
+
+        <p className="text-[11px] text-slate-600">
+          Reorder caps and toggle visibility independently for the{' '}
+          <span className="font-semibold text-slate-800">
+            {LINE_CAP_TOOL_TABS.find((t) => t.id === selectedTool)?.label || selectedTool}
+          </span>{' '}
+          tool. Reverse arrows start hidden by default.
+        </p>
+
+        <div className="max-h-80 overflow-y-auto border border-slate-200 rounded-md divide-y divide-slate-100 bg-white">
+          {config.order.map((cap, idx) => {
+            const meta = LINE_CAP_OPTIONS.find((o) => o.value === cap);
+            const isVisible = config.visible[cap] !== false;
+            return (
+              <div
+                key={cap}
+                draggable
+                onDragStart={() => setDragIdx(idx)}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={() => {
+                  if (dragIdx !== null) moveItem(dragIdx, idx);
+                  setDragIdx(null);
+                }}
+                onDragEnd={() => setDragIdx(null)}
+                className={`flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs transition-colors ${
+                  dragIdx === idx
+                    ? 'bg-blue-50 opacity-70'
+                    : isVisible
+                    ? 'bg-white hover:bg-slate-50'
+                    : 'bg-slate-50/80 text-slate-400'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <span
+                    className="cursor-grab active:cursor-grabbing text-slate-400 hover:text-slate-600 p-0.5"
+                    title="Drag to reorder"
+                  >
+                    <GripHorizontal className="w-3.5 h-3.5" />
+                  </span>
+                  <div className={`flex items-center gap-2 min-w-0 ${isVisible ? 'text-slate-800' : 'text-slate-400'}`}>
+                    <ModalCapPreviewSvg cap={cap} />
+                    <span className="truncate font-medium">{meta?.label || cap}</span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={idx === 0}
+                    onClick={() => moveItem(idx, idx - 1)}
+                    title="Move up"
+                    className="p-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+                  >
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={idx === config.order.length - 1}
+                    onClick={() => moveItem(idx, idx + 1)}
+                    title="Move down"
+                    className="p-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+                  >
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleVisible(cap)}
+                    title={isVisible ? 'Hide in dropdown' : 'Show in dropdown'}
+                    className={`flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium transition-colors min-w-[60px] justify-center ${
+                      isVisible
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-700 hover:bg-emerald-100'
+                        : 'bg-white border-slate-300 text-slate-500 hover:bg-slate-100'
+                    }`}
+                  >
+                    {isVisible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                    <span>{isVisible ? 'On' : 'Off'}</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center justify-between pt-1">
+          <button
+            type="button"
+            onClick={() => onUpdateToolCapList(selectedTool, createDefaultLineCapListConfig())}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-300 rounded-md hover:bg-slate-50"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Reset Tool Defaults</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+// =========================================================================
+// 8. TYPEWRITER SAVED TEXT LIST MODAL (+ DATE CONFIG & IMPORT/EXPORT MODALS)
+// =========================================================================
+const WEEKDAY_OPTIONS: Array<{ value: number; short: string; long: string }> = [
+  { value: 0, short: 'Sun', long: 'Sunday' },
+  { value: 1, short: 'Mon', long: 'Monday' },
+  { value: 2, short: 'Tue', long: 'Tuesday' },
+  { value: 3, short: 'Wed', long: 'Wednesday' },
+  { value: 4, short: 'Thu', long: 'Thursday' },
+  { value: 5, short: 'Fri', long: 'Friday' },
+  { value: 6, short: 'Sat', long: 'Saturday' },
+];
+
+type DateRuleCategory = 'today' | 'offset-days' | 'week' | 'month' | 'static';
+
+function getCategoryFromConfig(config: SavedTextDateConfig): DateRuleCategory {
+  if (config.mode === 'today') return 'today';
+  if (config.mode === 'offset-days') return 'offset-days';
+  if (config.mode === 'day-of-week' || config.mode === 'end-of-week') return 'week';
+  if (config.mode === 'day-of-month' || config.mode === 'end-of-month') return 'month';
+  return 'static';
+}
+
+const DateConfigModal: React.FC<{
+  initialConfig: SavedTextDateConfig;
+  initialFormat: SavedTextDateFormat;
+  isEditing: boolean;
+  onSave: (config: SavedTextDateConfig, format: SavedTextDateFormat) => void;
+  onClose: () => void;
+}> = ({ initialConfig, initialFormat, isEditing, onSave, onClose }) => {
+  const [config, setConfig] = useState<SavedTextDateConfig>(() => sanitizeDateConfig(initialConfig));
+  const [dateFormat, setDateFormat] = useState<SavedTextDateFormat>(initialFormat);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', onKeyDown, { capture: true });
+  }, [onClose]);
+
+  const category = getCategoryFromConfig(config);
+  const resolvedDate = useMemo(() => resolveSavedTextDateObject(config), [config]);
+  const formattedPreview = useMemo(
+    () => formatSavedTextDate(dateFormat, resolvedDate),
+    [dateFormat, resolvedDate]
+  );
+  const badgeLabel = getSavedTextDateBadge({
+    id: 'preview',
+    kind: 'date',
+    text: '',
+    dateFormat,
+    dateConfig: config,
+    visible: true,
+    allowSplitting: true,
+  });
+
+  const selectCategory = (cat: DateRuleCategory) => {
+    if (cat === 'today') {
+      setConfig({ mode: 'today' });
+    } else if (cat === 'offset-days') {
+      setConfig({
+        mode: 'offset-days',
+        offsetDays: config.mode === 'offset-days' ? config.offsetDays ?? 7 : 7,
+      });
+    } else if (cat === 'week') {
+      if (config.mode === 'day-of-week' || config.mode === 'end-of-week') return;
+      setConfig({ mode: 'day-of-week', weekday: 5, weekScope: 'next' });
+    } else if (cat === 'month') {
+      if (config.mode === 'day-of-month' || config.mode === 'end-of-month') return;
+      setConfig({ mode: 'end-of-month', monthScope: 'this-month' });
+    } else {
+      setConfig({
+        mode: 'static',
+        staticDate:
+          config.mode === 'static' && config.staticDate
+            ? config.staticDate
+            : toIsoDateInputValue(new Date()),
+      });
+    }
+  };
+
+  return (
+    <ModalShell
+      title={isEditing ? 'Configure Saved Date' : 'Add Date'}
+      onClose={onClose}
+      maxWidth="max-w-lg"
+      overlayId="saved-text-date-config-modal"
+    >
+      <div className="space-y-4">
+        {/* Rule Category Selector */}
+        <div className="space-y-1.5">
+          <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            Date Rule
+          </label>
+          <div className="grid grid-cols-1 gap-1.5">
+            {(
+              [
+                {
+                  id: 'today',
+                  title: 'Today’s Date',
+                  desc: 'Auto-updates to the current date whenever used',
+                  badge: 'TODAY’S DATE',
+                },
+                {
+                  id: 'offset-days',
+                  title: 'Add / Subtract Days',
+                  desc: '+N or -N days relative to the current date',
+                  badge: 'AUTO DATE',
+                },
+                {
+                  id: 'week',
+                  title: 'Day of Week / End of Week',
+                  desc: 'Target a specific weekday or the end of the week',
+                  badge: 'AUTO DATE',
+                },
+                {
+                  id: 'month',
+                  title: 'Day of Month / End of Month',
+                  desc: 'Specific day of month or last day of the month',
+                  badge: 'AUTO DATE',
+                },
+                {
+                  id: 'static',
+                  title: 'Static Date',
+                  desc: 'Date never changes — locks a fixed calendar date',
+                  badge: 'STATIC DATE',
+                },
+              ] as const
+            ).map((opt) => {
+              const selected = category === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => selectCategory(opt.id)}
+                  className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-md border text-left transition-colors ${
+                    selected
+                      ? 'bg-blue-50/90 border-blue-500 ring-1 ring-blue-500/30'
+                      : 'bg-white border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div
+                      className={`text-xs font-semibold ${
+                        selected ? 'text-blue-900' : 'text-slate-800'
+                      }`}
+                    >
+                      {opt.title}
+                    </div>
+                    <div className="text-[11px] text-slate-500 leading-snug">{opt.desc}</div>
+                  </div>
+                  <span
+                    className={`px-1.5 py-0.5 rounded border text-[9px] font-bold tracking-wide shrink-0 ${
+                      opt.badge === 'TODAY’S DATE'
+                        ? 'bg-blue-100 border-blue-200 text-blue-700'
+                        : opt.badge === 'AUTO DATE'
+                        ? 'bg-violet-100 border-violet-200 text-violet-700'
+                        : 'bg-amber-100 border-amber-200 text-amber-800'
+                    }`}
+                  >
+                    {opt.badge}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Rule-Specific Controls */}
+        {category === 'offset-days' && (
+          <div className="p-3 rounded-md bg-slate-50 border border-slate-200 space-y-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs font-semibold text-slate-700">Days Offset from Today</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setConfig({
+                      mode: 'offset-days',
+                      offsetDays: (config.offsetDays ?? 0) - 1,
+                    })
+                  }
+                  className="w-7 h-7 rounded border border-slate-300 bg-white hover:bg-slate-100 text-xs font-bold text-slate-700"
+                >
+                  −
+                </button>
+                <input
+                  type="number"
+                  value={config.offsetDays ?? 0}
+                  onChange={(e) => {
+                    const parsed = parseInt(e.target.value, 10);
+                    setConfig({
+                      mode: 'offset-days',
+                      offsetDays: Number.isNaN(parsed)
+                        ? 0
+                        : Math.max(-36500, Math.min(36500, parsed)),
+                    });
+                  }}
+                  className="w-20 px-2 py-1 text-center text-xs font-mono border border-slate-300 rounded bg-white text-slate-900 focus:outline-none focus:border-blue-500"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    setConfig({
+                      mode: 'offset-days',
+                      offsetDays: (config.offsetDays ?? 0) + 1,
+                    })
+                  }
+                  className="w-7 h-7 rounded border border-slate-300 bg-white hover:bg-slate-100 text-xs font-bold text-slate-700"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[-30, -14, -7, -1, 1, 7, 14, 30].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setConfig({ mode: 'offset-days', offsetDays: preset })}
+                  className={`px-2 py-0.5 rounded text-[11px] font-mono border transition-colors ${
+                    (config.offsetDays ?? 0) === preset
+                      ? 'bg-blue-600 text-white border-blue-600'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                  }`}
+                >
+                  {preset > 0 ? `+${preset}d` : `${preset}d`}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {category === 'week' && (
+          <div className="p-3 rounded-md bg-slate-50 border border-slate-200 space-y-3">
+            <div className="flex items-center gap-1.5 p-0.5 bg-slate-200/70 rounded-md">
+              <button
+                type="button"
+                onClick={() =>
+                  setConfig({
+                    mode: 'day-of-week',
+                    weekday: config.weekday ?? 5,
+                    weekScope: config.weekScope || 'next',
+                  })
+                }
+                className={`flex-1 py-1 text-[11px] font-semibold rounded transition-colors ${
+                  config.mode === 'day-of-week'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Specific Day of Week
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setConfig({
+                    mode: 'end-of-week',
+                    endOfWeekDay: config.endOfWeekDay ?? 6,
+                  })
+                }
+                className={`flex-1 py-1 text-[11px] font-semibold rounded transition-colors ${
+                  config.mode === 'end-of-week'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                End of Week
+              </button>
+            </div>
+
+            {config.mode === 'day-of-week' ? (
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-7 gap-1">
+                  {WEEKDAY_OPTIONS.map((wd) => (
+                    <button
+                      key={wd.value}
+                      type="button"
+                      onClick={() => setConfig({ ...config, weekday: wd.value })}
+                      className={`py-1.5 rounded text-[11px] font-semibold border transition-colors ${
+                        (config.weekday ?? 5) === wd.value
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      {wd.short}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-slate-600">Occurrence:</span>
+                  <div className="flex items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'this-week', label: 'This Week' },
+                        { id: 'next', label: 'Next Upcoming' },
+                        { id: 'previous', label: 'Previous' },
+                      ] as const
+                    ).map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => setConfig({ ...config, weekScope: s.id })}
+                        className={`px-2 py-1 rounded text-[11px] font-medium border ${
+                          (config.weekScope || 'next') === s.id
+                            ? 'bg-blue-600 text-white border-blue-600'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                        }`}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-slate-600">Week ends on:</span>
+                <div className="flex items-center gap-1.5">
+                  {(
+                    [
+                      { id: 5, label: 'Friday' },
+                      { id: 6, label: 'Saturday' },
+                      { id: 0, label: 'Sunday' },
+                    ] as const
+                  ).map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      onClick={() => setConfig({ mode: 'end-of-week', endOfWeekDay: d.id })}
+                      className={`px-2.5 py-1 rounded text-[11px] font-medium border ${
+                        (config.endOfWeekDay ?? 6) === d.id
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {category === 'month' && (
+          <div className="p-3 rounded-md bg-slate-50 border border-slate-200 space-y-3">
+            <div className="flex items-center gap-1.5 p-0.5 bg-slate-200/70 rounded-md">
+              <button
+                type="button"
+                onClick={() =>
+                  setConfig({
+                    mode: 'day-of-month',
+                    dayOfMonth: config.dayOfMonth ?? 1,
+                    monthScope: config.monthScope || 'this-month',
+                  })
+                }
+                className={`flex-1 py-1 text-[11px] font-semibold rounded transition-colors ${
+                  config.mode === 'day-of-month'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Specific Day of Month
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setConfig({
+                    mode: 'end-of-month',
+                    monthScope: config.monthScope || 'this-month',
+                  })
+                }
+                className={`flex-1 py-1 text-[11px] font-semibold rounded transition-colors ${
+                  config.mode === 'end-of-month'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                End of Month
+              </button>
+            </div>
+
+            {config.mode === 'day-of-month' && (
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-xs font-semibold text-slate-700">Day of Month (1–31)</span>
+                  <p className="text-[10px] text-slate-500">
+                    Shorter months clamp to the last valid day
+                  </p>
+                </div>
+                <input
+                  type="number"
+                  min={1}
+                  max={31}
+                  value={config.dayOfMonth ?? 1}
+                  onChange={(e) => {
+                    const parsed = parseInt(e.target.value, 10);
+                    setConfig({
+                      ...config,
+                      dayOfMonth: Number.isNaN(parsed) ? 1 : Math.max(1, Math.min(31, parsed)),
+                    });
+                  }}
+                  className="w-20 px-2 py-1 text-center text-xs font-mono border border-slate-300 rounded bg-white text-slate-900 focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-slate-600">Target Month:</span>
+              <div className="flex items-center gap-1.5">
+                {(
+                  [
+                    { id: 'prev-month', label: 'Last Month' },
+                    { id: 'this-month', label: 'This Month' },
+                    { id: 'next-month', label: 'Next Month' },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setConfig({ ...config, monthScope: m.id })}
+                    className={`px-2 py-1 rounded text-[11px] font-medium border ${
+                      (config.monthScope || 'this-month') === m.id
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {category === 'static' && (
+          <div className="p-3 rounded-md bg-amber-50/70 border border-amber-200 space-y-2">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-semibold text-slate-800">Fixed Calendar Date</div>
+                <div className="text-[11px] text-amber-900">
+                  Date never changes once locked here.
+                </div>
+              </div>
+              <input
+                type="date"
+                value={config.staticDate || toIsoDateInputValue(new Date())}
+                onChange={(e) =>
+                  setConfig({
+                    mode: 'static',
+                    staticDate: e.target.value || toIsoDateInputValue(new Date()),
+                  })
+                }
+                className="px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded bg-white text-slate-900 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Date Format */}
+        <div className="space-y-1">
+          <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            Date Format
+          </label>
+          <select
+            value={dateFormat}
+            onChange={(e) => setDateFormat(e.target.value as SavedTextDateFormat)}
+            className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white text-slate-900 focus:outline-none focus:border-blue-500"
+          >
+            {SAVED_TEXT_DATE_FORMAT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label} ({formatSavedTextDate(opt.value, resolvedDate)})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Live Output Preview */}
+        <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`px-1.5 py-0.5 rounded border text-[9px] font-bold tracking-wide ${
+                  badgeLabel === 'TODAY’S DATE'
+                    ? 'bg-blue-100 border-blue-200 text-blue-700'
+                    : badgeLabel === 'AUTO DATE'
+                    ? 'bg-violet-100 border-violet-200 text-violet-700'
+                    : 'bg-amber-100 border-amber-200 text-amber-800'
+                }`}
+              >
+                {badgeLabel}
+              </span>
+              <span className="text-[11px] text-slate-600 truncate">
+                {getSavedTextDateRuleSummary(config)}
+              </span>
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded bg-white border border-slate-300 font-mono text-xs font-semibold text-slate-900 shrink-0">
+            {formattedPreview}
+          </span>
+        </div>
+
+        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => onSave(config, dateFormat)}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+          >
+            {isEditing ? 'Save Date' : 'Add Date'}
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+const ImportExportSavedTextModal: React.FC<{
+  entries: SavedTextEntry[];
+  onImportEntries: (imported: SavedTextEntry[], mode: 'append' | 'replace') => void;
+  onClose: () => void;
+}> = ({ entries, onImportEntries, onClose }) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importMode, setImportMode] = useState<'append' | 'replace'>(
+    entries.length > 0 ? 'append' : 'replace'
+  );
+  const [jsonDraft, setJsonDraft] = useState('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', onKeyDown, { capture: true });
+  }, [onClose]);
+
+  const handleDownloadExport = () => {
+    const json = exportSavedTextJson(entries);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `hezpdf-saved-text-${toIsoDateInputValue(new Date())}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setErrorMsg(null);
+    setSuccessMsg(
+      `Exported ${entries.length} saved text item${entries.length === 1 ? '' : 's'} to JSON.`
+    );
+  };
+
+  const handleCopyExport = async () => {
+    try {
+      await navigator.clipboard?.writeText(exportSavedTextJson(entries));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setErrorMsg('Unable to access system clipboard. Use Download JSON File instead.');
+    }
+  };
+
+  const runImportFromString = (rawText: string) => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    const result = parseAndValidateSavedTextImport(rawText);
+    if (!result.ok) {
+      setErrorMsg(result.error);
+      return;
+    }
+    onImportEntries(result.entries, importMode);
+    setJsonDraft('');
+    setSuccessMsg(
+      `${importMode === 'replace' ? 'Replaced list with' : 'Imported'} ${result.entries.length} saved text item${result.entries.length === 1 ? '' : 's'}.`
+    );
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      runImportFromString(text);
+    } catch {
+      setErrorMsg('Failed to read the selected file.');
+    }
+  };
+
+  return (
+    <ModalShell
+      title="Import / Export Saved Text"
+      onClose={onClose}
+      maxWidth="max-w-lg"
+      overlayId="saved-text-import-export-modal"
+    >
+      <div className="space-y-4">
+        {/* Export Section */}
+        <div className="p-3 rounded-md border border-slate-200 bg-slate-50 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <FileJson className="w-4 h-4 text-blue-600 shrink-0" />
+              <span className="text-xs font-semibold text-slate-900">Export Saved Text</span>
+            </div>
+            <span className="text-[11px] text-slate-500">
+              {entries.length} item{entries.length === 1 ? '' : 's'}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-600 leading-relaxed">
+            Save your current saved text items, date rules, and structured addresses to a JSON file for backup or sharing.
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={entries.length === 0}
+              onClick={handleDownloadExport}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download JSON File</span>
+            </button>
+            <button
+              type="button"
+              disabled={entries.length === 0}
+              onClick={handleCopyExport}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>{copied ? 'Copied!' : 'Copy JSON'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Import Section */}
+        <div className="p-3 rounded-md border border-slate-200 bg-white space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Upload className="w-4 h-4 text-blue-600 shrink-0" />
+              <span className="text-xs font-semibold text-slate-900">Import Saved Text</span>
+            </div>
+            {entries.length > 0 && (
+              <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setImportMode('append')}
+                  className={`px-2 py-0.5 rounded font-medium transition-colors ${
+                    importMode === 'append'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Append
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setImportMode('replace')}
+                  className={`px-2 py-0.5 rounded font-medium transition-colors ${
+                    importMode === 'replace'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Replace
+                </button>
+              </div>
+            )}
+          </div>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleFileChange}
+            className="hidden"
+          />
+
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-md border border-dashed border-blue-300 bg-blue-50/50 hover:bg-blue-50 text-xs font-semibold text-blue-700 transition-colors"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Choose JSON File to Import...</span>
+          </button>
+
+          <div className="space-y-1.5">
+            <label className="block text-[11px] font-medium text-slate-600">
+              Or paste exported JSON directly:
+            </label>
+            <textarea
+              rows={4}
+              value={jsonDraft}
+              onChange={(e) => {
+                setJsonDraft(e.target.value);
+                if (errorMsg) setErrorMsg(null);
+              }}
+              placeholder='Paste JSON array or {"entries": [...]} here...'
+              className="w-full px-2.5 py-2 text-[11px] font-mono border border-slate-300 rounded-md bg-slate-50/60 text-slate-900 focus:outline-none focus:border-blue-500 resize-y"
+            />
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={!jsonDraft.trim()}
+                onClick={() => runImportFromString(jsonDraft)}
+                className="px-3 py-1.5 rounded-md text-xs font-semibold bg-slate-800 hover:bg-slate-900 text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              >
+                Import Pasted JSON
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {errorMsg && (
+          <div className="flex items-start gap-2 p-2.5 rounded-md bg-red-50 border border-red-200 text-xs text-red-800">
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
+        {successMsg && (
+          <div className="flex items-center gap-2 p-2.5 rounded-md bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
+            <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{successMsg}</span>
+          </div>
+        )}
+
+        <div className="flex justify-end pt-1 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+interface RowDragState {
+  fromIdx: number;
+  entryId: string;
+  pointerX: number;
+  pointerY: number;
+  rowOffsetX: number;
+  rowOffsetY: number;
+  rowWidth: number;
+  dropGapIdx: number;
+}
+
+export const SavedTextListModal: React.FC<{
+  entries: SavedTextEntry[];
+  onChangeEntries: (entries: SavedTextEntry[]) => void;
+  onOpenAdjustSnap?: () => void;
+  onClose: () => void;
+}> = ({ entries, onChangeEntries, onOpenAdjustSnap, onClose }) => {
+  const [addressForm, setAddressForm] = useState<{
+    editingId: string | null;
+    parts: string[];
+  } | null>(null);
+  const [dateModalState, setDateModalState] = useState<{
+    editingId: string | null;
+    config: SavedTextDateConfig;
+    format: SavedTextDateFormat;
+  } | null>(null);
+  const [importExportOpen, setImportExportOpen] = useState(false);
+
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const textInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const pendingFocusIdRef = useRef<string | null>(null);
+  const pendingScrollBottomRef = useRef<boolean>(false);
+
+  const [dragState, setDragState] = useState<RowDragState | null>(null);
+  const dragStateRef = useRef<RowDragState | null>(null);
+  dragStateRef.current = dragState;
+  const entriesRef = useRef<SavedTextEntry[]>(entries);
+  entriesRef.current = entries;
+  const onChangeEntriesRef = useRef(onChangeEntries);
+  onChangeEntriesRef.current = onChangeEntries;
+
+  // Scroll to bottom and focus newly added text input after render
+  useEffect(() => {
+    if (!pendingScrollBottomRef.current && !pendingFocusIdRef.current) return;
+    const shouldScroll = pendingScrollBottomRef.current;
+    const focusId = pendingFocusIdRef.current;
+    pendingScrollBottomRef.current = false;
+    pendingFocusIdRef.current = null;
+
+    const raf = window.requestAnimationFrame(() => {
+      if (shouldScroll && listScrollRef.current) {
+        listScrollRef.current.scrollTop = listScrollRef.current.scrollHeight;
+      }
+      if (focusId) {
+        const input = textInputRefs.current[focusId];
+        if (input) {
+          input.focus();
+          input.scrollIntoView({ block: 'nearest' });
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [entries]);
+
+  useEffect(() => {
+    if (!addressForm) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setAddressForm(null);
+      }
+    };
+    window.addEventListener('keydown', handleEsc, { capture: true });
+    return () => window.removeEventListener('keydown', handleEsc, { capture: true });
+  }, [Boolean(addressForm)]);
+
+  const moveEntry = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      const list = entriesRef.current;
+      if (toIdx < 0 || toIdx >= list.length || fromIdx === toIdx) return;
+      const next = [...list];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      onChangeEntriesRef.current(next);
+    },
+    []
+  );
+
+  // Pointer-based drag reordering attached strictly to the dedicated drag handle
+  useEffect(() => {
+    if (!dragState) return;
+
+    let rafId = 0;
+
+    const computeDropGap = (clientY: number): number => {
+      const list = entriesRef.current;
+      for (let i = 0; i < list.length; i++) {
+        const el = rowRefs.current[list[i].id];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        const midY = rect.top + rect.height / 2;
+        if (clientY < midY) {
+          return i;
+        }
+      }
+      return list.length;
+    };
+
+    const tickAutoScroll = () => {
+      const ds = dragStateRef.current;
+      const container = listScrollRef.current;
+      if (!ds || !container) return;
+      const cRect = container.getBoundingClientRect();
+      const edgeZone = 38;
+      let delta = 0;
+      if (ds.pointerY < cRect.top + edgeZone) {
+        delta = -Math.max(3, Math.round(((cRect.top + edgeZone - ds.pointerY) / edgeZone) * 10));
+      } else if (ds.pointerY > cRect.bottom - edgeZone) {
+        delta = Math.max(3, Math.round(((ds.pointerY - (cRect.bottom - edgeZone)) / edgeZone) * 10));
+      }
+      if (delta !== 0) {
+        container.scrollTop += delta;
+        const nextGap = computeDropGap(ds.pointerY);
+        setDragState((prev) => (prev ? { ...prev, dropGapIdx: nextGap } : null));
+      }
+      rafId = window.requestAnimationFrame(tickAutoScroll);
+    };
+
+    rafId = window.requestAnimationFrame(tickAutoScroll);
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const nextGap = computeDropGap(e.clientY);
+      setDragState((prev) =>
+        prev
+          ? {
+              ...prev,
+              pointerX: e.clientX,
+              pointerY: e.clientY,
+              dropGapIdx: nextGap,
+            }
+          : null
+      );
+    };
+
+    const handlePointerUp = () => {
+      const ds = dragStateRef.current;
+      setDragState(null);
+      if (!ds) return;
+      const targetIdx = ds.dropGapIdx > ds.fromIdx ? ds.dropGapIdx - 1 : ds.dropGapIdx;
+      if (targetIdx !== ds.fromIdx) {
+        moveEntry(ds.fromIdx, targetIdx);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setDragState(null);
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+      window.removeEventListener('keydown', handleKeyDown, { capture: true });
+    };
+  }, [Boolean(dragState), moveEntry]);
+
+  const startRowDrag = (e: React.PointerEvent<HTMLElement>, idx: number, entryId: string) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rowEl = rowRefs.current[entryId];
+    const rect = rowEl?.getBoundingClientRect();
+    setDragState({
+      fromIdx: idx,
+      entryId,
+      pointerX: e.clientX,
+      pointerY: e.clientY,
+      rowOffsetX: rect ? e.clientX - rect.left : 20,
+      rowOffsetY: rect ? e.clientY - rect.top : 20,
+      rowWidth: rect ? rect.width : 560,
+      dropGapIdx: idx,
+    });
+  };
+
+  const updateEntry = (id: string, patch: Partial<SavedTextEntry>) => {
+    onChangeEntries(entries.map((e) => (e.id === id ? { ...e, ...patch } : e)));
+  };
+
+  const deleteEntry = (id: string) => {
+    onChangeEntries(entries.filter((e) => e.id !== id));
+  };
+
+  const addTextEntry = () => {
+    const newId = `saved-text-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newEntry: SavedTextEntry = {
+      id: newId,
+      kind: 'text',
+      text: '',
+      visible: true,
+      allowSplitting: true,
+    };
+    pendingFocusIdRef.current = newId;
+    pendingScrollBottomRef.current = true;
+    onChangeEntries([...entries, newEntry]);
+  };
+
+  const openAddDateModal = () => {
+    setDateModalState({
+      editingId: null,
+      config: { mode: 'today' },
+      format: 'MM/DD/YYYY',
+    });
+  };
+
+  const openEditDateModal = (entry: SavedTextEntry) => {
+    setDateModalState({
+      editingId: entry.id,
+      config: getEffectiveDateConfig(entry),
+      format: entry.dateFormat || 'MM/DD/YYYY',
+    });
+  };
+
+  const handleSaveDateModal = (config: SavedTextDateConfig, format: SavedTextDateFormat) => {
+    if (!dateModalState) return;
+    if (dateModalState.editingId) {
+      updateEntry(dateModalState.editingId, {
+        kind: 'date',
+        dateConfig: config,
+        dateFormat: format,
+      });
+    } else {
+      const newEntry: SavedTextEntry = {
+        id: `saved-date-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'date',
+        text: '',
+        dateFormat: format,
+        dateConfig: config,
+        visible: true,
+        allowSplitting: true,
+      };
+      pendingScrollBottomRef.current = true;
+      onChangeEntries([...entries, newEntry]);
+    }
+    setDateModalState(null);
+  };
+
+  const openAddAddressForm = () => {
+    setAddressForm({
+      editingId: null,
+      parts: ['', '', '', '', '', ''],
+    });
+  };
+
+  const openEditAddressForm = (entry: SavedTextEntry) => {
+    setAddressForm({
+      editingId: entry.id,
+      parts: Array.from({ length: 6 }, (_, i) => entry.addressParts?.[i] || ''),
+    });
+  };
+
+  const handleSaveAddressForm = () => {
+    if (!addressForm) return;
+    const normalizedParts = Array.from({ length: 6 }, (_, i) => addressForm.parts[i] || '');
+    const hasAnyContent = normalizedParts.some((p) => p.trim().length > 0);
+    if (!hasAnyContent) return;
+
+    if (addressForm.editingId) {
+      updateEntry(addressForm.editingId, {
+        kind: 'address',
+        addressParts: normalizedParts,
+      });
+    } else {
+      const newEntry: SavedTextEntry = {
+        id: `saved-address-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'address',
+        text: '',
+        addressParts: normalizedParts,
+        visible: true,
+        allowSplitting: true,
+      };
+      pendingScrollBottomRef.current = true;
+      onChangeEntries([...entries, newEntry]);
+    }
+    setAddressForm(null);
+  };
+
+  const handleImportEntries = (imported: SavedTextEntry[], mode: 'append' | 'replace') => {
+    if (mode === 'replace') {
+      onChangeEntries(imported);
+      return;
+    }
+    const existingIds = new Set(entries.map((e) => e.id));
+    const deduped = imported.map((item, idx) => {
+      if (!existingIds.has(item.id)) {
+        existingIds.add(item.id);
+        return item;
+      }
+      const nextId = `${item.id}-${Date.now()}-${idx}`;
+      existingIds.add(nextId);
+      return { ...item, id: nextId };
+    });
+    pendingScrollBottomRef.current = true;
+    onChangeEntries([...entries, ...deduped]);
+  };
+
+  const ADDRESS_UNIT_LABELS = [
+    'Address Unit 1',
+    'Address Unit 2',
+    "Address Unit 3 — e.g. City, don't forget the comma",
+    'Address Unit 4 — State',
+    'Address Unit 5 — ZIP / Postal',
+    'Address Unit 6',
+  ];
+
+  const ADDRESS_FIELD_PLACEHOLDERS = [
+    'e.g. Street / Number',
+    'e.g. Suite / Bldg / Apt',
+    "e.g. City, don't forget the comma",
+    'State',
+    'ZIP / Postal',
+    'Optional component',
+  ];
+
+  const draggedEntry = dragState ? entries[dragState.fromIdx] : null;
+  const showDropLineAt = (gapIdx: number) =>
+    Boolean(
+      dragState &&
+        dragState.dropGapIdx === gapIdx &&
+        gapIdx !== dragState.fromIdx &&
+        gapIdx !== dragState.fromIdx + 1
+    );
+
+  const renderDropIndicator = () => (
+    <div className="relative h-1 my-0.5 flex items-center pointer-events-none">
+      <span className="w-2.5 h-2.5 rounded-full bg-blue-600 border-2 border-white shadow shrink-0 -ml-1" />
+      <div className="flex-1 h-[3px] bg-blue-600 rounded-full shadow-[0_0_6px_rgba(37,99,235,0.55)]" />
+      <span className="w-2.5 h-2.5 rounded-full bg-blue-600 border-2 border-white shadow shrink-0 -mr-1" />
+    </div>
+  );
+
+  return (
+    <ModalShell title="Edit Typewriter Saved Text List" onClose={onClose} maxWidth="max-w-2xl">
+      {addressForm ? (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h4 className="text-xs font-semibold text-slate-900">
+              {addressForm.editingId ? 'Edit Address Fields' : 'Add Structured Address'}
+            </h4>
+            <button
+              type="button"
+              onClick={() => setAddressForm(null)}
+              className="text-xs font-medium text-slate-500 hover:text-slate-800"
+            >
+              Back to list
+            </button>
+          </div>
+
+          <div className="px-3 py-2 rounded-md bg-amber-50 border border-amber-200 text-[11px] text-amber-900 leading-relaxed">
+            Don&apos;t forget to add commas or periods as needed. All periods are preserved in split text. Commas at the beginning and end of a unit will be deleted.
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {addressForm.parts.map((val, idx) => (
+              <label key={idx} className="space-y-1 block">
+                <span className="text-[10px] font-semibold tracking-wide text-slate-600">
+                  {ADDRESS_UNIT_LABELS[idx]}
+                </span>
+                <input
+                  type="text"
+                  value={val}
+                  onChange={(e) => {
+                    const nextParts = [...addressForm.parts];
+                    nextParts[idx] = e.target.value;
+                    setAddressForm({ ...addressForm, parts: nextParts });
+                  }}
+                  placeholder={ADDRESS_FIELD_PLACEHOLDERS[idx]}
+                  className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white text-slate-900 focus:outline-none focus:border-blue-500"
+                />
+              </label>
+            ))}
+          </div>
+
+          {(() => {
+            const nonEmpty = addressForm.parts.map((p) => p.trim()).filter(Boolean);
+            return (
+              <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-1.5 text-[11px]">
+                <div>
+                  <span className="font-semibold text-slate-600">Full Insertion Preview: </span>
+                  <span className="text-slate-900 font-medium">
+                    {nonEmpty.length > 0 ? nonEmpty.join(' ') : '(empty)'}
+                  </span>
+                </div>
+                {nonEmpty.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-semibold text-slate-600">Split Units:</span>
+                    {nonEmpty.map((raw, i) => (
+                      <span
+                        key={i}
+                        className="px-1.5 py-0.5 rounded bg-white border border-slate-300 text-slate-800 font-mono text-[10px]"
+                      >
+                        {stripEdgeCommas(raw) || raw}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setAddressForm(null)}
+              className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-300 rounded-md hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!addressForm.parts.some((p) => p.trim().length > 0)}
+              onClick={handleSaveAddressForm}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-40 rounded-md"
+            >
+              {addressForm.editingId ? 'Save Address' : 'Add Address'}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <p className="text-[11px] text-slate-600">
+              Sort, show/hide, edit, or delete saved text snippets, Today&rsquo;s Date, auto-updating dates, static dates, and structured addresses. Enable{' '}
+              <span className="font-semibold text-slate-800">Allow splitting</span> to hover and paste individual units or chunks.
+            </p>
+            {onOpenAdjustSnap && (
+              <button
+                type="button"
+                onClick={onOpenAdjustSnap}
+                className="shrink-0 inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-800 hover:underline transition-colors"
+              >
+                <SlidersHorizontal className="w-3 h-3" />
+                <span>Adjust Snap Offsets</span>
+              </button>
+            )}
+          </div>
+
+          <div
+            ref={listScrollRef}
+            className="max-h-96 overflow-y-auto border border-slate-200 rounded-md p-2 space-y-1.5 bg-slate-50/40"
+          >
+            {entries.length === 0 ? (
+              <div className="py-10 px-4 text-center">
+                <p className="text-sm font-semibold text-blue-600 leading-relaxed">
+                  Add text, an auto-updating &ldquo;Today&rsquo;s Date,&rdquo; or an address using the buttons below.
+                </p>
+              </div>
+            ) : (
+              <>
+                {showDropLineAt(0) && renderDropIndicator()}
+                {entries.map((entry, idx) => {
+                  const previewVal = resolveSavedTextEntryValue(entry);
+                  const isBeingDragged = dragState?.fromIdx === idx;
+                  const dateBadge = entry.kind === 'date' ? getSavedTextDateBadge(entry) : null;
+                  const resolvedEntryDate =
+                    entry.kind === 'date' ? resolveSavedTextDateObject(entry.dateConfig) : null;
+
+                  return (
+                    <React.Fragment key={entry.id}>
+                      <div
+                        ref={(el) => {
+                          rowRefs.current[entry.id] = el;
+                        }}
+                        className={`p-2.5 space-y-2 rounded-md border transition-colors ${
+                          isBeingDragged
+                            ? 'bg-blue-50/50 border-dashed border-blue-400 opacity-40'
+                            : entry.visible
+                            ? 'bg-white border-slate-200 shadow-2xs'
+                            : 'bg-slate-50 border-slate-200 opacity-75'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onPointerDown={(e) => startRowDrag(e, idx, entry.id)}
+                            title="Drag handle to reorder row"
+                            aria-label="Drag to reorder"
+                            className="cursor-grab active:cursor-grabbing text-slate-400 hover:text-slate-700 hover:bg-slate-100 px-1.5 py-2 -my-1 -ml-1 rounded-md shrink-0 touch-none select-none transition-colors"
+                          >
+                            <GripVertical className="w-4 h-4" />
+                          </button>
+
+                          {entry.kind === 'date' && dateBadge ? (
+                            <span
+                              className={`px-1.5 py-0.5 rounded border text-[10px] font-bold uppercase tracking-wide shrink-0 ${
+                                dateBadge === 'TODAY’S DATE'
+                                  ? 'bg-blue-50 border-blue-200 text-blue-700'
+                                  : dateBadge === 'AUTO DATE'
+                                  ? 'bg-violet-50 border-violet-200 text-violet-700'
+                                  : 'bg-amber-50 border-amber-200 text-amber-800'
+                              }`}
+                            >
+                              {dateBadge}
+                            </span>
+                          ) : (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-semibold uppercase tracking-wide text-slate-600 shrink-0">
+                              {entry.kind === 'address' ? 'Address' : 'Text'}
+                            </span>
+                          )}
+
+                          {entry.kind === 'date' ? (
+                            <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                              <select
+                                value={entry.dateFormat || 'MM/DD/YYYY'}
+                                onChange={(e) =>
+                                  updateEntry(entry.id, {
+                                    dateFormat: e.target.value as SavedTextDateFormat,
+                                  })
+                                }
+                                className="px-2 py-1 text-xs border border-slate-300 rounded bg-white text-slate-900 focus:outline-none focus:border-blue-500 min-w-0 max-w-[175px]"
+                              >
+                                {SAVED_TEXT_DATE_FORMAT_OPTIONS.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label} ({formatSavedTextDate(opt.value, resolvedEntryDate || undefined)})
+                                  </option>
+                                ))}
+                              </select>
+                              <span
+                                title={getSavedTextDateRuleSummary(entry.dateConfig)}
+                                className="text-xs font-mono text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded truncate"
+                              >
+                                {previewVal}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => openEditDateModal(entry)}
+                                title={`Configure date rule (${getSavedTextDateRuleSummary(entry.dateConfig)})`}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 border border-slate-200 hover:border-blue-200 rounded shrink-0 transition-colors"
+                              >
+                                <Calendar className="w-3 h-3" />
+                                <span>Rule</span>
+                              </button>
+                            </div>
+                          ) : entry.kind === 'address' ? (
+                            <div className="flex items-center gap-2 flex-1 min-w-0">
+                              <div className="flex-1 min-w-0 px-2.5 py-1 text-xs border border-slate-200 rounded bg-slate-50 text-slate-800 truncate">
+                                {previewVal || '(Empty address)'}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => openEditAddressForm(entry)}
+                                className="px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded shrink-0"
+                              >
+                                Edit Fields
+                              </button>
+                            </div>
+                          ) : (
+                            <input
+                              ref={(el) => {
+                                textInputRefs.current[entry.id] = el;
+                              }}
+                              type="text"
+                              value={entry.text}
+                              onChange={(e) => updateEntry(entry.id, { text: e.target.value })}
+                              placeholder="Type saved text..."
+                              className="flex-1 min-w-0 px-2.5 py-1 text-xs border border-slate-300 rounded bg-white text-slate-900 focus:outline-none focus:border-blue-500 select-text"
+                            />
+                          )}
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => moveEntry(idx, idx - 1)}
+                              title="Move up"
+                              className="p-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+                            >
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === entries.length - 1}
+                              onClick={() => moveEntry(idx, idx + 1)}
+                              title="Move down"
+                              className="p-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+                            >
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => deleteEntry(entry.id)}
+                              title="Delete entry"
+                              className="p-1 rounded border border-slate-200 text-red-600 hover:bg-red-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between pl-8 text-[11px]">
+                          <div className="flex items-center gap-4">
+                            <label className="flex items-center gap-1.5 cursor-pointer select-none text-slate-700">
+                              <input
+                                type="checkbox"
+                                checked={entry.visible}
+                                onChange={(e) => updateEntry(entry.id, { visible: e.target.checked })}
+                                className="accent-blue-600 rounded"
+                              />
+                              <span>Visible in list</span>
+                            </label>
+
+                            <label className="flex items-center gap-1.5 cursor-pointer select-none text-slate-700">
+                              <input
+                                type="checkbox"
+                                checked={entry.allowSplitting}
+                                onChange={(e) =>
+                                  updateEntry(entry.id, { allowSplitting: e.target.checked })
+                                }
+                                className="accent-blue-600 rounded"
+                              />
+                              <span>
+                                {entry.kind === 'address'
+                                  ? 'Allow splitting (per address unit)'
+                                  : 'Allow splitting'}
+                              </span>
+                            </label>
+                          </div>
+
+                          {entry.kind === 'date' && (
+                            <span className="text-[10px] text-slate-500 truncate max-w-[200px]">
+                              {getSavedTextDateRuleSummary(entry.dateConfig)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {showDropLineAt(idx + 1) && renderDropIndicator()}
+                    </React.Fragment>
+                  );
+                })}
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={addTextEntry}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Text</span>
+              </button>
+              <button
+                type="button"
+                onClick={openAddDateModal}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md"
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                <span>Add Date</span>
+              </button>
+              <button
+                type="button"
+                onClick={openAddAddressForm}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Address</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportExportOpen(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-950 border border-slate-300 rounded-md hover:bg-slate-50"
+              >
+                <ArrowUpDown className="w-3.5 h-3.5" />
+                <span>Import / Export</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Drag Ghost Preview */}
+      {dragState && draggedEntry && (
+        <OverlayPortal id="saved-text-row-drag-ghost">
+          {({ zIndex }) => (
+            <div
+              style={{
+                zIndex: Math.max(zIndex, OVERLAY_TIER_Z.TOAST),
+                left: dragState.pointerX - dragState.rowOffsetX,
+                top: dragState.pointerY - dragState.rowOffsetY,
+                width: dragState.rowWidth,
+              }}
+              className="fixed pointer-events-none px-3 py-2.5 rounded-md bg-white border-2 border-blue-500 shadow-2xl opacity-[0.65] flex items-center gap-2.5 select-none"
+            >
+              <GripVertical className="w-4 h-4 text-blue-600 shrink-0" />
+              <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-[10px] font-bold uppercase tracking-wide text-blue-700 shrink-0">
+                {draggedEntry.kind === 'date'
+                  ? getSavedTextDateBadge(draggedEntry)
+                  : draggedEntry.kind === 'address'
+                  ? 'Address'
+                  : 'Text'}
+              </span>
+              <span className="text-xs font-medium text-slate-900 truncate">
+                {resolveSavedTextEntryValue(draggedEntry) || '(empty text)'}
+              </span>
+            </div>
+          )}
+        </OverlayPortal>
+      )}
+
+      {/* Date Configuration Modal */}
+      {dateModalState && (
+        <DateConfigModal
+          initialConfig={dateModalState.config}
+          initialFormat={dateModalState.format}
+          isEditing={Boolean(dateModalState.editingId)}
+          onSave={handleSaveDateModal}
+          onClose={() => setDateModalState(null)}
+        />
+      )}
+
+      {/* Import / Export Modal */}
+      {importExportOpen && (
+        <ImportExportSavedTextModal
+          entries={entries}
+          onImportEntries={handleImportEntries}
+          onClose={() => setImportExportOpen(false)}
+        />
+      )}
+    </ModalShell>
+  );
+};
+
+// =========================================================================
+// 9. FLOATING DRAGGABLE TYPEWRITER SAVED TEXT WIDGET
+// =========================================================================
+export interface SelectedSavedTextSelection {
+  entryId: string;
+  mode: 'full' | 'chunk';
+  text: string;
+  startIdx?: number;
+  endIdx?: number;
+  isMulti?: boolean;
+}
+
+interface WidgetSelectableUnit {
+  uid: string;
+  order: number;
+  entryId: string;
+  entryKind: SavedTextEntry['kind'];
+  rawText: string;
+  partialText: string;
+  addressTotalUnits?: number;
+  tokenIdx?: number;
+  joinedToPrev?: boolean;
+}
+
+export const SavedTextFloatingWidget: React.FC<{
+  entries: SavedTextEntry[];
+  position: { left: number; top: number };
+  isDetached: boolean;
+  isPinned: boolean;
+  activeSelection: SelectedSavedTextSelection | null;
+  pendingText: string | null;
+  resetSelectionNonce?: number;
+  onSelectSavedText: (selection: SelectedSavedTextSelection) => void;
+  onClearSavedText?: () => void;
+  onDragMove: (x: number, y: number) => void;
+  onDockBack: () => void;
+  onTogglePin: () => void;
+  onOpenEditModal: () => void;
+  onOpenSignatureDropdown: () => void;
+  onClose: () => void;
+}> = ({
+  entries,
+  position,
+  isDetached,
+  isPinned,
+  activeSelection,
+  pendingText,
+  resetSelectionNonce = 0,
+  onSelectSavedText,
+  onClearSavedText,
+  onDragMove,
+  onDockBack,
+  onTogglePin,
+  onOpenEditModal,
+  onOpenSignatureDropdown,
+  onClose,
+}) => {
+  const widgetRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const [hoverFullEntryId, setHoverFullEntryId] = useState<string | null>(null);
+  const [hoverToken, setHoverToken] = useState<{ entryId: string; tokenIdx: number } | null>(null);
+  const [hoverAddressUnit, setHoverAddressUnit] = useState<{ entryId: string; unitIdx: number } | null>(
+    null
+  );
+  const [hoverOrder, setHoverOrder] = useState<number | null>(null);
+  const [shiftPressed, setShiftPressed] = useState(false);
+  const [ctrlPressed, setCtrlPressed] = useState(false);
+  const [multiSelectedList, setMultiSelectedList] = useState<string[]>([]);
+  const [multiAnchorOrder, setMultiAnchorOrder] = useState<number | null>(null);
+  const [isCollapsedToBar, setIsCollapsedToBar] = useState(false);
+
+  const multiSelectedSet = useMemo(() => new Set(multiSelectedList), [multiSelectedList]);
+  const visibleEntries = useMemo(
+    () => entries.filter((e) => e.visible && resolveSavedTextEntryValue(e).trim().length > 0),
+    [entries]
+  );
+
+  const isArmedForPlacement = Boolean(pendingText && pendingText.length > 0);
+  const effectiveCollapsed = isCollapsedToBar && isArmedForPlacement;
+
+  // Clear local selection state cleanly upon Typewriter consumption or external reset
+  const prevPendingTextRef = useRef<string | null>(pendingText);
+  useEffect(() => {
+    if (prevPendingTextRef.current && !pendingText) {
+      setMultiSelectedList([]);
+      setMultiAnchorOrder(null);
+      setIsCollapsedToBar(false);
+    }
+    prevPendingTextRef.current = pendingText;
+  }, [pendingText]);
+
+  useEffect(() => {
+    if (!isArmedForPlacement) {
+      setIsCollapsedToBar(false);
+    }
+  }, [isArmedForPlacement]);
+
+  useEffect(() => {
+    if (resetSelectionNonce > 0) {
+      setMultiSelectedList([]);
+      setMultiAnchorOrder(null);
+      setIsCollapsedToBar(false);
+    }
+  }, [resetSelectionNonce]);
+
+  const isClickThroughArmed = isArmedForPlacement && !ctrlPressed && !shiftPressed;
+
+  // Clear hover indicators whenever content transitions into click-through mode
+  useEffect(() => {
+    if (isClickThroughArmed) {
+      setHoverOrder(null);
+      setHoverFullEntryId(null);
+      setHoverToken(null);
+      setHoverAddressUnit(null);
+    }
+  }, [isClickThroughArmed]);
+
+  // Track Ctrl/Shift modifier keys with capture so releasing keys restores click-through reliably
+  useEffect(() => {
+    const syncMods = (e: KeyboardEvent) => {
+      setShiftPressed(e.shiftKey);
+      setCtrlPressed(e.ctrlKey || e.metaKey);
+    };
+    const clearMods = () => {
+      setShiftPressed(false);
+      setCtrlPressed(false);
+    };
+    window.addEventListener('keydown', syncMods, { capture: true });
+    window.addEventListener('keyup', syncMods, { capture: true });
+    window.addEventListener('blur', clearMods);
+    return () => {
+      window.removeEventListener('keydown', syncMods, { capture: true });
+      window.removeEventListener('keyup', syncMods, { capture: true });
+      window.removeEventListener('blur', clearMods);
+    };
+  }, []);
+
+  // Build flat sequential selectable unit map across all visible entries
+  const { allUnits, unitsByEntryId, unitByUid } = useMemo(() => {
+    const units: WidgetSelectableUnit[] = [];
+    const byEntry = new Map<string, WidgetSelectableUnit[]>();
+    const byUid = new Map<string, WidgetSelectableUnit>();
+    let orderCounter = 0;
+
+    visibleEntries.forEach((entry) => {
+      const resolved = resolveSavedTextEntryValue(entry);
+      const entryUnits: WidgetSelectableUnit[] = [];
+
+      if (!entry.allowSplitting) {
+        const u: WidgetSelectableUnit = {
+          uid: `${entry.id}::full`,
+          order: orderCounter++,
+          entryId: entry.id,
+          entryKind: entry.kind,
+          rawText: resolved,
+          partialText: resolved,
+        };
+        units.push(u);
+        entryUnits.push(u);
+        byUid.set(u.uid, u);
+      } else if (entry.kind === 'address') {
+        const addrUnits = getAddressUnits(entry);
+        addrUnits.forEach((au) => {
+          const u: WidgetSelectableUnit = {
+            uid: `${entry.id}::addr::${au.index}`,
+            order: orderCounter++,
+            entryId: entry.id,
+            entryKind: 'address',
+            rawText: au.raw,
+            partialText: au.partial,
+            addressTotalUnits: addrUnits.length,
+          };
+          units.push(u);
+          entryUnits.push(u);
+          byUid.set(u.uid, u);
+        });
+      } else {
+        const tokens = splitSavedTextTokens(resolved);
+        let sawNonSpaceSepSincePrev = false;
+        let hasPrevTokenUnit = false;
+        tokens.forEach((tok, tIdx) => {
+          if (/^\s+$/.test(tok.value)) {
+            sawNonSpaceSepSincePrev = false;
+            return;
+          }
+          if (tok.kind === 'sep') {
+            sawNonSpaceSepSincePrev = true;
+            return;
+          }
+          const u: WidgetSelectableUnit = {
+            uid: `${entry.id}::tok::${tIdx}`,
+            order: orderCounter++,
+            entryId: entry.id,
+            entryKind: entry.kind,
+            rawText: tok.value,
+            partialText: tok.value,
+            tokenIdx: tIdx,
+            joinedToPrev: hasPrevTokenUnit && sawNonSpaceSepSincePrev,
+          };
+          units.push(u);
+          entryUnits.push(u);
+          byUid.set(u.uid, u);
+          hasPrevTokenUnit = true;
+          sawNonSpaceSepSincePrev = false;
+        });
+      }
+
+      byEntry.set(entry.id, entryUnits);
+    });
+
+    return { allUnits: units, unitsByEntryId: byEntry, unitByUid: byUid };
+  }, [visibleEntries]);
+
+  // Keep selected UIDs pruned if entries are edited/deleted
+  useEffect(() => {
+    setMultiSelectedList((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((uid) => unitByUid.has(uid));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [unitByUid]);
+
+  // Shift-hover live range preview
+  const shiftPreviewRange = useMemo<[number, number] | null>(() => {
+    if (!shiftPressed || multiAnchorOrder === null || hoverOrder === null) return null;
+    return [Math.min(multiAnchorOrder, hoverOrder), Math.max(multiAnchorOrder, hoverOrder)];
+  }, [shiftPressed, multiAnchorOrder, hoverOrder]);
+
+  // Compute combined insertion string preserving array order (Ctrl multi-row click order, same-row order, or Shift range order)
+  const buildCombinedText = useCallback(
+    (uidList: string[]): string => {
+      if (uidList.length === 0) return '';
+      const selected: WidgetSelectableUnit[] = [];
+      uidList.forEach((uid) => {
+        const u = unitByUid.get(uid);
+        if (u) selected.push(u);
+      });
+      if (selected.length === 0) return '';
+
+      const countByAddressEntry = new Map<string, number>();
+      selected.forEach((u) => {
+        if (u.entryKind === 'address') {
+          countByAddressEntry.set(u.entryId, (countByAddressEntry.get(u.entryId) || 0) + 1);
+        }
+      });
+
+      const entryTokensCache = new Map<string, ReturnType<typeof splitSavedTextTokens>>();
+      const parts: string[] = [];
+
+      for (let i = 0; i < selected.length; i++) {
+        const u = selected[i];
+        const prev = i > 0 ? selected[i - 1] : null;
+
+        if (u.entryKind === 'address') {
+          const isFullAddr =
+            u.addressTotalUnits !== undefined &&
+            (countByAddressEntry.get(u.entryId) || 0) === u.addressTotalUnits;
+          const textPart = isFullAddr ? u.rawText : u.partialText;
+          if (!textPart) continue;
+          if (parts.length > 0) parts.push(' ');
+          parts.push(textPart);
+          continue;
+        }
+
+        if (
+          prev &&
+          prev.entryId === u.entryId &&
+          prev.entryKind !== 'address' &&
+          prev.tokenIdx !== undefined &&
+          u.tokenIdx !== undefined &&
+          u.order === prev.order + 1 &&
+          u.joinedToPrev
+        ) {
+          let tokens = entryTokensCache.get(u.entryId);
+          if (!tokens) {
+            const entryObj = visibleEntries.find((e) => e.id === u.entryId);
+            tokens = entryObj ? splitSavedTextTokens(resolveSavedTextEntryValue(entryObj)) : [];
+            entryTokensCache.set(u.entryId, tokens);
+          }
+          const between = tokens
+            .slice(prev.tokenIdx + 1, u.tokenIdx)
+            .map((t) => t.value)
+            .join('');
+          parts.push(between + u.partialText);
+        } else {
+          if (parts.length > 0) parts.push(' ');
+          parts.push(u.partialText);
+        }
+      }
+
+      return parts.join('').trim();
+    },
+    [unitByUid, visibleEntries]
+  );
+
+  const applyMultiClick = (
+    entryId: string,
+    targetOrders: number[],
+    targetUids: string[],
+    isCtrl: boolean,
+    isShift: boolean
+  ) => {
+    if (targetUids.length === 0) return;
+    const minOrder = Math.min(...targetOrders);
+    const maxOrder = Math.max(...targetOrders);
+    let nextList: string[] = [];
+
+    if (isShift) {
+      const anchor = multiAnchorOrder ?? minOrder;
+      const rangeStart = Math.min(anchor, minOrder);
+      const rangeEnd = Math.max(anchor, maxOrder);
+      const rangeUids = allUnits
+        .filter((u) => u.order >= rangeStart && u.order <= rangeEnd)
+        .map((u) => u.uid);
+
+      if (isCtrl) {
+        const seen = new Set(multiSelectedList);
+        nextList = [...multiSelectedList];
+        rangeUids.forEach((uid) => {
+          if (!seen.has(uid)) {
+            seen.add(uid);
+            nextList.push(uid);
+          }
+        });
+      } else {
+        nextList = rangeUids;
+      }
+
+      if (multiAnchorOrder === null) {
+        setMultiAnchorOrder(minOrder);
+      }
+    } else if (isCtrl) {
+      const targetSet = new Set(targetUids);
+      const allAlreadySelected = targetUids.every((uid) => multiSelectedSet.has(uid));
+      if (allAlreadySelected) {
+        nextList = multiSelectedList.filter((uid) => !targetSet.has(uid));
+      } else {
+        const hasSameRowAlready = multiSelectedList.some(
+          (uid) => unitByUid.get(uid)?.entryId === entryId
+        );
+        const targetSorted = [...targetUids].sort(
+          (a, b) => (unitByUid.get(a)?.order ?? 0) - (unitByUid.get(b)?.order ?? 0)
+        );
+        if (!hasSameRowAlready) {
+          // Multi-row Ctrl clicks combine strictly in click order across rows
+          nextList = [...multiSelectedList, ...targetSorted];
+        } else {
+          // Multiple units on the same row follow that row's natural left-to-right unit order
+          const mergedSameRow = Array.from(
+            new Set([
+              ...multiSelectedList.filter((uid) => unitByUid.get(uid)?.entryId === entryId),
+              ...targetSorted,
+            ])
+          ).sort((a, b) => (unitByUid.get(a)?.order ?? 0) - (unitByUid.get(b)?.order ?? 0));
+
+          let insertedSameRow = false;
+          nextList = [];
+          multiSelectedList.forEach((uid) => {
+            if (unitByUid.get(uid)?.entryId === entryId) {
+              if (!insertedSameRow) {
+                nextList.push(...mergedSameRow);
+                insertedSameRow = true;
+              }
+            } else {
+              nextList.push(uid);
+            }
+          });
+        }
+      }
+      setMultiAnchorOrder(maxOrder);
+    }
+
+    setMultiSelectedList(nextList);
+    const combined = buildCombinedText(nextList);
+    if (combined) {
+      onSelectSavedText({
+        entryId: nextList.length === 1 ? entryId : '__multi__',
+        mode: 'full',
+        text: combined,
+        isMulti: true,
+      });
+    } else {
+      onClearSavedText?.();
+    }
+  };
+
+  const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const rect = widgetRef.current?.getBoundingClientRect();
+    dragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: rect ? rect.left : position.left,
+      origY: rect ? rect.top : position.top,
+    };
+  };
+
+  const handleHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current) return;
+    const width = widgetRef.current?.offsetWidth || 320;
+    const height = widgetRef.current?.offsetHeight || 220;
+    const dx = e.clientX - dragRef.current.startX;
+    const dy = e.clientY - dragRef.current.startY;
+    const nextX = Math.max(8, Math.min(window.innerWidth - width - 8, dragRef.current.origX + dx));
+    const nextY = Math.max(
+      8,
+      Math.min(window.innerHeight - Math.min(height, 140) - 8, dragRef.current.origY + dy)
+    );
+    onDragMove(nextX, nextY);
+  };
+
+  const handleHeaderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current) {
+      dragRef.current = null;
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  return (
+    <OverlayPortal id="saved-text-floating-widget">
+      {({ zIndex, bringToFront }) => (
+        <div
+          ref={widgetRef}
+          data-saved-text-widget="true"
+          data-overlay-floating="true"
+          onPointerDownCapture={(e) => {
+            bringToFront();
+            if (e.shiftKey !== shiftPressed) setShiftPressed(e.shiftKey);
+            if ((e.ctrlKey || e.metaKey) !== ctrlPressed) setCtrlPressed(e.ctrlKey || e.metaKey);
+          }}
+          onMouseMove={(e) => {
+            if (e.shiftKey !== shiftPressed) setShiftPressed(e.shiftKey);
+            if ((e.ctrlKey || e.metaKey) !== ctrlPressed) setCtrlPressed(e.ctrlKey || e.metaKey);
+          }}
+          onMouseLeave={() => {
+            setHoverOrder(null);
+            setHoverFullEntryId(null);
+            setHoverToken(null);
+            setHoverAddressUnit(null);
+          }}
+          style={{ top: position.top, left: position.left, zIndex }}
+          className={`fixed w-[328px] max-w-[calc(100vw-16px)] select-none ${
+            isClickThroughArmed ? 'pointer-events-none' : 'pointer-events-auto'
+          }`}
+        >
+      {/* Draggable Title Bar: always 100% opaque and interactive regardless of armed click-through */}
+      <div
+        onPointerDown={handleHeaderPointerDown}
+        onPointerMove={handleHeaderPointerMove}
+        onPointerUp={handleHeaderPointerUp}
+        onPointerCancel={handleHeaderPointerUp}
+        title="Drag anywhere to float above the PDF workspace"
+        className={`pointer-events-auto opacity-100 flex items-center justify-between px-2.5 py-1.5 bg-slate-100 border border-slate-300 shadow-md cursor-grab active:cursor-grabbing ${
+          effectiveCollapsed ? 'rounded-lg' : 'rounded-t-lg'
+        }`}
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
+          <GripHorizontal className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          <span className="text-[11px] font-semibold text-slate-800 truncate">
+            {entries.length === 0 ? 'Add Text (Typewriter)' : 'Saved Text (Typewriter)'}
+          </span>
+          {effectiveCollapsed && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 text-[9px] font-bold uppercase tracking-wide shrink-0">
+              Armed
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            disabled={!isArmedForPlacement}
+            onClick={() => {
+              if (!isArmedForPlacement) return;
+              setIsCollapsedToBar((prev) => !prev);
+            }}
+            title={
+              !isArmedForPlacement
+                ? 'Select saved text to arm placement, then click the eye icon to collapse menu to the top bar'
+                : effectiveCollapsed
+                ? 'Expand Saved Text menu'
+                : 'Collapse menu to top bar while armed for placement'
+            }
+            aria-label={effectiveCollapsed ? 'Expand Saved Text menu' : 'Collapse Saved Text menu to top bar'}
+            aria-pressed={effectiveCollapsed}
+            className={`p-1 rounded border transition-colors ${
+              !isArmedForPlacement
+                ? 'bg-slate-100 text-slate-300 border-slate-200 cursor-not-allowed'
+                : effectiveCollapsed
+                ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
+                : 'bg-white text-slate-600 border-slate-300 hover:text-blue-700 hover:border-blue-300 hover:bg-blue-50'
+            }`}
+          >
+            {effectiveCollapsed ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+          </button>
+          <button
+            type="button"
+            onClick={onTogglePin}
+            title={
+              isPinned
+                ? `Pinned (${isDetached ? 'Float' : 'Docked'} mode) — stays open across clicks`
+                : `Unpinned (${isDetached ? 'Float' : 'Docked'} mode) — closes on placement or click outside`
+            }
+            className={`p-1 rounded border transition-colors ${
+              isPinned
+                ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
+                : 'bg-white text-slate-500 border-slate-300 hover:text-slate-900 hover:bg-slate-50'
+            }`}
+          >
+            {isPinned ? <Pin className="w-3 h-3" /> : <PinOff className="w-3 h-3" />}
+          </button>
+          {isDetached && (
+            <button
+              type="button"
+              onClick={onDockBack}
+              title="Dock back to Typewriter ribbon button"
+              className="px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:text-slate-900 bg-white border border-slate-300 rounded hover:bg-slate-50"
+            >
+              Dock
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            title="Close Saved Text menu"
+            className="p-0.5 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/80"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Transparent-Only Helper Hint: readable & non-blocking above the 75% list */}
+      {!effectiveCollapsed && isClickThroughArmed && (
+        <div className="pointer-events-none bg-slate-800/90 text-white px-2.5 py-1 text-[10px] font-medium leading-tight border-x border-slate-700 text-center">
+          Click selection again or press Esc to change • Hold Ctrl/Shift to multi-select
+        </div>
+      )}
+
+      {/* Content Container: collapses away when eye toggle is active while armed */}
+      {!effectiveCollapsed && (
+      <div
+        className={`bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl overflow-hidden transition-opacity duration-150 ${
+          isClickThroughArmed ? 'opacity-75 pointer-events-none' : 'opacity-100 pointer-events-auto'
+        }`}
+      >
+        {/* Saved Entries List */}
+        <div className="max-h-72 overflow-y-auto divide-y divide-slate-100">
+          {visibleEntries.length === 0 ? (
+            <div className="px-3 py-4 text-center text-xs space-y-2">
+              {entries.length === 0 ? (
+                <>
+                  <p className="font-semibold text-blue-600 leading-snug">
+                    No saved text yet. Add text, Auto-Updating &ldquo;Today&rsquo;s Date&rdquo;, or an address.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onOpenEditModal}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold shadow-sm"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Add Text</span>
+                  </button>
+                </>
+              ) : (
+                <p className="text-slate-400">
+                  No visible non-empty saved text entries. Click &ldquo;Edit list&rdquo; below to add or enable entries.
+                </p>
+              )}
+            </div>
+          ) : (
+            visibleEntries.map((entry) => {
+              const resolved = resolveSavedTextEntryValue(entry);
+              const entryUnits = unitsByEntryId.get(entry.id) || [];
+              const addrUnits = entry.kind === 'address' ? getAddressUnits(entry) : [];
+              const tokens =
+                entry.kind !== 'address' && entry.allowSplitting
+                  ? splitSavedTextTokens(resolved)
+                  : [];
+              const hoverRange =
+                entry.kind !== 'address' &&
+                entry.allowSplitting &&
+                hoverToken?.entryId === entry.id
+                  ? resolveHoveredTokenRange(tokens, hoverToken.tokenIdx)
+                  : null;
+
+              const allEntryUnitsSelected =
+                entryUnits.length > 0 &&
+                entryUnits.every((u) => multiSelectedSet.has(u.uid));
+
+              const isEntryActiveFull =
+                allEntryUnitsSelected ||
+                (multiSelectedList.length === 0 &&
+                  Boolean(pendingText) &&
+                  activeSelection?.entryId === entry.id &&
+                  activeSelection.mode === 'full');
+              const isFullHovered = hoverFullEntryId === entry.id;
+
+              const handleFullEntryHoverEnter = () => {
+                setHoverFullEntryId(entry.id);
+                setHoverToken(null);
+                setHoverAddressUnit(null);
+                if (entryUnits.length > 0) {
+                  setHoverOrder(entryUnits[entryUnits.length - 1].order);
+                }
+              };
+
+              const handleFullEntryHoverLeave = () => {
+                setHoverFullEntryId((prev) => (prev === entry.id ? null : prev));
+              };
+
+              const unselectRowIfAlreadyFull = (e: React.MouseEvent): boolean => {
+                if (e.ctrlKey || e.metaKey || e.shiftKey) return false;
+                if (!isEntryActiveFull) return false;
+                setMultiSelectedList([]);
+                setMultiAnchorOrder(null);
+                onClearSavedText?.();
+                return true;
+              };
+
+              const handleFullEntryClick = (e: React.MouseEvent) => {
+                if (unselectRowIfAlreadyFull(e)) return;
+                if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                  applyMultiClick(
+                    entry.id,
+                    entryUnits.map((u) => u.order),
+                    entryUnits.map((u) => u.uid),
+                    e.ctrlKey || e.metaKey,
+                    e.shiftKey
+                  );
+                  return;
+                }
+                setMultiSelectedList(entryUnits.map((u) => u.uid));
+                setMultiAnchorOrder(entryUnits[0]?.order ?? null);
+                onSelectSavedText({
+                  entryId: entry.id,
+                  mode: 'full',
+                  text: resolved,
+                });
+              };
+
+              return (
+                <div
+                  key={entry.id}
+                  className={`flex items-stretch text-xs transition-colors ${
+                    isEntryActiveFull ? 'pointer-events-auto ' : ''
+                  }${
+                    isEntryActiveFull
+                      ? 'bg-blue-600 text-white'
+                      : isFullHovered
+                      ? 'bg-blue-100 text-blue-950'
+                      : 'bg-white text-slate-800'
+                  }`}
+                >
+                  {/* Left selection gutter: hovering highlights full entry light blue; clicking selects full entry */}
+                  <button
+                    type="button"
+                    title="Select entire entry (preserves all commas)"
+                    onMouseEnter={handleFullEntryHoverEnter}
+                    onMouseLeave={handleFullEntryHoverLeave}
+                    onClick={handleFullEntryClick}
+                    className={`w-7 shrink-0 border-r flex items-center justify-center transition-colors ${
+                      isEntryActiveFull
+                        ? 'border-blue-500 bg-blue-700 text-white'
+                        : isFullHovered
+                        ? 'border-blue-200 bg-blue-200/80 text-blue-900'
+                        : 'border-slate-200 bg-slate-50 text-slate-400 hover:bg-blue-200/70 hover:text-blue-800'
+                    }`}
+                  >
+                    <Check
+                      className={`w-3 h-3 ${
+                        isEntryActiveFull || isFullHovered ? 'opacity-100' : 'opacity-40'
+                      }`}
+                    />
+                  </button>
+
+                  {/* Entry body (whitespace to the right of text mirrors full-row hover/click identically) */}
+                  {!entry.allowSplitting ? (
+                    (() => {
+                      const unit = entryUnits[0];
+                      const inShiftPreview =
+                        Boolean(unit && shiftPreviewRange) &&
+                        unit!.order >= shiftPreviewRange![0] &&
+                        unit!.order <= shiftPreviewRange![1];
+                      const inMulti = Boolean(unit && multiSelectedSet.has(unit.uid));
+
+                      return (
+                        <button
+                          type="button"
+                          onMouseEnter={handleFullEntryHoverEnter}
+                          onMouseLeave={handleFullEntryHoverLeave}
+                          onClick={(e) => {
+                            if (unselectRowIfAlreadyFull(e)) return;
+                            if ((e.ctrlKey || e.metaKey || e.shiftKey) && unit) {
+                              applyMultiClick(
+                                entry.id,
+                                [unit.order],
+                                [unit.uid],
+                                e.ctrlKey || e.metaKey,
+                                e.shiftKey
+                              );
+                              return;
+                            }
+                            setMultiSelectedList(unit ? [unit.uid] : []);
+                            setMultiAnchorOrder(unit ? unit.order : null);
+                            onSelectSavedText({
+                              entryId: entry.id,
+                              mode: 'full',
+                              text: resolved,
+                            });
+                          }}
+                          className={`flex-1 min-w-0 px-2.5 py-2 text-left whitespace-pre-wrap break-words leading-snug transition-colors ${
+                            inMulti || isEntryActiveFull ? 'pointer-events-auto ' : ''
+                          }${
+                            inMulti
+                              ? 'bg-blue-600 text-white'
+                              : inShiftPreview
+                              ? 'bg-blue-200 text-blue-950'
+                              : ''
+                          }`}
+                        >
+                          {resolved}
+                        </button>
+                      );
+                    })()
+                  ) : entry.kind === 'address' ? (
+                    <div
+                      onMouseEnter={(e) => {
+                        if (e.target === e.currentTarget) handleFullEntryHoverEnter();
+                      }}
+                      onMouseMove={(e) => {
+                        if (e.target === e.currentTarget) {
+                          if (hoverFullEntryId !== entry.id) setHoverFullEntryId(entry.id);
+                          if (hoverAddressUnit) setHoverAddressUnit(null);
+                          if (entryUnits.length > 0) {
+                            const lastOrd = entryUnits[entryUnits.length - 1].order;
+                            if (hoverOrder !== lastOrd) setHoverOrder(lastOrd);
+                          }
+                        }
+                      }}
+                      onMouseLeave={() => {
+                        handleFullEntryHoverLeave();
+                        setHoverAddressUnit((prev) => (prev?.entryId === entry.id ? null : prev));
+                      }}
+                      onClick={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        handleFullEntryClick(e);
+                      }}
+                      className="flex-1 min-w-0 px-2.5 py-2 text-left whitespace-pre-wrap break-words leading-snug cursor-pointer"
+                    >
+                      <span
+                        data-inline-content="true"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          unselectRowIfAlreadyFull(e);
+                        }}
+                      >
+                        {addrUnits.map((au, uIdx) => {
+                          const unit = entryUnits[uIdx];
+                          const inMulti = Boolean(unit && multiSelectedSet.has(unit.uid));
+                          const inShiftPreview =
+                            Boolean(unit && shiftPreviewRange) &&
+                            unit!.order >= shiftPreviewRange![0] &&
+                            unit!.order <= shiftPreviewRange![1];
+                          const isUnitHovered =
+                            hoverAddressUnit?.entryId === entry.id &&
+                            hoverAddressUnit.unitIdx === uIdx;
+                          const isActiveSingleUnit =
+                            multiSelectedList.length === 0 &&
+                            Boolean(pendingText) &&
+                            activeSelection?.entryId === entry.id &&
+                            activeSelection.mode === 'chunk' &&
+                            activeSelection.startIdx === uIdx;
+
+                          return (
+                            <React.Fragment key={`${entry.id}-addr-${uIdx}`}>
+                              {uIdx > 0 && ' '}
+                              <span
+                                onMouseEnter={() => {
+                                  setHoverFullEntryId(null);
+                                  setHoverAddressUnit({ entryId: entry.id, unitIdx: uIdx });
+                                  if (unit) setHoverOrder(unit.order);
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (unselectRowIfAlreadyFull(e)) return;
+                                  if (
+                                    !e.ctrlKey &&
+                                    !e.metaKey &&
+                                    !e.shiftKey &&
+                                    (inMulti || isActiveSingleUnit)
+                                  ) {
+                                    setMultiSelectedList([]);
+                                    setMultiAnchorOrder(null);
+                                    onClearSavedText?.();
+                                    return;
+                                  }
+                                  if ((e.ctrlKey || e.metaKey || e.shiftKey) && unit) {
+                                    applyMultiClick(
+                                      entry.id,
+                                      [unit.order],
+                                      [unit.uid],
+                                      e.ctrlKey || e.metaKey,
+                                      e.shiftKey
+                                    );
+                                    return;
+                                  }
+                                  setMultiSelectedList(unit ? [unit.uid] : []);
+                                  setMultiAnchorOrder(unit ? unit.order : null);
+                                  // Partial insertion strips leading & trailing commas while preserving internal commas & periods
+                                  onSelectSavedText({
+                                    entryId: entry.id,
+                                    mode: 'chunk',
+                                    text: au.partial,
+                                    startIdx: uIdx,
+                                    endIdx: uIdx,
+                                  });
+                                }}
+                                title={
+                                  inMulti || isActiveSingleUnit
+                                    ? `Click again to unselect "${au.partial}"`
+                                    : `Partial unit: "${au.partial}"`
+                                }
+                                className={`rounded-[2px] px-0.5 -mx-0.5 transition-colors ${
+                                  inMulti || isActiveSingleUnit
+                                    ? 'pointer-events-auto cursor-pointer bg-blue-600 text-white'
+                                    : !isEntryActiveFull &&
+                                      !isFullHovered &&
+                                      (inShiftPreview || isUnitHovered)
+                                    ? 'bg-blue-200 text-blue-950'
+                                    : ''
+                                }`}
+                              >
+                                {au.raw}
+                              </span>
+                            </React.Fragment>
+                          );
+                        })}
+                      </span>
+                    </div>
+                  ) : (
+                    <div
+                      onMouseEnter={(e) => {
+                        if (e.target === e.currentTarget) handleFullEntryHoverEnter();
+                      }}
+                      onMouseMove={(e) => {
+                        if (e.target === e.currentTarget) {
+                          if (hoverFullEntryId !== entry.id) setHoverFullEntryId(entry.id);
+                          if (hoverToken) setHoverToken(null);
+                          if (entryUnits.length > 0) {
+                            const lastOrd = entryUnits[entryUnits.length - 1].order;
+                            if (hoverOrder !== lastOrd) setHoverOrder(lastOrd);
+                          }
+                        }
+                      }}
+                      onMouseLeave={() => {
+                        handleFullEntryHoverLeave();
+                        setHoverToken((prev) => (prev?.entryId === entry.id ? null : prev));
+                      }}
+                      onClick={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        handleFullEntryClick(e);
+                      }}
+                      className="flex-1 min-w-0 px-2.5 py-2 text-left whitespace-pre-wrap break-words leading-snug cursor-pointer"
+                    >
+                      <span
+                        data-inline-content="true"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          unselectRowIfAlreadyFull(e);
+                        }}
+                      >
+                        {tokens.map((tok, tIdx) => {
+                          const tokUnit = entryUnits.find((u) => u.tokenIdx === tIdx);
+                          const inHoverRange =
+                            hoverRange !== null &&
+                            tIdx >= hoverRange.startIdx &&
+                            tIdx <= hoverRange.endIdx;
+                          const inMulti = Boolean(tokUnit && multiSelectedSet.has(tokUnit.uid));
+                          const inShiftPreview =
+                            Boolean(tokUnit && shiftPreviewRange) &&
+                            tokUnit!.order >= shiftPreviewRange![0] &&
+                            tokUnit!.order <= shiftPreviewRange![1];
+                          const inActiveChunk =
+                            Boolean(pendingText) &&
+                            activeSelection?.entryId === entry.id &&
+                            activeSelection.mode === 'chunk' &&
+                            activeSelection.startIdx !== undefined &&
+                            activeSelection.endIdx !== undefined &&
+                            tIdx >= activeSelection.startIdx &&
+                            tIdx <= activeSelection.endIdx;
+
+                          return (
+                            <span
+                              key={`${entry.id}-tok-${tIdx}`}
+                              onMouseEnter={() => {
+                                setHoverFullEntryId(null);
+                                setHoverToken({ entryId: entry.id, tokenIdx: tIdx });
+                                if (tokUnit) {
+                                  setHoverOrder(tokUnit.order);
+                                } else {
+                                  const resolvedHover = resolveHoveredTokenRange(tokens, tIdx);
+                                  if (resolvedHover) {
+                                    const matching = entryUnits.find(
+                                      (u) =>
+                                        u.tokenIdx !== undefined &&
+                                        u.tokenIdx >= resolvedHover.startIdx &&
+                                        u.tokenIdx <= resolvedHover.endIdx
+                                    );
+                                    if (matching) setHoverOrder(matching.order);
+                                  }
+                                }
+                              }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (unselectRowIfAlreadyFull(e)) return;
+                                if (
+                                  !e.ctrlKey &&
+                                  !e.metaKey &&
+                                  !e.shiftKey &&
+                                  (inMulti || inActiveChunk)
+                                ) {
+                                  setMultiSelectedList([]);
+                                  setMultiAnchorOrder(null);
+                                  onClearSavedText?.();
+                                  return;
+                                }
+                                const resolvedChunk = resolveHoveredTokenRange(tokens, tIdx);
+                                if (!resolvedChunk) return;
+
+                                const matchingUnits = entryUnits.filter(
+                                  (u) =>
+                                    u.tokenIdx !== undefined &&
+                                    u.tokenIdx >= resolvedChunk.startIdx &&
+                                    u.tokenIdx <= resolvedChunk.endIdx
+                                );
+
+                                if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                                  if (matchingUnits.length > 0) {
+                                    applyMultiClick(
+                                      entry.id,
+                                      matchingUnits.map((u) => u.order),
+                                      matchingUnits.map((u) => u.uid),
+                                      e.ctrlKey || e.metaKey,
+                                      e.shiftKey
+                                    );
+                                    return;
+                                  }
+                                }
+
+                                setMultiSelectedList(matchingUnits.map((u) => u.uid));
+                                setMultiAnchorOrder(matchingUnits[0]?.order ?? null);
+                                onSelectSavedText({
+                                  entryId: entry.id,
+                                  mode: 'chunk',
+                                  text: resolvedChunk.text,
+                                  startIdx: resolvedChunk.startIdx,
+                                  endIdx: resolvedChunk.endIdx,
+                                });
+                              }}
+                              className={`rounded-[2px] transition-colors ${
+                                inMulti || inActiveChunk
+                                  ? 'pointer-events-auto cursor-pointer bg-blue-600 text-white'
+                                  : !isEntryActiveFull &&
+                                    !isFullHovered &&
+                                    (inShiftPreview || inHoverRange)
+                                  ? 'bg-blue-200 text-blue-950'
+                                  : ''
+                              }`}
+                            >
+                              {tok.value}
+                            </span>
+                          );
+                        })}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Multi-select hint banner positioned between the saved text list and "Edit list" */}
+        {(ctrlPressed || shiftPressed || multiSelectedList.length > 1) && (
+          <div className="px-2.5 py-1 bg-blue-50/90 border-t border-blue-200/70 flex items-center justify-between text-[10px] text-blue-800">
+            <span>
+              {multiSelectedList.length > 1
+                ? `${multiSelectedList.length} units selected (Ctrl/Shift to adjust)`
+                : shiftPressed
+                ? 'Shift: click or hover range to multi-select'
+                : 'Ctrl: click units to toggle multi-select'}
+            </span>
+            {multiSelectedList.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMultiSelectedList([]);
+                  setMultiAnchorOrder(null);
+                  onClearSavedText?.();
+                }}
+                className="font-semibold text-blue-700 hover:text-blue-950 underline"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Footer: Signatures (Pacifico) + Edit list */}
+        <div className="border-t border-slate-200 bg-slate-50 px-2 py-1.5 flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onOpenSignatureDropdown}
+            title="Open Signatures & Stamps menu"
+            style={{ fontFamily: '"Pacifico", cursive' }}
+            className="flex-1 flex items-center justify-center px-2.5 py-1 rounded text-[14px] leading-tight text-slate-700 hover:text-blue-700 hover:bg-blue-50 border border-transparent hover:border-blue-200 transition-colors"
+          >
+            Signatures
+          </button>
+          <div className="w-px h-4 bg-slate-200 shrink-0" />
+          <button
+            type="button"
+            onClick={onOpenEditModal}
+            className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium text-slate-700 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>Edit list</span>
+          </button>
+        </div>
+      </div>
+      )}
+        </div>
+      )}
+    </OverlayPortal>
+  );
+};
+
+// =========================================================================
+// ADJUST SNAP MODAL (Global Typewriter & Signature Snap Offset Preferences)
+// =========================================================================
+export const AdjustSnapModal: React.FC<{
+  offsets: SnapOffsetSettings;
+  initialTool?: 'typewriter' | 'signature';
+  previewFontFamily?: string;
+  previewFontWeight?: string;
+  previewFontStyle?: string;
+  previewLineHeight?: number;
+  onChange: (next: SnapOffsetSettings) => void;
+  onResetDefaults: () => void;
+  onClose: () => void;
+}> = ({
+  offsets,
+  initialTool = 'typewriter',
+  previewFontFamily = 'Helvetica, Arial, sans-serif',
+  previewFontWeight = 'normal',
+  previewFontStyle = 'normal',
+  previewLineHeight = 1,
+  onChange,
+  onResetDefaults,
+  onClose,
+}) => {
+  const [selectedTarget, setSelectedTarget] = useState<'typewriter' | 'signature'>(initialTool);
+  const currentPrefs = offsets[selectedTarget];
+
+  const [underscoreDraft, setUnderscoreDraft] = useState<string>(
+    currentPrefs.underscoreOffsetPct.toFixed(2)
+  );
+  const [vectorDraft, setVectorDraft] = useState<string>(
+    currentPrefs.vectorOffsetPct.toFixed(2)
+  );
+
+  useEffect(() => {
+    setSelectedTarget(initialTool);
+  }, [initialTool]);
+
+  useEffect(() => {
+    setUnderscoreDraft(offsets[selectedTarget].underscoreOffsetPct.toFixed(2));
+    setVectorDraft(offsets[selectedTarget].vectorOffsetPct.toFixed(2));
+  }, [selectedTarget, offsets]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onClose]);
+
+  const parseOffsetPct = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (
+      trimmed === '' ||
+      trimmed === '-' ||
+      trimmed === '+' ||
+      trimmed === '.' ||
+      trimmed === '-.' ||
+      trimmed === '+.'
+    ) {
+      return null;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) return null;
+    return Math.round(Math.max(-200, Math.min(200, parsed)) * 100) / 100;
+  };
+
+  const updateField = (field: 'underscoreOffsetPct' | 'vectorOffsetPct', val: number) => {
+    onChange({
+      ...offsets,
+      [selectedTarget]: {
+        ...offsets[selectedTarget],
+        [field]: val,
+      },
+    });
+  };
+
+  const commitDraft = (field: 'underscoreOffsetPct' | 'vectorOffsetPct', draft: string) => {
+    const parsed = parseOffsetPct(draft);
+    if (parsed === null) {
+      const resetVal = offsets[selectedTarget][field];
+      if (field === 'underscoreOffsetPct') setUnderscoreDraft(resetVal.toFixed(2));
+      else setVectorDraft(resetVal.toFixed(2));
+      return;
+    }
+    updateField(field, parsed);
+    if (field === 'underscoreOffsetPct') setUnderscoreDraft(parsed.toFixed(2));
+    else setVectorDraft(parsed.toFixed(2));
+  };
+
+  // Exact 100% PDF scale (1pt = 96/72 CSS px -> 12pt font = 16px, 2pt vector line = 2.667px)
+  const PT_TO_PX = 96 / 72;
+  const PREVIEW_W_PX = 420;
+  const PREVIEW_H_PX = 76;
+  const PREVIEW_W_PT = PREVIEW_W_PX / PT_TO_PX; // 315pt
+  const PREVIEW_H_PT = PREVIEW_H_PX / PT_TO_PX; // 57pt
+
+  const normalizedFontFamily = normalizeToStandardPdfFontFamily(previewFontFamily);
+  const lineH = Math.max(0.8, previewLineHeight || 1);
+  const singleLineHeightPt =
+    selectedTarget === 'typewriter' ? 12 * lineH : SIGNATURE_REF_TEXT_HEIGHT_PT;
+  const descent12Pt = getFontDescentPt(
+    12,
+    normalizedFontFamily,
+    previewFontWeight,
+    previewFontStyle
+  );
+
+  // Synthetic 12pt Underscore target matching real PDF PageSnapTargets
+  const UNDERSCORE_BASE_PT = 39; // 52px
+  const underscoreTargets = useMemo<PageSnapTargets>(
+    () => ({
+      textLines: [
+        {
+          xMinPt: 15,
+          xMaxPt: 155,
+          baselineYPt: UNDERSCORE_BASE_PT,
+          descenderYPt: UNDERSCORE_BASE_PT + 2.4,
+          ascenderYPt: UNDERSCORE_BASE_PT - 9.6,
+          fontSizePt: 12,
+        },
+      ],
+      textChunks: [],
+      vectorLines: [
+        {
+          orientation: 'h',
+          posPt: UNDERSCORE_BASE_PT + 1.5,
+          startPt: 64,
+          endPt: 155,
+          thicknessPt: 0.72,
+          source: 'vector',
+          origin: 'line-equiv-text',
+          baselineYPt: UNDERSCORE_BASE_PT,
+          fontSizePt: 12,
+        },
+      ],
+    }),
+    []
+  );
+
+  // Synthetic 2pt Vector Line target matching real PDF PageSnapTargets
+  const VECTOR_TOP_PT = 39; // 52px
+  const VECTOR_THICKNESS_PT = 2;
+  const vectorTargets = useMemo<PageSnapTargets>(
+    () => ({
+      textLines: [],
+      textChunks: [],
+      vectorLines: [
+        {
+          orientation: 'h',
+          posPt: VECTOR_TOP_PT + VECTOR_THICKNESS_PT / 2,
+          startPt: 30,
+          endPt: 180,
+          thicknessPt: VECTOR_THICKNESS_PT,
+          source: 'vector',
+          origin: 'vector',
+        },
+      ],
+    }),
+    []
+  );
+
+  const previewMath = useMemo(() => {
+    const solveTw = (targets: PageSnapTargets, rawYPt: number, offs: SnapOffsetSettings) =>
+      solveSmartTypewriterSnap({
+        rawXPt: 70,
+        rawYPt,
+        pageWidthPt: PREVIEW_W_PT,
+        pageHeightPt: PREVIEW_H_PT,
+        scale: PT_TO_PX,
+        fontSizePt: 12,
+        fontFamily: normalizedFontFamily,
+        fontWeight: previewFontWeight,
+        fontStyle: previewFontStyle,
+        lineHeight: lineH,
+        targets,
+        useBaseline: true,
+        useBelowText: false,
+        useTopOfText: false,
+        useLineSnap: true,
+        smartAlign: false,
+        snapOffsetSettings: offs,
+      });
+
+    const solveStamp = (targets: PageSnapTargets, rawYPt: number, offs: SnapOffsetSettings) =>
+      solveSmartStampSnap({
+        rawXPt: 98,
+        rawYPt,
+        pageWidthPt: PREVIEW_W_PT,
+        pageHeightPt: PREVIEW_H_PT,
+        scale: PT_TO_PX,
+        baseWidthPt: 72,
+        baseHeightPt: 20,
+        writingLineOffsetY: 0.85,
+        centerOffsetX: 0.5,
+        targets,
+        useBaseline: true,
+        useBelowText: false,
+        useTopOfText: false,
+        useLineSnap: true,
+        smartAlign: false,
+        snapOffsetSettings: offs,
+      });
+
+    return {
+      baseUnderscoreTw: solveTw(underscoreTargets, UNDERSCORE_BASE_PT, DEFAULT_SNAP_OFFSET_SETTINGS),
+      activeUnderscoreTw: solveTw(underscoreTargets, UNDERSCORE_BASE_PT, offsets),
+      baseVectorTw: solveTw(vectorTargets, VECTOR_TOP_PT, DEFAULT_SNAP_OFFSET_SETTINGS),
+      activeVectorTw: solveTw(vectorTargets, VECTOR_TOP_PT, offsets),
+      baseUnderscoreStamp: solveStamp(
+        underscoreTargets,
+        UNDERSCORE_BASE_PT,
+        DEFAULT_SNAP_OFFSET_SETTINGS
+      ),
+      activeUnderscoreStamp: solveStamp(underscoreTargets, UNDERSCORE_BASE_PT, offsets),
+      baseVectorStamp: solveStamp(vectorTargets, VECTOR_TOP_PT, DEFAULT_SNAP_OFFSET_SETTINGS),
+      activeVectorStamp: solveStamp(vectorTargets, VECTOR_TOP_PT, offsets),
+    };
+  }, [
+    PREVIEW_H_PT,
+    PREVIEW_W_PT,
+    PT_TO_PX,
+    lineH,
+    normalizedFontFamily,
+    offsets,
+    previewFontStyle,
+    previewFontWeight,
+    underscoreTargets,
+    vectorTargets,
+  ]);
+
+  const underscoreWritingLinePx =
+    (selectedTarget === 'typewriter'
+      ? previewMath.baseUnderscoreTw.baselineYPt
+      : previewMath.baseUnderscoreStamp.writingLineYPt) * PT_TO_PX;
+  const vectorWritingLinePx =
+    (selectedTarget === 'typewriter'
+      ? previewMath.baseVectorTw.baselineYPt
+      : previewMath.baseVectorStamp.writingLineYPt) * PT_TO_PX;
+
+  const isAllZero =
+    offsets.typewriter.underscoreOffsetPct === DEFAULT_SNAP_OFFSET_SETTINGS.typewriter.underscoreOffsetPct &&
+    offsets.typewriter.vectorOffsetPct === DEFAULT_SNAP_OFFSET_SETTINGS.typewriter.vectorOffsetPct &&
+    offsets.signature.underscoreOffsetPct === DEFAULT_SNAP_OFFSET_SETTINGS.signature.underscoreOffsetPct &&
+    offsets.signature.vectorOffsetPct === DEFAULT_SNAP_OFFSET_SETTINGS.signature.vectorOffsetPct;
+
+  return (
+    <ModalShell title="Adjust Snap Offsets" onClose={onClose} maxWidth="max-w-lg">
+      <div className="space-y-4">
+        {/* Global Tool Target Selector */}
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+          <div className="inline-flex rounded-md bg-slate-100 p-0.5 border border-slate-200">
+            <button
+              type="button"
+              onClick={() => setSelectedTarget('typewriter')}
+              className={`px-3 py-1 rounded text-xs font-semibold transition-colors ${
+                selectedTarget === 'typewriter'
+                  ? 'bg-white text-blue-700 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Text (Typewriter)
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedTarget('signature')}
+              className={`px-3 py-1 rounded text-xs font-semibold transition-colors ${
+                selectedTarget === 'signature'
+                  ? 'bg-white text-blue-700 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Signatures
+            </button>
+          </div>
+          <span className="text-[11px] text-slate-500">
+            Global preference · Saved across all PDFs
+          </span>
+        </div>
+
+        {/* SECTION 1: TEXT UNDERSCORES */}
+        <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h4 className="text-xs font-semibold text-slate-800">1. Text Underscores</h4>
+              <p className="text-[11px] text-slate-600 leading-snug mt-0.5">
+                {selectedTarget === 'typewriter'
+                  ? 'Targets the real text baseline rather than variable underscore ink boxes, keeping typed text aligned row-for-row with adjacent text.'
+                  : 'Snaps the signature writing line directly to the text-derived underscore baseline (no automatic font descent offset).'}
+              </p>
+            </div>
+            <label className="shrink-0 flex flex-col items-end gap-0.5">
+              <span className="text-[10px] font-medium text-slate-500">Offset (%)</span>
+              <span className="flex items-center gap-1">
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="Text Underscores Offset Percentage"
+                  value={underscoreDraft}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setUnderscoreDraft(val);
+                    const parsed = parseOffsetPct(val);
+                    if (parsed !== null) {
+                      updateField('underscoreOffsetPct', parsed);
+                    }
+                  }}
+                  onBlur={() => commitDraft('underscoreOffsetPct', underscoreDraft)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      commitDraft('underscoreOffsetPct', underscoreDraft);
+                      (e.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
+                  className="w-16 h-7 px-1.5 text-xs font-mono tabular-nums text-right bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                />
+                <span className="text-xs text-slate-500 font-mono">%</span>
+              </span>
+            </label>
+          </div>
+
+          {/* 12pt Live Underscore Preview (Real Solver + Typewriter DOM Box) */}
+          <div className="rounded border border-slate-200 bg-white overflow-x-auto">
+            <div
+              className="relative mx-auto overflow-hidden select-none"
+              style={{ width: PREVIEW_W_PX, height: PREVIEW_H_PX }}
+            >
+              <svg
+                width={PREVIEW_W_PX}
+                height={PREVIEW_H_PX}
+                viewBox={`0 0 ${PREVIEW_W_PX} ${PREVIEW_H_PX}`}
+                className="block pointer-events-none"
+              >
+                {/* Calculated Writing Line guide across preview */}
+                <line
+                  x1={12}
+                  y1={underscoreWritingLinePx}
+                  x2={330}
+                  y2={underscoreWritingLinePx}
+                  stroke="#0284C7"
+                  strokeWidth="1"
+                  strokeDasharray="4 3"
+                />
+                <text
+                  x={336}
+                  y={underscoreWritingLinePx + 3.5}
+                  fill="#0284C7"
+                  fontSize="10"
+                  fontFamily="system-ui, -apple-system, sans-serif"
+                  fontWeight="600"
+                >
+                  Writing line
+                </text>
+
+                {/* Native 12pt Example:_________ on real baseline */}
+                <text
+                  x={20}
+                  y={UNDERSCORE_BASE_PT * PT_TO_PX}
+                  fill="#0F172A"
+                  fontSize={12 * PT_TO_PX}
+                  fontFamily="Helvetica, Arial, sans-serif"
+                >
+                  Example:_________
+                </text>
+
+                {selectedTarget === 'signature' && (
+                  <g>
+                    <line
+                      x1={previewMath.activeUnderscoreStamp.boxLeftPt * PT_TO_PX}
+                      y1={previewMath.activeUnderscoreStamp.writingLineYPt * PT_TO_PX}
+                      x2={
+                        (previewMath.activeUnderscoreStamp.boxLeftPt +
+                          previewMath.activeUnderscoreStamp.boxWidthPt) *
+                        PT_TO_PX
+                      }
+                      y2={previewMath.activeUnderscoreStamp.writingLineYPt * PT_TO_PX}
+                      stroke="#94A3B8"
+                      strokeWidth="1"
+                      strokeDasharray="2 2"
+                    />
+                    <text
+                      x={previewMath.activeUnderscoreStamp.boxLeftPt * PT_TO_PX + 6}
+                      y={previewMath.activeUnderscoreStamp.writingLineYPt * PT_TO_PX - 2}
+                      fill="#64748B"
+                      fontSize="17"
+                      style={{ fontFamily: '"Pacifico", cursive' }}
+                    >
+                      Signature
+                    </text>
+                  </g>
+                )}
+              </svg>
+
+              {selectedTarget === 'typewriter' && (
+                <div
+                  style={{
+                    left: previewMath.activeUnderscoreTw.boxLeftPt * PT_TO_PX,
+                    top: previewMath.activeUnderscoreTw.boxTopPt * PT_TO_PX,
+                    width: previewMath.activeUnderscoreTw.boxWidthPt * PT_TO_PX,
+                    fontFamily: normalizedFontFamily,
+                    fontWeight: previewFontWeight || 'normal',
+                    fontStyle: previewFontStyle || 'normal',
+                    fontSize: 12 * PT_TO_PX,
+                    lineHeight: lineH,
+                    padding: '0 2px',
+                    color: '#475569',
+                    textAlign: previewMath.activeUnderscoreTw.textAlign,
+                    opacity: 0.78,
+                  }}
+                  className="absolute pointer-events-none whitespace-nowrap select-none rounded-[2px] outline-1 outline-dashed outline-cyan-500/75"
+                >
+                  {previewMath.activeUnderscoreTw.placeholderText}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="flex items-center justify-between text-[10px] text-slate-500">
+            <span>
+              % of {selectedTarget === 'typewriter' ? `12pt line height (${singleLineHeightPt.toFixed(1)}pt)` : `12pt reference height (${SIGNATURE_REF_TEXT_HEIGHT_PT}pt)`}
+            </span>
+            <span>+ moves up · − moves down · 2 decimals</span>
+          </div>
+        </div>
+
+        {/* SECTION 2: VECTOR LINES */}
+        <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h4 className="text-xs font-semibold text-slate-800">2. Vector Lines</h4>
+              <p className="text-[11px] text-slate-600 leading-snug mt-0.5">
+                {selectedTarget === 'typewriter'
+                  ? 'Places the text baseline 1/3 of the active font bottom-to-baseline descent above the top of drawn PDF vector lines, plus your offset.'
+                  : 'Aligns the calibrated signature writing line to the top edge of drawn PDF vector lines, plus your offset.'}
+              </p>
+            </div>
+            <label className="shrink-0 flex flex-col items-end gap-0.5">
+              <span className="text-[10px] font-medium text-slate-500">Offset (%)</span>
+              <span className="flex items-center gap-1">
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="Vector Lines Offset Percentage"
+                  value={vectorDraft}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setVectorDraft(val);
+                    const parsed = parseOffsetPct(val);
+                    if (parsed !== null) {
+                      updateField('vectorOffsetPct', parsed);
+                    }
+                  }}
+                  onBlur={() => commitDraft('vectorOffsetPct', vectorDraft)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      commitDraft('vectorOffsetPct', vectorDraft);
+                      (e.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
+                  className="w-16 h-7 px-1.5 text-xs font-mono tabular-nums text-right bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                />
+                <span className="text-xs text-slate-500 font-mono">%</span>
+              </span>
+            </label>
+          </div>
+
+          {/* 12pt Live Vector Line Preview (Exact PDF 2pt Vector + Solver + Typewriter DOM Flow) */}
+          <div className="rounded border border-slate-200 bg-white overflow-x-auto">
+            <div
+              className="relative mx-auto overflow-hidden select-none"
+              style={{ width: PREVIEW_W_PX, height: PREVIEW_H_PX }}
+            >
+              <svg
+                width={PREVIEW_W_PX}
+                height={PREVIEW_H_PX}
+                viewBox={`0 0 ${PREVIEW_W_PX} ${PREVIEW_H_PX}`}
+                className="block pointer-events-none"
+              >
+                {/* Solid 2pt black Vector Line (top edge at VECTOR_TOP_PT * PT_TO_PX) */}
+                <line
+                  x1={30 * PT_TO_PX}
+                  y1={(VECTOR_TOP_PT + VECTOR_THICKNESS_PT / 2) * PT_TO_PX}
+                  x2={180 * PT_TO_PX}
+                  y2={(VECTOR_TOP_PT + VECTOR_THICKNESS_PT / 2) * PT_TO_PX}
+                  stroke="#0F172A"
+                  strokeWidth={VECTOR_THICKNESS_PT * PT_TO_PX}
+                />
+
+                {/* Calculated Writing Line (for Typewriter: 1/3 descent above vector top edge; for Signature: top edge) */}
+                <line
+                  x1={12}
+                  y1={vectorWritingLinePx}
+                  x2={330}
+                  y2={vectorWritingLinePx}
+                  stroke="#0284C7"
+                  strokeWidth="1"
+                  strokeDasharray="4 3"
+                />
+                <text
+                  x={336}
+                  y={vectorWritingLinePx + 3.5}
+                  fill="#0284C7"
+                  fontSize="10"
+                  fontFamily="system-ui, -apple-system, sans-serif"
+                  fontWeight="600"
+                >
+                  Writing line
+                </text>
+
+                {selectedTarget === 'signature' && (
+                  <g>
+                    <line
+                      x1={previewMath.activeVectorStamp.boxLeftPt * PT_TO_PX}
+                      y1={previewMath.activeVectorStamp.writingLineYPt * PT_TO_PX}
+                      x2={
+                        (previewMath.activeVectorStamp.boxLeftPt +
+                          previewMath.activeVectorStamp.boxWidthPt) *
+                        PT_TO_PX
+                      }
+                      y2={previewMath.activeVectorStamp.writingLineYPt * PT_TO_PX}
+                      stroke="#94A3B8"
+                      strokeWidth="1"
+                      strokeDasharray="2 2"
+                    />
+                    <text
+                      x={previewMath.activeVectorStamp.boxLeftPt * PT_TO_PX + 6}
+                      y={previewMath.activeVectorStamp.writingLineYPt * PT_TO_PX - 2}
+                      fill="#64748B"
+                      fontSize="17"
+                      style={{ fontFamily: '"Pacifico", cursive' }}
+                    >
+                      Signature
+                    </text>
+                  </g>
+                )}
+              </svg>
+
+              {selectedTarget === 'typewriter' && (
+                <div
+                  style={{
+                    left: previewMath.activeVectorTw.boxLeftPt * PT_TO_PX,
+                    top: previewMath.activeVectorTw.boxTopPt * PT_TO_PX,
+                    width: previewMath.activeVectorTw.boxWidthPt * PT_TO_PX,
+                    fontFamily: normalizedFontFamily,
+                    fontWeight: previewFontWeight || 'normal',
+                    fontStyle: previewFontStyle || 'normal',
+                    fontSize: 12 * PT_TO_PX,
+                    lineHeight: lineH,
+                    padding: '0 2px',
+                    color: '#475569',
+                    textAlign: previewMath.activeVectorTw.textAlign,
+                    opacity: 0.78,
+                  }}
+                  className="absolute pointer-events-none whitespace-nowrap select-none rounded-[2px] outline-1 outline-dashed outline-cyan-500/75"
+                >
+                  {previewMath.activeVectorTw.placeholderText}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="flex items-center justify-between text-[10px] text-slate-500">
+            <span>
+              {selectedTarget === 'typewriter'
+                ? `Auto lift: 1/3 descent (${(descent12Pt / 3).toFixed(2)}pt at 12pt)`
+                : `Vector line thickness shown: 2pt`}
+            </span>
+            <span>+ moves up · − moves down · 2 decimals</span>
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            disabled={isAllZero}
+            onClick={onResetDefaults}
+            className="px-3 py-1.5 text-xs font-medium rounded border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+          >
+            Reset (0.00%)
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold rounded bg-blue-600 text-white hover:bg-blue-700 transition-colors"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+// =========================================================================
+// FORM FIELD PROPERTIES MODAL
+// =========================================================================
+interface FormFieldPropertiesModalProps {
+  annotation: PdfAnnotation;
+  pageDimensionsPt: { width: number; height: number };
+  onSave: (patch: Partial<PdfAnnotation>) => void;
+  onClose: () => void;
+}
+
+const FORM_FIELD_COLOR_PRESETS = [
+  '#0F172A',
+  '#1D4ED8',
+  '#DC2626',
+  '#16A34A',
+  '#D97706',
+  '#FFFFFF',
+  'transparent',
+];
+
+export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> = ({
+  annotation,
+  pageDimensionsPt,
+  onSave,
+  onClose,
+}) => {
+  const [activeTab, setActiveTab] = useState<'general' | 'appearance' | 'options' | 'position'>('general');
+  const [fieldName, setFieldName] = useState(annotation.fieldName || '');
+  const [defaultValue, setDefaultValue] = useState(annotation.formField?.defaultValue || '');
+  const [valueText, setValueText] = useState(annotation.text || '');
+  const [readOnly, setReadOnly] = useState(Boolean(annotation.formField?.readOnly));
+  const [required, setRequired] = useState(Boolean(annotation.formField?.required));
+
+  const [shrinkToFit, setShrinkToFit] = useState(Boolean(annotation.formField?.shrinkToFit));
+  const [fontFamily, setFontFamily] = useState(
+    normalizeToStandardPdfFontFamily(annotation.style.fontFamily)
+  );
+  const [fontSize, setFontSize] = useState<number>(annotation.style.fontSize || 11);
+  const [fontWeight, setFontWeight] = useState<'normal' | 'bold'>(
+    annotation.style.fontWeight === 'bold' ? 'bold' : 'normal'
+  );
+  const [fontStyle, setFontStyle] = useState<'normal' | 'italic'>(
+    annotation.style.fontStyle === 'italic' ? 'italic' : 'normal'
+  );
+  const [underline, setUnderline] = useState(Boolean(annotation.style.underline));
+  const [strikethrough, setStrikethrough] = useState(Boolean(annotation.style.strikethrough));
+  const [textColor, setTextColor] = useState(annotation.style.textColor || '#0F172A');
+  const [textOpacity, setTextOpacity] = useState<number>(annotation.style.textOpacity ?? 1);
+
+  const [strokeColor, setStrokeColor] = useState(annotation.style.strokeColor || '#64748B');
+  const [borderOpacity, setBorderOpacity] = useState<number>(annotation.style.borderOpacity ?? 1);
+  const [strokeWidth, setStrokeWidth] = useState<number>(annotation.style.strokeWidth ?? 1);
+  const [lineStyle, setLineStyle] = useState<LineStyle>(annotation.style.lineStyle || 'solid');
+
+  const [fillColor, setFillColor] = useState(annotation.style.fillColor || '#FFFFFF');
+  const [fillOpacity, setFillOpacity] = useState<number>(annotation.style.fillOpacity ?? 1);
+
+  const [textAlign, setTextAlign] = useState<TextAlignment>(
+    annotation.style.textAlign || annotation.textAlign || 'left'
+  );
+  const [verticalAlign, setVerticalAlign] = useState<TextVerticalAlign>(
+    annotation.style.verticalAlign || 'middle'
+  );
+  const [lineHeight, setLineHeight] = useState<number>(annotation.style.lineHeight ?? 1);
+  const [multiline, setMultiline] = useState(Boolean(annotation.formField?.multiline));
+  const [password, setPassword] = useState(Boolean(annotation.formField?.password));
+  const [scrollLongText, setScrollLongText] = useState(
+    annotation.formField?.scrollLongText !== false
+  );
+  const [comb, setComb] = useState(Boolean(annotation.formField?.comb));
+  const [maxLengthStr, setMaxLengthStr] = useState<string>(
+    annotation.formField?.maxLength ? String(annotation.formField.maxLength) : ''
+  );
+
+  const pw = Math.max(72, pageDimensionsPt.width || 612);
+  const ph = Math.max(72, pageDimensionsPt.height || 792);
+  const [leftPt, setLeftPt] = useState<number>(Math.round(annotation.x * pw * 10) / 10);
+  const [topPt, setTopPt] = useState<number>(Math.round(annotation.y * ph * 10) / 10);
+  const [widthPt, setWidthPt] = useState<number>(Math.round(annotation.width * pw * 10) / 10);
+  const [heightPt, setHeightPt] = useState<number>(Math.round(annotation.height * ph * 10) / 10);
+
+  const handleSave = () => {
+    const parsedMax = parseInt(maxLengthStr.trim(), 10);
+    const cleanMaxLen = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : undefined;
+
+    const nextFormField: FormFieldConfig = {
+      ...annotation.formField,
+      shrinkToFit,
+      multiline,
+      password,
+      readOnly,
+      required,
+      scrollLongText,
+      comb: comb && Boolean(cleanMaxLen) && !multiline && !password,
+      maxLength: cleanMaxLen,
+      defaultValue,
+    };
+
+    const nextStyle: AnnotationStyle = {
+      ...annotation.style,
+      fontFamily,
+      fontSize: Math.max(3, Math.min(72, fontSize)),
+      fontWeight,
+      fontStyle,
+      underline,
+      strikethrough,
+      textColor: textColor === 'transparent' ? '#0F172A' : textColor,
+      textOpacity,
+      strokeColor,
+      borderOpacity: strokeColor === 'transparent' ? 0 : borderOpacity,
+      strokeWidth: Math.max(0, Math.min(12, strokeWidth)),
+      lineStyle,
+      fillColor,
+      fillOpacity: fillColor === 'transparent' ? 0 : fillOpacity,
+      textAlign,
+      verticalAlign,
+      lineHeight: Math.max(0.8, Math.min(3, lineHeight)),
+      opacity: 1,
+    };
+
+    const nextW = Math.max(12 / pw, Math.min(1, Math.max(12, widthPt) / pw));
+    const nextH = Math.max(10 / ph, Math.min(1, Math.max(10, heightPt) / ph));
+    const nextX = Math.max(0, Math.min(1 - nextW, leftPt / pw));
+    const nextY = Math.max(0, Math.min(1 - nextH, topPt / ph));
+
+    onSave({
+      fieldName: fieldName.trim() || 'TextField',
+      text: cleanMaxLen ? valueText.slice(0, cleanMaxLen) : valueText,
+      textAlign,
+      x: nextX,
+      y: nextY,
+      width: nextW,
+      height: nextH,
+      style: nextStyle,
+      formField: nextFormField,
+    });
+    onClose();
+  };
+
+  return (
+    <ModalShell title="Form Field Properties" onClose={onClose} maxWidth="max-w-lg">
+      <div className="space-y-3">
+        {/* Tabs */}
+        <div className="flex items-center gap-1 border-b border-slate-200 -mx-4 px-4 pb-2">
+          {(
+            [
+              { id: 'general', label: 'General' },
+              { id: 'appearance', label: 'Appearance' },
+              { id: 'options', label: 'Options' },
+              { id: 'position', label: 'Position & Size' },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors ${
+                activeTab === tab.id
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Tab Body */}
+        <div className="min-h-[270px] max-h-[60vh] overflow-y-auto space-y-3 pr-0.5">
+          {activeTab === 'general' && (
+            <div className="space-y-3">
+              <label className="block space-y-1">
+                <span className="text-[11px] font-semibold text-slate-700">Field Name</span>
+                <input
+                  type="text"
+                  value={fieldName}
+                  onChange={(e) => setFieldName(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  placeholder="e.g. FullName_1"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] font-semibold text-slate-700">Current Text Value</span>
+                {multiline ? (
+                  <textarea
+                    rows={3}
+                    value={valueText}
+                    onChange={(e) => setValueText(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  />
+                ) : (
+                  <input
+                    type="text"
+                    value={valueText}
+                    onChange={(e) => setValueText(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  />
+                )}
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] font-semibold text-slate-700">Default Value</span>
+                <input
+                  type="text"
+                  value={defaultValue}
+                  onChange={(e) => setDefaultValue(e.target.value)}
+                  placeholder="Optional PDF default value"
+                  className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                />
+              </label>
+
+              <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                <div className="text-[11px] font-semibold text-slate-700">Field Flags</div>
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={readOnly}
+                    onChange={(e) => setReadOnly(e.target.checked)}
+                    className="accent-blue-600"
+                  />
+                  <span>Read-only (prevent typing)</span>
+                </label>
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={required}
+                    onChange={(e) => setRequired(e.target.checked)}
+                    className="accent-blue-600"
+                  />
+                  <span>Required field</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'appearance' && (
+            <div className="space-y-3">
+              {/* Auto-Shrink highlighted control */}
+              <div className="p-2.5 rounded-md bg-blue-50/70 border border-blue-200 space-y-1">
+                <label className="flex items-center gap-2 text-xs font-semibold text-slate-900 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={shrinkToFit}
+                    onChange={(e) => setShrinkToFit(e.target.checked)}
+                    className="accent-blue-600"
+                  />
+                  <span>Shrink text size to fit the form field</span>
+                </label>
+                <p className="text-[10px] text-slate-600 pl-5 leading-snug">
+                  Automatically scales down the text inside this box so long entries fit cleanly inside the field bounds without clipping (uses font size below as upper limit).
+                </p>
+              </div>
+
+              {/* Font Controls */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-slate-700">Font Family</span>
+                  <select
+                    value={fontFamily}
+                    onChange={(e) => setFontFamily(e.target.value)}
+                    className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded bg-white focus:outline-none focus:border-blue-500"
+                  >
+                    <option value={STANDARD_PDF_FONT_HELVETICA}>Helvetica / Sans</option>
+                    <option value={STANDARD_PDF_FONT_TIMES}>Times New Roman / Serif</option>
+                    <option value={STANDARD_PDF_FONT_COURIER}>Courier / Monospace</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-slate-700">
+                    {shrinkToFit ? 'Max Font Size (pt)' : 'Font Size (pt)'}
+                  </span>
+                  <input
+                    type="number"
+                    min={4}
+                    max={72}
+                    step={0.5}
+                    value={fontSize}
+                    onChange={(e) => {
+                      const n = parseFloat(e.target.value);
+                      if (Number.isFinite(n)) setFontSize(n);
+                    }}
+                    className="w-full px-2 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  />
+                </label>
+              </div>
+
+              {/* Font Style Buttons */}
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-slate-700 mr-1">Text Style:</span>
+                <button
+                  type="button"
+                  onClick={() => setFontWeight((w) => (w === 'bold' ? 'normal' : 'bold'))}
+                  className={`px-2.5 py-1 text-xs font-bold rounded border ${
+                    fontWeight === 'bold'
+                      ? 'bg-blue-50 border-blue-500 text-blue-700'
+                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  B
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFontStyle((s) => (s === 'italic' ? 'normal' : 'italic'))}
+                  className={`px-2.5 py-1 text-xs italic font-serif rounded border ${
+                    fontStyle === 'italic'
+                      ? 'bg-blue-50 border-blue-500 text-blue-700'
+                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  I
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUnderline((u) => !u)}
+                  className={`px-2.5 py-1 text-xs underline rounded border ${
+                    underline
+                      ? 'bg-blue-50 border-blue-500 text-blue-700'
+                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  U
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStrikethrough((s) => !s)}
+                  className={`px-2.5 py-1 text-xs line-through rounded border ${
+                    strikethrough
+                      ? 'bg-blue-50 border-blue-500 text-blue-700'
+                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  S
+                </button>
+              </div>
+
+              {/* Text Color & Opacity */}
+              <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-700">Text Color</span>
+                  <MsPaintColorPicker
+                    label="Text Color"
+                    value={textColor}
+                    presets={['#0F172A', '#1D4ED8', '#DC2626', '#16A34A', '#475569']}
+                    onChange={(c) => setTextColor(c)}
+                  />
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className="text-[11px] text-slate-600 w-24 shrink-0">Text Opacity</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={textOpacity}
+                    onChange={(e) => setTextOpacity(parseFloat(e.target.value))}
+                    className="flex-1 accent-blue-600 h-1.5 cursor-pointer"
+                  />
+                  <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
+                    {Math.round(textOpacity * 100)}%
+                  </span>
+                </div>
+              </div>
+
+              {/* Border Color, Thickness, Style & Opacity */}
+              <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-700">Border Color</span>
+                  <MsPaintColorPicker
+                    label="Border Color"
+                    value={strokeColor}
+                    allowTransparent
+                    presets={FORM_FIELD_COLOR_PRESETS}
+                    onChange={(c) => {
+                      setStrokeColor(c);
+                      if (c !== 'transparent' && borderOpacity === 0) setBorderOpacity(1);
+                    }}
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-600">Thickness (pt)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={12}
+                      step={0.5}
+                      value={strokeWidth}
+                      onChange={(e) => {
+                        const n = parseFloat(e.target.value);
+                        if (Number.isFinite(n)) setStrokeWidth(n);
+                      }}
+                      className="w-16 px-2 py-1 text-xs font-mono tabular-nums border border-slate-300 bg-white rounded"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-600">Line Style</span>
+                    <select
+                      value={lineStyle}
+                      onChange={(e) => setLineStyle(e.target.value as LineStyle)}
+                      className="px-2 py-1 text-xs border border-slate-300 bg-white rounded"
+                    >
+                      <option value="solid">Solid</option>
+                      <option value="dashed">Dashed</option>
+                      <option value="dotted">Dotted</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className="text-[11px] text-slate-600 w-24 shrink-0">Border Opacity</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={strokeColor === 'transparent' ? 0 : borderOpacity}
+                    disabled={strokeColor === 'transparent'}
+                    onChange={(e) => setBorderOpacity(parseFloat(e.target.value))}
+                    className="flex-1 accent-blue-600 h-1.5 cursor-pointer disabled:opacity-40"
+                  />
+                  <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
+                    {Math.round((strokeColor === 'transparent' ? 0 : borderOpacity) * 100)}%
+                  </span>
+                </div>
+              </div>
+
+              {/* Fill Color & Opacity */}
+              <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-700">Background Fill</span>
+                  <MsPaintColorPicker
+                    label="Fill Color"
+                    value={fillColor}
+                    allowTransparent
+                    presets={FORM_FIELD_COLOR_PRESETS}
+                    onChange={(c) => {
+                      setFillColor(c);
+                      if (c !== 'transparent' && fillOpacity === 0) setFillOpacity(1);
+                    }}
+                  />
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className="text-[11px] text-slate-600 w-24 shrink-0">Fill Opacity</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={fillColor === 'transparent' ? 0 : fillOpacity}
+                    disabled={fillColor === 'transparent'}
+                    onChange={(e) => setFillOpacity(parseFloat(e.target.value))}
+                    className="flex-1 accent-blue-600 h-1.5 cursor-pointer disabled:opacity-40"
+                  />
+                  <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
+                    {Math.round((fillColor === 'transparent' ? 0 : fillOpacity) * 100)}%
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'options' && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-slate-700">Horizontal Align</span>
+                  <select
+                    value={textAlign}
+                    onChange={(e) => setTextAlign(e.target.value as TextAlignment)}
+                    className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded bg-white focus:outline-none focus:border-blue-500"
+                  >
+                    <option value="left">Left</option>
+                    <option value="center">Center</option>
+                    <option value="right">Right</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-slate-700">Vertical Align</span>
+                  <select
+                    value={verticalAlign}
+                    onChange={(e) => setVerticalAlign(e.target.value as TextVerticalAlign)}
+                    className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded bg-white focus:outline-none focus:border-blue-500"
+                  >
+                    <option value="top">Top</option>
+                    <option value="middle">Middle</option>
+                    <option value="bottom">Bottom</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-slate-700">Character Limit (MaxLen)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10000}
+                    placeholder="Unlimited"
+                    value={maxLengthStr}
+                    onChange={(e) => setMaxLengthStr(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-slate-700">Line Height</span>
+                  <input
+                    type="number"
+                    min={0.9}
+                    max={2.5}
+                    step={0.05}
+                    value={lineHeight}
+                    onChange={(e) => {
+                      const n = parseFloat(e.target.value);
+                      if (Number.isFinite(n)) setLineHeight(n);
+                    }}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  />
+                </label>
+              </div>
+
+              <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                <div className="text-[11px] font-semibold text-slate-700">Text Behavior</div>
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={multiline}
+                    onChange={(e) => {
+                      setMultiline(e.target.checked);
+                      if (e.target.checked) setVerticalAlign('top');
+                    }}
+                    className="accent-blue-600"
+                  />
+                  <span>Multi-line text wrapping</span>
+                </label>
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={scrollLongText}
+                    onChange={(e) => setScrollLongText(e.target.checked)}
+                    className="accent-blue-600"
+                  />
+                  <span>Scroll long text</span>
+                </label>
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={password}
+                    onChange={(e) => setPassword(e.target.checked)}
+                    className="accent-blue-600"
+                  />
+                  <span>Password masking (hide entered characters)</span>
+                </label>
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={comb}
+                    disabled={multiline || password || !maxLengthStr.trim()}
+                    onChange={(e) => setComb(e.target.checked)}
+                    className="accent-blue-600 disabled:opacity-40"
+                  />
+                  <span className={multiline || password || !maxLengthStr.trim() ? 'text-slate-400' : ''}>
+                    Comb of characters (requires MaxLen)
+                  </span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'position' && (
+            <div className="space-y-3">
+              <div className="text-[11px] text-slate-600">
+                Coordinates &amp; dimensions are in PDF points (1 in = 72 pt) measured from top-left of page {annotation.pageNumber}.
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-slate-700">Left X (pt)</span>
+                  <input
+                    type="number"
+                    step={0.5}
+                    value={leftPt}
+                    onChange={(e) => {
+                      const n = parseFloat(e.target.value);
+                      if (Number.isFinite(n)) setLeftPt(n);
+                    }}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-slate-700">Top Y (pt)</span>
+                  <input
+                    type="number"
+                    step={0.5}
+                    value={topPt}
+                    onChange={(e) => {
+                      const n = parseFloat(e.target.value);
+                      if (Number.isFinite(n)) setTopPt(n);
+                    }}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-slate-700">Width (pt)</span>
+                  <input
+                    type="number"
+                    min={12}
+                    step={0.5}
+                    value={widthPt}
+                    onChange={(e) => {
+                      const n = parseFloat(e.target.value);
+                      if (Number.isFinite(n)) setWidthPt(n);
+                    }}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-slate-700">Height (pt)</span>
+                  <input
+                    type="number"
+                    min={10}
+                    step={0.5}
+                    value={heightPt}
+                    onChange={(e) => {
+                      const n = parseFloat(e.target.value);
+                      if (Number.isFinite(n)) setHeightPt(n);
+                    }}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 border border-slate-300 rounded-md"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={handleSave}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+          >
+            Apply Properties
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+// =========================================================================
+// INSERTION MODE MODAL
+// =========================================================================
+export const InsertionModeModal: React.FC<{
+  currentPage: number;
+  numPages: number;
+  importedGroupCount?: number;
+  onImportFiles: (placement: 'start' | 'after-current' | 'end') => void;
+  onOpenPageGroups?: () => void;
+  onTurnOff: () => void;
+  onClose: () => void;
+}> = ({
+  currentPage,
+  numPages,
+  importedGroupCount = 0,
+  onImportFiles,
+  onOpenPageGroups,
+  onTurnOff,
+  onClose,
+}) => {
+  const [placement, setPlacement] = useState<'start' | 'after-current' | 'end'>('end');
+
+  useEffect(() => {
+    if (numPages <= 1 && placement === 'after-current') {
+      setPlacement('end');
+    }
+  }, [numPages, placement]);
+
+  return (
+    <ModalShell title="Insertion Mode Active" onClose={onClose} maxWidth="max-w-md">
+      <div className="space-y-4">
+        <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-950 leading-relaxed space-y-1.5">
+          <div>
+            <strong>Insertion Mode is ON.</strong> Drag and drop PDF files onto the viewport to
+            reveal contextual drop zones:
+          </div>
+          {numPages <= 1 ? (
+            <ul className="text-[11px] text-blue-900 space-y-0.5 pl-3 list-disc">
+              <li>
+                <strong>Top Half (50%):</strong> Insert at the start (before Page 1)
+              </li>
+              <li>
+                <strong>Bottom Half (50%):</strong> Insert at the end (after Page 1)
+              </li>
+            </ul>
+          ) : (
+            <ul className="text-[11px] text-blue-900 space-y-0.5 pl-3 list-disc">
+              <li>
+                <strong>Top Zone:</strong> Insert at the start (before Page 1)
+              </li>
+              <li>
+                <strong>Middle Zone:</strong> Aligns dynamically to visible page seams to insert
+                between pages (or merges cleanly when no seam is visible on the first/last page)
+              </li>
+              <li>
+                <strong>Bottom Zone:</strong> Insert at the end (after Page {numPages})
+              </li>
+            </ul>
+          )}
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            Import Placement (for file picker)
+          </div>
+          <div className={`grid gap-1.5 ${numPages > 1 ? 'grid-cols-3' : 'grid-cols-2'}`}>
+            <button
+              type="button"
+              onClick={() => setPlacement('start')}
+              className={`py-1.5 px-2 rounded border text-xs font-medium transition-colors ${
+                placement === 'start'
+                  ? 'bg-blue-50 border-blue-500 text-blue-700'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              At Start
+            </button>
+            {numPages > 1 && (
+              <button
+                type="button"
+                onClick={() => setPlacement('after-current')}
+                className={`py-1.5 px-2 rounded border text-xs font-medium transition-colors tabular-nums ${
+                  placement === 'after-current'
+                    ? 'bg-blue-50 border-blue-500 text-blue-700'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                After p. {currentPage}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setPlacement('end')}
+              className={`py-1.5 px-2 rounded border text-xs font-medium transition-colors ${
+                placement === 'end'
+                  ? 'bg-blue-50 border-blue-500 text-blue-700'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              At End
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2">
+          <button
+            type="button"
+            onClick={() => onImportFiles(placement)}
+            className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors"
+          >
+            <Upload className="w-4 h-4" />
+            <span>Import PDF Files...</span>
+          </button>
+          {onOpenPageGroups && (
+            <button
+              type="button"
+              onClick={onOpenPageGroups}
+              className="w-full flex items-center justify-center gap-2 py-2 px-4 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors tabular-nums"
+            >
+              <FolderKanban className="w-3.5 h-3.5" />
+              <span>View Page Groups ({importedGroupCount})</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onTurnOff}
+            className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-md bg-red-600 hover:bg-red-700 text-white text-xs font-semibold shadow-sm transition-colors"
+          >
+            <Power className="w-4 h-4" />
+            <span>Turn off Inserting Mode</span>
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+// =========================================================================
+// PDF EXPORT DIAGNOSTIC MODAL
+// =========================================================================
+export const ExportDiagnosticModal: React.FC<{
+  report: ExportDiagnosticReport;
+  onClose: () => void;
+}> = ({ report, onClose }) => {
+  const [copied, setCopied] = useState(false);
+
+  const formattedReport = useMemo(() => {
+    const lines: string[] = [
+      '=== HezPDF Export Diagnostic Report ===',
+      `Timestamp: ${new Date(report.timestamp).toISOString()}`,
+      `Operation: ${report.operation}`,
+      `Error: ${report.errorName}: ${report.errorMessage}`,
+      '',
+      '--- Document State ---',
+      `File Name: ${report.fileName}`,
+      `Pages: ${report.pageCount}`,
+      `PDF Bytes: ${report.pdfByteLength}`,
+      `Annotations: ${report.annotationCount}`,
+      `Type Counts: ${JSON.stringify(report.annotationTypeCounts)}`,
+    ];
+    if (report.failingAnnotationId) {
+      lines.push('', '--- Failing Annotation Context ---');
+      lines.push(`ID: ${report.failingAnnotationId}`);
+      if (report.failingAnnotationType) lines.push(`Type: ${report.failingAnnotationType}`);
+      if (report.failingAnnotationPage !== undefined) {
+        lines.push(`Page: ${report.failingAnnotationPage}`);
+      }
+      if (report.failingTextSample) {
+        lines.push(`Text Sample: ${JSON.stringify(report.failingTextSample)}`);
+      }
+      if (report.failingCharCodes && report.failingCharCodes.length > 0) {
+        lines.push(
+          `Special / Non-WinAnsi Chars: ${report.failingCharCodes
+            .map((c) => `${JSON.stringify(c.char)} (${c.codeHex} @${c.index})`)
+            .join(', ')}`
+        );
+      }
+    }
+    if (report.stepLogs.length > 0) {
+      lines.push('', '--- Step Logs ---', ...report.stepLogs);
+    }
+    if (report.stack) {
+      lines.push('', '--- Stack Trace ---', report.stack);
+    }
+    return lines.join('\n');
+  }, [report]);
+
+  const handleCopy = () => {
+    navigator.clipboard
+      ?.writeText(formattedReport)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1800);
+      })
+      .catch(() => {});
+  };
+
+  return (
+    <ModalShell title="PDF Export Error Diagnostics" onClose={onClose} maxWidth="max-w-2xl">
+      <div className="space-y-3.5 max-h-[78vh] overflow-y-auto pr-1">
+        <div className="p-3 rounded-lg bg-red-50 border border-red-200 flex items-start gap-2.5">
+          <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="text-xs font-bold text-red-900">
+              {report.operation === 'extract-export' ? 'Extract & Export' : 'PDF Export'} Failed ({report.errorName})
+            </div>
+            <div className="text-xs text-red-800 break-words font-medium">{report.errorMessage}</div>
+            <div className="text-[10px] text-red-600 font-mono">
+              {new Date(report.timestamp).toLocaleString()}
+            </div>
+          </div>
+        </div>
+
+        {/* Document State Summary */}
+        <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-1.5">
+          <div className="text-[11px] font-semibold text-slate-800">Document State Snapshot</div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-1 text-[11px]">
+            <div>
+              <span className="text-slate-500">File: </span>
+              <span className="font-mono text-slate-800 break-all">{report.fileName}</span>
+            </div>
+            <div>
+              <span className="text-slate-500">Pages: </span>
+              <span className="font-mono text-slate-800">{report.pageCount}</span>
+            </div>
+            <div>
+              <span className="text-slate-500">Markups: </span>
+              <span className="font-mono text-slate-800">{report.annotationCount}</span>
+            </div>
+            <div>
+              <span className="text-slate-500">PDF Size: </span>
+              <span className="font-mono text-slate-800">
+                {(report.pdfByteLength / 1024).toFixed(1)} KB
+              </span>
+            </div>
+          </div>
+          {Object.keys(report.annotationTypeCounts).length > 0 && (
+            <div className="text-[10px] text-slate-600 font-mono pt-1 border-t border-slate-200/70">
+              Breakdown:{' '}
+              {Object.entries(report.annotationTypeCounts)
+                .map(([k, v]) => `${k}: ${v}`)
+                .join(' · ')}
+            </div>
+          )}
+        </div>
+
+        {/* Annotation Context (if failure occurred inside a specific annotation) */}
+        {report.failingAnnotationId && (
+          <div className="p-2.5 rounded-md bg-amber-50 border border-amber-200 space-y-1.5 text-[11px]">
+            <div className="font-semibold text-amber-900">Failing Annotation Context</div>
+            <div className="grid grid-cols-3 gap-2 font-mono text-amber-950">
+              <div>ID: {report.failingAnnotationId}</div>
+              <div>Type: {report.failingAnnotationType || 'unknown'}</div>
+              <div>Page: {report.failingAnnotationPage ?? '?'}</div>
+            </div>
+            {report.failingTextSample && (
+              <div className="text-amber-900">
+                <span className="font-semibold">Text Sample: </span>
+                <code className="bg-white/80 px-1.5 py-0.5 rounded border border-amber-200 break-all">
+                  {report.failingTextSample}
+                </code>
+              </div>
+            )}
+            {report.failingCharCodes && report.failingCharCodes.length > 0 && (
+              <div className="text-amber-900">
+                <span className="font-semibold">Special / Non-WinAnsi Chars: </span>
+                <code className="bg-white/80 px-1.5 py-0.5 rounded border border-amber-200 break-all">
+                  {report.failingCharCodes
+                    .map((c) => `${JSON.stringify(c.char)} [${c.codeHex} @${c.index}]`)
+                    .join(', ')}
+                </code>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Execution Step Logs */}
+        {report.stepLogs.length > 0 && (
+          <div className="space-y-1">
+            <div className="text-[11px] font-semibold text-slate-700">Export Pipeline Logs</div>
+            <pre className="p-2.5 rounded-md bg-slate-900 text-slate-100 text-[10px] font-mono max-h-36 overflow-auto whitespace-pre-wrap leading-relaxed">
+              {report.stepLogs.join('\n')}
+            </pre>
+          </div>
+        )}
+
+        {/* Stack Trace */}
+        {report.stack && (
+          <div className="space-y-1">
+            <div className="text-[11px] font-semibold text-slate-700">Stack Trace</div>
+            <pre className="p-2.5 rounded-md bg-slate-100 border border-slate-200 text-slate-800 text-[10px] font-mono max-h-40 overflow-auto whitespace-pre-wrap break-words leading-relaxed">
+              {report.stack}
+            </pre>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between pt-2 border-t border-slate-200">
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md"
+          >
+            {copied ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Copied Report</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy Diagnostic Report</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-900 rounded-md"
+          >
+            Close
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+// =========================================================================
+// PDF EXPORT SANITIZATION NOTICE MODAL
+// =========================================================================
+export const ExportSanitizationModal: React.FC<{
+  summary: ExportSanitizationSummary;
+  onClose: () => void;
+}> = ({ summary, onClose }) => {
+  const opLabel =
+    summary.operation === 'extract-export'
+      ? 'Extract & Export PDF'
+      : summary.operation === 'flatten-pdf'
+      ? 'Flatten PDF'
+      : 'Export PDF';
+
+  return (
+    <ModalShell
+      title="Characters Sanitized During PDF Export"
+      onClose={onClose}
+      maxWidth="max-w-2xl"
+    >
+      <div className="space-y-4 max-h-[78vh] overflow-y-auto pr-1">
+        <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="text-sm font-bold text-amber-950">
+              {opLabel} Completed with Character Sanitization
+            </div>
+            <p className="text-xs text-amber-900 leading-relaxed">
+              Your file <span className="font-mono font-semibold">{summary.fileName}</span> was
+              exported safely. Because standard PDF fonts use <span className="font-semibold">WinAnsi</span>{' '}
+              encoding, unsupported characters (such as emojis, special symbols, or non-WinAnsi accents)
+              found in {summary.totalAffectedAnnotations}{' '}
+              {summary.totalAffectedAnnotations === 1 ? 'annotation' : 'annotations'} were cleaned to
+              prevent PDF encoding errors.
+            </p>
+          </div>
+        </div>
+
+        {/* Summary Metrics */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200">
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+              Affected Markups
+            </div>
+            <div className="text-lg font-bold text-slate-900 mt-0.5">
+              {summary.totalAffectedAnnotations}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-md bg-red-50/70 border border-red-200">
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-red-700">
+              Unsupported Characters Removed
+            </div>
+            <div className="text-lg font-bold text-red-900 mt-0.5">
+              {summary.allStrippedOutliers.length}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-md bg-blue-50/70 border border-blue-200">
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-blue-700">
+              Accents Normalized (NFD)
+            </div>
+            <div className="text-lg font-bold text-blue-900 mt-0.5">
+              {summary.allDiacriticFallbacks.length}
+            </div>
+          </div>
+        </div>
+
+        {/* Stripped Outliers List */}
+        {summary.allStrippedOutliers.length > 0 && (
+          <div className="p-3 rounded-md bg-white border border-slate-200 space-y-2">
+            <div className="text-xs font-semibold text-slate-800">
+              Removed Unsupported Characters ({summary.allStrippedOutliers.length})
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {summary.allStrippedOutliers.map((ch, idx) => {
+                const cp = ch.codePointAt(0);
+                const hex = cp !== undefined ? `U+${cp.toString(16).toUpperCase().padStart(4, '0')}` : '';
+                return (
+                  <span
+                    key={`${ch}-${idx}`}
+                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-red-50 border border-red-200 text-xs text-red-900 font-mono"
+                  >
+                    <span className="font-sans text-sm leading-none">{ch}</span>
+                    {hex && <span className="text-[10px] text-red-600">{hex}</span>}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Diacritic NFD Fallbacks List */}
+        {summary.allDiacriticFallbacks.length > 0 && (
+          <div className="p-3 rounded-md bg-white border border-slate-200 space-y-2">
+            <div className="text-xs font-semibold text-slate-800">
+              Diacritic Fallbacks Applied ({summary.allDiacriticFallbacks.length})
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {summary.allDiacriticFallbacks.map((entry, idx) => (
+                <span
+                  key={`${entry.from}-${entry.to}-${idx}`}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-blue-50 border border-blue-200 text-xs font-mono text-blue-900"
+                >
+                  <span>{entry.from}</span>
+                  <span className="text-blue-500">&rarr;</span>
+                  <span className="font-semibold">{entry.to}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Control chars note */}
+        {summary.totalStrippedControls > 0 && (
+          <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 text-xs text-slate-700">
+            Stripped <span className="font-semibold">{summary.totalStrippedControls}</span>{' '}
+            unsupported control character(s) during export flattening.
+          </div>
+        )}
+
+        {/* Per-annotation details */}
+        {summary.entries.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-xs font-semibold text-slate-800">
+              Sanitized Annotations ({summary.entries.length})
+            </div>
+            <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+              {summary.entries.map((item) => (
+                <div
+                  key={item.annotationId}
+                  className="p-2.5 rounded-md bg-slate-50 border border-slate-200 text-[11px] space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900">
+                      Page {item.pageNumber} &middot; {item.annotationType}
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {item.annotationId}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2 text-[11px]">
+                    {item.strippedOutliers.length > 0 && (
+                      <span className="text-red-700 font-medium">
+                        Removed: {item.strippedOutliers.join(', ')}
+                      </span>
+                    )}
+                    {item.diacriticFallbacks.length > 0 && (
+                      <span className="text-blue-700 font-medium">
+                        Normalized:{' '}
+                        {item.diacriticFallbacks.map((f) => `${f.from}->${f.to}`).join(', ')}
+                      </span>
+                    )}
+                    {item.strippedControlCount > 0 && (
+                      <span className="text-slate-600">
+                        Controls cleaned: {item.strippedControlCount}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1 border-t border-slate-200/80">
+                    <div className="bg-white px-2 py-1 rounded border border-slate-200 text-slate-600 break-words">
+                      <span className="text-[10px] font-semibold text-slate-400 uppercase block">
+                        Before
+                      </span>
+                      <span className="font-mono text-[10px]">{item.originalSample || '(empty)'}</span>
+                    </div>
+                    <div className="bg-white px-2 py-1 rounded border border-slate-200 text-slate-900 break-words">
+                      <span className="text-[10px] font-semibold text-emerald-600 uppercase block">
+                        Exported As
+                      </span>
+                      <span className="font-mono text-[10px]">{item.cleanedSample || '(empty)'}</span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Layout overflow diagnostics (text exceeded fixed box or page bounds; preserved without truncation) */}
+        {summary.layoutWarnings && summary.layoutWarnings.length > 0 && (
+          <div className="p-3 rounded-md bg-amber-50/70 border border-amber-200 space-y-1.5">
+            <div className="text-xs font-semibold text-amber-900">
+              Layout &amp; Fit Notices ({summary.layoutWarnings.length})
+            </div>
+            <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
+              {summary.layoutWarnings.map((lw, idx) => (
+                <div
+                  key={`${lw.annotationId}-${lw.reason}-${idx}`}
+                  className="text-[11px] text-amber-950 bg-white/80 px-2 py-1 rounded border border-amber-200/80"
+                >
+                  {lw.message}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="flex justify-end pt-2 border-t border-slate-200">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs"
+          >
+            Got It
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+// =========================================================================
+// PDF PASSWORD PROMPT MODAL (Tier 2 / Tier 3 Decryption)
+// =========================================================================
+export const PdfPasswordModal: React.FC<{
+  fileName: string;
+  isRetry: boolean;
+  onSubmit: (password: string) => void;
+  onCancel: () => void;
+}> = ({ fileName, isRetry, onSubmit, onCancel }) => {
+  const [password, setPassword] = useState<string>('');
+  const [showPassword, setShowPassword] = useState<boolean>(false);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setPassword('');
+    const t = window.setTimeout(() => {
+      inputRef.current?.focus();
+    }, 30);
+    return () => window.clearTimeout(t);
+  }, [fileName, isRetry]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!password) return;
+    onSubmit(password);
+  };
+
+  return (
+    <ModalShell title="Password Required" onClose={onCancel} maxWidth="max-w-md">
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <div className="flex items-start gap-3 p-3 rounded-lg bg-slate-50 border border-slate-200">
+          <div className="w-8 h-8 rounded-md bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
+            <Lock className="w-4 h-4" />
+          </div>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="text-xs font-semibold text-slate-900 truncate" title={fileName}>
+              {fileName}
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              This PDF is encrypted with a document open password. Enter the password to decrypt
+              and normalize it for editing.
+            </p>
+          </div>
+        </div>
+
+        {isRetry && (
+          <div className="p-2.5 rounded-md bg-red-50 border border-red-200 flex items-center gap-2 text-xs text-red-800 font-medium">
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+            <span>Incorrect password. Please try again.</span>
+          </div>
+        )}
+
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+            PDF Password
+          </label>
+          <div className="relative flex items-center">
+            <input
+              ref={inputRef}
+              type={showPassword ? 'text' : 'password'}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  onCancel();
+                }
+              }}
+              placeholder="Enter document password..."
+              autoComplete="off"
+              className="w-full pr-9 pl-3 py-2 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+            />
+            <button
+              type="button"
+              onClick={() => setShowPassword((v) => !v)}
+              title={showPassword ? 'Hide password' : 'Show password'}
+              className="absolute right-2 p-1 text-slate-400 hover:text-slate-700 rounded"
+            >
+              {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={!password}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md disabled:opacity-50"
+          >
+            Unlock PDF
+          </button>
+        </div>
+      </form>
+    </ModalShell>
+  );
+};
+
+// =========================================================================
+// PRINT SPECIAL CHARACTERS COMPATIBILITY PROMPT MODAL
+// =========================================================================
+export const PrintSanitizationModal: React.FC<{
+  summary: ExportSanitizationSummary;
+  isRenderingExact: boolean;
+  onPrintFast: () => void;
+  onPrintExact: () => void;
+  onCancel: () => void;
+}> = ({ summary, isRenderingExact, onPrintFast, onPrintExact, onCancel }) => {
+  return (
+    <ModalShell
+      title="Special Characters Found Before Printing"
+      onClose={isRenderingExact ? () => undefined : onCancel}
+      maxWidth="max-w-xl"
+    >
+      <div className="space-y-4 max-h-[78vh] overflow-y-auto pr-1">
+        <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="text-sm font-bold text-amber-950">
+              Some markups contain characters that fast PDF printing cannot display directly
+            </div>
+            <p className="text-xs text-amber-900 leading-relaxed">
+              We found special symbols, emojis, or accented letters in{' '}
+              <span className="font-semibold">
+                {summary.totalAffectedAnnotations}{' '}
+                {summary.totalAffectedAnnotations === 1 ? 'markup' : 'markups'}
+              </span>
+              . Choose <span className="font-semibold">Print Fast</span> to simplify or skip those
+              characters, or choose{' '}
+              <span className="font-semibold">Print Exactly As Shown</span> to print every page
+              exactly as it appears on screen (takes a moment longer).
+            </p>
+          </div>
+        </div>
+
+        {summary.entries.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-xs font-semibold text-slate-800">
+              Affected Markups ({summary.entries.length})
+            </div>
+            <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+              {summary.entries.map((item) => (
+                <div
+                  key={item.annotationId}
+                  className="p-2.5 rounded-md bg-slate-50 border border-slate-200 text-xs space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900">
+                      Page {item.pageNumber} &middot; {item.annotationType}
+                    </span>
+                  </div>
+                  <div className="bg-white px-2.5 py-1.5 rounded border border-slate-200 text-slate-800 break-words">
+                    {item.originalSample || '(empty)'}
+                  </div>
+                  <div className="flex flex-wrap gap-2 text-[11px]">
+                    {item.strippedOutliers.length > 0 && (
+                      <span className="text-red-700 font-medium">
+                        Would be skipped: {item.strippedOutliers.join(', ')}
+                      </span>
+                    )}
+                    {item.diacriticFallbacks.length > 0 && (
+                      <span className="text-blue-700 font-medium">
+                        Would be simplified:{' '}
+                        {item.diacriticFallbacks.map((f) => `${f.from} \u2192 ${f.to}`).join(', ')}
+                      </span>
+                    )}
+                    {item.strippedControlCount > 0 && (
+                      <span className="text-slate-600">
+                        Hidden formatting characters removed: {item.strippedControlCount}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-2.5 border-t border-slate-200">
+          <button
+            type="button"
+            disabled={isRenderingExact}
+            onClick={onCancel}
+            className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md disabled:opacity-50"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={isRenderingExact}
+            onClick={onPrintFast}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-md disabled:opacity-50"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            <span>Print Fast (Adjust Characters)</span>
+          </button>
+          <button
+            type="button"
+            disabled={isRenderingExact}
+            onClick={onPrintExact}
+            className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs disabled:opacity-70"
+          >
+            {isRenderingExact ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Printer className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {isRenderingExact
+                ? 'Preparing Exact Print...'
+                : 'Print Exactly As Shown (Slower)'}
+            </span>
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+

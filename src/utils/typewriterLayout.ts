@@ -1,0 +1,1037 @@
+import { AnnotationStyle, PageDimension, PdfAnnotation } from '../types/pdf';
+import { getAnnotationRuns, splitRunsIntoLines } from './richText';
+import { normalizeToStandardPdfFontFamily } from './styleCapabilities';
+
+export type TypewriterResizeHandle =
+  | 'nw'
+  | 'n'
+  | 'ne'
+  | 'e'
+  | 'se'
+  | 's'
+  | 'sw'
+  | 'w'
+  | 'p1'
+  | 'p2'
+  | 'ptr';
+
+const PAGE_CLAMP_EPS = 0.002;
+
+let twMeasureHost: HTMLDivElement | null = null;
+let twCanvasCtx: CanvasRenderingContext2D | null = null;
+
+function getTwCanvasCtx(): CanvasRenderingContext2D | null {
+  if (typeof document === 'undefined') return null;
+  if (!twCanvasCtx) {
+    const canvas = document.createElement('canvas');
+    twCanvasCtx = canvas.getContext('2d');
+  }
+  return twCanvasCtx;
+}
+
+function getTwMeasureHost(): HTMLDivElement | null {
+  if (typeof document === 'undefined' || !document.body) return null;
+  if (!twMeasureHost || !twMeasureHost.isConnected) {
+    const el = document.createElement('div');
+    el.setAttribute('aria-hidden', 'true');
+    el.style.position = 'fixed';
+    el.style.left = '-99999px';
+    el.style.top = '-99999px';
+    el.style.visibility = 'hidden';
+    el.style.pointerEvents = 'none';
+    el.style.boxSizing = 'border-box';
+    el.style.margin = '0';
+    el.style.padding = '0';
+    el.style.border = 'none';
+    el.style.overflow = 'visible';
+    document.body.appendChild(el);
+    twMeasureHost = el;
+  }
+  return twMeasureHost;
+}
+
+/**
+ * Dynamically computes the exact vertical distance (in PDF pt) from the top edge
+ * of a CSS Typewriter text box down to its rendered font baseline,
+ * ensuring exact alignment between DOM display, snap preview, and PDF export.
+ */
+export function getTypewriterBaselineOffsetPt(
+  fontSizePt: number,
+  lineHeight = 1,
+  fontFamily?: string,
+  fontWeight?: 'normal' | 'bold',
+  fontStyle?: 'normal' | 'italic'
+): number {
+  const lh = Math.max(0.8, lineHeight || 1);
+  const ctx = getTwCanvasCtx();
+  if (ctx) {
+    const resolvedFam = fontFamily
+      ? normalizeToStandardPdfFontFamily(fontFamily)
+      : 'Helvetica, Arial, sans-serif';
+    const fStyle = fontStyle === 'italic' ? 'italic ' : '';
+    const fWeight = fontWeight === 'bold' ? 'bold ' : '';
+    ctx.font = `${fStyle}${fWeight}100px ${resolvedFam}`;
+    const m = ctx.measureText('Hg');
+    if (
+      typeof m.fontBoundingBoxAscent === 'number' &&
+      typeof m.fontBoundingBoxDescent === 'number' &&
+      Number.isFinite(m.fontBoundingBoxAscent) &&
+      Number.isFinite(m.fontBoundingBoxDescent) &&
+      m.fontBoundingBoxAscent > 0
+    ) {
+      const ratio = lh / 2 + (m.fontBoundingBoxAscent - m.fontBoundingBoxDescent) / 200;
+      return fontSizePt * Math.max(0.65, Math.min(lh + 0.15, ratio));
+    }
+  }
+  return fontSizePt * (0.97 + (lh - 1.25) / 2);
+}
+
+export function getTypewriterBorderPt(style: AnnotationStyle): number {
+  const hasBorder =
+    Boolean(style.strokeColor && style.strokeColor !== 'transparent') &&
+    (style.borderOpacity ?? 1) > 0 &&
+    (style.strokeWidth ?? 0) > 0;
+  return hasBorder ? Math.max(1, style.strokeWidth ?? 1.5) : 0;
+}
+
+export function computeTypewriterInitialHeightPt(
+  style: AnnotationStyle,
+  text?: string
+): number {
+  const fontSizePt = Math.max(4, style.fontSize || 12);
+  const lh = Math.max(0.8, style.lineHeight ?? 1);
+  const borderPt = getTypewriterBorderPt(style);
+  const lineCount = Math.max(1, (text || '').split('\n').length);
+  return Math.max(
+    6,
+    lineCount * (fontSizePt * lh + (style.spaceBefore ?? 0) + (style.spaceAfter ?? 0)) +
+      borderPt * 2
+  );
+}
+
+function measureContentWidthCanvasPt(annot: PdfAnnotation): number {
+  const ctx = getTwCanvasCtx();
+  const runs = getAnnotationRuns(annot);
+  const lines = splitRunsIntoLines(runs);
+  const style = annot.style;
+
+  let maxLineW = 0;
+  for (const line of lines) {
+    let curW = 0;
+    for (const seg of line) {
+      const eff = { ...style, ...(seg.style || {}) };
+      const baseSz = eff.fontSize || 12;
+      const isSup = eff.textScript === 'superscript';
+      const isSub = eff.textScript === 'subscript';
+      const effSz = isSup || isSub ? Math.max(4, baseSz * 0.72) : baseSz;
+      const scaleX = (eff.charScaleX ?? 100) / 100;
+      const letterSp = eff.letterSpacing ?? 0;
+      const wordSp = eff.wordSpacing ?? 0;
+      const fontFam = normalizeToStandardPdfFontFamily(eff.fontFamily);
+      const fontSpec = `${eff.fontStyle === 'italic' ? 'italic ' : ''}${eff.fontWeight === 'bold' ? 'bold ' : ''}${effSz}px ${fontFam}`;
+
+      const parts = seg.text.split(/(\t)/);
+      for (const p of parts) {
+        if (p === '\t') {
+          let spaceW = effSz * 0.28;
+          if (ctx) {
+            ctx.font = fontSpec;
+            spaceW = Math.max(2, ctx.measureText(' ').width);
+          }
+          const tabStop = Math.max(8, spaceW * 4);
+          curW = Math.ceil((curW + 0.01) / tabStop) * tabStop;
+        } else if (p.length > 0) {
+          let w = p.length * effSz * 0.55;
+          if (ctx) {
+            ctx.font = fontSpec;
+            w = ctx.measureText(p).width;
+          }
+          const spaceCount = (p.match(/ /g) || []).length;
+          w = w * scaleX + Math.max(0, p.length - 1) * letterSp + spaceCount * wordSp;
+          curW += Math.max(0, w);
+        }
+      }
+    }
+    if (curW > maxLineW) maxLineW = curW;
+  }
+
+  const indentPt = (style.textIndentLevel ?? 0) * 14;
+  return maxLineW + indentPt;
+}
+
+function measureContentWidthDomPt(annot: PdfAnnotation): number | null {
+  const host = getTwMeasureHost();
+  if (!host) return null;
+
+  const style = annot.style;
+  const lh = Math.max(0.8, style.lineHeight ?? 1);
+  const indentPt = (style.textIndentLevel ?? 0) * 14;
+  const baseFontPt = Math.max(4, style.fontSize || 12);
+  const isBaseSupOrSub =
+    style.textScript === 'superscript' || style.textScript === 'subscript';
+  const effBasePt = isBaseSupOrSub ? Math.max(2, baseFontPt * 0.72) : baseFontPt;
+
+  host.replaceChildren();
+  host.style.width = 'max-content';
+  host.style.height = 'auto';
+
+  const inner = document.createElement('div');
+  inner.style.boxSizing = 'border-box';
+  inner.style.fontFamily = normalizeToStandardPdfFontFamily(style.fontFamily);
+  inner.style.fontSize = `${effBasePt}px`;
+  inner.style.fontWeight = style.fontWeight || 'normal';
+  inner.style.fontStyle = style.fontStyle || 'normal';
+  inner.style.lineHeight = String(lh);
+  inner.style.paddingLeft = `${indentPt}px`;
+  inner.style.whiteSpace = 'pre';
+  inner.style.wordBreak = 'normal';
+  inner.style.overflowWrap = 'normal';
+  inner.style.tabSize = '4';
+
+  const runs = getAnnotationRuns(annot);
+  const runLines = splitRunsIntoLines(runs);
+
+  for (const line of runLines) {
+    const lineEl = document.createElement('div');
+    lineEl.style.boxSizing = 'content-box';
+    lineEl.style.width = 'max-content';
+    lineEl.style.minHeight = `${baseFontPt * lh}px`;
+    if (line.length === 0) {
+      lineEl.textContent = '\u200B';
+    } else {
+      for (const seg of line) {
+        const eff = { ...style, ...(seg.style || {}) };
+        const span = document.createElement('span');
+        const baseSz = eff.fontSize || 12;
+        const isSup = eff.textScript === 'superscript';
+        const isSub = eff.textScript === 'subscript';
+        const effSz = isSup || isSub ? Math.max(4, baseSz * 0.72) : baseSz;
+        const scaleX = eff.charScaleX && eff.charScaleX !== 100 ? eff.charScaleX / 100 : 1;
+
+        span.style.fontFamily = normalizeToStandardPdfFontFamily(eff.fontFamily);
+        span.style.fontSize = `${effSz}px`;
+        span.style.fontWeight = eff.fontWeight || 'normal';
+        span.style.fontStyle = eff.fontStyle || 'normal';
+        if (eff.letterSpacing) {
+          span.style.letterSpacing = `${eff.letterSpacing}px`;
+        }
+        if (eff.wordSpacing) {
+          span.style.wordSpacing = `${eff.wordSpacing}px`;
+        }
+        if (scaleX !== 1) {
+          span.style.display = 'inline-block';
+          span.style.transform = `scaleX(${scaleX})`;
+          span.style.transformOrigin = 'left center';
+        }
+        span.textContent = seg.text;
+        lineEl.appendChild(span);
+      }
+    }
+    inner.appendChild(lineEl);
+  }
+
+  host.appendChild(inner);
+
+  let maxW = host.getBoundingClientRect().width;
+  let maxScaledW = 0;
+  for (const lineEl of Array.from(inner.children) as HTMLElement[]) {
+    let lineW = 0;
+    for (const span of Array.from(lineEl.children) as HTMLElement[]) {
+      lineW += Math.max(span.getBoundingClientRect().width, span.offsetWidth);
+    }
+    if (lineW > maxScaledW) maxScaledW = lineW;
+  }
+  maxW = Math.max(maxW, maxScaledW + indentPt);
+  return maxW;
+}
+
+export function measureTypewriterContentAtScale1Pt(annot: PdfAnnotation): {
+  contentW: number;
+  contentH: number;
+  lineCount: number;
+} {
+  const style = annot.style;
+  const baseFontPt = Math.max(4, style.fontSize || 12);
+  const isBaseSupOrSub =
+    style.textScript === 'superscript' || style.textScript === 'subscript';
+  const effBaseFontPt = isBaseSupOrSub ? Math.max(2, baseFontPt * 0.72) : baseFontPt;
+  const lh = Math.max(0.8, style.lineHeight ?? 1);
+  const indentPt = (style.textIndentLevel ?? 0) * 14;
+  const spaceBeforePt = style.spaceBefore ?? 0;
+  const spaceAfterPt = style.spaceAfter ?? 0;
+
+  const runs = getAnnotationRuns(annot);
+  const runLines = splitRunsIntoLines(runs);
+  const lineCount = Math.max(1, runLines.length);
+
+  let totalLinesH = 0;
+  for (const line of runLines) {
+    let maxLineFontPt = effBaseFontPt;
+    for (const seg of line) {
+      const eff = { ...style, ...(seg.style || {}) };
+      const segBase = eff.fontSize || 12;
+      const segSupOrSub =
+        eff.textScript === 'superscript' || eff.textScript === 'subscript';
+      const segSz = segSupOrSub ? Math.max(2, segBase * 0.72) : segBase;
+      if (segSz > maxLineFontPt) {
+        maxLineFontPt = segSz;
+      }
+    }
+    totalLinesH += maxLineFontPt * lh;
+  }
+  const contentH = Math.max(4, totalLinesH + lineCount * (spaceBeforePt + spaceAfterPt));
+
+  if (!(annot.text || '').length) {
+    return { contentW: indentPt, contentH, lineCount };
+  }
+
+  const domW = measureContentWidthDomPt(annot);
+  const canvasW = measureContentWidthCanvasPt(annot);
+  const contentW = domW !== null ? Math.max(domW, canvasW) : canvasW;
+
+  return { contentW, contentH, lineCount };
+}
+
+export function measureTypewriterNaturalOuterWidthPt(annot: PdfAnnotation): number {
+  const borderPt = getTypewriterBorderPt(annot.style);
+  const padXPt = 4;
+  const { contentW } = measureTypewriterContentAtScale1Pt(annot);
+  return contentW + padXPt + borderPt * 2;
+}
+
+export function getTypewriterScaledOuterHeightPt(
+  annot: PdfAnnotation,
+  fitScale = 1
+): number {
+  const borderPt = getTypewriterBorderPt(annot.style);
+  const { contentH } = measureTypewriterContentAtScale1Pt(annot);
+  return Math.max(4, contentH * fitScale + borderPt * 2);
+}
+
+function getMaxTypewriterFontPt(annot: PdfAnnotation): number {
+  const baseFontPt = Math.max(4, annot.style.fontSize || 12);
+  let maxPt = baseFontPt;
+  for (const run of getAnnotationRuns(annot)) {
+    const sz = run.style?.fontSize;
+    if (typeof sz === 'number' && Number.isFinite(sz) && sz > maxPt) {
+      maxPt = sz;
+    }
+  }
+  return maxPt;
+}
+
+export function getTypewriterBaselineOffsetFromTopPt(
+  annot: PdfAnnotation,
+  fitScale = 1
+): number {
+  const borderPt = getTypewriterBorderPt(annot.style);
+  const style = annot.style;
+  const baseFontPt = style.fontSize || 12;
+  const isBaseSupOrSub =
+    style.textScript === 'superscript' || style.textScript === 'subscript';
+  let line1MetricPt = isBaseSupOrSub ? Math.max(2, baseFontPt * 0.72) : baseFontPt;
+  let line1FontFam = style.fontFamily;
+  let line1FontWeight = style.fontWeight;
+  let line1FontStyle = style.fontStyle;
+
+  const firstLine = splitRunsIntoLines(getAnnotationRuns(annot))[0] || [];
+  for (const seg of firstLine) {
+    const eff = { ...style, ...(seg.style || {}) };
+    const segBase = eff.fontSize || 12;
+    const segSupOrSub =
+      eff.textScript === 'superscript' || eff.textScript === 'subscript';
+    const segSz = segSupOrSub ? Math.max(2, segBase * 0.72) : segBase;
+    if (segSz > line1MetricPt) {
+      line1MetricPt = segSz;
+      line1FontFam = eff.fontFamily;
+      line1FontWeight = eff.fontWeight;
+      line1FontStyle = eff.fontStyle;
+    }
+  }
+
+  const effFontPt = Math.max(2, line1MetricPt * fitScale);
+  const lh = Math.max(0.8, style.lineHeight ?? 1);
+  const spaceBeforePt = (style.spaceBefore ?? 0) * fitScale;
+  return (
+    borderPt +
+    spaceBeforePt +
+    getTypewriterBaselineOffsetPt(
+      effFontPt,
+      lh,
+      line1FontFam,
+      line1FontWeight,
+      line1FontStyle
+    )
+  );
+}
+
+/**
+ * Computes the uniform font down-scale factor in (0, 1] when a Typewriter box
+ * has been resized smaller than its text content (`typewriterShrinkToFit`).
+ * Strictly capped at 1.0 so font size never scales larger than the configured base size.
+ */
+export function computeTypewriterFitScale(
+  annot: PdfAnnotation,
+  boxWidthPt: number,
+  boxHeightPt: number,
+  options?: { ignoreWidth?: boolean; ignoreHeight?: boolean }
+): number {
+  if (annot.type !== 'typewriter' || !annot.typewriterShrinkToFit) {
+    return 1;
+  }
+  const baseFontPt = Math.max(4, annot.style.fontSize || 12);
+  const minFontPt = Math.min(3, baseFontPt);
+  const minScale = minFontPt / baseFontPt;
+
+  const borderPt = getTypewriterBorderPt(annot.style);
+  const padXPt = 4;
+  const { contentW, contentH } = measureTypewriterContentAtScale1Pt(annot);
+
+  let wScale = 1;
+  if (!options?.ignoreWidth && (annot.text || '').length > 0 && contentW > 0) {
+    const exactAvailW = Math.max(2, boxWidthPt - padXPt - borderPt * 2);
+    const adjAvailW = exactAvailW < contentW ? Math.max(2, exactAvailW - 0.5) : exactAvailW;
+    wScale = adjAvailW / contentW;
+  }
+
+  let hScale = 1;
+  if (!options?.ignoreHeight && contentH > 0) {
+    const availH = Math.max(2, boxHeightPt - borderPt * 2);
+    hScale = availH / contentH;
+  }
+
+  const raw = Math.min(1, wScale, hScale);
+  return Math.max(minScale, Math.min(1, raw));
+}
+
+function measurePlaceholderFloorWidthPt(annot: PdfAnnotation): number {
+  const fontPt = Math.max(4, annot.style.fontSize || 12);
+  const borderPt = getTypewriterBorderPt(annot.style);
+  const ctx = getTwCanvasCtx();
+  let sampleW = fontPt * 3.4;
+  if (ctx) {
+    const fStyle = annot.style.fontStyle === 'italic' ? 'italic ' : '';
+    const fWeight = annot.style.fontWeight === 'bold' ? 'bold ' : '';
+    ctx.font = `${fStyle}${fWeight}${fontPt}px ${normalizeToStandardPdfFontFamily(annot.style.fontFamily)}`;
+    sampleW = ctx.measureText('Sample').width;
+  }
+  return Math.max(24, Math.ceil(sampleW) + 5 + borderPt * 2);
+}
+
+export function normalizeTypewriterRotationDeg(deg?: number): 0 | 90 | 180 | 270 {
+  if (!deg || !Number.isFinite(deg)) return 0;
+  const m = (((Math.round(deg / 90) * 90) % 360) + 360) % 360;
+  if (m === 90 || m === 180 || m === 270) return m;
+  return 0;
+}
+
+export function resolveTypewriterLocalSizePt(
+  annot: Pick<PdfAnnotation, 'width' | 'height' | 'rotation'>,
+  pageWidthPt: number,
+  pageHeightPt: number
+): {
+  rotDeg: 0 | 90 | 180 | 270;
+  aabbWidthPt: number;
+  aabbHeightPt: number;
+  localWidthPt: number;
+  localHeightPt: number;
+} {
+  const pw = Math.max(1, pageWidthPt || 612);
+  const ph = Math.max(1, pageHeightPt || 792);
+  const rotDeg = normalizeTypewriterRotationDeg(annot.rotation);
+  const aabbWidthPt = annot.width * pw;
+  const aabbHeightPt = annot.height * ph;
+  const isQuarter = rotDeg === 90 || rotDeg === 270;
+  return {
+    rotDeg,
+    aabbWidthPt,
+    aabbHeightPt,
+    localWidthPt: isQuarter ? aabbHeightPt : aabbWidthPt,
+    localHeightPt: isQuarter ? aabbWidthPt : aabbHeightPt,
+  };
+}
+
+interface LocalTypewriterFrame {
+  rotDeg: 0 | 90 | 180 | 270;
+  pw: number;
+  ph: number;
+  localPageW: number;
+  localPageH: number;
+  lx: number;
+  ly: number;
+  lw: number;
+  lh: number;
+}
+
+function viewportBoxToLocalFrame(
+  annot: Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height' | 'rotation'>,
+  pageWidthPt: number,
+  pageHeightPt: number
+): LocalTypewriterFrame {
+  const pw = Math.max(1, pageWidthPt || 612);
+  const ph = Math.max(1, pageHeightPt || 792);
+  const rotDeg = normalizeTypewriterRotationDeg(annot.rotation);
+  const x = annot.x * pw;
+  const y = annot.y * ph;
+  const w = annot.width * pw;
+  const h = annot.height * ph;
+
+  if (rotDeg === 90) {
+    return {
+      rotDeg,
+      pw,
+      ph,
+      localPageW: ph,
+      localPageH: pw,
+      lx: y,
+      ly: pw - (x + w),
+      lw: h,
+      lh: w,
+    };
+  }
+  if (rotDeg === 180) {
+    return {
+      rotDeg,
+      pw,
+      ph,
+      localPageW: pw,
+      localPageH: ph,
+      lx: pw - (x + w),
+      ly: ph - (y + h),
+      lw: w,
+      lh: h,
+    };
+  }
+  if (rotDeg === 270) {
+    return {
+      rotDeg,
+      pw,
+      ph,
+      localPageW: ph,
+      localPageH: pw,
+      lx: ph - (y + h),
+      ly: x,
+      lw: h,
+      lh: w,
+    };
+  }
+  return {
+    rotDeg,
+    pw,
+    ph,
+    localPageW: pw,
+    localPageH: ph,
+    lx: x,
+    ly: y,
+    lw: w,
+    lh: h,
+  };
+}
+
+function localFrameBoxToViewport(
+  frame: Pick<LocalTypewriterFrame, 'rotDeg' | 'pw' | 'ph'>,
+  lx: number,
+  ly: number,
+  lw: number,
+  lh: number
+): { xPt: number; yPt: number; wPt: number; hPt: number } {
+  const { rotDeg, pw, ph } = frame;
+  if (rotDeg === 90) {
+    return { xPt: pw - (ly + lh), yPt: lx, wPt: lh, hPt: lw };
+  }
+  if (rotDeg === 180) {
+    return { xPt: pw - (lx + lw), yPt: ph - (ly + lh), wPt: lw, hPt: lh };
+  }
+  if (rotDeg === 270) {
+    return { xPt: ly, yPt: ph - (lx + lw), wPt: lh, hPt: lw };
+  }
+  return { xPt: lx, yPt: ly, wPt: lw, hPt: lh };
+}
+
+function mapViewportHandleToLocal(
+  handle: TypewriterResizeHandle,
+  rotDeg: 0 | 90 | 180 | 270
+): TypewriterResizeHandle {
+  if (rotDeg === 0) return handle;
+  if (handle === 'p1' || handle === 'p2' || handle === 'ptr') return handle;
+  const mapEdge = (ch: string): string => {
+    if (rotDeg === 90) {
+      return ch === 'n' ? 'w' : ch === 'e' ? 'n' : ch === 's' ? 'e' : ch === 'w' ? 's' : ch;
+    }
+    if (rotDeg === 180) {
+      return ch === 'n' ? 's' : ch === 's' ? 'n' : ch === 'e' ? 'w' : ch === 'w' ? 'e' : ch;
+    }
+    return ch === 'n' ? 'e' : ch === 'e' ? 's' : ch === 's' ? 'w' : ch === 'w' ? 'n' : ch;
+  };
+  let hasN = false;
+  let hasS = false;
+  let hasW = false;
+  let hasE = false;
+  for (const ch of handle) {
+    const mapped = mapEdge(ch);
+    if (mapped === 'n') hasN = true;
+    else if (mapped === 's') hasS = true;
+    else if (mapped === 'w') hasW = true;
+    else if (mapped === 'e') hasE = true;
+  }
+  return `${hasN ? 'n' : hasS ? 's' : ''}${hasW ? 'w' : hasE ? 'e' : ''}` as TypewriterResizeHandle;
+}
+
+/**
+ * Live growth/shrink while typing inside a Typewriter box:
+ * Expands width horizontally (along the rotated reading axis) as characters grow
+ * and height vertically (along the rotated line-stacking axis) as newlines are added,
+ * keeping horizontal alignment and line-1 baseline anchored across 0/90/180/270 rotations.
+ */
+export function computeTypewriterTypingPatch(
+  prevAnnot: PdfAnnotation,
+  nextAnnot: PdfAnnotation,
+  pageWidthPt: number,
+  pageHeightPt: number
+): Partial<Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height'>> | null {
+  if (prevAnnot.type !== 'typewriter' || nextAnnot.type !== 'typewriter') return null;
+
+  const frame = viewportBoxToLocalFrame(prevAnnot, pageWidthPt, pageHeightPt);
+  const { pw, ph, localPageW, localPageH, lx: curXPt, ly: curYPt, lw: curWPt, lh: curHPt } = frame;
+
+  const prevFitScale = computeTypewriterFitScale(prevAnnot, curWPt, curHPt);
+  const activeScale = prevAnnot.typewriterShrinkToFit ? prevFitScale : 1;
+
+  const borderPt = getTypewriterBorderPt(nextAnnot.style);
+  const padXPt = 4;
+  const effFontPt = getMaxTypewriterFontPt(nextAnnot) * activeScale;
+  const caretBufferPt = Math.max(4, effFontPt * 0.45);
+
+  const prevContent = measureTypewriterContentAtScale1Pt(prevAnnot);
+  const nextContent = measureTypewriterContentAtScale1Pt(nextAnnot);
+
+  const prevNeededWPt =
+    prevContent.contentW * activeScale + padXPt + borderPt * 2 + caretBufferPt;
+  const nextNeededWPt =
+    nextContent.contentW * activeScale + padXPt + borderPt * 2 + caretBufferPt;
+
+  const emptyMinWPt = measurePlaceholderFloorWidthPt(nextAnnot) * activeScale;
+  const hasManualExtraW =
+    Boolean(prevAnnot.text) && curWPt > prevNeededWPt + 4 && !prevAnnot.typewriterShrinkToFit;
+  const targetWPt = hasManualExtraW
+    ? Math.max(curWPt, nextNeededWPt)
+    : Math.max(emptyMinWPt, nextNeededWPt);
+
+  const prevNeededHPt = prevContent.contentH * activeScale + borderPt * 2;
+  const nextNeededHPt = nextContent.contentH * activeScale + borderPt * 2;
+  const hasManualExtraH =
+    curHPt > prevNeededHPt + 4 && !prevAnnot.typewriterShrinkToFit;
+  const targetHPt = hasManualExtraH
+    ? Math.max(curHPt, nextNeededHPt)
+    : Math.max(6, nextNeededHPt);
+
+  const align = nextAnnot.style.textAlign || nextAnnot.textAlign || 'left';
+  let nextXPt = curXPt;
+  let clampedWPt = targetWPt;
+
+  if (align === 'center') {
+    const centerPt = curXPt + curWPt / 2;
+    clampedWPt = Math.min(localPageW, targetWPt);
+    nextXPt = Math.max(0, Math.min(localPageW - clampedWPt, centerPt - clampedWPt / 2));
+  } else if (align === 'right') {
+    const rightPt = curXPt + curWPt;
+    clampedWPt = Math.min(rightPt, targetWPt);
+    nextXPt = Math.max(0, rightPt - clampedWPt);
+  } else {
+    clampedWPt = Math.min(localPageW - curXPt, targetWPt);
+  }
+
+  const clampedHPt = Math.min(localPageH - curYPt, targetHPt);
+
+  const xChanged = Math.abs(nextXPt - curXPt) > 0.25;
+  const wChanged = Math.abs(clampedWPt - curWPt) > 0.25;
+  const hChanged = Math.abs(clampedHPt - curHPt) > 0.25;
+  if (!xChanged && !wChanged && !hChanged) return null;
+
+  const vp = localFrameBoxToViewport(
+    frame,
+    xChanged ? nextXPt : curXPt,
+    curYPt,
+    wChanged ? clampedWPt : curWPt,
+    hChanged ? clampedHPt : curHPt
+  );
+  if (prevAnnot.horizontalCenterLocked) {
+    vp.xPt = Math.max(0, (pw - vp.wPt) / 2);
+  }
+
+  const origXPt = prevAnnot.x * pw;
+  const origYPt = prevAnnot.y * ph;
+  const origWPt = prevAnnot.width * pw;
+  const origHPt = prevAnnot.height * ph;
+
+  const patch: Partial<Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height'>> = {};
+  if (Math.abs(vp.xPt - origXPt) > 0.25) {
+    patch.x = Math.max(0, Math.min(1 - PAGE_CLAMP_EPS, vp.xPt / pw));
+  }
+  if (Math.abs(vp.yPt - origYPt) > 0.25) {
+    patch.y = Math.max(0, Math.min(1 - PAGE_CLAMP_EPS, vp.yPt / ph));
+  }
+  if (Math.abs(vp.wPt - origWPt) > 0.25) {
+    const effX = patch.x ?? prevAnnot.x;
+    patch.width = Math.max(0.005, Math.min(1 - effX, vp.wPt / pw));
+  }
+  if (Math.abs(vp.hPt - origHPt) > 0.25) {
+    const effY = patch.y ?? prevAnnot.y;
+    patch.height = Math.max(0.005, Math.min(1 - effY, vp.hPt / ph));
+  }
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+
+/**
+ * Computes Typewriter box geometry during resize handle drag:
+ * - Scaling box smaller than text content scales the font down so text fits inside (never > base fontSize).
+ * - Vertical contraction / re-expansion anchors around the first line's writing baseline (`origBaselineY`)
+ *   so the baseline stays locked and text does not jump vertically across 0/90/180/270 rotations.
+ */
+export function computeTypewriterResizePatch(
+  orig: PdfAnnotation,
+  params: {
+    handle: TypewriterResizeHandle;
+    dxPt: number;
+    dyPt: number;
+    snappedXPt: number | null;
+    snappedYPt?: number | null;
+    pageWidthPt: number;
+    pageHeightPt: number;
+  }
+): Partial<PdfAnnotation> {
+  const { handle: rawHandle, dxPt: vpDxPt, dyPt: vpDyPt, snappedXPt, snappedYPt, pageWidthPt, pageHeightPt } = params;
+  const frame = viewportBoxToLocalFrame(orig, pageWidthPt, pageHeightPt);
+  const { rotDeg, pw, ph, localPageW, localPageH, lx: origLeft, ly: origTop, lw: origW, lh: origH } = frame;
+  const origRight = origLeft + origW;
+
+  const handle = mapViewportHandleToLocal(rawHandle, rotDeg);
+  const dxPt =
+    rotDeg === 90
+      ? vpDyPt
+      : rotDeg === 180
+      ? -vpDxPt
+      : rotDeg === 270
+      ? -vpDyPt
+      : vpDxPt;
+  const dyPt =
+    rotDeg === 90
+      ? -vpDxPt
+      : rotDeg === 180
+      ? -vpDyPt
+      : rotDeg === 270
+      ? vpDxPt
+      : vpDyPt;
+  const localSnappedX =
+    rotDeg === 90
+      ? (snappedYPt ?? null)
+      : rotDeg === 180
+      ? (snappedXPt !== null ? pw - snappedXPt : null)
+      : rotDeg === 270
+      ? (snappedYPt !== undefined && snappedYPt !== null ? ph - snappedYPt : null)
+      : snappedXPt;
+
+  const origFitScale = computeTypewriterFitScale(orig, origW, origH);
+  const origBaselineY = origTop + getTypewriterBaselineOffsetFromTopPt(orig, origFitScale);
+
+  const natural1W = measureTypewriterNaturalOuterWidthPt(orig);
+  const natural1H = getTypewriterScaledOuterHeightPt(orig, 1);
+
+  const baseFontPt = Math.max(4, orig.style.fontSize || 12);
+  const minScale = Math.min(3, baseFontPt) / baseFontPt;
+  const borderPt = getTypewriterBorderPt(orig.style);
+  const minBoxW = Math.max(10, borderPt * 2 + 6);
+  const minBoxH = Math.max(4, getTypewriterScaledOuterHeightPt(orig, minScale));
+
+  let candLeft = origLeft;
+  let candRight = origRight;
+  if (orig.horizontalCenterLocked && rotDeg !== 90 && rotDeg !== 270) {
+    if (handle.includes('w')) {
+      const rawLeft = localSnappedX !== null ? localSnappedX : origLeft + dxPt;
+      const halfW = Math.max(minBoxW / 2, Math.min(localPageW / 2, localPageW / 2 - rawLeft));
+      candLeft = localPageW / 2 - halfW;
+      candRight = localPageW / 2 + halfW;
+    } else if (handle.includes('e')) {
+      const rawRight = localSnappedX !== null ? localSnappedX : origRight + dxPt;
+      const halfW = Math.max(minBoxW / 2, Math.min(localPageW / 2, rawRight - localPageW / 2));
+      candLeft = localPageW / 2 - halfW;
+      candRight = localPageW / 2 + halfW;
+    }
+  } else {
+    if (handle.includes('w')) {
+      const rawLeft = localSnappedX !== null ? localSnappedX : origLeft + dxPt;
+      candLeft = Math.max(0, Math.min(origRight - minBoxW, rawLeft));
+    }
+    if (handle.includes('e')) {
+      const rawRight = localSnappedX !== null ? localSnappedX : origRight + dxPt;
+      candRight = Math.min(localPageW, Math.max(origLeft + minBoxW, rawRight));
+    }
+  }
+  const candW = Math.max(minBoxW, candRight - candLeft);
+
+  const hasVertical = handle.includes('n') || handle.includes('s');
+  const candidateShrinkAnnot: PdfAnnotation = { ...orig, typewriterShrinkToFit: true };
+
+  let fitScale = 1;
+  let nextTop = origTop;
+  let nextH = origH;
+
+  if (!hasVertical) {
+    fitScale = computeTypewriterFitScale(candidateShrinkAnnot, candW, Math.max(origH, natural1H), {
+      ignoreHeight: origH <= natural1H + 0.5,
+    });
+    const baselineOff = getTypewriterBaselineOffsetFromTopPt(orig, fitScale);
+    const scaledH = getTypewriterScaledOuterHeightPt(orig, fitScale);
+    nextH = origH <= natural1H + 0.5 ? Math.max(minBoxH, scaledH) : origH;
+    nextTop = origBaselineY - baselineOff;
+  } else {
+    const candH = handle.includes('s')
+      ? Math.max(minBoxH, origH + dyPt)
+      : Math.max(minBoxH, origH - dyPt);
+
+    fitScale = computeTypewriterFitScale(candidateShrinkAnnot, candW, candH);
+    const baselineOff = getTypewriterBaselineOffsetFromTopPt(orig, fitScale);
+    const scaledH = getTypewriterScaledOuterHeightPt(orig, fitScale);
+
+    if (candH <= natural1H + 0.5 || !handle.includes('n')) {
+      nextTop = origBaselineY - baselineOff;
+      nextH =
+        candH <= natural1H + 0.5
+          ? Math.max(minBoxH, scaledH, Math.min(candH, natural1H))
+          : Math.max(minBoxH, candH);
+    } else {
+      const below1 = natural1H - getTypewriterBaselineOffsetFromTopPt(orig, 1);
+      nextH = Math.max(minBoxH, candH);
+      nextTop = origBaselineY + below1 - nextH;
+    }
+  }
+
+  const clampedTop = Math.max(0, Math.min(localPageH - minBoxH, nextTop));
+  const clampedH = Math.max(minBoxH, Math.min(localPageH - clampedTop, nextH));
+  const shouldShrinkMode =
+    candW < natural1W - 0.5 || clampedH < natural1H - 0.5 || Boolean(orig.typewriterShrinkToFit);
+
+  const vp = localFrameBoxToViewport(frame, candLeft, clampedTop, candW, clampedH);
+  if (orig.horizontalCenterLocked) {
+    vp.xPt = Math.max(0, (pw - vp.wPt) / 2);
+  }
+
+  return {
+    x: Math.max(0, vp.xPt / pw),
+    y: Math.max(0, vp.yPt / ph),
+    width: Math.min(1, vp.wPt / pw),
+    height: Math.min(1, vp.hPt / ph),
+    typewriterShrinkToFit: shouldShrinkMode,
+  };
+}
+
+const STYLE_KEYS_AFFECTING_TW_LAYOUT = new Set<string>([
+  'fontSize',
+  'fontFamily',
+  'fontWeight',
+  'fontStyle',
+  'textScript',
+  'charScaleX',
+  'letterSpacing',
+  'wordSpacing',
+  'lineHeight',
+  'spaceBefore',
+  'spaceAfter',
+  'textIndentLevel',
+  'strokeWidth',
+  'borderOpacity',
+  'strokeColor',
+  'listType',
+]);
+
+export function applyTypewriterLayoutAfterStyleChange(
+  prevAnnot: PdfAnnotation,
+  nextAnnot: PdfAnnotation,
+  dim: Pick<PageDimension, 'width' | 'height'> | undefined,
+  changedStyleKeys: string[]
+): PdfAnnotation {
+  if (nextAnnot.type !== 'typewriter') return nextAnnot;
+  const affectsLayout = changedStyleKeys.some((k) => STYLE_KEYS_AFFECTING_TW_LAYOUT.has(k));
+  if (!affectsLayout) return nextAnnot;
+
+  const frame = viewportBoxToLocalFrame(
+    prevAnnot,
+    dim?.width || 612,
+    dim?.height || 792
+  );
+  const { pw, ph, localPageW, localPageH, lx: prevXPt, ly: prevYPt, lw: prevWPt, lh: prevHPt } = frame;
+
+  const prevFitScale = computeTypewriterFitScale(prevAnnot, prevWPt, prevHPt);
+  const prevBaselineY = prevYPt + getTypewriterBaselineOffsetFromTopPt(prevAnnot, prevFitScale);
+
+  const resetShrinkAnnot: PdfAnnotation = {
+    ...nextAnnot,
+    typewriterShrinkToFit: false,
+  };
+  const borderPt = getTypewriterBorderPt(resetShrinkAnnot.style);
+  const content = measureTypewriterContentAtScale1Pt(resetShrinkAnnot);
+  const effFontPt = getMaxTypewriterFontPt(resetShrinkAnnot);
+  const caretBufferPt = Math.max(4, effFontPt * 0.45);
+  const minEmptyWPt = measurePlaceholderFloorWidthPt(resetShrinkAnnot);
+
+  const targetWPt = Math.max(
+    minEmptyWPt,
+    content.contentW + 4 + borderPt * 2 + (resetShrinkAnnot.text ? caretBufferPt : 0)
+  );
+  const targetHPt = Math.max(6, content.contentH + borderPt * 2);
+
+  const align = resetShrinkAnnot.style.textAlign || resetShrinkAnnot.textAlign || 'left';
+  let nextXPt = prevXPt;
+  let clampedWPt = targetWPt;
+
+  if (align === 'center') {
+    const centerPt = prevXPt + prevWPt / 2;
+    clampedWPt = Math.min(localPageW, targetWPt);
+    nextXPt = Math.max(0, Math.min(localPageW - clampedWPt, centerPt - clampedWPt / 2));
+  } else if (align === 'right') {
+    const rightPt = prevXPt + prevWPt;
+    clampedWPt = Math.min(rightPt, targetWPt);
+    nextXPt = Math.max(0, rightPt - clampedWPt);
+  } else {
+    clampedWPt = Math.min(localPageW - prevXPt, targetWPt);
+  }
+
+  const nextBaselineOff = getTypewriterBaselineOffsetFromTopPt(resetShrinkAnnot, 1);
+  const nextTopPt = Math.max(0, Math.min(localPageH - targetHPt, prevBaselineY - nextBaselineOff));
+  const clampedHPt = Math.max(6, Math.min(localPageH - nextTopPt, targetHPt));
+
+  const vp = localFrameBoxToViewport(frame, nextXPt, nextTopPt, clampedWPt, clampedHPt);
+  if (resetShrinkAnnot.horizontalCenterLocked) {
+    vp.xPt = Math.max(0, (pw - vp.wPt) / 2);
+  }
+
+  return {
+    ...resetShrinkAnnot,
+    x: Math.max(0, vp.xPt / pw),
+    y: Math.max(0, vp.yPt / ph),
+    width: Math.max(0.005, Math.min(1, vp.wPt / pw)),
+    height: Math.max(0.005, Math.min(1, vp.hPt / ph)),
+  };
+}
+
+export function applyTypewriterTextLayout(
+  prevAnnot: PdfAnnotation,
+  nextAnnot: PdfAnnotation,
+  dim?: Pick<PageDimension, 'width' | 'height'>
+): PdfAnnotation {
+  if (nextAnnot.type !== 'typewriter') return nextAnnot;
+  const pw = dim?.width || 612;
+  const ph = dim?.height || 792;
+  const patch = computeTypewriterTypingPatch(prevAnnot, nextAnnot, pw, ph);
+  if (!patch) return nextAnnot;
+  return { ...nextAnnot, ...patch };
+}
+
+/**
+ * Ensures an imported or newly entered-for-edit Typewriter box is large enough
+ * in its local rotated frame (0/90/180/270) to hold its full text content,
+ * horizontal padding, border, and editing caret buffer without clipping.
+ * Never shrinks an already generously sized box.
+ */
+export function computeTypewriterFitBoxPatch(
+  annot: PdfAnnotation,
+  pageWidthPt: number,
+  pageHeightPt: number
+): Partial<Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height'>> | null {
+  if (annot.type !== 'typewriter' || annot.typewriterShrinkToFit) return null;
+
+  const frame = viewportBoxToLocalFrame(annot, pageWidthPt, pageHeightPt);
+  const { pw, ph, localPageW, localPageH, lx: curXPt, ly: curYPt, lw: curWPt, lh: curHPt } = frame;
+
+  const borderPt = getTypewriterBorderPt(annot.style);
+  const padXPt = 4;
+  const content = measureTypewriterContentAtScale1Pt(annot);
+  const effFontPt = getMaxTypewriterFontPt(annot);
+  const caretBufferPt = Math.max(4, effFontPt * 0.45);
+  const emptyMinWPt = measurePlaceholderFloorWidthPt(annot);
+
+  const hasText = Boolean((annot.text || '').length);
+  const requiredWPt = hasText
+    ? Math.max(emptyMinWPt, content.contentW + padXPt + borderPt * 2 + caretBufferPt)
+    : emptyMinWPt;
+  const requiredHPt = Math.max(6, content.contentH + borderPt * 2);
+
+  const needsW = curWPt < requiredWPt - 0.25;
+  const needsH = curHPt < requiredHPt - 0.25;
+  if (!needsW && !needsH) return null;
+
+  const align = annot.style.textAlign || annot.textAlign || 'left';
+  let nextXPt = curXPt;
+  let nextWPt = curWPt;
+
+  if (needsW) {
+    const desiredWPt = Math.max(curWPt, requiredWPt);
+    if (align === 'center') {
+      const centerPt = curXPt + curWPt / 2;
+      nextWPt = Math.min(localPageW, desiredWPt);
+      nextXPt = Math.max(0, Math.min(localPageW - nextWPt, centerPt - nextWPt / 2));
+    } else if (align === 'right') {
+      const rightPt = curXPt + curWPt;
+      nextWPt = Math.min(localPageW, desiredWPt);
+      nextXPt = Math.max(0, Math.min(localPageW - nextWPt, rightPt - nextWPt));
+    } else {
+      const availRight = Math.max(curWPt, localPageW - curXPt);
+      if (desiredWPt <= availRight) {
+        nextWPt = desiredWPt;
+      } else {
+        // Keep left anchor whenever possible; only shift left if the box would clip at page edge
+        nextWPt = Math.min(localPageW, desiredWPt);
+        nextXPt = Math.max(0, Math.min(curXPt, localPageW - nextWPt));
+      }
+    }
+  }
+
+  let nextYPt = curYPt;
+  let nextHPt = curHPt;
+  if (needsH) {
+    const desiredHPt = Math.min(localPageH, Math.max(curHPt, requiredHPt));
+    if (curYPt + desiredHPt <= localPageH) {
+      nextHPt = desiredHPt;
+    } else {
+      nextYPt = Math.max(0, localPageH - desiredHPt);
+      nextHPt = Math.min(localPageH - nextYPt, desiredHPt);
+    }
+  }
+
+  const vp = localFrameBoxToViewport(frame, nextXPt, nextYPt, nextWPt, nextHPt);
+  if (annot.horizontalCenterLocked) {
+    vp.xPt = Math.max(0, (pw - vp.wPt) / 2);
+  }
+
+  const origXPt = annot.x * pw;
+  const origYPt = annot.y * ph;
+  const origWPt = annot.width * pw;
+  const origHPt = annot.height * ph;
+
+  const patch: Partial<Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height'>> = {};
+  if (Math.abs(vp.xPt - origXPt) > 0.25) {
+    patch.x = Math.max(0, Math.min(1 - PAGE_CLAMP_EPS, vp.xPt / pw));
+  }
+  if (Math.abs(vp.yPt - origYPt) > 0.25) {
+    patch.y = Math.max(0, Math.min(1 - PAGE_CLAMP_EPS, vp.yPt / ph));
+  }
+  if (Math.abs(vp.wPt - origWPt) > 0.25) {
+    const effX = patch.x ?? annot.x;
+    patch.width = Math.max(0.005, Math.min(1 - effX, vp.wPt / pw));
+  }
+  if (Math.abs(vp.hPt - origHPt) > 0.25) {
+    const effY = patch.y ?? annot.y;
+    patch.height = Math.max(0.005, Math.min(1 - effY, vp.hPt / ph));
+  }
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+
+export function fitImportedTypewriterBox(
+  annot: PdfAnnotation,
+  pageWidthPt: number,
+  pageHeightPt: number
+): PdfAnnotation {
+  const patch = computeTypewriterFitBoxPatch(annot, pageWidthPt, pageHeightPt);
+  return patch ? { ...annot, ...patch } : annot;
+}
+

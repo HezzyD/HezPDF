@@ -1,0 +1,866 @@
+export type RibbonTab = 'home' | 'format' | 'align';
+
+export type LineStyle = 'solid' | 'dashed' | 'dotted';
+
+export type LineCapStyle =
+  | 'none'
+  | 'open-arrow'
+  | 'closed-arrow'
+  | 'stealth-arrow'
+  | 'reverse-closed-arrow'
+  | 'reverse-open-arrow'
+  | 'reverse-stealth-arrow'
+  | 'dot'
+  | 'open-dot'
+  | 'square'
+  | 'diamond'
+  | 'tick'
+  | 'arch-slash'
+  | 'half-stroke';
+
+export type LineCapAlign = 'center' | 'edge';
+
+export type MeasureDisplayMode = 'decimal' | 'fraction';
+export type FractionPrecision = 'none' | '64' | '32' | '16' | '8' | '4' | '2' | '1';
+export type MeasureTextRotationMode = 'line' | 'upright';
+
+export interface MeasureSettings {
+  displayMode: MeasureDisplayMode;
+  fractionPrecision: FractionPrecision;
+  fontSize: number; // default 12pt at 100% zoom
+  pdfFontSize?: number; // remembered size for "Fixed to PDF" mode
+  screenFontSize?: number; // remembered size for "Fixed size on screen" mode
+  scaleWithZoom: boolean; // default true
+  textRotationMode: MeasureTextRotationMode; // default 'line'
+  recalculateOnRotate: boolean; // default true
+}
+
+export interface LineCapLinkSettings {
+  linked: boolean;
+  linkCapType: boolean;
+  linkCapAlign: boolean;
+  ribbonButtonAction: 'both' | 'type-only' | 'align-only';
+}
+
+export type ToolCapLinkSettingsMap = Partial<Record<ToolId, LineCapLinkSettings>>;
+
+export interface LineCapListConfig {
+  order: LineCapStyle[];
+  visible: Record<LineCapStyle, boolean>;
+}
+
+export type ToolLineCapListMap = Partial<Record<ToolId, LineCapListConfig>>;
+
+export type TextAlignment = 'left' | 'center' | 'right' | 'justify';
+export type TextVerticalAlign = 'top' | 'middle' | 'bottom';
+export type TextScriptMode = 'normal' | 'superscript' | 'subscript';
+export type TextListType = 'none' | 'bullet' | 'number';
+export type TextCaseMode = 'sentence' | 'lower' | 'upper' | 'title' | 'toggle';
+
+export type SavedTextDateFormat =
+  | 'MM/DD/YYYY'
+  | 'M/D/YYYY'
+  | 'YYYY-MM-DD'
+  | 'MMM D, YYYY'
+  | 'MMMM D, YYYY'
+  | 'MMMM Do, YYYY'
+  | 'DD/MM/YYYY'
+  | 'MM-DD-YYYY'
+  | 'ddd, MMM D, YYYY';
+
+export type SavedTextDateMode =
+  | 'today'
+  | 'offset-days'
+  | 'day-of-week'
+  | 'end-of-week'
+  | 'day-of-month'
+  | 'end-of-month'
+  | 'static';
+
+export interface SavedTextDateConfig {
+  mode: SavedTextDateMode;
+  offsetDays?: number;
+  weekday?: number; // 0 (Sun) .. 6 (Sat)
+  weekScope?: 'this-week' | 'next' | 'previous';
+  endOfWeekDay?: number; // 0 (Sun), 5 (Fri), 6 (Sat)
+  dayOfMonth?: number; // 1..31
+  monthScope?: 'this-month' | 'next-month' | 'prev-month';
+  staticDate?: string; // YYYY-MM-DD
+}
+
+export interface SavedTextEntry {
+  id: string;
+  kind: 'text' | 'date' | 'address';
+  text: string;
+  dateFormat?: SavedTextDateFormat;
+  dateConfig?: SavedTextDateConfig;
+  addressParts?: string[]; // 6 user-ordered address fields joined by spaces
+  visible: boolean;
+  allowSplitting: boolean;
+}
+
+export type AlignOperation =
+  | 'align-left'
+  | 'align-right'
+  | 'align-top'
+  | 'align-bottom'
+  | 'align-center-h'
+  | 'align-center-v'
+  | 'page-center-h'
+  | 'page-center-v'
+  | 'page-center-both'
+  | 'distribute-h'
+  | 'distribute-v';
+
+export type ToolId =
+  | 'hand'
+  | 'text-select'
+  | 'annot-select'
+  | 'snapshot'
+  | 'distance'
+  | 'typewriter'
+  | 'highlight'
+  | 'area-highlight'
+  | 'checkmark'
+  | 'rect'
+  | 'arrow'
+  | 'line'
+  | 'oval'
+  | 'cloud'
+  | 'callout'
+  | 'textbox'
+  | 'form-textfield'
+  | 'signature'
+  | 'stamp';
+
+export type FitMode = 'custom' | 'fit-width' | 'fit-page';
+export type ZoomMode = 'actual' | 'fit-page' | 'fit-width' | 'fit-visible' | 'custom';
+
+export type PaperUnit = 'in' | 'mm' | 'cm' | 'pt';
+export type DistanceUnit = 'in' | 'mm' | 'cm' | 'ft' | 'm' | 'pt';
+
+export interface DistanceScale {
+  paperValue: number;
+  paperUnit: PaperUnit;
+  realValue: number;
+  realUnit: DistanceUnit;
+}
+
+export type AnnotationType =
+  | 'highlight'
+  | 'area-highlight'
+  | 'rect'
+  | 'oval'
+  | 'cloud'
+  | 'line'
+  | 'arrow'
+  | 'distance'
+  | 'typewriter'
+  | 'textbox'
+  | 'callout'
+  | 'checkmark'
+  | 'form-textfield'
+  | 'signature'
+  | 'image-stamp'
+  | 'ink';
+
+export interface AnnotationStyle {
+  strokeColor: string;
+  fillColor: string;
+  opacity: number;
+  borderOpacity?: number;
+  fillOpacity?: number;
+  strokeWidth: number;
+  lineStyle?: LineStyle;
+  lineStartCap?: LineCapStyle;
+  lineEndCap?: LineCapStyle;
+  lineStartCapAlign?: LineCapAlign;
+  lineEndCapAlign?: LineCapAlign;
+  fontSize: number;
+  fontFamily?: string;
+  fontWeight?: 'normal' | 'bold';
+  fontStyle?: 'normal' | 'italic';
+  underline?: boolean;
+  strikethrough?: boolean;
+  textScript?: TextScriptMode;
+  charScaleX?: number; // % width (50..200)
+  letterSpacing?: number; // pt (-2..12)
+  wordSpacing?: number; // pt (-2..24)
+  textColor: string;
+  textOpacity?: number;
+  textHighlightColor?: string;
+  textAlign?: TextAlignment;
+  verticalAlign?: TextVerticalAlign;
+  lineHeight?: number;
+  spaceBefore?: number; // pt
+  spaceAfter?: number; // pt
+  baselinePaddingPct?: number; // % of total text height (fontSize * lineHeight), supports negative values; default 1
+  textIndentLevel?: number; // 0..6
+  listType?: TextListType;
+  autoGrowRight?: boolean;
+  autoGrowDown?: boolean;
+}
+
+export interface FormFieldConfig {
+  shrinkToFit?: boolean; // PDF /DA 0 Tf auto-size
+  multiline?: boolean; // PDF /Ff bit 13 (4096)
+  password?: boolean; // PDF /Ff bit 14 (8192)
+  readOnly?: boolean; // PDF /Ff bit 1 (1)
+  required?: boolean; // PDF /Ff bit 2 (2)
+  comb?: boolean; // PDF /Ff bit 25 (16777216)
+  scrollLongText?: boolean; // inverse of DoNotScroll bit 24 (8388608)
+  maxLength?: number; // PDF /MaxLen
+  defaultValue?: string; // PDF /DV
+  originalFlags?: number;
+  originalDa?: string;
+}
+
+export type StyleOverrideKey = keyof AnnotationStyle;
+
+export interface FormatPreset {
+  id: string;
+  name: string;
+  isCustomName?: boolean;
+  borderColor: string;
+  fillColor: string;
+  borderOpacity?: number;
+  fillOpacity?: number;
+  isDefault?: boolean;
+  isLocked?: boolean;
+  saveMoreOptions: boolean;
+  allowMainTabSync: boolean;
+  overrideKeys: StyleOverrideKey[];
+  overrideValues: Partial<AnnotationStyle>;
+}
+
+export type ToolPresetsMap = Partial<Record<ToolId, FormatPreset[]>>;
+export type ToolActivePresetMap = Partial<Record<ToolId, string | null>>;
+
+export interface RichTextRun {
+  text: string;
+  style?: Partial<AnnotationStyle>;
+}
+
+export interface RichTextSelectionRange {
+  annotId: string;
+  start: number;
+  end: number;
+}
+
+export interface ExportDiagnosticReport {
+  timestamp: number;
+  operation: 'export-pdf' | 'extract-export';
+  fileName: string;
+  pageCount: number;
+  pdfByteLength: number;
+  annotationCount: number;
+  annotationTypeCounts: Record<string, number>;
+  errorName: string;
+  errorMessage: string;
+  stack?: string;
+  failingAnnotationId?: string;
+  failingAnnotationType?: string;
+  failingAnnotationPage?: number;
+  failingTextSample?: string;
+  failingCharCodes?: Array<{ char: string; codeHex: string; index: number }>;
+  stepLogs: string[];
+}
+
+export interface ExportSanitizedAnnotationEntry {
+  annotationId: string;
+  annotationType: AnnotationType;
+  pageNumber: number;
+  originalSample: string;
+  cleanedSample: string;
+  strippedOutliers: string[];
+  diacriticFallbacks: Array<{ from: string; to: string }>;
+  strippedControlCount: number;
+  typographicNormalizedCount: number;
+}
+
+export interface ExportLayoutWarning {
+  annotationId: string;
+  annotationType: AnnotationType;
+  pageNumber: number;
+  reason: 'box-overflow' | 'page-overflow' | 'min-font-floor';
+  message: string;
+}
+
+export interface ExportSanitizationSummary {
+  operation: 'export-pdf' | 'extract-export' | 'flatten-pdf';
+  fileName: string;
+  totalAffectedAnnotations: number;
+  allStrippedOutliers: string[];
+  allDiacriticFallbacks: Array<{ from: string; to: string }>;
+  totalStrippedControls: number;
+  totalTypographicNormalized: number;
+  entries: ExportSanitizedAnnotationEntry[];
+  layoutWarnings?: ExportLayoutWarning[];
+}
+
+export interface PdfAnnotation {
+  id: string;
+  type: AnnotationType;
+  pageNumber: number; // 1-indexed
+  // Normalized coordinates relative to rendered page dimensions (0..1)
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  // For line / arrow / distance start & end
+  x2?: number;
+  y2?: number;
+  // For callout elbow target point
+  pointerX?: number;
+  pointerY?: number;
+  // Multi-line rects for native text highlight selections (normalized 0..1)
+  rects?: Array<{ x: number; y: number; width: number; height: number }>;
+  // Freehand / Ink annotation paths (normalized 0..1)
+  inkPaths?: Array<Array<{ x: number; y: number }>>;
+  text?: string;
+  runs?: RichTextRun[];
+  textAlign?: TextAlignment;
+  fieldName?: string;
+  formField?: FormFieldConfig;
+  imageDataUrl?: string;
+  stampId?: string;
+  stampSymbolId?: string;
+  writingLineOffsetY?: number;
+  centerOffsetX?: number;
+  snapAnchorAlign?: 'left' | 'center' | 'right';
+  typewriterShrinkToFit?: boolean;
+  /** Marks textboxes typed/created in Square mode so wrapped layout persists if Square is toggled off or exported. */
+  squareWrap?: boolean;
+  /** When defined on a quick-tag typewriter box: true = horizontally locked to page center, false = unlocked free drag. */
+  horizontalCenterLocked?: boolean;
+  distanceUnit?: DistanceUnit;
+  distanceScale?: DistanceScale;
+  measureSettings?: MeasureSettings;
+  lockedTextAngleDeg?: number;
+  rotation?: number; // clockwise degrees: 0 | 90 | 180 | 270
+  style: AnnotationStyle;
+  createdAt: number;
+}
+
+export interface ClipboardPayload {
+  kind: 'text' | 'image' | 'annotation';
+  text?: string;
+  imageDataUrl?: string;
+  // Exact captured dimensions in PDF points (at 72 dpi / scale 1) for 1:1 pasting
+  pdfWidth?: number;
+  pdfHeight?: number;
+  annotation?: PdfAnnotation;
+  annotations?: PdfAnnotation[];
+  label: string;
+  timestamp: number;
+}
+
+export type PendingCursorPaste =
+  | {
+      kind: 'annotations';
+      items: PdfAnnotation[];
+      sourcePageNumber: number;
+    }
+  | {
+      kind: 'external-image';
+      imageDataUrl: string;
+      widthPt: number;
+      heightPt: number;
+    };
+
+export interface SearchMatch {
+  id: string;
+  pageNumber: number;
+  text: string;
+  source?: 'native' | 'ocr';
+  // Normalized page rect (0..1)
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type OcrSpeedMode = 'fast' | 'accurate';
+
+export interface OcrResultBlock {
+  id: string;
+  pageNumber: number;
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  confidence: number;
+  angleDeg?: number;
+  source?: 'onnx-browser' | 'tauri-native';
+  lineIndex?: number;
+}
+
+export interface PageTriageInfo {
+  pageNumber: number;
+  widthPt: number;
+  heightPt: number;
+  hasNativeText: boolean;
+  nativeTextCharCount: number;
+  hasImages: boolean;
+  autoLineDetectEligible: boolean;
+}
+
+export interface OcrPageState {
+  pageNumber: number;
+  ocrCompleted: boolean;
+  ocrSpeedMode?: OcrSpeedMode;
+  ocrCompletedAt?: number;
+  lineDetectCompleted?: boolean;
+  lineDetectAutoSkipped?: boolean;
+  lineDetectCompletedAt?: number;
+}
+
+export interface SkewLineCandidate {
+  orientation: 'h' | 'v';
+  angleDeg: number; // + = tilted clockwise / downward-right from horizontal (or clockwise from vertical)
+  lengthPt: number;
+  confidence: number; // 0..1
+  thicknessPt?: number;
+  source: 'raster-line' | 'vector-line';
+}
+
+export interface SkewEstimateResult {
+  angleDeg: number; // detected skew in degrees (-20..20)
+  absAngleDeg: number;
+  rawDetectedAngleDeg?: number | null;
+  medianLineAngleDeg?: number | null;
+  confidence: number;
+  source: 'lines' | 'text-geometry' | 'none';
+  classification: 'none' | 'mild' | 'significant';
+  isSparseLines: boolean;
+  lineCountUsed: number;
+  ocrBlockCountUsed: number;
+}
+
+export interface DeskewRunDiagnostics {
+  pageNumber: number;
+  detectedAngleDeg: number;
+  rawDetectedAngleDeg: number | null;
+  medianLineAngleDeg: number | null;
+  appliedAngleDeg: number;
+  preLineAngleDeg: number | null;
+  preTextAngleDeg: number | null;
+  postLineAngleDeg: number | null;
+  postTextAngleDeg: number | null;
+  coarseRotationAppliedDeg: 0 | 90 | 180 | 270;
+  source: 'lines' | 'text-geometry' | 'none';
+  outcome: 'straightened' | 'skipped-deadband' | 'reverted' | 'auto-rotated-only';
+  reverted: boolean;
+  classification: 'none' | 'mild' | 'significant';
+  confidence: number;
+  lineCountUsed: number;
+  boxCountUsed: number;
+  pageLoadMs: number;
+  coarseOrientMs: number;
+  renderMs: number;
+  lineDetectMs: number;
+  lineRenderMs: number;
+  lineWorkerMs: number;
+  fallbackDetectMs: number;
+  textSkewMs: number;
+  textSkewRenderMs: number;
+  textSkewDetMs: number;
+  straightenMs: number;
+  straightenRenderMs: number;
+  straightenCanvasMs: number;
+  straightenPdfMs: number;
+  verifyMs: number;
+  verifyPreTextMs: number;
+  verifyPostLineMs: number;
+  verifyPostTextMs: number;
+  unaccountedMs: number;
+  totalMs: number;
+  timestamp: number;
+}
+
+export interface DeskewBatchSummary {
+  totalPagesTargeted: number;
+  totalPagesEvaluated: number;
+  straightenedCount: number;
+  skippedDeadbandCount: number;
+  autoRotatedOnlyCount: number;
+  revertedCount: number;
+  keptCount: number;
+  wallTotalMs: number;
+  sumPageMs: number;
+  cancelled: boolean;
+  keepAllWhenDoneApplied: boolean;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+export interface DeskewJobState {
+  jobId: string;
+  tabId: string;
+  mode: 'auto-rotate' | 'straighten';
+  pages: number[];
+  completedCount: number;
+  totalCount: number;
+  activePageNumber: number | null;
+  straightenedCount: number;
+  status: 'running' | 'cancelling';
+  keepAllWhenDone: boolean;
+}
+
+export interface PageOrientationEstimate {
+  recommendedDeltaDeg: 0 | 90 | 180 | 270; // clockwise degrees to rotate page upright
+  confidence: number;
+  reason: string;
+  checkedOrientations: Array<{
+    deltaDeg: 0 | 90 | 180 | 270;
+    score: number;
+    avgConf: number;
+    sampleCount: number;
+  }>;
+}
+
+export interface StraightenInspectionItem {
+  pageNumber: number;
+  skewDeg: number;
+  appliedCorrectionDeg: number;
+  coarseRotationAppliedDeg: 0 | 90 | 180 | 270;
+  severity: 'mild' | 'significant';
+  source: 'lines' | 'text-geometry';
+  confidence: number;
+  lineCountUsed: number;
+  ocrBlockCountUsed: number;
+  preLineAngleDeg: number | null;
+  preTextAngleDeg: number | null;
+  postLineAngleDeg: number | null;
+  postTextAngleDeg: number | null;
+  notice: string;
+  previousPageAnnotations: PdfAnnotation[];
+  previousPageDimension?: PageDimension;
+  previousDetectedLines: VectorLineSnapTarget[];
+  previousOcrBlocks: OcrResultBlock[];
+  previousOcrPageMeta?: OcrPageState;
+}
+
+export interface StraightenInspectionState {
+  items: StraightenInspectionItem[];
+  activeIndex: number;
+  keptPageNumbers: number[];
+  revertedPageNumbers: number[];
+  previousPdfBytes: Uint8Array;
+  previousAllAnnotations: PdfAnnotation[];
+  previousAllPageDimensions: Record<number, PageDimension>;
+  previousAllOcrBlocks: OcrResultBlock[];
+  previousAllOcrPageMeta: Record<number, OcrPageState>;
+  previousAllDetectedLines: Record<number, VectorLineSnapTarget[]>;
+}
+
+export interface OcrJobState {
+  jobId: string;
+  tabId: string;
+  pages: number[];
+  completedCount: number;
+  totalCount: number;
+  activePageNumber: number | null;
+  status: 'running' | 'cancelling';
+}
+
+export interface PredefinedStamp {
+  id: string;
+  label: string;
+  kind: 'signature-image' | 'text-stamp' | 'symbol-stamp' | 'checkmark';
+  imageDataUrl?: string;
+  rawUploadDataUrl?: string;
+  symbolId?: string;
+  text?: string;
+  color?: string;
+  borderColor?: string;
+  fillColor?: string;
+  textColor?: string;
+  borderOpacity?: number;
+  fillOpacity?: number;
+  textOpacity?: number;
+  borderWidth?: number;
+  visible?: boolean;
+  defaultWidthPt?: number;
+  defaultHeightPt?: number;
+  writingLineOffsetY?: number; // 0..1 from top edge where top of writing line touches
+  centerOffsetX?: number; // 0..1 from left edge where horizontal center anchor sits
+  cellCenterOffsetX?: number; // Normalized X inside stamp box that aligns with a grid cell's center (default 0.5)
+  cellCenterOffsetY?: number; // Normalized Y inside stamp box that aligns with a grid cell's center (default 0.5)
+  snapWritingLine?: boolean;
+  snapBorders?: boolean;
+  borderSnapAlign?: 'center' | 'outer-edge';
+  autoShrink?: boolean;
+  autoExpand?: boolean;
+  updateSizeOnPdfResize?: boolean;
+  dimensionsLinked?: boolean;
+}
+
+export interface PageDimension {
+  pageNumber: number;
+  width: number; // in PDF points at scale 1
+  height: number;
+  rotation: number;
+}
+
+export type LayerDirection = 'front' | 'forward' | 'backward' | 'back';
+
+export type ToolStyleMap = Partial<Record<ToolId, AnnotationStyle>>;
+
+export type AngleSnapStep = 45 | 22.5;
+
+export interface ToolSnapSettings {
+  snapBaseline: boolean; // Baseline (Writing Line)
+  snapBelowText: boolean; // Below Text (lowest text extent including descenders)
+  snapTopOfText: boolean; // Top of Text (upper text ascender/cap extent)
+  lineSnapEnabled: boolean; // Line Snap (vector lines & text-grid lines)
+  snapHorizontalLines?: boolean; // Horizontal line visible top-edge snapping (Typewriter / Signature / Stamp)
+  snapCellCenter?: boolean; // Grid-cell / box center snapping (Typewriter / Signature / Stamp)
+  snapUnderscoreLines?: boolean; // Snap to estimated center of underscore text lines (non-typewriter/non-sig tools)
+  angleSnapEnabled: boolean;
+  angleStep: AngleSnapStep;
+  circleSnapEnabled?: boolean; // Oval / Rectangle 1:1 Perfect Circle / Square aspect ratio lock
+  smartAlignEnabled?: boolean; // Typewriter / Signature 3-zone dynamic alignment
+}
+
+export type ToolSnapSettingsMap = Partial<Record<ToolId, ToolSnapSettings>>;
+
+export interface ToolSnapOffsetPreference {
+  underscoreOffsetPct: number; // % of text height; positive = upward, negative = downward
+  vectorOffsetPct: number; // % of text height; positive = upward, negative = downward
+}
+
+export interface SnapOffsetSettings {
+  typewriter: ToolSnapOffsetPreference;
+  signature: ToolSnapOffsetPreference;
+}
+
+export interface SnapProximitySettings {
+  textLineRadiusPx: number; // Alignment trigger distance to Writing/Below/Top text lines (px)
+  textEdgeRadiusPx: number; // Proximity threshold to text chunk left/right edges (px)
+  lineSnapRadiusPx: number; // Distance threshold for PDF vector/form/table lines (px)
+  textBandReachPt: number; // Horizontal reach beyond text run for alignment guides (pt)
+  lineExtensionReachPt: number; // Reach beyond vector line endpoints for alignment guides (pt)
+}
+
+export interface TextLineSnapTarget {
+  xMinPt: number;
+  xMaxPt: number;
+  baselineYPt: number; // Writing Line Y (bottom of core lowercase letters) in PDF points from top
+  descenderYPt: number; // Below Text Y (lowest text bounding extent) in PDF points from top
+  ascenderYPt: number; // Top of Text Y (upper text bounding extent) in PDF points from top
+  fontSizePt: number;
+}
+
+export interface TextChunkSnapTarget {
+  xMinPt: number;
+  xMaxPt: number;
+  topYPt: number;
+  bottomYPt: number;
+}
+
+export interface VectorLineSnapTarget {
+  orientation: 'h' | 'v';
+  posPt: number; // Y (for 'h') or X (for 'v') in PDF points
+  startPt: number; // X1 (for 'h') or Y1 (for 'v') in PDF points
+  endPt: number; // X2 (for 'h') or Y2 (for 'v') in PDF points
+  source: 'vector' | 'text-grid';
+  origin?: 'vector' | 'text-grid' | 'line-equiv-text' | 'annotation' | 'raster-line';
+  thicknessPt?: number;
+  baselineYPt?: number; // True PDF text baseline Y for line-equiv-text targets
+  fontSizePt?: number; // Source font size for line-equiv-text targets
+}
+
+export interface PageSnapTargets {
+  textLines: TextLineSnapTarget[];
+  textChunks: TextChunkSnapTarget[];
+  vectorLines: VectorLineSnapTarget[];
+}
+
+export interface SnapGuideLine {
+  kind: 'h' | 'v' | 'angle' | 'point' | 'target-line';
+  x1Pt: number;
+  y1Pt: number;
+  x2Pt: number;
+  y2Pt: number;
+  label?: string;
+  labelYPt?: number;
+  labelPlacement?: 'above' | 'below';
+  labelAlign?: 'start' | 'middle' | 'end';
+}
+
+export interface DebugTextItemInfo {
+  index: number;
+  str: string;
+  xMinPt: number;
+  yMinPt: number;
+  xMaxPt: number;
+  yMaxPt: number;
+  baselineYPt: number;
+  fontSizePt: number;
+  fontName: string;
+  classification: 'prose' | 'line-equivalent';
+}
+
+export interface DebugVectorLineInfo {
+  index: number;
+  orientation: 'h' | 'v';
+  posPt: number;
+  startPt: number;
+  endPt: number;
+  lengthPt: number;
+  thicknessPt?: number;
+  origin: 'vector' | 'text-grid' | 'line-equiv-text' | 'annotation' | 'raster-line';
+}
+
+export interface PageDebugSnapshot {
+  pageNumber: number;
+  pageWidthPt: number;
+  pageHeightPt: number;
+  textItems: DebugTextItemInfo[];
+  vectorLines: DebugVectorLineInfo[];
+}
+
+export interface DebugHighlightSelection {
+  pageNumber: number;
+  kind: 'text' | 'line';
+  index: number;
+  xMinPt: number;
+  yMinPt: number;
+  xMaxPt: number;
+  yMaxPt: number;
+  label: string;
+  classification?: string;
+}
+
+export type OcrAssetLoadSource = 'indexeddb-hit' | 'network-fetch' | 'unknown';
+
+export interface OcrModelAssetStatus {
+  asset: 'det' | 'rec' | 'dict';
+  urls: string[];
+  source: OcrAssetLoadSource;
+  cachedInIndexedDb: boolean;
+  byteLength: number | null;
+  resolvedUrl?: string;
+  updatedAt?: number | null;
+}
+
+export interface OcrRunDiagnostics {
+  pageNumber: number;
+  requestedMode: OcrSpeedMode;
+  targetDpi: number;
+  effectiveDpi: number;
+  renderScale: number;
+  maxDimPxCap: number;
+  pageWidthPt: number;
+  pageHeightPt: number;
+  renderedWidthPx: number;
+  renderedHeightPx: number;
+  detMaxSide: number;
+  detWidthPx: number;
+  detHeightPx: number;
+  detProbMapWidth: number;
+  detProbMapHeight: number;
+  rawBoxCount: number;
+  recognizedBlockCount: number;
+  skippedNoiseBoxesCount?: number;
+  cappedBoxesCount?: number;
+  recTargetH: number;
+  recMaxW: number;
+  recWidthScale?: number;
+  recBatchSize?: number;
+  recBatchCount?: number;
+  recMinTensorW: number | null;
+  recMaxTensorW: number | null;
+  recAvgTensorW: number | null;
+  recMinCropPx: string | null;
+  recMaxCropPx: string | null;
+  rasterMs: number;
+  modelLoadMs: number;
+  modelAssetReadMs?: number;
+  modelSessionCreateMs?: number;
+  sessionCacheHit?: boolean;
+  detMs: number;
+  recMs: number;
+  workerTotalMs: number;
+  totalMs: number;
+  engineRuntimeId: 'browser-onnx' | 'tauri-native';
+  backendProvider: string;
+  wasmUrl: string;
+  wasmNumThreads: number;
+  wasmSimd: boolean;
+  wasmProxy: boolean;
+  assetVersion: string;
+  dictLength: number;
+  recVocabSize: number | null;
+  hasTrailingSpaceToken: boolean | null;
+  spaceTokenIndex: number | null;
+  blocksWithSpacesCount: number;
+  spaceGapMultiplier: number;
+  spaceBaseRatioThreshold: number;
+  spaceEffectiveRatioThreshold: number;
+  spaceEstimatedCharWidthPx: number | null;
+  spaceAvgGlyphHeightPx: number | null;
+  spaceOverSplitMergedCount: number;
+  modelAssets: OcrModelAssetStatus[];
+  cacheHit: boolean;
+  timestamp: number;
+}
+
+export interface ImportedPageGroup {
+  id: string;
+  fileName: string;
+  pageCount: number;
+  startPage: number;
+  endPage: number;
+  /** Ordered 1-indexed document page numbers belonging to this group. */
+  pageNumbers: number[];
+  /** Stable per-page IDs aligned 1:1 with pageNumbers for split/reorder tracking. */
+  pageIds: string[];
+  insertedAt: number;
+  isPinned?: boolean;
+  isBaseDocument?: boolean;
+}
+
+export interface PdfDocumentTab {
+  id: string;
+  fileName: string;
+  originalRawPdfBytes: Uint8Array | null;
+  pdfBytes: Uint8Array | null;
+  annotations: PdfAnnotation[];
+  undoStack?: PdfAnnotation[][];
+  redoStack?: PdfAnnotation[][];
+  ocrBlocks: OcrResultBlock[];
+  ocrPageMeta?: Record<number, OcrPageState>;
+  detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+  pageDimensions: Record<number, PageDimension>;
+  importedPageGroups?: ImportedPageGroup[];
+  currentPage: number;
+  scale: number;
+  fitMode: FitMode;
+  zoomMode: ZoomMode;
+  scrollLeft: number;
+  scrollTop: number;
+  distanceScale: DistanceScale;
+  measureSettings: MeasureSettings;
+  hasEmbeddedHez?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface QuickTagSettings {
+  topMarginPt: number; // Distance from upright page top edge in PDF points (default 36 = 0.5 in)
+  unit: 'in' | 'pt';
+  fontSize: number; // Default 32 pt
+  textColor: string; // Default '#DC2626'
+  background: 'transparent' | 'white'; // Default 'transparent'
+}
+
+export interface GeneralAppSettings {
+  showExportButton: boolean;
+  showTagInput: boolean;
+  saveAsFilenameTemplate: string;
+  exportFilenameTemplate: string;
+}
+

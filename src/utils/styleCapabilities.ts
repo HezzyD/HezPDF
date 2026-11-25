@@ -1,0 +1,1072 @@
+import {
+  AlignOperation,
+  AnnotationStyle,
+  AnnotationType,
+  FormatPreset,
+  LineCapStyle,
+  LineStyle,
+  PdfAnnotation,
+  StyleOverrideKey,
+  TextCaseMode,
+  TextListType,
+  ToolId,
+  ToolPresetsMap,
+  ToolStyleMap,
+} from '../types/pdf';
+
+export const STANDARD_PDF_FONT_HELVETICA = 'Helvetica, Arial, sans-serif';
+export const STANDARD_PDF_FONT_TIMES = '"Times New Roman", Times, serif';
+export const STANDARD_PDF_FONT_COURIER = '"Courier New", Courier, monospace';
+
+export function normalizeToStandardPdfFontFamily(fontFamily?: string): string {
+  const fam = (fontFamily || '').toLowerCase();
+  if (fam.includes('times') || fam.includes('georgia') || fam.includes('serif')) {
+    if (!fam.includes('sans-serif') && !fam.includes('sans serif')) {
+      return STANDARD_PDF_FONT_TIMES;
+    }
+  }
+  if (fam.includes('courier') || fam.includes('mono') || fam.includes('jetbrains')) {
+    return STANDARD_PDF_FONT_COURIER;
+  }
+  return STANDARD_PDF_FONT_HELVETICA;
+}
+
+export const DEFAULT_STYLE: AnnotationStyle = {
+  strokeColor: '#2563EB',
+  fillColor: 'transparent',
+  opacity: 1,
+  borderOpacity: 1,
+  fillOpacity: 1,
+  strokeWidth: 2,
+  lineStyle: 'solid',
+  lineStartCap: 'none',
+  lineEndCap: 'none',
+  lineStartCapAlign: undefined,
+  lineEndCapAlign: undefined,
+  fontSize: 12,
+  fontFamily: STANDARD_PDF_FONT_HELVETICA,
+  fontWeight: 'normal',
+  fontStyle: 'normal',
+  underline: false,
+  strikethrough: false,
+  textScript: 'normal',
+  charScaleX: 100,
+  letterSpacing: 0,
+  wordSpacing: 0,
+  textColor: '#0F172A',
+  textOpacity: 1,
+  textHighlightColor: 'transparent',
+  textAlign: 'left',
+  verticalAlign: 'top',
+  lineHeight: 1,
+  spaceBefore: 0,
+  spaceAfter: 0,
+  textIndentLevel: 0,
+  listType: 'none',
+  autoGrowRight: false,
+  autoGrowDown: false,
+};
+
+export const INITIAL_TOOL_STYLES: ToolStyleMap = {
+  highlight: {
+    ...DEFAULT_STYLE,
+    strokeColor: 'transparent',
+    fillColor: '#FFED00',
+    opacity: 1,
+    borderOpacity: 0,
+    fillOpacity: 0.92,
+    strokeWidth: 0,
+  },
+  'area-highlight': {
+    ...DEFAULT_STYLE,
+    strokeColor: 'transparent',
+    fillColor: '#FFED00',
+    opacity: 1,
+    borderOpacity: 0,
+    fillOpacity: 0.85,
+    strokeWidth: 0,
+  },
+  rect: {
+    ...DEFAULT_STYLE,
+    strokeColor: '#2563EB',
+    fillColor: 'transparent',
+    opacity: 1,
+    borderOpacity: 1,
+    fillOpacity: 1,
+    strokeWidth: 2,
+    lineStyle: 'solid',
+  },
+  oval: {
+    ...DEFAULT_STYLE,
+    strokeColor: '#2563EB',
+    fillColor: 'transparent',
+    borderOpacity: 1,
+    fillOpacity: 0.35,
+    strokeWidth: 2,
+    lineStyle: 'solid',
+  },
+  cloud: {
+    ...DEFAULT_STYLE,
+    strokeColor: '#DC2626',
+    fillColor: 'transparent',
+    borderOpacity: 1,
+    fillOpacity: 0.35,
+    strokeWidth: 2,
+    lineStyle: 'solid',
+  },
+  line: {
+    ...DEFAULT_STYLE,
+    strokeColor: '#2563EB',
+    borderOpacity: 1,
+    fillOpacity: 0,
+    strokeWidth: 2,
+    lineStyle: 'solid',
+    lineStartCap: 'none',
+    lineEndCap: 'none',
+  },
+  arrow: {
+    ...DEFAULT_STYLE,
+    strokeColor: '#DC2626',
+    borderOpacity: 1,
+    fillOpacity: 0,
+    strokeWidth: 2,
+    lineStyle: 'solid',
+    lineStartCap: 'none',
+    lineEndCap: 'closed-arrow',
+    lineEndCapAlign: 'edge',
+  },
+  distance: {
+    ...DEFAULT_STYLE,
+    strokeColor: '#2563EB',
+    borderOpacity: 1,
+    fillOpacity: 0,
+    strokeWidth: 2,
+    lineStyle: 'solid',
+    lineStartCap: 'tick',
+    lineEndCap: 'tick',
+    lineStartCapAlign: 'center',
+    lineEndCapAlign: 'center',
+    fontSize: 12,
+  },
+  typewriter: {
+    ...DEFAULT_STYLE,
+    strokeColor: 'transparent',
+    fillColor: 'transparent',
+    borderOpacity: 0,
+    fillOpacity: 0,
+    textColor: '#0F172A',
+    strokeWidth: 1,
+    lineStyle: 'solid',
+    fontSize: 12,
+    baselinePaddingPct: 1,
+  },
+  textbox: {
+    ...DEFAULT_STYLE,
+    strokeColor: '#2563EB',
+    fillColor: '#FFFFFF',
+    opacity: 1,
+    borderOpacity: 1,
+    fillOpacity: 1,
+    textColor: '#0F172A',
+    textOpacity: 1,
+    strokeWidth: 2,
+    fontSize: 12,
+  },
+  callout: {
+    ...DEFAULT_STYLE,
+    strokeColor: '#DC2626',
+    fillColor: '#FFFFFF',
+    opacity: 1,
+    borderOpacity: 1,
+    fillOpacity: 0.95,
+    textColor: '#0F172A',
+    strokeWidth: 2,
+    fontSize: 12,
+  },
+  checkmark: {
+    ...DEFAULT_STYLE,
+    strokeColor: '#000000',
+    borderOpacity: 1,
+    fillOpacity: 0,
+    textColor: '#000000',
+    strokeWidth: 2.5,
+  },
+  'form-textfield': {
+    ...DEFAULT_STYLE,
+    strokeColor: '#60A5FA',
+    fillColor: '#EFF6FF',
+    borderOpacity: 1,
+    fillOpacity: 0.88,
+    textColor: '#0F172A',
+    strokeWidth: 1.5,
+    fontSize: 11,
+  },
+  signature: {
+    ...DEFAULT_STYLE,
+    strokeColor: 'transparent',
+    fillColor: 'transparent',
+    opacity: 1,
+    borderOpacity: 0,
+    fillOpacity: 0,
+    strokeWidth: 0,
+  },
+  stamp: {
+    ...DEFAULT_STYLE,
+    strokeColor: '#DC2626',
+    fillColor: '#FFFFFF',
+    opacity: 1,
+    borderOpacity: 1,
+    fillOpacity: 1,
+    textColor: '#DC2626',
+    textOpacity: 1,
+    strokeWidth: 2,
+  },
+};
+
+export const LOCKED_TYPEWRITER_PRESET: FormatPreset = {
+  id: 'preset-typewriter-default',
+  name: 'Typewriter (Default)',
+  borderColor: 'transparent',
+  fillColor: 'transparent',
+  borderOpacity: 0,
+  fillOpacity: 0,
+  isDefault: true,
+  isLocked: true,
+  saveMoreOptions: true,
+  allowMainTabSync: false,
+  overrideKeys: ['strokeColor', 'fillColor', 'textColor', 'borderOpacity', 'fillOpacity'],
+  overrideValues: {
+    strokeColor: 'transparent',
+    fillColor: 'transparent',
+    textColor: '#0F172A',
+    borderOpacity: 0,
+    fillOpacity: 0,
+  },
+};
+
+const KNOWN_HEX_COLOR_NAMES: Record<string, string> = {
+  '#0F172A': 'Black',
+  '#000000': 'Black',
+  '#475569': 'Slate Gray',
+  '#64748B': 'Gray',
+  '#94A3B8': 'Light Gray',
+  '#E2E8F0': 'Light Gray',
+  '#FFFFFF': 'White',
+  '#DC2626': 'Red',
+  '#EF4444': 'Red',
+  '#FEE2E2': 'Light Red',
+  '#FEF2F2': 'Light Red',
+  '#EA580C': 'Orange',
+  '#FFEDD5': 'Light Orange',
+  '#D97706': 'Amber',
+  '#FEF3C7': 'Light Amber',
+  '#FFFBEB': 'Cream',
+  '#FFED00': 'Yellow',
+  '#FEF08A': 'Light Yellow',
+  '#16A34A': 'Green',
+  '#DCFCE7': 'Light Green',
+  '#86EFAC': 'Light Green',
+  '#0891B2': 'Cyan',
+  '#CFFAFE': 'Light Cyan',
+  '#2563EB': 'Blue',
+  '#60A5FA': 'Light Blue',
+  '#93C5FD': 'Light Blue',
+  '#DBEAFE': 'Light Blue',
+  '#EFF6FF': 'Light Blue',
+  '#7C3AED': 'Purple',
+  '#EDE9FE': 'Light Purple',
+  '#DB2777': 'Pink',
+  '#F9A8D4': 'Light Pink',
+  '#FCE7F3': 'Light Pink',
+};
+
+export function describeHexColor(color: string | undefined): string {
+  if (!color || color === 'transparent' || color === 'none') return 'None';
+  const upper = color.trim().toUpperCase();
+  if (KNOWN_HEX_COLOR_NAMES[upper]) return KNOWN_HEX_COLOR_NAMES[upper];
+
+  const clean = upper.replace('#', '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean;
+  if (!/^[0-9A-F]{6}$/.test(full)) return upper;
+
+  const r = parseInt(full.slice(0, 2), 16) / 255;
+  const g = parseInt(full.slice(2, 4), 16) / 255;
+  const b = parseInt(full.slice(4, 6), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+
+  if (d < 0.08) {
+    if (l <= 0.14) return 'Black';
+    if (l >= 0.94) return 'White';
+    if (l < 0.4) return 'Dark Gray';
+    if (l > 0.72) return 'Light Gray';
+    return 'Gray';
+  }
+
+  const s = d / (1 - Math.abs(2 * l - 1));
+  if (s < 0.16) {
+    if (l < 0.35) return 'Charcoal';
+    if (l > 0.78) return 'Off White';
+    return 'Slate';
+  }
+
+  let h = 0;
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+  else if (max === g) h = ((b - r) / d + 2) * 60;
+  else h = ((r - g) / d + 4) * 60;
+
+  let hueName = 'Red';
+  if (h >= 15 && h < 36) hueName = 'Orange';
+  else if (h >= 36 && h < 48) hueName = 'Amber';
+  else if (h >= 48 && h < 68) hueName = 'Yellow';
+  else if (h >= 68 && h < 95) hueName = 'Lime';
+  else if (h >= 95 && h < 160) hueName = 'Green';
+  else if (h >= 160 && h < 185) hueName = 'Teal';
+  else if (h >= 185 && h < 205) hueName = 'Cyan';
+  else if (h >= 205 && h < 248) hueName = 'Blue';
+  else if (h >= 248 && h < 270) hueName = 'Indigo';
+  else if (h >= 270 && h < 298) hueName = 'Purple';
+  else if (h >= 298 && h < 328) hueName = 'Magenta';
+  else if (h >= 328 && h < 348) hueName = 'Pink';
+
+  if (l <= 0.3) return `Dark ${hueName}`;
+  if (l >= 0.72) return `Light ${hueName}`;
+  return hueName;
+}
+
+export function generatePresetAutoName(
+  borderColor: string | undefined,
+  fillColor: string | undefined,
+  fillOpacity: number | undefined
+): string {
+  const hasBorder = Boolean(borderColor && borderColor !== 'transparent' && borderColor !== 'none');
+  const borderPart = hasBorder ? describeHexColor(borderColor) : 'No Border';
+
+  const hasFillColor = Boolean(fillColor && fillColor !== 'transparent' && fillColor !== 'none');
+  const opPct = Math.max(
+    0,
+    Math.min(100, Math.round((fillOpacity ?? (hasFillColor ? 1 : 0)) * 100))
+  );
+
+  if (!hasFillColor || opPct <= 0) {
+    return `${borderPart} w/ No Fill`;
+  }
+  const fillName = describeHexColor(fillColor);
+  if (opPct >= 100) {
+    return `${borderPart} w/ ${fillName}`;
+  }
+  return `${borderPart} w/ ${opPct}% ${fillName}`;
+}
+
+export const LEGACY_STOCK_PRESET_NAMES = new Set([
+  'Blueprint Blue',
+  'Red Markup',
+  'Amber Note',
+  'Emerald Approved',
+  'Red Callout',
+  'Emerald Line',
+  'Charcoal Black',
+  'Canary Yellow',
+  'Mint Green',
+  'Sky Blue',
+  'Rose Pink',
+  'Blueprint Box',
+  'Red Alert Box',
+  'Amber Note Box',
+  'Classic Charcoal',
+]);
+
+function makeShapePresets(prefix: string): FormatPreset[] {
+  const fillDefault = prefix === 'rect' ? 1 : 0.45;
+  const defs: Array<{ suffix: string; borderColor: string; fillColor: string; fillOpacity: number }> = [
+    { suffix: 'blue', borderColor: '#2563EB', fillColor: 'transparent', fillOpacity: 0 },
+    { suffix: 'red', borderColor: '#DC2626', fillColor: '#FEE2E2', fillOpacity: fillDefault },
+    { suffix: 'amber', borderColor: '#D97706', fillColor: '#FEF3C7', fillOpacity: fillDefault },
+    { suffix: 'emerald', borderColor: '#16A34A', fillColor: '#DCFCE7', fillOpacity: fillDefault },
+  ];
+  return defs.map((d) => ({
+    id: `preset-${prefix}-${d.suffix}`,
+    name: generatePresetAutoName(d.borderColor, d.fillColor, d.fillOpacity),
+    isCustomName: false,
+    borderColor: d.borderColor,
+    fillColor: d.fillColor,
+    borderOpacity: 1,
+    fillOpacity: d.fillOpacity,
+    isDefault: true,
+    saveMoreOptions: false,
+    allowMainTabSync: false,
+    overrideKeys: [],
+    overrideValues: {},
+  }));
+}
+
+function makeLinePresets(prefix: string): FormatPreset[] {
+  const defs: Array<{ suffix: string; borderColor: string }> = [
+    { suffix: 'blue', borderColor: '#2563EB' },
+    { suffix: 'red', borderColor: '#DC2626' },
+    { suffix: 'emerald', borderColor: '#16A34A' },
+    { suffix: 'dark', borderColor: '#0F172A' },
+  ];
+  return defs.map((d) => ({
+    id: `preset-${prefix}-${d.suffix}`,
+    name: generatePresetAutoName(d.borderColor, 'transparent', 0),
+    isCustomName: false,
+    borderColor: d.borderColor,
+    fillColor: 'transparent',
+    borderOpacity: 1,
+    fillOpacity: 0,
+    isDefault: true,
+    saveMoreOptions: false,
+    allowMainTabSync: false,
+    overrideKeys: [],
+    overrideValues: {},
+  }));
+}
+
+function makeHighlightPresets(prefix: string): FormatPreset[] {
+  const defs: Array<{ suffix: string; fillColor: string; fillOpacity: number }> = [
+    { suffix: 'yellow', fillColor: '#FFED00', fillOpacity: 0.85 },
+    { suffix: 'green', fillColor: '#86EFAC', fillOpacity: 0.85 },
+    { suffix: 'blue', fillColor: '#93C5FD', fillOpacity: 0.85 },
+    { suffix: 'pink', fillColor: '#F9A8D4', fillOpacity: 0.85 },
+  ];
+  return defs.map((d) => ({
+    id: `preset-${prefix}-${d.suffix}`,
+    name: generatePresetAutoName('transparent', d.fillColor, d.fillOpacity),
+    isCustomName: false,
+    borderColor: 'transparent',
+    fillColor: d.fillColor,
+    borderOpacity: 0,
+    fillOpacity: d.fillOpacity,
+    isDefault: true,
+    saveMoreOptions: false,
+    allowMainTabSync: false,
+    overrideKeys: [],
+    overrideValues: {},
+  }));
+}
+
+function makeTextboxPresets(prefix: string): FormatPreset[] {
+  const fillDefault = prefix === 'textbox' ? 1 : 0.95;
+  const defs: Array<{ suffix: string; borderColor: string; fillColor: string; fillOpacity: number }> = [
+    { suffix: 'blue', borderColor: '#2563EB', fillColor: '#FFFFFF', fillOpacity: fillDefault },
+    { suffix: 'red', borderColor: '#DC2626', fillColor: '#FEF2F2', fillOpacity: fillDefault },
+    { suffix: 'amber', borderColor: '#D97706', fillColor: '#FFFBEB', fillOpacity: fillDefault },
+    { suffix: 'dark', borderColor: '#0F172A', fillColor: '#FFFFFF', fillOpacity: fillDefault },
+  ];
+  return defs.map((d) => ({
+    id: `preset-${prefix}-${d.suffix}`,
+    name: generatePresetAutoName(d.borderColor, d.fillColor, d.fillOpacity),
+    isCustomName: false,
+    borderColor: d.borderColor,
+    fillColor: d.fillColor,
+    borderOpacity: 1,
+    fillOpacity: d.fillOpacity,
+    isDefault: true,
+    saveMoreOptions: false,
+    allowMainTabSync: false,
+    overrideKeys: [],
+    overrideValues: {},
+  }));
+}
+
+function makeTypewriterPresets(): FormatPreset[] {
+  return [
+    {
+      ...LOCKED_TYPEWRITER_PRESET,
+      overrideKeys: [...LOCKED_TYPEWRITER_PRESET.overrideKeys],
+      overrideValues: { ...LOCKED_TYPEWRITER_PRESET.overrideValues },
+    },
+    ...makeTextboxPresets('typewriter'),
+  ];
+}
+
+export const DEFAULT_FORMAT_PRESETS: FormatPreset[] = makeShapePresets('default');
+
+export const DEFAULT_TOOL_PRESETS: ToolPresetsMap = {
+  rect: makeShapePresets('rect'),
+  oval: makeShapePresets('oval'),
+  cloud: makeShapePresets('cloud'),
+  line: makeLinePresets('line'),
+  arrow: makeLinePresets('arrow'),
+  distance: makeLinePresets('distance'),
+  highlight: makeHighlightPresets('hl'),
+  'area-highlight': makeHighlightPresets('ahl'),
+  typewriter: makeTypewriterPresets(),
+  textbox: makeTextboxPresets('textbox'),
+  callout: makeTextboxPresets('callout'),
+  'form-textfield': makeTextboxPresets('field'),
+  checkmark: makeLinePresets('check'),
+  stamp: makeLinePresets('stamp'),
+};
+
+export function getPresetTargetBucketTool(tool: ToolId | null): ToolId {
+  if (!tool) return 'rect';
+  if (tool === 'hand' || tool === 'text-select' || tool === 'annot-select' || tool === 'snapshot') {
+    return 'rect';
+  }
+  return tool;
+}
+
+export function getPresetsForTool(
+  tool: ToolId | null,
+  toolPresets: ToolPresetsMap
+): FormatPreset[] {
+  const bucket = getPresetTargetBucketTool(tool);
+  const list = toolPresets[bucket] || DEFAULT_TOOL_PRESETS[bucket] || DEFAULT_FORMAT_PRESETS;
+  if (bucket === 'typewriter') {
+    const withoutLocked = list.filter((p) => p.id !== LOCKED_TYPEWRITER_PRESET.id);
+    return [LOCKED_TYPEWRITER_PRESET, ...withoutLocked];
+  }
+  return list;
+}
+
+export const FONT_FAMILY_OPTIONS: Array<{ label: string; value: string }> = [
+  { label: 'Helvetica', value: STANDARD_PDF_FONT_HELVETICA },
+  { label: 'Times New Roman', value: STANDARD_PDF_FONT_TIMES },
+  { label: 'Courier', value: STANDARD_PDF_FONT_COURIER },
+];
+
+export const FONT_SIZE_OPTIONS = [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 28, 36, 48, 72];
+
+export const LINE_THICKNESS_OPTIONS = [0.5, 1, 1.5, 2, 3, 4, 6, 8];
+
+export const LINE_STYLE_OPTIONS: Array<{ value: LineStyle; label: string }> = [
+  { value: 'solid', label: 'Solid' },
+  { value: 'dashed', label: 'Dashed' },
+  { value: 'dotted', label: 'Dotted' },
+];
+
+export const LINE_CAP_OPTIONS: Array<{ value: LineCapStyle; label: string }> = [
+  { value: 'none', label: 'None' },
+  { value: 'closed-arrow', label: 'Closed Arrow' },
+  { value: 'open-arrow', label: 'Open Arrow' },
+  { value: 'stealth-arrow', label: 'Stealth Arrow' },
+  { value: 'reverse-closed-arrow', label: 'Reverse Closed Arrow' },
+  { value: 'reverse-open-arrow', label: 'Reverse Open Arrow' },
+  { value: 'reverse-stealth-arrow', label: 'Reverse Stealth Arrow' },
+  { value: 'dot', label: 'Solid Dot' },
+  { value: 'open-dot', label: 'Open Dot' },
+  { value: 'square', label: 'Square' },
+  { value: 'diamond', label: 'Diamond' },
+  { value: 'tick', label: 'Dimension Tee' },
+  { value: 'arch-slash', label: 'Architectural Stroke' },
+  { value: 'half-stroke', label: 'Half Stroke' },
+];
+
+export function formatToolOrTypeLabel(raw: string): string {
+  if (raw === 'distance') return 'Measure';
+  if (raw === 'area-highlight') return 'Area Highlight';
+  if (raw === 'form-textfield') return 'Text Field';
+  if (raw === 'text-select') return 'Text Select';
+  if (raw === 'annot-select') return 'Annot Select';
+  if (raw === 'stamp') return 'Stamp';
+  if (raw === 'signature') return 'Signature';
+  if (raw === 'image-stamp') return 'Stamp / Image';
+  if (raw === 'text-stamp') return 'Stamp';
+  return raw.replace('-', ' ');
+}
+
+export const QUICK_TEXT_COLORS = [
+  '#0F172A',
+  '#DC2626',
+  '#2563EB',
+  '#16A34A',
+  '#D97706',
+  '#7C3AED',
+  '#0891B2',
+  '#FFFFFF',
+];
+
+export const QUICK_HIGHLIGHT_COLORS = [
+  'transparent',
+  '#FFED00',
+  '#BBF7D0',
+  '#BFDBFE',
+  '#FBCFE8',
+  '#FED7AA',
+  '#E9D5FF',
+  '#E2E8F0',
+];
+
+export function isTextCapableToolOrType(t: string): boolean {
+  return t === 'typewriter' || t === 'textbox' || t === 'callout' || t === 'form-textfield';
+}
+
+export function isLineCapToolOrType(t: string): boolean {
+  return t === 'line' || t === 'arrow' || t === 'distance';
+}
+
+/**
+ * Explicit capability filter: returns true ONLY if property `prop` is valid for annotation/tool `type`.
+ */
+export function isStylePropertyValidForType(
+  rawType: AnnotationType | ToolId | 'raster-image' | 'text-stamp',
+  prop: StyleOverrideKey
+): boolean {
+  const type = rawType === 'stamp' ? 'text-stamp' : rawType;
+
+  if (
+    type === 'hand' ||
+    type === 'text-select' ||
+    type === 'annot-select' ||
+    type === 'snapshot'
+  ) {
+    return false;
+  }
+
+  if (type === 'signature') {
+    return prop === 'opacity';
+  }
+
+  switch (prop) {
+    case 'opacity':
+      return true;
+
+    case 'borderOpacity':
+      return type !== 'highlight' && type !== 'area-highlight';
+
+    case 'fillOpacity':
+      return (
+        type === 'rect' ||
+        type === 'oval' ||
+        type === 'cloud' ||
+        type === 'highlight' ||
+        type === 'area-highlight' ||
+        type === 'textbox' ||
+        type === 'callout' ||
+        type === 'form-textfield' ||
+        type === 'typewriter'
+      );
+
+    case 'strokeColor':
+      return type !== 'highlight' && type !== 'area-highlight';
+
+    case 'fillColor':
+      return (
+        type === 'rect' ||
+        type === 'oval' ||
+        type === 'cloud' ||
+        type === 'highlight' ||
+        type === 'area-highlight' ||
+        type === 'textbox' ||
+        type === 'callout' ||
+        type === 'form-textfield' ||
+        type === 'typewriter'
+      );
+
+    case 'strokeWidth':
+      return (
+        type === 'line' ||
+        type === 'arrow' ||
+        type === 'distance' ||
+        type === 'rect' ||
+        type === 'oval' ||
+        type === 'cloud' ||
+        type === 'ink' ||
+        type === 'checkmark' ||
+        type === 'typewriter' ||
+        type === 'textbox' ||
+        type === 'callout' ||
+        type === 'form-textfield'
+      );
+
+    case 'lineStyle':
+      return (
+        type === 'line' ||
+        type === 'arrow' ||
+        type === 'distance' ||
+        type === 'rect' ||
+        type === 'oval' ||
+        type === 'cloud' ||
+        type === 'ink' ||
+        type === 'typewriter' ||
+        type === 'textbox' ||
+        type === 'callout' ||
+        type === 'form-textfield'
+      );
+
+    case 'lineStartCap':
+    case 'lineEndCap':
+    case 'lineStartCapAlign':
+    case 'lineEndCapAlign':
+      return type === 'line' || type === 'arrow' || type === 'distance';
+
+    case 'fontSize':
+      return isTextCapableToolOrType(type) || type === 'distance';
+
+    case 'fontFamily':
+    case 'fontWeight':
+    case 'fontStyle':
+    case 'underline':
+    case 'strikethrough':
+    case 'textScript':
+    case 'charScaleX':
+    case 'letterSpacing':
+    case 'wordSpacing':
+    case 'textColor':
+    case 'textHighlightColor':
+    case 'textAlign':
+    case 'verticalAlign':
+    case 'lineHeight':
+    case 'spaceBefore':
+    case 'spaceAfter':
+    case 'textIndentLevel':
+    case 'listType':
+      return isTextCapableToolOrType(type);
+
+    case 'autoGrowRight':
+    case 'autoGrowDown':
+      return type === 'textbox';
+
+    case 'baselinePaddingPct':
+      return type === 'typewriter';
+
+    default:
+      return false;
+  }
+}
+
+export function filterStylePatchForType(
+  type: AnnotationType | ToolId,
+  patch: Partial<AnnotationStyle>
+): Partial<AnnotationStyle> {
+  const filtered: Partial<AnnotationStyle> = {};
+  (Object.keys(patch) as StyleOverrideKey[]).forEach((key) => {
+    if (patch[key] !== undefined && isStylePropertyValidForType(type, key)) {
+      (filtered as Record<string, unknown>)[key] = patch[key];
+    }
+  });
+  return filtered;
+}
+
+export interface StyleSettingDescriptor {
+  key: StyleOverrideKey;
+  label: string;
+  category: 'Appearance' | 'Line & Caps' | 'Typography' | 'Paragraph';
+}
+
+export const ALL_STYLE_DESCRIPTORS: StyleSettingDescriptor[] = [
+  { key: 'strokeColor', label: 'Border / Stroke Color', category: 'Appearance' },
+  { key: 'borderOpacity', label: 'Border Opacity (%)', category: 'Appearance' },
+  { key: 'fillColor', label: 'Fill / Background Color', category: 'Appearance' },
+  { key: 'fillOpacity', label: 'Fill Opacity (%)', category: 'Appearance' },
+  { key: 'strokeWidth', label: 'Line Thickness (pt)', category: 'Line & Caps' },
+  { key: 'lineStyle', label: 'Line Style (Solid/Dashed/Dotted)', category: 'Line & Caps' },
+  { key: 'lineStartCap', label: 'Start Line Cap', category: 'Line & Caps' },
+  { key: 'lineStartCapAlign', label: 'Start Cap Alignment (Center / Edge)', category: 'Line & Caps' },
+  { key: 'lineEndCap', label: 'End Line Cap', category: 'Line & Caps' },
+  { key: 'lineEndCapAlign', label: 'End Cap Alignment (Center / Edge)', category: 'Line & Caps' },
+  { key: 'fontFamily', label: 'Font Family', category: 'Typography' },
+  { key: 'fontSize', label: 'Font Size (pt)', category: 'Typography' },
+  { key: 'fontWeight', label: 'Bold', category: 'Typography' },
+  { key: 'fontStyle', label: 'Italic', category: 'Typography' },
+  { key: 'underline', label: 'Underline', category: 'Typography' },
+  { key: 'strikethrough', label: 'Strikethrough', category: 'Typography' },
+  { key: 'textScript', label: 'Superscript / Subscript', category: 'Typography' },
+  { key: 'charScaleX', label: 'Horizontal Character Scale (%)', category: 'Typography' },
+  { key: 'letterSpacing', label: 'Character Spacing (pt)', category: 'Typography' },
+  { key: 'wordSpacing', label: 'Word Spacing (pt)', category: 'Typography' },
+  { key: 'textColor', label: 'Text Ink Color', category: 'Typography' },
+  { key: 'textHighlightColor', label: 'Text Highlight Color', category: 'Typography' },
+  { key: 'textAlign', label: 'Horizontal Alignment', category: 'Paragraph' },
+  { key: 'verticalAlign', label: 'Vertical Alignment', category: 'Paragraph' },
+  { key: 'listType', label: 'List Style (Bullet / Numbered)', category: 'Paragraph' },
+  { key: 'lineHeight', label: 'Line Spacing', category: 'Paragraph' },
+  { key: 'spaceBefore', label: 'Space Before Paragraph (pt)', category: 'Paragraph' },
+  { key: 'spaceAfter', label: 'Space After Paragraph (pt)', category: 'Paragraph' },
+  { key: 'textIndentLevel', label: 'Indentation Level', category: 'Paragraph' },
+  { key: 'autoGrowRight', label: 'Auto Grow Sides', category: 'Paragraph' },
+  { key: 'autoGrowDown', label: 'Auto Grow Height', category: 'Paragraph' },
+];
+
+export function getAvailableStyleDescriptorsForTool(tool: ToolId | null): StyleSettingDescriptor[] {
+  if (!tool) return ALL_STYLE_DESCRIPTORS;
+  return ALL_STYLE_DESCRIPTORS.filter((d) => isStylePropertyValidForType(tool, d.key));
+}
+
+export function getStrokeDashArray(
+  lineStyle: LineStyle | undefined,
+  strokeWidth: number,
+  scale = 1
+): string | undefined {
+  const sw = Math.max(1, strokeWidth || 2);
+  if (lineStyle === 'dashed') {
+    return `${(sw * 4 * scale).toFixed(2)} ${(sw * 2.5 * scale).toFixed(2)}`;
+  }
+  if (lineStyle === 'dotted') {
+    return `${(Math.max(1.5, sw) * scale).toFixed(2)} ${(sw * 2.2 * scale).toFixed(2)}`;
+  }
+  return undefined;
+}
+
+export function getPdfDashArray(lineStyle: LineStyle | undefined, strokeWidth: number): number[] | undefined {
+  const sw = Math.max(1, strokeWidth || 2);
+  if (lineStyle === 'dashed') return [sw * 4, sw * 2.5];
+  if (lineStyle === 'dotted') return [Math.max(1.2, sw), sw * 2.2];
+  return undefined;
+}
+
+export function applyTextCase(input: string, mode: TextCaseMode): string {
+  if (!input) return input;
+  switch (mode) {
+    case 'lower':
+      return input.toLowerCase();
+    case 'upper':
+      return input.toUpperCase();
+    case 'title':
+      return input.replace(/\w\S*/g, (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+    case 'toggle':
+      return input
+        .split('')
+        .map((ch) => (ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase()))
+        .join('');
+    case 'sentence':
+      return input
+        .toLowerCase()
+        .replace(/(^\s*\w|[.!?]\s+\w|\n\s*\w)/g, (m) => m.toUpperCase());
+  }
+}
+
+export function toggleListFormatting(input: string, targetType: TextListType): string {
+  const lines = (input || '').split('\n');
+  const stripPrefix = (line: string) =>
+    line.replace(/^\s*(?:•|-|\*|\d+[.)])\s+/, '');
+
+  if (targetType === 'none') {
+    return lines.map(stripPrefix).join('\n');
+  }
+  if (targetType === 'bullet') {
+    return lines.map((line) => `• ${stripPrefix(line)}`).join('\n');
+  }
+  return lines.map((line, idx) => `${idx + 1}. ${stripPrefix(line)}`).join('\n');
+}
+
+export interface NormalizedBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  width: number;
+  height: number;
+  cx: number;
+  cy: number;
+}
+
+export function getNormalizedAnnotationBounds(a: PdfAnnotation): NormalizedBounds {
+  if (a.type === 'line' || a.type === 'arrow' || a.type === 'distance') {
+    const x2 = a.x2 ?? a.x + a.width;
+    const y2 = a.y2 ?? a.y + a.height;
+    const minX = Math.min(a.x, x2);
+    const maxX = Math.max(a.x, x2);
+    const minY = Math.min(a.y, y2);
+    const maxY = Math.max(a.y, y2);
+    return {
+      minX,
+      minY,
+      maxX,
+      maxY,
+      width: maxX - minX,
+      height: maxY - minY,
+      cx: (minX + maxX) / 2,
+      cy: (minY + maxY) / 2,
+    };
+  }
+  if (a.type === 'callout' && a.pointerX !== undefined && a.pointerY !== undefined) {
+    const minX = Math.min(a.x, a.pointerX);
+    const minY = Math.min(a.y, a.pointerY);
+    const maxX = Math.max(a.x + a.width, a.pointerX);
+    const maxY = Math.max(a.y + a.height, a.pointerY);
+    return {
+      minX,
+      minY,
+      maxX,
+      maxY,
+      width: maxX - minX,
+      height: maxY - minY,
+      cx: (minX + maxX) / 2,
+      cy: (minY + maxY) / 2,
+    };
+  }
+  const minX = a.x;
+  const minY = a.y;
+  const maxX = a.x + a.width;
+  const maxY = a.y + a.height;
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    width: a.width,
+    height: a.height,
+    cx: (minX + maxX) / 2,
+    cy: (minY + maxY) / 2,
+  };
+}
+
+function shiftAnnotationBy(a: PdfAnnotation, dx: number, dy: number): PdfAnnotation {
+  const b = getNormalizedAnnotationBounds(a);
+  const targetDx = a.horizontalCenterLocked ? 0 : dx;
+  const clampedDx = Math.max(-b.minX, Math.min(1 - b.maxX, targetDx));
+  const clampedDy = Math.max(-b.minY, Math.min(1 - b.maxY, dy));
+
+  return {
+    ...a,
+    x: a.x + clampedDx,
+    y: a.y + clampedDy,
+    rects: a.rects
+      ? a.rects.map((r) => ({ ...r, x: r.x + clampedDx, y: r.y + clampedDy }))
+      : undefined,
+    inkPaths: a.inkPaths
+      ? a.inkPaths.map((path) => path.map((pt) => ({ x: pt.x + clampedDx, y: pt.y + clampedDy })))
+      : undefined,
+    x2: a.x2 !== undefined ? a.x2 + clampedDx : undefined,
+    y2: a.y2 !== undefined ? a.y2 + clampedDy : undefined,
+    pointerX: a.pointerX !== undefined ? a.pointerX + clampedDx : undefined,
+    pointerY: a.pointerY !== undefined ? a.pointerY + clampedDy : undefined,
+  };
+}
+
+export function alignAnnotations(
+  allAnnotations: PdfAnnotation[],
+  selectedIds: string[],
+  op: AlignOperation,
+  treatAsIndividuals: boolean
+): PdfAnnotation[] {
+  const idSet = new Set(selectedIds);
+  const selected = allAnnotations.filter((a) => idSet.has(a.id));
+  if (selected.length === 0) return allAnnotations;
+
+  const isPageCenter =
+    op === 'page-center-h' || op === 'page-center-v' || op === 'page-center-both';
+  const isDistribute = op === 'distribute-h' || op === 'distribute-v';
+
+  if (!isPageCenter && selected.length < 2) return allAnnotations;
+  if (isDistribute && selected.length < 3) return allAnnotations;
+
+  // Group selected items by pageNumber so operations behave cleanly per page
+  const byPage = new Map<number, PdfAnnotation[]>();
+  selected.forEach((a) => {
+    const arr = byPage.get(a.pageNumber) || [];
+    arr.push(a);
+    byPage.set(a.pageNumber, arr);
+  });
+
+  const updatedMap = new Map<string, PdfAnnotation>();
+
+  byPage.forEach((items) => {
+    const bounds = items.map((a) => ({ annot: a, b: getNormalizedAnnotationBounds(a) }));
+    const groupMinX = Math.min(...bounds.map((x) => x.b.minX));
+    const groupMaxX = Math.max(...bounds.map((x) => x.b.maxX));
+    const groupMinY = Math.min(...bounds.map((x) => x.b.minY));
+    const groupMaxY = Math.max(...bounds.map((x) => x.b.maxY));
+    const groupCx = (groupMinX + groupMaxX) / 2;
+    const groupCy = (groupMinY + groupMaxY) / 2;
+
+    if (op === 'align-left') {
+      bounds.forEach(({ annot, b }) => {
+        updatedMap.set(annot.id, shiftAnnotationBy(annot, groupMinX - b.minX, 0));
+      });
+    } else if (op === 'align-right') {
+      bounds.forEach(({ annot, b }) => {
+        updatedMap.set(annot.id, shiftAnnotationBy(annot, groupMaxX - b.maxX, 0));
+      });
+    } else if (op === 'align-top') {
+      bounds.forEach(({ annot, b }) => {
+        updatedMap.set(annot.id, shiftAnnotationBy(annot, 0, groupMinY - b.minY));
+      });
+    } else if (op === 'align-bottom') {
+      bounds.forEach(({ annot, b }) => {
+        updatedMap.set(annot.id, shiftAnnotationBy(annot, 0, groupMaxY - b.maxY));
+      });
+    } else if (op === 'align-center-h') {
+      bounds.forEach(({ annot, b }) => {
+        updatedMap.set(annot.id, shiftAnnotationBy(annot, groupCx - b.cx, 0));
+      });
+    } else if (op === 'align-center-v') {
+      bounds.forEach(({ annot, b }) => {
+        updatedMap.set(annot.id, shiftAnnotationBy(annot, 0, groupCy - b.cy));
+      });
+    } else if (isPageCenter) {
+      const centerX = op === 'page-center-h' || op === 'page-center-both';
+      const centerY = op === 'page-center-v' || op === 'page-center-both';
+      if (treatAsIndividuals) {
+        bounds.forEach(({ annot, b }) => {
+          const dx = centerX ? 0.5 - b.cx : 0;
+          const dy = centerY ? 0.5 - b.cy : 0;
+          updatedMap.set(annot.id, shiftAnnotationBy(annot, dx, dy));
+        });
+      } else {
+        const dx = centerX ? 0.5 - groupCx : 0;
+        const dy = centerY ? 0.5 - groupCy : 0;
+        bounds.forEach(({ annot }) => {
+          updatedMap.set(annot.id, shiftAnnotationBy(annot, dx, dy));
+        });
+      }
+    } else if (op === 'distribute-h' && bounds.length >= 3) {
+      const sorted = [...bounds].sort((a, b) => a.b.minX - b.b.minX || a.b.cx - b.b.cx);
+      const first = sorted[0];
+      const last = sorted[sorted.length - 1];
+      const totalSpan = last.b.maxX - first.b.minX;
+      const sumWidths = sorted.reduce((acc, item) => acc + item.b.width, 0);
+      const gap = (totalSpan - sumWidths) / (sorted.length - 1);
+
+      if (gap >= -0.002) {
+        let cursor = first.b.minX + first.b.width + gap;
+        for (let i = 1; i < sorted.length - 1; i++) {
+          const item = sorted[i];
+          const dx = cursor - item.b.minX;
+          updatedMap.set(item.annot.id, shiftAnnotationBy(item.annot, dx, 0));
+          cursor += item.b.width + gap;
+        }
+      } else {
+        // Fallback to equal center spacing if boxes heavily overlap
+        const firstCx = first.b.cx;
+        const lastCx = last.b.cx;
+        const step = (lastCx - firstCx) / (sorted.length - 1);
+        for (let i = 1; i < sorted.length - 1; i++) {
+          const item = sorted[i];
+          const targetCx = firstCx + step * i;
+          updatedMap.set(item.annot.id, shiftAnnotationBy(item.annot, targetCx - item.b.cx, 0));
+        }
+      }
+    } else if (op === 'distribute-v' && bounds.length >= 3) {
+      const sorted = [...bounds].sort((a, b) => a.b.minY - b.b.minY || a.b.cy - b.b.cy);
+      const first = sorted[0];
+      const last = sorted[sorted.length - 1];
+      const totalSpan = last.b.maxY - first.b.minY;
+      const sumHeights = sorted.reduce((acc, item) => acc + item.b.height, 0);
+      const gap = (totalSpan - sumHeights) / (sorted.length - 1);
+
+      if (gap >= -0.002) {
+        let cursor = first.b.minY + first.b.height + gap;
+        for (let i = 1; i < sorted.length - 1; i++) {
+          const item = sorted[i];
+          const dy = cursor - item.b.minY;
+          updatedMap.set(item.annot.id, shiftAnnotationBy(item.annot, 0, dy));
+          cursor += item.b.height + gap;
+        }
+      } else {
+        const firstCy = first.b.cy;
+        const lastCy = last.b.cy;
+        const step = (lastCy - firstCy) / (sorted.length - 1);
+        for (let i = 1; i < sorted.length - 1; i++) {
+          const item = sorted[i];
+          const targetCy = firstCy + step * i;
+          updatedMap.set(item.annot.id, shiftAnnotationBy(item.annot, 0, targetCy - item.b.cy));
+        }
+      }
+    }
+  });
+
+  if (updatedMap.size === 0) return allAnnotations;
+  return allAnnotations.map((a) => updatedMap.get(a.id) || a);
+}

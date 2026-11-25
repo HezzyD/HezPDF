@@ -1,0 +1,8 @@
+{
+  "name": "HezPDF Snap",
+  "description": "PDF Suite of tools (ribbon style) with a powerful \u0027snapping\u0027 backend.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

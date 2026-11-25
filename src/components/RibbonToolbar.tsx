@@ -1,0 +1,5985 @@
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  Hand,
+  Type,
+  MousePointer,
+  Camera,
+  Clipboard,
+  Maximize2,
+  FileText,
+  MoveHorizontal,
+  Scan,
+  RotateCcw,
+  RotateCw,
+  RefreshCw,
+  FilePlus2,
+  Trash2,
+  FileOutput,
+  ScanText,
+  Layers,
+  Ruler,
+  Keyboard,
+  Highlighter,
+  SquareDashed,
+  SearchCheck,
+  Check,
+  Square,
+  ArrowUpRight,
+  Minus,
+  Circle,
+  Cloud,
+  MessageSquare,
+  TextCursorInput,
+  Wand2,
+  FormInput,
+  PenTool,
+  Stamp,
+  Copy,
+  Palette,
+  ChevronLeft,
+  ChevronRight,
+  ZoomIn,
+  ZoomOut,
+  Move,
+  ArrowUpToLine,
+  ArrowUp,
+  ArrowDown,
+  ArrowUpDown,
+  ArrowDownToLine,
+  Lock,
+  ChevronDown,
+  Magnet,
+  Settings,
+  SlidersHorizontal,
+  ALargeSmall,
+  Bold,
+  Italic,
+  Underline,
+  Strikethrough,
+  Superscript,
+  Subscript,
+  Baseline,
+  List,
+  ListOrdered,
+  AlignLeft,
+  AlignCenter,
+  AlignRight,
+  AlignJustify,
+  ListCollapse,
+  IndentIncrease,
+  IndentDecrease,
+  CaseSensitive,
+  MoreHorizontal,
+  Link,
+  Unlink,
+  Edit3,
+  Sparkles,
+} from 'lucide-react';
+import {
+  AlignOperation,
+  AnnotationStyle,
+  ClipboardPayload,
+  DistanceScale,
+  DistanceUnit,
+  FormatPreset,
+  FractionPrecision,
+  LayerDirection,
+  LineCapAlign,
+  LineCapLinkSettings,
+  LineCapStyle,
+  LineStyle,
+  MeasureSettings,
+  PaperUnit,
+  PdfAnnotation,
+  PredefinedStamp,
+  QuickTagSettings,
+  RibbonTab,
+  TextCaseMode,
+  TextListType,
+  ToolCapLinkSettingsMap,
+  ToolId,
+  ToolLineCapListMap,
+  ToolSnapSettings,
+  ToolSnapSettingsMap,
+  ZoomMode,
+} from '../types/pdf';
+import {
+  DEFAULT_MEASURE_SETTINGS,
+  getCapLinkSettingsForTool,
+  getDefaultCapAlign,
+  getEffectiveAnnotEndCap,
+  getEffectiveAnnotStartCap,
+  getLineCapListConfigForTool,
+  resolveCapAlign,
+} from '../utils/lineCaps';
+import {
+  DEFAULT_TOOL_SNAP,
+  allowsWritingLineTarget,
+  isAngleSnapTool,
+  isSnapEligibleTool,
+  resolveEffectiveSnapConfig,
+} from '../utils/snapEngine';
+import {
+  DEFAULT_STYLE,
+  FONT_FAMILY_OPTIONS,
+  FONT_SIZE_OPTIONS,
+  LINE_CAP_OPTIONS,
+  LINE_STYLE_OPTIONS,
+  LINE_THICKNESS_OPTIONS,
+  QUICK_HIGHLIGHT_COLORS,
+  QUICK_TEXT_COLORS,
+  formatToolOrTypeLabel,
+  getStrokeDashArray,
+  isLineCapToolOrType,
+  isStylePropertyValidForType,
+  isTextCapableToolOrType,
+  normalizeToStandardPdfFontFamily,
+} from '../utils/styleCapabilities';
+import { PresetShapePreview } from './PresetShapePreview';
+import { getStampSymbolById, stampColorToRgba } from '../utils/stampSymbols';
+import { StampSymbolSvg } from './StampSymbolSvg';
+import { OverlayPortal, TOOLBAR_TIER_Z } from '../utils/uiStacking';
+import { markRibbonPointerInteraction } from '../utils/richText';
+import { DEFAULT_QUICK_TAG_SETTINGS } from '../utils/settingsPersistence';
+
+export function isCreationToolId(tool: ToolId): boolean {
+  return (
+    tool !== 'hand' &&
+    tool !== 'text-select' &&
+    tool !== 'annot-select' &&
+    tool !== 'snapshot'
+  );
+}
+
+interface RibbonToolbarProps {
+  activeTab: RibbonTab;
+  onTabChange: (tab: RibbonTab) => void;
+  activeTool: ToolId;
+  lockedTool: ToolId | null;
+  onSelectTool: (tool: ToolId, isMultiClick?: boolean, options?: { keepCurrentTab?: boolean }) => void;
+  onLockTool: (tool: ToolId | null, options?: { keepCurrentTab?: boolean }) => void;
+  zoomMode: ZoomMode;
+  onZoomAction: (mode: ZoomMode) => void;
+  onSetZoomScale: (scale: number) => void;
+  onRotateCurrent: (delta: number) => void;
+  onOpenRotateModal: () => void;
+  onOpenInsertModal: () => void;
+  onOpenDeleteModal: () => void;
+  onOpenExtractModal: () => void;
+  onOpenFixScanModal: () => void;
+  ocrRunning?: boolean;
+  deskewRunning?: boolean;
+  onRunDetectLines?: () => void;
+  onToggleSearchBar: () => void;
+  searchBarOpen: boolean;
+  onRunFormRecognition: () => void;
+  onOpenSignaturesModal: () => void;
+  onOpenStampsModal: () => void;
+  onOpenClipboardPopover: () => void;
+  clipboard: ClipboardPayload | null;
+  annotationCount: number;
+  selectedAnnotations: PdfAnnotation[];
+  activeStyle: AnnotationStyle;
+  onUpdateStyle: (patch: Partial<AnnotationStyle>) => void;
+  onUpdateFieldName: (fieldName: string) => void;
+  onChangeTextCase: (mode: TextCaseMode) => void;
+  onToggleTextList: (listType: TextListType) => void;
+  presets: FormatPreset[];
+  activePresetId: string | null;
+  onSelectPreset: (presetId: string) => void;
+  onOpenPresetModal: () => void;
+  onAlignSelected: (op: AlignOperation) => void;
+  treatAlignAsIndividuals: boolean;
+  onToggleTreatAsIndividuals: () => void;
+  distanceScale: DistanceScale;
+  onDistanceScaleChange: (scale: DistanceScale) => void;
+  measureSettings: MeasureSettings;
+  onMeasureSettingsChange: (patch: Partial<MeasureSettings>) => void;
+  onDuplicateSelected: () => void;
+  onDeleteSelected: () => void;
+  onReorderSelected: (direction: LayerDirection) => void;
+  currentPage: number;
+  numPages: number;
+  onJumpToPage: (page: number) => void;
+  scale: number;
+  onZoomStep: (delta: number) => void;
+  nudgeStepPt: number;
+  onNudgeStepChange: (pt: number) => void;
+  globalSnapEnabled: boolean;
+  onToggleGlobalSnap: () => void;
+  toolSnapSettings: ToolSnapSettingsMap;
+  onUpdateToolSnap: (tool: ToolId, patch: Partial<ToolSnapSettings>) => void;
+  ctrlPressed: boolean;
+  shiftPressed: boolean;
+  lastCreationTool: ToolId | null;
+  onOpenSnapSettings: () => void;
+  isBusy: boolean;
+  toolCapLinkSettings: ToolCapLinkSettingsMap;
+  onUpdateToolCapLinkSettings: (tools: ToolId[], patch: Partial<LineCapLinkSettings>) => void;
+  symbolAlignments: Record<LineCapStyle, LineCapAlign>;
+  onUpdateCapAlignmentForCap: (
+    side: 'start' | 'end',
+    capStyle: LineCapStyle,
+    align: LineCapAlign
+  ) => void;
+  toolLineCapLists: ToolLineCapListMap;
+  onOpenCapListModal: (tool: ToolId) => void;
+  savedTextCount: number;
+  savedTextWidgetOpen: boolean;
+  onToggleSavedTextWidget: (anchorRect: { left: number; top: number }) => void;
+  stamps: PredefinedStamp[];
+  activeSignature: PredefinedStamp | null;
+  onSelectSignature: (sig: PredefinedStamp) => void;
+  activeStamp: PredefinedStamp | null;
+  onSelectStamp: (stamp: PredefinedStamp) => void;
+  openSignatureDropdownNonce?: number;
+  onOpenAdjustSnapModal: (initialTool?: 'typewriter' | 'signature') => void;
+  insertionMode?: boolean;
+  onOpenInsertionModeModal?: () => void;
+  richTextRangeStyle?: AnnotationStyle | null;
+  richTextMixedKeys?: Array<keyof AnnotationStyle>;
+  onRestoreRichTextFocus?: () => void;
+  pagesPanelOpen?: boolean;
+  onTogglePagesPanel?: (anchorRect: { left: number; top: number }) => void;
+  quickTagSettings?: QuickTagSettings;
+  onUpdateQuickTagSettings?: (patch: Partial<QuickTagSettings>) => void;
+  onResetQuickTagSettings?: () => void;
+  onCreateQuickTag?: (text: string) => boolean;
+  showTagInput?: boolean;
+  onFutureButtonClick?: () => void;
+}
+
+interface LargeButtonProps {
+  icon: React.ReactNode;
+  label: string;
+  active?: boolean;
+  locked?: boolean;
+  disabled?: boolean;
+  title?: string;
+  onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  onDoubleClick?: () => void;
+  accent?: boolean;
+}
+
+const LargeRibbonButton: React.FC<LargeButtonProps> = ({
+  icon,
+  label,
+  active,
+  locked,
+  disabled,
+  title,
+  onClick,
+  onDoubleClick,
+  accent,
+}) => (
+  <button
+    type="button"
+    disabled={disabled}
+    title={title || label}
+    onClick={onClick}
+    onDoubleClick={onDoubleClick}
+    className={`relative group flex flex-col items-center justify-center gap-1 px-2 py-1.5 min-w-[54px] h-[64px] rounded-md text-[11px] font-medium leading-tight transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+      disabled
+        ? 'opacity-40 cursor-not-allowed text-slate-400'
+        : locked
+        ? 'bg-blue-50 text-blue-700 ring-1 ring-amber-400'
+        : active
+        ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
+        : accent
+        ? 'text-slate-800 hover:bg-amber-50 hover:text-amber-800'
+        : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+    }`}
+  >
+    {locked && (
+      <span
+        className="absolute top-1 right-1 text-amber-600 pointer-events-none"
+        title="Locked in multi-use sticky mode"
+      >
+        <Lock className="w-2.5 h-2.5" />
+      </span>
+    )}
+    <span className="flex items-center justify-center w-5 h-5">{icon}</span>
+    <span className="text-center tracking-[-0.01em]">{label}</span>
+  </button>
+);
+
+interface SmallButtonProps {
+  icon: React.ReactNode;
+  label: string;
+  active?: boolean;
+  locked?: boolean;
+  dangerGlow?: boolean;
+  disabled?: boolean;
+  title?: string;
+  onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  onDoubleClick?: () => void;
+}
+
+const SmallRibbonButton: React.FC<SmallButtonProps> = ({
+  icon,
+  label,
+  active,
+  locked,
+  dangerGlow,
+  disabled,
+  title,
+  onClick,
+  onDoubleClick,
+}) => (
+  <button
+    type="button"
+    disabled={disabled}
+    title={title || label}
+    onClick={onClick}
+    onDoubleClick={onDoubleClick}
+    className={`relative flex items-center gap-1.5 px-2 h-[21px] rounded text-[11px] font-medium transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+      disabled
+        ? 'opacity-40 cursor-not-allowed text-slate-400'
+        : dangerGlow
+        ? 'bg-red-600 text-white border border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700'
+        : locked
+        ? 'bg-blue-50 text-blue-700 ring-1 ring-amber-400'
+        : active
+        ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
+        : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+    }`}
+  >
+    <span className="flex items-center justify-center w-3.5 h-3.5 shrink-0">{icon}</span>
+    <span>{label}</span>
+    {locked && (
+      <Lock
+        className="w-2.5 h-2.5 text-amber-600 ml-0.5 shrink-0"
+        aria-label="Locked sticky mode"
+      />
+    )}
+  </button>
+);
+
+const IconToggleBtn: React.FC<{
+  icon: React.ReactNode;
+  title: string;
+  active?: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+}> = ({ icon, title, active, disabled, onClick }) => (
+  <button
+    type="button"
+    disabled={disabled}
+    title={title}
+    aria-pressed={active}
+    onClick={onClick}
+    className={`w-[24px] h-[24px] rounded flex items-center justify-center transition-colors shrink-0 ${
+      disabled
+        ? 'opacity-40 cursor-not-allowed text-slate-400'
+        : active
+        ? 'bg-blue-100 text-blue-700 ring-1 ring-blue-300'
+        : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+    }`}
+  >
+    {icon}
+  </button>
+);
+
+const RibbonGroup: React.FC<{
+  label: string;
+  children: React.ReactNode;
+  isLast?: boolean;
+  compact?: boolean;
+}> = ({ label, children, isLast, compact }) => (
+  <div
+    className={`flex flex-col justify-between ${
+      compact ? 'px-1 pt-0.5 pb-0.5' : 'px-2 pt-1 pb-0.5'
+    } shrink-0 ${isLast ? '' : 'border-r border-slate-200'}`}
+  >
+    <div className="flex items-center gap-1 h-[66px]">{children}</div>
+    <div className="text-[10px] font-medium text-slate-400 text-center tracking-wide pt-0.5 select-none whitespace-nowrap">
+      {label}
+    </div>
+  </div>
+);
+
+/** Crisp custom visual drawings for Line Caps */
+const LineCapPreviewSvg: React.FC<{ cap: LineCapStyle; side: 'start' | 'end' }> = ({
+  cap,
+  side,
+}) => {
+  const isStart = side === 'start';
+  const tipX = isStart ? 3 : 23;
+  const isReverse = cap.startsWith('reverse-');
+  const lineStart = cap === 'none' ? 2 : isStart ? (isReverse ? 9 : 6) : 2;
+  const lineEnd = cap === 'none' ? 24 : isStart ? 24 : isReverse ? 17 : 20;
+  const dir = isStart ? -1 : 1;
+
+  return (
+    <svg width="26" height="14" viewBox="0 0 26 14" className="shrink-0">
+      <line x1={lineStart} y1="7" x2={lineEnd} y2="7" stroke="currentColor" strokeWidth="1.75" />
+      {cap === 'closed-arrow' && (
+        <polygon
+          points={`${tipX},7 ${tipX - dir * 6},3.5 ${tipX - dir * 6},10.5`}
+          fill="currentColor"
+        />
+      )}
+      {cap === 'open-arrow' && (
+        <polyline
+          points={`${tipX - dir * 5.5},3.5 ${tipX},7 ${tipX - dir * 5.5},10.5`}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinejoin="round"
+        />
+      )}
+      {cap === 'stealth-arrow' && (
+        <polygon
+          points={`${tipX},7 ${tipX - dir * 7},3 ${tipX - dir * 4.5},7 ${tipX - dir * 7},11`}
+          fill="currentColor"
+        />
+      )}
+      {cap === 'reverse-closed-arrow' && (
+        <polygon
+          points={`${tipX - dir * 6},7 ${tipX},3.5 ${tipX},10.5`}
+          fill="currentColor"
+        />
+      )}
+      {cap === 'reverse-open-arrow' && (
+        <polyline
+          points={`${tipX},3.5 ${tipX - dir * 5.5},7 ${tipX},10.5`}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinejoin="round"
+        />
+      )}
+      {cap === 'reverse-stealth-arrow' && (
+        <polygon
+          points={`${tipX - dir * 6.5},7 ${tipX},3 ${tipX - dir * 2.2},7 ${tipX},11`}
+          fill="currentColor"
+        />
+      )}
+      {cap === 'dot' && <circle cx={tipX - dir * 1.5} cy="7" r="2.8" fill="currentColor" />}
+      {cap === 'open-dot' && (
+        <circle
+          cx={tipX - dir * 1.5}
+          cy="7"
+          r="2.5"
+          fill="#FFFFFF"
+          stroke="currentColor"
+          strokeWidth="1.5"
+        />
+      )}
+      {cap === 'square' && (
+        <rect
+          x={tipX - dir * 2 - 2.2}
+          y="4.8"
+          width="4.4"
+          height="4.4"
+          fill="currentColor"
+        />
+      )}
+      {cap === 'diamond' && (
+        <polygon
+          points={`${tipX - dir * 2},3.8 ${tipX - dir * 2 + 3.2},7 ${tipX - dir * 2},10.2 ${
+            tipX - dir * 2 - 3.2
+          },7`}
+          fill="currentColor"
+        />
+      )}
+      {cap === 'tick' && (
+        <line
+          x1={tipX - dir * 1.5}
+          y1="2.5"
+          x2={tipX - dir * 1.5}
+          y2="11.5"
+          stroke="currentColor"
+          strokeWidth="1.8"
+        />
+      )}
+      {cap === 'arch-slash' && (
+        <line
+          x1={tipX - dir * 1.5 - 3.5}
+          y1="11"
+          x2={tipX - dir * 1.5 + 3.5}
+          y2="3"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+        />
+      )}
+      {cap === 'half-stroke' && (
+        <line
+          x1={tipX}
+          y1="7"
+          x2={tipX - dir * 5}
+          y2="2.5"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+        />
+      )}
+    </svg>
+  );
+};
+
+/** Compact icon representing Center vs Right Edge anchor alignment for a line cap */
+const CapAlignIcon: React.FC<{ align: LineCapAlign }> = ({ align }) => {
+  if (align === 'center') {
+    return (
+      <svg width="16" height="14" viewBox="0 0 16 14" fill="none" className="shrink-0">
+        <line x1="8" y1="1.5" x2="8" y2="12.5" stroke="#2563EB" strokeWidth="1.5" strokeDasharray="2 1.5" />
+        <rect x="4" y="4" width="8" height="6" rx="1" fill="currentColor" fillOpacity="0.2" stroke="currentColor" strokeWidth="1.3" />
+        <circle cx="8" cy="7" r="1.4" fill="#2563EB" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="16" height="14" viewBox="0 0 16 14" fill="none" className="shrink-0">
+      <line x1="12.5" y1="1.5" x2="12.5" y2="12.5" stroke="#2563EB" strokeWidth="1.7" />
+      <rect x="3" y="4" width="9.5" height="6" rx="1" fill="currentColor" fillOpacity="0.2" stroke="currentColor" strokeWidth="1.3" />
+      <circle cx="12.5" cy="7" r="1.4" fill="#2563EB" />
+    </svg>
+  );
+};
+
+const FRACTION_PRECISION_OPTIONS: Array<{ value: FractionPrecision; label: string }> = [
+  { value: 'none', label: 'No rounding' },
+  { value: '64', label: '1/64' },
+  { value: '32', label: '1/32' },
+  { value: '16', label: '1/16' },
+  { value: '8', label: '1/8' },
+  { value: '4', label: '1/4' },
+  { value: '2', label: '1/2' },
+  { value: '1', label: 'Whole' },
+];
+
+/** Crisp visual drawings for Direct Alignment buttons (Left, Right, Top, Bottom) */
+const AlignDirectionIcon: React.FC<{ dir: 'left' | 'right' | 'top' | 'bottom' }> = ({ dir }) => {
+  if (dir === 'left') {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        preserveAspectRatio="xMidYMid meet"
+        fill="none"
+        className="w-full h-full block"
+      >
+        <line x1="2.2" y1="1.5" x2="2.2" y2="22.5" stroke="#2563EB" strokeWidth="2.4" strokeLinecap="round" />
+        <rect x="5.5" y="3.5" width="16.5" height="7" rx="1.2" fill="#DBEAFE" stroke="currentColor" strokeWidth="1.5" />
+        <rect x="5.5" y="13.5" width="11" height="7" rx="1.2" fill="#93C5FD" stroke="currentColor" strokeWidth="1.5" />
+      </svg>
+    );
+  }
+  if (dir === 'right') {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        preserveAspectRatio="xMidYMid meet"
+        fill="none"
+        className="w-full h-full block"
+      >
+        <line x1="21.8" y1="1.5" x2="21.8" y2="22.5" stroke="#2563EB" strokeWidth="2.4" strokeLinecap="round" />
+        <rect x="2" y="3.5" width="16.5" height="7" rx="1.2" fill="#DBEAFE" stroke="currentColor" strokeWidth="1.5" />
+        <rect x="7.5" y="13.5" width="11" height="7" rx="1.2" fill="#93C5FD" stroke="currentColor" strokeWidth="1.5" />
+      </svg>
+    );
+  }
+  if (dir === 'top') {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        preserveAspectRatio="xMidYMid meet"
+        fill="none"
+        className="w-full h-full block"
+      >
+        <line x1="1.5" y1="2.2" x2="22.5" y2="2.2" stroke="#2563EB" strokeWidth="2.4" strokeLinecap="round" />
+        <rect x="3.5" y="5.5" width="7" height="16.5" rx="1.2" fill="#DBEAFE" stroke="currentColor" strokeWidth="1.5" />
+        <rect x="13.5" y="5.5" width="7" height="11" rx="1.2" fill="#93C5FD" stroke="currentColor" strokeWidth="1.5" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      preserveAspectRatio="xMidYMid meet"
+      fill="none"
+      className="w-full h-full block"
+    >
+      <line x1="1.5" y1="21.8" x2="22.5" y2="21.8" stroke="#2563EB" strokeWidth="2.4" strokeLinecap="round" />
+      <rect x="3.5" y="2" width="7" height="16.5" rx="1.2" fill="#DBEAFE" stroke="currentColor" strokeWidth="1.5" />
+      <rect x="13.5" y="7.5" width="7" height="11" rx="1.2" fill="#93C5FD" stroke="currentColor" strokeWidth="1.5" />
+    </svg>
+  );
+};
+
+const SCALE_PRESETS: Array<{ label: string; scale: DistanceScale }> = [
+  { label: '1:1 (Actual)', scale: { paperValue: 1, paperUnit: 'in', realValue: 1, realUnit: 'in' } },
+  { label: '1/4" = 1 ft', scale: { paperValue: 0.25, paperUnit: 'in', realValue: 1, realUnit: 'ft' } },
+  { label: '1/8" = 1 ft', scale: { paperValue: 0.125, paperUnit: 'in', realValue: 1, realUnit: 'ft' } },
+  { label: '1" = 10 ft', scale: { paperValue: 1, paperUnit: 'in', realValue: 10, realUnit: 'ft' } },
+  { label: '1 cm = 1 m', scale: { paperValue: 1, paperUnit: 'cm', realValue: 1, realUnit: 'm' } },
+  { label: '1 mm = 100 mm', scale: { paperValue: 1, paperUnit: 'mm', realValue: 100, realUnit: 'mm' } },
+];
+
+function getContextRelevance(
+  selectedAnnotations: PdfAnnotation[],
+  activeTool: ToolId
+): {
+  hasContext: boolean;
+  showStrokeColor: boolean;
+  showFillColor: boolean;
+  showLineWidth: boolean;
+  showLineStyle: boolean;
+  showLineCaps: boolean;
+  showTextControls: boolean;
+  showTextboxAutoGrow: boolean;
+  showDistanceScale: boolean;
+  showFieldName: boolean;
+  contextLabel: string;
+} {
+  const types: string[] =
+    selectedAnnotations.length > 0
+      ? selectedAnnotations.map((a) =>
+          (a.type === 'image-stamp' || a.type === 'signature') && a.imageDataUrl
+            ? 'raster-image'
+            : a.type
+        )
+      : (() => {
+          if (
+            activeTool === 'hand' ||
+            activeTool === 'text-select' ||
+            activeTool === 'annot-select' ||
+            activeTool === 'snapshot'
+          ) {
+            return [];
+          }
+          if (activeTool === 'signature') return ['signature'];
+          if (activeTool === 'stamp') return ['text-stamp'];
+          return [activeTool];
+        })();
+
+  if (types.length === 0) {
+    return {
+      hasContext: false,
+      showStrokeColor: false,
+      showFillColor: false,
+      showLineWidth: false,
+      showLineStyle: false,
+      showLineCaps: false,
+      showTextControls: false,
+      showTextboxAutoGrow: false,
+      showDistanceScale: false,
+      showFieldName: false,
+      contextLabel: 'No markup selected',
+    };
+  }
+
+  const has = (list: string[]) => types.some((t) => list.includes(t));
+
+  const showStrokeColor = has([
+    'line',
+    'arrow',
+    'distance',
+    'rect',
+    'oval',
+    'cloud',
+    'ink',
+    'checkmark',
+    'textbox',
+    'callout',
+    'typewriter',
+    'form-textfield',
+    'image-stamp',
+    'text-stamp',
+  ]);
+
+  const showFillColor = has([
+    'rect',
+    'oval',
+    'cloud',
+    'highlight',
+    'area-highlight',
+    'typewriter',
+    'textbox',
+    'callout',
+    'form-textfield',
+  ]);
+
+  const showLineWidth = has([
+    'line',
+    'arrow',
+    'distance',
+    'rect',
+    'oval',
+    'cloud',
+    'ink',
+    'checkmark',
+    'typewriter',
+    'textbox',
+    'callout',
+    'form-textfield',
+  ]);
+
+  const showLineStyle = has([
+    'line',
+    'arrow',
+    'distance',
+    'rect',
+    'oval',
+    'cloud',
+    'ink',
+    'typewriter',
+    'textbox',
+    'callout',
+    'form-textfield',
+  ]);
+
+  const showLineCaps = types.some((t) => isLineCapToolOrType(t));
+  const showTextControls = types.some((t) => isTextCapableToolOrType(t));
+  const showTextboxAutoGrow =
+    selectedAnnotations.length > 0
+      ? selectedAnnotations.some((a) => a.type === 'textbox')
+      : activeTool === 'textbox';
+  const showDistanceScale = has(['distance']);
+  const showFieldName =
+    selectedAnnotations.length === 1 && selectedAnnotations[0].type === 'form-textfield';
+
+  const contextLabel =
+    selectedAnnotations.length > 1
+      ? `${selectedAnnotations.length} items selected`
+      : selectedAnnotations.length === 1
+      ? selectedAnnotations[0].type === 'image-stamp' && selectedAnnotations[0].imageDataUrl
+        ? 'Snapshot / Image'
+        : formatToolOrTypeLabel(selectedAnnotations[0].type)
+      : formatToolOrTypeLabel(activeTool);
+
+  return {
+    hasContext: true,
+    showStrokeColor,
+    showFillColor,
+    showLineWidth,
+    showLineStyle,
+    showLineCaps,
+    showTextControls,
+    showTextboxAutoGrow,
+    showDistanceScale,
+    showFieldName,
+    contextLabel,
+  };
+}
+
+export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
+  activeTab,
+  onTabChange,
+  activeTool,
+  lockedTool,
+  onSelectTool,
+  onLockTool,
+  zoomMode,
+  onZoomAction,
+  onSetZoomScale,
+  onRotateCurrent,
+  onOpenRotateModal,
+  onOpenInsertModal,
+  onOpenDeleteModal,
+  onOpenExtractModal,
+  onOpenFixScanModal,
+  ocrRunning = false,
+  deskewRunning = false,
+  onRunDetectLines,
+  onToggleSearchBar,
+  searchBarOpen,
+  onRunFormRecognition,
+  onOpenSignaturesModal,
+  onOpenStampsModal,
+  onOpenClipboardPopover,
+  clipboard,
+  annotationCount,
+  selectedAnnotations,
+  activeStyle,
+  onUpdateStyle,
+  onUpdateFieldName,
+  onChangeTextCase,
+  onToggleTextList,
+  presets,
+  activePresetId,
+  onSelectPreset,
+  onOpenPresetModal,
+  onAlignSelected,
+  treatAlignAsIndividuals,
+  onToggleTreatAsIndividuals,
+  distanceScale,
+  onDistanceScaleChange,
+  measureSettings,
+  onMeasureSettingsChange,
+  onDuplicateSelected,
+  onDeleteSelected,
+  onReorderSelected,
+  currentPage,
+  numPages,
+  onJumpToPage,
+  scale,
+  onZoomStep,
+  nudgeStepPt,
+  onNudgeStepChange,
+  globalSnapEnabled,
+  onToggleGlobalSnap,
+  toolSnapSettings,
+  onUpdateToolSnap,
+  ctrlPressed,
+  shiftPressed,
+  lastCreationTool,
+  onOpenSnapSettings,
+  isBusy,
+  toolCapLinkSettings,
+  onUpdateToolCapLinkSettings,
+  symbolAlignments,
+  onUpdateCapAlignmentForCap,
+  toolLineCapLists,
+  onOpenCapListModal,
+  savedTextCount,
+  savedTextWidgetOpen,
+  onToggleSavedTextWidget,
+  stamps,
+  activeSignature,
+  onSelectSignature,
+  activeStamp,
+  onSelectStamp,
+  openSignatureDropdownNonce = 0,
+  onOpenAdjustSnapModal,
+  insertionMode = false,
+  onOpenInsertionModeModal,
+  richTextRangeStyle = null,
+  richTextMixedKeys = [],
+  onRestoreRichTextFocus,
+  pagesPanelOpen = false,
+  onTogglePagesPanel,
+  quickTagSettings = DEFAULT_QUICK_TAG_SETTINGS,
+  onUpdateQuickTagSettings,
+  onResetQuickTagSettings,
+  onCreateQuickTag,
+  showTagInput = true,
+  onFutureButtonClick,
+}) => {
+  const [nudgeOpen, setNudgeOpen] = useState(false);
+  const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
+  const [zoomMenuPos, setZoomMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [rotateMenuOpen, setRotateMenuOpen] = useState(false);
+  const [rotateMenuPos, setRotateMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+
+  // Format & Align Dropdowns
+  const [snapDropOpen, setSnapDropOpen] = useState(false);
+  const [snapDropPos, setSnapDropPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [fontDropOpen, setFontDropOpen] = useState(false);
+  const [fontDropPos, setFontDropPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [moreTextOpen, setMoreTextOpen] = useState(false);
+  const [moreTextPos, setMoreTextPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [textColorOpen, setTextColorOpen] = useState(false);
+  const [textColorPos, setTextColorPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [spacingOpen, setSpacingOpen] = useState(false);
+  const [spacingPos, setSpacingPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [caseOpen, setCaseOpen] = useState(false);
+  const [casePos, setCasePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [lineWidthOpen, setLineWidthOpen] = useState(false);
+  const [lineWidthPos, setLineWidthPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [lineStyleOpen, setLineStyleOpen] = useState(false);
+  const [lineStylePos, setLineStylePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [startCapOpen, setStartCapOpen] = useState(false);
+  const [startCapPos, setStartCapPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [endCapOpen, setEndCapOpen] = useState(false);
+  const [endCapPos, setEndCapPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [moreAlignOpen, setMoreAlignOpen] = useState(false);
+  const [moreAlignPos, setMoreAlignPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [measureAdvOpen, setMeasureAdvOpen] = useState(false);
+  const [measureAdvPos, setMeasureAdvPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [capAdvOpen, setCapAdvOpen] = useState(false);
+  const [capAdvPos, setCapAdvPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [sigDropOpen, setSigDropOpen] = useState(false);
+  const [sigDropPos, setSigDropPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [stampDropOpen, setStampDropOpen] = useState(false);
+  const [stampDropPos, setStampDropPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [quickTagText, setQuickTagText] = useState('');
+  const [quickTagOpen, setQuickTagOpen] = useState(false);
+  const [quickTagPos, setQuickTagPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [quickTagMarginDraft, setQuickTagMarginDraft] = useState<string>(() =>
+    quickTagSettings.unit === 'in'
+      ? Number((quickTagSettings.topMarginPt / 72).toFixed(3)).toString()
+      : Number(quickTagSettings.topMarginPt.toFixed(1)).toString()
+  );
+  const [quickTagFontDraft, setQuickTagFontDraft] = useState<string>(() =>
+    String(quickTagSettings.fontSize)
+  );
+
+  const [pageDraft, setPageDraft] = useState(String(currentPage));
+
+  const nudgeWrapRef = useRef<HTMLDivElement | null>(null);
+  const nudgeMenuRef = useRef<HTMLDivElement | null>(null);
+  const zoomWrapRef = useRef<HTMLDivElement | null>(null);
+  const zoomMenuRef = useRef<HTMLDivElement | null>(null);
+  const rotateWrapRef = useRef<HTMLDivElement | null>(null);
+  const rotateMenuRef = useRef<HTMLDivElement | null>(null);
+  const snapWrapRef = useRef<HTMLDivElement | null>(null);
+  const snapMenuRef = useRef<HTMLDivElement | null>(null);
+  const sigWrapRef = useRef<HTMLDivElement | null>(null);
+  const sigMenuRef = useRef<HTMLDivElement | null>(null);
+  const stampWrapRef = useRef<HTMLDivElement | null>(null);
+  const stampMenuRef = useRef<HTMLDivElement | null>(null);
+  const quickTagWrapRef = useRef<HTMLDivElement | null>(null);
+  const quickTagBtnRef = useRef<HTMLButtonElement | null>(null);
+  const quickTagMenuRef = useRef<HTMLDivElement | null>(null);
+  const fontMenuRef = useRef<HTMLDivElement | null>(null);
+  const fontDropListRef = useRef<HTMLDivElement | null>(null);
+  const moreTextRef = useRef<HTMLDivElement | null>(null);
+  const moreTextMenuRef = useRef<HTMLDivElement | null>(null);
+  const textColorRef = useRef<HTMLDivElement | null>(null);
+  const textColorMenuRef = useRef<HTMLDivElement | null>(null);
+  const spacingRef = useRef<HTMLDivElement | null>(null);
+  const spacingMenuRef = useRef<HTMLDivElement | null>(null);
+  const caseRef = useRef<HTMLDivElement | null>(null);
+  const caseMenuRef = useRef<HTMLDivElement | null>(null);
+  const lineWidthRef = useRef<HTMLDivElement | null>(null);
+  const lineWidthMenuRef = useRef<HTMLDivElement | null>(null);
+  const lineStyleRef = useRef<HTMLDivElement | null>(null);
+  const lineStyleMenuRef = useRef<HTMLDivElement | null>(null);
+  const startCapRef = useRef<HTMLDivElement | null>(null);
+  const startCapMenuRef = useRef<HTMLDivElement | null>(null);
+  const endCapRef = useRef<HTMLDivElement | null>(null);
+  const endCapMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreAlignRef = useRef<HTMLDivElement | null>(null);
+  const moreAlignMenuRef = useRef<HTMLDivElement | null>(null);
+  const measureAdvMenuRef = useRef<HTMLDivElement | null>(null);
+  const capAdvMenuRef = useRef<HTMLDivElement | null>(null);
+  const typewriterSplitRef = useRef<HTMLDivElement | null>(null);
+  const homeSavedTextBtnRef = useRef<HTMLButtonElement | null>(null);
+  const homeSavedTextProbeRef = useRef<HTMLSpanElement | null>(null);
+  const savedTextFullLabel = savedTextCount === 0 ? 'Add Text' : 'Saved Text';
+  const savedTextShortLabel = savedTextCount === 0 ? 'Add' : 'Saved';
+  const [homeSavedBtnLabel, setHomeSavedBtnLabel] = useState<string>(savedTextFullLabel);
+
+  useEffect(() => {
+    setQuickTagMarginDraft(
+      quickTagSettings.unit === 'in'
+        ? Number((quickTagSettings.topMarginPt / 72).toFixed(3)).toString()
+        : Number(quickTagSettings.topMarginPt.toFixed(1)).toString()
+    );
+  }, [quickTagSettings.topMarginPt, quickTagSettings.unit, quickTagOpen]);
+
+  useEffect(() => {
+    setQuickTagFontDraft(String(quickTagSettings.fontSize));
+  }, [quickTagSettings.fontSize, quickTagOpen]);
+
+  useEffect(() => {
+    if (!showTagInput) {
+      setQuickTagOpen(false);
+    }
+  }, [showTagInput]);
+
+  useLayoutEffect(() => {
+    const measure = () => {
+      const btn = homeSavedTextBtnRef.current;
+      const probe = homeSavedTextProbeRef.current;
+      if (!btn || !probe) {
+        setHomeSavedBtnLabel(savedTextFullLabel);
+        return;
+      }
+      const textW = probe.getBoundingClientRect().width;
+      const fits = textW + 20 <= btn.clientWidth;
+      setHomeSavedBtnLabel(fits ? savedTextFullLabel : savedTextShortLabel);
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [activeTab, activeTool, selectedAnnotations.length, savedTextFullLabel, savedTextShortLabel]);
+
+  useEffect(() => {
+    setPageDraft(String(currentPage));
+  }, [currentPage]);
+
+  // Close standard popovers on outside click / Escape
+  const anyStandardMenuOpen =
+    nudgeOpen ||
+    zoomMenuOpen ||
+    rotateMenuOpen ||
+    fontDropOpen ||
+    moreTextOpen ||
+    textColorOpen ||
+    spacingOpen ||
+    caseOpen ||
+    lineWidthOpen ||
+    lineStyleOpen ||
+    startCapOpen ||
+    endCapOpen ||
+    moreAlignOpen ||
+    measureAdvOpen ||
+    capAdvOpen ||
+    sigDropOpen ||
+    stampDropOpen ||
+    quickTagOpen;
+
+  useEffect(() => {
+    if (!anyStandardMenuOpen && !snapDropOpen) return;
+
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      if (
+        nudgeOpen &&
+        !nudgeWrapRef.current?.contains(target) &&
+        !nudgeMenuRef.current?.contains(target)
+      ) {
+        setNudgeOpen(false);
+      }
+      if (
+        zoomMenuOpen &&
+        !zoomWrapRef.current?.contains(target) &&
+        !zoomMenuRef.current?.contains(target)
+      ) {
+        setZoomMenuOpen(false);
+      }
+      if (
+        rotateMenuOpen &&
+        !rotateWrapRef.current?.contains(target) &&
+        !rotateMenuRef.current?.contains(target)
+      ) {
+        setRotateMenuOpen(false);
+      }
+      if (
+        fontDropOpen &&
+        !fontMenuRef.current?.contains(target) &&
+        !fontDropListRef.current?.contains(target)
+      ) {
+        setFontDropOpen(false);
+      }
+      if (
+        moreTextOpen &&
+        !moreTextRef.current?.contains(target) &&
+        !moreTextMenuRef.current?.contains(target)
+      ) {
+        setMoreTextOpen(false);
+      }
+      if (
+        textColorOpen &&
+        !textColorRef.current?.contains(target) &&
+        !textColorMenuRef.current?.contains(target)
+      ) {
+        setTextColorOpen(false);
+      }
+      if (
+        spacingOpen &&
+        !spacingRef.current?.contains(target) &&
+        !spacingMenuRef.current?.contains(target)
+      ) {
+        setSpacingOpen(false);
+      }
+      if (
+        caseOpen &&
+        !caseRef.current?.contains(target) &&
+        !caseMenuRef.current?.contains(target)
+      ) {
+        setCaseOpen(false);
+      }
+      if (
+        lineWidthOpen &&
+        !lineWidthRef.current?.contains(target) &&
+        !lineWidthMenuRef.current?.contains(target)
+      ) {
+        setLineWidthOpen(false);
+      }
+      if (
+        lineStyleOpen &&
+        !lineStyleRef.current?.contains(target) &&
+        !lineStyleMenuRef.current?.contains(target)
+      ) {
+        setLineStyleOpen(false);
+      }
+      if (
+        startCapOpen &&
+        !startCapRef.current?.contains(target) &&
+        !startCapMenuRef.current?.contains(target)
+      ) {
+        setStartCapOpen(false);
+      }
+      if (
+        endCapOpen &&
+        !endCapRef.current?.contains(target) &&
+        !endCapMenuRef.current?.contains(target)
+      ) {
+        setEndCapOpen(false);
+      }
+      if (
+        moreAlignOpen &&
+        !moreAlignRef.current?.contains(target) &&
+        !moreAlignMenuRef.current?.contains(target)
+      ) {
+        setMoreAlignOpen(false);
+      }
+      if (
+        measureAdvOpen &&
+        !measureAdvMenuRef.current?.contains(target) &&
+        !target.closest('[data-measure-adv-trigger="true"]')
+      ) {
+        setMeasureAdvOpen(false);
+      }
+      if (
+        quickTagOpen &&
+        !quickTagWrapRef.current?.contains(target) &&
+        !quickTagMenuRef.current?.contains(target)
+      ) {
+        setQuickTagOpen(false);
+      }
+      if (
+        capAdvOpen &&
+        !capAdvMenuRef.current?.contains(target) &&
+        !target.closest('[data-cap-adv-trigger="true"]')
+      ) {
+        setCapAdvOpen(false);
+      }
+      if (
+        sigDropOpen &&
+        !sigWrapRef.current?.contains(target) &&
+        !sigMenuRef.current?.contains(target)
+      ) {
+        setSigDropOpen(false);
+      }
+      if (
+        stampDropOpen &&
+        !stampWrapRef.current?.contains(target) &&
+        !stampMenuRef.current?.contains(target)
+      ) {
+        setStampDropOpen(false);
+      }
+
+      // Snap dropdown special rule:
+      // Stays open until user clicks the snap button again or chooses another tool/setting;
+      // clicks in the viewport/PDF or inside floating/pinned widgets MUST NOT close this menu!
+      if (snapDropOpen) {
+        const insideSnapTrigger = snapWrapRef.current?.contains(target);
+        const insideSnapMenu = snapMenuRef.current?.contains(target);
+        const insidePdfViewport = Boolean(target.closest('[data-pdf-viewport="true"]'));
+        const insidePersistentFloat = Boolean(
+          target.closest('[data-saved-text-widget="true"], [data-overlay-floating="true"]')
+        );
+        if (!insideSnapTrigger && !insideSnapMenu && !insidePdfViewport && !insidePersistentFloat) {
+          setSnapDropOpen(false);
+        }
+      }
+    };
+
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setNudgeOpen(false);
+        setZoomMenuOpen(false);
+        setRotateMenuOpen(false);
+        setFontDropOpen(false);
+        setMoreTextOpen(false);
+        setTextColorOpen(false);
+        setSpacingOpen(false);
+        setCaseOpen(false);
+        setLineWidthOpen(false);
+        setLineStyleOpen(false);
+        setStartCapOpen(false);
+        setEndCapOpen(false);
+        setMoreAlignOpen(false);
+        setMeasureAdvOpen(false);
+        setCapAdvOpen(false);
+        setSigDropOpen(false);
+        setStampDropOpen(false);
+      }
+    };
+
+    window.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      window.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [
+    anyStandardMenuOpen,
+    snapDropOpen,
+    nudgeOpen,
+    zoomMenuOpen,
+    rotateMenuOpen,
+    fontDropOpen,
+    moreTextOpen,
+    textColorOpen,
+    spacingOpen,
+    caseOpen,
+    lineWidthOpen,
+    lineStyleOpen,
+    startCapOpen,
+    endCapOpen,
+    moreAlignOpen,
+    measureAdvOpen,
+    capAdvOpen,
+    sigDropOpen,
+    stampDropOpen,
+  ]);
+
+  // Close snap and advanced menus when switching tabs or switching active tool
+  const handledSigDropNonceRef = useRef(0);
+  const skipNextSigDropCloseRef = useRef(false);
+  useEffect(() => {
+    setSnapDropOpen(false);
+    setMeasureAdvOpen(false);
+    setCapAdvOpen(false);
+    setStampDropOpen(false);
+    if (skipNextSigDropCloseRef.current) {
+      skipNextSigDropCloseRef.current = false;
+    } else {
+      setSigDropOpen(false);
+    }
+  }, [activeTab, activeTool]);
+
+  useEffect(() => {
+    if (!openSignatureDropdownNonce || openSignatureDropdownNonce === handledSigDropNonceRef.current) {
+      return;
+    }
+    handledSigDropNonceRef.current = openSignatureDropdownNonce;
+    skipNextSigDropCloseRef.current = true;
+    const raf = window.requestAnimationFrame(() => {
+      skipNextSigDropCloseRef.current = false;
+      const btn = sigWrapRef.current?.querySelector('button');
+      if (btn) {
+        setSigDropPos(computeFixedPos(btn as HTMLElement, 268));
+      } else {
+        setSigDropPos({ top: 108, left: 160 });
+      }
+      setStampDropOpen(false);
+      setSigDropOpen(true);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [openSignatureDropdownNonce, activeTab]);
+
+  const computeFixedPos = (el: HTMLElement, widthEst = 220) => {
+    const rect = el.getBoundingClientRect();
+    return {
+      top: rect.bottom + 4,
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - widthEst - 8)),
+    };
+  };
+
+  const computeFixedRightPos = (el: HTMLElement, widthEst = 220) => {
+    const rect = el.getBoundingClientRect();
+    return {
+      top: rect.bottom + 4,
+      left: Math.max(8, Math.min(rect.right - widthEst, window.innerWidth - widthEst - 8)),
+    };
+  };
+
+  const ctx = getContextRelevance(selectedAnnotations, activeTool);
+  const singleSelected = selectedAnnotations.length === 1 ? selectedAnnotations[0] : null;
+  const selectedCapAnnotations = selectedAnnotations.filter((a) => isLineCapToolOrType(a.type));
+  const capScopeTools: ToolId[] =
+    selectedAnnotations.length > 0
+      ? Array.from(new Set(selectedCapAnnotations.map((a) => a.type as ToolId)))
+      : isLineCapToolOrType(activeTool)
+      ? [activeTool]
+      : [];
+
+  const firstStrokeAnnot = selectedAnnotations.find((a) =>
+    isStylePropertyValidForType(a.type, 'strokeWidth')
+  );
+  const firstTextAnnot = selectedAnnotations.find((a) => isTextCapableToolOrType(a.type));
+  const firstCapAnnot = selectedCapAnnotations[0];
+
+  const effectiveStyle: AnnotationStyle = {
+    ...DEFAULT_STYLE,
+    ...(singleSelected
+      ? singleSelected.style
+      : selectedAnnotations.length > 1
+      ? {
+          ...(selectedAnnotations[0]?.style || {}),
+          ...(firstStrokeAnnot
+            ? {
+                strokeWidth: firstStrokeAnnot.style.strokeWidth,
+                lineStyle: firstStrokeAnnot.style.lineStyle,
+              }
+            : {}),
+          ...(firstTextAnnot
+            ? {
+                fontFamily: firstTextAnnot.style.fontFamily,
+                fontSize: firstTextAnnot.style.fontSize,
+                fontWeight: firstTextAnnot.style.fontWeight,
+                fontStyle: firstTextAnnot.style.fontStyle,
+                underline: firstTextAnnot.style.underline,
+                strikethrough: firstTextAnnot.style.strikethrough,
+                textScript: firstTextAnnot.style.textScript,
+                textColor: firstTextAnnot.style.textColor,
+                textHighlightColor: firstTextAnnot.style.textHighlightColor,
+                textAlign: firstTextAnnot.style.textAlign,
+                verticalAlign: firstTextAnnot.style.verticalAlign,
+                listType: firstTextAnnot.style.listType,
+                lineHeight: firstTextAnnot.style.lineHeight,
+                spaceBefore: firstTextAnnot.style.spaceBefore,
+                spaceAfter: firstTextAnnot.style.spaceAfter,
+              }
+            : {}),
+          ...(firstCapAnnot
+            ? {
+                lineStartCap: getEffectiveAnnotStartCap(firstCapAnnot),
+                lineEndCap: getEffectiveAnnotEndCap(firstCapAnnot),
+                lineStartCapAlign: firstCapAnnot.style.lineStartCapAlign,
+                lineEndCapAlign: firstCapAnnot.style.lineEndCapAlign,
+              }
+            : {}),
+        }
+      : activeStyle),
+    ...(selectedAnnotations.length <= 1 && richTextRangeStyle ? richTextRangeStyle : {}),
+  };
+  const selectedMeasureAnnot = selectedAnnotations.find((a) => a.type === 'distance');
+  const effectiveDistanceScale = selectedMeasureAnnot?.distanceScale || distanceScale;
+  const effectiveMeasureSettings: MeasureSettings = {
+    ...DEFAULT_MEASURE_SETTINGS,
+    ...measureSettings,
+    ...(selectedMeasureAnnot?.measureSettings || {}),
+    fontSize:
+      selectedMeasureAnnot?.style.fontSize ??
+      selectedMeasureAnnot?.measureSettings?.fontSize ??
+      measureSettings.fontSize ??
+      12,
+  };
+
+  const capLinkList = capScopeTools.map((t) =>
+    getCapLinkSettingsForTool(toolCapLinkSettings, t)
+  );
+  const allCapTypeLinked = capLinkList.length > 0 && capLinkList.every((s) => s.linkCapType);
+  const someCapTypeLinked = capLinkList.some((s) => s.linkCapType);
+  const allCapAlignLinked = capLinkList.length > 0 && capLinkList.every((s) => s.linkCapAlign);
+  const someCapAlignLinked = capLinkList.some((s) => s.linkCapAlign);
+  const primaryCapAction = capLinkList[0]?.ribbonButtonAction ?? 'both';
+  const isMixedCapTools = capScopeTools.length > 1;
+
+  const snapToolKey: ToolId = (() => {
+    if (selectedAnnotations.length > 0) {
+      const t = selectedAnnotations[0].type;
+      if (t === 'signature') return 'signature';
+      if (t === 'image-stamp') return 'stamp';
+      if (t === 'ink') return 'rect';
+      return t as ToolId;
+    }
+    return activeTool;
+  })();
+  const showSnapSettingsGroup = isSnapEligibleTool(snapToolKey);
+  const rawSnapSettings = toolSnapSettings[snapToolKey] || DEFAULT_TOOL_SNAP;
+  const effectiveSnap = resolveEffectiveSnapConfig({
+    tool: snapToolKey,
+    settingsMap: toolSnapSettings,
+    globalSnapEnabled,
+    ctrlPressed,
+    shiftPressed,
+  });
+  const canUseWritingLine = allowsWritingLineTarget(snapToolKey);
+  const supportsAngleSnap = isAngleSnapTool(snapToolKey);
+
+  const formatTool: ToolId | null = (() => {
+    if (selectedAnnotations.length > 0) {
+      const t = selectedAnnotations[0].type;
+      if (t === 'signature') return 'signature';
+      if (t === 'image-stamp') return 'stamp';
+      if (t === 'ink') return lastCreationTool;
+      return t as ToolId;
+    }
+    if (isCreationToolId(activeTool)) return activeTool;
+    return null;
+  })();
+
+  const getToolButtonMeta = (
+    tool: ToolId
+  ): { icon: React.ReactNode; label: string; title: string } | null => {
+    switch (tool) {
+      case 'distance':
+        return {
+          icon: <Ruler className="w-[17px] h-[17px]" />,
+          label: 'Measure',
+          title: 'Measure Tool — Click to activate, double-click to lock sticky mode',
+        };
+      case 'typewriter':
+        return {
+          icon: <Keyboard className="w-[17px] h-[17px]" />,
+          label: 'Typewriter',
+          title: 'Typewriter — Click to activate, double-click to lock sticky mode',
+        };
+      case 'highlight':
+        return {
+          icon: <Highlighter className="w-[17px] h-[17px]" />,
+          label: 'Highlight',
+          title: 'Text Highlight — Click to activate, double-click to lock sticky mode',
+        };
+      case 'area-highlight':
+        return {
+          icon: <SquareDashed className="w-[17px] h-[17px]" />,
+          label: 'Area HL',
+          title: 'Area Highlight — Click to activate, double-click to lock sticky mode',
+        };
+      case 'checkmark':
+        return {
+          icon: <Check className="w-[17px] h-[17px]" />,
+          label: 'Checkmark',
+          title: 'Checkmark — Click to activate, double-click to lock sticky mode',
+        };
+      case 'rect':
+        return {
+          icon: <Square className="w-[17px] h-[17px]" />,
+          label: 'Rectangle',
+          title: 'Rectangle — Click to activate, double-click to lock sticky mode',
+        };
+      case 'arrow':
+        return {
+          icon: <ArrowUpRight className="w-[17px] h-[17px]" />,
+          label: 'Arrow',
+          title: 'Arrow — Click to activate, double-click to lock sticky mode',
+        };
+      case 'line':
+        return {
+          icon: <Minus className="w-[17px] h-[17px]" />,
+          label: 'Line',
+          title: 'Line — Click to activate, double-click to lock sticky mode',
+        };
+      case 'oval':
+        return {
+          icon: <Circle className="w-[17px] h-[17px]" />,
+          label: 'Oval',
+          title: 'Oval / Circle — Click to activate, double-click to lock sticky mode',
+        };
+      case 'cloud':
+        return {
+          icon: <Cloud className="w-[17px] h-[17px]" />,
+          label: 'Cloud',
+          title: 'Revision Cloud — Click to activate, double-click to lock sticky mode',
+        };
+      case 'callout':
+        return {
+          icon: <MessageSquare className="w-[17px] h-[17px]" />,
+          label: 'Callout',
+          title: 'Callout — Click to activate, double-click to lock sticky mode',
+        };
+      case 'textbox':
+        return {
+          icon: <TextCursorInput className="w-[17px] h-[17px]" />,
+          label: 'Textbox',
+          title: 'Textbox — Click to activate, double-click to lock sticky mode',
+        };
+      case 'form-textfield':
+        return {
+          icon: <FormInput className="w-[17px] h-[17px]" />,
+          label: 'Text Field',
+          title: 'Form Text Field — Click to activate, double-click to lock sticky mode',
+        };
+      case 'signature':
+        return {
+          icon: <PenTool className="w-[17px] h-[17px]" />,
+          label: 'Signatures',
+          title: 'Signatures — Click to activate, double-click to lock sticky mode',
+        };
+      case 'stamp':
+        return {
+          icon: <Stamp className="w-[17px] h-[17px]" />,
+          label: 'Stamps',
+          title: 'Stamps — Click to activate, double-click to lock sticky mode',
+        };
+      default:
+        return null;
+    }
+  };
+  const activeFormatToolMeta = formatTool ? getToolButtonMeta(formatTool) : null;
+
+  const isSignatureSelected =
+    selectedAnnotations.length > 0
+      ? selectedAnnotations.every((a) => a.type === 'signature')
+      : formatTool === 'signature';
+
+  const formatDisabled = !ctx.hasContext && selectedAnnotations.length === 0;
+  const colorPresetsDisabled = formatDisabled || isSignatureSelected;
+  const selCount = selectedAnnotations.length;
+  const canSingleArrange = selCount >= 1;
+  const canMultiAlign = selCount >= 2;
+  const canDistribute = selCount >= 3;
+
+  const renderSplitTypewriterButton = (keepCurrentTab = false) => (
+    <div
+      ref={typewriterSplitRef}
+      className={`relative flex flex-col w-[64px] h-[64px] rounded-md overflow-hidden select-none shrink-0 border transition-colors ${
+        lockedTool === 'typewriter'
+          ? 'bg-blue-50 text-blue-700 border-amber-400'
+          : activeTool === 'typewriter' || savedTextWidgetOpen
+          ? 'bg-blue-50 text-blue-700 border-blue-300'
+          : 'border-transparent text-slate-700 hover:border-slate-200'
+      }`}
+    >
+      <button
+        type="button"
+        title="Typewriter — Click to place once, double-click to lock"
+        onClick={(e) =>
+          onSelectTool(
+            'typewriter',
+            e.detail >= 2,
+            keepCurrentTab ? { keepCurrentTab: true } : undefined
+          )
+        }
+        onDoubleClick={() =>
+          onLockTool('typewriter', keepCurrentTab ? { keepCurrentTab: true } : undefined)
+        }
+        className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-medium leading-none transition-colors ${
+          activeTool === 'typewriter' || lockedTool === 'typewriter'
+            ? 'bg-blue-50 text-blue-700'
+            : 'hover:bg-slate-100 hover:text-slate-950'
+        }`}
+      >
+        {lockedTool === 'typewriter' && (
+          <span
+            className="absolute top-1 right-1 text-amber-600 pointer-events-none"
+            title="Locked in multi-use sticky mode"
+          >
+            <Lock className="w-2.5 h-2.5" />
+          </span>
+        )}
+        <Keyboard className="w-[17px] h-[17px]" />
+        <span className="tracking-[-0.01em]">Typewriter</span>
+      </button>
+      <button
+        ref={homeSavedTextBtnRef}
+        type="button"
+        data-saved-text-trigger="true"
+        title={
+          savedTextCount === 0
+            ? 'Add Text — open Saved Text menu to add reusable text, dates, or addresses'
+            : 'Open Saved Text presets dropdown (draggable widget)'
+        }
+        onClick={() => {
+          const rect = typewriterSplitRef.current?.getBoundingClientRect();
+          onToggleSavedTextWidget(
+            rect
+              ? {
+                  left: Math.max(8, Math.min(rect.left, window.innerWidth - 328)),
+                  top: rect.bottom + 4,
+                }
+              : { left: 140, top: 120 }
+          );
+        }}
+        className={`flex-1 w-full border-t flex items-center justify-center gap-0.5 px-1 text-[10px] font-medium leading-none transition-colors whitespace-nowrap ${
+          savedTextWidgetOpen
+            ? 'bg-blue-600 text-white border-blue-500'
+            : activeTool === 'typewriter' || lockedTool === 'typewriter'
+            ? 'border-blue-200 bg-blue-100/60 text-blue-700 hover:bg-blue-100'
+            : 'border-slate-200 bg-slate-50/90 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+        }`}
+      >
+        <span
+          ref={homeSavedTextProbeRef}
+          aria-hidden="true"
+          className="fixed -top-[9999px] left-0 text-[10px] font-medium leading-none whitespace-nowrap pointer-events-none"
+        >
+          {savedTextFullLabel}
+        </span>
+        <span>{homeSavedBtnLabel}</span>
+        <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+      </button>
+    </div>
+  );
+
+  const visibleSignatures = stamps.filter(
+    (s) => s.kind === 'signature-image' && s.visible !== false
+  );
+  const visibleStamps = stamps.filter(
+    (s) => s.kind !== 'signature-image' && s.visible !== false
+  );
+
+  const renderSignaturesDropdown = (mode: 'large' | 'stack-2' | 'stack-3' = 'large') => {
+    const stacked = mode !== 'large';
+    const compact = mode === 'stack-3';
+    return (
+    <div
+      ref={sigWrapRef}
+      className={`relative shrink-0 ${
+        compact ? 'h-[20px] flex' : stacked ? 'flex-1 min-h-0 flex' : ''
+      }`}
+    >
+      <button
+        type="button"
+        title={
+          activeSignature
+            ? `Signatures (${activeSignature.label}) — Click to choose or edit`
+            : 'Signatures — Choose or manage signatures'
+        }
+        onClick={(e) => {
+          if (!sigDropOpen) {
+            setSigDropPos(computeFixedPos(e.currentTarget, 268));
+            setStampDropOpen(false);
+          }
+          setSigDropOpen((v) => !v);
+        }}
+        className={
+          stacked
+            ? `relative ${
+                compact ? 'h-[20px]' : 'flex-1 min-h-0'
+              } w-full flex items-center justify-between gap-1.5 px-2 min-w-[96px] rounded text-[11px] font-medium leading-none transition-colors select-none border ${
+                lockedTool === 'signature'
+                  ? 'bg-blue-50 text-blue-700 border-amber-400'
+                  : activeTool === 'signature' || sigDropOpen
+                  ? 'bg-blue-50 text-blue-700 border-blue-300'
+                  : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+              }`
+            : `relative flex flex-col items-center justify-center gap-0.5 px-2 py-1 min-w-[66px] h-[64px] rounded-md text-[11px] font-medium leading-[1.12] transition-colors select-none shrink-0 border ${
+                lockedTool === 'signature'
+                  ? 'bg-blue-50 text-blue-700 border-amber-400'
+                  : activeTool === 'signature' ||
+                    sigDropOpen ||
+                    (activeTab === 'format' && formatTool === 'signature')
+                  ? 'bg-blue-50 text-blue-700 border-blue-300'
+                  : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+              }`
+        }
+      >
+        {stacked ? (
+          <>
+            <span className="flex items-center gap-1.5 min-w-0">
+              <PenTool className="w-3.5 h-3.5 shrink-0" />
+              <span className="tracking-[-0.01em] whitespace-nowrap">Signatures</span>
+            </span>
+            <span className="flex items-center gap-0.5 shrink-0">
+              {lockedTool === 'signature' && (
+                <span
+                  className="text-amber-600 pointer-events-none"
+                  title="Locked in multi-use sticky mode"
+                >
+                  <Lock className="w-2.5 h-2.5" />
+                </span>
+              )}
+              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+            </span>
+          </>
+        ) : (
+          <>
+            {lockedTool === 'signature' && (
+              <span
+                className="absolute top-1 right-1 text-amber-600 pointer-events-none"
+                title="Locked in multi-use sticky mode"
+              >
+                <Lock className="w-2.5 h-2.5" />
+              </span>
+            )}
+            <span className="flex items-center justify-center w-5 h-5">
+              <PenTool className="w-[17px] h-[17px]" />
+            </span>
+            <span className="flex items-center gap-0.5 tracking-[-0.01em] whitespace-nowrap">
+              <span>Signatures</span>
+              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+            </span>
+          </>
+        )}
+      </button>
+
+      <OverlayPortal id="ribbon-signature-dropdown" open={sigDropOpen}>
+        {({ zIndex, bringToFront }) => (
+          <div
+            ref={sigMenuRef}
+            onPointerDownCapture={bringToFront}
+            style={{ top: sigDropPos.top, left: sigDropPos.left, zIndex }}
+            className="fixed w-68 bg-white border border-slate-200 rounded-md shadow-2xl py-1.5 text-left select-none"
+          >
+            <div className="px-3 pb-1 mb-1 border-b border-slate-100 flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Signatures
+              </span>
+              {activeSignature && (
+                <span className="text-[10px] text-slate-400">
+                  {Math.round(activeSignature.defaultWidthPt || 150)}×
+                  {Math.round(activeSignature.defaultHeightPt || 54)}pt
+                </span>
+              )}
+            </div>
+
+            <div className="max-h-64 overflow-y-auto px-1 space-y-0.5">
+              {visibleSignatures.length === 0 ? (
+                <div className="px-3 py-3 text-xs text-slate-400 text-center">
+                  No visible signatures. Click Edit below to add or show signatures.
+                </div>
+              ) : (
+                visibleSignatures.map((s) => {
+                  const isSelected = activeSignature?.id === s.id && activeTool === 'signature';
+                  const isCurrent = activeSignature?.id === s.id;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      title={s.label}
+                      onClick={() => {
+                        onSelectSignature(s);
+                        setSigDropOpen(false);
+                      }}
+                      className={`w-full px-2 py-1.5 rounded flex items-center gap-2.5 text-xs transition-colors ${
+                        isSelected
+                          ? 'bg-blue-50 text-blue-700 font-semibold'
+                          : isCurrent
+                          ? 'bg-slate-50 text-slate-800 hover:bg-blue-50/70'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1">
+                        {s.imageDataUrl ? (
+                          <img
+                            src={s.imageDataUrl}
+                            alt={s.label}
+                            className="max-w-full max-h-full object-contain pointer-events-none"
+                          />
+                        ) : (
+                          <PenTool className="w-4 h-4 text-slate-400" />
+                        )}
+                      </div>
+                      <div className="flex-1 min-w-0 text-left">
+                        <div className="truncate font-medium">{s.label}</div>
+                        <div className="text-[10px] text-slate-400 truncate">Signature</div>
+                      </div>
+                      {isCurrent && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="mt-1 pt-1 border-t border-slate-100 px-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setSigDropOpen(false);
+                  onOpenSignaturesModal();
+                }}
+                className="w-full px-2.5 py-1.5 rounded flex items-center gap-2 text-xs font-medium text-blue-700 hover:bg-blue-50 transition-colors"
+              >
+                <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                <span>Edit Signatures...</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </OverlayPortal>
+    </div>
+    );
+  };
+
+  const renderStampsDropdown = (mode: 'large' | 'stack-2' | 'stack-3' = 'large') => {
+    const stacked = mode !== 'large';
+    const compact = mode === 'stack-3';
+    return (
+    <div
+      ref={stampWrapRef}
+      className={`relative shrink-0 ${
+        compact ? 'h-[20px] flex' : stacked ? 'flex-1 min-h-0 flex' : ''
+      }`}
+    >
+      <button
+        type="button"
+        title={
+          activeStamp
+            ? `Stamps (${activeStamp.label}) — Click to choose or edit`
+            : 'Stamps — Choose or manage stamps'
+        }
+        onClick={(e) => {
+          if (!stampDropOpen) {
+            setStampDropPos(computeFixedPos(e.currentTarget, 268));
+            setSigDropOpen(false);
+          }
+          setStampDropOpen((v) => !v);
+        }}
+        className={
+          stacked
+            ? `relative ${
+                compact ? 'h-[20px]' : 'flex-1 min-h-0'
+              } w-full flex items-center justify-between gap-1.5 px-2 min-w-[96px] rounded text-[11px] font-medium leading-none transition-colors select-none border ${
+                lockedTool === 'stamp'
+                  ? 'bg-blue-50 text-blue-700 border-amber-400'
+                  : activeTool === 'stamp' || stampDropOpen
+                  ? 'bg-blue-50 text-blue-700 border-blue-300'
+                  : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+              }`
+            : `relative flex flex-col items-center justify-center gap-0.5 px-2 py-1 min-w-[60px] h-[64px] rounded-md text-[11px] font-medium leading-[1.12] transition-colors select-none shrink-0 border ${
+                lockedTool === 'stamp'
+                  ? 'bg-blue-50 text-blue-700 border-amber-400'
+                  : activeTool === 'stamp' ||
+                    stampDropOpen ||
+                    (activeTab === 'format' && formatTool === 'stamp')
+                  ? 'bg-blue-50 text-blue-700 border-blue-300'
+                  : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+              }`
+        }
+      >
+        {stacked ? (
+          <>
+            <span className="flex items-center gap-1.5 min-w-0">
+              <Stamp className="w-3.5 h-3.5 shrink-0" />
+              <span className="tracking-[-0.01em] whitespace-nowrap">Stamps</span>
+            </span>
+            <span className="flex items-center gap-0.5 shrink-0">
+              {lockedTool === 'stamp' && (
+                <span
+                  className="text-amber-600 pointer-events-none"
+                  title="Locked in multi-use sticky mode"
+                >
+                  <Lock className="w-2.5 h-2.5" />
+                </span>
+              )}
+              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+            </span>
+          </>
+        ) : (
+          <>
+            {lockedTool === 'stamp' && (
+              <span
+                className="absolute top-1 right-1 text-amber-600 pointer-events-none"
+                title="Locked in multi-use sticky mode"
+              >
+                <Lock className="w-2.5 h-2.5" />
+              </span>
+            )}
+            <span className="flex items-center justify-center w-5 h-5">
+              <Stamp className="w-[17px] h-[17px]" />
+            </span>
+            <span className="flex items-center gap-0.5 tracking-[-0.01em] whitespace-nowrap">
+              <span>Stamps</span>
+              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+            </span>
+          </>
+        )}
+      </button>
+
+      <OverlayPortal id="ribbon-stamp-dropdown" open={stampDropOpen}>
+        {({ zIndex, bringToFront }) => (
+          <div
+            ref={stampMenuRef}
+            onPointerDownCapture={bringToFront}
+            style={{ top: stampDropPos.top, left: stampDropPos.left, zIndex }}
+            className="fixed w-68 bg-white border border-slate-200 rounded-md shadow-2xl py-1.5 text-left select-none"
+          >
+            <div className="px-3 pb-1 mb-1 border-b border-slate-100 flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Stamps
+              </span>
+              {activeStamp && (
+                <span className="text-[10px] text-slate-400">
+                  {Math.round(activeStamp.defaultWidthPt || 120)}×
+                  {Math.round(activeStamp.defaultHeightPt || 30)}pt
+                </span>
+              )}
+            </div>
+
+            <div className="max-h-64 overflow-y-auto px-1 space-y-0.5">
+              {visibleStamps.length === 0 ? (
+                <div className="px-3 py-3 text-xs text-slate-400 text-center">
+                  No visible stamps. Click Edit below to add or show stamps.
+                </div>
+              ) : (
+                visibleStamps.map((s) => {
+                  const isSelected = activeStamp?.id === s.id && activeTool === 'stamp';
+                  const isCurrent = activeStamp?.id === s.id;
+                  const symDef = s.symbolId ? getStampSymbolById(s.symbolId) : undefined;
+                  const symSubtitle = symDef?.equivLabel
+                    ? `Symbol · ${symDef.equivLabel}${symDef.charCode ? ` '${symDef.charCode}'` : ''}`
+                    : 'Symbol Stamp';
+                  const btnTitle = symDef
+                    ? `${s.label} — ${symDef.equivLabel || 'Vector Symbol'}${
+                        symDef.charCode ? ` (Key '${symDef.charCode}')` : ''
+                      }`
+                    : s.label;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      title={btnTitle}
+                      onClick={() => {
+                        onSelectStamp(s);
+                        setStampDropOpen(false);
+                      }}
+                      className={`w-full px-2 py-1.5 rounded flex items-center gap-2.5 text-xs transition-colors ${
+                        isSelected
+                          ? 'bg-blue-50 text-blue-700 font-semibold'
+                          : isCurrent
+                          ? 'bg-slate-50 text-slate-800 hover:bg-blue-50/70'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1">
+                        {(() => {
+                          if (symDef) {
+                            return (
+                              <StampSymbolSvg
+                                symbol={symDef}
+                                color={s.textColor || s.color || '#0F172A'}
+                                opacity={s.textOpacity ?? 1}
+                                className="w-5 h-5 block"
+                              />
+                            );
+                          }
+                          if (s.imageDataUrl) {
+                            return (
+                              <img
+                                src={s.imageDataUrl}
+                                alt={s.label}
+                                className="max-w-full max-h-full object-contain pointer-events-none"
+                              />
+                            );
+                          }
+                          const bCol = s.borderColor ?? s.color ?? '#DC2626';
+                          const fCol = s.fillColor ?? 'transparent';
+                          const tCol = s.textColor ?? s.color ?? '#DC2626';
+                          const borderRgba = stampColorToRgba(bCol, s.borderOpacity ?? 1, '#DC2626');
+                          const fillRgba = stampColorToRgba(fCol, s.fillOpacity ?? 1, 'transparent');
+                          const textRgba = stampColorToRgba(tCol, s.textOpacity ?? 1, '#DC2626');
+                          return (
+                            <span
+                              style={{
+                                color: textRgba,
+                                borderColor: borderRgba,
+                                borderWidth: bCol === 'transparent' || (s.borderOpacity ?? 1) <= 0 ? 0 : 1,
+                                backgroundColor: fillRgba,
+                              }}
+                              className="px-1 py-0.5 border rounded-[2px] text-[8px] font-bold uppercase tracking-wider truncate max-w-full"
+                            >
+                              {s.text || s.label}
+                            </span>
+                          );
+                        })()}
+                      </div>
+                      <div className="flex-1 min-w-0 text-left">
+                        <div className="truncate font-medium">{s.label}</div>
+                        <div className="text-[10px] text-slate-400 truncate">
+                          {s.kind === 'symbol-stamp' ? symSubtitle : 'Stamp'}
+                        </div>
+                      </div>
+                      {isCurrent && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="mt-1 pt-1 border-t border-slate-100 px-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setStampDropOpen(false);
+                  onOpenStampsModal();
+                }}
+                className="w-full px-2.5 py-1.5 rounded flex items-center gap-2 text-xs font-medium text-blue-700 hover:bg-blue-50 transition-colors"
+              >
+                <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                <span>Edit Stamps...</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </OverlayPortal>
+    </div>
+    );
+  };
+
+  const isMixedFontFamily = richTextMixedKeys.includes('fontFamily');
+  const isMixedFontSize = richTextMixedKeys.includes('fontSize');
+  const currentFontSizeVal = isMixedFontSize
+    ? ''
+    : Math.round((effectiveStyle.fontSize || 12) * 100) / 100;
+  const hasExactFontSizeOption =
+    !isMixedFontSize && FONT_SIZE_OPTIONS.includes(currentFontSizeVal as number);
+
+  const normalizedFontFamily = normalizeToStandardPdfFontFamily(effectiveStyle.fontFamily);
+  const activeFontLabel = isMixedFontFamily
+    ? 'Mixed'
+    : FONT_FAMILY_OPTIONS.find((f) => f.value === normalizedFontFamily)?.label || 'Helvetica';
+
+  const handleToolbarMouseDownCapture = (e: React.MouseEvent<HTMLElement>) => {
+    markRibbonPointerInteraction();
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const isNativeInputOrSelect = Boolean(
+      target.closest('input, select, textarea, option, [contenteditable="true"]')
+    );
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (!isNativeInputOrSelect && activeEl?.dataset?.richTextEditor === 'true') {
+      e.preventDefault();
+    }
+  };
+
+  const matchingPresetIdx = SCALE_PRESETS.findIndex(
+    (p) =>
+      p.scale.paperValue === effectiveDistanceScale.paperValue &&
+      p.scale.paperUnit === effectiveDistanceScale.paperUnit &&
+      p.scale.realValue === effectiveDistanceScale.realValue &&
+      p.scale.realUnit === effectiveDistanceScale.realUnit
+  );
+
+  const renderDistanceScaleInputs = (compact?: boolean) => (
+    <div className={`flex items-center gap-2 ${compact ? 'text-[11px]' : ''}`}>
+      <select
+        aria-label="Scale preset"
+        value={matchingPresetIdx >= 0 ? String(matchingPresetIdx) : 'custom'}
+        onChange={(e) => {
+          const idx = Number(e.target.value);
+          if (!Number.isNaN(idx) && SCALE_PRESETS[idx]) {
+            onDistanceScaleChange({ ...SCALE_PRESETS[idx].scale });
+          }
+        }}
+        className="px-2 py-1 text-xs bg-slate-50 border border-slate-300 rounded text-slate-800"
+      >
+        {SCALE_PRESETS.map((p, i) => (
+          <option key={p.label} value={String(i)}>
+            {p.label}
+          </option>
+        ))}
+        <option value="custom">Custom Scale</option>
+      </select>
+
+      <div className="flex items-center gap-1 bg-slate-50 border border-slate-300 rounded px-1.5 py-0.5">
+        <input
+          type="number"
+          min={0.001}
+          step="any"
+          aria-label="Paper distance value"
+          value={effectiveDistanceScale.paperValue}
+          onChange={(e) => {
+            const val = parseFloat(e.target.value);
+            if (!Number.isNaN(val) && val > 0) {
+              onDistanceScaleChange({ ...effectiveDistanceScale, paperValue: val });
+            }
+          }}
+          className="w-14 px-1 py-0.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+        />
+        <select
+          aria-label="Paper unit"
+          value={effectiveDistanceScale.paperUnit}
+          onChange={(e) =>
+            onDistanceScaleChange({
+              ...effectiveDistanceScale,
+              paperUnit: e.target.value as PaperUnit,
+            })
+          }
+          className="text-xs font-mono bg-transparent text-slate-700 focus:outline-none"
+        >
+          <option value="in">in</option>
+          <option value="mm">mm</option>
+          <option value="cm">cm</option>
+          <option value="pt">pt</option>
+        </select>
+
+        <span className="text-slate-400 px-1 font-mono">=</span>
+
+        <input
+          type="number"
+          min={0.001}
+          step="any"
+          aria-label="Real-world distance value"
+          value={effectiveDistanceScale.realValue}
+          onChange={(e) => {
+            const val = parseFloat(e.target.value);
+            if (!Number.isNaN(val) && val > 0) {
+              onDistanceScaleChange({ ...effectiveDistanceScale, realValue: val });
+            }
+          }}
+          className="w-14 px-1 py-0.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+        />
+        <select
+          aria-label="Real-world unit"
+          value={effectiveDistanceScale.realUnit}
+          onChange={(e) =>
+            onDistanceScaleChange({
+              ...effectiveDistanceScale,
+              realUnit: e.target.value as DistanceUnit,
+            })
+          }
+          className="text-xs font-mono bg-transparent text-slate-700 focus:outline-none"
+        >
+          <option value="in">in</option>
+          <option value="ft">ft</option>
+          <option value="mm">mm</option>
+          <option value="cm">cm</option>
+          <option value="m">m</option>
+          <option value="pt">pt</option>
+        </select>
+      </div>
+    </div>
+  );
+
+  return (
+    <div
+      data-ribbon-toolbar="true"
+      onMouseDownCapture={handleToolbarMouseDownCapture}
+      style={{ zIndex: TOOLBAR_TIER_Z.RIBBON }}
+      className="relative bg-white border-b border-slate-200 select-none shrink-0"
+    >
+      {/* Ribbon Category Tabs — Home, Comment Format, and Arrange / Align are ALWAYS visible */}
+      <div className="flex items-center justify-between px-3 h-8 bg-slate-50 border-b border-slate-200/80">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => onTabChange('home')}
+            className={`px-3.5 h-7 text-xs font-semibold rounded-t-md transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'home'
+                ? 'bg-white text-blue-700 border-t border-x border-slate-200 -mb-[5px] pb-[5px]'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+            }`}
+          >
+            Home
+          </button>
+          <button
+            type="button"
+            onClick={() => onTabChange('format')}
+            className={`px-3.5 h-7 text-xs font-semibold rounded-t-md transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'format'
+                ? 'bg-white text-blue-700 border-t border-x border-slate-200 -mb-[5px] pb-[5px]'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+            }`}
+          >
+            Comment Format
+          </button>
+          <button
+            type="button"
+            onClick={() => onTabChange('align')}
+            className={`px-3.5 h-7 text-xs font-semibold rounded-t-md transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'align'
+                ? 'bg-white text-blue-700 border-t border-x border-slate-200 -mb-[5px] pb-[5px]'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+            }`}
+          >
+            Arrange / Align
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2.5 text-[11px] text-slate-600 whitespace-nowrap shrink-0">
+          {/* Page Selector */}
+          <div className="flex items-center gap-0.5 font-mono tabular-nums bg-white border border-slate-200 rounded px-1 h-6">
+            <button
+              type="button"
+              disabled={currentPage <= 1}
+              onClick={() => onJumpToPage(currentPage - 1)}
+              className="p-0.5 rounded hover:bg-slate-100 disabled:opacity-30 text-slate-700"
+              title="Previous Page"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <span className="text-[11px] text-slate-500 pl-1">Page</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              aria-label="Current page number"
+              value={pageDraft}
+              onChange={(e) => setPageDraft(e.target.value)}
+              onBlur={() => {
+                const parsed = parseInt(pageDraft, 10);
+                if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= (numPages || 1)) {
+                  onJumpToPage(parsed);
+                } else {
+                  setPageDraft(String(currentPage));
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  (e.currentTarget as HTMLInputElement).blur();
+                }
+              }}
+              className="w-7 text-center text-[11px] font-semibold text-slate-800 bg-transparent focus:outline-none focus:bg-blue-50 rounded"
+            />
+            <span className="text-[11px] text-slate-400 pr-1">/ {numPages || 1}</span>
+            <button
+              type="button"
+              disabled={currentPage >= numPages}
+              onClick={() => onJumpToPage(currentPage + 1)}
+              className="p-0.5 rounded hover:bg-slate-100 disabled:opacity-30 text-slate-700"
+              title="Next Page"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Zoom Controls with Dropdown */}
+          <div ref={zoomWrapRef} className="relative">
+            <div className="flex items-center gap-0.5 font-mono tabular-nums bg-white border border-slate-200 rounded px-1 h-6">
+              <button
+                type="button"
+                onClick={() => onZoomStep(-0.15)}
+                className="p-0.5 rounded hover:bg-slate-100 text-slate-700"
+                title="Zoom Out"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  if (!zoomMenuOpen) {
+                    setZoomMenuPos(
+                      computeFixedRightPos(zoomWrapRef.current || e.currentTarget, 192)
+                    );
+                  }
+                  setZoomMenuOpen((v) => !v);
+                }}
+                title="Zoom & Fit Options"
+                className={`flex items-center gap-0.5 px-1.5 text-[11px] font-semibold rounded min-w-[58px] justify-center transition-colors ${
+                  zoomMenuOpen
+                    ? 'bg-blue-50 text-blue-700'
+                    : 'hover:bg-slate-100 text-slate-800'
+                }`}
+              >
+                <span className="font-mono tabular-nums">{Math.round(scale * 100)}%</span>
+                <ChevronDown className="w-3 h-3 text-slate-400" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onZoomStep(0.15)}
+                className="p-0.5 rounded hover:bg-slate-100 text-slate-700"
+                title="Zoom In"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <OverlayPortal id="ribbon-zoom-menu" open={zoomMenuOpen}>
+              {({ zIndex, bringToFront }) => (
+                <div
+                  ref={zoomMenuRef}
+                  onPointerDownCapture={bringToFront}
+                  style={{ top: zoomMenuPos.top, left: zoomMenuPos.left, zIndex }}
+                  className="fixed w-48 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-left text-xs text-slate-700"
+                >
+                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                  Page Fit
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onZoomAction('actual');
+                    setZoomMenuOpen(false);
+                  }}
+                  className={`w-full px-2.5 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 ${
+                    zoomMode === 'actual' ? 'bg-blue-50/70 text-blue-700 font-semibold' : ''
+                  }`}
+                >
+                  <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Actual Size</span>
+                  <span className="ml-auto font-mono text-[10px] text-slate-400">100%</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onZoomAction('fit-page');
+                    setZoomMenuOpen(false);
+                  }}
+                  className={`w-full px-2.5 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 ${
+                    zoomMode === 'fit-page' ? 'bg-blue-50/70 text-blue-700 font-semibold' : ''
+                  }`}
+                >
+                  <FileText className="w-3.5 h-3.5 shrink-0" />
+                  <span>Fit Page</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onZoomAction('fit-width');
+                    setZoomMenuOpen(false);
+                  }}
+                  className={`w-full px-2.5 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 ${
+                    zoomMode === 'fit-width' ? 'bg-blue-50/70 text-blue-700 font-semibold' : ''
+                  }`}
+                >
+                  <MoveHorizontal className="w-3.5 h-3.5 shrink-0" />
+                  <span>Fit Width</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onZoomAction('fit-visible');
+                    setZoomMenuOpen(false);
+                  }}
+                  className={`w-full px-2.5 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 ${
+                    zoomMode === 'fit-visible' ? 'bg-blue-50/70 text-blue-700 font-semibold' : ''
+                  }`}
+                >
+                  <Scan className="w-3.5 h-3.5 shrink-0" />
+                  <span>Fit Visible</span>
+                </button>
+
+                <div className="my-1 border-t border-slate-100" />
+                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                  Presets (up to 3200%)
+                </div>
+                <div className="grid grid-cols-2 gap-1 px-2 pb-1">
+                  {[50, 75, 100, 125, 150, 200, 400, 800, 1600, 3200].map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      onClick={() => {
+                        onSetZoomScale(pct / 100);
+                        setZoomMenuOpen(false);
+                      }}
+                      className={`px-2 py-1 rounded text-[11px] font-mono tabular-nums text-left hover:bg-blue-50 hover:text-blue-700 ${
+                        Math.round(scale * 100) === pct
+                          ? 'bg-blue-50 text-blue-700 font-semibold'
+                          : 'text-slate-700'
+                      }`}
+                    >
+                      {pct}%
+                    </button>
+                  ))}
+                </div>
+              </div>
+              )}
+            </OverlayPortal>
+          </div>
+
+          {/* Rotate Dropdown Button (moved right next to zoom controls) */}
+          <div ref={rotateWrapRef} className="relative">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={(e) => {
+                if (!rotateMenuOpen) {
+                  setRotateMenuPos(computeFixedRightPos(e.currentTarget, 208));
+                }
+                setRotateMenuOpen((v) => !v);
+              }}
+              title="Rotate Page Options"
+              className={`flex items-center gap-1 px-2 h-6 rounded border text-[11px] font-medium transition-colors disabled:opacity-40 ${
+                rotateMenuOpen
+                  ? 'bg-blue-50 border-blue-400 text-blue-700'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>Rotate</span>
+              <ChevronDown className="w-3 h-3 text-slate-400" />
+            </button>
+
+            <OverlayPortal id="ribbon-rotate-menu" open={rotateMenuOpen}>
+              {({ zIndex, bringToFront }) => (
+                <div
+                  ref={rotateMenuRef}
+                  onPointerDownCapture={bringToFront}
+                  style={{ top: rotateMenuPos.top, left: rotateMenuPos.left, zIndex }}
+                  className="fixed w-52 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-left text-xs text-slate-700"
+                >
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    onRotateCurrent(-90);
+                    setRotateMenuOpen(false);
+                  }}
+                  className="w-full px-2.5 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                  <span>Rotate Left</span>
+                  <span className="ml-auto font-mono text-[10px] text-slate-400">90°</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    onRotateCurrent(90);
+                    setRotateMenuOpen(false);
+                  }}
+                  className="w-full px-2.5 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <RotateCw className="w-3.5 h-3.5 shrink-0" />
+                  <span>Rotate Right</span>
+                  <span className="ml-auto font-mono text-[10px] text-slate-400">90°</span>
+                </button>
+                <div className="my-1 border-t border-slate-100" />
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    onOpenRotateModal();
+                    setRotateMenuOpen(false);
+                  }}
+                  className="w-full px-2.5 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                  <span>Rotate More...</span>
+                </button>
+              </div>
+              )}
+            </OverlayPortal>
+          </div>
+
+          {/* Document, Page Groups & Snapping Settings Gear Button */}
+          <button
+            type="button"
+            onClick={onOpenSnapSettings}
+            title="Document Page Groups, Snapping & Diagnostics Settings"
+            aria-label="Document Page Groups, Snapping and Diagnostics Settings"
+            className="flex items-center justify-center w-6 h-6 rounded border bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors shrink-0"
+          >
+            <Settings className="w-3.5 h-3.5" />
+          </button>
+
+          {/* Snapshot & Clipboard Buttons (Icons only) */}
+          <button
+            type="button"
+            onClick={() => onSelectTool('snapshot')}
+            title="Snapshot Tool — Drag region to capture 1:1 PNG"
+            aria-label="Snapshot Tool"
+            className={`flex items-center justify-center w-6 h-6 rounded border transition-colors ${
+              activeTool === 'snapshot'
+                ? 'bg-blue-50 border-blue-400 text-blue-700'
+                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            <Camera className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenClipboardPopover}
+            title={clipboard ? "Clipboard Controls — Has items (View, copy, or paste)" : "Clipboard Controls — View, copy, or paste items"}
+            aria-label="Clipboard Controls"
+            className={`relative flex items-center justify-center w-6 h-6 rounded border transition-colors ${
+              clipboard
+                ? 'bg-blue-50/70 border-blue-300 text-blue-800 hover:bg-blue-100/70'
+                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            <Clipboard className="w-3.5 h-3.5" />
+            {clipboard && (
+              <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-blue-600 rounded-full" title="Clipboard has items" />
+            )}
+          </button>
+
+          {/* Nudge Settings Popover Button */}
+          <div ref={nudgeWrapRef} className="relative">
+            <button
+              type="button"
+              onClick={(e) => {
+                if (!nudgeOpen) {
+                  setNudgePos(computeFixedRightPos(e.currentTarget, 240));
+                }
+                setNudgeOpen((v) => !v);
+              }}
+              title={`Nudge Step Settings (Current: ${nudgeStepPt} pt)`}
+              className={`flex items-center gap-1 px-1.5 h-6 rounded border text-[11px] font-medium transition-colors ${
+                nudgeOpen
+                  ? 'bg-blue-50 border-blue-400 text-blue-700'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <Move className="w-3.5 h-3.5" />
+              <span className="font-mono tabular-nums text-[10px]">{nudgeStepPt}pt</span>
+            </button>
+
+            <OverlayPortal id="ribbon-nudge-popover" open={nudgeOpen}>
+              {({ zIndex, bringToFront }) => (
+                <div
+                  ref={nudgeMenuRef}
+                  onPointerDownCapture={bringToFront}
+                  style={{ top: nudgePos.top, left: nudgePos.left, zIndex }}
+                  className="fixed w-60 bg-white border border-slate-200 rounded-md shadow-xl p-3 space-y-2.5 text-left whitespace-normal"
+                >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-900">Arrow Key Nudge Step</span>
+                  <span className="text-[10px] font-mono text-slate-400">pt (1/72 in)</span>
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {[1, 2, 5, 10].map((val) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => onNudgeStepChange(val)}
+                      className={`py-1 rounded text-[11px] font-mono tabular-nums border transition-colors ${
+                        nudgeStepPt === val
+                          ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {val} pt
+                    </button>
+                  ))}
+                </div>
+                <label className="flex items-center justify-between gap-2 text-[11px] text-slate-600 pt-0.5">
+                  <span>Custom step (pt):</span>
+                  <input
+                    type="number"
+                    min={0.5}
+                    max={100}
+                    step={0.5}
+                    value={nudgeStepPt}
+                    onChange={(e) => {
+                      const v = parseFloat(e.target.value);
+                      if (!Number.isNaN(v) && v > 0 && v <= 200) {
+                        onNudgeStepChange(v);
+                      }
+                    }}
+                    className="w-20 px-2 py-1 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500 text-slate-900"
+                  />
+                </label>
+                <p className="text-[10px] text-slate-400 leading-snug border-t border-slate-100 pt-1.5">
+                  Use Arrow keys to nudge selected annotations. Hold Shift for 5× step.
+                </p>
+              </div>
+              )}
+            </OverlayPortal>
+          </div>
+
+          <div className="hidden lg:flex items-center gap-2 text-[11px] text-slate-500 pl-0.5">
+            <span>
+              Active Tool:{' '}
+              <strong className="font-semibold text-slate-700 capitalize">
+                {formatToolOrTypeLabel(activeTool)}
+              </strong>
+            </span>
+            {selectedAnnotations.length > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-blue-700 font-medium capitalize">
+                  Selected: {ctx.contextLabel}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Ribbon Groups Strip */}
+      <div className="flex items-stretch px-1.5 py-1 overflow-x-auto bg-white">
+        {/* Permanently Fixed Vertical 3-Button Navigation Stack (Hand, Text, Annot) */}
+        <RibbonGroup label="Mode" compact>
+          <div className="flex flex-col justify-center gap-0.5">
+            <SmallRibbonButton
+              icon={<Hand className="w-3.5 h-3.5" />}
+              label="Hand"
+              title="Hand Tool — Pan & scroll document"
+              active={activeTool === 'hand'}
+              onClick={() => onSelectTool('hand')}
+            />
+            <SmallRibbonButton
+              icon={<Type className="w-3.5 h-3.5" />}
+              label="Text"
+              title="Select Text — Select embedded PDF text and text inside markups"
+              active={activeTool === 'text-select'}
+              onClick={() => onSelectTool('text-select')}
+            />
+            <SmallRibbonButton
+              icon={<MousePointer className="w-3.5 h-3.5" />}
+              label="Annot"
+              title="Annotation Selection — Click or drag marquee box to select & move markups"
+              active={activeTool === 'annot-select'}
+              onClick={() => onSelectTool('annot-select')}
+            />
+          </div>
+        </RibbonGroup>
+
+        {/* =================================================================== */}
+        {/* TAB 1: HOME                                                         */}
+        {/* =================================================================== */}
+        {activeTab === 'home' && (
+          <>
+            <RibbonGroup label="Comment">
+              {/* Split Typewriter Button + Stacked Signatures & Stamps (+ Optional Quick Tag) */}
+              {renderSplitTypewriterButton(false)}
+              {showTagInput ? (
+                <div className="flex flex-col justify-center gap-0.5 h-[64px] shrink-0">
+                  {renderSignaturesDropdown('stack-3')}
+                  {renderStampsDropdown('stack-3')}
+                  <div
+                    ref={quickTagWrapRef}
+                    className="w-0 min-w-full flex items-center gap-0.5 h-[20px]"
+                  >
+                    <input
+                      type="text"
+                      value={quickTagText}
+                      onChange={(e) => setQuickTagText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const created = onCreateQuickTag?.(quickTagText);
+                          if (created) {
+                            setQuickTagText('');
+                          }
+                        } else if (e.key === 'Escape') {
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      disabled={numPages === 0}
+                      placeholder="Tag..."
+                      title="Type short tag text and press Enter to place centered at top of current page"
+                      aria-label="Quick tag input"
+                      className="w-0 min-w-0 flex-1 h-full px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-400/50 disabled:opacity-45 disabled:bg-slate-100"
+                    />
+                    <button
+                      ref={quickTagBtnRef}
+                      type="button"
+                      onClick={() => {
+                        if (!quickTagOpen && quickTagBtnRef.current) {
+                          setQuickTagPos(computeFixedPos(quickTagBtnRef.current, 268));
+                        }
+                        setQuickTagOpen((v) => !v);
+                      }}
+                      title="Quick Tag Settings (top margin, font size, color, background)"
+                      aria-label="Quick Tag settings"
+                      aria-expanded={quickTagOpen}
+                      className={`h-full w-[20px] flex items-center justify-center rounded border transition-colors shrink-0 ${
+                        quickTagOpen
+                          ? 'bg-blue-50 text-blue-700 border-blue-300'
+                          : 'bg-white text-slate-600 border-slate-300 hover:text-slate-900 hover:bg-slate-100'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-0.5 h-[64px] shrink-0">
+                  {renderSignaturesDropdown('stack-2')}
+                  {renderStampsDropdown('stack-2')}
+                </div>
+              )}
+              <LargeRibbonButton
+                icon={<Highlighter className="w-[18px] h-[18px]" />}
+                label="Highlight"
+                title="Text Highlight — Drag over text (double-click to lock)"
+                active={activeTool === 'highlight'}
+                locked={lockedTool === 'highlight'}
+                onClick={(e) => onSelectTool('highlight', e.detail >= 2)}
+                onDoubleClick={() => onLockTool('highlight')}
+              />
+
+              <div className="flex flex-col justify-center gap-0.5 pl-0.5">
+                <SmallRibbonButton
+                  icon={<SquareDashed className="w-3.5 h-3.5" />}
+                  label="Area Highlight"
+                  title="Area Highlight — Drag translucent box (double-click to lock)"
+                  active={activeTool === 'area-highlight'}
+                  locked={lockedTool === 'area-highlight'}
+                  onClick={(e) => onSelectTool('area-highlight', e.detail >= 2)}
+                  onDoubleClick={() => onLockTool('area-highlight')}
+                />
+                <SmallRibbonButton
+                  icon={<SearchCheck className="w-3.5 h-3.5" />}
+                  label="Search & Highlight"
+                  title="Search text and highlight matches"
+                  active={searchBarOpen}
+                  onClick={onToggleSearchBar}
+                />
+                <SmallRibbonButton
+                  icon={<Sparkles className="w-3.5 h-3.5" />}
+                  label="Future"
+                  title="Reserved slot for a future feature"
+                  onClick={() => onFutureButtonClick?.()}
+                />
+              </div>
+
+              <div className="flex flex-col justify-center gap-0.5">
+                <SmallRibbonButton
+                  icon={<Square className="w-3.5 h-3.5" />}
+                  label="Rectangle"
+                  title="Draw Rectangle (double-click to lock)"
+                  active={activeTool === 'rect'}
+                  locked={lockedTool === 'rect'}
+                  onClick={(e) => onSelectTool('rect', e.detail >= 2)}
+                  onDoubleClick={() => onLockTool('rect')}
+                />
+                <SmallRibbonButton
+                  icon={<ArrowUpRight className="w-3.5 h-3.5" />}
+                  label="Arrow"
+                  title="Draw Arrow (double-click to lock)"
+                  active={activeTool === 'arrow'}
+                  locked={lockedTool === 'arrow'}
+                  onClick={(e) => onSelectTool('arrow', e.detail >= 2)}
+                  onDoubleClick={() => onLockTool('arrow')}
+                />
+                <SmallRibbonButton
+                  icon={<Minus className="w-3.5 h-3.5" />}
+                  label="Line"
+                  title="Draw Line (double-click to lock)"
+                  active={activeTool === 'line'}
+                  locked={lockedTool === 'line'}
+                  onClick={(e) => onSelectTool('line', e.detail >= 2)}
+                  onDoubleClick={() => onLockTool('line')}
+                />
+              </div>
+
+              <div className="flex flex-col justify-center gap-0.5">
+                <SmallRibbonButton
+                  icon={<Circle className="w-3.5 h-3.5" />}
+                  label="Oval"
+                  title="Draw Oval / Ellipse (double-click to lock)"
+                  active={activeTool === 'oval'}
+                  locked={lockedTool === 'oval'}
+                  onClick={(e) => onSelectTool('oval', e.detail >= 2)}
+                  onDoubleClick={() => onLockTool('oval')}
+                />
+                <SmallRibbonButton
+                  icon={<Cloud className="w-3.5 h-3.5" />}
+                  label="Cloud"
+                  title="Draw Revision Cloud (double-click to lock)"
+                  active={activeTool === 'cloud'}
+                  locked={lockedTool === 'cloud'}
+                  onClick={(e) => onSelectTool('cloud', e.detail >= 2)}
+                  onDoubleClick={() => onLockTool('cloud')}
+                />
+                <SmallRibbonButton
+                  icon={<MessageSquare className="w-3.5 h-3.5" />}
+                  label="Callout"
+                  title="Place Callout with Leader Arrow (double-click to lock)"
+                  active={activeTool === 'callout'}
+                  locked={lockedTool === 'callout'}
+                  onClick={(e) => onSelectTool('callout', e.detail >= 2)}
+                  onDoubleClick={() => onLockTool('callout')}
+                />
+              </div>
+
+              <div className="flex flex-col justify-center gap-0.5">
+                <SmallRibbonButton
+                  icon={<TextCursorInput className="w-3.5 h-3.5" />}
+                  label="Textbox"
+                  title="Draw Bordered Textbox (double-click to lock)"
+                  active={activeTool === 'textbox'}
+                  locked={lockedTool === 'textbox'}
+                  onClick={(e) => onSelectTool('textbox', e.detail >= 2)}
+                  onDoubleClick={() => onLockTool('textbox')}
+                />
+                <SmallRibbonButton
+                  icon={<ScanText className="w-3.5 h-3.5" />}
+                  label={ocrRunning || deskewRunning ? 'Fixing Scan' : 'Fix Scan'}
+                  title="Fix Scan — Run or revert orientation, deskew, and OCR on selected or all pages"
+                  active={ocrRunning || deskewRunning}
+                  onClick={onOpenFixScanModal}
+                />
+                <SmallRibbonButton
+                  icon={<Ruler className="w-3.5 h-3.5" />}
+                  label="Measure"
+                  title="Measure Tool — Click to place once, double-click to lock"
+                  active={activeTool === 'distance'}
+                  locked={lockedTool === 'distance'}
+                  onClick={(e) => onSelectTool('distance', e.detail >= 2)}
+                  onDoubleClick={() => onLockTool('distance')}
+                />
+              </div>
+            </RibbonGroup>
+
+            <RibbonGroup label="Page">
+              <div className="flex flex-col justify-center gap-0.5">
+                <SmallRibbonButton
+                  icon={<FilePlus2 className="w-3.5 h-3.5" />}
+                  label={insertionMode ? 'Inserting' : 'Insert'}
+                  dangerGlow={insertionMode}
+                  title={
+                    insertionMode
+                      ? 'Insertion Mode Active — Click to Import or Turn Off'
+                      : 'Insert Blank Page or Merge PDF'
+                  }
+                  disabled={isBusy}
+                  onClick={() =>
+                    insertionMode && onOpenInsertionModeModal
+                      ? onOpenInsertionModeModal()
+                      : onOpenInsertModal()
+                  }
+                />
+                <SmallRibbonButton
+                  icon={<Trash2 className="w-3.5 h-3.5" />}
+                  label="Delete"
+                  title="Delete Pages from Document"
+                  disabled={isBusy}
+                  onClick={onOpenDeleteModal}
+                />
+                <SmallRibbonButton
+                  icon={<FileOutput className="w-3.5 h-3.5" />}
+                  label="Extract"
+                  title="Extract Pages as New PDF"
+                  disabled={isBusy}
+                  onClick={onOpenExtractModal}
+                />
+              </div>
+              <button
+                type="button"
+                data-pages-panel-trigger="true"
+                disabled={numPages === 0}
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const panelWidth = 312;
+                  const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
+                  const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
+                  onTogglePagesPanel?.({ left, top });
+                }}
+                title="Open floating Pages panel to inspect, jump to, and reorder imported PDF page groups"
+                className={`relative group flex flex-col items-center justify-center gap-1 px-2.5 py-1.5 min-w-[54px] h-[64px] rounded-md text-[11px] font-medium leading-tight transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  numPages === 0
+                    ? 'opacity-40 cursor-not-allowed text-slate-400'
+                    : pagesPanelOpen
+                    ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
+                    : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+                }`}
+              >
+                <Layers className="w-[18px] h-[18px]" />
+                <span>Pages</span>
+              </button>
+            </RibbonGroup>
+
+            <RibbonGroup label="Forms" isLast>
+              <LargeRibbonButton
+                icon={<Wand2 className="w-[18px] h-[18px]" />}
+                label="Form Recog."
+                title="Form Field Recognition — Auto-detect fields on page"
+                disabled={isBusy}
+                onClick={onRunFormRecognition}
+              />
+              <LargeRibbonButton
+                icon={<FormInput className="w-[18px] h-[18px]" />}
+                label="Text Field"
+                title="Create Interactive Form Text Field (double-click to lock)"
+                active={activeTool === 'form-textfield'}
+                locked={lockedTool === 'form-textfield'}
+                onClick={(e) => onSelectTool('form-textfield', e.detail >= 2)}
+                onDoubleClick={() => onLockTool('form-textfield')}
+              />
+              {onRunDetectLines && (
+                <div className="flex flex-col justify-center gap-0.5 pl-0.5">
+                  <SmallRibbonButton
+                    icon={<Scan className="w-3.5 h-3.5" />}
+                    label="Detect Lines"
+                    title="Detect horizontal & vertical lines on current page (for snapping & form recognition)"
+                    disabled={isBusy}
+                    onClick={onRunDetectLines}
+                  />
+                </div>
+              )}
+            </RibbonGroup>
+          </>
+        )}
+
+        {/* =================================================================== */}
+        {/* TAB 2: COMMENT FORMAT                                               */}
+        {/* =================================================================== */}
+        {activeTab === 'format' && (
+          <>
+            {/* 1. ACTIVE TOOL SECTION — Typewriter stack, Signatures/Stamps + Split Typewriter + Snap, Shape + 1:1 button, or Active Tool + Snap */}
+            <div
+              className={`flex flex-col justify-between p-0 m-0 border-r border-slate-200 shrink-0 ${
+                formatTool === 'typewriter' ||
+                formatTool === 'signature' ||
+                formatTool === 'stamp' ||
+                formatTool === 'rect' ||
+                formatTool === 'oval' ||
+                formatTool === 'textbox'
+                  ? 'px-1 mr-1'
+                  : ''
+              }`}
+            >
+              <div className="flex items-center gap-1 h-[66px] p-0 m-0">
+                <div
+                  className={`${
+                    formatTool === 'signature' || formatTool === 'stamp'
+                      ? 'flex items-center gap-1 h-[66px] p-0 m-0'
+                      : `flex flex-col gap-0.5 h-[66px] p-0 m-0 ${
+                          formatTool === 'typewriter' ? 'min-w-[98px]' : 'justify-center min-w-[54px]'
+                        }`
+                  }`}
+                >
+                  {formatTool === 'typewriter' ? (
+                    <>
+                      {/* 1. Top: Typewriter */}
+                      <button
+                        type="button"
+                        title={
+                          activeFormatToolMeta?.title ||
+                          'Typewriter — Click to activate, double-click to lock sticky mode'
+                        }
+                        onClick={(e) => onSelectTool('typewriter', e.detail >= 2, { keepCurrentTab: true })}
+                        onDoubleClick={() => onLockTool('typewriter', { keepCurrentTab: true })}
+                        className={`relative flex-1 min-h-0 w-full flex items-center justify-between gap-1 px-1.5 rounded border text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                          lockedTool === 'typewriter'
+                            ? 'bg-blue-50 text-blue-700 border-amber-400'
+                            : activeTool === 'typewriter'
+                            ? 'bg-blue-50 text-blue-700 border-blue-300'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1 min-w-0">
+                          <Keyboard className="w-3 h-3 shrink-0" />
+                          <span>Typewriter</span>
+                        </span>
+                        {lockedTool === 'typewriter' ? (
+                          <Lock className="w-2.5 h-2.5 text-amber-600 shrink-0" />
+                        ) : (
+                          <span className="w-2.5 shrink-0" />
+                        )}
+                      </button>
+
+                      {/* 2. Middle: Saved Text / Add Text */}
+                      <button
+                        type="button"
+                        data-saved-text-trigger="true"
+                        title={
+                          savedTextCount === 0
+                            ? 'Add Text — open Saved Text menu to add reusable text, dates, or addresses'
+                            : 'Open Saved Text presets dropdown (draggable widget)'
+                        }
+                        onClick={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          onToggleSavedTextWidget({
+                            left: Math.max(8, Math.min(rect.left, window.innerWidth - 328)),
+                            top: rect.bottom + 4,
+                          });
+                        }}
+                        className={`flex-1 min-h-0 w-full flex items-center justify-between gap-1 px-1.5 rounded border text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                          savedTextWidgetOpen
+                            ? 'bg-blue-600 text-white border-blue-600'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1 min-w-0">
+                          <FileText className="w-3 h-3 shrink-0" />
+                          <span>{savedTextFullLabel}</span>
+                        </span>
+                        <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                      </button>
+                    </>
+                  ) : formatTool === 'signature' ? (
+                    <>
+                      {renderSplitTypewriterButton(true)}
+                      {renderSignaturesDropdown()}
+                    </>
+                  ) : formatTool === 'stamp' ? (
+                    <>
+                      {renderSplitTypewriterButton(true)}
+                      {renderStampsDropdown()}
+                    </>
+                  ) : (
+                    /* Top: Active Tool Button (zero internal padding/margin overhead) */
+                    <button
+                      type="button"
+                      disabled={!formatTool || !activeFormatToolMeta}
+                      title={activeFormatToolMeta?.title || 'No creation tool or annotation active'}
+                      onClick={(e) => {
+                        if (formatTool) onSelectTool(formatTool, e.detail >= 2, { keepCurrentTab: true });
+                      }}
+                      onDoubleClick={() => {
+                        if (formatTool) onLockTool(formatTool, { keepCurrentTab: true });
+                      }}
+                      className={`relative flex items-center justify-center h-[42px] p-0 m-0 rounded text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                        !formatTool || !activeFormatToolMeta
+                          ? 'opacity-40 cursor-not-allowed text-slate-400 bg-slate-50'
+                          : lockedTool === formatTool
+                          ? 'bg-blue-50 text-blue-700 ring-1 ring-amber-400'
+                          : activeTool === formatTool
+                          ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {lockedTool && lockedTool === formatTool && (
+                        <Lock className="w-2.5 h-2.5 text-amber-600 absolute top-0.5 right-0.5" />
+                      )}
+                      <span className="flex flex-col items-center leading-none gap-0.5 p-0 m-0">
+                        <span>{activeFormatToolMeta ? activeFormatToolMeta.icon : <Square className="w-4 h-4" />}</span>
+                        <span className="text-[10px] tracking-tight leading-none">
+                          {activeFormatToolMeta ? activeFormatToolMeta.label : 'No Tool'}
+                        </span>
+                      </span>
+                    </button>
+                  )}
+
+                  {/* Bottom or Side: Snap / Snapping Dropdown Button */}
+                  <div
+                    ref={snapWrapRef}
+                    className={`relative ${
+                      formatTool === 'typewriter'
+                        ? 'flex-1 min-h-0 flex'
+                        : formatTool === 'signature' || formatTool === 'stamp'
+                        ? 'h-[64px] flex'
+                        : ''
+                    }`}
+                  >
+                  <button
+                    type="button"
+                    disabled={!showSnapSettingsGroup}
+                    onClick={(e) => {
+                      if (!showSnapSettingsGroup) return;
+                      if (!snapDropOpen) {
+                        setSnapDropPos(computeFixedPos(e.currentTarget, 240));
+                      }
+                      setSnapDropOpen((v) => !v);
+                    }}
+                    title="Tool Snapping Options (stays open when clicking PDF)"
+                    className={`${
+                      formatTool === 'typewriter'
+                        ? 'w-full h-full flex items-center justify-between gap-1 px-1.5 rounded border text-[10px] font-semibold transition-colors whitespace-nowrap'
+                        : formatTool === 'signature' || formatTool === 'stamp'
+                        ? 'w-[50px] h-[64px] flex flex-col items-center justify-center gap-1 px-1 rounded-md border text-[11px] font-medium leading-none transition-colors whitespace-nowrap'
+                        : 'w-full flex items-center justify-center gap-1 h-[22px] px-1 rounded border text-[10px] font-semibold transition-colors whitespace-nowrap'
+                    } ${
+                      !showSnapSettingsGroup
+                        ? 'opacity-40 cursor-not-allowed bg-slate-50 border-slate-200 text-slate-400'
+                        : snapDropOpen
+                        ? 'bg-cyan-100 border-cyan-500 text-cyan-900'
+                        : globalSnapEnabled
+                        ? 'bg-cyan-50/70 border-cyan-300 text-cyan-800 hover:bg-cyan-100/70'
+                        : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-100'
+                    }`}
+                  >
+                    {formatTool === 'typewriter' ? (
+                      <>
+                        <span className="flex items-center gap-1 min-w-0">
+                          <Magnet className="w-3 h-3 shrink-0" />
+                          <span>Snapping</span>
+                        </span>
+                        <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                      </>
+                    ) : formatTool === 'signature' || formatTool === 'stamp' ? (
+                      <>
+                        <Magnet className="w-4 h-4 shrink-0" />
+                        <span className="flex items-center gap-0.5 text-[10px]">
+                          <span>Snap</span>
+                          <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Magnet className="w-3 h-3 shrink-0" />
+                        <span>Snap</span>
+                        <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                      </>
+                    )}
+                  </button>
+
+                  <OverlayPortal id="ribbon-snap-menu" open={snapDropOpen && showSnapSettingsGroup}>
+                    {({ zIndex, bringToFront }) => (
+                      <div
+                        ref={snapMenuRef}
+                        data-overlay-floating="true"
+                        onPointerDownCapture={bringToFront}
+                        style={{ top: snapDropPos.top, left: snapDropPos.left, zIndex }}
+                        className="fixed w-64 bg-white border border-slate-200 rounded-md shadow-2xl p-2.5 space-y-2 text-left whitespace-normal"
+                      >
+                      <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
+                        <span className="text-[11px] font-semibold text-slate-800 capitalize">
+                          {formatToolOrTypeLabel(snapToolKey)} Snapping
+                        </span>
+                        <button
+                          type="button"
+                          onClick={onToggleGlobalSnap}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                            globalSnapEnabled
+                              ? 'bg-cyan-100 border-cyan-400 text-cyan-900'
+                              : 'bg-slate-100 border-slate-300 text-slate-500'
+                          }`}
+                        >
+                          {globalSnapEnabled ? 'Master: On' : 'Master: Off'}
+                        </button>
+                      </div>
+
+                      <div className="space-y-1">
+                        {snapToolKey === 'typewriter' ||
+                        snapToolKey === 'signature' ||
+                        snapToolKey === 'stamp' ? (
+                          (() => {
+                            const isStampSnapKey = snapToolKey === 'stamp';
+                            const rawHorzOn = isStampSnapKey
+                              ? rawSnapSettings.snapHorizontalLines !== false
+                              : Boolean(rawSnapSettings.snapHorizontalLines);
+                            const rawCellCenterOn = rawSnapSettings.snapCellCenter !== false;
+                            const showHorzWritingTip = Boolean(rawSnapSettings.snapBaseline && rawHorzOn);
+
+                            const cellCenterRow = (
+                              <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                <span className="text-slate-700">Cell Center</span>
+                                <input
+                                  type="checkbox"
+                                  checked={effectiveSnap.snapCellCenter}
+                                  onChange={() =>
+                                    onUpdateToolSnap(snapToolKey, {
+                                      snapCellCenter: !rawCellCenterOn,
+                                    })
+                                  }
+                                  className="w-3.5 h-3.5 accent-cyan-600"
+                                />
+                              </label>
+                            );
+
+                            const writingLineBlock = (
+                              <>
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">Writing Line</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.snapBaseline}
+                                    onChange={() => {
+                                      const nextBaseline = !rawSnapSettings.snapBaseline;
+                                      onUpdateToolSnap(snapToolKey, {
+                                        snapBaseline: nextBaseline,
+                                        ...(!nextBaseline ? { smartAlignEnabled: false } : {}),
+                                      });
+                                    }}
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                <label
+                                  className={`ml-3 pl-2.5 border-l-2 border-slate-200 flex items-center justify-between px-1.5 py-1 rounded text-xs ${
+                                    rawSnapSettings.snapBaseline
+                                      ? 'hover:bg-slate-50 cursor-pointer text-slate-700'
+                                      : 'opacity-45 cursor-not-allowed text-slate-400'
+                                  }`}
+                                  title={
+                                    rawSnapSettings.snapBaseline
+                                      ? 'Automatically align to left, center, or right of writing lines'
+                                      : 'Enable Writing Line above to toggle Smart Alignment'
+                                  }
+                                >
+                                  <span>Smart Alignment</span>
+                                  <input
+                                    type="checkbox"
+                                    disabled={!rawSnapSettings.snapBaseline}
+                                    checked={effectiveSnap.smartAlign}
+                                    onChange={() => {
+                                      if (!rawSnapSettings.snapBaseline) return;
+                                      onUpdateToolSnap(snapToolKey, {
+                                        smartAlignEnabled: !(rawSnapSettings.smartAlignEnabled !== false),
+                                      });
+                                    }}
+                                    className="w-3.5 h-3.5 accent-cyan-600 disabled:opacity-50"
+                                  />
+                                </label>
+                              </>
+                            );
+
+                            return (
+                              <>
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">Below Text</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.snapBelowText}
+                                    onChange={() =>
+                                      onUpdateToolSnap(snapToolKey, {
+                                        snapBelowText: !rawSnapSettings.snapBelowText,
+                                      })
+                                    }
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">Top of Text</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.snapTopOfText}
+                                    onChange={() =>
+                                      onUpdateToolSnap(snapToolKey, {
+                                        snapTopOfText: !rawSnapSettings.snapTopOfText,
+                                      })
+                                    }
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">Vertical Line Snap</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.lineSnap}
+                                    onChange={() =>
+                                      onUpdateToolSnap(snapToolKey, {
+                                        lineSnapEnabled: !rawSnapSettings.lineSnapEnabled,
+                                      })
+                                    }
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">Horizontal Line Snap</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.snapHorizontalLines}
+                                    onChange={() =>
+                                      onUpdateToolSnap(snapToolKey, {
+                                        snapHorizontalLines: !rawHorzOn,
+                                      })
+                                    }
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                {showHorzWritingTip && (
+                                  <div className="text-[10px] text-amber-700 px-1.5 leading-tight">
+                                    Tip: Best off while Writing Line is on
+                                  </div>
+                                )}
+                                {isStampSnapKey ? (
+                                  <>
+                                    {writingLineBlock}
+                                    <div className="pt-1 border-t border-slate-100 space-y-1">
+                                      {cellCenterRow}
+                                    </div>
+                                  </>
+                                ) : (
+                                  <>
+                                    {cellCenterRow}
+                                    <div className="pt-1 border-t border-slate-100 space-y-1">
+                                      {writingLineBlock}
+                                    </div>
+                                  </>
+                                )}
+                              </>
+                            );
+                          })()
+                        ) : (
+                          <>
+                            {canUseWritingLine && (
+                              <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                <span className="text-slate-700">Writing Line</span>
+                                <input
+                                  type="checkbox"
+                                  checked={effectiveSnap.snapBaseline}
+                                  onChange={() =>
+                                    onUpdateToolSnap(snapToolKey, {
+                                      snapBaseline: !rawSnapSettings.snapBaseline,
+                                    })
+                                  }
+                                  className="w-3.5 h-3.5 accent-cyan-600"
+                                />
+                              </label>
+                            )}
+                            <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                              <span className="text-slate-700">Below Text</span>
+                              <input
+                                type="checkbox"
+                                checked={effectiveSnap.snapBelowText}
+                                onChange={() =>
+                                  onUpdateToolSnap(snapToolKey, {
+                                    snapBelowText: !rawSnapSettings.snapBelowText,
+                                  })
+                                }
+                                className="w-3.5 h-3.5 accent-cyan-600"
+                              />
+                            </label>
+                            <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                              <span className="text-slate-700">Top of Text</span>
+                              <input
+                                type="checkbox"
+                                checked={effectiveSnap.snapTopOfText}
+                                onChange={() =>
+                                  onUpdateToolSnap(snapToolKey, {
+                                    snapTopOfText: !rawSnapSettings.snapTopOfText,
+                                  })
+                                }
+                                className="w-3.5 h-3.5 accent-cyan-600"
+                              />
+                            </label>
+                            <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                              <span className="text-slate-700">Line Snap</span>
+                              <input
+                                type="checkbox"
+                                checked={effectiveSnap.lineSnap}
+                                onChange={() =>
+                                  onUpdateToolSnap(snapToolKey, {
+                                    lineSnapEnabled: !rawSnapSettings.lineSnapEnabled,
+                                  })
+                                }
+                                className="w-3.5 h-3.5 accent-cyan-600"
+                              />
+                            </label>
+                            <label
+                              className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs"
+                              title="The estimated center of lines made from typing underscores. Center calculation is an approximation."
+                            >
+                              <span className="text-slate-700">Underscore Lines</span>
+                              <input
+                                type="checkbox"
+                                checked={effectiveSnap.snapUnderscoreLines}
+                                onChange={() =>
+                                  onUpdateToolSnap(snapToolKey, {
+                                    snapUnderscoreLines: rawSnapSettings.snapUnderscoreLines === false,
+                                  })
+                                }
+                                className="w-3.5 h-3.5 accent-cyan-600"
+                              />
+                            </label>
+
+                            {supportsAngleSnap && (
+                              <div className="pt-1 border-t border-slate-100 space-y-1.5">
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">
+                                    Angle Snap {shiftPressed ? '(Shift)' : ''}
+                                  </span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.angleSnap}
+                                    onChange={() =>
+                                      onUpdateToolSnap(snapToolKey, {
+                                        angleSnapEnabled: !rawSnapSettings.angleSnapEnabled,
+                                      })
+                                    }
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                <div className="flex items-center gap-1 px-1.5">
+                                  <span className="text-[11px] text-slate-500 mr-auto">Step:</span>
+                                  {([45, 22.5] as const).map((step) => (
+                                    <button
+                                      key={step}
+                                      type="button"
+                                      onClick={() => onUpdateToolSnap(snapToolKey, { angleStep: step })}
+                                      className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
+                                        effectiveSnap.angleStep === step
+                                          ? 'bg-cyan-50 border-cyan-500 text-cyan-800 font-semibold'
+                                          : 'bg-white border-slate-200 text-slate-600'
+                                      }`}
+                                    >
+                                      {step}°
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {(snapToolKey === 'oval' ||
+                              snapToolKey === 'rect' ||
+                              snapToolKey === 'textbox') && (
+                              <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs border-t border-slate-100 pt-1.5">
+                                <span className="text-slate-700">
+                                  {snapToolKey === 'oval' ? 'Circle' : 'Square'}
+                                </span>
+                                <input
+                                  type="checkbox"
+                                  checked={effectiveSnap.circleSnap}
+                                  onChange={() =>
+                                    onUpdateToolSnap(snapToolKey, {
+                                      circleSnapEnabled: !rawSnapSettings.circleSnapEnabled,
+                                    })
+                                  }
+                                  className="w-3.5 h-3.5 accent-cyan-600"
+                                />
+                              </label>
+                            )}
+                          </>
+                        )}
+                      </div>
+
+                      <div className="pt-1.5 border-t border-slate-100 space-y-1">
+                        <div className="text-[10px] text-slate-400 leading-tight">
+                          {snapToolKey === 'typewriter' || snapToolKey === 'signature'
+                            ? 'Ctrl: Main · Shift: Smart Align · Both: All'
+                            : snapToolKey === 'stamp'
+                            ? 'Ctrl: Main · Shift: Cell Center · Both: All'
+                            : snapToolKey === 'oval' ||
+                              snapToolKey === 'rect' ||
+                              snapToolKey === 'textbox'
+                            ? 'Ctrl: Snaps · Shift: 1:1'
+                            : ctrlPressed
+                            ? 'Ctrl inverted'
+                            : 'Hold Ctrl to invert'}
+                        </div>
+                        <div className="flex items-center justify-end gap-2">
+                          {(snapToolKey === 'typewriter' ||
+                            snapToolKey === 'signature') && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onOpenAdjustSnapModal(
+                                  snapToolKey === 'signature'
+                                    ? 'signature'
+                                    : 'typewriter'
+                                );
+                                setSnapDropOpen(false);
+                              }}
+                              className="text-[11px] font-medium text-cyan-700 hover:underline"
+                            >
+                              Adjust Snap...
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onOpenSnapSettings();
+                              setSnapDropOpen(false);
+                            }}
+                            className="text-[11px] font-medium text-blue-600 hover:underline"
+                          >
+                            Proximity...
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                    )}
+                  </OverlayPortal>
+                </div>
+                </div>
+                {(formatTool === 'typewriter' ||
+                  formatTool === 'signature') && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenAdjustSnapModal(
+                        formatTool === 'signature'
+                          ? 'signature'
+                          : 'typewriter'
+                      )
+                    }
+                    title="Adjust global snap offsets for Text Underscores and Vector Lines"
+                    className="h-[64px] w-[54px] flex flex-col items-center justify-center gap-1 px-1 rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-cyan-50 hover:border-cyan-300 hover:text-cyan-900 text-[10px] font-semibold leading-tight transition-colors text-center shrink-0"
+                  >
+                    <SlidersHorizontal className="w-4 h-4 shrink-0" />
+                    <span className="leading-[1.1]">Adjust Snap</span>
+                  </button>
+                )}
+                {(formatTool === 'rect' || formatTool === 'oval' || formatTool === 'textbox') && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateToolSnap(formatTool, {
+                        circleSnapEnabled: !rawSnapSettings.circleSnapEnabled,
+                      })
+                    }
+                    title={
+                      formatTool === 'oval'
+                        ? 'Perfect Circle (1:1 aspect ratio) — synced with Circle in Snap menu'
+                        : 'Perfect Square (1:1 aspect ratio) — synced with Square in Snap menu'
+                    }
+                    className={`h-[64px] w-[54px] flex flex-col items-center justify-center gap-1 px-1 rounded-md border text-[10px] font-semibold leading-tight transition-colors text-center shrink-0 ${
+                      effectiveSnap.circleSnap
+                        ? 'bg-cyan-100 border-cyan-500 text-cyan-900 shadow-2xs'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {formatTool === 'oval' ? (
+                      <Circle className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <Square className="w-4 h-4 shrink-0" />
+                    )}
+                    <span className="leading-[1.1]">
+                      {formatTool === 'oval' ? 'Perfect Circle' : 'Perfect Square'}
+                    </span>
+                  </button>
+                )}
+              </div>
+              <div className="text-[10px] font-medium text-slate-400 text-center tracking-wide pt-0.5 select-none">
+                Tool
+              </div>
+            </div>
+
+            {/* 2. BORDER & FILL SECTION — Dense 2-High Tool-Specific Presets + Color Palette Modal Trigger */}
+            {formatTool !== 'signature' && (
+              <RibbonGroup label="Border & Fill" compact>
+                <div
+                  className={`flex items-center gap-1 ${
+                    colorPresetsDisabled ? 'opacity-40 pointer-events-none grayscale' : ''
+                  }`}
+                >
+                  <div className="grid grid-rows-2 grid-flow-col gap-1 h-[62px] content-center">
+                    {presets.map((preset) => {
+                      const isActive = activePresetId === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          disabled={colorPresetsDisabled}
+                          onClick={() => onSelectPreset(preset.id)}
+                          title={`${preset.name}${
+                            preset.isLocked
+                              ? ' (Locked Default Typewriter)'
+                              : preset.saveMoreOptions
+                              ? ' (Includes saved tool options)'
+                              : ''
+                          }`}
+                          className={`relative w-[30px] h-[29px] p-0 rounded border flex items-center justify-center transition-all shrink-0 ${
+                            isActive && !colorPresetsDisabled
+                              ? 'ring-2 ring-blue-600 border-blue-500 bg-blue-50/40'
+                              : 'border-slate-300 bg-white hover:border-slate-400 hover:bg-slate-50'
+                          }`}
+                        >
+                          <PresetShapePreview preset={preset} tool={formatTool} />
+                          {preset.isLocked && (
+                            <span
+                              title="Locked Preset 1"
+                              className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-amber-500 text-white flex items-center justify-center shadow-xs"
+                            >
+                              <Lock className="w-2 h-2" />
+                            </span>
+                          )}
+                          {!preset.isLocked && preset.saveMoreOptions && (
+                            <span
+                              title="Custom tool settings attached to this preset"
+                              className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-xs"
+                            >
+                              <SlidersHorizontal className="w-2 h-2" />
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Color Wheel / Palette Icon Button -> Opens Color & Preset Studio Modal */}
+                  <button
+                    type="button"
+                    disabled={colorPresetsDisabled}
+                    onClick={onOpenPresetModal}
+                    title="Border & Fill Color Studio / Opacity / Manage Presets"
+                    className="flex flex-col items-center justify-center gap-0.5 w-[32px] h-[62px] rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700 text-slate-700 transition-colors shrink-0"
+                  >
+                    <Palette className="w-4 h-4" />
+                    <span className="text-[9px] font-medium leading-none">Colors</span>
+                  </button>
+                </div>
+              </RibbonGroup>
+            )}
+
+            {/* 3. LINE STYLE SECTION — Line Thickness (top) + Line Style (bottom) */}
+            {formatTool !== 'signature' && (!ctx.hasContext || ctx.showLineWidth || ctx.showLineStyle) && (
+              <RibbonGroup label="Line Style">
+                <div
+                  className={`flex items-center gap-1.5 ${
+                    formatDisabled ? 'opacity-40 pointer-events-none' : ''
+                  }`}
+                >
+                  <div className="flex flex-col justify-center gap-1 w-[98px]">
+                    {/* Line Thickness / Width selector */}
+                    {(!ctx.hasContext || ctx.showLineWidth) && (
+                      <div ref={lineWidthRef} className="relative w-full">
+                        <button
+                          type="button"
+                          disabled={formatDisabled || !ctx.showLineWidth}
+                          onClick={(e) => {
+                            setLineWidthPos(computeFixedPos(e.currentTarget, 150));
+                            setLineWidthOpen((v) => !v);
+                          }}
+                          title="Line Thickness / Border Width"
+                          className="flex items-center justify-between gap-2 w-full h-[24px] px-2 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] text-slate-800 disabled:opacity-40"
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className="w-5 bg-slate-800 rounded-full shrink-0"
+                              style={{
+                                height: `${Math.max(1, Math.min(5, effectiveStyle.strokeWidth || 2))}px`,
+                              }}
+                            />
+                            <span className="font-mono tabular-nums">
+                              {effectiveStyle.strokeWidth || 2}pt
+                            </span>
+                          </span>
+                          <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+                        </button>
+
+                        <OverlayPortal id="ribbon-line-width-menu" open={lineWidthOpen}>
+                          {({ zIndex, bringToFront }) => (
+                            <div
+                              ref={lineWidthMenuRef}
+                              data-ribbon-popover="true"
+                              onMouseDownCapture={handleToolbarMouseDownCapture}
+                              onPointerDownCapture={bringToFront}
+                              style={{ top: lineWidthPos.top, left: lineWidthPos.left, zIndex }}
+                              className="fixed w-36 bg-white border border-slate-200 rounded-md shadow-xl py-1"
+                            >
+                            {LINE_THICKNESS_OPTIONS.map((w) => (
+                              <button
+                                key={w}
+                                type="button"
+                                onClick={() => {
+                                  onUpdateStyle({ strokeWidth: w });
+                                  setLineWidthOpen(false);
+                                }}
+                                className={`w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs hover:bg-blue-50 hover:text-blue-700 ${
+                                  effectiveStyle.strokeWidth === w
+                                    ? 'bg-blue-50 text-blue-700 font-semibold'
+                                    : 'text-slate-700'
+                                }`}
+                              >
+                                <span
+                                  className="flex-1 bg-current rounded-full"
+                                  style={{ height: `${Math.max(1, Math.min(6, w))}px` }}
+                                />
+                                <span className="font-mono tabular-nums text-[11px] w-10 text-right">
+                                  {w} pt
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                          )}
+                        </OverlayPortal>
+                      </div>
+                    )}
+
+                    {/* Line Style selector (Solid, Dashed, Dotted) */}
+                    {(!ctx.hasContext || ctx.showLineStyle) && (
+                      <div ref={lineStyleRef} className="relative w-full">
+                        <button
+                          type="button"
+                          disabled={formatDisabled || !ctx.showLineStyle}
+                          onClick={(e) => {
+                            setLineStylePos(computeFixedPos(e.currentTarget, 150));
+                            setLineStyleOpen((v) => !v);
+                          }}
+                          title="Line Style (Solid, Dashed, Dotted)"
+                          className="flex items-center justify-between gap-1.5 w-full h-[24px] px-2 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] text-slate-800 disabled:opacity-40"
+                        >
+                          <svg width="32" height="8" viewBox="0 0 32 8" className="shrink-0">
+                            <line
+                              x1="0"
+                              y1="4"
+                              x2="32"
+                              y2="4"
+                              stroke="currentColor"
+                              strokeWidth="2"
+                              strokeDasharray={getStrokeDashArray(effectiveStyle.lineStyle, 2)}
+                            />
+                          </svg>
+                          <span className="capitalize truncate text-[10px]">
+                            {effectiveStyle.lineStyle || 'solid'}
+                          </span>
+                          <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+                        </button>
+
+                        <OverlayPortal id="ribbon-line-style-menu" open={lineStyleOpen}>
+                          {({ zIndex, bringToFront }) => (
+                            <div
+                              ref={lineStyleMenuRef}
+                              data-ribbon-popover="true"
+                              onMouseDownCapture={handleToolbarMouseDownCapture}
+                              onPointerDownCapture={bringToFront}
+                              style={{ top: lineStylePos.top, left: lineStylePos.left, zIndex }}
+                              className="fixed w-40 bg-white border border-slate-200 rounded-md shadow-xl py-1"
+                            >
+                            {LINE_STYLE_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() => {
+                                  onUpdateStyle({ lineStyle: opt.value });
+                                  setLineStyleOpen(false);
+                                }}
+                                className={`w-full px-2.5 py-1.5 flex items-center gap-2.5 text-xs hover:bg-blue-50 hover:text-blue-700 ${
+                                  (effectiveStyle.lineStyle || 'solid') === opt.value
+                                    ? 'bg-blue-50 text-blue-700 font-semibold'
+                                    : 'text-slate-700'
+                                }`}
+                              >
+                                <svg width="42" height="8" viewBox="0 0 42 8" className="shrink-0">
+                                  <line
+                                    x1="0"
+                                    y1="4"
+                                    x2="42"
+                                    y2="4"
+                                    stroke="currentColor"
+                                    strokeWidth="2"
+                                    strokeDasharray={getStrokeDashArray(opt.value, 2)}
+                                  />
+                                </svg>
+                                <span>{opt.label}</span>
+                              </button>
+                            ))}
+                          </div>
+                          )}
+                        </OverlayPortal>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </RibbonGroup>
+            )}
+
+            {/* 4. LINE & ARROW CAPS SECTION (line, arrow, measure) */}
+            {ctx.showLineCaps && (() => {
+              const isCapRibbonLinked =
+                primaryCapAction === 'type-only'
+                  ? allCapTypeLinked
+                  : primaryCapAction === 'align-only'
+                  ? allCapAlignLinked
+                  : allCapTypeLinked && allCapAlignLinked;
+              const isCapPartiallyLinked =
+                primaryCapAction === 'type-only'
+                  ? !allCapTypeLinked && someCapTypeLinked
+                  : primaryCapAction === 'align-only'
+                  ? !allCapAlignLinked && someCapAlignLinked
+                  : !isCapRibbonLinked && (someCapTypeLinked || someCapAlignLinked);
+
+              const handleToggleRibbonLink = () => {
+                if (capScopeTools.length === 0) return;
+                if (primaryCapAction === 'type-only') {
+                  onUpdateToolCapLinkSettings(capScopeTools, { linkCapType: !allCapTypeLinked });
+                } else if (primaryCapAction === 'align-only') {
+                  onUpdateToolCapLinkSettings(capScopeTools, { linkCapAlign: !allCapAlignLinked });
+                } else {
+                  const next = !(allCapTypeLinked && allCapAlignLinked);
+                  onUpdateToolCapLinkSettings(capScopeTools, {
+                    linked: next,
+                    linkCapType: next,
+                    linkCapAlign: next,
+                  });
+                }
+              };
+
+              const capScopeLabel =
+                capScopeTools.length === 1
+                  ? formatToolOrTypeLabel(capScopeTools[0])
+                  : capScopeTools.length > 1
+                  ? 'selected tools'
+                  : 'line';
+
+              const linkTooltip =
+                primaryCapAction === 'type-only'
+                  ? `Cap Symbol Link (${capScopeLabel}): ${
+                      allCapTypeLinked ? 'Linked' : someCapTypeLinked ? 'Mixed' : 'Decoupled'
+                    } (click to toggle)`
+                  : primaryCapAction === 'align-only'
+                  ? `Edge/Center Link (${capScopeLabel}): ${
+                      allCapAlignLinked ? 'Linked' : someCapAlignLinked ? 'Mixed' : 'Decoupled'
+                    } (click to toggle)`
+                  : isCapRibbonLinked
+                  ? `Start & End Caps Linked for ${capScopeLabel} (click to decouple both)`
+                  : isCapPartiallyLinked
+                  ? isMixedCapTools
+                    ? 'Mixed link state across selected line tools (click to link all)'
+                    : `${allCapTypeLinked ? 'Cap Symbol' : 'Edge/Center'} Linked Only (click to link both)`
+                  : `Start & End Caps Decoupled for ${capScopeLabel} (click to link both)`;
+
+              const uniqueStartCaps =
+                selectedCapAnnotations.length > 0
+                  ? Array.from(new Set(selectedCapAnnotations.map(getEffectiveAnnotStartCap)))
+                  : [effectiveStyle.lineStartCap || 'none'];
+              const uniqueEndCaps =
+                selectedCapAnnotations.length > 0
+                  ? Array.from(new Set(selectedCapAnnotations.map(getEffectiveAnnotEndCap)))
+                  : [effectiveStyle.lineEndCap || 'none'];
+              const isMixedStartCap = uniqueStartCaps.length > 1;
+              const isMixedEndCap = uniqueEndCaps.length > 1;
+              const displayStartCap: LineCapStyle = uniqueStartCaps[0] || 'none';
+              const displayEndCap: LineCapStyle = uniqueEndCaps[0] || 'none';
+
+              return (
+                <RibbonGroup label="Line Caps">
+                  <div className="relative flex items-center gap-0.5">
+                    <div className="flex flex-col justify-center gap-1">
+                      {/* Start Cap Picker */}
+                      <div ref={startCapRef} className="relative flex items-center gap-1">
+                        <span className="text-[10px] font-medium text-slate-500 w-7">Start</span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            setStartCapPos(computeFixedPos(e.currentTarget, 264));
+                            setStartCapOpen((v) => !v);
+                          }}
+                          title="Start Line Cap"
+                          className="flex items-center justify-between gap-1.5 w-[96px] h-[24px] px-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800"
+                        >
+                          <LineCapPreviewSvg cap={displayStartCap} side="start" />
+                          <span className="text-[11px] truncate">
+                            {isMixedStartCap
+                              ? 'Mixed'
+                              : LINE_CAP_OPTIONS.find((o) => o.value === displayStartCap)?.label ||
+                                'None'}
+                          </span>
+                          <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+                        </button>
+
+                        {startCapOpen && (() => {
+                          const capListTool = capScopeTools[0] || formatTool || 'line';
+                          const capListCfg = getLineCapListConfigForTool(toolLineCapLists, capListTool);
+                          const visibleCapOptions = capListCfg.order
+                            .filter((cap) => capListCfg.visible[cap] !== false)
+                            .map((cap) => LINE_CAP_OPTIONS.find((o) => o.value === cap))
+                            .filter((o): o is (typeof LINE_CAP_OPTIONS)[number] => Boolean(o));
+
+                          return (
+                            <OverlayPortal id="ribbon-start-cap-menu" open={startCapOpen}>
+                              {({ zIndex, bringToFront }) => (
+                                <div
+                                  ref={startCapMenuRef}
+                                  onPointerDownCapture={bringToFront}
+                                  style={{ top: startCapPos.top, left: startCapPos.left, zIndex }}
+                                  className="fixed w-64 bg-white border border-slate-200 rounded-md shadow-xl pt-1 max-h-72 overflow-y-auto"
+                                >
+                              {visibleCapOptions.map((opt) => {
+                                const matchingAnnots =
+                                  selectedAnnotations.length > 0
+                                    ? selectedCapAnnotations.filter(
+                                        (a) => getEffectiveAnnotStartCap(a) === opt.value
+                                      )
+                                    : [];
+                                const isSelected =
+                                  selectedAnnotations.length > 0
+                                    ? matchingAnnots.length > 0
+                                    : (effectiveStyle.lineStartCap || 'none') === opt.value;
+                                const prefAlign =
+                                  selectedAnnotations.length > 0
+                                    ? matchingAnnots.length > 0
+                                      ? resolveCapAlign(
+                                          opt.value,
+                                          matchingAnnots[0].style.lineStartCapAlign
+                                        )
+                                      : symbolAlignments[opt.value] ||
+                                        getDefaultCapAlign(opt.value) ||
+                                        'center'
+                                    : isSelected
+                                    ? resolveCapAlign(opt.value, effectiveStyle.lineStartCapAlign)
+                                    : symbolAlignments[opt.value] ||
+                                      getDefaultCapAlign(opt.value) ||
+                                      'center';
+                                return (
+                                  <div
+                                    key={opt.value}
+                                    className={`w-full px-2 py-1 flex items-center justify-between gap-1.5 text-xs hover:bg-blue-50 ${
+                                      isSelected
+                                        ? 'bg-blue-50 text-blue-700 font-semibold'
+                                        : 'text-slate-700'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const nextAlign =
+                                          opt.value === 'none'
+                                            ? undefined
+                                            : symbolAlignments[opt.value] ||
+                                              getDefaultCapAlign(opt.value) ||
+                                              'center';
+                                        onUpdateStyle({
+                                          lineStartCap: opt.value,
+                                          lineStartCapAlign: nextAlign,
+                                        });
+                                        setStartCapOpen(false);
+                                      }}
+                                      className="flex items-center gap-2 flex-1 min-w-0 text-left py-0.5"
+                                    >
+                                      <LineCapPreviewSvg cap={opt.value} side="start" />
+                                      <span className="truncate">{opt.label}</span>
+                                    </button>
+                                    {opt.value !== 'none' && (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          const nextAlign: LineCapAlign =
+                                            prefAlign === 'center' ? 'edge' : 'center';
+                                          onUpdateCapAlignmentForCap('start', opt.value, nextAlign);
+                                        }}
+                                        title={`Anchor for ${opt.label}: ${
+                                          prefAlign === 'center' ? 'Center' : 'Edge'
+                                        } (click to toggle)`}
+                                        className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors shrink-0 ${
+                                          prefAlign === 'edge'
+                                            ? 'bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100'
+                                            : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                                        }`}
+                                      >
+                                        <CapAlignIcon align={prefAlign} />
+                                        <span>{prefAlign === 'center' ? 'Center' : 'Edge'}</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                              <div className="sticky bottom-0 border-t border-slate-200 bg-slate-50 px-2 py-1 mt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setStartCapOpen(false);
+                                    onOpenCapListModal(capListTool);
+                                  }}
+                                  className="w-full flex items-center justify-center gap-1.5 px-2 py-1 rounded text-xs font-medium text-slate-700 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+                                >
+                                  <SlidersHorizontal className="w-3 h-3" />
+                                  <span>Edit list</span>
+                                </button>
+                              </div>
+                            </div>
+                              )}
+                            </OverlayPortal>
+                          );
+                        })()}
+                      </div>
+
+                      {/* End Cap Picker */}
+                      <div ref={endCapRef} className="relative flex items-center gap-1">
+                        <span className="text-[10px] font-medium text-slate-500 w-7">End</span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            setEndCapPos(computeFixedPos(e.currentTarget, 264));
+                            setEndCapOpen((v) => !v);
+                          }}
+                          title="End Line Cap"
+                          className="flex items-center justify-between gap-1.5 w-[96px] h-[24px] px-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800"
+                        >
+                          <LineCapPreviewSvg cap={displayEndCap} side="end" />
+                          <span className="text-[11px] truncate">
+                            {isMixedEndCap
+                              ? 'Mixed'
+                              : LINE_CAP_OPTIONS.find((o) => o.value === displayEndCap)?.label ||
+                                'None'}
+                          </span>
+                          <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+                        </button>
+
+                        {endCapOpen && (() => {
+                          const capListTool = capScopeTools[0] || formatTool || 'line';
+                          const capListCfg = getLineCapListConfigForTool(toolLineCapLists, capListTool);
+                          const visibleCapOptions = capListCfg.order
+                            .filter((cap) => capListCfg.visible[cap] !== false)
+                            .map((cap) => LINE_CAP_OPTIONS.find((o) => o.value === cap))
+                            .filter((o): o is (typeof LINE_CAP_OPTIONS)[number] => Boolean(o));
+
+                          return (
+                            <OverlayPortal id="ribbon-end-cap-menu" open={endCapOpen}>
+                              {({ zIndex, bringToFront }) => (
+                                <div
+                                  ref={endCapMenuRef}
+                                  onPointerDownCapture={bringToFront}
+                                  style={{ top: endCapPos.top, left: endCapPos.left, zIndex }}
+                                  className="fixed w-64 bg-white border border-slate-200 rounded-md shadow-xl pt-1 max-h-72 overflow-y-auto"
+                                >
+                              {visibleCapOptions.map((opt) => {
+                                const matchingAnnots =
+                                  selectedAnnotations.length > 0
+                                    ? selectedCapAnnotations.filter(
+                                        (a) => getEffectiveAnnotEndCap(a) === opt.value
+                                      )
+                                    : [];
+                                const isSelected =
+                                  selectedAnnotations.length > 0
+                                    ? matchingAnnots.length > 0
+                                    : (effectiveStyle.lineEndCap || 'none') === opt.value;
+                                const prefAlign =
+                                  selectedAnnotations.length > 0
+                                    ? matchingAnnots.length > 0
+                                      ? resolveCapAlign(
+                                          opt.value,
+                                          matchingAnnots[0].style.lineEndCapAlign
+                                        )
+                                      : symbolAlignments[opt.value] ||
+                                        getDefaultCapAlign(opt.value) ||
+                                        'center'
+                                    : isSelected
+                                    ? resolveCapAlign(opt.value, effectiveStyle.lineEndCapAlign)
+                                    : symbolAlignments[opt.value] ||
+                                      getDefaultCapAlign(opt.value) ||
+                                      'center';
+                                return (
+                                  <div
+                                    key={opt.value}
+                                    className={`w-full px-2 py-1 flex items-center justify-between gap-1.5 text-xs hover:bg-blue-50 ${
+                                      isSelected
+                                        ? 'bg-blue-50 text-blue-700 font-semibold'
+                                        : 'text-slate-700'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const nextAlign =
+                                          opt.value === 'none'
+                                            ? undefined
+                                            : symbolAlignments[opt.value] ||
+                                              getDefaultCapAlign(opt.value) ||
+                                              'center';
+                                        onUpdateStyle({
+                                          lineEndCap: opt.value,
+                                          lineEndCapAlign: nextAlign,
+                                        });
+                                        setEndCapOpen(false);
+                                      }}
+                                      className="flex items-center gap-2 flex-1 min-w-0 text-left py-0.5"
+                                    >
+                                      <LineCapPreviewSvg cap={opt.value} side="end" />
+                                      <span className="truncate">{opt.label}</span>
+                                    </button>
+                                    {opt.value !== 'none' && (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          const nextAlign: LineCapAlign =
+                                            prefAlign === 'center' ? 'edge' : 'center';
+                                          onUpdateCapAlignmentForCap('end', opt.value, nextAlign);
+                                        }}
+                                        title={`Anchor for ${opt.label}: ${
+                                          prefAlign === 'center' ? 'Center' : 'Edge'
+                                        } (click to toggle)`}
+                                        className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors shrink-0 ${
+                                          prefAlign === 'edge'
+                                            ? 'bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100'
+                                            : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                                        }`}
+                                      >
+                                        <CapAlignIcon align={prefAlign} />
+                                        <span>{prefAlign === 'center' ? 'Center' : 'Edge'}</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                              <div className="sticky bottom-0 border-t border-slate-200 bg-slate-50 px-2 py-1 mt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEndCapOpen(false);
+                                    onOpenCapListModal(capListTool);
+                                  }}
+                                  className="w-full flex items-center justify-center gap-1.5 px-2 py-1 rounded text-xs font-medium text-slate-700 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+                                >
+                                  <SlidersHorizontal className="w-3 h-3" />
+                                  <span>Edit list</span>
+                                </button>
+                              </div>
+                            </div>
+                              )}
+                            </OverlayPortal>
+                          );
+                        })()}
+                      </div>
+                    </div>
+
+                    {/* Aspect-Ratio Style Vertical Bracket Linking Control */}
+                    <div className="relative flex items-center justify-center w-[24px] h-[52px] shrink-0">
+                      <svg
+                        width="24"
+                        height="52"
+                        viewBox="0 0 24 52"
+                        fill="none"
+                        className="absolute inset-0 pointer-events-none"
+                      >
+                        {isCapRibbonLinked ? (
+                          <path
+                            d="M 1 12 L 12 12 L 12 40 L 1 40"
+                            stroke="#2563EB"
+                            strokeWidth="1.6"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        ) : isCapPartiallyLinked ? (
+                          <path
+                            d="M 1 12 L 12 12 L 12 40 L 1 40"
+                            stroke="#D97706"
+                            strokeWidth="1.5"
+                            strokeDasharray="3 2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        ) : (
+                          <>
+                            <path
+                              d="M 1 12 L 12 12 L 12 17"
+                              stroke="#94A3B8"
+                              strokeWidth="1.4"
+                              strokeDasharray="2.5 2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                            <path
+                              d="M 12 35 L 12 40 L 1 40"
+                              stroke="#94A3B8"
+                              strokeWidth="1.4"
+                              strokeDasharray="2.5 2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </>
+                        )}
+                      </svg>
+                      <button
+                        type="button"
+                        onClick={handleToggleRibbonLink}
+                        title={linkTooltip}
+                        aria-pressed={isCapRibbonLinked}
+                        style={{ zIndex: TOOLBAR_TIER_Z.LOCAL_CONTROL }}
+                        className={`relative w-[20px] h-[20px] rounded-full flex items-center justify-center border transition-colors shadow-sm ${
+                          isCapRibbonLinked
+                            ? 'bg-blue-50 border-blue-500 text-blue-700 hover:bg-blue-100'
+                            : isCapPartiallyLinked
+                            ? 'bg-amber-50 border-amber-400 text-amber-700 hover:bg-amber-100'
+                            : 'bg-white border-slate-300 text-slate-400 hover:text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {isCapRibbonLinked || isCapPartiallyLinked ? (
+                          <Link className="w-3 h-3" />
+                        ) : (
+                          <Unlink className="w-3 h-3" />
+                        )}
+                      </button>
+                    </div>
+
+                    {/* Line Caps Advanced Settings Button */}
+                    <button
+                      type="button"
+                      data-cap-adv-trigger="true"
+                      onClick={(e) => {
+                        setCapAdvPos(computeFixedPos(e.currentTarget, 316));
+                        setCapAdvOpen((v) => !v);
+                      }}
+                      title="Line Caps Advanced Settings (Linking & Decoupling)"
+                      className={`flex flex-col items-center justify-center gap-0.5 px-1.5 h-[52px] rounded border text-[10px] font-medium transition-colors shrink-0 ${
+                        capAdvOpen
+                          ? 'bg-blue-600 border-blue-600 text-white'
+                          : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      <span>Adv</span>
+                    </button>
+                  </div>
+                </RibbonGroup>
+              );
+            })()}
+
+            {/* 5. UNIFIED TEXT TOOL SETTINGS (typewriter, textbox, callout, form-textfield, or grayed preview) */}
+            {(ctx.showTextControls || formatDisabled) && (
+              <>
+                <RibbonGroup label="Font">
+                  <div
+                    className={`flex flex-col justify-center gap-1 ${
+                      formatDisabled ? 'opacity-40 pointer-events-none' : ''
+                    }`}
+                  >
+                    {/* Top Row: MS Word-style Font Family Text Dropdown + ALargeSmall + Font Size */}
+                    <div className="flex items-center gap-1.5">
+                      {/* MS Word-style Font Family Dropdown (Clean text box with font name + arrow, NO icon) */}
+                      <div ref={fontMenuRef} className="relative">
+                        <button
+                          type="button"
+                          disabled={formatDisabled}
+                          onClick={(e) => {
+                            setFontDropPos(computeFixedPos(e.currentTarget, 190));
+                            setFontDropOpen((v) => !v);
+                          }}
+                          title="Font Family"
+                          className="flex items-center justify-between gap-1.5 w-[132px] h-[24px] px-2 bg-white border border-slate-300 rounded text-[11px] text-slate-900 hover:border-slate-400"
+                        >
+                          <span className="truncate">{activeFontLabel}</span>
+                          <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+                        </button>
+
+                        <OverlayPortal id="ribbon-font-menu" open={fontDropOpen}>
+                          {({ zIndex, bringToFront }) => (
+                            <div
+                              ref={fontDropListRef}
+                              data-ribbon-popover="true"
+                              onMouseDownCapture={handleToolbarMouseDownCapture}
+                              onPointerDownCapture={bringToFront}
+                              style={{ top: fontDropPos.top, left: fontDropPos.left, zIndex }}
+                              className="fixed w-48 bg-white border border-slate-200 rounded-md shadow-xl py-1 max-h-60 overflow-y-auto"
+                            >
+                            {FONT_FAMILY_OPTIONS.map((f) => (
+                              <button
+                                key={f.label}
+                                type="button"
+                                style={{ fontFamily: f.value }}
+                                onClick={() => {
+                                  onUpdateStyle({ fontFamily: f.value });
+                                  setFontDropOpen(false);
+                                }}
+                                className={`w-full px-2.5 py-1.5 text-left text-xs hover:bg-blue-50 hover:text-blue-700 ${
+                                  !isMixedFontFamily && normalizedFontFamily === f.value
+                                    ? 'bg-blue-50 text-blue-700 font-semibold'
+                                    : 'text-slate-800'
+                                }`}
+                              >
+                                {f.label}
+                              </button>
+                            ))}
+                          </div>
+                          )}
+                        </OverlayPortal>
+                      </div>
+
+                      {/* Font Size: ALargeSmall icon + point-size dropdown */}
+                      <div className="flex items-center gap-1 bg-white border border-slate-300 rounded px-1.5 h-[24px]">
+                        <ALargeSmall className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        <select
+                          aria-label="Font Size"
+                          disabled={formatDisabled}
+                          value={currentFontSizeVal}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            if (!raw) return;
+                            const nextSz = Number(raw);
+                            if (Number.isFinite(nextSz) && nextSz > 0) {
+                              onUpdateStyle({ fontSize: nextSz });
+                            }
+                            e.currentTarget.blur();
+                            onRestoreRichTextFocus?.();
+                          }}
+                          className="text-[11px] font-mono tabular-nums bg-transparent text-slate-900 focus:outline-none cursor-pointer"
+                        >
+                          {isMixedFontSize && (
+                            <option value="" disabled>
+                              Mixed
+                            </option>
+                          )}
+                          {!isMixedFontSize && !hasExactFontSizeOption && (
+                            <option value={currentFontSizeVal}>{currentFontSizeVal} pt</option>
+                          )}
+                          {FONT_SIZE_OPTIONS.map((sz) => (
+                            <option key={sz} value={sz}>
+                              {sz} pt
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* Bottom Row: Bold, Italic, Underline + Change Case + Single-icon More Popover + Color */}
+                    <div className="flex items-center gap-0.5">
+                      <IconToggleBtn
+                        icon={<Bold className="w-3.5 h-3.5" />}
+                        title="Bold"
+                        disabled={formatDisabled}
+                        active={effectiveStyle.fontWeight === 'bold'}
+                        onClick={() =>
+                          onUpdateStyle({
+                            fontWeight: effectiveStyle.fontWeight === 'bold' ? 'normal' : 'bold',
+                          })
+                        }
+                      />
+                      <IconToggleBtn
+                        icon={<Italic className="w-3.5 h-3.5" />}
+                        title="Italic"
+                        disabled={formatDisabled}
+                        active={effectiveStyle.fontStyle === 'italic'}
+                        onClick={() =>
+                          onUpdateStyle({
+                            fontStyle: effectiveStyle.fontStyle === 'italic' ? 'normal' : 'italic',
+                          })
+                        }
+                      />
+                      <IconToggleBtn
+                        icon={<Underline className="w-3.5 h-3.5" />}
+                        title="Underline"
+                        disabled={formatDisabled}
+                        active={Boolean(effectiveStyle.underline)}
+                        onClick={() => onUpdateStyle({ underline: !effectiveStyle.underline })}
+                      />
+
+                      {/* Change Case Dropdown (moved between Underline and More) */}
+                      <div ref={caseRef} className="relative">
+                        <button
+                          type="button"
+                          disabled={formatDisabled}
+                          onClick={(e) => {
+                            setCasePos(computeFixedPos(e.currentTarget, 170));
+                            setCaseOpen((v) => !v);
+                          }}
+                          title="Change Case"
+                          className={`flex items-center justify-center gap-0.5 w-[30px] h-[24px] rounded transition-colors ${
+                            caseOpen
+                              ? 'bg-blue-100 text-blue-700'
+                              : 'text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          <CaseSensitive className="w-3.5 h-3.5" />
+                          <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
+                        </button>
+
+                        <OverlayPortal id="ribbon-case-menu" open={caseOpen}>
+                          {({ zIndex, bringToFront }) => (
+                            <div
+                              ref={caseMenuRef}
+                              data-ribbon-popover="true"
+                              onMouseDownCapture={handleToolbarMouseDownCapture}
+                              onPointerDownCapture={bringToFront}
+                              style={{ top: casePos.top, left: casePos.left, zIndex }}
+                              className="fixed w-44 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-xs"
+                            >
+                            {(
+                              [
+                                { mode: 'sentence', label: 'Sentence case.' },
+                                { mode: 'lower', label: 'lowercase' },
+                                { mode: 'upper', label: 'UPPERCASE' },
+                                { mode: 'title', label: 'Capitalize Each Word' },
+                                { mode: 'toggle', label: 'tOGGLE cASE' },
+                              ] as Array<{ mode: TextCaseMode; label: string }>
+                            ).map((item) => (
+                              <button
+                                key={item.mode}
+                                type="button"
+                                onClick={() => {
+                                  onChangeTextCase(item.mode);
+                                  setCaseOpen(false);
+                                }}
+                                className="w-full px-3 py-1.5 text-left text-slate-700 hover:bg-blue-50 hover:text-blue-700"
+                              >
+                                {item.label}
+                              </button>
+                            ))}
+                          </div>
+                          )}
+                        </OverlayPortal>
+                      </div>
+
+                      {/* "More" Text Styles Popover (compact single-icon button) */}
+                      <div ref={moreTextRef} className="relative">
+                        <button
+                          type="button"
+                          disabled={formatDisabled}
+                          onClick={(e) => {
+                            setMoreTextPos(computeFixedPos(e.currentTarget, 240));
+                            setMoreTextOpen((v) => !v);
+                          }}
+                          title="More Font Options (Strikethrough, Superscript, Subscript, Scale & Spacing)"
+                          className={`w-[24px] h-[24px] flex items-center justify-center rounded transition-colors shrink-0 ${
+                            moreTextOpen ||
+                            effectiveStyle.strikethrough ||
+                            (effectiveStyle.textScript && effectiveStyle.textScript !== 'normal')
+                              ? 'bg-blue-100 text-blue-700 ring-1 ring-blue-300'
+                              : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+                          }`}
+                        >
+                          <MoreHorizontal className="w-3.5 h-3.5" />
+                        </button>
+
+                        <OverlayPortal id="ribbon-more-text-popover" open={moreTextOpen}>
+                          {({ zIndex, bringToFront }) => (
+                            <div
+                              ref={moreTextMenuRef}
+                              data-ribbon-popover="true"
+                              onMouseDownCapture={handleToolbarMouseDownCapture}
+                              onPointerDownCapture={bringToFront}
+                              style={{ top: moreTextPos.top, left: moreTextPos.left, zIndex }}
+                              className="fixed w-60 bg-white border border-slate-200 rounded-md shadow-2xl p-3 space-y-2.5 text-xs"
+                            >
+                            <div className="flex items-center gap-1 border-b border-slate-100 pb-2">
+                              <IconToggleBtn
+                                icon={<Strikethrough className="w-3.5 h-3.5" />}
+                                title="Strikethrough"
+                                active={Boolean(effectiveStyle.strikethrough)}
+                                onClick={() =>
+                                  onUpdateStyle({ strikethrough: !effectiveStyle.strikethrough })
+                                }
+                              />
+                              <IconToggleBtn
+                                icon={<Superscript className="w-3.5 h-3.5" />}
+                                title="Superscript (X²)"
+                                active={effectiveStyle.textScript === 'superscript'}
+                                onClick={() =>
+                                  onUpdateStyle({
+                                    textScript:
+                                      effectiveStyle.textScript === 'superscript'
+                                        ? 'normal'
+                                        : 'superscript',
+                                  })
+                                }
+                              />
+                              <IconToggleBtn
+                                icon={<Subscript className="w-3.5 h-3.5" />}
+                                title="Subscript (X₂)"
+                                active={effectiveStyle.textScript === 'subscript'}
+                                onClick={() =>
+                                  onUpdateStyle({
+                                    textScript:
+                                      effectiveStyle.textScript === 'subscript'
+                                        ? 'normal'
+                                        : 'subscript',
+                                  })
+                                }
+                              />
+                            </div>
+
+                            <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
+                              <span>Horizontal Scale (%)</span>
+                              <input
+                                type="number"
+                                min={50}
+                                max={200}
+                                step={5}
+                                value={effectiveStyle.charScaleX ?? 100}
+                                onChange={(e) => {
+                                  const v = Math.max(50, Math.min(200, Number(e.target.value) || 100));
+                                  onUpdateStyle({ charScaleX: v });
+                                }}
+                                className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                              />
+                            </label>
+
+                            <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
+                              <span>Character Spacing (pt)</span>
+                              <input
+                                type="number"
+                                min={-2}
+                                max={12}
+                                step={0.5}
+                                value={effectiveStyle.letterSpacing ?? 0}
+                                onChange={(e) =>
+                                  onUpdateStyle({ letterSpacing: Number(e.target.value) || 0 })
+                                }
+                                className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                              />
+                            </label>
+
+                            <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
+                              <span>Word Spacing (pt)</span>
+                              <input
+                                type="number"
+                                min={-2}
+                                max={24}
+                                step={0.5}
+                                value={effectiveStyle.wordSpacing ?? 0}
+                                onChange={(e) =>
+                                  onUpdateStyle({ wordSpacing: Number(e.target.value) || 0 })
+                                }
+                                className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                              />
+                            </label>
+                          </div>
+                          )}
+                        </OverlayPortal>
+                      </div>
+
+                      <div className="w-px h-4 bg-slate-200 mx-0.5" />
+
+                      {/* Gmail-Style Unified Text Color / Highlight Color Popover (Baseline icon) */}
+                      <div ref={textColorRef} className="relative">
+                        <button
+                          type="button"
+                          disabled={formatDisabled}
+                          onClick={(e) => {
+                            setTextColorPos(computeFixedPos(e.currentTarget, 260));
+                            setTextColorOpen((v) => !v);
+                          }}
+                          title="Text Color & Text Background Highlight"
+                          className={`flex items-center gap-0.5 px-1.5 h-[24px] rounded border transition-colors ${
+                            textColorOpen
+                              ? 'bg-blue-50 border-blue-400 text-blue-700'
+                              : 'bg-white border-slate-200 hover:bg-slate-100 text-slate-800'
+                          }`}
+                        >
+                          <span className="relative flex flex-col items-center justify-center">
+                            <Baseline className="w-3.5 h-3.5" />
+                            <span
+                              className="w-3.5 h-[3px] rounded-full -mt-0.5"
+                              style={{ backgroundColor: effectiveStyle.textColor || '#0F172A' }}
+                            />
+                          </span>
+                          <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
+                        </button>
+
+                        <OverlayPortal id="ribbon-text-color-popover" open={textColorOpen}>
+                          {({ zIndex, bringToFront }) => (
+                            <div
+                              ref={textColorMenuRef}
+                              data-ribbon-popover="true"
+                              onMouseDownCapture={handleToolbarMouseDownCapture}
+                              onPointerDownCapture={bringToFront}
+                              style={{ top: textColorPos.top, left: textColorPos.left, zIndex }}
+                              className="fixed w-64 bg-white border border-slate-200 rounded-md shadow-2xl p-3 space-y-2.5"
+                            >
+                            {/* Dual Menu: Text Ink Color + Background Highlight Color */}
+                            <div className="grid grid-cols-2 gap-3">
+                              {/* Text Color */}
+                              <div className="space-y-1.5">
+                                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                  Text Color
+                                </span>
+                                <div className="grid grid-cols-4 gap-1">
+                                  {QUICK_TEXT_COLORS.map((hex) => (
+                                    <button
+                                      key={hex}
+                                      type="button"
+                                      onClick={() => onUpdateStyle({ textColor: hex })}
+                                      style={{ backgroundColor: hex }}
+                                      className={`w-5 h-5 rounded border ${
+                                        (effectiveStyle.textColor || '#0F172A').toUpperCase() === hex
+                                          ? 'ring-2 ring-blue-600 ring-offset-1'
+                                          : 'border-slate-300'
+                                      }`}
+                                    />
+                                  ))}
+                                </div>
+                                <input
+                                  type="color"
+                                  aria-label="Custom Text Color"
+                                  value={effectiveStyle.textColor || '#0F172A'}
+                                  onChange={(e) =>
+                                    onUpdateStyle({ textColor: e.target.value.toUpperCase() })
+                                  }
+                                  className="w-full h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white"
+                                />
+                              </div>
+
+                              {/* Text Highlight Color */}
+                              <div className="space-y-1.5 border-l border-slate-100 pl-3">
+                                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                  Highlight
+                                </span>
+                                <div className="grid grid-cols-4 gap-1">
+                                  {QUICK_HIGHLIGHT_COLORS.map((hex) => (
+                                    <button
+                                      key={hex}
+                                      type="button"
+                                      onClick={() => onUpdateStyle({ textHighlightColor: hex })}
+                                      title={hex === 'transparent' ? 'No Highlight' : hex}
+                                      style={{
+                                        backgroundColor: hex === 'transparent' ? '#FFFFFF' : hex,
+                                      }}
+                                      className={`w-5 h-5 rounded border text-[9px] flex items-center justify-center ${
+                                        (effectiveStyle.textHighlightColor || 'transparent') === hex
+                                          ? 'ring-2 ring-blue-600 ring-offset-1'
+                                          : 'border-slate-300'
+                                      }`}
+                                    >
+                                      {hex === 'transparent' ? '∅' : ''}
+                                    </button>
+                                  ))}
+                                </div>
+                                <input
+                                  type="color"
+                                  aria-label="Custom Text Highlight Color"
+                                  value={
+                                    effectiveStyle.textHighlightColor &&
+                                    effectiveStyle.textHighlightColor !== 'transparent'
+                                      ? effectiveStyle.textHighlightColor
+                                      : '#FFED00'
+                                  }
+                                  onChange={(e) =>
+                                    onUpdateStyle({
+                                      textHighlightColor: e.target.value.toUpperCase(),
+                                    })
+                                  }
+                                  className="w-full h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                          )}
+                        </OverlayPortal>
+                      </div>
+                    </div>
+                  </div>
+                </RibbonGroup>
+
+                {/* PARAGRAPH & LISTS GROUP */}
+                <RibbonGroup label="Paragraph">
+                  <div
+                    className={`flex flex-col justify-center gap-1 ${
+                      formatDisabled ? 'opacity-40 pointer-events-none' : ''
+                    }`}
+                  >
+                    {/* Top Row: Bulleted List, Numbered List, Indentation, Line Spacing, Change Case */}
+                    <div className="flex items-center gap-0.5">
+                      <IconToggleBtn
+                        icon={<List className="w-3.5 h-3.5" />}
+                        title="Bulleted List"
+                        disabled={formatDisabled}
+                        active={effectiveStyle.listType === 'bullet'}
+                        onClick={() =>
+                          onToggleTextList(
+                            effectiveStyle.listType === 'bullet' ? 'none' : 'bullet'
+                          )
+                        }
+                      />
+                      <IconToggleBtn
+                        icon={<ListOrdered className="w-3.5 h-3.5" />}
+                        title="Numbered List"
+                        disabled={formatDisabled}
+                        active={effectiveStyle.listType === 'number'}
+                        onClick={() =>
+                          onToggleTextList(
+                            effectiveStyle.listType === 'number' ? 'none' : 'number'
+                          )
+                        }
+                      />
+
+                      <div className="w-px h-4 bg-slate-200 mx-0.5" />
+
+                      <IconToggleBtn
+                        icon={<IndentDecrease className="w-3.5 h-3.5" />}
+                        title="Decrease Indent"
+                        disabled={formatDisabled || (effectiveStyle.textIndentLevel ?? 0) <= 0}
+                        onClick={() =>
+                          onUpdateStyle({
+                            textIndentLevel: Math.max(0, (effectiveStyle.textIndentLevel ?? 0) - 1),
+                          })
+                        }
+                      />
+                      <IconToggleBtn
+                        icon={<IndentIncrease className="w-3.5 h-3.5" />}
+                        title="Increase Indent"
+                        disabled={formatDisabled || (effectiveStyle.textIndentLevel ?? 0) >= 6}
+                        onClick={() =>
+                          onUpdateStyle({
+                            textIndentLevel: Math.min(6, (effectiveStyle.textIndentLevel ?? 0) + 1),
+                          })
+                        }
+                      />
+
+                      <div className="w-px h-4 bg-slate-200 mx-0.5" />
+
+                      {/* Line & Paragraph Spacing Dropdown (ListCollapse) */}
+                      <div ref={spacingRef} className="relative">
+                        <button
+                          type="button"
+                          disabled={formatDisabled}
+                          onClick={(e) => {
+                            setSpacingPos(computeFixedPos(e.currentTarget, 210));
+                            setSpacingOpen((v) => !v);
+                          }}
+                          title="Line and Paragraph Spacing"
+                          className={`flex items-center gap-0.5 px-1 h-[24px] rounded transition-colors ${
+                            spacingOpen
+                              ? 'bg-blue-100 text-blue-700'
+                              : 'text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          <ListCollapse className="w-3.5 h-3.5" />
+                          <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
+                        </button>
+
+                        <OverlayPortal id="ribbon-spacing-popover" open={spacingOpen}>
+                          {({ zIndex, bringToFront }) => (
+                            <div
+                              ref={spacingMenuRef}
+                              data-ribbon-popover="true"
+                              onMouseDownCapture={handleToolbarMouseDownCapture}
+                              onPointerDownCapture={bringToFront}
+                              style={{ top: spacingPos.top, left: spacingPos.left, zIndex }}
+                              className="fixed w-52 bg-white border border-slate-200 rounded-md shadow-xl p-2.5 space-y-2 text-xs"
+                            >
+                            <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                              Line Spacing
+                            </div>
+                            <div className="grid grid-cols-3 gap-1">
+                              {[1.0, 1.15, 1.25, 1.5, 2.0, 2.5].map((lh) => (
+                                <button
+                                  key={lh}
+                                  type="button"
+                                  onClick={() => onUpdateStyle({ lineHeight: lh })}
+                                  className={`py-1 rounded border text-[11px] font-mono tabular-nums ${
+                                    (effectiveStyle.lineHeight ?? 1) === lh
+                                      ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  {lh}
+                                </button>
+                              ))}
+                            </div>
+                            <div className="border-t border-slate-100 pt-2 space-y-1.5">
+                              <label className="flex items-center justify-between text-[11px] text-slate-700">
+                                <span>Space Before (pt)</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={48}
+                                  step={2}
+                                  value={effectiveStyle.spaceBefore ?? 0}
+                                  onChange={(e) =>
+                                    onUpdateStyle({
+                                      spaceBefore: Math.max(0, Number(e.target.value) || 0),
+                                    })
+                                  }
+                                  className="w-14 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                                />
+                              </label>
+                              <label className="flex items-center justify-between text-[11px] text-slate-700">
+                                <span>Space After (pt)</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={48}
+                                  step={2}
+                                  value={effectiveStyle.spaceAfter ?? 0}
+                                  onChange={(e) =>
+                                    onUpdateStyle({
+                                      spaceAfter: Math.max(0, Number(e.target.value) || 0),
+                                    })
+                                  }
+                                  className="w-14 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                                />
+                              </label>
+                            </div>
+                          </div>
+                          )}
+                        </OverlayPortal>
+                      </div>
+                    </div>
+
+                    {/* Bottom Row: Horizontal Alignment + Vertical Alignment (Top, Middle, Bottom) */}
+                    <div className="flex items-center gap-0.5">
+                      <IconToggleBtn
+                        icon={<AlignLeft className="w-3.5 h-3.5" />}
+                        title="Align Text Left"
+                        disabled={formatDisabled}
+                        active={(effectiveStyle.textAlign || 'left') === 'left'}
+                        onClick={() => onUpdateStyle({ textAlign: 'left' })}
+                      />
+                      <IconToggleBtn
+                        icon={<AlignCenter className="w-3.5 h-3.5" />}
+                        title="Center Text"
+                        disabled={formatDisabled}
+                        active={effectiveStyle.textAlign === 'center'}
+                        onClick={() => onUpdateStyle({ textAlign: 'center' })}
+                      />
+                      <IconToggleBtn
+                        icon={<AlignRight className="w-3.5 h-3.5" />}
+                        title="Align Text Right"
+                        disabled={formatDisabled}
+                        active={effectiveStyle.textAlign === 'right'}
+                        onClick={() => onUpdateStyle({ textAlign: 'right' })}
+                      />
+                      <IconToggleBtn
+                        icon={<AlignJustify className="w-3.5 h-3.5" />}
+                        title="Justify Text"
+                        disabled={formatDisabled}
+                        active={effectiveStyle.textAlign === 'justify'}
+                        onClick={() => onUpdateStyle({ textAlign: 'justify' })}
+                      />
+
+                      <div className="w-px h-4 bg-slate-200 mx-0.5" />
+
+                      <IconToggleBtn
+                        icon={
+                          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+                            <line x1="2" y1="2.2" x2="12" y2="2.2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                            <line x1="3.5" y1="5.4" x2="10.5" y2="5.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                            <line x1="4.5" y1="8.4" x2="9.5" y2="8.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                          </svg>
+                        }
+                        title="Align Text Top"
+                        disabled={formatDisabled}
+                        active={(effectiveStyle.verticalAlign || 'top') === 'top'}
+                        onClick={() => onUpdateStyle({ verticalAlign: 'top' })}
+                      />
+                      <IconToggleBtn
+                        icon={
+                          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+                            <line x1="2" y1="7" x2="12" y2="7" stroke="currentColor" strokeWidth="1.3" strokeOpacity="0.4" strokeLinecap="round" />
+                            <line x1="3" y1="4.5" x2="11" y2="4.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                            <line x1="4.5" y1="9.5" x2="9.5" y2="9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                          </svg>
+                        }
+                        title="Center Text Vertically"
+                        disabled={formatDisabled}
+                        active={effectiveStyle.verticalAlign === 'middle'}
+                        onClick={() => onUpdateStyle({ verticalAlign: 'middle' })}
+                      />
+                      <IconToggleBtn
+                        icon={
+                          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+                            <line x1="4.5" y1="5.6" x2="9.5" y2="5.6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                            <line x1="3.5" y1="8.6" x2="10.5" y2="8.6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                            <line x1="2" y1="11.8" x2="12" y2="11.8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                          </svg>
+                        }
+                        title="Align Text Bottom"
+                        disabled={formatDisabled}
+                        active={effectiveStyle.verticalAlign === 'bottom'}
+                        onClick={() => onUpdateStyle({ verticalAlign: 'bottom' })}
+                      />
+                    </div>
+                  </div>
+                </RibbonGroup>
+
+                {ctx.showTextboxAutoGrow && (() => {
+                  const selectedTextboxes = selectedAnnotations.filter((a) => a.type === 'textbox');
+                  const autoGrowRightOn =
+                    selectedTextboxes.length > 0
+                      ? selectedTextboxes.every((a) => Boolean(a.style.autoGrowRight))
+                      : Boolean(effectiveStyle.autoGrowRight);
+                  const autoGrowRightMixed =
+                    selectedTextboxes.length > 1 &&
+                    selectedTextboxes.some((a) => Boolean(a.style.autoGrowRight)) &&
+                    !autoGrowRightOn;
+                  const autoGrowDownOn =
+                    selectedTextboxes.length > 0
+                      ? selectedTextboxes.every((a) => Boolean(a.style.autoGrowDown))
+                      : Boolean(effectiveStyle.autoGrowDown);
+                  const autoGrowDownMixed =
+                    selectedTextboxes.length > 1 &&
+                    selectedTextboxes.some((a) => Boolean(a.style.autoGrowDown)) &&
+                    !autoGrowDownOn;
+
+                  return (
+                    <RibbonGroup label="Auto Grow">
+                      <div
+                        className={`flex flex-col justify-center gap-1 ${
+                          formatDisabled ? 'opacity-40 pointer-events-none' : ''
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          disabled={formatDisabled}
+                          aria-pressed={autoGrowRightOn}
+                          title="Auto Grow Sides — Expands width based on horizontal text alignment (Left: right, Right: left, Center: both sides equally)"
+                          onClick={() => onUpdateStyle({ autoGrowRight: !autoGrowRightOn })}
+                          className={`flex items-center gap-1.5 h-[24px] px-2 rounded border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                            autoGrowRightOn
+                              ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold shadow-2xs'
+                              : autoGrowRightMixed
+                              ? 'bg-amber-50 border-amber-400 text-amber-800'
+                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400'
+                          }`}
+                        >
+                          <span
+                            className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 ${
+                              autoGrowRightOn
+                                ? 'bg-blue-600 border-blue-600 text-white'
+                                : autoGrowRightMixed
+                                ? 'bg-amber-500 border-amber-500 text-white'
+                                : 'bg-white border-slate-400'
+                            }`}
+                          >
+                            {autoGrowRightOn && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                            {!autoGrowRightOn && autoGrowRightMixed && (
+                              <span className="w-1.5 h-0.5 bg-white rounded-full" />
+                            )}
+                          </span>
+                          <MoveHorizontal className="w-3.5 h-3.5 shrink-0" />
+                          <span>Auto Grow Sides</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={formatDisabled}
+                          aria-pressed={autoGrowDownOn}
+                          title="Auto Grow Height — Expands height based on vertical text alignment (Top: down, Bottom: up, Middle: up and down equally)"
+                          onClick={() => onUpdateStyle({ autoGrowDown: !autoGrowDownOn })}
+                          className={`flex items-center gap-1.5 h-[24px] px-2 rounded border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                            autoGrowDownOn
+                              ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold shadow-2xs'
+                              : autoGrowDownMixed
+                              ? 'bg-amber-50 border-amber-400 text-amber-800'
+                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400'
+                          }`}
+                        >
+                          <span
+                            className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 ${
+                              autoGrowDownOn
+                                ? 'bg-blue-600 border-blue-600 text-white'
+                                : autoGrowDownMixed
+                                ? 'bg-amber-500 border-amber-500 text-white'
+                                : 'bg-white border-slate-400'
+                            }`}
+                          >
+                            {autoGrowDownOn && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                            {!autoGrowDownOn && autoGrowDownMixed && (
+                              <span className="w-1.5 h-0.5 bg-white rounded-full" />
+                            )}
+                          </span>
+                          <ArrowUpDown className="w-3.5 h-3.5 shrink-0" />
+                          <span>Auto Grow Height</span>
+                        </button>
+                      </div>
+                    </RibbonGroup>
+                  );
+                })()}
+              </>
+            )}
+
+            {/* 6. MEASUREMENT SCALE & TEXT SETTINGS (when measure tool or measure annotation active) */}
+            {ctx.showDistanceScale && (
+              <>
+                <RibbonGroup label="Measurement Scale">
+                  <div className="flex flex-col justify-center gap-1 px-1">
+                    <span className="text-[10px] font-medium text-slate-500">
+                      Blueprint Calibration (Page Unit = Real Unit)
+                    </span>
+                    {renderDistanceScaleInputs()}
+                  </div>
+                </RibbonGroup>
+
+                <RibbonGroup label="Measurement Text">
+                  <div className="flex flex-col justify-center gap-1 px-1">
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        aria-label="Measurement Display Format"
+                        value={effectiveMeasureSettings.displayMode}
+                        onChange={(e) =>
+                          onMeasureSettingsChange({
+                            displayMode: e.target.value as 'decimal' | 'fraction',
+                          })
+                        }
+                        className="px-1.5 h-[24px] text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                      >
+                        <option value="decimal">Decimal</option>
+                        <option value="fraction">
+                          {effectiveDistanceScale.realUnit === 'ft'
+                            ? "Fractions (ft' in\")"
+                            : 'Fractions'}
+                        </option>
+                      </select>
+
+                      {effectiveMeasureSettings.displayMode === 'fraction' && (
+                        <select
+                          aria-label="Fraction Rounding"
+                          title="Fraction Rounding Precision"
+                          value={effectiveMeasureSettings.fractionPrecision}
+                          onChange={(e) =>
+                            onMeasureSettingsChange({
+                              fractionPrecision: e.target.value as FractionPrecision,
+                            })
+                          }
+                          className="px-1.5 h-[24px] text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                        >
+                          {FRACTION_PRECISION_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+
+                      <div className="flex items-center gap-1 bg-white border border-slate-300 rounded px-1.5 h-[24px]">
+                        <ALargeSmall className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        <select
+                          aria-label="Measurement Text Size"
+                          value={effectiveMeasureSettings.fontSize || 12}
+                          onChange={(e) =>
+                            onMeasureSettingsChange({ fontSize: Number(e.target.value) })
+                          }
+                          className="text-[11px] font-mono tabular-nums bg-transparent text-slate-900 focus:outline-none cursor-pointer"
+                        >
+                          {FONT_SIZE_OPTIONS.map((sz) => (
+                            <option key={sz} value={sz}>
+                              {sz} pt
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onMeasureSettingsChange({
+                            scaleWithZoom: !effectiveMeasureSettings.scaleWithZoom,
+                          })
+                        }
+                        title={
+                          effectiveMeasureSettings.scaleWithZoom
+                            ? 'Fixed to PDF (Typical for printing) — Scales with PDF zoom (click for Fixed size on screen)'
+                            : 'Fixed size on screen (Not for printing) — Constant screen size regardless of zoom (click for Fixed to PDF)'
+                        }
+                        className={`px-2 h-[22px] rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                          effectiveMeasureSettings.scaleWithZoom
+                            ? 'bg-blue-50 border-blue-300 text-blue-700'
+                            : 'bg-slate-100 border-slate-300 text-slate-700'
+                        }`}
+                      >
+                        {effectiveMeasureSettings.scaleWithZoom
+                          ? 'Fixed to PDF'
+                          : 'Fixed size on screen'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onMeasureSettingsChange({
+                            textRotationMode:
+                              effectiveMeasureSettings.textRotationMode === 'line'
+                                ? 'upright'
+                                : 'line',
+                          })
+                        }
+                        title={
+                          effectiveMeasureSettings.textRotationMode === 'line'
+                            ? 'Text rotates cleanly along line (click to keep always upright)'
+                            : 'Text stays upright (click to rotate along line)'
+                        }
+                        className={`px-2 h-[22px] rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                          effectiveMeasureSettings.textRotationMode === 'line'
+                            ? 'bg-blue-50 border-blue-300 text-blue-700'
+                            : 'bg-slate-100 border-slate-300 text-slate-700'
+                        }`}
+                      >
+                        {effectiveMeasureSettings.textRotationMode === 'line'
+                          ? 'Rotate w/ Line'
+                          : 'Always Upright'}
+                      </button>
+
+                      <button
+                        type="button"
+                        data-measure-adv-trigger="true"
+                        onClick={(e) => {
+                          setMeasureAdvPos(computeFixedPos(e.currentTarget, 340));
+                          setMeasureAdvOpen((v) => !v);
+                        }}
+                        title="Open Measure Advanced Settings Submenu"
+                        className={`flex items-center gap-1 px-2 h-[22px] rounded border text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                          measureAdvOpen
+                            ? 'bg-blue-600 border-blue-600 text-white'
+                            : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <SlidersHorizontal className="w-3 h-3" />
+                        <span>Advanced...</span>
+                      </button>
+                    </div>
+                  </div>
+                </RibbonGroup>
+              </>
+            )}
+
+            {/* 7. FORM FIELD NAME (when single form-textfield selected) */}
+            {ctx.showFieldName && singleSelected && (
+              <RibbonGroup label="Form Field" isLast>
+                <label className="flex flex-col gap-1 text-[10px] font-medium text-slate-500 px-1">
+                  <span>Field Name</span>
+                  <input
+                    type="text"
+                    value={singleSelected.fieldName || ''}
+                    onChange={(e) => onUpdateFieldName(e.target.value)}
+                    placeholder="Field_Name"
+                    className="w-36 px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                  />
+                </label>
+              </RibbonGroup>
+            )}
+          </>
+        )}
+
+        {/* =================================================================== */}
+        {/* TAB 3: ARRANGE / ALIGN                                              */}
+        {/* =================================================================== */}
+        {activeTab === 'align' && (
+          <>
+            {/* 1. Direct Alignment Button Group (3-column directional layout, requires 2+ items) */}
+            <div
+              data-align-group="true"
+              className="flex items-center gap-1.5 px-2 py-0 shrink-0 border-r border-slate-200"
+            >
+              {/* Left Column: sideways "Left" (writing line on button, 1px padding) + Align Left button */}
+              <div className="flex items-center gap-[1px] p-0 m-0">
+                <span
+                  className="p-0 m-0 text-[10px] font-medium text-slate-400 tracking-wide leading-none select-none whitespace-nowrap"
+                  style={{ writingMode: 'vertical-rl', transform: 'rotate(180deg)' }}
+                >
+                  Left
+                </span>
+                <button
+                  type="button"
+                  disabled={!canMultiAlign}
+                  title="Align Leftmost Edges (requires 2+ selected)"
+                  aria-label="Align Left"
+                  onClick={() => onAlignSelected('align-left')}
+                  className={`flex items-center justify-center p-0 m-0 w-[32px] h-[36px] overflow-hidden rounded border transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                    !canMultiAlign
+                      ? 'opacity-40 cursor-not-allowed text-slate-400 border-slate-200/70 bg-slate-50/50'
+                      : 'text-slate-700 border-slate-200/90 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
+                  }`}
+                >
+                  <AlignDirectionIcon dir="left" />
+                </button>
+              </div>
+
+              {/* Center Column: Top -> Align Top -> Align -> Align Bottom -> Bottom */}
+              <div className="flex flex-col items-center self-stretch gap-0 p-0 m-0">
+                <span className="p-0 -my-0.5 text-[10px] font-medium text-slate-400 text-center tracking-wide leading-none select-none whitespace-nowrap shrink-0">
+                  Top
+                </span>
+                <button
+                  type="button"
+                  disabled={!canMultiAlign}
+                  title="Align Topmost Edges (requires 2+ selected)"
+                  aria-label="Align Top"
+                  onClick={() => onAlignSelected('align-top')}
+                  className={`flex items-center justify-center p-0 m-0 w-[38px] flex-1 basis-0 min-h-0 overflow-hidden rounded border transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                    !canMultiAlign
+                      ? 'opacity-40 cursor-not-allowed text-slate-400 border-slate-200/70 bg-slate-50/50'
+                      : 'text-slate-700 border-slate-200/90 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
+                  }`}
+                >
+                  <AlignDirectionIcon dir="top" />
+                </button>
+                <span className="p-0 m-0 text-[10px] font-medium text-slate-400 text-center tracking-wide leading-none select-none whitespace-nowrap shrink-0">
+                  Align
+                </span>
+                <button
+                  type="button"
+                  disabled={!canMultiAlign}
+                  title="Align Bottommost Edges (requires 2+ selected)"
+                  aria-label="Align Bottom"
+                  onClick={() => onAlignSelected('align-bottom')}
+                  className={`flex items-center justify-center p-0 m-0 w-[38px] flex-1 basis-0 min-h-0 overflow-hidden rounded border transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                    !canMultiAlign
+                      ? 'opacity-40 cursor-not-allowed text-slate-400 border-slate-200/70 bg-slate-50/50'
+                      : 'text-slate-700 border-slate-200/90 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
+                  }`}
+                >
+                  <AlignDirectionIcon dir="bottom" />
+                </button>
+                <span className="p-0 -my-0.5 text-[10px] font-medium text-slate-400 text-center tracking-wide leading-none select-none whitespace-nowrap shrink-0">
+                  Bottom
+                </span>
+              </div>
+
+              {/* Right Column: Align Right button + sideways "Right" (writing line on button, 1px padding) */}
+              <div className="flex items-center gap-[1px] p-0 m-0">
+                <button
+                  type="button"
+                  disabled={!canMultiAlign}
+                  title="Align Rightmost Edges (requires 2+ selected)"
+                  aria-label="Align Right"
+                  onClick={() => onAlignSelected('align-right')}
+                  className={`flex items-center justify-center p-0 m-0 w-[32px] h-[36px] overflow-hidden rounded border transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                    !canMultiAlign
+                      ? 'opacity-40 cursor-not-allowed text-slate-400 border-slate-200/70 bg-slate-50/50'
+                      : 'text-slate-700 border-slate-200/90 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
+                  }`}
+                >
+                  <AlignDirectionIcon dir="right" />
+                </button>
+                <span
+                  className="p-0 m-0 text-[10px] font-medium text-slate-400 tracking-wide leading-none select-none whitespace-nowrap"
+                  style={{ writingMode: 'vertical-rl' }}
+                >
+                  Right
+                </span>
+              </div>
+            </div>
+
+            <RibbonGroup label="Arrange">
+              {/* More Alignment Dropdown (Text-only items inside sub-menus) */}
+              <div ref={moreAlignRef} className="relative">
+                <button
+                  type="button"
+                  disabled={!canSingleArrange}
+                  onClick={(e) => {
+                    setMoreAlignPos(computeFixedPos(e.currentTarget, 230));
+                    setMoreAlignOpen((v) => !v);
+                  }}
+                  title="Page Center, Distribute & Center Alignment"
+                  className={`flex flex-col items-center justify-center gap-1 px-2.5 py-1.5 min-w-[78px] h-[64px] rounded-md text-[11px] font-medium leading-tight transition-colors whitespace-nowrap shrink-0 ${
+                    !canSingleArrange
+                      ? 'opacity-40 cursor-not-allowed text-slate-400'
+                      : moreAlignOpen
+                      ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300'
+                      : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+                  }`}
+                >
+                  <span className="flex items-center gap-0.5">
+                    <AlignCenter className="w-5 h-5" />
+                    <ChevronDown className="w-3 h-3 text-slate-400" />
+                  </span>
+                  <span>More Align</span>
+                </button>
+
+                <OverlayPortal id="ribbon-more-align-menu" open={moreAlignOpen}>
+                  {({ zIndex, bringToFront }) => (
+                    <div
+                      ref={moreAlignMenuRef}
+                      onPointerDownCapture={bringToFront}
+                      style={{ top: moreAlignPos.top, left: moreAlignPos.left, zIndex }}
+                      className="fixed w-56 bg-white border border-slate-200 rounded-md shadow-2xl py-1.5 text-xs text-slate-800"
+                    >
+                    {/* Page Center */}
+                    <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                      Page Center
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!canSingleArrange}
+                      onClick={() => {
+                        onAlignSelected('page-center-h');
+                        setMoreAlignOpen(false);
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 disabled:pointer-events-none"
+                    >
+                      Horizontal
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canSingleArrange}
+                      onClick={() => {
+                        onAlignSelected('page-center-v');
+                        setMoreAlignOpen(false);
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 disabled:pointer-events-none"
+                    >
+                      Vertical
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canSingleArrange}
+                      onClick={() => {
+                        onAlignSelected('page-center-both');
+                        setMoreAlignOpen(false);
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 disabled:pointer-events-none"
+                    >
+                      Both
+                    </button>
+                    <label className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-slate-50 cursor-pointer border-t border-slate-100 mt-1 pt-1.5">
+                      <span className="text-[11px] font-medium text-slate-700">
+                        Treat items as individuals
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={treatAlignAsIndividuals}
+                        onChange={onToggleTreatAsIndividuals}
+                        className="w-3.5 h-3.5 accent-blue-600 rounded"
+                      />
+                    </label>
+
+                    {/* Distribute (Requires 3+ items) */}
+                    <div className="my-1 border-t border-slate-100" />
+                    <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 flex items-center justify-between">
+                      <span>Distribute</span>
+                      {!canDistribute && <span className="font-normal normal-case">(3+ items)</span>}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!canDistribute}
+                      onClick={() => {
+                        onAlignSelected('distribute-h');
+                        setMoreAlignOpen(false);
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 disabled:pointer-events-none"
+                    >
+                      Horizontally
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canDistribute}
+                      onClick={() => {
+                        onAlignSelected('distribute-v');
+                        setMoreAlignOpen(false);
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 disabled:pointer-events-none"
+                    >
+                      Vertically
+                    </button>
+
+                    {/* Align Center (Requires 2+ items) */}
+                    <div className="my-1 border-t border-slate-100" />
+                    <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 flex items-center justify-between">
+                      <span>Align Center</span>
+                      {!canMultiAlign && <span className="font-normal normal-case">(2+ items)</span>}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!canMultiAlign}
+                      onClick={() => {
+                        onAlignSelected('align-center-h');
+                        setMoreAlignOpen(false);
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 disabled:pointer-events-none"
+                    >
+                      Horizontal Center
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canMultiAlign}
+                      onClick={() => {
+                        onAlignSelected('align-center-v');
+                        setMoreAlignOpen(false);
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 disabled:pointer-events-none"
+                    >
+                      Vertical Center
+                    </button>
+                  </div>
+                  )}
+                </OverlayPortal>
+              </div>
+            </RibbonGroup>
+
+            {/* 2. Layer Reordering */}
+            <RibbonGroup label="Layer Order">
+              <div className="flex flex-col justify-center gap-1">
+                <SmallRibbonButton
+                  icon={<ArrowUpToLine className="w-3.5 h-3.5" />}
+                  label="Bring to Front"
+                  title="Bring selected to top layer"
+                  disabled={!canSingleArrange}
+                  onClick={() => onReorderSelected('front')}
+                />
+                <SmallRibbonButton
+                  icon={<ArrowUp className="w-3.5 h-3.5" />}
+                  label="Move Up"
+                  title="Move forward one layer"
+                  disabled={!canSingleArrange}
+                  onClick={() => onReorderSelected('forward')}
+                />
+              </div>
+              <div className="flex flex-col justify-center gap-1">
+                <SmallRibbonButton
+                  icon={<ArrowDown className="w-3.5 h-3.5" />}
+                  label="Move Down"
+                  title="Move backward one layer"
+                  disabled={!canSingleArrange}
+                  onClick={() => onReorderSelected('backward')}
+                />
+                <SmallRibbonButton
+                  icon={<ArrowDownToLine className="w-3.5 h-3.5" />}
+                  label="Send to Bottom"
+                  title="Send to bottom layer (above PDF page)"
+                  disabled={!canSingleArrange}
+                  onClick={() => onReorderSelected('back')}
+                />
+              </div>
+            </RibbonGroup>
+
+            {/* 3. Duplication & Deletion */}
+            <RibbonGroup label="Selection Actions" isLast>
+              <LargeRibbonButton
+                icon={<Copy className="w-[18px] h-[18px]" />}
+                label={selCount > 1 ? `Duplicate (${selCount})` : 'Duplicate'}
+                disabled={!canSingleArrange}
+                onClick={onDuplicateSelected}
+              />
+              <LargeRibbonButton
+                icon={<Trash2 className="w-[18px] h-[18px]" />}
+                label={selCount > 1 ? `Delete (${selCount})` : 'Delete'}
+                disabled={!canSingleArrange}
+                onClick={onDeleteSelected}
+              />
+            </RibbonGroup>
+          </>
+        )}
+      </div>
+
+      {/* Contextual Measure Scale Bar on Home tab */}
+      {activeTab === 'home' && ctx.showDistanceScale && (
+        <div className="px-3 py-1.5 bg-blue-50/70 border-t border-blue-200/80 flex items-center justify-between gap-3 overflow-x-auto">
+          <div className="flex items-center gap-2.5 text-xs text-slate-700 whitespace-nowrap">
+            <Ruler className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+            <span className="font-semibold text-blue-900">Measure Scale:</span>
+            {renderDistanceScaleInputs(true)}
+
+            <div className="w-px h-4 bg-blue-200 mx-0.5" />
+
+            <select
+              aria-label="Measurement Display Format"
+              value={effectiveMeasureSettings.displayMode}
+              onChange={(e) =>
+                onMeasureSettingsChange({
+                  displayMode: e.target.value as 'decimal' | 'fraction',
+                })
+              }
+              className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800"
+            >
+              <option value="decimal">Decimal</option>
+              <option value="fraction">
+                {effectiveDistanceScale.realUnit === 'ft' ? "Fractions (ft' in\")" : 'Fractions'}
+              </option>
+            </select>
+
+            {effectiveMeasureSettings.displayMode === 'fraction' && (
+              <select
+                aria-label="Fraction Rounding"
+                value={effectiveMeasureSettings.fractionPrecision}
+                onChange={(e) =>
+                  onMeasureSettingsChange({
+                    fractionPrecision: e.target.value as FractionPrecision,
+                  })
+                }
+                className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800"
+              >
+                {FRACTION_PRECISION_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              type="button"
+              data-measure-adv-trigger="true"
+              onClick={(e) => {
+                setMeasureAdvPos(computeFixedPos(e.currentTarget, 340));
+                setMeasureAdvOpen((v) => !v);
+              }}
+              className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors ${
+                measureAdvOpen
+                  ? 'bg-blue-600 border-blue-600 text-white'
+                  : 'bg-white border-blue-300 text-blue-700 hover:bg-blue-100/70'
+              }`}
+            >
+              <SlidersHorizontal className="w-3 h-3" />
+              <span>Advanced...</span>
+            </button>
+          </div>
+          <span className="hidden xl:inline text-[11px] text-slate-500 whitespace-nowrap">
+            Drag between two points on any page to measure in{' '}
+            <strong className="font-mono text-slate-700">{effectiveDistanceScale.realUnit}</strong>
+          </span>
+        </div>
+      )}
+
+      {/* Measure Advanced Settings Submenu Popover (shared across Home & Comment Format tabs) */}
+      <OverlayPortal id="ribbon-measure-adv-popover" open={measureAdvOpen && ctx.showDistanceScale}>
+        {({ zIndex, bringToFront }) => (
+          <div
+            ref={measureAdvMenuRef}
+            onPointerDownCapture={bringToFront}
+            style={{
+              top: Math.min(measureAdvPos.top, window.innerHeight - 390),
+              left: Math.max(8, Math.min(measureAdvPos.left, window.innerWidth - 356)),
+              zIndex,
+            }}
+            className="fixed w-[348px] bg-white border border-slate-200 rounded-lg shadow-2xl p-3.5 space-y-3 text-left whitespace-normal"
+          >
+          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+            <div className="flex items-center gap-1.5">
+              <Ruler className="w-4 h-4 text-blue-600" />
+              <span className="text-xs font-semibold text-slate-900">
+                Measure Advanced Settings
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMeasureAdvOpen(false)}
+              className="text-[11px] font-medium text-slate-500 hover:text-slate-800 px-1.5 py-0.5 rounded hover:bg-slate-100"
+            >
+              Done
+            </button>
+          </div>
+
+          {/* 1. Scale Calibration */}
+          <div className="space-y-1.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+              Measurement Scale
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {renderDistanceScaleInputs(true)}
+            </div>
+          </div>
+
+          {/* 2. Display Format & Rounding */}
+          <div className="space-y-1.5 border-t border-slate-100 pt-2.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+              Number Display & Precision
+            </span>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => onMeasureSettingsChange({ displayMode: 'decimal' })}
+                className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
+                  effectiveMeasureSettings.displayMode === 'decimal'
+                    ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                Decimal ({effectiveDistanceScale.realUnit})
+              </button>
+              <button
+                type="button"
+                onClick={() => onMeasureSettingsChange({ displayMode: 'fraction' })}
+                className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
+                  effectiveMeasureSettings.displayMode === 'fraction'
+                    ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                {effectiveDistanceScale.realUnit === 'ft'
+                  ? "Fractions (ft' in\")"
+                  : 'Fractions'}
+              </button>
+            </div>
+
+            {effectiveMeasureSettings.displayMode === 'fraction' && (
+              <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700 pt-0.5">
+                <span>
+                  {effectiveDistanceScale.realUnit === 'ft'
+                    ? 'Round inches to:'
+                    : 'Round fraction to:'}
+                </span>
+                <select
+                  value={effectiveMeasureSettings.fractionPrecision}
+                  onChange={(e) =>
+                    onMeasureSettingsChange({
+                      fractionPrecision: e.target.value as FractionPrecision,
+                    })
+                  }
+                  className="px-2 py-1 text-xs bg-slate-50 border border-slate-300 rounded text-slate-800"
+                >
+                  {FRACTION_PRECISION_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+
+          {/* 3. Text Size & Zoom Behavior */}
+          <div className="space-y-1.5 border-t border-slate-100 pt-2.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+              Text Size & Zoom Scaling
+            </span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-700">
+                {!effectiveMeasureSettings.scaleWithZoom
+                  ? `Text Size (${effectiveMeasureSettings.fontSize || 12}pt @ ${Math.round(scale * 100)}%):`
+                  : 'Text Size:'}
+              </span>
+              <select
+                value={effectiveMeasureSettings.fontSize || 12}
+                onChange={(e) => onMeasureSettingsChange({ fontSize: Number(e.target.value) })}
+                className="px-2 py-1 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded text-slate-800"
+              >
+                {FONT_SIZE_OPTIONS.map((sz) => (
+                  <option key={sz} value={sz}>
+                    {sz} pt
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                title="Fixed to PDF — Typical for printing: text remains locked to PDF geometry and scales with zoom."
+                onClick={() => onMeasureSettingsChange({ scaleWithZoom: true })}
+                className={`py-1.5 px-2 rounded border text-left transition-colors ${
+                  effectiveMeasureSettings.scaleWithZoom
+                    ? 'bg-blue-50 border-blue-500 text-blue-700'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <div className={`text-[11px] leading-tight ${effectiveMeasureSettings.scaleWithZoom ? 'font-semibold' : 'font-medium'}`}>
+                  Fixed to PDF
+                </div>
+                <div className="text-[9px] text-slate-500 mt-0.5">Typical for printing</div>
+              </button>
+              <button
+                type="button"
+                title="Fixed size on screen — Not for printing: text stays a fixed pixel size regardless of zoom."
+                onClick={() => onMeasureSettingsChange({ scaleWithZoom: false })}
+                className={`py-1.5 px-2 rounded border text-left transition-colors ${
+                  !effectiveMeasureSettings.scaleWithZoom
+                    ? 'bg-blue-50 border-blue-500 text-blue-700'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <div className={`text-[11px] leading-tight ${!effectiveMeasureSettings.scaleWithZoom ? 'font-semibold' : 'font-medium'}`}>
+                  Fixed size on screen
+                </div>
+                <div className="text-[9px] text-slate-500 mt-0.5">Not for printing</div>
+              </button>
+            </div>
+          </div>
+
+          {/* 4. Text Rotation & Page Rotation Fix */}
+          <div className="space-y-2 border-t border-slate-100 pt-2.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+              Text Orientation & Page Rotation
+            </span>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => onMeasureSettingsChange({ textRotationMode: 'line' })}
+                className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
+                  effectiveMeasureSettings.textRotationMode === 'line'
+                    ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                Rotate Along Line
+              </button>
+              <button
+                type="button"
+                onClick={() => onMeasureSettingsChange({ textRotationMode: 'upright' })}
+                className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
+                  effectiveMeasureSettings.textRotationMode === 'upright'
+                    ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                Always Upright
+              </button>
+            </div>
+
+            <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={effectiveMeasureSettings.recalculateOnRotate}
+                onChange={(e) =>
+                  onMeasureSettingsChange({ recalculateOnRotate: e.target.checked })
+                }
+                className="w-3.5 h-3.5 mt-0.5 accent-blue-600 rounded shrink-0"
+              />
+              <span className="text-[11px] text-slate-700 leading-snug">
+                Fix measurement text rendering when PDF page is rotated
+              </span>
+            </label>
+          </div>
+        </div>
+        )}
+      </OverlayPortal>
+      {/* Line Caps Advanced Settings Popover */}
+      <OverlayPortal id="ribbon-cap-adv-popover" open={capAdvOpen && ctx.showLineCaps}>
+        {({ zIndex, bringToFront }) => (
+          <div
+            ref={capAdvMenuRef}
+            onPointerDownCapture={bringToFront}
+            style={{
+              top: Math.min(capAdvPos.top, window.innerHeight - 340),
+              left: Math.max(8, Math.min(capAdvPos.left, window.innerWidth - 324)),
+              zIndex,
+            }}
+            className="fixed w-[316px] bg-white border border-slate-200 rounded-lg shadow-2xl p-3.5 space-y-3 text-left whitespace-normal"
+          >
+          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+            <div className="flex items-center gap-1.5">
+              <Link className="w-4 h-4 text-blue-600" />
+              <span className="text-xs font-semibold text-slate-900">
+                Line Caps Settings
+                {capScopeTools.length === 1 && (
+                  <span className="ml-1 text-blue-700 capitalize">
+                    ({formatToolOrTypeLabel(capScopeTools[0])})
+                  </span>
+                )}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCapAdvOpen(false)}
+              className="text-[11px] font-medium text-slate-500 hover:text-slate-800 px-1.5 py-0.5 rounded hover:bg-slate-100"
+            >
+              Done
+            </button>
+          </div>
+
+          {/* 1. Independent Link Controls */}
+          <div className="space-y-2">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+              Independent Link Controls (Start &amp; End)
+            </span>
+            <label className="flex items-start gap-2 cursor-pointer select-none p-1.5 rounded hover:bg-slate-50 border border-slate-100">
+              <input
+                type="checkbox"
+                checked={allCapTypeLinked}
+                onChange={(e) =>
+                  onUpdateToolCapLinkSettings(capScopeTools, { linkCapType: e.target.checked })
+                }
+                className="w-3.5 h-3.5 mt-0.5 accent-blue-600 rounded shrink-0"
+              />
+              <div>
+                <div className="text-[11px] font-semibold text-slate-800">
+                  Link Cap Symbol Choice
+                </div>
+                <div className="text-[10px] text-slate-500 leading-snug">
+                  Keep the Start &amp; End cap shape (e.g. Arrow vs. Dot) synchronized.
+                </div>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-2 cursor-pointer select-none p-1.5 rounded hover:bg-slate-50 border border-slate-100">
+              <input
+                type="checkbox"
+                checked={allCapAlignLinked}
+                onChange={(e) =>
+                  onUpdateToolCapLinkSettings(capScopeTools, { linkCapAlign: e.target.checked })
+                }
+                className="w-3.5 h-3.5 mt-0.5 accent-blue-600 rounded shrink-0"
+              />
+              <div>
+                <div className="text-[11px] font-semibold text-slate-800">
+                  Link Edge / Center Setting
+                </div>
+                <div className="text-[10px] text-slate-500 leading-snug">
+                  Keep Edge vs. Center anchor placement synchronized between Start &amp; End.
+                </div>
+              </div>
+            </label>
+          </div>
+
+          {/* 2. Ribbon Link Button Behavior */}
+          <div className="space-y-1.5 border-t border-slate-100 pt-2.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+              Ribbon Link Button Action
+            </span>
+            <div className="space-y-1">
+              {(
+                [
+                  {
+                    value: 'both' as const,
+                    label: 'Both Symbol & Edge/Center',
+                    desc: 'Toggles both cap symbol and Edge/Center linking simultaneously',
+                  },
+                  {
+                    value: 'type-only' as const,
+                    label: 'Cap Symbol Choice Only',
+                    desc: 'Only links or decouples the cap symbol choice',
+                  },
+                  {
+                    value: 'align-only' as const,
+                    label: 'Edge / Center Setting Only',
+                    desc: 'Only links or decouples the Edge vs. Center setting',
+                  },
+                ] as const
+              ).map((mode) => {
+                const active = primaryCapAction === mode.value;
+                return (
+                  <button
+                    key={mode.value}
+                    type="button"
+                    onClick={() =>
+                      onUpdateToolCapLinkSettings(capScopeTools, { ribbonButtonAction: mode.value })
+                    }
+                    className={`w-full text-left px-2.5 py-1.5 rounded border transition-colors ${
+                      active
+                        ? 'bg-blue-50 border-blue-500 text-blue-800'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold">{mode.label}</span>
+                      {active && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                    </div>
+                    <div className="text-[10px] text-slate-500 leading-snug mt-0.5">
+                      {mode.desc}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+        )}
+      </OverlayPortal>
+
+      {/* Quick Tag Settings Popover */}
+      <OverlayPortal id="ribbon-quick-tag-popover" open={quickTagOpen}>
+        {({ zIndex, bringToFront }) => {
+          const commitMarginDraft = () => {
+            const parsed = parseFloat(quickTagMarginDraft);
+            if (!Number.isFinite(parsed) || parsed < 0) {
+              setQuickTagMarginDraft(
+                quickTagSettings.unit === 'in'
+                  ? Number((quickTagSettings.topMarginPt / 72).toFixed(3)).toString()
+                  : Number(quickTagSettings.topMarginPt.toFixed(1)).toString()
+              );
+              return;
+            }
+            const nextPt = quickTagSettings.unit === 'in' ? parsed * 72 : parsed;
+            const clampedPt = Math.max(0, Math.min(720, Math.round(nextPt * 100) / 100));
+            onUpdateQuickTagSettings?.({ topMarginPt: clampedPt });
+          };
+
+          const commitFontDraft = () => {
+            const parsed = parseFloat(quickTagFontDraft);
+            if (!Number.isFinite(parsed) || parsed < 6) {
+              setQuickTagFontDraft(String(quickTagSettings.fontSize));
+              return;
+            }
+            const clamped = Math.max(6, Math.min(144, Math.round(parsed * 10) / 10));
+            onUpdateQuickTagSettings?.({ fontSize: clamped });
+          };
+
+          return (
+            <div
+              ref={quickTagMenuRef}
+              onPointerDownCapture={bringToFront}
+              style={{
+                top: Math.min(quickTagPos.top, window.innerHeight - 310),
+                left: Math.max(8, Math.min(quickTagPos.left, window.innerWidth - 276)),
+                zIndex,
+              }}
+              className="fixed w-[268px] bg-white border border-slate-200 rounded-lg shadow-2xl p-3 space-y-3 text-left whitespace-normal"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <div className="flex items-center gap-1.5">
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600" />
+                  <span className="text-xs font-semibold text-slate-900">Tag Settings</span>
+                </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onResetQuickTagSettings?.()}
+                    title="Reset to defaults (0.5 in, 32 pt, Red, Transparent)"
+                    className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-500 hover:text-slate-800 px-1.5 py-0.5 rounded hover:bg-slate-100"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5" />
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      commitMarginDraft();
+                      commitFontDraft();
+                      setQuickTagOpen(false);
+                    }}
+                    className="text-[11px] font-medium text-slate-600 hover:text-slate-900 px-1.5 py-0.5 rounded hover:bg-slate-100"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+
+              {/* 1. Top Margin */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    Top Margin
+                  </span>
+                  <span className="text-[10px] text-slate-400 tabular-nums">
+                    {quickTagSettings.unit === 'in'
+                      ? `${Number(quickTagSettings.topMarginPt.toFixed(1))} pt`
+                      : `${Number((quickTagSettings.topMarginPt / 72).toFixed(2))} in`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    step={quickTagSettings.unit === 'in' ? '0.05' : '1'}
+                    min="0"
+                    max={quickTagSettings.unit === 'in' ? '10' : '720'}
+                    value={quickTagMarginDraft}
+                    onChange={(e) => setQuickTagMarginDraft(e.target.value)}
+                    onBlur={commitMarginDraft}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        commitMarginDraft();
+                      }
+                    }}
+                    aria-label="Tag top margin"
+                    className="flex-1 h-7 px-2 text-xs border border-slate-300 rounded text-slate-800 bg-white tabular-nums focus:outline-none focus:border-blue-500"
+                  />
+                  <div className="inline-flex rounded border border-slate-300 overflow-hidden shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        commitMarginDraft();
+                        onUpdateQuickTagSettings?.({ unit: 'in' });
+                      }}
+                      className={`px-2 py-1 text-[11px] font-medium transition-colors ${
+                        quickTagSettings.unit === 'in'
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      in
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        commitMarginDraft();
+                        onUpdateQuickTagSettings?.({ unit: 'pt' });
+                      }}
+                      className={`px-2 py-1 text-[11px] font-medium border-l border-slate-300 transition-colors ${
+                        quickTagSettings.unit === 'pt'
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      pt
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Font Size */}
+              <div className="space-y-1">
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Font Size (pt)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateQuickTagSettings?.({
+                        fontSize: Math.max(6, quickTagSettings.fontSize - 2),
+                      })
+                    }
+                    className="w-7 h-7 flex items-center justify-center rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-xs font-semibold"
+                    aria-label="Decrease tag font size"
+                  >
+                    -
+                  </button>
+                  <input
+                    type="number"
+                    min="6"
+                    max="144"
+                    step="1"
+                    value={quickTagFontDraft}
+                    onChange={(e) => setQuickTagFontDraft(e.target.value)}
+                    onBlur={commitFontDraft}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        commitFontDraft();
+                      }
+                    }}
+                    aria-label="Tag font size in points"
+                    className="flex-1 h-7 px-2 text-xs text-center border border-slate-300 rounded text-slate-800 bg-white tabular-nums focus:outline-none focus:border-blue-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateQuickTagSettings?.({
+                        fontSize: Math.min(144, quickTagSettings.fontSize + 2),
+                      })
+                    }
+                    className="w-7 h-7 flex items-center justify-center rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-xs font-semibold"
+                    aria-label="Increase tag font size"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+
+              {/* 3. Text Color */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    Text Color
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400 uppercase">
+                    {quickTagSettings.textColor}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {QUICK_TEXT_COLORS.map((c) => {
+                    const active =
+                      quickTagSettings.textColor.toUpperCase() === c.toUpperCase();
+                    return (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => onUpdateQuickTagSettings?.({ textColor: c })}
+                        title={c}
+                        aria-label={`Set tag color ${c}`}
+                        className={`w-5 h-5 rounded border transition-transform ${
+                          active
+                            ? 'ring-2 ring-blue-500 ring-offset-1 border-slate-400 scale-105'
+                            : 'border-slate-300 hover:scale-105'
+                        }`}
+                        style={{ backgroundColor: c }}
+                      />
+                    );
+                  })}
+                  <label
+                    title="Custom color"
+                    className="ml-auto w-6 h-6 rounded border border-slate-300 overflow-hidden cursor-pointer flex items-center justify-center bg-white hover:border-slate-400"
+                  >
+                    <input
+                      type="color"
+                      value={quickTagSettings.textColor}
+                      onChange={(e) =>
+                        onUpdateQuickTagSettings?.({ textColor: e.target.value })
+                      }
+                      aria-label="Custom tag text color"
+                      className="w-8 h-8 -m-1 cursor-pointer border-0 p-0"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {/* 4. Background */}
+              <div className="space-y-1">
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Background
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateQuickTagSettings?.({ background: 'transparent' })
+                    }
+                    className={`px-2 py-1.5 rounded border text-[11px] font-medium transition-colors ${
+                      quickTagSettings.background === 'transparent'
+                        ? 'bg-blue-50 border-blue-500 text-blue-700'
+                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    Transparent
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateQuickTagSettings?.({ background: 'white' })}
+                    className={`px-2 py-1.5 rounded border text-[11px] font-medium transition-colors ${
+                      quickTagSettings.background === 'white'
+                        ? 'bg-blue-50 border-blue-500 text-blue-700'
+                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    White
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        }}
+      </OverlayPortal>
+    </div>
+  );
+};

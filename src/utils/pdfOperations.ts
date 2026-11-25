@@ -1,0 +1,3034 @@
+import {
+  LineCapStyle as PdfLineCapStyle,
+  LineJoinStyle as PdfLineJoinStyle,
+  PDFDocument,
+  PDFFont,
+  PDFNumber,
+  PDFOperator,
+  PDFOperatorNames,
+  PDFPage,
+  StandardFonts,
+  degrees,
+  popGraphicsState,
+  pushGraphicsState,
+  rgb,
+  setCharacterSpacing,
+  setLineJoin,
+  setWordSpacing,
+} from 'pdf-lib';
+import { sanitizeAndNormalizePdf } from './pdfSanitizer';
+import {
+  AnnotationStyle,
+  DistanceScale,
+  DistanceUnit,
+  ExportLayoutWarning,
+  ExportSanitizationSummary,
+  FractionPrecision,
+  LayerDirection,
+  LineCapAlign,
+  LineCapStyle,
+  MeasureSettings,
+  PdfAnnotation,
+} from '../types/pdf';
+import {
+  computeTypewriterFitScale,
+  getTypewriterBaselineOffsetPt,
+  getTypewriterBorderPt,
+} from './typewriterLayout';
+import { getPdfDashArray } from './styleCapabilities';
+import {
+  DEFAULT_MEASURE_SETTINGS,
+  computeClippedLineEndpoints,
+  computeMeasureTextAngleDeg,
+  getCapMetrics,
+  resolveCapAlign,
+} from './lineCaps';
+import { computeFormFieldFontSizePt, wrapTextToWidthPt } from './formFieldFit';
+import { getStampSymbolById, rasterizeStampSymbolToPngBytes } from './stampSymbols';
+import {
+  computeNextTabX,
+  findWinAnsiUnsupportedChars,
+  getAnnotationRuns,
+  measureSingleLineWithTabs,
+  sanitizeAnnotationContent,
+  sanitizePdfWinAnsiText,
+  sanitizeTextForWinAnsiDetailed,
+  splitRunsIntoLines,
+} from './richText';
+import {
+  TEXTBOX_MIN_SIZE_PT,
+  computeTextboxBoxMetrics,
+  getPdfRotationBasis,
+  isTextboxAutoGrowRightClamped,
+  localBoxPointToPdf,
+  normalizeAngleDeg,
+  resolveRotatedBoxGeometry,
+  resolveTextboxEffectiveFontSizePt,
+} from './textboxLayout';
+
+function measurePdfStyledTextPt(
+  text: string,
+  font: PDFFont,
+  sizePt: number,
+  style: AnnotationStyle,
+  fitScale = 1,
+  includeTrailingLetterSpace = false
+): number {
+  if (!text) return 0;
+  const scaleX = Math.max(0.1, (style.charScaleX ?? 100) / 100);
+  const letterSp = (style.letterSpacing ?? 0) * fitScale;
+  const wordSp = (style.wordSpacing ?? 0) * fitScale;
+  const rawW = font.widthOfTextAtSize(text, sizePt);
+  const spaceCount = (text.match(/ /g) || []).length;
+  const charCount = includeTrailingLetterSpace ? text.length : Math.max(0, text.length - 1);
+  return Math.max(0, rawW * scaleX + charCount * letterSp + spaceCount * wordSp);
+}
+
+function drawStyledPdfText(
+  page: PDFPage,
+  text: string,
+  opts: Parameters<PDFPage['drawText']>[1],
+  style: AnnotationStyle,
+  fitScale = 1
+): void {
+  if (!text) return;
+  const scaleX = Math.max(0.1, (style.charScaleX ?? 100) / 100);
+  const letterSp = (style.letterSpacing ?? 0) * fitScale;
+  const wordSp = (style.wordSpacing ?? 0) * fitScale;
+  const needsTextState =
+    Math.abs(scaleX - 1) > 1e-4 || Math.abs(letterSp) > 1e-4 || Math.abs(wordSp) > 1e-4;
+  if (!needsTextState) {
+    page.drawText(text, opts);
+    return;
+  }
+  page.pushOperators(
+    pushGraphicsState(),
+    setCharacterSpacing(letterSp / scaleX),
+    setWordSpacing(wordSp / scaleX),
+    PDFOperator.of(PDFOperatorNames.SetTextHorizontalScaling, [PDFNumber.of(scaleX * 100)])
+  );
+  page.drawText(text, opts);
+  page.pushOperators(
+    setCharacterSpacing(0),
+    setWordSpacing(0),
+    PDFOperator.of(PDFOperatorNames.SetTextHorizontalScaling, [PDFNumber.of(100)]),
+    popGraphicsState()
+  );
+}
+
+export class PdfFlattenError extends Error {
+  failingAnnotationId?: string;
+  failingAnnotationType?: string;
+  failingAnnotationPage?: number;
+  failingTextSample?: string;
+  failingCharCodes?: Array<{ char: string; codeHex: string; index: number }>;
+  stepLogs: string[];
+
+  constructor(
+    message: string,
+    opts: {
+      cause?: unknown;
+      annot?: PdfAnnotation;
+      failingCharCodes?: Array<{ char: string; codeHex: string; index: number }>;
+      stepLogs?: string[];
+    }
+  ) {
+    super(message);
+    this.name = 'PdfFlattenError';
+    if (opts.cause instanceof Error && opts.cause.stack) {
+      this.stack = `${this.name}: ${message}\nCaused by: ${opts.cause.stack}`;
+    }
+    if (opts.annot) {
+      this.failingAnnotationId = opts.annot.id;
+      this.failingAnnotationType = opts.annot.type;
+      this.failingAnnotationPage = opts.annot.pageNumber;
+      if (opts.annot.text) {
+        this.failingTextSample = opts.annot.text.slice(0, 160);
+      }
+    }
+    this.failingCharCodes = opts.failingCharCodes;
+    this.stepLogs = opts.stepLogs || [];
+  }
+}
+
+export const DEFAULT_DISTANCE_SCALE: DistanceScale = {
+  paperValue: 1,
+  paperUnit: 'in',
+  realValue: 1,
+  realUnit: 'in',
+};
+
+/**
+ * Reorders selected annotations in the unified z-order stack (array index 0 = bottommost above PDF canvas,
+ * last index = topmost). Move Up / Move Down step across same-page neighbors so single-step clicks
+ * always produce visible z-order changes on the active page.
+ */
+export function reorderAnnotations(
+  annotations: PdfAnnotation[],
+  selectedIds: string[],
+  direction: LayerDirection
+): PdfAnnotation[] {
+  if (selectedIds.length === 0 || annotations.length <= 1) return annotations;
+  const selSet = new Set(selectedIds);
+  const selectedItems = annotations.filter((a) => selSet.has(a.id));
+  if (selectedItems.length === 0) return annotations;
+
+  if (direction === 'front') {
+    const rest = annotations.filter((a) => !selSet.has(a.id));
+    return [...rest, ...selectedItems];
+  }
+
+  if (direction === 'back') {
+    const rest = annotations.filter((a) => !selSet.has(a.id));
+    return [...selectedItems, ...rest];
+  }
+
+  const next = [...annotations];
+  const targetPages = new Set(selectedItems.map((a) => a.pageNumber));
+
+  for (const pageNum of targetPages) {
+    const pageIndices: number[] = [];
+    for (let i = 0; i < next.length; i++) {
+      if (next[i].pageNumber === pageNum) pageIndices.push(i);
+    }
+
+    if (direction === 'forward') {
+      for (let k = pageIndices.length - 2; k >= 0; k--) {
+        const idxA = pageIndices[k];
+        const idxB = pageIndices[k + 1];
+        if (selSet.has(next[idxA].id) && !selSet.has(next[idxB].id)) {
+          const tmp = next[idxA];
+          next[idxA] = next[idxB];
+          next[idxB] = tmp;
+        }
+      }
+    } else if (direction === 'backward') {
+      for (let k = 1; k < pageIndices.length; k++) {
+        const idxPrev = pageIndices[k - 1];
+        const idxCurr = pageIndices[k];
+        if (selSet.has(next[idxCurr].id) && !selSet.has(next[idxPrev].id)) {
+          const tmp = next[idxPrev];
+          next[idxPrev] = next[idxCurr];
+          next[idxCurr] = tmp;
+        }
+      }
+    }
+  }
+
+  return next;
+}
+
+function gcdInt(a: number, b: number): number {
+  let x = Math.abs(Math.round(a));
+  let y = Math.abs(Math.round(b));
+  while (y !== 0) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x || 1;
+}
+
+function formatFractionQty(
+  val: number,
+  precision: FractionPrecision
+): { whole: number; num: number; den: number } {
+  const denom = Number(precision);
+  const totalTicks = Math.round(val * denom);
+  const whole = Math.floor(totalTicks / denom);
+  const remTicks = totalTicks % denom;
+  if (remTicks === 0) return { whole, num: 0, den: 1 };
+  const g = gcdInt(remTicks, denom);
+  return { whole, num: remTicks / g, den: denom / g };
+}
+
+/**
+ * Computes formatted real-world distance between two PDF-point coordinates (72 pt = 1 in)
+ * using the configured paper-to-real scale and Measure formatting settings.
+ */
+export function computeScaledDistanceLabel(
+  x1Pt: number,
+  y1Pt: number,
+  x2Pt: number,
+  y2Pt: number,
+  scaleCfg?: DistanceScale,
+  legacyUnit?: DistanceUnit,
+  measureSettings?: MeasureSettings
+): string {
+  const distPt = Math.hypot(x2Pt - x1Pt, y2Pt - y1Pt);
+  const cfg: DistanceScale = scaleCfg || {
+    paperValue: 1,
+    paperUnit: legacyUnit && legacyUnit !== 'ft' && legacyUnit !== 'm' ? legacyUnit : 'in',
+    realValue: 1,
+    realUnit: legacyUnit || 'in',
+  };
+
+  let distPaper = distPt / 72; // default inches
+  if (cfg.paperUnit === 'pt') distPaper = distPt;
+  else if (cfg.paperUnit === 'mm') distPaper = (distPt / 72) * 25.4;
+  else if (cfg.paperUnit === 'cm') distPaper = (distPt / 72) * 2.54;
+
+  const safePaperVal = cfg.paperValue > 0 ? cfg.paperValue : 1;
+  const safeRealVal = cfg.realValue > 0 ? cfg.realValue : 1;
+  const realDist = (distPaper / safePaperVal) * safeRealVal;
+
+  if (measureSettings?.displayMode === 'fraction') {
+    const precision = measureSettings.fractionPrecision || '16';
+    if (cfg.realUnit === 'ft') {
+      const totalInches = Math.max(0, realDist * 12);
+      if (precision === 'none') {
+        let feet = Math.floor(totalInches / 12 + 1e-9);
+        let remIn = Math.max(0, totalInches - feet * 12);
+        if (remIn >= 11.99995) {
+          feet += 1;
+          remIn = 0;
+        }
+        const remStr = Number(remIn.toFixed(3));
+        return `${feet}' ${remStr}"`;
+      }
+      const denom = Number(precision);
+      const totalTicks = Math.round(totalInches * denom);
+      const wholeInches = Math.floor(totalTicks / denom);
+      const remTicks = totalTicks % denom;
+      const feet = Math.floor(wholeInches / 12);
+      const inches = wholeInches % 12;
+      if (remTicks === 0) {
+        return `${feet}' ${inches}"`;
+      }
+      const g = gcdInt(remTicks, denom);
+      return `${feet}' ${inches} ${remTicks / g}/${denom / g}"`;
+    }
+
+    if (precision === 'none') {
+      return `${Number(realDist.toFixed(4))} ${cfg.realUnit}`;
+    }
+    const { whole, num, den } = formatFractionQty(Math.max(0, realDist), precision);
+    if (num === 0) return `${whole} ${cfg.realUnit}`;
+    if (whole === 0) return `${num}/${den} ${cfg.realUnit}`;
+    return `${whole} ${num}/${den} ${cfg.realUnit}`;
+  }
+
+  const decimals = cfg.realUnit === 'pt' ? 0 : cfg.realUnit === 'mm' ? 1 : 2;
+  return `${realDist.toFixed(decimals)} ${cfg.realUnit}`;
+}
+
+function normalizeDeg(deg: number): 0 | 90 | 180 | 270 {
+  const m = (((Math.round(deg / 90) * 90) % 360) + 360) % 360;
+  if (m === 90 || m === 180 || m === 270) return m;
+  return 0;
+}
+
+export function rotateNormalizedPoint(
+  px: number,
+  py: number,
+  deg: number
+): { x: number; y: number } {
+  const d = normalizeDeg(deg);
+  if (d === 90) return { x: 1 - py, y: px };
+  if (d === 180) return { x: 1 - px, y: 1 - py };
+  if (d === 270) return { x: py, y: 1 - px };
+  return { x: px, y: py };
+}
+
+export function rotateNormalizedBox(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  deg: number
+): { x: number; y: number; width: number; height: number } {
+  const d = normalizeDeg(deg);
+  if (d === 90) {
+    return {
+      x: Math.max(0, 1 - y - height),
+      y: Math.max(0, x),
+      width: height,
+      height: width,
+    };
+  }
+  if (d === 180) {
+    return {
+      x: Math.max(0, 1 - x - width),
+      y: Math.max(0, 1 - y - height),
+      width,
+      height,
+    };
+  }
+  if (d === 270) {
+    return {
+      x: Math.max(0, y),
+      y: Math.max(0, 1 - x - width),
+      width: height,
+      height: width,
+    };
+  }
+  return { x, y, width, height };
+}
+
+/**
+ * Transforms all annotations on targetPages to align with a page rotation of deltaDegrees.
+ */
+export function rotateAnnotationsForPages(
+  annotations: PdfAnnotation[],
+  targetPages: number[],
+  deltaDegrees: number,
+  options?: {
+    recalculateMeasureText?: boolean;
+    defaultMeasureSettings?: MeasureSettings;
+    pageDimensions?: Record<number, { width: number; height: number }>;
+  }
+): PdfAnnotation[] {
+  const d = normalizeDeg(deltaDegrees);
+  if (d === 0) return annotations;
+  const pageSet = new Set(targetPages);
+  const recalcMeasure = options?.recalculateMeasureText ?? true;
+
+  return annotations.map((annot) => {
+    if (!pageSet.has(annot.pageNumber)) return annot;
+    const nextRotation = normalizeAngleDeg((annot.rotation || 0) + d);
+
+    if (annot.type === 'line' || annot.type === 'arrow' || annot.type === 'distance') {
+      const p1 = rotateNormalizedPoint(annot.x, annot.y, d);
+      const p2 = rotateNormalizedPoint(
+        annot.x2 ?? annot.x + annot.width,
+        annot.y2 ?? annot.y + annot.height,
+        d
+      );
+
+      let nextLockedAngle = annot.lockedTextAngleDeg;
+      if (annot.type === 'distance') {
+        if (recalcMeasure) {
+          nextLockedAngle = undefined;
+        } else {
+          const dim = options?.pageDimensions?.[annot.pageNumber] || { width: 612, height: 792 };
+          const x1Pt = annot.x * dim.width;
+          const y1Pt = annot.y * dim.height;
+          const x2Pt = (annot.x2 ?? annot.x + annot.width) * dim.width;
+          const y2Pt = (annot.y2 ?? annot.y + annot.height) * dim.height;
+          const mode = (
+            annot.measureSettings ||
+            options?.defaultMeasureSettings ||
+            DEFAULT_MEASURE_SETTINGS
+          ).textRotationMode;
+          const prevAngle = computeMeasureTextAngleDeg(
+            x1Pt,
+            y1Pt,
+            x2Pt,
+            y2Pt,
+            mode,
+            annot.lockedTextAngleDeg
+          );
+          const rawNext = prevAngle + deltaDegrees;
+          const wrapped = ((((rawNext + 180) % 360) + 360) % 360) - 180;
+          nextLockedAngle = wrapped === -180 ? 180 : wrapped;
+        }
+      }
+
+      return {
+        ...annot,
+        x: p1.x,
+        y: p1.y,
+        x2: p2.x,
+        y2: p2.y,
+        width: Math.max(0.01, Math.abs(p2.x - p1.x)),
+        height: Math.max(0.01, Math.abs(p2.y - p1.y)),
+        lockedTextAngleDeg: nextLockedAngle,
+        rotation: nextRotation,
+      };
+    }
+
+    const box = rotateNormalizedBox(annot.x, annot.y, annot.width, annot.height, d);
+    const rotatedRects = annot.rects
+      ? annot.rects.map((r) => rotateNormalizedBox(r.x, r.y, r.width, r.height, d))
+      : undefined;
+    const rotatedInkPaths = annot.inkPaths
+      ? annot.inkPaths.map((path) => path.map((pt) => rotateNormalizedPoint(pt.x, pt.y, d)))
+      : undefined;
+
+    if (annot.type === 'callout' && annot.pointerX !== undefined && annot.pointerY !== undefined) {
+      const ptr = rotateNormalizedPoint(annot.pointerX, annot.pointerY, d);
+      return {
+        ...annot,
+        ...box,
+        rects: rotatedRects,
+        inkPaths: rotatedInkPaths,
+        pointerX: ptr.x,
+        pointerY: ptr.y,
+        rotation: nextRotation,
+      };
+    }
+
+    return {
+      ...annot,
+      ...box,
+      rects: rotatedRects,
+      inkPaths: rotatedInkPaths,
+      rotation: nextRotation,
+    };
+  });
+}
+
+function hexToRgb(hex: string) {
+  const clean = hex.replace('#', '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean;
+  const num = parseInt(full, 16);
+  if (Number.isNaN(num)) return rgb(0.15, 0.39, 0.92);
+  const r = ((num >> 16) & 255) / 255;
+  const g = ((num >> 8) & 255) / 255;
+  const b = (num & 255) / 255;
+  return rgb(r, g, b);
+}
+
+async function loadNormalizedPdfDocument(pdfBytes: Uint8Array): Promise<PDFDocument> {
+  try {
+    const doc = await PDFDocument.load(pdfBytes, {
+      ignoreEncryption: false,
+      throwOnInvalidObject: false,
+      updateMetadata: false,
+    });
+    if (!doc.isEncrypted && doc.getPageCount() > 0) {
+      return doc;
+    }
+  } catch {
+    // Fall through to 3-Tier Sanitization Funnel
+  }
+  const { cleanPdfBytes } = await sanitizeAndNormalizePdf(pdfBytes);
+  return PDFDocument.load(cleanPdfBytes, {
+    ignoreEncryption: false,
+    throwOnInvalidObject: false,
+    updateMetadata: false,
+  });
+}
+
+/**
+ * Rotates specified 1-indexed pages by deltaDegrees (e.g. 90, -90, 180).
+ */
+export async function rotatePdfPages(
+  pdfBytes: Uint8Array,
+  pageNumbers: number[],
+  deltaDegrees: number
+): Promise<Uint8Array> {
+  const pdfDoc = await loadNormalizedPdfDocument(pdfBytes);
+  const pages = pdfDoc.getPages();
+  pageNumbers.forEach((pNum) => {
+    const page = pages[pNum - 1];
+    if (page) {
+      const current = page.getRotation().angle;
+      const next = (((current + deltaDegrees) % 360) + 360) % 360;
+      page.setRotation(degrees(next));
+    }
+  });
+  return pdfDoc.save({ useObjectStreams: false });
+}
+
+/**
+ * Inserts a blank page before or after the specified 1-indexed page number.
+ */
+export async function insertBlankPdfPage(
+  pdfBytes: Uint8Array,
+  targetPageNumber: number,
+  position: 'before' | 'after',
+  width = 612,
+  height = 792
+): Promise<Uint8Array> {
+  const pdfDoc = await loadNormalizedPdfDocument(pdfBytes);
+  const insertIndex = position === 'before' ? Math.max(0, targetPageNumber - 1) : targetPageNumber;
+  pdfDoc.insertPage(insertIndex, [width, height]);
+  return pdfDoc.save({ useObjectStreams: false });
+}
+
+/**
+ * Merges all pages from an external PDF file into the active document at targetPageNumber.
+ */
+export async function mergeExternalPdf(
+  pdfBytes: Uint8Array,
+  externalBytes: Uint8Array,
+  targetPageNumber: number,
+  position: 'before' | 'after'
+): Promise<{ bytes: Uint8Array; insertedCount: number }> {
+  const targetDoc = await loadNormalizedPdfDocument(pdfBytes);
+  const sourceDoc = await loadNormalizedPdfDocument(externalBytes);
+  const indices = sourceDoc.getPageIndices();
+  const copiedPages = await targetDoc.copyPages(sourceDoc, indices);
+
+  let insertIndex = position === 'before' ? Math.max(0, targetPageNumber - 1) : targetPageNumber;
+  copiedPages.forEach((page) => {
+    targetDoc.insertPage(insertIndex, page);
+    insertIndex += 1;
+  });
+
+  return {
+    bytes: await targetDoc.save({ useObjectStreams: false }),
+    insertedCount: copiedPages.length,
+  };
+}
+
+/**
+ * Returns the page count of a PDF byte buffer without modifying its contents.
+ */
+export async function getPdfPageCount(pdfBytes: Uint8Array): Promise<number> {
+  const doc = await loadNormalizedPdfDocument(pdfBytes);
+  return doc.getPageCount();
+}
+
+/**
+ * Merges one or more external PDF buffers sequentially starting at `insertAtPage` (1-indexed;
+ * pass `1` to insert at start, or `targetPageCount + 1` to append at end).
+ */
+export async function mergeExternalPdfsAtPosition(
+  pdfBytes: Uint8Array,
+  externalFilesBytes: Uint8Array[],
+  insertAtPage: number
+): Promise<{
+  bytes: Uint8Array;
+  insertedCounts: number[];
+  totalInserted: number;
+  targetTotalBefore: number;
+}> {
+  const targetDoc = await loadNormalizedPdfDocument(pdfBytes);
+  const targetTotalBefore = targetDoc.getPageCount();
+  let insertIndex = Math.max(0, Math.min(targetTotalBefore, Math.floor(insertAtPage) - 1));
+
+  const insertedCounts: number[] = [];
+  let totalInserted = 0;
+
+  for (const extBytes of externalFilesBytes) {
+    const sourceDoc = await loadNormalizedPdfDocument(extBytes);
+    const indices = sourceDoc.getPageIndices();
+    const copiedPages = await targetDoc.copyPages(sourceDoc, indices);
+    copiedPages.forEach((page) => {
+      targetDoc.insertPage(insertIndex, page);
+      insertIndex += 1;
+    });
+    insertedCounts.push(copiedPages.length);
+    totalInserted += copiedPages.length;
+  }
+
+  return {
+    bytes: await targetDoc.save({ useObjectStreams: false }),
+    insertedCounts,
+    totalInserted,
+    targetTotalBefore,
+  };
+}
+
+/**
+ * Deletes specified 1-indexed pages from the document.
+ */
+export async function deletePdfPages(pdfBytes: Uint8Array, pageNumbers: number[]): Promise<Uint8Array> {
+  const pdfDoc = await loadNormalizedPdfDocument(pdfBytes);
+  const total = pdfDoc.getPageCount();
+  const uniqueSortedDesc = Array.from(new Set(pageNumbers))
+    .filter((n) => n >= 1 && n <= total)
+    .sort((a, b) => b - a);
+
+  if (uniqueSortedDesc.length >= total) {
+    throw new Error('Cannot delete all pages from the document.');
+  }
+
+  uniqueSortedDesc.forEach((pNum) => {
+    pdfDoc.removePage(pNum - 1);
+  });
+
+  return pdfDoc.save({ useObjectStreams: false });
+}
+
+/**
+ * Extracts specified 1-indexed pages into a standalone PDF document.
+ */
+export async function extractPdfPages(pdfBytes: Uint8Array, pageNumbers: number[]): Promise<Uint8Array> {
+  const sourceDoc = await loadNormalizedPdfDocument(pdfBytes);
+  const total = sourceDoc.getPageCount();
+  const validIndices = Array.from(new Set(pageNumbers))
+    .filter((n) => n >= 1 && n <= total)
+    .sort((a, b) => a - b)
+    .map((n) => n - 1);
+
+  if (validIndices.length === 0) {
+    throw new Error('No valid pages selected for extraction.');
+  }
+
+  const outDoc = await PDFDocument.create({ updateMetadata: false });
+  const copied = await outDoc.copyPages(sourceDoc, validIndices);
+  copied.forEach((p) => outDoc.addPage(p));
+  return outDoc.save({ useObjectStreams: false });
+}
+
+/**
+ * Reorders pages of a PDF document according to a complete 1-indexed permutation
+ * (`newOrderOldPages[newIdx] = oldPageNumber`).
+ */
+export async function reorderPdfPages(
+  pdfBytes: Uint8Array,
+  newOrderOldPages: number[]
+): Promise<Uint8Array> {
+  const sourceDoc = await loadNormalizedPdfDocument(pdfBytes);
+  const total = sourceDoc.getPageCount();
+  if (newOrderOldPages.length !== total) {
+    throw new Error('Invalid page permutation length.');
+  }
+  const seen = new Set<number>();
+  const zeroIndices: number[] = [];
+  for (const oldPage of newOrderOldPages) {
+    const p = Math.floor(oldPage);
+    if (p < 1 || p > total || seen.has(p)) {
+      throw new Error('Invalid page permutation indices.');
+    }
+    seen.add(p);
+    zeroIndices.push(p - 1);
+  }
+
+  const outDoc = await PDFDocument.create({ updateMetadata: false });
+  const copied = await outDoc.copyPages(sourceDoc, zeroIndices);
+  copied.forEach((p) => outDoc.addPage(p));
+  return outDoc.save({ useObjectStreams: false });
+}
+
+function drawPdfLineCap(
+  page: PDFPage,
+  px: number,
+  py: number,
+  outwardAngle: number,
+  cap: LineCapStyle | undefined,
+  align: LineCapAlign | undefined,
+  color: ReturnType<typeof rgb>,
+  strokeWidth: number,
+  opacity: number,
+  pageRot = 0
+) {
+  if (!cap || cap === 'none') return;
+  const resolvedAlign = resolveCapAlign(cap, align);
+  const m = getCapMetrics(strokeWidth);
+  const size = m.arrowLen;
+  const cos = Math.cos(outwardAngle);
+  const sin = Math.sin(outwardAngle);
+  const toWorld = (lx: number, ly: number) => ({
+    x: px + lx * cos - ly * sin,
+    y: py + lx * sin + ly * cos,
+  });
+
+  switch (cap) {
+    case 'closed-arrow': {
+      const shiftX = resolvedAlign === 'center' ? size / 2 : 0;
+      const tip = toWorld(shiftX, 0);
+      const p1 = toWorld(-size + shiftX, -m.arrowHalfW);
+      const p2 = toWorld(-size + shiftX, m.arrowHalfW);
+      page.drawSvgPath(`M ${tip.x} ${tip.y} L ${p1.x} ${p1.y} L ${p2.x} ${p2.y} Z`, {
+        color,
+        opacity,
+      });
+      break;
+    }
+    case 'open-arrow': {
+      const shiftX = resolvedAlign === 'center' ? size / 2 : 0;
+      const tip = toWorld(shiftX, 0);
+      const p1 = toWorld(-size + shiftX, -m.arrowHalfW);
+      const p2 = toWorld(-size + shiftX, m.arrowHalfW);
+      page.drawLine({ start: p1, end: tip, thickness: m.capSw, color, opacity });
+      page.drawLine({ start: tip, end: p2, thickness: m.capSw, color, opacity });
+      break;
+    }
+    case 'stealth-arrow': {
+      const shiftX = resolvedAlign === 'center' ? size * 0.575 : 0;
+      const tip = toWorld(shiftX, 0);
+      const p1 = toWorld(-size * 1.15 + shiftX, -size * 0.5);
+      const p2 = toWorld(-size * 0.72 + shiftX, 0);
+      const p3 = toWorld(-size * 1.15 + shiftX, size * 0.5);
+      page.drawSvgPath(`M ${tip.x} ${tip.y} L ${p1.x} ${p1.y} L ${p2.x} ${p2.y} L ${p3.x} ${p3.y} Z`, {
+        color,
+        opacity,
+      });
+      break;
+    }
+    case 'reverse-closed-arrow': {
+      const shiftX = resolvedAlign === 'center' ? size / 2 : 0;
+      const tip = toWorld(-size + shiftX, 0);
+      const p1 = toWorld(shiftX, -m.arrowHalfW);
+      const p2 = toWorld(shiftX, m.arrowHalfW);
+      page.drawSvgPath(`M ${tip.x} ${tip.y} L ${p1.x} ${p1.y} L ${p2.x} ${p2.y} Z`, {
+        color,
+        opacity,
+      });
+      break;
+    }
+    case 'reverse-open-arrow': {
+      const shiftX = resolvedAlign === 'center' ? size / 2 : 0;
+      const tip = toWorld(-size + shiftX, 0);
+      const p1 = toWorld(shiftX, -m.arrowHalfW);
+      const p2 = toWorld(shiftX, m.arrowHalfW);
+      page.drawLine({ start: p1, end: tip, thickness: m.capSw, color, opacity });
+      page.drawLine({ start: tip, end: p2, thickness: m.capSw, color, opacity });
+      break;
+    }
+    case 'reverse-stealth-arrow': {
+      const shiftX = resolvedAlign === 'center' ? size * 0.575 : 0;
+      const tip = toWorld(-size * 1.15 + shiftX, 0);
+      const p1 = toWorld(shiftX, -size * 0.5);
+      const p2 = toWorld(-size * 0.43 + shiftX, 0);
+      const p3 = toWorld(shiftX, size * 0.5);
+      page.drawSvgPath(`M ${tip.x} ${tip.y} L ${p1.x} ${p1.y} L ${p2.x} ${p2.y} L ${p3.x} ${p3.y} Z`, {
+        color,
+        opacity,
+      });
+      break;
+    }
+    case 'dot': {
+      const cxOff = resolvedAlign === 'edge' ? -m.dotR : 0;
+      const c = toWorld(cxOff, 0);
+      page.drawCircle({
+        x: c.x,
+        y: c.y,
+        size: m.dotR,
+        color,
+        opacity,
+      });
+      break;
+    }
+    case 'open-dot': {
+      const cxOff = resolvedAlign === 'edge' ? -(m.openDotR + m.openDotSw / 2) : 0;
+      const c = toWorld(cxOff, 0);
+      page.drawCircle({
+        x: c.x,
+        y: c.y,
+        size: m.openDotR,
+        color: rgb(1, 1, 1),
+        borderColor: color,
+        borderWidth: m.openDotSw,
+        opacity,
+        borderOpacity: opacity,
+      });
+      break;
+    }
+    case 'square': {
+      const s = m.squareSide / 2;
+      const shiftX = resolvedAlign === 'edge' ? -s : 0;
+      const p1 = toWorld(-s + shiftX, -s);
+      const p2 = toWorld(s + shiftX, -s);
+      const p3 = toWorld(s + shiftX, s);
+      const p4 = toWorld(-s + shiftX, s);
+      page.drawSvgPath(`M ${p1.x} ${p1.y} L ${p2.x} ${p2.y} L ${p3.x} ${p3.y} L ${p4.x} ${p4.y} Z`, {
+        color,
+        opacity,
+      });
+      break;
+    }
+    case 'diamond': {
+      const d = m.diamondHalfLen;
+      const w = m.diamondHalfW;
+      const shiftX = resolvedAlign === 'edge' ? -d : 0;
+      const p1 = toWorld(d + shiftX, 0);
+      const p2 = toWorld(shiftX, w);
+      const p3 = toWorld(-d + shiftX, 0);
+      const p4 = toWorld(shiftX, -w);
+      page.drawSvgPath(`M ${p1.x} ${p1.y} L ${p2.x} ${p2.y} L ${p3.x} ${p3.y} L ${p4.x} ${p4.y} Z`, {
+        color,
+        opacity,
+      });
+      break;
+    }
+    case 'tick': {
+      const t = m.tickHalfLen;
+      const shiftX = resolvedAlign === 'edge' ? -m.capSw / 2 : 0;
+      const p1 = toWorld(shiftX, -t);
+      const p2 = toWorld(shiftX, t);
+      page.drawLine({
+        start: p1,
+        end: p2,
+        thickness: m.capSw,
+        color,
+        opacity,
+      });
+      break;
+    }
+    case 'arch-slash': {
+      const d = m.archHalfSpan;
+      const shiftX = resolvedAlign === 'edge' ? -(m.capSw * Math.sqrt(2)) / 2 : 0;
+      const p1 = toWorld(-d + shiftX, -d);
+      const p2 = toWorld(d + shiftX, d);
+      page.drawLine({
+        start: p1,
+        end: p2,
+        thickness: m.capSw,
+        color,
+        opacity,
+      });
+      break;
+    }
+    case 'half-stroke': {
+      const d = m.archHalfSpan;
+      const shiftX = resolvedAlign === 'edge' ? -m.capSw / 2 : 0;
+      const viewAngle = outwardAngle - (pageRot * Math.PI) / 180;
+      const cosV = Math.cos(viewAngle);
+      const flipSide = cosV > 1e-6 || (Math.abs(cosV) <= 1e-6 && Math.sin(viewAngle) > 0);
+      const tailY = flipSide ? d : -d;
+      const tip = toWorld(shiftX, 0);
+      const tail = toWorld(-d + shiftX, tailY);
+      page.drawLine({
+        start: tail,
+        end: tip,
+        thickness: m.capSw,
+        color,
+        opacity,
+        lineCap: PdfLineCapStyle.Round,
+      });
+      break;
+    }
+  }
+}
+
+/**
+ * Flattens all interactive annotations, drawings, textboxes, measurements,
+ * checkmarks, form fields, and signatures permanently into the PDF pages.
+ */
+export async function flattenAnnotationsToPdf(
+  pdfBytes: Uint8Array,
+  annotations: PdfAnnotation[],
+  defaultMeasureSettings?: MeasureSettings,
+  stepLogs?: string[],
+  exportSanitizationOut?: ExportSanitizationSummary
+): Promise<Uint8Array> {
+  const log = (msg: string) => {
+    if (stepLogs) stepLogs.push(`[${new Date().toISOString()}] ${msg}`);
+  };
+
+  log(`Loading working PDF (${pdfBytes.byteLength} bytes) for flattening ${annotations.length} annotation(s)`);
+  const pdfDoc = await loadNormalizedPdfDocument(pdfBytes);
+
+  const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const helveticaOblique = await pdfDoc.embedFont(StandardFonts.HelveticaOblique);
+  const helveticaBoldOblique = await pdfDoc.embedFont(StandardFonts.HelveticaBoldOblique);
+
+  const times = await pdfDoc.embedFont(StandardFonts.TimesRoman);
+  const timesBold = await pdfDoc.embedFont(StandardFonts.TimesRomanBold);
+  const timesItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanItalic);
+  const timesBoldItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanBoldItalic);
+
+  const courier = await pdfDoc.embedFont(StandardFonts.Courier);
+  const courierBold = await pdfDoc.embedFont(StandardFonts.CourierBold);
+  const courierOblique = await pdfDoc.embedFont(StandardFonts.CourierOblique);
+  const courierBoldOblique = await pdfDoc.embedFont(StandardFonts.CourierBoldOblique);
+
+  log('Embedded standard PDF font families (Helvetica, Times, Courier)');
+
+  const pickPdfFont = (
+    fontFamily?: string,
+    fontWeight?: 'normal' | 'bold',
+    fontStyle?: 'normal' | 'italic'
+  ): PDFFont => {
+    const fam = (fontFamily || '').toLowerCase();
+    const isBold = fontWeight === 'bold';
+    const isItalic = fontStyle === 'italic';
+
+    if (fam.includes('times') || fam.includes('georgia') || fam.includes('serif')) {
+      if (isBold && isItalic) return timesBoldItalic;
+      if (isBold) return timesBold;
+      if (isItalic) return timesItalic;
+      return times;
+    }
+    if (fam.includes('courier') || fam.includes('mono') || fam.includes('jetbrains')) {
+      if (isBold && isItalic) return courierBoldOblique;
+      if (isBold) return courierBold;
+      if (isItalic) return courierOblique;
+      return courier;
+    }
+    if (isBold && isItalic) return helveticaBoldOblique;
+    if (isBold) return helveticaBold;
+    if (isItalic) return helveticaOblique;
+    return helvetica;
+  };
+
+  const pages = pdfDoc.getPages();
+  log(`PDF loaded successfully (${pages.length} page(s))`);
+
+  for (let annotIdx = 0; annotIdx < annotations.length; annotIdx++) {
+    const rawAnnot = annotations[annotIdx];
+    const page = pages[rawAnnot.pageNumber - 1];
+    if (!page) {
+      log(`Skipping annotation ${rawAnnot.id} (${rawAnnot.type}): page ${rawAnnot.pageNumber} out of range`);
+      continue;
+    }
+
+    try {
+      const { width: pw, height: ph } = page.getSize();
+      const pageRot = normalizeDeg(page.getRotation().angle);
+      const rawCwRot = normalizeAngleDeg(rawAnnot.rotation || 0);
+      // Relative CW rotation vs raw MediaBox, converted to pdf-lib CCW degrees
+      const relCw = normalizeAngleDeg(rawCwRot - pageRot);
+      const ccwDeg = normalizeAngleDeg(-relCw);
+
+      // Map displayed rotated-viewport normalized coords back to raw MediaBox coords if rotated
+      let annot =
+        pageRot === 0
+          ? rawAnnot
+          : rotateAnnotationsForPages([rawAnnot], [rawAnnot.pageNumber], -pageRot)[0];
+
+      // Stage 3 Export Safety Net: ensure annotation text, runs, and default values are valid WinAnsi
+      if (annot.text || (annot.runs && annot.runs.length > 0) || annot.formField?.defaultValue) {
+        const origPreview = (annot.text || annot.formField?.defaultValue || '').slice(0, 120);
+        const contentSan = sanitizeAnnotationContent(annot, (st) =>
+          pickPdfFont(st.fontFamily, st.fontWeight, st.fontStyle)
+        );
+        let defaultValSanReport: ReturnType<typeof sanitizeTextForWinAnsiDetailed> | null = null;
+        let nextDefaultVal = annot.formField?.defaultValue;
+        if (annot.type === 'form-textfield' && !annot.text && annot.formField?.defaultValue) {
+          const baseFont = pickPdfFont(
+            annot.style.fontFamily,
+            annot.style.fontWeight,
+            annot.style.fontStyle
+          );
+          defaultValSanReport = sanitizeTextForWinAnsiDetailed(annot.formField.defaultValue, {
+            font: baseFont,
+            preserveTabs: true,
+          });
+          if (defaultValSanReport.changed) {
+            nextDefaultVal = defaultValSanReport.text;
+          }
+        }
+
+        if (contentSan.changed || (defaultValSanReport && defaultValSanReport.changed)) {
+          annot = {
+            ...annot,
+            text: contentSan.text,
+            runs: contentSan.runs,
+            ...(annot.formField && nextDefaultVal !== annot.formField.defaultValue
+              ? { formField: { ...annot.formField, defaultValue: nextDefaultVal } }
+              : {}),
+          };
+        }
+
+        const outliers = [
+          ...contentSan.report.strippedOutliers,
+          ...(defaultValSanReport?.strippedOutliers || []),
+        ];
+        const fallbacks = [
+          ...contentSan.report.diacriticFallbacks,
+          ...(defaultValSanReport?.diacriticFallbacks || []),
+        ];
+        const ctrlCount =
+          contentSan.report.strippedControlCount + (defaultValSanReport?.strippedControlCount || 0);
+        const typoCount =
+          contentSan.report.typographicNormalizedCount +
+          (defaultValSanReport?.typographicNormalizedCount || 0);
+
+        if (exportSanitizationOut) {
+          exportSanitizationOut.totalTypographicNormalized += typoCount;
+          if (outliers.length > 0 || fallbacks.length > 0 || ctrlCount > 0) {
+            exportSanitizationOut.totalAffectedAnnotations += 1;
+            exportSanitizationOut.totalStrippedControls += ctrlCount;
+            for (const o of outliers) {
+              if (!exportSanitizationOut.allStrippedOutliers.includes(o)) {
+                exportSanitizationOut.allStrippedOutliers.push(o);
+              }
+            }
+            for (const f of fallbacks) {
+              if (
+                !exportSanitizationOut.allDiacriticFallbacks.some(
+                  (x) => x.from === f.from && x.to === f.to
+                )
+              ) {
+                exportSanitizationOut.allDiacriticFallbacks.push(f);
+              }
+            }
+            const uniqueEntryOutliers = Array.from(new Set(outliers));
+            const uniqueEntryFallbacks = fallbacks.filter(
+              (f, idx, arr) =>
+                arr.findIndex((x) => x.from === f.from && x.to === f.to) === idx
+            );
+            exportSanitizationOut.entries.push({
+              annotationId: rawAnnot.id,
+              annotationType: rawAnnot.type,
+              pageNumber: rawAnnot.pageNumber,
+              originalSample: origPreview,
+              cleanedSample: (contentSan.text || nextDefaultVal || '').slice(0, 120),
+              strippedOutliers: uniqueEntryOutliers,
+              diacriticFallbacks: uniqueEntryFallbacks,
+              strippedControlCount: ctrlCount,
+              typographicNormalizedCount: typoCount,
+            });
+            log(
+              `Stage 3 export sanitization on ${rawAnnot.type} (p.${rawAnnot.pageNumber}): stripped=[${uniqueEntryOutliers.join(', ')}] fallbacks=[${uniqueEntryFallbacks.map((f) => `${f.from}->${f.to}`).join(', ')}] controls=${ctrlCount}`
+            );
+          }
+        }
+      }
+
+      const x = annot.x * pw;
+      const w = annot.width * pw;
+      const h = annot.height * ph;
+      // Top-left normalized y -> PDF bottom-left y
+      const topY = ph - annot.y * ph;
+      const bottomY = topY - h;
+
+    const hasStroke = Boolean(annot.style.strokeColor && annot.style.strokeColor !== 'transparent');
+    const strokeColor = hexToRgb(hasStroke ? annot.style.strokeColor : '#2563EB');
+    const hasFill = Boolean(annot.style.fillColor && annot.style.fillColor !== 'transparent');
+    const fillColor = hexToRgb(hasFill ? annot.style.fillColor : '#FFED00');
+    const textColor = hexToRgb(annot.style.textColor || '#0F172A');
+    const opacity = annot.style.opacity ?? 1;
+    const borderOp = (annot.style.borderOpacity ?? 1) * opacity;
+    const defaultFillOp =
+      annot.type === 'rect'
+        ? 1
+        : annot.type === 'oval' || annot.type === 'cloud'
+        ? 0.35
+        : annot.type === 'textbox'
+        ? 1
+        : annot.type === 'callout'
+        ? 0.95
+        : annot.type === 'form-textfield'
+        ? 0.88
+        : annot.type === 'image-stamp'
+        ? 1
+        : annot.type === 'area-highlight'
+        ? 0.85
+        : annot.type === 'highlight'
+        ? 0.92
+        : 0;
+    const fillOp = (annot.style.fillOpacity ?? defaultFillOp) * opacity;
+    const textOp = (annot.style.textOpacity ?? 1) * opacity;
+    const strokeWidth = annot.style.strokeWidth ?? 2;
+    const borderDashArray = getPdfDashArray(annot.style.lineStyle, strokeWidth);
+    const baseFontSize = annot.style.fontSize || 12;
+    const isSupOrSub =
+      annot.style.textScript === 'superscript' || annot.style.textScript === 'subscript';
+    const fontSize = isSupOrSub ? Math.max(4, baseFontSize * 0.72) : baseFontSize;
+    const activePdfFont = pickPdfFont(
+      annot.style.fontFamily,
+      annot.style.fontWeight,
+      annot.style.fontStyle
+    );
+
+    switch (annot.type) {
+      case 'highlight':
+      case 'area-highlight': {
+        const hlOpacity = Math.min(fillOp, 0.45);
+        if (annot.rects && annot.rects.length > 0) {
+          annot.rects.forEach((r) => {
+            const rx = r.x * pw;
+            const rw = r.width * pw;
+            const rh = r.height * ph;
+            const rBottomY = ph - r.y * ph - rh;
+            page.drawRectangle({
+              x: rx,
+              y: rBottomY,
+              width: Math.max(4, rw),
+              height: Math.max(4, rh),
+              color: fillColor,
+              opacity: hlOpacity,
+            });
+          });
+        } else {
+          page.drawRectangle({
+            x,
+            y: bottomY,
+            width: Math.max(4, w),
+            height: Math.max(4, h),
+            color: fillColor,
+            opacity: hlOpacity,
+          });
+        }
+        break;
+      }
+
+      case 'rect':
+      case 'cloud': {
+        page.drawRectangle({
+          x,
+          y: bottomY,
+          width: Math.max(4, w),
+          height: Math.max(4, h),
+          borderColor: hasStroke && borderOp > 0 && strokeWidth > 0 ? strokeColor : undefined,
+          borderWidth: hasStroke && borderOp > 0 ? strokeWidth : 0,
+          borderDashArray,
+          borderOpacity: hasStroke ? borderOp : 0,
+          color: hasFill && fillOp > 0 ? fillColor : undefined,
+          opacity: hasFill && fillOp > 0 ? fillOp : undefined,
+        });
+        break;
+      }
+
+      case 'oval': {
+        page.drawEllipse({
+          x: x + w / 2,
+          y: bottomY + h / 2,
+          xScale: Math.max(2, w / 2),
+          yScale: Math.max(2, h / 2),
+          borderColor: hasStroke && borderOp > 0 && strokeWidth > 0 ? strokeColor : undefined,
+          borderWidth: hasStroke && borderOp > 0 ? strokeWidth : 0,
+          borderDashArray,
+          borderOpacity: hasStroke ? borderOp : 0,
+          color: hasFill && fillOp > 0 ? fillColor : undefined,
+          opacity: hasFill && fillOp > 0 ? fillOp : undefined,
+        });
+        break;
+      }
+
+      case 'line':
+      case 'arrow':
+      case 'distance': {
+        const x1 = annot.x * pw;
+        const y1 = ph - annot.y * ph;
+        const x2 = (annot.x2 ?? annot.x + annot.width) * pw;
+        const y2 = ph - (annot.y2 ?? annot.y + annot.height) * ph;
+
+        const startCap: LineCapStyle = annot.style.lineStartCap || (annot.type === 'distance' ? 'tick' : 'none');
+        const endCap: LineCapStyle =
+          annot.style.lineEndCap ||
+          (annot.type === 'arrow' ? 'closed-arrow' : annot.type === 'distance' ? 'tick' : 'none');
+        const startAlign = annot.style.lineStartCapAlign;
+        const endAlign = annot.style.lineEndCapAlign;
+
+        const clipped = computeClippedLineEndpoints(
+          x1,
+          y1,
+          x2,
+          y2,
+          startCap,
+          startAlign,
+          endCap,
+          endAlign,
+          strokeWidth
+        );
+
+        page.drawLine({
+          start: { x: clipped.sx1, y: clipped.sy1 },
+          end: { x: clipped.sx2, y: clipped.sy2 },
+          thickness: strokeWidth,
+          dashArray: borderDashArray,
+          color: strokeColor,
+          opacity: borderOp,
+        });
+
+        const forwardAngle = Math.atan2(y2 - y1, x2 - x1);
+        drawPdfLineCap(page, x1, y1, forwardAngle + Math.PI, startCap, startAlign, strokeColor, strokeWidth, borderOp, pageRot);
+        drawPdfLineCap(page, x2, y2, forwardAngle, endCap, endAlign, strokeColor, strokeWidth, borderOp, pageRot);
+
+        if (annot.type === 'distance') {
+          const mSettings = annot.measureSettings || defaultMeasureSettings || DEFAULT_MEASURE_SETTINGS;
+          const rawLabel = computeScaledDistanceLabel(
+            x1,
+            y1,
+            x2,
+            y2,
+            annot.distanceScale,
+            annot.distanceUnit,
+            mSettings
+          );
+          const label = sanitizePdfWinAnsiText(rawLabel, courierBold, true);
+          const midX = (x1 + x2) / 2;
+          const midY = (y1 + y2) / 2;
+
+          // Compute exact screen-space text angle (using displayed viewport coords)
+          const rawPw = pageRot === 90 || pageRot === 270 ? ph : pw;
+          const rawPh = pageRot === 90 || pageRot === 270 ? pw : ph;
+          const svgDeg = computeMeasureTextAngleDeg(
+            rawAnnot.x * rawPw,
+            rawAnnot.y * rawPh,
+            (rawAnnot.x2 ?? rawAnnot.x + rawAnnot.width) * rawPw,
+            (rawAnnot.y2 ?? rawAnnot.y + rawAnnot.height) * rawPh,
+            mSettings.textRotationMode,
+            rawAnnot.lockedTextAngleDeg
+          );
+          const pdfCcwDeg = pageRot - svgDeg;
+          const rad = (pdfCcwDeg * Math.PI) / 180;
+          const cosR = Math.cos(rad);
+          const sinR = Math.sin(rad);
+
+          const labelFontSize = Math.max(4, mSettings.fontSize || annot.style.fontSize || 12);
+          const textW = courierBold.widthOfTextAtSize(label, labelFontSize);
+          const padX = Math.max(4, labelFontSize * 0.45);
+          const boxW = Math.max(labelFontSize * 3, textW + padX * 2);
+          const boxH = Math.max(12, labelFontSize * 1.45);
+
+          const bx = midX + (-boxW / 2) * cosR - (-boxH / 2) * sinR;
+          const by = midY + (-boxW / 2) * sinR + (-boxH / 2) * cosR;
+          page.drawRectangle({
+            x: bx,
+            y: by,
+            width: boxW,
+            height: boxH,
+            color: rgb(1, 1, 1),
+            borderColor: strokeColor,
+            borderWidth: 0.75,
+            rotate: degrees(pdfCcwDeg),
+          });
+
+          const tx = midX + (-textW / 2) * cosR - (-labelFontSize * 0.32) * sinR;
+          const ty = midY + (-textW / 2) * sinR + (-labelFontSize * 0.32) * cosR;
+          page.drawText(label, {
+            x: tx,
+            y: ty,
+            size: labelFontSize,
+            font: courierBold,
+            color: strokeColor,
+            rotate: degrees(pdfCcwDeg),
+          });
+        }
+        break;
+      }
+
+      case 'checkmark': {
+        const pts = [
+          { lx: 0.15, ly: 0.55 },
+          { lx: 0.42, ly: 0.82 },
+          { lx: 0.88, ly: 0.2 },
+        ].map(({ lx, ly }) => {
+          let rx = lx;
+          let ry = ly;
+          if (relCw === 90) {
+            rx = 1 - ly;
+            ry = lx;
+          } else if (relCw === 180) {
+            rx = 1 - lx;
+            ry = 1 - ly;
+          } else if (relCw === 270) {
+            rx = ly;
+            ry = 1 - lx;
+          }
+          return {
+            px: x + rx * Math.max(14, w || 20),
+            py: topY - ry * Math.max(14, h || 20),
+          };
+        });
+        page.drawLine({
+          start: { x: pts[0].px, y: pts[0].py },
+          end: { x: pts[1].px, y: pts[1].py },
+          thickness: Math.max(1.5, strokeWidth),
+          color: strokeColor,
+          opacity: borderOp,
+        });
+        page.drawLine({
+          start: { x: pts[1].px, y: pts[1].py },
+          end: { x: pts[2].px, y: pts[2].py },
+          thickness: Math.max(1.5, strokeWidth),
+          color: strokeColor,
+          opacity: borderOp,
+        });
+        break;
+      }
+
+      case 'typewriter': {
+        const recordTwLayoutWarning = (
+          reason: ExportLayoutWarning['reason'],
+          message: string
+        ) => {
+          log(`Layout notice (${rawAnnot.type}, p.${rawAnnot.pageNumber}, id=${rawAnnot.id}): ${message}`);
+          if (!exportSanitizationOut) return;
+          if (!exportSanitizationOut.layoutWarnings) {
+            exportSanitizationOut.layoutWarnings = [];
+          }
+          if (
+            !exportSanitizationOut.layoutWarnings.some(
+              (lw) => lw.annotationId === rawAnnot.id && lw.reason === reason
+            )
+          ) {
+            exportSanitizationOut.layoutWarnings.push({
+              annotationId: rawAnnot.id,
+              annotationType: rawAnnot.type,
+              pageNumber: rawAnnot.pageNumber,
+              reason,
+              message,
+            });
+          }
+        };
+
+        const twBorderPt =
+          hasStroke && borderOp > 0 && strokeWidth > 0 ? getTypewriterBorderPt(annot.style) : 0;
+        const padX = twBorderPt + 2;
+        const padY = twBorderPt;
+        const outerSpanW = ccwDeg === 90 || ccwDeg === 270 ? h : w;
+        const outerSpanH = ccwDeg === 90 || ccwDeg === 270 ? w : h;
+
+        const fitScale = computeTypewriterFitScale(annot, outerSpanW, outerSpanH);
+        const effFontSize = fontSize * fitScale;
+        const rawRuns = getAnnotationRuns(annot);
+        const align = annot.style.textAlign || annot.textAlign || 'left';
+        const vAlign = annot.style.verticalAlign || 'top';
+        const lhRatio = Math.max(0.8, annot.style.lineHeight ?? 1);
+        const indentPt = (annot.style.textIndentLevel ?? 0) * 14 * fitScale;
+        const spaceBeforePt = (annot.style.spaceBefore ?? 0) * fitScale;
+        const spaceAfterPt = (annot.style.spaceAfter ?? 0) * fitScale;
+        const runLines = splitRunsIntoLines(rawRuns);
+
+        const tabStopWidth = Math.max(
+          1,
+          measurePdfStyledTextPt(' ', activePdfFont, effFontSize, annot.style, fitScale) * 4
+        );
+
+        interface PreparedTabSubSeg {
+          isTab: boolean;
+          text: string;
+          segStyle: AnnotationStyle;
+          segPdfFont: PDFFont;
+          segBaseSize: number;
+          segSize: number;
+          segW: number;
+        }
+
+        interface PreparedTypewriterLine {
+          segs: PreparedTabSubSeg[];
+          totalLineW: number;
+          lineH: number;
+          baselineOff: number;
+        }
+
+        const buildTypewriterLineSegs = (
+          lineRuns: ReturnType<typeof getAnnotationRuns>
+        ): PreparedTypewriterLine => {
+          const segs: PreparedTabSubSeg[] = [];
+          let relX = 0;
+          let lineMaxMetricPt = effFontSize;
+          let lineFontFam = annot.style.fontFamily;
+          let lineFontWeight = annot.style.fontWeight;
+          let lineFontStyle = annot.style.fontStyle;
+
+          for (const seg of lineRuns) {
+            const segStyle = { ...annot.style, ...(seg.style || {}) };
+            const segPdfFont = pickPdfFont(
+              segStyle.fontFamily,
+              segStyle.fontWeight,
+              segStyle.fontStyle
+            );
+            const segBaseSize = (segStyle.fontSize || 12) * fitScale;
+            const segSupOrSub =
+              segStyle.textScript === 'superscript' || segStyle.textScript === 'subscript';
+            const segSize = segSupOrSub ? Math.max(2, segBaseSize * 0.72) : segBaseSize;
+            const safeTxt = sanitizePdfWinAnsiText(seg.text, segPdfFont, false);
+            if (!safeTxt) continue;
+            if (segSize > lineMaxMetricPt) {
+              lineMaxMetricPt = segSize;
+              lineFontFam = segStyle.fontFamily;
+              lineFontWeight = segStyle.fontWeight;
+              lineFontStyle = segStyle.fontStyle;
+            }
+            const parts = safeTxt.split(/(\t)/g);
+            for (const part of parts) {
+              if (!part) continue;
+              if (part === '\t') {
+                const nextRelX = computeNextTabX(0, relX, tabStopWidth);
+                const tabW = Math.max(0, nextRelX - relX);
+                segs.push({
+                  isTab: true,
+                  text: '',
+                  segStyle,
+                  segPdfFont,
+                  segBaseSize,
+                  segSize,
+                  segW: tabW,
+                });
+                relX = nextRelX;
+              } else {
+                const subW = measurePdfStyledTextPt(
+                  part,
+                  segPdfFont,
+                  segSize,
+                  segStyle,
+                  fitScale,
+                  true
+                );
+                segs.push({
+                  isTab: false,
+                  text: part,
+                  segStyle,
+                  segPdfFont,
+                  segBaseSize,
+                  segSize,
+                  segW: subW,
+                });
+                relX += subW;
+              }
+            }
+          }
+
+          let totalLineW = relX;
+          if (segs.length > 0) {
+            let lastNonTabIdx = -1;
+            for (let i = 0; i < segs.length; i++) {
+              if (!segs[i].isTab) lastNonTabIdx = i;
+            }
+            if (lastNonTabIdx >= 0) {
+              const lastSeg = segs[lastNonTabIdx];
+              lastSeg.segW = measurePdfStyledTextPt(
+                lastSeg.text,
+                lastSeg.segPdfFont,
+                lastSeg.segSize,
+                lastSeg.segStyle,
+                fitScale,
+                false
+              );
+            }
+            let rx = 0;
+            for (const s of segs) {
+              if (s.isTab) {
+                const nextRx = computeNextTabX(0, rx, tabStopWidth);
+                s.segW = Math.max(0, nextRx - rx);
+                rx = nextRx;
+              } else {
+                rx += s.segW;
+              }
+            }
+            totalLineW = rx;
+          }
+
+          return {
+            segs,
+            totalLineW,
+            lineH: lineMaxMetricPt * lhRatio,
+            baselineOff: getTypewriterBaselineOffsetPt(
+              lineMaxMetricPt,
+              lhRatio,
+              lineFontFam,
+              lineFontWeight,
+              lineFontStyle
+            ),
+          };
+        };
+
+        const preparedLines = runLines.map(buildTypewriterLineSegs);
+        const totalLinesH = preparedLines.reduce((acc, l) => acc + l.lineH, 0);
+        const totalBlockH =
+          totalLinesH + preparedLines.length * (spaceBeforePt + spaceAfterPt);
+        const maxLineW = preparedLines.reduce((acc, l) => Math.max(acc, l.totalLineW), 0);
+
+        const drawnSpanH = !annot.typewriterShrinkToFit
+          ? Math.max(4, outerSpanH, totalBlockH + twBorderPt * 2)
+          : Math.max(4, outerSpanH);
+
+        if ((hasStroke && borderOp > 0 && strokeWidth > 0) || (hasFill && fillOp > 0)) {
+          let rectX = x;
+          let rectY = topY - drawnSpanH;
+          let rectW = Math.max(8, outerSpanW);
+          let rectH = drawnSpanH;
+          if (ccwDeg === 90) {
+            rectX = x;
+            rectY = bottomY;
+            rectW = drawnSpanH;
+            rectH = Math.max(8, outerSpanW);
+          } else if (ccwDeg === 180) {
+            rectX = x;
+            rectY = bottomY;
+            rectW = Math.max(8, outerSpanW);
+            rectH = drawnSpanH;
+          } else if (ccwDeg === 270) {
+            rectX = x + w - drawnSpanH;
+            rectY = bottomY;
+            rectW = drawnSpanH;
+            rectH = Math.max(8, outerSpanW);
+          }
+          page.drawRectangle({
+            x: rectX,
+            y: rectY,
+            width: rectW,
+            height: rectH,
+            color: hasFill && fillOp > 0 ? fillColor : undefined,
+            opacity: hasFill && fillOp > 0 ? fillOp : undefined,
+            borderColor: hasStroke && borderOp > 0 && strokeWidth > 0 ? strokeColor : undefined,
+            borderWidth: hasStroke && borderOp > 0 ? Math.max(0.75, strokeWidth * 0.75) : 0,
+            borderDashArray,
+            borderOpacity: hasStroke ? borderOp : 0,
+          });
+        }
+
+        const innerW = Math.max(2, outerSpanW - padX * 2);
+        const innerH = Math.max(effFontSize, drawnSpanH - padY * 2);
+        const vShiftPt =
+          vAlign === 'middle'
+            ? Math.max(0, (innerH - totalBlockH) / 2)
+            : vAlign === 'bottom'
+            ? Math.max(0, innerH - totalBlockH)
+            : 0;
+
+        let anyPageOverflow = false;
+        let cursorFromTop = padY + vShiftPt;
+
+        if (ccwDeg === 0) {
+          for (const prepLine of preparedLines) {
+            const { segs: preparedSegs, totalLineW, lineH, baselineOff } = prepLine;
+            let localOffsetX = padX + indentPt;
+            if (align === 'center') {
+              localOffsetX = padX + indentPt + Math.max(0, (innerW - indentPt - totalLineW) / 2);
+            } else if (align === 'right') {
+              localOffsetX = Math.max(padX + indentPt, outerSpanW - padX - totalLineW);
+            }
+
+            cursorFromTop += spaceBeforePt;
+            const baseX = x + localOffsetX;
+            let curX = baseX;
+            const baseLineY = topY - cursorFromTop - baselineOff;
+            cursorFromTop += lineH + spaceAfterPt;
+
+            if (baseLineY < 0 || baseLineY > ph || baseX < -1 || baseX + totalLineW > pw + 1) {
+              anyPageOverflow = true;
+            }
+
+            for (const s of preparedSegs) {
+              const scriptShiftPt =
+                s.segStyle.textScript === 'superscript'
+                  ? s.segBaseSize * 0.28
+                  : s.segStyle.textScript === 'subscript'
+                  ? -s.segBaseSize * 0.24
+                  : 0;
+              const ty = baseLineY + scriptShiftPt;
+              const segColor = hexToRgb(s.segStyle.textColor || annot.style.textColor || '#0F172A');
+              const segOpacity = (s.segStyle.textOpacity ?? 1) * opacity;
+              const segBg =
+                s.segStyle.textHighlightColor && s.segStyle.textHighlightColor !== 'transparent'
+                  ? hexToRgb(s.segStyle.textHighlightColor)
+                  : undefined;
+
+              if (s.isTab) {
+                const nextTabX = computeNextTabX(baseX, curX, tabStopWidth);
+                const tabW = Math.max(0, nextTabX - curX);
+                if (segBg && tabW > 0) {
+                  page.drawRectangle({
+                    x: curX - 0.5,
+                    y: ty - s.segSize * 0.22,
+                    width: tabW + 1,
+                    height: s.segSize * 1.12,
+                    color: segBg,
+                    opacity: opacity * 0.85,
+                  });
+                }
+                if (tabW > 0) {
+                  if (s.segStyle.underline) {
+                    page.drawLine({
+                      start: { x: curX, y: ty - Math.max(1.2, s.segSize * 0.1) },
+                      end: { x: nextTabX, y: ty - Math.max(1.2, s.segSize * 0.1) },
+                      thickness: Math.max(0.75, s.segSize * 0.06),
+                      color: segColor,
+                      opacity: segOpacity,
+                    });
+                  }
+                  if (s.segStyle.strikethrough) {
+                    page.drawLine({
+                      start: { x: curX, y: ty + s.segSize * 0.32 },
+                      end: { x: nextTabX, y: ty + s.segSize * 0.32 },
+                      thickness: Math.max(0.75, s.segSize * 0.06),
+                      color: segColor,
+                      opacity: segOpacity,
+                    });
+                  }
+                }
+                curX = nextTabX;
+                continue;
+              }
+
+              if (segBg && s.segW > 0) {
+                page.drawRectangle({
+                  x: curX - 0.5,
+                  y: ty - s.segSize * 0.22,
+                  width: s.segW + 1,
+                  height: s.segSize * 1.12,
+                  color: segBg,
+                  opacity: opacity * 0.85,
+                });
+              }
+              if (s.text) {
+                drawStyledPdfText(
+                  page,
+                  s.text,
+                  {
+                    x: curX,
+                    y: ty,
+                    size: s.segSize,
+                    font: s.segPdfFont,
+                    color: segColor,
+                    opacity: segOpacity,
+                  },
+                  s.segStyle,
+                  fitScale
+                );
+              }
+              if (s.segW > 0) {
+                if (s.segStyle.underline) {
+                  page.drawLine({
+                    start: { x: curX, y: ty - Math.max(1.2, s.segSize * 0.1) },
+                    end: { x: curX + s.segW, y: ty - Math.max(1.2, s.segSize * 0.1) },
+                    thickness: Math.max(0.75, s.segSize * 0.06),
+                    color: segColor,
+                    opacity: segOpacity,
+                  });
+                }
+                if (s.segStyle.strikethrough) {
+                  page.drawLine({
+                    start: { x: curX, y: ty + s.segSize * 0.32 },
+                    end: { x: curX + s.segW, y: ty + s.segSize * 0.32 },
+                    thickness: Math.max(0.75, s.segSize * 0.06),
+                    color: segColor,
+                    opacity: segOpacity,
+                  });
+                }
+              }
+              curX += s.segW;
+            }
+          }
+        } else {
+          const ux =
+            ccwDeg === 90
+              ? 0
+              : ccwDeg === 180
+              ? -1
+              : ccwDeg === 270
+              ? 0
+              : Math.cos((ccwDeg * Math.PI) / 180);
+          const uy =
+            ccwDeg === 90
+              ? 1
+              : ccwDeg === 180
+              ? 0
+              : ccwDeg === 270
+              ? -1
+              : Math.sin((ccwDeg * Math.PI) / 180);
+          const upX = -uy;
+          const upY = ux;
+          for (const prepLine of preparedLines) {
+            const { segs: preparedSegs, totalLineW, lineH, baselineOff } = prepLine;
+            let localOffsetX = padX + indentPt;
+            if (align === 'center') {
+              localOffsetX = padX + indentPt + Math.max(0, (innerW - indentPt - totalLineW) / 2);
+            } else if (align === 'right') {
+              localOffsetX = Math.max(padX + indentPt, outerSpanW - padX - totalLineW);
+            }
+            cursorFromTop += spaceBeforePt;
+            const distFromTop = cursorFromTop + baselineOff;
+            cursorFromTop += lineH + spaceAfterPt;
+
+            let tx0 = x + localOffsetX;
+            let ty0 = topY - distFromTop;
+            if (ccwDeg === 90) {
+              tx0 = x + distFromTop;
+              ty0 = bottomY + localOffsetX;
+            } else if (ccwDeg === 180) {
+              tx0 = x + w - localOffsetX;
+              ty0 = bottomY + distFromTop;
+            } else if (ccwDeg === 270) {
+              tx0 = x + w - distFromTop;
+              ty0 = topY - localOffsetX;
+            }
+
+            const txEnd = tx0 + ux * totalLineW;
+            const tyEnd = ty0 + uy * totalLineW;
+            if (
+              tx0 < -1 ||
+              tx0 > pw + 1 ||
+              ty0 < -1 ||
+              ty0 > ph + 1 ||
+              txEnd < -1 ||
+              txEnd > pw + 1 ||
+              tyEnd < -1 ||
+              tyEnd > ph + 1
+            ) {
+              anyPageOverflow = true;
+            }
+
+            let relAlong = 0;
+            for (const s of preparedSegs) {
+              const scriptShiftPt =
+                s.segStyle.textScript === 'superscript'
+                  ? s.segBaseSize * 0.28
+                  : s.segStyle.textScript === 'subscript'
+                  ? -s.segBaseSize * 0.24
+                  : 0;
+              const segColor = hexToRgb(s.segStyle.textColor || annot.style.textColor || '#0F172A');
+              const segOpacity = (s.segStyle.textOpacity ?? 1) * opacity;
+              const segBg =
+                s.segStyle.textHighlightColor && s.segStyle.textHighlightColor !== 'transparent'
+                  ? hexToRgb(s.segStyle.textHighlightColor)
+                  : undefined;
+
+              if (s.isTab) {
+                const nextAlong = computeNextTabX(0, relAlong, tabStopWidth);
+                const tabW = Math.max(0, nextAlong - relAlong);
+                if (segBg && tabW > 0) {
+                  page.drawRectangle({
+                    x: tx0 + ux * (relAlong - 0.5) + upX * (scriptShiftPt - s.segSize * 0.22),
+                    y: ty0 + uy * (relAlong - 0.5) + upY * (scriptShiftPt - s.segSize * 0.22),
+                    width: tabW + 1,
+                    height: s.segSize * 1.12,
+                    color: segBg,
+                    rotate: degrees(ccwDeg),
+                    opacity: opacity * 0.85,
+                  });
+                }
+                if (tabW > 0) {
+                  if (s.segStyle.underline) {
+                    const uOff = scriptShiftPt - Math.max(1.2, s.segSize * 0.1);
+                    page.drawLine({
+                      start: { x: tx0 + ux * relAlong + upX * uOff, y: ty0 + uy * relAlong + upY * uOff },
+                      end: { x: tx0 + ux * nextAlong + upX * uOff, y: ty0 + uy * nextAlong + upY * uOff },
+                      thickness: Math.max(0.75, s.segSize * 0.06),
+                      color: segColor,
+                      opacity: segOpacity,
+                    });
+                  }
+                  if (s.segStyle.strikethrough) {
+                    const stOff = scriptShiftPt + s.segSize * 0.32;
+                    page.drawLine({
+                      start: { x: tx0 + ux * relAlong + upX * stOff, y: ty0 + uy * relAlong + upY * stOff },
+                      end: { x: tx0 + ux * nextAlong + upX * stOff, y: ty0 + uy * nextAlong + upY * stOff },
+                      thickness: Math.max(0.75, s.segSize * 0.06),
+                      color: segColor,
+                      opacity: segOpacity,
+                    });
+                  }
+                }
+                relAlong = nextAlong;
+                continue;
+              }
+
+              if (segBg && s.segW > 0) {
+                page.drawRectangle({
+                  x: tx0 + ux * (relAlong - 0.5) + upX * (scriptShiftPt - s.segSize * 0.22),
+                  y: ty0 + uy * (relAlong - 0.5) + upY * (scriptShiftPt - s.segSize * 0.22),
+                  width: s.segW + 1,
+                  height: s.segSize * 1.12,
+                  color: segBg,
+                  rotate: degrees(ccwDeg),
+                  opacity: opacity * 0.85,
+                });
+              }
+              if (s.text) {
+                drawStyledPdfText(
+                  page,
+                  s.text,
+                  {
+                    x: tx0 + ux * relAlong + upX * scriptShiftPt,
+                    y: ty0 + uy * relAlong + upY * scriptShiftPt,
+                    size: s.segSize,
+                    font: s.segPdfFont,
+                    color: segColor,
+                    rotate: degrees(ccwDeg),
+                    opacity: segOpacity,
+                  },
+                  s.segStyle,
+                  fitScale
+                );
+              }
+              if (s.segW > 0) {
+                if (s.segStyle.underline) {
+                  const uOff = scriptShiftPt - Math.max(1.2, s.segSize * 0.1);
+                  page.drawLine({
+                    start: { x: tx0 + ux * relAlong + upX * uOff, y: ty0 + uy * relAlong + upY * uOff },
+                    end: { x: tx0 + ux * (relAlong + s.segW) + upX * uOff, y: ty0 + uy * (relAlong + s.segW) + upY * uOff },
+                    thickness: Math.max(0.75, s.segSize * 0.06),
+                    color: segColor,
+                    opacity: segOpacity,
+                  });
+                }
+                if (s.segStyle.strikethrough) {
+                  const stOff = scriptShiftPt + s.segSize * 0.32;
+                  page.drawLine({
+                    start: { x: tx0 + ux * relAlong + upX * stOff, y: ty0 + uy * relAlong + upY * stOff },
+                    end: { x: tx0 + ux * (relAlong + s.segW) + upX * stOff, y: ty0 + uy * (relAlong + s.segW) + upY * stOff },
+                    thickness: Math.max(0.75, s.segSize * 0.06),
+                    color: segColor,
+                    opacity: segOpacity,
+                  });
+                }
+              }
+              relAlong += s.segW;
+            }
+          }
+        }
+
+        const minFloorFontPt = Math.min(3, Math.max(4, baseFontSize));
+        if (
+          annot.typewriterShrinkToFit &&
+          effFontSize <= minFloorFontPt + 0.05 &&
+          (indentPt + maxLineW > innerW + 1 || totalBlockH > outerSpanH - padY * 2 + 1)
+        ) {
+          recordTwLayoutWarning(
+            'min-font-floor',
+            `Typewriter hit minimum ${minFloorFontPt}pt font floor on page ${rawAnnot.pageNumber}; all text was exported without truncation.`
+          );
+        } else if (!annot.typewriterShrinkToFit && indentPt + maxLineW > innerW + 1) {
+          recordTwLayoutWarning(
+            'box-overflow',
+            `Typewriter text exceeded its box width on page ${rawAnnot.pageNumber}; all text was exported without truncation.`
+          );
+        }
+        if (anyPageOverflow) {
+          recordTwLayoutWarning(
+            'page-overflow',
+            `Typewriter text extended beyond page ${rawAnnot.pageNumber} bounds; all text was still written without truncation.`
+          );
+        }
+        break;
+      }
+
+      case 'textbox':
+      case 'callout': {
+        const rawBoxGeom = resolveRotatedBoxGeometry(annot, pw, ph, relCw);
+        const drawBoxW = Math.max(TEXTBOX_MIN_SIZE_PT, rawBoxGeom.localWidthPt);
+        const drawBoxH = Math.max(TEXTBOX_MIN_SIZE_PT, rawBoxGeom.localHeightPt);
+        const boxGeom = {
+          ...rawBoxGeom,
+          localWidthPt: drawBoxW,
+          localHeightPt: drawBoxH,
+        };
+        const boxMetrics = computeTextboxBoxMetrics(annot, drawBoxW, drawBoxH);
+        const boxBorderPt =
+          hasStroke && borderOp > 0 && strokeWidth > 0 ? boxMetrics.borderPt : 0;
+        const borderInset =
+          boxBorderPt > 0
+            ? Math.min(boxBorderPt / 2, Math.min(drawBoxW, drawBoxH) / 4)
+            : 0;
+        const rectOrigin = localBoxPointToPdf(
+          borderInset,
+          drawBoxH - borderInset,
+          boxGeom,
+          ccwDeg,
+          ph
+        );
+
+        page.drawRectangle({
+          x: rectOrigin.x,
+          y: rectOrigin.y,
+          width: Math.max(2, drawBoxW - borderInset * 2),
+          height: Math.max(2, drawBoxH - borderInset * 2),
+          rotate: ccwDeg !== 0 ? degrees(ccwDeg) : undefined,
+          color: hasFill && fillOp > 0 ? fillColor : undefined,
+          opacity: hasFill && fillOp > 0 ? fillOp : undefined,
+          borderColor: boxBorderPt > 0 ? strokeColor : undefined,
+          borderWidth: boxBorderPt,
+          borderDashArray,
+          borderOpacity: boxBorderPt > 0 ? borderOp : 0,
+        });
+
+        if (annot.type === 'callout' && annot.pointerX !== undefined && annot.pointerY !== undefined) {
+          const px = annot.pointerX * pw;
+          const py = ph - annot.pointerY * ph;
+          page.drawLine({
+            start: { x: x + w / 2, y: bottomY + h / 2 },
+            end: { x: px, y: py },
+            thickness: Math.max(1, strokeWidth),
+            dashArray: borderDashArray,
+            color: strokeColor,
+            opacity: borderOp,
+          });
+        }
+
+        const content = annot.text || '';
+        if (content) {
+          const recordBoxLayoutWarning = (
+            reason: ExportLayoutWarning['reason'],
+            message: string
+          ) => {
+            log(`Layout notice (${rawAnnot.type}, p.${rawAnnot.pageNumber}, id=${rawAnnot.id}): ${message}`);
+            if (!exportSanitizationOut) return;
+            if (!exportSanitizationOut.layoutWarnings) {
+              exportSanitizationOut.layoutWarnings = [];
+            }
+            if (
+              !exportSanitizationOut.layoutWarnings.some(
+                (lw) => lw.annotationId === rawAnnot.id && lw.reason === reason
+              )
+            ) {
+              exportSanitizationOut.layoutWarnings.push({
+                annotationId: rawAnnot.id,
+                annotationType: rawAnnot.type,
+                pageNumber: rawAnnot.pageNumber,
+                reason,
+                message,
+              });
+            }
+          };
+
+          const chromePad = boxMetrics.innerPaddingPt + boxBorderPt;
+          const effectiveFontSize = boxMetrics.baseFontPt;
+          const align = annot.style.textAlign || annot.textAlign || 'left';
+          const vAlign = annot.style.verticalAlign || 'top';
+          const indentPt = boxMetrics.indentPt;
+          const spaceBeforePt = boxMetrics.spaceBeforePt;
+          const spaceAfterPt = boxMetrics.spaceAfterPt;
+          const lhRatio = boxMetrics.lineHeight;
+          const innerW = Math.max(2, drawBoxW - chromePad * 2);
+          const innerH = Math.max(0, drawBoxH - chromePad * 2);
+          const noWrapForAutoGrow =
+            annot.type === 'textbox' &&
+            Boolean(annot.style.autoGrowRight) &&
+            !isTextboxAutoGrowRightClamped(annot);
+          const boxAvailW = noWrapForAutoGrow
+            ? Number.POSITIVE_INFINITY
+            : Math.max(4, innerW - indentPt);
+
+          const measureBoxTokenPt = (
+            tokText: string,
+            tokFont: PDFFont,
+            tokSize: number,
+            tokStyle: AnnotationStyle,
+            includeTrailingLetterSpace = true
+          ): number => {
+            if (!tokText) return 0;
+            const scaleX = Math.max(0.1, (tokStyle.charScaleX ?? 100) / 100);
+            const letterSp = tokStyle.letterSpacing ?? 0;
+            const wordSp = tokStyle.wordSpacing ?? 0;
+            const rawW = tokFont.widthOfTextAtSize(tokText, tokSize);
+            const spaceCount = (tokText.match(/ /g) || []).length;
+            const charCount = includeTrailingLetterSpace
+              ? tokText.length
+              : Math.max(0, tokText.length - 1);
+            return Math.max(0, rawW * scaleX + charCount * letterSp + spaceCount * wordSp);
+          };
+
+          const tabStopWidth = Math.max(
+            1,
+            measurePdfStyledTextPt(' ', activePdfFont, effectiveFontSize, annot.style, 1) * 4
+          );
+          const rawRuns = getAnnotationRuns(annot);
+          const hardLines = splitRunsIntoLines(rawRuns);
+
+          interface PreparedWordSeg {
+            isTab: boolean;
+            text: string;
+            font: PDFFont;
+            size: number;
+            baseSize: number;
+            style: AnnotationStyle;
+            width: number;
+          }
+
+          interface PreparedVisualLine {
+            segs: PreparedWordSeg[];
+            isSoftWrapped: boolean;
+            isParaStart: boolean;
+            isParaEnd: boolean;
+            totalLineW: number;
+            lineH: number;
+            baselineOff: number;
+          }
+
+          const rawVisualLines: Array<{
+            segs: PreparedWordSeg[];
+            isSoftWrapped: boolean;
+            isParaStart: boolean;
+            isParaEnd: boolean;
+          }> = [];
+          type WordPiece = {
+            text: string;
+            font: PDFFont;
+            size: number;
+            baseSize: number;
+            style: AnnotationStyle;
+          };
+
+          for (const lineRuns of hardLines) {
+            const paraStartIdx = rawVisualLines.length;
+            if (lineRuns.length === 0) {
+              rawVisualLines.push({
+                segs: [],
+                isSoftWrapped: false,
+                isParaStart: true,
+                isParaEnd: true,
+              });
+              continue;
+            }
+            let currentLine: PreparedWordSeg[] = [];
+            let currentW = 0;
+            let pendingWordPieces: WordPiece[] = [];
+
+            const splitWordIntoHyphenUnits = (pieces: WordPiece[]): WordPiece[][] => {
+              const allChars: Array<{ ch: string; pieceIdx: number }> = [];
+              pieces.forEach((p, pieceIdx) => {
+                for (const ch of Array.from(p.text)) {
+                  allChars.push({ ch, pieceIdx });
+                }
+              });
+              if (allChars.length === 0) return [];
+
+              const units: WordPiece[][] = [];
+              let curUnitMap = new Map<number, string>();
+              const flushUnit = () => {
+                if (curUnitMap.size === 0) return;
+                const unitPieces: WordPiece[] = [];
+                pieces.forEach((p, idx) => {
+                  const txt = curUnitMap.get(idx);
+                  if (txt) {
+                    unitPieces.push({ ...p, text: txt });
+                  }
+                });
+                if (unitPieces.length > 0) units.push(unitPieces);
+                curUnitMap = new Map<number, string>();
+              };
+
+              for (let i = 0; i < allChars.length; i++) {
+                const { ch, pieceIdx } = allChars[i];
+                curUnitMap.set(pieceIdx, (curUnitMap.get(pieceIdx) || '') + ch);
+                const nextCh = i + 1 < allChars.length ? allChars[i + 1].ch : undefined;
+                if (ch === '-' && nextCh !== undefined && nextCh !== '-') {
+                  flushUnit();
+                }
+              }
+              flushUnit();
+              return units;
+            };
+
+            const pushAtomicWordUnit = (unitPieces: WordPiece[]) => {
+              if (unitPieces.length === 0) return;
+              const pieceAdvanceWidths = unitPieces.map((p) =>
+                measureBoxTokenPt(p.text, p.font, p.size, p.style, true)
+              );
+              const lastPiece = unitPieces[unitPieces.length - 1];
+              const lastEndW = measureBoxTokenPt(
+                lastPiece.text,
+                lastPiece.font,
+                lastPiece.size,
+                lastPiece.style,
+                false
+              );
+              let unitEndW = lastEndW;
+              for (let i = 0; i < pieceAdvanceWidths.length - 1; i++) {
+                unitEndW += pieceAdvanceWidths[i];
+              }
+
+              if (Number.isFinite(boxAvailW)) {
+                if (currentW > 0 && currentW + unitEndW > boxAvailW + 0.01) {
+                  rawVisualLines.push({
+                    segs: currentLine,
+                    isSoftWrapped: true,
+                    isParaStart: false,
+                    isParaEnd: false,
+                  });
+                  currentLine = [];
+                  currentW = 0;
+                }
+                if (currentW + unitEndW > boxAvailW + 0.01 && unitEndW > boxAvailW + 0.01) {
+                  // CSS overflowWrap / wordBreak: break-word character-level wrap across styled pieces
+                  for (const p of unitPieces) {
+                    const chars = Array.from(p.text);
+                    let chunk = '';
+                    for (const ch of chars) {
+                      const nextChunk = chunk + ch;
+                      const nextChunkEndW = measureBoxTokenPt(
+                        nextChunk,
+                        p.font,
+                        p.size,
+                        p.style,
+                        false
+                      );
+                      if (
+                        (chunk.length > 0 || currentW > 0) &&
+                        currentW + nextChunkEndW > boxAvailW + 0.01
+                      ) {
+                        if (chunk.length > 0) {
+                          const chunkW = measureBoxTokenPt(chunk, p.font, p.size, p.style, true);
+                          currentLine.push({
+                            isTab: false,
+                            text: chunk,
+                            font: p.font,
+                            size: p.size,
+                            baseSize: p.baseSize,
+                            style: p.style,
+                            width: chunkW,
+                          });
+                        }
+                        rawVisualLines.push({
+                          segs: currentLine,
+                          isSoftWrapped: true,
+                          isParaStart: false,
+                          isParaEnd: false,
+                        });
+                        currentLine = [];
+                        currentW = 0;
+                        chunk = ch;
+                      } else {
+                        chunk = nextChunk;
+                      }
+                    }
+                    if (chunk.length > 0) {
+                      const chunkW = measureBoxTokenPt(chunk, p.font, p.size, p.style, true);
+                      currentLine.push({
+                        isTab: false,
+                        text: chunk,
+                        font: p.font,
+                        size: p.size,
+                        baseSize: p.baseSize,
+                        style: p.style,
+                        width: chunkW,
+                      });
+                      currentW += chunkW;
+                    }
+                  }
+                  return;
+                }
+              }
+
+              unitPieces.forEach((p, idx) => {
+                const w = pieceAdvanceWidths[idx];
+                currentLine.push({
+                  isTab: false,
+                  text: p.text,
+                  font: p.font,
+                  size: p.size,
+                  baseSize: p.baseSize,
+                  style: p.style,
+                  width: w,
+                });
+                currentW += w;
+              });
+            };
+
+            const flushPendingWord = () => {
+              if (pendingWordPieces.length === 0) return;
+              const units = splitWordIntoHyphenUnits(pendingWordPieces);
+              pendingWordPieces = [];
+              for (const unit of units) {
+                pushAtomicWordUnit(unit);
+              }
+            };
+
+            for (const seg of lineRuns) {
+              const segStyle = { ...annot.style, ...(seg.style || {}) };
+              const segFont = pickPdfFont(
+                segStyle.fontFamily,
+                segStyle.fontWeight,
+                segStyle.fontStyle
+              );
+              const segBaseSize = segStyle.fontSize || 12;
+              const segSize = resolveTextboxEffectiveFontSizePt(
+                segStyle.fontSize,
+                segStyle.textScript
+              );
+              const safeStr = sanitizePdfWinAnsiText(seg.text, segFont, false);
+              if (!safeStr) continue;
+              const tokens = safeStr.split(/(\t|[ ]+)/).filter((t) => t.length > 0);
+              for (const tok of tokens) {
+                if (tok === '\t') {
+                  flushPendingWord();
+                  const nextRelX = computeNextTabX(0, currentW, tabStopWidth);
+                  currentLine.push({
+                    isTab: true,
+                    text: '',
+                    font: segFont,
+                    size: segSize,
+                    baseSize: segBaseSize,
+                    style: segStyle,
+                    width: Math.max(0, nextRelX - currentW),
+                  });
+                  currentW = nextRelX;
+                  continue;
+                }
+                if (/^[ ]+$/.test(tok)) {
+                  flushPendingWord();
+                  const spW = measureBoxTokenPt(tok, segFont, segSize, segStyle, true);
+                  currentLine.push({
+                    isTab: false,
+                    text: tok,
+                    font: segFont,
+                    size: segSize,
+                    baseSize: segBaseSize,
+                    style: segStyle,
+                    width: spW,
+                  });
+                  currentW += spW;
+                  continue;
+                }
+                pendingWordPieces.push({
+                  text: tok,
+                  font: segFont,
+                  size: segSize,
+                  baseSize: segBaseSize,
+                  style: segStyle,
+                });
+              }
+            }
+            flushPendingWord();
+            rawVisualLines.push({
+              segs: currentLine,
+              isSoftWrapped: false,
+              isParaStart: false,
+              isParaEnd: false,
+            });
+            const paraEndIdx = rawVisualLines.length - 1;
+            if (paraStartIdx <= paraEndIdx) {
+              rawVisualLines[paraStartIdx].isParaStart = true;
+              rawVisualLines[paraEndIdx].isParaEnd = true;
+            }
+          }
+
+          const getEffectiveSegCount = (
+            lineSegs: PreparedWordSeg[],
+            isSoftWrapped: boolean
+          ): number => {
+            let effectiveLen = lineSegs.length;
+            if (isSoftWrapped) {
+              while (
+                effectiveLen > 0 &&
+                !lineSegs[effectiveLen - 1].isTab &&
+                /^[ ]+$/.test(lineSegs[effectiveLen - 1].text)
+              ) {
+                effectiveLen -= 1;
+              }
+            }
+            return effectiveLen;
+          };
+
+          const measureVisualLineW = (lineSegs: PreparedWordSeg[], isSoftWrapped: boolean): number => {
+            const effectiveLen = getEffectiveSegCount(lineSegs, isSoftWrapped);
+            let relX = 0;
+            let lastNonTabIdx = -1;
+            for (let i = 0; i < effectiveLen; i++) {
+              if (!lineSegs[i].isTab) lastNonTabIdx = i;
+            }
+            for (let i = 0; i < effectiveLen; i++) {
+              const s = lineSegs[i];
+              if (s.isTab) {
+                relX = computeNextTabX(0, relX, tabStopWidth);
+              } else if (i === lastNonTabIdx) {
+                relX += measureBoxTokenPt(s.text, s.font, s.size, s.style, false);
+              } else {
+                relX += s.width;
+              }
+            }
+            return relX;
+          };
+
+          const visualLines: PreparedVisualLine[] = rawVisualLines.map(
+            ({ segs, isSoftWrapped, isParaStart, isParaEnd }) => {
+              const effectiveLen = getEffectiveSegCount(segs, isSoftWrapped);
+              let lineMaxMetricPt = effectiveFontSize;
+              let lineFontFam = annot.style.fontFamily;
+              let lineFontWeight = annot.style.fontWeight;
+              let lineFontStyle = annot.style.fontStyle;
+              for (let i = 0; i < effectiveLen; i++) {
+                const s = segs[i];
+                if (!s.isTab && s.size > lineMaxMetricPt) {
+                  lineMaxMetricPt = s.size;
+                  lineFontFam = s.style.fontFamily;
+                  lineFontWeight = s.style.fontWeight;
+                  lineFontStyle = s.style.fontStyle;
+                }
+              }
+              return {
+                segs,
+                isSoftWrapped,
+                isParaStart,
+                isParaEnd,
+                totalLineW: measureVisualLineW(segs, isSoftWrapped),
+                lineH: lineMaxMetricPt * lhRatio,
+                baselineOff: getTypewriterBaselineOffsetPt(
+                  lineMaxMetricPt,
+                  lhRatio,
+                  lineFontFam,
+                  lineFontWeight,
+                  lineFontStyle
+                ),
+              };
+            }
+          );
+
+          const totalBlockH = visualLines.reduce(
+            (acc, l) =>
+              acc +
+              (l.isParaStart ? spaceBeforePt : 0) +
+              l.lineH +
+              (l.isParaEnd ? spaceAfterPt : 0),
+            0
+          );
+          const vShiftPt =
+            vAlign === 'middle'
+              ? Math.max(0, (innerH - totalBlockH) / 2)
+              : vAlign === 'bottom'
+              ? Math.max(0, innerH - totalBlockH)
+              : 0;
+
+          let anyBoxOverflow = totalBlockH > innerH + 1;
+          let anyPageOverflow = false;
+          let cursorFromTop = chromePad + vShiftPt;
+          const { ux, uy, upX, upY } = getPdfRotationBasis(ccwDeg);
+          const rotArg = ccwDeg !== 0 ? degrees(ccwDeg) : undefined;
+
+          for (const prepLine of visualLines) {
+            const {
+              segs: lineSegs,
+              isSoftWrapped,
+              isParaStart,
+              isParaEnd,
+              totalLineW,
+              lineH,
+              baselineOff,
+            } = prepLine;
+            if (isParaStart) {
+              cursorFromTop += spaceBeforePt;
+            }
+            if (Number.isFinite(boxAvailW) && totalLineW > Math.max(2, innerW - indentPt) + 1) {
+              anyBoxOverflow = true;
+            }
+            let offsetX = chromePad + indentPt;
+            if (align === 'center') {
+              offsetX = chromePad + indentPt + Math.max(0, (innerW - indentPt - totalLineW) / 2);
+            } else if (align === 'right') {
+              offsetX = Math.max(chromePad + indentPt, drawBoxW - chromePad - totalLineW);
+            }
+
+            const effectiveLen = getEffectiveSegCount(lineSegs, isSoftWrapped);
+            let justifyExtraPerSpace = 0;
+            let justifyStartSegIdx = 0;
+            if (align === 'justify' && isSoftWrapped && effectiveLen > 0) {
+              for (let i = 0; i < effectiveLen; i++) {
+                if (lineSegs[i].isTab) justifyStartSegIdx = i + 1;
+              }
+              let spaceCount = 0;
+              for (let i = justifyStartSegIdx; i < effectiveLen; i++) {
+                const s = lineSegs[i];
+                if (!s.isTab) {
+                  spaceCount += (s.text.match(/ /g) || []).length;
+                }
+              }
+              const targetAvailW = Math.max(0, innerW - indentPt);
+              if (spaceCount > 0 && targetAvailW > totalLineW + 0.25) {
+                justifyExtraPerSpace = (targetAvailW - totalLineW) / spaceCount;
+              }
+            }
+
+            const distFromTop = cursorFromTop + baselineOff;
+            cursorFromTop += lineH + (isParaEnd ? spaceAfterPt : 0);
+
+            const lineOrigin = localBoxPointToPdf(offsetX, distFromTop, boxGeom, ccwDeg, ph);
+            const drawnLineW =
+              justifyExtraPerSpace > 0 ? Math.max(totalLineW, innerW - indentPt) : totalLineW;
+            const lineEnd = {
+              x: lineOrigin.x + ux * drawnLineW,
+              y: lineOrigin.y + uy * drawnLineW,
+            };
+
+            if (
+              lineOrigin.x < -1 ||
+              lineOrigin.x > pw + 1 ||
+              lineOrigin.y < -1 ||
+              lineOrigin.y > ph + 1 ||
+              lineEnd.x < -1 ||
+              lineEnd.x > pw + 1 ||
+              lineEnd.y < -1 ||
+              lineEnd.y > ph + 1
+            ) {
+              anyPageOverflow = true;
+            }
+
+            const maxTabAlong = Math.max(0, drawBoxW - chromePad - offsetX);
+            let relAlong = 0;
+
+            for (let sIdx = 0; sIdx < effectiveLen; sIdx++) {
+              const s = lineSegs[sIdx];
+              const scriptShiftPt =
+                s.style.textScript === 'superscript'
+                  ? s.baseSize * 0.28
+                  : s.style.textScript === 'subscript'
+                  ? -s.baseSize * 0.24
+                  : 0;
+              const segColor = hexToRgb(s.style.textColor || annot.style.textColor || '#0F172A');
+              const segOpacity = (s.style.textOpacity ?? 1) * opacity;
+              const segBg =
+                s.style.textHighlightColor && s.style.textHighlightColor !== 'transparent'
+                  ? hexToRgb(s.style.textHighlightColor)
+                  : undefined;
+
+              if (s.isTab) {
+                const nextAlong = computeNextTabX(0, relAlong, tabStopWidth);
+                const tabW = Math.max(0, nextAlong - relAlong);
+                const clampedTabEnd = Math.min(maxTabAlong, nextAlong);
+                const clampedTabW = Math.max(0, clampedTabEnd - relAlong);
+                if (segBg && tabW > 0 && clampedTabW > 0) {
+                  page.drawRectangle({
+                    x:
+                      lineOrigin.x +
+                      ux * (relAlong - 0.5) +
+                      upX * (scriptShiftPt - s.size * 0.22),
+                    y:
+                      lineOrigin.y +
+                      uy * (relAlong - 0.5) +
+                      upY * (scriptShiftPt - s.size * 0.22),
+                    width: clampedTabW + 1,
+                    height: s.size * 1.12,
+                    color: segBg,
+                    rotate: rotArg,
+                    opacity: opacity * 0.85,
+                  });
+                }
+                if (tabW > 0 && clampedTabW > 0) {
+                  if (s.style.underline) {
+                    const uOff = scriptShiftPt - Math.max(1.2, s.size * 0.1);
+                    page.drawLine({
+                      start: {
+                        x: lineOrigin.x + ux * relAlong + upX * uOff,
+                        y: lineOrigin.y + uy * relAlong + upY * uOff,
+                      },
+                      end: {
+                        x: lineOrigin.x + ux * clampedTabEnd + upX * uOff,
+                        y: lineOrigin.y + uy * clampedTabEnd + upY * uOff,
+                      },
+                      thickness: Math.max(0.75, s.size * 0.06),
+                      color: segColor,
+                      opacity: segOpacity,
+                    });
+                  }
+                  if (s.style.strikethrough) {
+                    const stOff = scriptShiftPt + s.size * 0.32;
+                    page.drawLine({
+                      start: {
+                        x: lineOrigin.x + ux * relAlong + upX * stOff,
+                        y: lineOrigin.y + uy * relAlong + upY * stOff,
+                      },
+                      end: {
+                        x: lineOrigin.x + ux * clampedTabEnd + upX * stOff,
+                        y: lineOrigin.y + uy * clampedTabEnd + upY * stOff,
+                      },
+                      thickness: Math.max(0.75, s.size * 0.06),
+                      color: segColor,
+                      opacity: segOpacity,
+                    });
+                  }
+                }
+                relAlong = nextAlong;
+                continue;
+              }
+
+              const spaceMatches = s.text.match(/ /g);
+              const segExtraJustify =
+                justifyExtraPerSpace > 0 && sIdx >= justifyStartSegIdx && spaceMatches
+                  ? spaceMatches.length * justifyExtraPerSpace
+                  : 0;
+              const segDrawStyle =
+                justifyExtraPerSpace > 0 && sIdx >= justifyStartSegIdx && spaceMatches
+                  ? { ...s.style, wordSpacing: (s.style.wordSpacing ?? 0) + justifyExtraPerSpace }
+                  : s.style;
+              const segSpanW = s.width + segExtraJustify;
+
+              if (segBg && segSpanW > 0) {
+                page.drawRectangle({
+                  x:
+                    lineOrigin.x +
+                    ux * (relAlong - 0.5) +
+                    upX * (scriptShiftPt - s.size * 0.22),
+                  y:
+                    lineOrigin.y +
+                    uy * (relAlong - 0.5) +
+                    upY * (scriptShiftPt - s.size * 0.22),
+                  width: segSpanW + 1,
+                  height: s.size * 1.12,
+                  color: segBg,
+                  rotate: rotArg,
+                  opacity: opacity * 0.85,
+                });
+              }
+              if (s.text) {
+                drawStyledPdfText(
+                  page,
+                  s.text,
+                  {
+                    x: lineOrigin.x + ux * relAlong + upX * scriptShiftPt,
+                    y: lineOrigin.y + uy * relAlong + upY * scriptShiftPt,
+                    size: s.size,
+                    font: s.font,
+                    color: segColor,
+                    rotate: rotArg,
+                    opacity: segOpacity,
+                  },
+                  segDrawStyle,
+                  1
+                );
+              }
+              if (segSpanW > 0) {
+                if (s.style.underline) {
+                  const uOff = scriptShiftPt - Math.max(1.2, s.size * 0.1);
+                  page.drawLine({
+                    start: {
+                      x: lineOrigin.x + ux * relAlong + upX * uOff,
+                      y: lineOrigin.y + uy * relAlong + upY * uOff,
+                    },
+                    end: {
+                      x: lineOrigin.x + ux * (relAlong + segSpanW) + upX * uOff,
+                      y: lineOrigin.y + uy * (relAlong + segSpanW) + upY * uOff,
+                    },
+                    thickness: Math.max(0.75, s.size * 0.06),
+                    color: segColor,
+                    opacity: segOpacity,
+                  });
+                }
+                if (s.style.strikethrough) {
+                  const stOff = scriptShiftPt + s.size * 0.32;
+                  page.drawLine({
+                    start: {
+                      x: lineOrigin.x + ux * relAlong + upX * stOff,
+                      y: lineOrigin.y + uy * relAlong + upY * stOff,
+                    },
+                    end: {
+                      x: lineOrigin.x + ux * (relAlong + segSpanW) + upX * stOff,
+                      y: lineOrigin.y + uy * (relAlong + segSpanW) + upY * stOff,
+                    },
+                    thickness: Math.max(0.75, s.size * 0.06),
+                    color: segColor,
+                    opacity: segOpacity,
+                  });
+                }
+              }
+              relAlong += segSpanW;
+            }
+          }
+
+          if (anyBoxOverflow) {
+            recordBoxLayoutWarning(
+              'box-overflow',
+              `${annot.type === 'callout' ? 'Callout' : 'Text box'} text overflowed its box bounds on page ${rawAnnot.pageNumber}; all lines were preserved in export.`
+            );
+          }
+          if (anyPageOverflow) {
+            recordBoxLayoutWarning(
+              'page-overflow',
+              `${annot.type === 'callout' ? 'Callout' : 'Text box'} text extended beyond page ${rawAnnot.pageNumber} boundaries; all text was still exported.`
+            );
+          }
+        }
+        break;
+      }
+
+      case 'form-textfield': {
+        // Form fields have their border and fill completely removed for flat export.
+        let content = annot.text || annot.formField?.defaultValue || '';
+        if (annot.formField?.maxLength && annot.formField.maxLength > 0) {
+          content = content.slice(0, annot.formField.maxLength);
+        }
+        if (annot.formField?.password) {
+          content = content.replace(/[^\n]/g, '*');
+        }
+        content = sanitizePdfWinAnsiText(content, activePdfFont, false);
+        if (content) {
+          const measureFormStr = (s: string, sz: number): number => {
+            const tWidth = Math.max(1, activePdfFont.widthOfTextAtSize(' ', sz) * 4);
+            return measureSingleLineWithTabs(s, tWidth, (chunk) =>
+              activePdfFont.widthOfTextAtSize(chunk, sz)
+            );
+          };
+          const effectiveFontSize = computeFormFieldFontSizePt({
+            text: content,
+            boxWidthPt: w,
+            boxHeightPt: h,
+            maxFontSizePt: fontSize,
+            shrinkToFit: Boolean(annot.formField?.shrinkToFit),
+            multiline: Boolean(annot.formField?.multiline),
+            lineHeight: annot.style.lineHeight ?? 1,
+            customMeasureWidth: measureFormStr,
+          });
+          const formTabStopWidth = Math.max(
+            1,
+            activePdfFont.widthOfTextAtSize(' ', effectiveFontSize) * 4
+          );
+          const align = annot.style.textAlign || annot.textAlign || 'left';
+          const vAlign = annot.style.verticalAlign || 'middle';
+          const indentPt = (annot.style.textIndentLevel ?? 0) * 14;
+          const spaceBeforePt = annot.style.spaceBefore ?? 0;
+          const spaceAfterPt = annot.style.spaceAfter ?? 0;
+          const lhRatio = annot.style.lineHeight ?? 1;
+          const lineH = effectiveFontSize * lhRatio;
+          const hasTextBg = Boolean(
+            annot.style.textHighlightColor && annot.style.textHighlightColor !== 'transparent'
+          );
+          const textBgColor = hasTextBg ? hexToRgb(annot.style.textHighlightColor!) : undefined;
+
+          if (ccwDeg === 0) {
+            const lines = annot.formField?.multiline
+              ? wrapTextToWidthPt(
+                  content,
+                  Math.max(12, w - 12 - indentPt),
+                  effectiveFontSize,
+                  measureFormStr
+                )
+              : [content.replace(/\r?\n/g, ' ')];
+            const totalBlockH = lines.length * lineH + spaceBeforePt + spaceAfterPt;
+            const innerH = Math.max(effectiveFontSize, h - 8);
+            const vShiftPt =
+              vAlign === 'middle'
+                ? Math.max(0, (innerH - totalBlockH) / 2)
+                : vAlign === 'bottom'
+                ? Math.max(0, innerH - totalBlockH)
+                : 0;
+            lines.forEach((line, idx) => {
+              const lineW = line ? measureFormStr(line, effectiveFontSize) : 0;
+              let offsetX = 6 + indentPt;
+              if (align === 'center') offsetX = Math.max(6, (w - lineW) / 2);
+              else if (align === 'right') offsetX = Math.max(6, w - lineW - 6);
+              const tx = x + offsetX;
+              const ty =
+                topY -
+                (!annot.formField?.multiline
+                  ? Math.max(2, (h - effectiveFontSize * 0.78) / 2 + effectiveFontSize * 0.78)
+                  : 6 + vShiftPt + spaceBeforePt + effectiveFontSize + idx * lineH);
+              const finalTy = !annot.formField?.multiline
+                ? bottomY + Math.max(2, (h - effectiveFontSize * 0.72) / 2)
+                : ty;
+              if (finalTy < bottomY + 1) return;
+              if (hasTextBg && textBgColor && lineW > 0) {
+                page.drawRectangle({
+                  x: tx - 1,
+                  y: finalTy - effectiveFontSize * 0.22,
+                  width: Math.min(Math.max(10, w - 12), lineW + 2),
+                  height: effectiveFontSize * 1.12,
+                  color: textBgColor,
+                  opacity: opacity * 0.85,
+                });
+              }
+              if (line) {
+                const parts = line.split(/(\t)/g);
+                let curX = tx;
+                for (const part of parts) {
+                  if (!part) continue;
+                  if (part === '\t') {
+                    curX = computeNextTabX(tx, curX, formTabStopWidth);
+                  } else {
+                    page.drawText(part, {
+                      x: curX,
+                      y: finalTy,
+                      size: effectiveFontSize,
+                      font: activePdfFont,
+                      color: textColor,
+                      opacity: textOp,
+                    });
+                    curX += activePdfFont.widthOfTextAtSize(part, effectiveFontSize);
+                  }
+                }
+              }
+              if (annot.style.underline && lineW > 0) {
+                page.drawLine({
+                  start: { x: tx, y: finalTy - Math.max(1.2, effectiveFontSize * 0.1) },
+                  end: {
+                    x: Math.min(x + w - 4, tx + lineW),
+                    y: finalTy - Math.max(1.2, effectiveFontSize * 0.1),
+                  },
+                  thickness: Math.max(0.75, effectiveFontSize * 0.06),
+                  color: textColor,
+                  opacity: textOp,
+                });
+              }
+              if (annot.style.strikethrough && lineW > 0) {
+                page.drawLine({
+                  start: { x: tx, y: finalTy + effectiveFontSize * 0.32 },
+                  end: {
+                    x: Math.min(x + w - 4, tx + lineW),
+                    y: finalTy + effectiveFontSize * 0.32,
+                  },
+                  thickness: Math.max(0.75, effectiveFontSize * 0.06),
+                  color: textColor,
+                  opacity: textOp,
+                });
+              }
+            });
+          } else {
+            const textMaxW =
+              ccwDeg === 90 || ccwDeg === 270
+                ? Math.max(24, h - 12)
+                : Math.max(24, w - 12);
+            const lines = annot.formField?.multiline
+              ? wrapTextToWidthPt(content, textMaxW, effectiveFontSize, measureFormStr)
+              : [content.replace(/\r?\n/g, ' ')];
+            const ux =
+              ccwDeg === 90
+                ? 0
+                : ccwDeg === 180
+                ? -1
+                : ccwDeg === 270
+                ? 0
+                : Math.cos((ccwDeg * Math.PI) / 180);
+            const uy =
+              ccwDeg === 90
+                ? 1
+                : ccwDeg === 180
+                ? 0
+                : ccwDeg === 270
+                ? -1
+                : Math.sin((ccwDeg * Math.PI) / 180);
+            lines.forEach((line, idx) => {
+              let tx0 = x + 6;
+              let ty0 = topY - effectiveFontSize - 6 - idx * lineH;
+              if (ccwDeg === 90) {
+                tx0 = x + effectiveFontSize + 6 + idx * lineH;
+                ty0 = bottomY + 6;
+              } else if (ccwDeg === 180) {
+                tx0 = x + w - 6;
+                ty0 = bottomY + effectiveFontSize + 6 + idx * lineH;
+              } else if (ccwDeg === 270) {
+                tx0 = x + w - effectiveFontSize - 6 - idx * lineH;
+                ty0 = topY - 6;
+              }
+              const parts = line.split(/(\t)/g);
+              let relAlong = 0;
+              for (const part of parts) {
+                if (!part) continue;
+                if (part === '\t') {
+                  relAlong = computeNextTabX(0, relAlong, formTabStopWidth);
+                } else {
+                  page.drawText(part, {
+                    x: tx0 + ux * relAlong,
+                    y: ty0 + uy * relAlong,
+                    size: effectiveFontSize,
+                    font: activePdfFont,
+                    color: textColor,
+                    rotate: degrees(ccwDeg),
+                    opacity: textOp,
+                  });
+                  relAlong += activePdfFont.widthOfTextAtSize(part, effectiveFontSize);
+                }
+              }
+            });
+          }
+        }
+        break;
+      }
+
+      case 'signature':
+      case 'image-stamp': {
+        const symbolDef = annot.stampSymbolId ? getStampSymbolById(annot.stampSymbolId) : undefined;
+        if (symbolDef) {
+          const symColor =
+            annot.style.textColor ||
+            (annot.style.strokeColor && annot.style.strokeColor !== 'transparent'
+              ? annot.style.strokeColor
+              : '#0F172A');
+          const resolvedColor = symColor === 'transparent' ? '#0F172A' : symColor;
+
+          // Primary export path: render exact vector SVG <path> geometry directly into the PDF
+          // content stream via pdf-lib drawSvgPath so Wingdings / Wingdings 2 / Webdings stamps
+          // stay crisp and authentic in Foxit, Adobe Acrobat, and all cross-platform viewers.
+          let drewVector = false;
+          try {
+            const symScale = Math.max(4, Math.min(w, h)) / 24;
+            const symRgb = hexToRgb(resolvedColor);
+            const cx = x + w / 2;
+            const cy = bottomY + h / 2;
+            const rad = (ccwDeg * Math.PI) / 180;
+            const ox = cx - symScale * (12 * Math.cos(rad) + 12 * Math.sin(rad));
+            const oy = cy - symScale * (12 * Math.sin(rad) - 12 * Math.cos(rad));
+            page.pushOperators(pushGraphicsState(), setLineJoin(PdfLineJoinStyle.Round));
+            try {
+              for (const p of symbolDef.paths) {
+                page.drawSvgPath(p.d, {
+                  x: ox,
+                  y: oy,
+                  scale: symScale,
+                  rotate: degrees(ccwDeg),
+                  color: p.fill ? symRgb : undefined,
+                  opacity: p.fill ? textOp : undefined,
+                  borderColor: p.stroke ? symRgb : undefined,
+                  // drawSvgPath applies the scale matrix before emitting borderWidth,
+                  // so borderWidth must stay in the unscaled 24x24 symbol coordinate space.
+                  borderWidth: p.stroke ? (p.strokeWidth ?? 2) : undefined,
+                  borderOpacity: p.stroke ? textOp : undefined,
+                  borderLineCap: PdfLineCapStyle.Round,
+                });
+              }
+            } finally {
+              page.pushOperators(popGraphicsState());
+            }
+            drewVector = true;
+          } catch {
+            drewVector = false;
+          }
+
+          if (drewVector) {
+            break;
+          }
+
+          // Secondary fallback: high-res PNG rasterization via Canvas 2D Path2D / SVG
+          const pngBytes = await rasterizeStampSymbolToPngBytes(symbolDef, resolvedColor, 512);
+          if (pngBytes) {
+            const embedded = await pdfDoc.embedPng(pngBytes);
+            let ax = x;
+            let ay = bottomY;
+            let drawW = w;
+            let drawH = h;
+            if (ccwDeg === 90) {
+              ax = x + w;
+              ay = bottomY;
+              drawW = h;
+              drawH = w;
+            } else if (ccwDeg === 180) {
+              ax = x + w;
+              ay = bottomY + h;
+            } else if (ccwDeg === 270) {
+              ax = x;
+              ay = bottomY + h;
+              drawW = h;
+              drawH = w;
+            }
+            page.drawImage(embedded, {
+              x: ax,
+              y: ay,
+              width: Math.max(8, drawW),
+              height: Math.max(8, drawH),
+              rotate: degrees(ccwDeg),
+              opacity: textOp,
+            });
+          }
+          break;
+        }
+        if (annot.imageDataUrl && annot.imageDataUrl.startsWith('data:image/png')) {
+          try {
+            const base64 = annot.imageDataUrl.split(',')[1];
+            const pngBytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+            const embedded = await pdfDoc.embedPng(pngBytes);
+            let ax = x;
+            let ay = bottomY;
+            let drawW = w;
+            let drawH = h;
+            if (ccwDeg === 90) {
+              ax = x + w;
+              ay = bottomY;
+              drawW = h;
+              drawH = w;
+            } else if (ccwDeg === 180) {
+              ax = x + w;
+              ay = bottomY + h;
+            } else if (ccwDeg === 270) {
+              ax = x;
+              ay = bottomY + h;
+              drawW = h;
+              drawH = w;
+            }
+            page.drawImage(embedded, {
+              x: ax,
+              y: ay,
+              width: Math.max(12, drawW),
+              height: Math.max(12, drawH),
+              rotate: degrees(ccwDeg),
+              opacity,
+            });
+          } catch {
+            // Fallback text stamp if PNG embedding fails
+            if (annot.text) {
+              const safeFallback = sanitizePdfWinAnsiText(annot.text, helveticaBold, true);
+              if (safeFallback) {
+                page.drawText(safeFallback, {
+                  x,
+                  y: bottomY + 6,
+                  size: fontSize,
+                  font: helveticaBold,
+                  color: textColor,
+                  opacity: textOp,
+                });
+              }
+            }
+          }
+        } else if (annot.text) {
+          const stampFillColor =
+            annot.style.fillColor && annot.style.fillColor !== 'transparent'
+              ? hexToRgb(annot.style.fillColor)
+              : undefined;
+          const stampFillOp = (annot.style.fillOpacity ?? 1) * opacity;
+          const stampBorderOp = (annot.style.borderOpacity ?? 1) * opacity;
+          const stampBorderW = strokeWidth;
+          page.drawRectangle({
+            x,
+            y: bottomY,
+            width: Math.max(24, w),
+            height: Math.max(20, h),
+            color: stampFillColor && stampFillOp > 0 ? stampFillColor : undefined,
+            opacity: stampFillColor && stampFillOp > 0 ? stampFillOp : undefined,
+            borderColor: hasStroke && stampBorderOp > 0 && stampBorderW > 0 ? strokeColor : undefined,
+            borderWidth: hasStroke && stampBorderOp > 0 ? stampBorderW : 0,
+            borderOpacity: hasStroke ? stampBorderOp : 0,
+          });
+          const stampLabel = sanitizePdfWinAnsiText(annot.text.toUpperCase(), helveticaBold, true);
+          const stampTextW = stampLabel ? helveticaBold.widthOfTextAtSize(stampLabel, fontSize) : 0;
+          let tx = x + Math.max(6, (w - stampTextW) / 2);
+          let ty = bottomY + h / 2 - fontSize * 0.34;
+          if (ccwDeg === 90) {
+            tx = x + w / 2 + fontSize / 3;
+            ty = bottomY + 8;
+          } else if (ccwDeg === 180) {
+            tx = x + w - 8;
+            ty = bottomY + h / 2 + fontSize / 3;
+          } else if (ccwDeg === 270) {
+            tx = x + w / 2 - fontSize / 3;
+            ty = topY - 8;
+          }
+          if (stampLabel) {
+            page.drawText(stampLabel, {
+              x: tx,
+              y: ty,
+              size: fontSize,
+              font: helveticaBold,
+              color: annot.style.textColor ? textColor : strokeColor,
+              rotate: degrees(ccwDeg),
+              opacity: textOp,
+            });
+          }
+        }
+        break;
+      }
+
+      case 'ink': {
+        if (annot.inkPaths && annot.inkPaths.length > 0) {
+          for (const path of annot.inkPaths) {
+            for (let i = 0; i < path.length - 1; i++) {
+              const p1 = path[i];
+              const p2 = path[i + 1];
+              page.drawLine({
+                start: { x: p1.x * pw, y: ph - p1.y * ph },
+                end: { x: p2.x * pw, y: ph - p2.y * ph },
+                thickness: strokeWidth,
+                dashArray: borderDashArray,
+                color: strokeColor,
+                opacity: borderOp,
+              });
+            }
+          }
+        }
+        break;
+      }
+    }
+    } catch (annotErr) {
+      const charIssues = rawAnnot.text
+        ? findWinAnsiUnsupportedChars(rawAnnot.text, helvetica)
+        : undefined;
+      const errMsg =
+        annotErr instanceof Error ? annotErr.message : String(annotErr || 'Unknown flatten error');
+      log(
+        `FAILED on annotation #${annotIdx + 1} id=${rawAnnot.id} type=${rawAnnot.type} page=${rawAnnot.pageNumber}: ${errMsg}`
+      );
+      throw new PdfFlattenError(
+        `Failed flattening ${rawAnnot.type} on page ${rawAnnot.pageNumber}: ${errMsg}`,
+        {
+          cause: annotErr,
+          annot: rawAnnot,
+          failingCharCodes: charIssues,
+          stepLogs,
+        }
+      );
+    }
+  }
+
+  log('All annotations flattened; serializing output PDF bytes');
+  return pdfDoc.save({ useObjectStreams: false });
+}
+
+/**
+ * Parses a page range string like "1, 3-5" into sorted unique 1-indexed page numbers.
+ */
+export function parsePageRange(input: string, maxPages: number): number[] {
+  const result = new Set<number>();
+  const parts = input.split(',').map((s) => s.trim()).filter(Boolean);
+  for (const part of parts) {
+    if (part.includes('-')) {
+      const [startStr, endStr] = part.split('-').map((s) => s.trim());
+      const start = parseInt(startStr, 10);
+      const end = parseInt(endStr, 10);
+      if (!Number.isNaN(start) && !Number.isNaN(end)) {
+        const lo = Math.max(1, Math.min(start, end));
+        const hi = Math.min(maxPages, Math.max(start, end));
+        for (let i = lo; i <= hi; i++) result.add(i);
+      }
+    } else {
+      const n = parseInt(part, 10);
+      if (!Number.isNaN(n) && n >= 1 && n <= maxPages) {
+        result.add(n);
+      }
+    }
+  }
+  return Array.from(result).sort((a, b) => a - b);
+}
