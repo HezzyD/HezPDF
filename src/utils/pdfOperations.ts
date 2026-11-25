@@ -1,4 +1,5 @@
 import {
+  BlendMode,
   LineCapStyle as PdfLineCapStyle,
   LineJoinStyle as PdfLineJoinStyle,
   PDFDocument,
@@ -1069,7 +1070,7 @@ export async function flattenAnnotationsToPdf(
     const hasStroke = Boolean(annot.style.strokeColor && annot.style.strokeColor !== 'transparent');
     const strokeColor = hexToRgb(hasStroke ? annot.style.strokeColor : '#2563EB');
     const hasFill = Boolean(annot.style.fillColor && annot.style.fillColor !== 'transparent');
-    const fillColor = hexToRgb(hasFill ? annot.style.fillColor : '#FFED00');
+    const fillColor = hexToRgb(hasFill ? annot.style.fillColor : '#FFF300');
     const textColor = hexToRgb(annot.style.textColor || '#0F172A');
     const opacity = annot.style.opacity ?? 1;
     const borderOp = (annot.style.borderOpacity ?? 1) * opacity;
@@ -1086,10 +1087,8 @@ export async function flattenAnnotationsToPdf(
         ? 0.88
         : annot.type === 'image-stamp'
         ? 1
-        : annot.type === 'area-highlight'
-        ? 0.85
-        : annot.type === 'highlight'
-        ? 0.92
+        : annot.type === 'area-highlight' || annot.type === 'highlight'
+        ? 1
         : 0;
     const fillOp = (annot.style.fillOpacity ?? defaultFillOp) * opacity;
     const textOp = (annot.style.textOpacity ?? 1) * opacity;
@@ -1108,31 +1107,45 @@ export async function flattenAnnotationsToPdf(
     switch (annot.type) {
       case 'highlight':
       case 'area-highlight': {
-        const hlOpacity = Math.min(fillOp, 0.45);
+        const bgOp = Math.max(0, Math.min(1, fillOp));
+        const textOverlayOp = Math.max(
+          0,
+          Math.min(1, (annot.style.highlightTextOpacity ?? 0) * opacity)
+        );
+        const drawHighlightRect = (rx: number, ry: number, rw: number, rh: number) => {
+          if (bgOp > 0.001) {
+            page.drawRectangle({
+              x: rx,
+              y: ry,
+              width: Math.max(4, rw),
+              height: Math.max(4, rh),
+              color: fillColor,
+              opacity: bgOp,
+              blendMode: BlendMode.Multiply,
+            });
+          }
+          if (textOverlayOp > 0.001) {
+            page.drawRectangle({
+              x: rx,
+              y: ry,
+              width: Math.max(4, rw),
+              height: Math.max(4, rh),
+              color: fillColor,
+              opacity: textOverlayOp,
+              blendMode: BlendMode.Normal,
+            });
+          }
+        };
         if (annot.rects && annot.rects.length > 0) {
           annot.rects.forEach((r) => {
             const rx = r.x * pw;
             const rw = r.width * pw;
             const rh = r.height * ph;
             const rBottomY = ph - r.y * ph - rh;
-            page.drawRectangle({
-              x: rx,
-              y: rBottomY,
-              width: Math.max(4, rw),
-              height: Math.max(4, rh),
-              color: fillColor,
-              opacity: hlOpacity,
-            });
+            drawHighlightRect(rx, rBottomY, rw, rh);
           });
         } else {
-          page.drawRectangle({
-            x,
-            y: bottomY,
-            width: Math.max(4, w),
-            height: Math.max(4, h),
-            color: fillColor,
-            opacity: hlOpacity,
-          });
+          drawHighlightRect(x, bottomY, w, h);
         }
         break;
       }
@@ -1178,10 +1191,10 @@ export async function flattenAnnotationsToPdf(
         const x2 = (annot.x2 ?? annot.x + annot.width) * pw;
         const y2 = ph - (annot.y2 ?? annot.y + annot.height) * ph;
 
-        const startCap: LineCapStyle = annot.style.lineStartCap || (annot.type === 'distance' ? 'tick' : 'none');
+        const startCap: LineCapStyle = annot.style.lineStartCap || (annot.type === 'distance' ? 'half-stroke' : 'none');
         const endCap: LineCapStyle =
           annot.style.lineEndCap ||
-          (annot.type === 'arrow' ? 'closed-arrow' : annot.type === 'distance' ? 'tick' : 'none');
+          (annot.type === 'arrow' ? 'closed-arrow' : annot.type === 'distance' ? 'half-stroke' : 'none');
         const startAlign = annot.style.lineStartCapAlign;
         const endAlign = annot.style.lineEndCapAlign;
 

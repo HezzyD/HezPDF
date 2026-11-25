@@ -272,96 +272,6 @@ export function detectRasterLinesWithSkew(
     }
   }
 
-  // Checks within +/-2px around (px, py) whether a perpendicular dark run of at least minRunPx exists
-  const hasPerpendicularStrokeAt = (
-    px: number,
-    py: number,
-    perpAxis: 'h' | 'v',
-    minRunPx: number
-  ): boolean => {
-    const offsets = [0, -1, 1, -2, 2];
-    if (perpAxis === 'v') {
-      for (const ox of offsets) {
-        const cx = px + ox;
-        if (cx < 0 || cx >= imgW) continue;
-        for (const oy of offsets) {
-          const seedY = py + oy;
-          if (seedY < 0 || seedY >= imgH || mask[seedY * imgW + cx] === 0) continue;
-          let topY = seedY;
-          let darkPx = 1;
-          let gap = 0;
-          for (let y = seedY - 1; y >= 0 && seedY - y <= minRunPx + 4; y--) {
-            if (mask[y * imgW + cx] === 1) {
-              topY = y;
-              darkPx++;
-              gap = 0;
-            } else {
-              gap++;
-              if (gap > maxGapPx) break;
-            }
-          }
-          let botY = seedY;
-          gap = 0;
-          for (let y = seedY + 1; y < imgH && y - seedY <= minRunPx + 4; y++) {
-            if (mask[y * imgW + cx] === 1) {
-              botY = y;
-              darkPx++;
-              gap = 0;
-            } else {
-              gap++;
-              if (gap > maxGapPx) break;
-            }
-          }
-          const runLen = botY - topY + 1;
-          if (runLen >= minRunPx && darkPx >= Math.ceil(runLen * 0.8)) {
-            return true;
-          }
-        }
-      }
-      return false;
-    }
-
-    for (const oy of offsets) {
-      const cy = py + oy;
-      if (cy < 0 || cy >= imgH) continue;
-      const rowOff = cy * imgW;
-      for (const ox of offsets) {
-        const seedX = px + ox;
-        if (seedX < 0 || seedX >= imgW || mask[rowOff + seedX] === 0) continue;
-        let leftX = seedX;
-        let darkPx = 1;
-        let gap = 0;
-        for (let x = seedX - 1; x >= 0 && seedX - x <= minRunPx + 4; x--) {
-          if (mask[rowOff + x] === 1) {
-            leftX = x;
-            darkPx++;
-            gap = 0;
-          } else {
-            gap++;
-            if (gap > maxGapPx) break;
-          }
-        }
-        let rightX = seedX;
-        gap = 0;
-        for (let x = seedX + 1; x < imgW && x - seedX <= minRunPx + 4; x++) {
-          if (mask[rowOff + x] === 1) {
-            rightX = x;
-            darkPx++;
-            gap = 0;
-          } else {
-            gap++;
-            if (gap > maxGapPx) break;
-          }
-        }
-        const runLen = rightX - leftX + 1;
-        if (runLen >= minRunPx && darkPx >= Math.ceil(runLen * 0.8)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-
   // Merge collinear/adjacent scanlines and suppress shorter overlapping sub-segments along the same span
   const mergeOrientation = (orient: 'h' | 'v'): VectorLineSnapTarget[] => {
     const items = rawSegments
@@ -477,33 +387,9 @@ export function detectRasterLinesWithSkew(
     }
 
     const minFinalLenPt = 7.5;
-    const openLineLenPt = orient === 'h' ? 18 : 15;
-    const perpAxis: 'h' | 'v' = orient === 'h' ? 'v' : 'h';
-    const perpPxPerPt = orient === 'h' ? pxPerPtY : pxPerPtX;
-    const cornerMinRunPx = Math.max(5, Math.round(4.5 * perpPxPerPt));
 
     return deduped
-      .filter((c) => {
-        const lenPt = c.endPt - c.startPt;
-        if (lenPt < minFinalLenPt) return false;
-        if (lenPt >= openLineLenPt) return true;
-        if (orient === 'h') {
-          const py = Math.max(0, Math.min(imgH - 1, Math.floor(c.posPt * pxPerPtY)));
-          const pxStart = Math.max(0, Math.min(imgW - 1, Math.round(c.startPt * pxPerPtX)));
-          const pxEnd = Math.max(0, Math.min(imgW - 1, Math.round(c.endPt * pxPerPtX) - 1));
-          return (
-            hasPerpendicularStrokeAt(pxStart, py, perpAxis, cornerMinRunPx) &&
-            hasPerpendicularStrokeAt(pxEnd, py, perpAxis, cornerMinRunPx)
-          );
-        }
-        const px = Math.max(0, Math.min(imgW - 1, Math.floor(c.posPt * pxPerPtX)));
-        const pyStart = Math.max(0, Math.min(imgH - 1, Math.round(c.startPt * pxPerPtY)));
-        const pyEnd = Math.max(0, Math.min(imgH - 1, Math.round(c.endPt * pxPerPtY) - 1));
-        return (
-          hasPerpendicularStrokeAt(px, pyStart, perpAxis, cornerMinRunPx) &&
-          hasPerpendicularStrokeAt(px, pyEnd, perpAxis, cornerMinRunPx)
-        );
-      })
+      .filter((c) => c.endPt - c.startPt >= minFinalLenPt)
       .sort((a, b) => a.posPt - b.posPt || a.startPt - b.startPt)
       .map((c) => ({
         orientation: orient,
@@ -516,7 +402,83 @@ export function detectRasterLinesWithSkew(
       }));
   };
 
-  const orthoLines = [...mergeOrientation('h'), ...mergeOrientation('v')];
+  const hLines = mergeOrientation('h');
+  const vLines = mergeOrientation('v');
+
+  // Post-merge box-connectivity filter: keep long open lines unconditionally,
+  // and keep short lines only when connected into real 3- or 4-sided boxes/checkboxes
+  const cornerTolPt = 2.5;
+  const hMeetsV = (h: VectorLineSnapTarget, v: VectorLineSnapTarget): boolean =>
+    v.posPt >= h.startPt - cornerTolPt &&
+    v.posPt <= h.endPt + cornerTolPt &&
+    h.posPt >= v.startPt - cornerTolPt &&
+    h.posPt <= v.endPt + cornerTolPt;
+
+  const keptHLines = hLines.filter((h) => {
+    const lenH = h.endPt - h.startPt;
+    if (lenH >= 18) return true;
+    const vLefts = vLines.filter(
+      (v) => Math.abs(v.posPt - h.startPt) <= cornerTolPt && hMeetsV(h, v)
+    );
+    if (vLefts.length === 0) return false;
+    const vRights = vLines.filter(
+      (v) => Math.abs(v.posPt - h.endPt) <= cornerTolPt && hMeetsV(h, v)
+    );
+    if (vRights.length === 0) return false;
+
+    for (const vL of vLefts) {
+      for (const vR of vRights) {
+        if (vL === vR) continue;
+        const sharedV = Math.min(vL.endPt, vR.endPt) - Math.max(vL.startPt, vR.startPt);
+        if (sharedV < 7.0) continue;
+        if (lenH >= 14) return true;
+        const hasClosingSide = hLines.some(
+          (h2) =>
+            h2 !== h &&
+            Math.abs(h2.posPt - h.posPt) >= 7.0 &&
+            Math.abs(h2.posPt - h.posPt) <= 60 &&
+            hMeetsV(h2, vL) &&
+            hMeetsV(h2, vR)
+        );
+        if (hasClosingSide) return true;
+      }
+    }
+    return false;
+  });
+
+  const keptVLines = vLines.filter((v) => {
+    const lenV = v.endPt - v.startPt;
+    if (lenV >= 15) return true;
+    const hTops = hLines.filter(
+      (h) => Math.abs(h.posPt - v.startPt) <= cornerTolPt && hMeetsV(h, v)
+    );
+    if (hTops.length === 0) return false;
+    const hBots = hLines.filter(
+      (h) => Math.abs(h.posPt - v.endPt) <= cornerTolPt && hMeetsV(h, v)
+    );
+    if (hBots.length === 0) return false;
+
+    for (const hT of hTops) {
+      for (const hB of hBots) {
+        if (hT === hB) continue;
+        const sharedH = Math.min(hT.endPt, hB.endPt) - Math.max(hT.startPt, hB.startPt);
+        if (sharedH < 7.0) continue;
+        if (lenV >= 14) return true;
+        const hasClosingSide = vLines.some(
+          (v2) =>
+            v2 !== v &&
+            Math.abs(v2.posPt - v.posPt) >= 7.0 &&
+            Math.abs(v2.posPt - v.posPt) <= 60 &&
+            hMeetsV(hT, v2) &&
+            hMeetsV(hB, v2)
+        );
+        if (hasClosingSide) return true;
+      }
+    }
+    return false;
+  });
+
+  const orthoLines = [...keptHLines, ...keptVLines];
 
   // Tilted / straight ruled line detection (up to ±20°) via CC-filtered Radon + full-res centerline OLS fit
   const detectTiltedLineCandidates = (): SkewLineCandidate[] => {

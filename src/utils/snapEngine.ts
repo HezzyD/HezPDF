@@ -1111,12 +1111,17 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
     lineEquivRuns.sort((a, b) => a.posPt - b.posPt || a.startPt - b.startPt);
     const mergedLineEquivs: typeof lineEquivRuns = [];
     for (const seg of lineEquivRuns) {
-      const prev = mergedLineEquivs.find(
-        (m) =>
-          Math.abs(m.posPt - seg.posPt) <= Math.max(0.75, seg.fontSize * 0.12) &&
-          seg.startPt <= m.endPt + Math.max(1.5, seg.fontSize * 0.45) &&
-          seg.endPt >= m.startPt - Math.max(1.5, seg.fontSize * 0.45)
-      );
+      const maxTol = Math.max(0.75, seg.fontSize * 0.12);
+      const xGapTol = Math.max(1.5, seg.fontSize * 0.45);
+      let prev: (typeof lineEquivRuns)[number] | undefined;
+      for (let k = mergedLineEquivs.length - 1; k >= 0; k--) {
+        const m = mergedLineEquivs[k];
+        if (seg.posPt - m.posPt > maxTol) break;
+        if (seg.startPt <= m.endPt + xGapTol && seg.endPt >= m.startPt - xGapTol) {
+          prev = m;
+          break;
+        }
+      }
       if (prev) {
         prev.startPt = Math.min(prev.startPt, seg.startPt);
         prev.endPt = Math.max(prev.endPt, seg.endPt);
@@ -1145,12 +1150,17 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
     // Group adjacent runs sharing the same visual baseline into unified line spans
     rawTextRuns.sort((a, b) => a.baselineY - b.baselineY || a.xMin - b.xMin);
     for (const run of rawTextRuns) {
-      const existing = textLines.find(
-        (tl) =>
-          Math.abs(tl.baselineYPt - run.baselineY) <= Math.max(0.75, run.fontSize * 0.18) &&
-          run.xMin <= tl.xMaxPt + Math.max(12, run.fontSize * 3) &&
-          run.xMax >= tl.xMinPt - Math.max(12, run.fontSize * 3)
-      );
+      const maxTol = Math.max(0.75, run.fontSize * 0.18);
+      const xReachTol = Math.max(12, run.fontSize * 3);
+      let existing: PageSnapTargets['textLines'][number] | undefined;
+      for (let k = textLines.length - 1; k >= 0; k--) {
+        const tl = textLines[k];
+        if (run.baselineY - tl.baselineYPt > maxTol) break;
+        if (run.xMin <= tl.xMaxPt + xReachTol && run.xMax >= tl.xMinPt - xReachTol) {
+          existing = tl;
+          break;
+        }
+      }
       if (existing) {
         existing.xMinPt = Math.min(existing.xMinPt, run.xMin);
         existing.xMaxPt = Math.max(existing.xMaxPt, run.xMax);
@@ -1479,16 +1489,25 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
 
   // 3. Derive column grid boundaries from vertically aligned adjacent text blocks
   if (rawTextRuns.length >= 3) {
-    const colBuckets: Array<{ xSum: number; count: number; minY: number; maxY: number }> = [];
+    type ColBucket = { xSum: number; count: number; minY: number; maxY: number };
+    const colBucketMap = new Map<number, ColBucket>();
     for (const run of rawTextRuns) {
-      const bucket = colBuckets.find((b) => Math.abs(b.xSum / b.count - run.xMin) <= 2);
+      const key = Math.round(run.xMin / 2);
+      let bucket: ColBucket | undefined;
+      for (let k = key - 1; k <= key + 1; k++) {
+        const candidate = colBucketMap.get(k);
+        if (candidate && Math.abs(candidate.xSum / candidate.count - run.xMin) <= 2) {
+          bucket = candidate;
+          break;
+        }
+      }
       if (bucket) {
         bucket.xSum += run.xMin;
         bucket.count += 1;
         bucket.minY = Math.min(bucket.minY, run.ascenderY);
         bucket.maxY = Math.max(bucket.maxY, run.descenderY);
       } else {
-        colBuckets.push({
+        colBucketMap.set(key, {
           xSum: run.xMin,
           count: 1,
           minY: run.ascenderY,
@@ -1496,12 +1515,36 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
         });
       }
     }
-    for (const b of colBuckets) {
+
+    // Pre-bucket vertical vector line X positions for O(1) near-vector checks
+    const vertPosBuckets = new Map<number, number[]>();
+    for (let i = 0; i < vectorLines.length; i++) {
+      const vl = vectorLines[i];
+      if (vl.orientation !== 'v') continue;
+      const vb = Math.floor(vl.posPt / 2.5);
+      let arr = vertPosBuckets.get(vb);
+      if (!arr) {
+        arr = [];
+        vertPosBuckets.set(vb, arr);
+      }
+      arr.push(vl.posPt);
+    }
+
+    for (const b of colBucketMap.values()) {
       if (b.count >= 3 && b.maxY - b.minY >= 24) {
         const xPt = b.xSum / b.count;
-        const hasNearVector = vectorLines.some(
-          (vl) => vl.orientation === 'v' && Math.abs(vl.posPt - xPt) <= 2.5
-        );
+        const vb = Math.floor(xPt / 2.5);
+        let hasNearVector = false;
+        for (let k = vb - 1; k <= vb + 1 && !hasNearVector; k++) {
+          const positions = vertPosBuckets.get(k);
+          if (!positions) continue;
+          for (let j = 0; j < positions.length; j++) {
+            if (Math.abs(positions[j] - xPt) <= 2.5) {
+              hasNearVector = true;
+              break;
+            }
+          }
+        }
         if (!hasNearVector) {
           vectorLines.push({
             orientation: 'v',
@@ -1527,6 +1570,7 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
 /**
  * Merges collinear/touching line segments and suppresses shorter overlapping sub-segments
  * along the same span so a single line never creates multiple snap centers.
+ * Uses spatial bucketing along posPt so dense CAD sheets (10,000+ segments) run in milliseconds.
  */
 export function deduplicateVectorLineSnapTargets(
   lines: VectorLineSnapTarget[]
@@ -1540,110 +1584,160 @@ export function deduplicateVectorLineSnapTargets(
     return 2; // native 'vector' / 'annotation'
   };
 
-  // Sort longer & higher-priority lines first so native vector/longer spans absorb shorter duplicates
-  const sorted = [...lines]
-    .map((l) => ({ ...l }))
-    .sort((a, b) => {
+  const dedupeOrientation = (group: VectorLineSnapTarget[]): VectorLineSnapTarget[] => {
+    if (group.length <= 1) return group;
+
+    // Sort longer & higher-priority lines first so native vector/longer spans absorb shorter duplicates
+    group.sort((a, b) => {
       const pDiff = originPriority(b) - originPriority(a);
       if (pDiff !== 0) return pDiff;
       return b.endPt - b.startPt - (a.endPt - a.startPt);
     });
 
-  const keep: VectorLineSnapTarget[] = [];
-  for (const vl of sorted) {
-    const vlLen = Math.max(0, vl.endPt - vl.startPt);
-    const parent = keep.find((d) => {
-      if (d.orientation !== vl.orientation) return false;
-      const hasRaster = d.origin === 'raster-line' || vl.origin === 'raster-line';
-      const mergePosTol = hasRaster ? 1.8 : 0.8;
-      const subPosTol = hasRaster ? 2.6 : 1.0;
-      const posDiff = Math.abs(d.posPt - vl.posPt);
-      if (posDiff > subPosTol) return false;
-      const overlap = Math.min(d.endPt, vl.endPt) - Math.max(d.startPt, vl.startPt);
-      if (vlLen > 0 && overlap / vlLen >= 0.55) return true;
-      return (
-        posDiff <= mergePosTol &&
-        vl.startPt <= d.endPt + 2.0 &&
-        vl.endPt >= d.startPt - 2.0
-      );
-    });
+    const keep: VectorLineSnapTarget[] = [];
+    const posBuckets = new Map<number, number[]>();
 
-    if (parent) {
-      const parentHasRaster = parent.origin === 'raster-line';
-      const vlHasRaster = vl.origin === 'raster-line';
-      const mergePosTol = parentHasRaster || vlHasRaster ? 1.8 : 0.8;
-      if (Math.abs(parent.posPt - vl.posPt) <= mergePosTol) {
-        parent.startPt = Math.min(parent.startPt, vl.startPt);
-        parent.endPt = Math.max(parent.endPt, vl.endPt);
+    for (let i = 0; i < group.length; i++) {
+      const vl = group[i];
+      const vlLen = Math.max(0, vl.endPt - vl.startPt);
+      const bucket = Math.floor(vl.posPt / 3.0);
+      let bestParentIdx = -1;
+
+      for (let bk = bucket - 1; bk <= bucket + 1; bk++) {
+        const indices = posBuckets.get(bk);
+        if (!indices) continue;
+        for (let k = 0; k < indices.length; k++) {
+          const idx = indices[k];
+          if (bestParentIdx !== -1 && idx >= bestParentIdx) continue;
+          const d = keep[idx];
+          const hasRaster = d.origin === 'raster-line' || vl.origin === 'raster-line';
+          const mergePosTol = hasRaster ? 1.8 : 0.8;
+          const subPosTol = hasRaster ? 2.6 : 1.0;
+          const posDiff = Math.abs(d.posPt - vl.posPt);
+          if (posDiff > subPosTol) continue;
+          const overlap = Math.min(d.endPt, vl.endPt) - Math.max(d.startPt, vl.startPt);
+          if (
+            (vlLen > 0 && overlap / vlLen >= 0.55) ||
+            (posDiff <= mergePosTol && vl.startPt <= d.endPt + 2.0 && vl.endPt >= d.startPt - 2.0)
+          ) {
+            bestParentIdx = idx;
+          }
+        }
       }
-      if (originPriority(vl) > originPriority(parent)) {
-        parent.origin = vl.origin;
-        parent.source = vl.source;
+
+      if (bestParentIdx !== -1) {
+        const parent = keep[bestParentIdx];
+        const parentHasRaster = parent.origin === 'raster-line';
+        const vlHasRaster = vl.origin === 'raster-line';
+        const mergePosTol = parentHasRaster || vlHasRaster ? 1.8 : 0.8;
+        if (Math.abs(parent.posPt - vl.posPt) <= mergePosTol) {
+          parent.startPt = Math.min(parent.startPt, vl.startPt);
+          parent.endPt = Math.max(parent.endPt, vl.endPt);
+        }
+        if (originPriority(vl) > originPriority(parent)) {
+          parent.origin = vl.origin;
+          parent.source = vl.source;
+        }
+        if (vl.thicknessPt !== undefined) {
+          parent.thicknessPt =
+            parent.thicknessPt !== undefined
+              ? Math.max(parent.thicknessPt, vl.thicknessPt)
+              : vl.thicknessPt;
+        }
+        if (parent.baselineYPt === undefined && vl.baselineYPt !== undefined) {
+          parent.baselineYPt = vl.baselineYPt;
+        }
+        if (parent.fontSizePt === undefined && vl.fontSizePt !== undefined) {
+          parent.fontSizePt = vl.fontSizePt;
+        }
+      } else {
+        const newIdx = keep.length;
+        keep.push(vl);
+        let arr = posBuckets.get(bucket);
+        if (!arr) {
+          arr = [];
+          posBuckets.set(bucket, arr);
+        }
+        arr.push(newIdx);
       }
-      if (vl.thicknessPt !== undefined) {
-        parent.thicknessPt =
-          parent.thicknessPt !== undefined
-            ? Math.max(parent.thicknessPt, vl.thicknessPt)
-            : vl.thicknessPt;
+    }
+
+    // Iterative fixed-point collinear stitching sorted by posPt so chained segments
+    // stitch completely without an O(N^2) full scan.
+    let mergedAny = true;
+    while (mergedAny && keep.length > 1) {
+      mergedAny = false;
+      keep.sort((a, b) => a.posPt - b.posPt || a.startPt - b.startPt);
+      const removed = new Uint8Array(keep.length);
+
+      for (let i = 0; i < keep.length; i++) {
+        if (removed[i]) continue;
+        const cur = keep[i];
+        const origCurPos = cur.posPt;
+        for (let j = i + 1; j < keep.length; j++) {
+          if (removed[j]) continue;
+          const other = keep[j];
+          if (other.posPt - cur.posPt > 1.85 && other.posPt - origCurPos > 1.85) break;
+          const hasRaster = cur.origin === 'raster-line' || other.origin === 'raster-line';
+          const mergePosTol = hasRaster ? 1.8 : 0.8;
+          if (Math.abs(cur.posPt - other.posPt) > mergePosTol) continue;
+          if (other.startPt > cur.endPt + 2.0 || other.endPt < cur.startPt - 2.0) continue;
+
+          const prioA = originPriority(cur);
+          const prioB = originPriority(other);
+          const lenA = Math.max(0, cur.endPt - cur.startPt);
+          const lenB = Math.max(0, other.endPt - other.startPt);
+          if (prioB > prioA || (prioB === prioA && lenB > lenA)) {
+            cur.posPt = other.posPt;
+            cur.origin = other.origin;
+            cur.source = other.source;
+          }
+          cur.startPt = Math.min(cur.startPt, other.startPt);
+          cur.endPt = Math.max(cur.endPt, other.endPt);
+          if (other.thicknessPt !== undefined) {
+            cur.thicknessPt =
+              cur.thicknessPt !== undefined
+                ? Math.max(cur.thicknessPt, other.thicknessPt)
+                : other.thicknessPt;
+          }
+          if (cur.baselineYPt === undefined && other.baselineYPt !== undefined) {
+            cur.baselineYPt = other.baselineYPt;
+          }
+          if (cur.fontSizePt === undefined && other.fontSizePt !== undefined) {
+            cur.fontSizePt = other.fontSizePt;
+          }
+
+          removed[j] = 1;
+          mergedAny = true;
+        }
       }
-      if (parent.baselineYPt === undefined && vl.baselineYPt !== undefined) {
-        parent.baselineYPt = vl.baselineYPt;
+
+      if (mergedAny) {
+        let writeIdx = 0;
+        for (let i = 0; i < keep.length; i++) {
+          if (!removed[i]) {
+            keep[writeIdx++] = keep[i];
+          }
+        }
+        keep.length = writeIdx;
       }
-      if (parent.fontSizePt === undefined && vl.fontSizePt !== undefined) {
-        parent.fontSizePt = vl.fontSizePt;
-      }
+    }
+
+    return keep;
+  };
+
+  const horiz: VectorLineSnapTarget[] = [];
+  const vert: VectorLineSnapTarget[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const copy = { ...lines[i] };
+    if (copy.orientation === 'h') {
+      horiz.push(copy);
     } else {
-      keep.push(vl);
+      vert.push(copy);
     }
   }
 
-  // Iterative fixed-point collinear stitching so chained segments (e.g. stacked cell borders)
-  // always stitch completely into one continuous line regardless of segment order.
-  let mergedAny = true;
-  while (mergedAny && keep.length > 1) {
-    mergedAny = false;
-    for (let i = 0; i < keep.length; i++) {
-      const a = keep[i];
-      for (let j = i + 1; j < keep.length; j++) {
-        const b = keep[j];
-        if (a.orientation !== b.orientation) continue;
-        const hasRaster = a.origin === 'raster-line' || b.origin === 'raster-line';
-        const mergePosTol = hasRaster ? 1.8 : 0.8;
-        if (Math.abs(a.posPt - b.posPt) > mergePosTol) continue;
-        if (b.startPt > a.endPt + 2.0 || b.endPt < a.startPt - 2.0) continue;
-
-        const prioA = originPriority(a);
-        const prioB = originPriority(b);
-        const lenA = Math.max(0, a.endPt - a.startPt);
-        const lenB = Math.max(0, b.endPt - b.startPt);
-        if (prioB > prioA || (prioB === prioA && lenB > lenA)) {
-          a.posPt = b.posPt;
-          a.origin = b.origin;
-          a.source = b.source;
-        }
-        a.startPt = Math.min(a.startPt, b.startPt);
-        a.endPt = Math.max(a.endPt, b.endPt);
-        if (b.thicknessPt !== undefined) {
-          a.thicknessPt =
-            a.thicknessPt !== undefined
-              ? Math.max(a.thicknessPt, b.thicknessPt)
-              : b.thicknessPt;
-        }
-        if (a.baselineYPt === undefined && b.baselineYPt !== undefined) {
-          a.baselineYPt = b.baselineYPt;
-        }
-        if (a.fontSizePt === undefined && b.fontSizePt !== undefined) {
-          a.fontSizePt = b.fontSizePt;
-        }
-
-        keep.splice(j, 1);
-        j--;
-        mergedAny = true;
-      }
-    }
-  }
-
-  return keep;
+  return [...dedupeOrientation(horiz), ...dedupeOrientation(vert)];
 }
 
 /**
@@ -3479,6 +3573,8 @@ export interface SmartStampSnapResult {
   snapLabel?: string;
   snapped: boolean;
   guides: SnapGuideLine[];
+  resizeAnchorX?: number;
+  resizeAnchorY?: number;
 }
 
 /**
@@ -3618,8 +3714,8 @@ interface DetectedGridCell {
 
 const MAX_GRID_CELL_DIM_PT = 216; // 3 inches (72pt * 3)
 const MAX_GRID_CELL_AREA_PT2 = 0.25 * 612 * 792; // 25% of 8.5x11 page (121,176 pt^2)
-const MIN_GRID_CELL_W_PT = 10;
-const MIN_GRID_CELL_H_PT = 8;
+const MIN_GRID_CELL_W_PT = 7.5;
+const MIN_GRID_CELL_H_PT = 7.5;
 
 /**
  * 4-way ray-cast + 3-wall fallback grid cell detection for spreadsheet/Excel-style tables
@@ -3651,13 +3747,13 @@ function detectGridCellCenter(
       if (rawXPt < vl.startPt - spanTol || rawXPt > vl.endPt + spanTol) continue;
       if (vl.posPt <= rawYPt) {
         const d = rawYPt - vl.posPt;
-        if (d <= MAX_GRID_CELL_DIM_PT && d >= 1 && d < topDist) {
+        if (d <= MAX_GRID_CELL_DIM_PT && d >= 0.25 && d < topDist) {
           topDist = d;
           topWall = vl;
         }
       } else {
         const d = vl.posPt - rawYPt;
-        if (d <= MAX_GRID_CELL_DIM_PT && d >= 1 && d < bottomDist) {
+        if (d <= MAX_GRID_CELL_DIM_PT && d >= 0.25 && d < bottomDist) {
           bottomDist = d;
           bottomWall = vl;
         }
@@ -3666,13 +3762,13 @@ function detectGridCellCenter(
       if (rawYPt < vl.startPt - spanTol || rawYPt > vl.endPt + spanTol) continue;
       if (vl.posPt <= rawXPt) {
         const d = rawXPt - vl.posPt;
-        if (d <= MAX_GRID_CELL_DIM_PT && d >= 1 && d < leftDist) {
+        if (d <= MAX_GRID_CELL_DIM_PT && d >= 0.25 && d < leftDist) {
           leftDist = d;
           leftWall = vl;
         }
       } else {
         const d = vl.posPt - rawXPt;
-        if (d <= MAX_GRID_CELL_DIM_PT && d >= 1 && d < rightDist) {
+        if (d <= MAX_GRID_CELL_DIM_PT && d >= 0.25 && d < rightDist) {
           rightDist = d;
           rightWall = vl;
         }
@@ -3774,6 +3870,7 @@ export function solveSmartStampSnap(params: {
   cellCenterOffsetX?: number;
   cellCenterOffsetY?: number;
   isTextStamp?: boolean;
+  textStampFontSizePt?: number;
   snapWritingLine?: boolean;
   snapBorders?: boolean;
   borderSnapAlign?: 'center' | 'outer-edge';
@@ -3804,9 +3901,10 @@ export function solveSmartStampSnap(params: {
     cellCenterOffsetX = 0.5,
     cellCenterOffsetY = 0.5,
     isTextStamp = false,
+    textStampFontSizePt,
     snapWritingLine = true,
     snapBorders = false,
-    borderSnapAlign = 'center',
+    borderSnapAlign = 'outer-edge',
     borderWidthPt = 0,
     autoShrink = false,
     autoExpand = false,
@@ -3913,6 +4011,8 @@ export function solveSmartStampSnap(params: {
         snapLabel: gridCell.wallCount === 3 ? 'Cell Center (3-Wall)' : 'Cell Center',
         snapped: true,
         guides,
+        resizeAnchorX: cellAnchorX,
+        resizeAnchorY: cellAnchorY,
       };
     }
   }
@@ -3938,12 +4038,17 @@ export function solveSmartStampSnap(params: {
     const effBorderPt = borderWidthPt && borderWidthPt > 0 ? borderWidthPt : 0;
     const halfBorder = effBorderPt / 2;
     const alignMode: 'center' | 'outer-edge' =
-      borderSnapAlign === 'outer-edge' ? 'outer-edge' : 'center';
+      borderSnapAlign === 'center' ? 'center' : 'outer-edge';
     const borderInset = alignMode === 'center' ? halfBorder : 0;
 
-    const unsnappedLeft = rawXPt - cx * w0;
+    // Auto-compute internal font baseline from the stamp's rendered flex-centered uppercase text
+    const stampFsPt = Math.max(6, textStampFontSizePt || 12);
+    const autoTextWy = Math.max(0.2, Math.min(0.95, (h0 / 2 + stampFsPt * 0.36) / h0));
+    const textStampCx = 0.5;
+
+    const unsnappedLeft = rawXPt - textStampCx * w0;
     const unsnappedRight = unsnappedLeft + w0;
-    const unsnappedTop = rawYPt - wy * h0;
+    const unsnappedTop = rawYPt - autoTextWy * h0;
     const unsnappedBottom = unsnappedTop + h0;
 
     const textThresholdPt = proximity.textLineRadiusPx * invScale;
@@ -3981,13 +4086,16 @@ export function solveSmartStampSnap(params: {
         }
         const inside = rawXPt >= vl.startPt - 2 && rawXPt <= vl.endPt + 2;
         const { expectedWritingY, visualGuideY } = resolveStampLineTargets(vl);
-        const dist = Math.abs(rawYPt - expectedWritingY);
+        const dist =
+          aimBorders && useHorizontalLines
+            ? Math.abs(rawYPt - expectedWritingY)
+            : Math.min(Math.abs(rawYPt - expectedWritingY), Math.abs(rawYPt - visualGuideY));
         if (dist <= lineThresholdPt) {
           considerY({
             distPt: dist,
             score: dist + (inside ? 0 : 0.001),
             aimer: 'writing-line-vector',
-            boxTopPt: expectedWritingY - wy * h0,
+            boxTopPt: expectedWritingY - autoTextWy * h0,
             guideY: visualGuideY,
             targetY: expectedWritingY,
             label: 'Writing Line',
@@ -4006,7 +4114,7 @@ export function solveSmartStampSnap(params: {
             distPt: dist,
             score: dist + 0.002,
             aimer: 'writing-line-text',
-            boxTopPt: tl.baselineYPt - wy * h0,
+            boxTopPt: tl.baselineYPt - autoTextWy * h0,
             guideY: tl.baselineYPt,
             targetY: tl.baselineYPt,
             label: 'Writing Line',
@@ -4191,11 +4299,11 @@ export function solveSmartStampSnap(params: {
         if (tabAllowed) {
           zone = 'tab';
           smartAlignXAnchor = tabXPt;
-          smartAlignLabel = 'Tab Indent';
+          smartAlignLabel = 'Tab';
         } else {
           zone = 'left';
           smartAlignXAnchor = lineStartPt;
-          smartAlignLabel = 'Left Edge';
+          smartAlignLabel = 'Left';
         }
       } else if (relX < 0.75) {
         align = 'center';
@@ -4206,7 +4314,7 @@ export function solveSmartStampSnap(params: {
         align = 'right';
         zone = 'right';
         smartAlignXAnchor = lineEndPt;
-        smartAlignLabel = 'Right Edge';
+        smartAlignLabel = 'Right';
       }
     }
 
@@ -4278,7 +4386,7 @@ export function solveSmartStampSnap(params: {
                   distPt: distAnchor,
                   score: distAnchor + rangePen + 0.0005,
                   aimer: 'anchor-x',
-                  boxLeftPt: vl.posPt - cx * w0,
+                  boxLeftPt: vl.posPt - textStampCx * w0,
                   guideX: vl.posPt,
                   targetX: vl.posPt,
                   label: 'Aligned Edge',
@@ -4324,7 +4432,7 @@ export function solveSmartStampSnap(params: {
                     distPt: distAnchor,
                     score: distAnchor + 0.3505,
                     aimer: 'anchor-x',
-                    boxLeftPt: endX - cx * w0,
+                    boxLeftPt: endX - textStampCx * w0,
                     guideX: endX,
                     targetX: endX,
                     label: 'Aligned Edge',
@@ -4376,7 +4484,7 @@ export function solveSmartStampSnap(params: {
                   distPt: distAnchor,
                   score: distAnchor + bandPenalty + 0.0005,
                   aimer: 'anchor-x',
-                  boxLeftPt: edgeX - cx * w0,
+                  boxLeftPt: edgeX - textStampCx * w0,
                   guideX: edgeX,
                   targetX: edgeX,
                   label: 'Aligned Edge',
@@ -4401,18 +4509,18 @@ export function solveSmartStampSnap(params: {
             ? smartAlignXAnchor
             : align === 'right'
             ? smartAlignXAnchor - w0
-            : smartAlignXAnchor - cx * w0
+            : smartAlignXAnchor - textStampCx * w0
           : resolvedBestX
           ? resolvedBestX.boxLeftPt
           : unsnappedLeft;
       const kMax = computeSignatureMaxSafeScale({
-        anchorXPt: smartAlignXAnchor ?? prelimLeft + cx * w0,
-        writingLineYPt: prelimTop + wy * h0,
+        anchorXPt: smartAlignXAnchor ?? prelimLeft + textStampCx * w0,
+        writingLineYPt: prelimTop + autoTextWy * h0,
         align,
         baseWidthPt: w0,
         baseHeightPt: h0,
-        writingLineOffsetY: wy,
-        centerOffsetX: cx,
+        writingLineOffsetY: autoTextWy,
+        centerOffsetX: textStampCx,
         pageWidthPt,
         pageHeightPt,
         targetLine: resolvedBestY?.vl ?? null,
@@ -4432,26 +4540,26 @@ export function solveSmartStampSnap(params: {
     }
 
     // Resolve final boxTopPt directly from winning Y aimer (never overwrite border aimer)
-    let boxTopPt = rawYPt - wy * boxHeightPt;
+    let boxTopPt = rawYPt - autoTextWy * boxHeightPt;
     if (resolvedBestY) {
       if (resolvedBestY.aimer === 'bottom-border') {
         boxTopPt = resolvedBestY.targetY - boxHeightPt + borderInset;
       } else if (resolvedBestY.aimer === 'top-border') {
         boxTopPt = resolvedBestY.targetY - borderInset;
       } else {
-        boxTopPt = resolvedBestY.targetY - wy * boxHeightPt;
+        boxTopPt = resolvedBestY.targetY - autoTextWy * boxHeightPt;
       }
     }
 
     // Resolve final boxLeftPt directly from winning X aimer (never overwrite border aimer)
-    let boxLeftPt = rawXPt - cx * boxWidthPt;
+    let boxLeftPt = rawXPt - textStampCx * boxWidthPt;
     if (smartAlignXAnchor !== null) {
       if (align === 'left') {
         boxLeftPt = smartAlignXAnchor;
       } else if (align === 'right') {
         boxLeftPt = smartAlignXAnchor - boxWidthPt;
       } else {
-        boxLeftPt = smartAlignXAnchor - cx * boxWidthPt;
+        boxLeftPt = smartAlignXAnchor - textStampCx * boxWidthPt;
       }
     } else if (resolvedBestX) {
       if (resolvedBestX.aimer === 'left-border') {
@@ -4459,20 +4567,20 @@ export function solveSmartStampSnap(params: {
       } else if (resolvedBestX.aimer === 'right-border') {
         boxLeftPt = resolvedBestX.targetX - boxWidthPt + borderInset;
       } else {
-        boxLeftPt = resolvedBestX.targetX - cx * boxWidthPt;
+        boxLeftPt = resolvedBestX.targetX - textStampCx * boxWidthPt;
       }
     }
 
     boxLeftPt = Math.max(0, Math.min(pageWidthPt - boxWidthPt, boxLeftPt));
     boxTopPt = Math.max(0, Math.min(pageHeightPt - boxHeightPt, boxTopPt));
 
-    const writingLineYPt = boxTopPt + wy * boxHeightPt;
+    const writingLineYPt = boxTopPt + autoTextWy * boxHeightPt;
     const anchorXPt =
       smartAlignXAnchor !== null
         ? smartAlignXAnchor
         : resolvedBestX
         ? resolvedBestX.guideX
-        : boxLeftPt + cx * boxWidthPt;
+        : boxLeftPt + textStampCx * boxWidthPt;
 
     const snapped = Boolean(resolvedBestY || resolvedBestX || smartAlignXAnchor !== null);
     const guides: SnapGuideLine[] = [];
@@ -4531,8 +4639,9 @@ export function solveSmartStampSnap(params: {
           ? smartAlignXAnchor
           : resolvedBestX
           ? resolvedBestX.guideX
-          : boxLeftPt + cx * boxWidthPt;
+          : boxLeftPt + textStampCx * boxWidthPt;
       const pointY = resolvedBestY ? resolvedBestY.guideY : writingLineYPt;
+      const isSmartAlignPoint = smartAlignXAnchor !== null;
       guides.push({
         kind: 'point',
         x1Pt: pointX,
@@ -4540,8 +4649,38 @@ export function solveSmartStampSnap(params: {
         x2Pt: pointX,
         y2Pt: pointY,
         label: snapLabel,
+        ...(isSmartAlignPoint
+          ? {
+              labelPlacement: 'below' as const,
+              labelYPt: Math.max(pointY, boxTopPt + boxHeightPt),
+              labelAlign:
+                align === 'center' ? 'middle' : align === 'right' ? 'end' : 'start',
+            }
+          : {}),
       });
     }
+
+    const resizeAnchorY = resolvedBestY
+      ? resolvedBestY.aimer === 'top-border'
+        ? borderInset / Math.max(1, boxHeightPt)
+        : resolvedBestY.aimer === 'bottom-border'
+        ? 1 - borderInset / Math.max(1, boxHeightPt)
+        : autoTextWy
+      : undefined;
+    const resizeAnchorX =
+      smartAlignXAnchor !== null
+        ? align === 'left'
+          ? 0
+          : align === 'right'
+          ? 1
+          : 0.5
+        : resolvedBestX
+        ? resolvedBestX.aimer === 'left-border'
+          ? borderInset / Math.max(1, boxWidthPt)
+          : resolvedBestX.aimer === 'right-border'
+          ? 1 - borderInset / Math.max(1, boxWidthPt)
+          : 0.5
+        : undefined;
 
     return {
       anchorXPt,
@@ -4555,6 +4694,8 @@ export function solveSmartStampSnap(params: {
       snapLabel,
       snapped,
       guides,
+      resizeAnchorX,
+      resizeAnchorY,
     };
   }
 
@@ -4624,10 +4765,13 @@ export function solveSmartStampSnap(params: {
   let zone: SmartStampSnapResult['zone'] = 'default';
   let snapLabel: string | undefined;
   let snapped = false;
+  let snappedX = false;
+  let snappedY = false;
   const guides: SnapGuideLine[] = [];
 
   if (targetMatch) {
     snapped = true;
+    snappedY = true;
     const vl = targetMatch.vl;
     const { targetY, visualGuideY } = targetMatch;
     writingLineYPt = targetY;
@@ -4645,6 +4789,7 @@ export function solveSmartStampSnap(params: {
     });
 
     if (targetMatch.mode === 'writing-line' && smartAlign && useBaseline) {
+      snappedX = true;
       const relX = Math.max(0, Math.min(1, (rawXPt - lineStartPt) / lineLenPt));
 
       if (relX <= 0.25) {
@@ -4659,11 +4804,11 @@ export function solveSmartStampSnap(params: {
         if (tabAllowed) {
           zone = 'tab';
           anchorXPt = tabXPt;
-          snapLabel = 'Tab Indent';
+          snapLabel = 'Tab';
         } else {
           zone = 'left';
           anchorXPt = lineStartPt;
-          snapLabel = 'Left Edge';
+          snapLabel = 'Left';
         }
       } else if (relX < 0.75) {
         align = 'center';
@@ -4674,7 +4819,7 @@ export function solveSmartStampSnap(params: {
         align = 'right';
         zone = 'right';
         anchorXPt = lineEndPt;
-        snapLabel = 'Right Edge';
+        snapLabel = 'Right';
       }
     } else {
       align = 'left';
@@ -4697,6 +4842,9 @@ export function solveSmartStampSnap(params: {
         snapY: false,
       });
       anchorXPt = vRes.xPt;
+      if (vRes.snapped) {
+        snappedX = true;
+      }
       snapLabel = targetMatch.mode === 'horizontal-line' ? 'Horizontal Line' : 'Writing Line';
       guides.push(...vRes.guides);
     }
@@ -4742,6 +4890,7 @@ export function solveSmartStampSnap(params: {
       anchorXPt = vMatch.snappedPt;
       align = 'left';
       snapped = true;
+      snappedX = true;
       snapLabel = 'Aligned Edge';
       guides.push({
         kind: 'v',
@@ -4755,6 +4904,7 @@ export function solveSmartStampSnap(params: {
       writingLineYPt = hMatch.snappedPt;
       pointGuideYPt = hMatch.snappedPt;
       snapped = true;
+      snappedY = true;
       snapLabel =
         hMatch.targetKind === 'baseline'
           ? 'Writing Line'
@@ -4816,8 +4966,12 @@ export function solveSmartStampSnap(params: {
     Math.min(pageHeightPt - boxHeightPt, writingLineYPt - wy * boxHeightPt)
   );
 
+  const isSmartAlignSnap = Boolean(
+    targetMatch && targetMatch.mode === 'writing-line' && smartAlign && useBaseline
+  );
+
   if (snapped) {
-    if (targetMatch && targetMatch.mode === 'writing-line' && smartAlign && useBaseline) {
+    if (isSmartAlignSnap) {
       guides.push({
         kind: 'v',
         x1Pt: anchorXPt,
@@ -4833,8 +4987,29 @@ export function solveSmartStampSnap(params: {
       x2Pt: anchorXPt,
       y2Pt: pointGuideYPt,
       label: snapLabel,
+      ...(isSmartAlignSnap
+        ? {
+            labelPlacement: 'below' as const,
+            labelYPt: Math.max(pointGuideYPt, boxTopPt + boxHeightPt),
+            labelAlign:
+              align === 'center' ? 'middle' : align === 'right' ? 'end' : 'start',
+          }
+        : {}),
     });
   }
+
+  const resizeAnchorY = snappedY ? wy : undefined;
+  const resizeAnchorX = isSmartAlignSnap
+    ? align === 'left'
+      ? 0
+      : align === 'right'
+      ? 1
+      : cx
+    : snappedX
+    ? align === 'left'
+      ? 0
+      : cx
+    : undefined;
 
   return {
     anchorXPt,
@@ -4848,6 +5023,8 @@ export function solveSmartStampSnap(params: {
     snapLabel,
     snapped,
     guides,
+    resizeAnchorX,
+    resizeAnchorY,
   };
 }
 
@@ -4874,7 +5051,13 @@ export function solveStampMoveSnap(params: {
   useCellCenter?: boolean;
   proximity?: SnapProximitySettings;
   snapOffsetSettings?: SnapOffsetSettings;
-}): { xPt: number; yPt: number; guides: SnapGuideLine[] } {
+}): {
+  xPt: number;
+  yPt: number;
+  guides: SnapGuideLine[];
+  resizeAnchorX?: number;
+  resizeAnchorY?: number;
+} {
   const {
     xPt,
     yPt,
@@ -4962,16 +5145,19 @@ export function solveStampMoveSnap(params: {
   });
 
   let nextX = xPt;
+  let resizeAnchorX: number | undefined = undefined;
+  let resizeAnchorY: number | undefined = undefined;
   const vCandidates = [
-    leftV ? { match: leftV, x: leftV.snappedPt } : null,
-    centerV ? { match: centerV, x: centerV.snappedPt - cx * wPt } : null,
-    rightV ? { match: rightV, x: rightV.snappedPt - wPt } : null,
-  ].filter(Boolean) as Array<{ match: NonNullable<typeof leftV>; x: number }>;
+    leftV ? { match: leftV, x: leftV.snappedPt, anchorX: 0 } : null,
+    centerV ? { match: centerV, x: centerV.snappedPt - cx * wPt, anchorX: cx } : null,
+    rightV ? { match: rightV, x: rightV.snappedPt - wPt, anchorX: 1 } : null,
+  ].filter(Boolean) as Array<{ match: NonNullable<typeof leftV>; x: number; anchorX: number }>;
 
   if (vCandidates.length > 0) {
     vCandidates.sort((a, b) => a.match.distPt - b.match.distPt);
     const best = vCandidates[0];
     nextX = best.x;
+    resizeAnchorX = best.anchorX;
     guides.push({
       kind: 'v',
       x1Pt: best.match.guidePosPt,
@@ -5043,6 +5229,7 @@ export function solveStampMoveSnap(params: {
     const targetLine = targetMatch.vl;
     const { targetY, visualGuideY } = targetMatch;
     nextY = targetY - wy * hPt;
+    resizeAnchorY = wy;
     guides.push({
       kind: 'target-line',
       x1Pt: targetLine.startPt,
@@ -5056,9 +5243,11 @@ export function solveStampMoveSnap(params: {
       const sigCenter = nextX + cx * wPt;
       if (targetMatch.mode === 'writing-line' && Math.abs(sigCenter - lineMid) <= lineThresholdPt) {
         nextX = lineMid - cx * wPt;
+        resizeAnchorX = cx;
         guides.push({ kind: 'v', x1Pt: lineMid, y1Pt: 0, x2Pt: lineMid, y2Pt: pageHeightPt });
       } else if (Math.abs(nextX - targetLine.startPt) <= lineThresholdPt) {
         nextX = targetLine.startPt;
+        resizeAnchorX = 0;
         guides.push({
           kind: 'v',
           x1Pt: targetLine.startPt,
@@ -5068,6 +5257,7 @@ export function solveStampMoveSnap(params: {
         });
       } else if (Math.abs(nextX + wPt - targetLine.endPt) <= lineThresholdPt) {
         nextX = targetLine.endPt - wPt;
+        resizeAnchorX = 1;
         guides.push({
           kind: 'v',
           x1Pt: targetLine.endPt,
@@ -5097,6 +5287,7 @@ export function solveStampMoveSnap(params: {
     });
     if (hMatch) {
       nextY = hMatch.snappedPt - wy * hPt;
+      resizeAnchorY = wy;
       guides.push({
         kind: 'h',
         x1Pt: 0,
@@ -5110,7 +5301,7 @@ export function solveStampMoveSnap(params: {
   nextX = Math.max(0, Math.min(pageWidthPt - wPt, nextX));
   nextY = Math.max(0, Math.min(pageHeightPt - hPt, nextY));
 
-  return { xPt: nextX, yPt: nextY, guides };
+  return { xPt: nextX, yPt: nextY, guides, resizeAnchorX, resizeAnchorY };
 }
 
 /**

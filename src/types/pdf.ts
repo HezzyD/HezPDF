@@ -170,6 +170,7 @@ export interface AnnotationStyle {
   opacity: number;
   borderOpacity?: number;
   fillOpacity?: number;
+  highlightTextOpacity?: number;
   strokeWidth: number;
   lineStyle?: LineStyle;
   lineStartCap?: LineCapStyle;
@@ -225,6 +226,9 @@ export interface FormatPreset {
   fillColor: string;
   borderOpacity?: number;
   fillOpacity?: number;
+  highlightTextOpacity?: number;
+  textColor?: string;
+  textOpacity?: number;
   isDefault?: boolean;
   isLocked?: boolean;
   saveMoreOptions: boolean;
@@ -328,6 +332,8 @@ export interface PdfAnnotation {
   writingLineOffsetY?: number;
   centerOffsetX?: number;
   snapAnchorAlign?: 'left' | 'center' | 'right';
+  resizeAnchorX?: number;
+  resizeAnchorY?: number;
   typewriterShrinkToFit?: boolean;
   /** Marks textboxes typed/created in Square mode so wrapped layout persists if Square is toggled off or exported. */
   squareWrap?: boolean;
@@ -862,5 +868,39 @@ export interface GeneralAppSettings {
   showTagInput: boolean;
   saveAsFilenameTemplate: string;
   exportFilenameTemplate: string;
+  pageCacheBudgetMb: number;
 }
+
+export interface BackgroundSanitizeProgress {
+  status: 'running' | 'done' | 'error';
+  tier: 1 | 2 | 3;
+  stage: string;
+  completed: number;
+  total: number;
+  fraction: number; // 0 to 1
+  startedAt: number;
+  finishedAt: number | null;
+  errorMessage?: string;
+}
+
+export interface BackgroundSnapIndexProgress {
+  completed: number;
+  total: number;
+  activePageNumber: number | null;
+  isRunning: boolean;
+}
+
+export interface BackgroundPageCacheProgress {
+  tabId: string;
+  totalPages: number;
+  l2ReadyPages: number;
+  l1ReadyPages: number;
+  l3SpilledPages: number;
+  ramUsedBytes: number;
+  ramBudgetBytes: number;
+  stage: 'idle' | 'l2-previews' | 'l1-preload';
+  isRunning: boolean;
+}
+
+
 

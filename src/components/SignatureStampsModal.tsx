@@ -511,7 +511,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
   const [symLabelTouched, setSymLabelTouched] = useState(false);
   const [symColor, setSymColor] = useState('#0F172A');
   const [symOpacity, setSymOpacity] = useState(1);
-  const [symAutoShrink, setSymAutoShrink] = useState(true);
+  const [symAutoShrink, setSymAutoShrink] = useState(false);
   const [symAutoExpand, setSymAutoExpand] = useState(false);
 
   const [newStampLabel, setNewStampLabel] = useState('Approved Stamp');
@@ -526,7 +526,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
   const [newStampAutoExpand, setNewStampAutoExpand] = useState(false);
   const [newStampSnapWritingLine, setNewStampSnapWritingLine] = useState<boolean>(true);
   const [newStampSnapBorders, setNewStampSnapBorders] = useState<boolean>(true);
-  const [newStampBorderSnapAlign, setNewStampBorderSnapAlign] = useState<'center' | 'outer-edge'>('center');
+  const [newStampBorderSnapAlign, setNewStampBorderSnapAlign] = useState<'center' | 'outer-edge'>('outer-edge');
   const [newStampCenterX, setNewStampCenterX] = useState<number>(0.5);
   const [newStampWritingY, setNewStampWritingY] = useState<number>(1.0);
   const [newStampCellCenterX, setNewStampCellCenterX] = useState<number>(0.5);
@@ -756,7 +756,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
       naturalHeight: trimmed.height,
       writingLineOffsetY: 0.85,
       centerOffsetX: 0.5,
-      autoShrink: true,
+      autoShrink: false,
       autoExpand: false,
       defaultWidthPt: defaultW,
       defaultHeightPt: defaultH,
@@ -803,7 +803,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
       naturalHeight: trimmed.height,
       writingLineOffsetY: 0.82,
       centerOffsetX: 0.5,
-      autoShrink: true,
+      autoShrink: false,
       autoExpand: false,
       defaultWidthPt: defaultW,
       defaultHeightPt: defaultH,
@@ -1232,7 +1232,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
       naturalHeight: ch,
       writingLineOffsetY: 0.85,
       centerOffsetX: 0.5,
-      autoShrink: true,
+      autoShrink: false,
       autoExpand: false,
       defaultWidthPt: defaultW,
       defaultHeightPt: defaultH,
@@ -1509,7 +1509,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
         naturalHeight: nh,
         writingLineOffsetY: stamp.writingLineOffsetY ?? 0.85,
         centerOffsetX: stamp.centerOffsetX ?? 0.5,
-        autoShrink: stamp.autoShrink ?? true,
+        autoShrink: Boolean(stamp.autoShrink),
         autoExpand: stamp.autoExpand ?? false,
         defaultWidthPt: stamp.defaultWidthPt ?? 150,
         defaultHeightPt: stamp.defaultHeightPt ?? Math.round(150 * (nh / Math.max(1, nw)) * 10) / 10,
@@ -1548,12 +1548,14 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
     setSymLabelTouched(false);
     setSymColor('#0F172A');
     setSymOpacity(1);
+    setSymAutoShrink(false);
+    setNewStampAutoShrink(false);
     setNewStampBorderOpacity(1);
     setNewStampFillOpacity(1);
     setNewStampTextOpacity(1);
     setNewStampSnapWritingLine(true);
     setNewStampSnapBorders(newStampBorderColor !== 'transparent');
-    setNewStampBorderSnapAlign('center');
+    setNewStampBorderSnapAlign('outer-edge');
     const defSnap = getDefaultAddStampSnap('symbols');
     setNewStampCenterX(defSnap.centerX);
     setNewStampWritingY(defSnap.writingY);
@@ -1618,7 +1620,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
         autoShrink: symAutoShrink,
         autoExpand: symAutoExpand,
       };
-      onChangeStamps([...stamps, item]);
+      onChangeStamps([item, ...stamps]);
       onSelectAndArmStamp(item);
       onClose();
       return;
@@ -1650,7 +1652,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
       autoShrink: newStampAutoShrink,
       autoExpand: newStampAutoExpand,
     };
-    onChangeStamps([...stamps, item]);
+    onChangeStamps([item, ...stamps]);
     setMode('list');
   };
 
@@ -1837,7 +1839,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                               {Math.round(item.defaultHeightPt ?? (isSym ? 48 : isSig ? 54 : 30))} pt
                             </span>
                             {(() => {
-                              const shrinkOn = item.autoShrink ?? isSig;
+                              const shrinkOn = Boolean(item.autoShrink);
                               const expandOn = Boolean(item.autoExpand);
                               return (
                                 <>
@@ -2431,14 +2433,14 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                 <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={editingStamp.autoShrink ?? editingStamp.kind === 'signature-image'}
+                    checked={Boolean(editingStamp.autoShrink)}
                     onChange={(e) =>
                       setEditingStamp({ ...editingStamp, autoShrink: e.target.checked })
                     }
                     className="accent-blue-600 mt-0.5"
                   />
                   <span>
-                    <strong>Auto Shrink</strong> (default ON) — Shrink proportionally when snapped so it stays within writing-line ends and avoids intersecting nearby text/lines above, left, or right.
+                    <strong>Auto Shrink</strong> (default OFF) — Shrink proportionally when snapped so it stays within writing-line ends and avoids intersecting nearby text/lines above, left, or right.
                   </span>
                 </label>
                 <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
@@ -2467,7 +2469,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                       ? editingStamp.snapBorders
                       : !editBorderHidden;
                   const editBorderSnapAlign: 'center' | 'outer-edge' =
-                    editingStamp.borderSnapAlign === 'outer-edge' ? 'outer-edge' : 'center';
+                    editingStamp.borderSnapAlign === 'center' ? 'center' : 'outer-edge';
                   return (
                     <TextStampSnapAimingSection
                       snapWritingLine={editSnapWritingLine}
@@ -2488,271 +2490,135 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                   );
                 })()}
 
-              {(editingStamp.kind === 'symbol-stamp' || editingStamp.kind === 'text-stamp') &&
+              {editingStamp.kind === 'symbol-stamp' &&
                 (() => {
-                  const isSymEdit = editingStamp.kind === 'symbol-stamp';
-                  const anchorStageDisabled = !isSymEdit && editingStamp.snapWritingLine === false;
-                  const defSnap = getDefaultAddStampSnap(isSymEdit ? 'symbols' : 'text');
+                  const defSnap = getDefaultAddStampSnap('symbols');
                   const editCenterX = editingStamp.centerOffsetX ?? defSnap.centerX;
                   const editWritingY = editingStamp.writingLineOffsetY ?? defSnap.writingY;
                   const editSymbolDef = editingStamp.symbolId
                     ? getStampSymbolById(editingStamp.symbolId)
                     : undefined;
-                  const editTextLabel = editingStamp.text || 'APPROVED';
-
-                  if (isSymEdit) {
-                    const symAspectRatio =
-                      (editingStamp.defaultWidthPt || 48) /
-                      Math.max(1, editingStamp.defaultHeightPt || 48);
-                    return (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        {/* Card 1: Line Snap Point */}
-                        <div className="p-2.5 rounded-md border border-slate-200 bg-slate-50 flex flex-col gap-2">
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between gap-1.5">
-                              <div className="text-[11px] font-semibold text-slate-800">
-                                Line Snap Point
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setEditingStamp({
-                                    ...editingStamp,
-                                    centerOffsetX: defSnap.centerX,
-                                    writingLineOffsetY: defSnap.writingY,
-                                  })
-                                }
-                                className="px-2 py-0.5 text-[10px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded shrink-0"
-                              >
-                                Reset Auto
-                              </button>
-                            </div>
-                            <div className="flex items-center justify-between gap-1.5">
-                              <div className="text-[10px] text-slate-500 leading-tight">
-                                Drag crosshair (default 50% X, 100% Y).
-                              </div>
-                              <span className="text-[10px] font-mono tabular-nums text-slate-600 bg-white px-1.5 py-0.5 rounded border border-slate-200 shrink-0">
-                                X:{Math.round(editCenterX * 100)}% · Y:{Math.round(editWritingY * 100)}%
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="flex-1 flex items-center justify-center py-2">
-                            <div
-                              ref={editStampStageRef}
-                              style={{
-                                ...CHECKERBOARD_STYLE,
-                                width: 96,
-                                height: 96,
-                              }}
-                              onPointerDown={(e) => {
-                                e.preventDefault();
-                                editStampSnapDragRef.current = true;
-                                e.currentTarget.setPointerCapture(e.pointerId);
-                                updateEditStampSnapFromClientPos(e.clientX, e.clientY);
-                              }}
-                              onPointerMove={(e) => {
-                                if (!editStampSnapDragRef.current) return;
-                                updateEditStampSnapFromClientPos(e.clientX, e.clientY);
-                              }}
-                              onPointerUp={(e) => {
-                                editStampSnapDragRef.current = false;
-                                try {
-                                  e.currentTarget.releasePointerCapture(e.pointerId);
-                                } catch {
-                                  // ignore
-                                }
-                              }}
-                              className="relative rounded border border-slate-300 select-none flex items-center justify-center overflow-visible cursor-crosshair"
-                              title="Click or drag anywhere on the symbol preview to set its line snap point"
-                            >
-                              {editSymbolDef ? (
-                                <StampSymbolSvg
-                                  symbol={editSymbolDef}
-                                  color={editingStamp.textColor || editingStamp.color || '#0F172A'}
-                                  opacity={editingStamp.textOpacity ?? 1}
-                                  className="w-full h-full p-1 block pointer-events-none"
-                                />
-                              ) : editingStamp.imageDataUrl ? (
-                                <img
-                                  src={editingStamp.imageDataUrl}
-                                  alt={editingStamp.label}
-                                  className="w-full h-full p-1 object-contain pointer-events-none"
-                                  style={{ opacity: editingStamp.textOpacity ?? 1 }}
-                                />
-                              ) : null}
-
-                              {/* Vertical Center Snap Guide (Continuous) */}
-                              <div
-                                className="absolute top-0 bottom-0 w-px bg-cyan-500 pointer-events-none"
-                                style={{ left: `${editCenterX * 100}%` }}
-                              />
-                              {/* Horizontal Baseline / Anchor Guide (Continuous) */}
-                              <div
-                                className="absolute left-0 right-0 h-px bg-blue-600 pointer-events-none"
-                                style={{ top: `${editWritingY * 100}%` }}
-                              />
-                              {/* Draggable Crosshair Handle (Hollow Circle Indicator) */}
-                              <div
-                                className="absolute w-4 h-4 -translate-x-1/2 -translate-y-1/2 rounded-full bg-transparent border-2 border-blue-600 shadow-sm ring-1 ring-blue-500/30 pointer-events-none"
-                                style={{
-                                  left: `${editCenterX * 100}%`,
-                                  top: `${editWritingY * 100}%`,
-                                }}
-                              />
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Card 2: Cell Center Point */}
-                        <SymbolCellCenterStage
-                          symbolDef={editSymbolDef}
-                          imageDataUrl={editingStamp.imageDataUrl}
-                          label={editingStamp.label}
-                          color={editingStamp.textColor || editingStamp.color || '#0F172A'}
-                          opacity={editingStamp.textOpacity ?? 1}
-                          aspectRatio={symAspectRatio}
-                          cellCenterOffsetX={editingStamp.cellCenterOffsetX ?? 0.5}
-                          cellCenterOffsetY={editingStamp.cellCenterOffsetY ?? 0.5}
-                          onChange={(nx, ny) =>
-                            setEditingStamp((prev) =>
-                              prev
-                                ? { ...prev, cellCenterOffsetX: nx, cellCenterOffsetY: ny }
-                                : prev
-                            )
-                          }
-                        />
-                      </div>
-                    );
-                  }
-
+                  const symAspectRatio =
+                    (editingStamp.defaultWidthPt || 48) /
+                    Math.max(1, editingStamp.defaultHeightPt || 48);
                   return (
-                    <div
-                      className={`p-2.5 rounded-md border border-slate-200 bg-slate-50 space-y-2 ${
-                        anchorStageDisabled ? 'opacity-60' : ''
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <div className="text-[11px] font-semibold text-slate-800">
-                            Snap Anchor Point (Drag Crosshair)
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {/* Card 1: Line Snap Point */}
+                      <div className="p-2.5 rounded-md border border-slate-200 bg-slate-50 flex flex-col gap-2">
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="text-[11px] font-semibold text-slate-800">
+                              Line Snap Point
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditingStamp({
+                                  ...editingStamp,
+                                  centerOffsetX: defSnap.centerX,
+                                  writingLineOffsetY: defSnap.writingY,
+                                })
+                              }
+                              className="px-2 py-0.5 text-[10px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded shrink-0"
+                            >
+                              Reset Auto
+                            </button>
                           </div>
-                          <div className="text-[10px] text-slate-500">
-                            {anchorStageDisabled
-                              ? 'Enable "Snap Writing Line" above to adjust the text baseline anchor point.'
-                              : 'Auto-defaults to centered font baseline (50% X, 68% Y).'}
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="text-[10px] text-slate-500 leading-tight">
+                              Drag crosshair (default 50% X, 100% Y).
+                            </div>
+                            <span className="text-[10px] font-mono tabular-nums text-slate-600 bg-white px-1.5 py-0.5 rounded border border-slate-200 shrink-0">
+                              X:{Math.round(editCenterX * 100)}% · Y:{Math.round(editWritingY * 100)}%
+                            </span>
                           </div>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-mono tabular-nums text-slate-600 bg-white px-1.5 py-0.5 rounded border border-slate-200">
-                            X:{Math.round(editCenterX * 100)}% · Y:{Math.round(editWritingY * 100)}%
-                          </span>
-                          <button
-                            type="button"
-                            disabled={anchorStageDisabled}
-                            onClick={() =>
-                              setEditingStamp({
-                                ...editingStamp,
-                                centerOffsetX: defSnap.centerX,
-                                writingLineOffsetY: defSnap.writingY,
-                              })
-                            }
-                            className="px-2 py-0.5 text-[10px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded disabled:opacity-40 disabled:cursor-not-allowed"
+
+                        <div className="flex-1 flex items-center justify-center py-2">
+                          <div
+                            ref={editStampStageRef}
+                            style={{
+                              ...CHECKERBOARD_STYLE,
+                              width: 96,
+                              height: 96,
+                            }}
+                            onPointerDown={(e) => {
+                              e.preventDefault();
+                              editStampSnapDragRef.current = true;
+                              e.currentTarget.setPointerCapture(e.pointerId);
+                              updateEditStampSnapFromClientPos(e.clientX, e.clientY);
+                            }}
+                            onPointerMove={(e) => {
+                              if (!editStampSnapDragRef.current) return;
+                              updateEditStampSnapFromClientPos(e.clientX, e.clientY);
+                            }}
+                            onPointerUp={(e) => {
+                              editStampSnapDragRef.current = false;
+                              try {
+                                e.currentTarget.releasePointerCapture(e.pointerId);
+                              } catch {
+                                // ignore
+                              }
+                            }}
+                            className="relative rounded border border-slate-300 select-none flex items-center justify-center overflow-visible cursor-crosshair"
+                            title="Click or drag anywhere on the symbol preview to set its line snap point"
                           >
-                            Reset Auto
-                          </button>
+                            {editSymbolDef ? (
+                              <StampSymbolSvg
+                                symbol={editSymbolDef}
+                                color={editingStamp.textColor || editingStamp.color || '#0F172A'}
+                                opacity={editingStamp.textOpacity ?? 1}
+                                className="w-full h-full p-1 block pointer-events-none"
+                              />
+                            ) : editingStamp.imageDataUrl ? (
+                              <img
+                                src={editingStamp.imageDataUrl}
+                                alt={editingStamp.label}
+                                className="w-full h-full p-1 object-contain pointer-events-none"
+                                style={{ opacity: editingStamp.textOpacity ?? 1 }}
+                              />
+                            ) : null}
+
+                            {/* Vertical Center Snap Guide (Continuous) */}
+                            <div
+                              className="absolute top-0 bottom-0 w-px bg-cyan-500 pointer-events-none"
+                              style={{ left: `${editCenterX * 100}%` }}
+                            />
+                            {/* Horizontal Baseline / Anchor Guide (Continuous) */}
+                            <div
+                              className="absolute left-0 right-0 h-px bg-blue-600 pointer-events-none"
+                              style={{ top: `${editWritingY * 100}%` }}
+                            />
+                            {/* Draggable Crosshair Handle (Hollow Circle Indicator) */}
+                            <div
+                              className="absolute w-4 h-4 -translate-x-1/2 -translate-y-1/2 rounded-full bg-transparent border-2 border-blue-600 shadow-sm ring-1 ring-blue-500/30 pointer-events-none"
+                              style={{
+                                left: `${editCenterX * 100}%`,
+                                top: `${editWritingY * 100}%`,
+                              }}
+                            />
+                          </div>
                         </div>
                       </div>
 
-                      <div className={`flex justify-center py-2 ${anchorStageDisabled ? 'pointer-events-none opacity-65' : ''}`}>
-                        <div
-                          ref={editStampStageRef}
-                          style={{
-                            ...CHECKERBOARD_STYLE,
-                            width: Math.max(
-                              120,
-                              Math.min(240, (editTextLabel.trim().length || 8) * 12 + 34)
-                            ),
-                            height: 52,
-                          }}
-                          onPointerDown={(e) => {
-                            if (anchorStageDisabled) return;
-                            e.preventDefault();
-                            editStampSnapDragRef.current = true;
-                            e.currentTarget.setPointerCapture(e.pointerId);
-                            updateEditStampSnapFromClientPos(e.clientX, e.clientY);
-                          }}
-                          onPointerMove={(e) => {
-                            if (anchorStageDisabled || !editStampSnapDragRef.current) return;
-                            updateEditStampSnapFromClientPos(e.clientX, e.clientY);
-                          }}
-                          onPointerUp={(e) => {
-                            editStampSnapDragRef.current = false;
-                            try {
-                              e.currentTarget.releasePointerCapture(e.pointerId);
-                            } catch {
-                              // ignore
-                            }
-                          }}
-                          className={`relative rounded border border-slate-300 select-none flex items-center justify-center overflow-visible ${
-                            anchorStageDisabled ? 'cursor-not-allowed' : 'cursor-crosshair'
-                          }`}
-                          title={
-                            anchorStageDisabled
-                              ? 'Enable Snap Writing Line to adjust the anchor point'
-                              : 'Click or drag anywhere on the stamp preview to set its snap point'
-                          }
-                        >
-                          <div
-                            className="w-full h-full flex items-center justify-center rounded px-2 font-bold tracking-wider uppercase pointer-events-none select-none truncate"
-                            style={{
-                              fontSize: 16,
-                              borderStyle: 'solid',
-                              borderWidth:
-                                (editingStamp.borderColor ?? editingStamp.color) ===
-                                  'transparent' || (editingStamp.borderOpacity ?? 1) <= 0
-                                  ? 0
-                                  : 2,
-                              borderColor: stampColorToRgba(
-                                editingStamp.borderColor ?? editingStamp.color,
-                                editingStamp.borderOpacity ?? 1,
-                                '#DC2626'
-                              ),
-                              backgroundColor: stampColorToRgba(
-                                editingStamp.fillColor ?? 'transparent',
-                                editingStamp.fillOpacity ?? 1,
-                                'transparent'
-                              ),
-                              color: stampColorToRgba(
-                                editingStamp.textColor ?? editingStamp.color,
-                                editingStamp.textOpacity ?? 1,
-                                '#DC2626'
-                              ),
-                            }}
-                          >
-                            {editTextLabel}
-                          </div>
-
-                          {/* Vertical Center Snap Guide (Continuous) */}
-                          <div
-                            className="absolute top-0 bottom-0 w-px bg-cyan-500 pointer-events-none"
-                            style={{ left: `${editCenterX * 100}%` }}
-                          />
-                          {/* Horizontal Baseline / Anchor Guide (Continuous) */}
-                          <div
-                            className="absolute left-0 right-0 h-px bg-blue-600 pointer-events-none"
-                            style={{ top: `${editWritingY * 100}%` }}
-                          />
-                          {/* Draggable Crosshair Handle (Hollow Circle Indicator) */}
-                          <div
-                            className="absolute w-4 h-4 -translate-x-1/2 -translate-y-1/2 rounded-full bg-transparent border-2 border-blue-600 shadow-sm ring-1 ring-blue-500/30 pointer-events-none"
-                            style={{
-                              left: `${editCenterX * 100}%`,
-                              top: `${editWritingY * 100}%`,
-                            }}
-                          />
-                        </div>
-                      </div>
+                      {/* Card 2: Cell Center Point */}
+                      <SymbolCellCenterStage
+                        symbolDef={editSymbolDef}
+                        imageDataUrl={editingStamp.imageDataUrl}
+                        label={editingStamp.label}
+                        color={editingStamp.textColor || editingStamp.color || '#0F172A'}
+                        opacity={editingStamp.textOpacity ?? 1}
+                        aspectRatio={symAspectRatio}
+                        cellCenterOffsetX={editingStamp.cellCenterOffsetX ?? 0.5}
+                        cellCenterOffsetY={editingStamp.cellCenterOffsetY ?? 0.5}
+                        onChange={(nx, ny) =>
+                          setEditingStamp((prev) =>
+                            prev
+                              ? { ...prev, cellCenterOffsetX: nx, cellCenterOffsetY: ny }
+                              : prev
+                          )
+                        }
+                      />
                     </div>
                   );
                 })()}
@@ -2818,9 +2684,9 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                                 ? editingStamp.snapBorders
                                 : editHasVisBorder,
                             borderSnapAlign:
-                              editingStamp.borderSnapAlign === 'outer-edge'
-                                ? 'outer-edge'
-                                : 'center',
+                              editingStamp.borderSnapAlign === 'center'
+                                ? 'center'
+                                : 'outer-edge',
                           }
                         : {}),
                     };
@@ -3325,173 +3191,55 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                 </div>
               )}
 
-              {/* Interactive Snap Point Calibration Stage */}
-              {(() => {
-                if (addStampTab === 'symbols') {
-                  return (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {/* Card 1: Line Snap Point */}
-                      <div className="p-2.5 rounded-md border border-slate-200 bg-slate-50 flex flex-col gap-2">
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between gap-1.5">
-                            <div className="text-[11px] font-semibold text-slate-800">
-                              Line Snap Point
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const defSnap = getDefaultAddStampSnap('symbols');
-                                setNewStampCenterX(defSnap.centerX);
-                                setNewStampWritingY(defSnap.writingY);
-                                setNewStampSnapTouched(false);
-                              }}
-                              className="px-2 py-0.5 text-[10px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded shrink-0"
-                            >
-                              Reset Auto
-                            </button>
-                          </div>
-                          <div className="flex items-center justify-between gap-1.5">
-                            <div className="text-[10px] text-slate-500 leading-tight">
-                              Drag crosshair (default 50% X, 100% Y).
-                            </div>
-                            <span className="text-[10px] font-mono tabular-nums text-slate-600 bg-white px-1.5 py-0.5 rounded border border-slate-200 shrink-0">
-                              X:{Math.round(newStampCenterX * 100)}% · Y:{Math.round(newStampWritingY * 100)}%
-                            </span>
-                          </div>
-                        </div>
-
-                        <div className="flex-1 flex items-center justify-center py-2">
-                          <div
-                            ref={addStampStageRef}
-                            style={{
-                              ...CHECKERBOARD_STYLE,
-                              width: 96,
-                              height: 96,
-                            }}
-                            onPointerDown={(e) => {
-                              e.preventDefault();
-                              addStampSnapDragRef.current = true;
-                              e.currentTarget.setPointerCapture(e.pointerId);
-                              updateAddStampSnapFromClientPos(e.clientX, e.clientY);
-                            }}
-                            onPointerMove={(e) => {
-                              if (!addStampSnapDragRef.current) return;
-                              updateAddStampSnapFromClientPos(e.clientX, e.clientY);
-                            }}
-                            onPointerUp={(e) => {
-                              addStampSnapDragRef.current = false;
-                              try {
-                                e.currentTarget.releasePointerCapture(e.pointerId);
-                              } catch {
-                                // ignore
-                              }
-                            }}
-                            className="relative rounded border border-slate-300 select-none flex items-center justify-center overflow-visible cursor-crosshair"
-                            title="Click or drag anywhere on the symbol preview to set its line snap point"
-                          >
-                            {activeSymbolDef && (
-                              <StampSymbolSvg
-                                symbol={activeSymbolDef}
-                                color={symColor}
-                                opacity={symOpacity}
-                                className="w-full h-full p-1 block pointer-events-none"
-                              />
-                            )}
-
-                            {/* Vertical Center Snap Guide (Continuous) */}
-                            <div
-                              className="absolute top-0 bottom-0 w-px bg-cyan-500 pointer-events-none"
-                              style={{ left: `${newStampCenterX * 100}%` }}
-                            />
-                            {/* Horizontal Baseline / Anchor Guide (Continuous) */}
-                            <div
-                              className="absolute left-0 right-0 h-px bg-blue-600 pointer-events-none"
-                              style={{ top: `${newStampWritingY * 100}%` }}
-                            />
-                            {/* Draggable Crosshair Handle (Hollow Circle Indicator) */}
-                            <div
-                              className="absolute w-4 h-4 -translate-x-1/2 -translate-y-1/2 rounded-full bg-transparent border-2 border-blue-600 shadow-sm ring-1 ring-blue-500/30 pointer-events-none"
-                              style={{
-                                left: `${newStampCenterX * 100}%`,
-                                top: `${newStampWritingY * 100}%`,
-                              }}
-                            />
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Card 2: Cell Center Point */}
-                      <SymbolCellCenterStage
-                        symbolDef={activeSymbolDef}
-                        color={symColor}
-                        opacity={symOpacity}
-                        aspectRatio={1}
-                        cellCenterOffsetX={newStampCellCenterX}
-                        cellCenterOffsetY={newStampCellCenterY}
-                        onChange={(nx, ny) => {
-                          setNewStampCellCenterX(nx);
-                          setNewStampCellCenterY(ny);
-                        }}
-                      />
-                    </div>
-                  );
-                }
-
-                const addAnchorDisabled = !newStampSnapWritingLine;
-                return (
-                  <div
-                    className={`p-2.5 rounded-md border border-slate-200 bg-slate-50 space-y-2 ${
-                      addAnchorDisabled ? 'opacity-60' : ''
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
+              {/* Interactive Snap Point Calibration Stage (Symbol Stamps only) */}
+              {addStampTab === 'symbols' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* Card 1: Line Snap Point */}
+                  <div className="p-2.5 rounded-md border border-slate-200 bg-slate-50 flex flex-col gap-2">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-1.5">
                         <div className="text-[11px] font-semibold text-slate-800">
-                          Snap Anchor Point (Drag Crosshair)
+                          Line Snap Point
                         </div>
-                        <div className="text-[10px] text-slate-500">
-                          {addAnchorDisabled
-                            ? 'Enable "Snap Writing Line" above to adjust the text baseline anchor point.'
-                            : 'Auto-defaults to centered font baseline (50% X, 68% Y).'}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] font-mono tabular-nums text-slate-600 bg-white px-1.5 py-0.5 rounded border border-slate-200">
-                          X:{Math.round(newStampCenterX * 100)}% · Y:{Math.round(newStampWritingY * 100)}%
-                        </span>
                         <button
                           type="button"
-                          disabled={addAnchorDisabled}
                           onClick={() => {
-                            const defSnap = getDefaultAddStampSnap('text');
+                            const defSnap = getDefaultAddStampSnap('symbols');
                             setNewStampCenterX(defSnap.centerX);
                             setNewStampWritingY(defSnap.writingY);
                             setNewStampSnapTouched(false);
                           }}
-                          className="px-2 py-0.5 text-[10px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded disabled:opacity-40 disabled:cursor-not-allowed"
+                          className="px-2 py-0.5 text-[10px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded shrink-0"
                         >
                           Reset Auto
                         </button>
                       </div>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="text-[10px] text-slate-500 leading-tight">
+                          Drag crosshair (default 50% X, 100% Y).
+                        </div>
+                        <span className="text-[10px] font-mono tabular-nums text-slate-600 bg-white px-1.5 py-0.5 rounded border border-slate-200 shrink-0">
+                          X:{Math.round(newStampCenterX * 100)}% · Y:{Math.round(newStampWritingY * 100)}%
+                        </span>
+                      </div>
                     </div>
 
-                    <div className={`flex justify-center py-2 ${addAnchorDisabled ? 'pointer-events-none opacity-65' : ''}`}>
+                    <div className="flex-1 flex items-center justify-center py-2">
                       <div
                         ref={addStampStageRef}
                         style={{
                           ...CHECKERBOARD_STYLE,
-                          width: Math.max(120, Math.min(240, (newStampText.trim().length || 8) * 12 + 34)),
-                          height: 52,
+                          width: 96,
+                          height: 96,
                         }}
                         onPointerDown={(e) => {
-                          if (addAnchorDisabled) return;
                           e.preventDefault();
                           addStampSnapDragRef.current = true;
                           e.currentTarget.setPointerCapture(e.pointerId);
                           updateAddStampSnapFromClientPos(e.clientX, e.clientY);
                         }}
                         onPointerMove={(e) => {
-                          if (addAnchorDisabled || !addStampSnapDragRef.current) return;
+                          if (!addStampSnapDragRef.current) return;
                           updateAddStampSnapFromClientPos(e.clientX, e.clientY);
                         }}
                         onPointerUp={(e) => {
@@ -3502,43 +3250,17 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                             // ignore
                           }
                         }}
-                        className={`relative rounded border border-slate-300 select-none flex items-center justify-center overflow-visible ${
-                          addAnchorDisabled ? 'cursor-not-allowed' : 'cursor-crosshair'
-                        }`}
-                        title={
-                          addAnchorDisabled
-                            ? 'Enable Snap Writing Line to adjust the anchor point'
-                            : 'Click or drag anywhere on the stamp preview to set its snap point'
-                        }
+                        className="relative rounded border border-slate-300 select-none flex items-center justify-center overflow-visible cursor-crosshair"
+                        title="Click or drag anywhere on the symbol preview to set its line snap point"
                       >
-                        <div
-                          className="w-full h-full flex items-center justify-center rounded px-2 font-bold tracking-wider uppercase pointer-events-none select-none truncate"
-                          style={{
-                            fontSize: 16,
-                            borderStyle: 'solid',
-                            borderWidth:
-                              newStampBorderColor === 'transparent' || newStampBorderOpacity <= 0
-                                ? 0
-                                : 2,
-                            borderColor: stampColorToRgba(
-                              newStampBorderColor,
-                              newStampBorderOpacity,
-                              '#16A34A'
-                            ),
-                            backgroundColor: stampColorToRgba(
-                              newStampFillColor,
-                              newStampFillOpacity,
-                              'transparent'
-                            ),
-                            color: stampColorToRgba(
-                              newStampTextColor,
-                              newStampTextOpacity,
-                              '#16A34A'
-                            ),
-                          }}
-                        >
-                          {newStampText || 'APPROVED'}
-                        </div>
+                        {activeSymbolDef && (
+                          <StampSymbolSvg
+                            symbol={activeSymbolDef}
+                            color={symColor}
+                            opacity={symOpacity}
+                            className="w-full h-full p-1 block pointer-events-none"
+                          />
+                        )}
 
                         {/* Vertical Center Snap Guide (Continuous) */}
                         <div
@@ -3561,8 +3283,22 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                       </div>
                     </div>
                   </div>
-                );
-              })()}
+
+                  {/* Card 2: Cell Center Point */}
+                  <SymbolCellCenterStage
+                    symbolDef={activeSymbolDef}
+                    color={symColor}
+                    opacity={symOpacity}
+                    aspectRatio={1}
+                    cellCenterOffsetX={newStampCellCenterX}
+                    cellCenterOffsetY={newStampCellCenterY}
+                    onChange={(nx, ny) => {
+                      setNewStampCellCenterX(nx);
+                      setNewStampCellCenterY(ny);
+                    }}
+                  />
+                </div>
+              )}
 
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
@@ -4506,7 +4242,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                         }
                         className="accent-blue-600"
                       />
-                      <span>Auto Shrink to fit line &amp; avoid overlaps (Default ON)</span>
+                      <span>Auto Shrink to fit line &amp; avoid overlaps (default OFF)</span>
                     </label>
                     <label className="flex items-center gap-2 cursor-pointer text-slate-700">
                       <input

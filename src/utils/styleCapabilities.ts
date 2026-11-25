@@ -37,6 +37,7 @@ export const DEFAULT_STYLE: AnnotationStyle = {
   opacity: 1,
   borderOpacity: 1,
   fillOpacity: 1,
+  highlightTextOpacity: 0,
   strokeWidth: 2,
   lineStyle: 'solid',
   lineStartCap: 'none',
@@ -71,37 +72,40 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
   highlight: {
     ...DEFAULT_STYLE,
     strokeColor: 'transparent',
-    fillColor: '#FFED00',
+    fillColor: '#FFF300',
     opacity: 1,
     borderOpacity: 0,
-    fillOpacity: 0.92,
+    fillOpacity: 1,
+    highlightTextOpacity: 0,
     strokeWidth: 0,
   },
   'area-highlight': {
     ...DEFAULT_STYLE,
     strokeColor: 'transparent',
-    fillColor: '#FFED00',
+    fillColor: '#FFF300',
     opacity: 1,
     borderOpacity: 0,
-    fillOpacity: 0.85,
+    fillOpacity: 1,
+    highlightTextOpacity: 0,
     strokeWidth: 0,
   },
   rect: {
     ...DEFAULT_STYLE,
-    strokeColor: '#2563EB',
+    strokeColor: '#DC2626',
     fillColor: 'transparent',
     opacity: 1,
     borderOpacity: 1,
-    fillOpacity: 1,
+    fillOpacity: 0,
     strokeWidth: 2,
     lineStyle: 'solid',
   },
   oval: {
     ...DEFAULT_STYLE,
-    strokeColor: '#2563EB',
+    strokeColor: '#DC2626',
     fillColor: 'transparent',
+    opacity: 1,
     borderOpacity: 1,
-    fillOpacity: 0.35,
+    fillOpacity: 0,
     strokeWidth: 2,
     lineStyle: 'solid',
   },
@@ -109,14 +113,17 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     ...DEFAULT_STYLE,
     strokeColor: '#DC2626',
     fillColor: 'transparent',
+    opacity: 1,
     borderOpacity: 1,
-    fillOpacity: 0.35,
+    fillOpacity: 0,
     strokeWidth: 2,
     lineStyle: 'solid',
   },
   line: {
     ...DEFAULT_STYLE,
-    strokeColor: '#2563EB',
+    strokeColor: '#DC2626',
+    fillColor: 'transparent',
+    opacity: 1,
     borderOpacity: 1,
     fillOpacity: 0,
     strokeWidth: 2,
@@ -127,6 +134,8 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
   arrow: {
     ...DEFAULT_STYLE,
     strokeColor: '#DC2626',
+    fillColor: 'transparent',
+    opacity: 1,
     borderOpacity: 1,
     fillOpacity: 0,
     strokeWidth: 2,
@@ -137,24 +146,28 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
   },
   distance: {
     ...DEFAULT_STYLE,
-    strokeColor: '#2563EB',
+    strokeColor: '#DC2626',
+    fillColor: 'transparent',
+    opacity: 1,
     borderOpacity: 1,
     fillOpacity: 0,
     strokeWidth: 2,
     lineStyle: 'solid',
-    lineStartCap: 'tick',
-    lineEndCap: 'tick',
-    lineStartCapAlign: 'center',
-    lineEndCapAlign: 'center',
+    lineStartCap: 'half-stroke',
+    lineEndCap: 'half-stroke',
+    lineStartCapAlign: 'edge',
+    lineEndCapAlign: 'edge',
     fontSize: 12,
   },
   typewriter: {
     ...DEFAULT_STYLE,
     strokeColor: 'transparent',
     fillColor: 'transparent',
+    opacity: 1,
     borderOpacity: 0,
     fillOpacity: 0,
     textColor: '#0F172A',
+    textOpacity: 1,
     strokeWidth: 1,
     lineStyle: 'solid',
     fontSize: 12,
@@ -162,7 +175,7 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
   },
   textbox: {
     ...DEFAULT_STYLE,
-    strokeColor: '#2563EB',
+    strokeColor: '#DC2626',
     fillColor: '#FFFFFF',
     opacity: 1,
     borderOpacity: 1,
@@ -178,8 +191,9 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     fillColor: '#FFFFFF',
     opacity: 1,
     borderOpacity: 1,
-    fillOpacity: 0.95,
+    fillOpacity: 1,
     textColor: '#0F172A',
+    textOpacity: 1,
     strokeWidth: 2,
     fontSize: 12,
   },
@@ -198,6 +212,7 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     borderOpacity: 1,
     fillOpacity: 0.88,
     textColor: '#0F172A',
+    textOpacity: 1,
     strokeWidth: 1.5,
     fontSize: 11,
   },
@@ -230,17 +245,20 @@ export const LOCKED_TYPEWRITER_PRESET: FormatPreset = {
   fillColor: 'transparent',
   borderOpacity: 0,
   fillOpacity: 0,
+  textColor: '#0F172A',
+  textOpacity: 1,
   isDefault: true,
   isLocked: true,
   saveMoreOptions: true,
   allowMainTabSync: false,
-  overrideKeys: ['strokeColor', 'fillColor', 'textColor', 'borderOpacity', 'fillOpacity'],
+  overrideKeys: ['strokeColor', 'fillColor', 'textColor', 'borderOpacity', 'fillOpacity', 'textOpacity'],
   overrideValues: {
     strokeColor: 'transparent',
     fillColor: 'transparent',
     textColor: '#0F172A',
     borderOpacity: 0,
     fillOpacity: 0,
+    textOpacity: 1,
   },
 };
 
@@ -261,14 +279,17 @@ const KNOWN_HEX_COLOR_NAMES: Record<string, string> = {
   '#D97706': 'Amber',
   '#FEF3C7': 'Light Amber',
   '#FFFBEB': 'Cream',
+  '#FFF300': 'Yellow',
   '#FFED00': 'Yellow',
   '#FEF08A': 'Light Yellow',
   '#16A34A': 'Green',
+  '#76FF7A': 'Green',
   '#DCFCE7': 'Light Green',
   '#86EFAC': 'Light Green',
   '#0891B2': 'Cyan',
   '#CFFAFE': 'Light Cyan',
   '#2563EB': 'Blue',
+  '#70D6FF': 'Blue',
   '#60A5FA': 'Light Blue',
   '#93C5FD': 'Light Blue',
   '#DBEAFE': 'Light Blue',
@@ -276,6 +297,7 @@ const KNOWN_HEX_COLOR_NAMES: Record<string, string> = {
   '#7C3AED': 'Purple',
   '#EDE9FE': 'Light Purple',
   '#DB2777': 'Pink',
+  '#FF85C8': 'Pink',
   '#F9A8D4': 'Light Pink',
   '#FCE7F3': 'Light Pink',
 };
@@ -345,7 +367,8 @@ export function describeHexColor(color: string | undefined): string {
 export function generatePresetAutoName(
   borderColor: string | undefined,
   fillColor: string | undefined,
-  fillOpacity: number | undefined
+  fillOpacity: number | undefined,
+  textColor?: string
 ): string {
   const hasBorder = Boolean(borderColor && borderColor !== 'transparent' && borderColor !== 'none');
   const borderPart = hasBorder ? describeHexColor(borderColor) : 'No Border';
@@ -356,14 +379,20 @@ export function generatePresetAutoName(
     Math.min(100, Math.round((fillOpacity ?? (hasFillColor ? 1 : 0)) * 100))
   );
 
+  let baseName: string;
   if (!hasFillColor || opPct <= 0) {
-    return `${borderPart} w/ No Fill`;
+    baseName = `${borderPart} w/ No Fill`;
+  } else {
+    const fillName = describeHexColor(fillColor);
+    baseName =
+      opPct >= 100 ? `${borderPart} w/ ${fillName}` : `${borderPart} w/ ${opPct}% ${fillName}`;
   }
-  const fillName = describeHexColor(fillColor);
-  if (opPct >= 100) {
-    return `${borderPart} w/ ${fillName}`;
+
+  const hasTextColor = Boolean(textColor && textColor !== 'transparent' && textColor !== 'none');
+  if (hasTextColor) {
+    return `${baseName}, ${describeHexColor(textColor)} Text`;
   }
-  return `${borderPart} w/ ${opPct}% ${fillName}`;
+  return baseName;
 }
 
 export const LEGACY_STOCK_PRESET_NAMES = new Set([
@@ -384,13 +413,12 @@ export const LEGACY_STOCK_PRESET_NAMES = new Set([
   'Classic Charcoal',
 ]);
 
-function makeShapePresets(prefix: string): FormatPreset[] {
-  const fillDefault = prefix === 'rect' ? 1 : 0.45;
+function makeRectPresets(prefix: string): FormatPreset[] {
   const defs: Array<{ suffix: string; borderColor: string; fillColor: string; fillOpacity: number }> = [
-    { suffix: 'blue', borderColor: '#2563EB', fillColor: 'transparent', fillOpacity: 0 },
-    { suffix: 'red', borderColor: '#DC2626', fillColor: '#FEE2E2', fillOpacity: fillDefault },
-    { suffix: 'amber', borderColor: '#D97706', fillColor: '#FEF3C7', fillOpacity: fillDefault },
-    { suffix: 'emerald', borderColor: '#16A34A', fillColor: '#DCFCE7', fillOpacity: fillDefault },
+    { suffix: 'red-nofill', borderColor: '#DC2626', fillColor: 'transparent', fillOpacity: 0 },
+    { suffix: 'red-white', borderColor: '#DC2626', fillColor: '#FFFFFF', fillOpacity: 1 },
+    { suffix: 'blue-nofill', borderColor: '#2563EB', fillColor: 'transparent', fillOpacity: 0 },
+    { suffix: 'black-nofill', borderColor: '#0F172A', fillColor: 'transparent', fillOpacity: 0 },
   ];
   return defs.map((d) => ({
     id: `preset-${prefix}-${d.suffix}`,
@@ -410,10 +438,10 @@ function makeShapePresets(prefix: string): FormatPreset[] {
 
 function makeLinePresets(prefix: string): FormatPreset[] {
   const defs: Array<{ suffix: string; borderColor: string }> = [
-    { suffix: 'blue', borderColor: '#2563EB' },
     { suffix: 'red', borderColor: '#DC2626' },
-    { suffix: 'emerald', borderColor: '#16A34A' },
-    { suffix: 'dark', borderColor: '#0F172A' },
+    { suffix: 'blue', borderColor: '#2563EB' },
+    { suffix: 'black', borderColor: '#0F172A' },
+    { suffix: 'green', borderColor: '#16A34A' },
   ];
   return defs.map((d) => ({
     id: `preset-${prefix}-${d.suffix}`,
@@ -433,10 +461,10 @@ function makeLinePresets(prefix: string): FormatPreset[] {
 
 function makeHighlightPresets(prefix: string): FormatPreset[] {
   const defs: Array<{ suffix: string; fillColor: string; fillOpacity: number }> = [
-    { suffix: 'yellow', fillColor: '#FFED00', fillOpacity: 0.85 },
-    { suffix: 'green', fillColor: '#86EFAC', fillOpacity: 0.85 },
-    { suffix: 'blue', fillColor: '#93C5FD', fillOpacity: 0.85 },
-    { suffix: 'pink', fillColor: '#F9A8D4', fillOpacity: 0.85 },
+    { suffix: 'yellow', fillColor: '#FFF300', fillOpacity: 1 },
+    { suffix: 'green', fillColor: '#76FF7A', fillOpacity: 1 },
+    { suffix: 'blue', fillColor: '#70D6FF', fillOpacity: 1 },
+    { suffix: 'pink', fillColor: '#FF85C8', fillOpacity: 1 },
   ];
   return defs.map((d) => ({
     id: `preset-${prefix}-${d.suffix}`,
@@ -446,6 +474,7 @@ function makeHighlightPresets(prefix: string): FormatPreset[] {
     fillColor: d.fillColor,
     borderOpacity: 0,
     fillOpacity: d.fillOpacity,
+    highlightTextOpacity: 0,
     isDefault: true,
     saveMoreOptions: false,
     allowMainTabSync: false,
@@ -455,21 +484,77 @@ function makeHighlightPresets(prefix: string): FormatPreset[] {
 }
 
 function makeTextboxPresets(prefix: string): FormatPreset[] {
-  const fillDefault = prefix === 'textbox' ? 1 : 0.95;
-  const defs: Array<{ suffix: string; borderColor: string; fillColor: string; fillOpacity: number }> = [
-    { suffix: 'blue', borderColor: '#2563EB', fillColor: '#FFFFFF', fillOpacity: fillDefault },
-    { suffix: 'red', borderColor: '#DC2626', fillColor: '#FEF2F2', fillOpacity: fillDefault },
-    { suffix: 'amber', borderColor: '#D97706', fillColor: '#FFFBEB', fillOpacity: fillDefault },
-    { suffix: 'dark', borderColor: '#0F172A', fillColor: '#FFFFFF', fillOpacity: fillDefault },
+  const defs: Array<{ suffix: string; borderColor: string; fillColor: string; textColor: string }> = [
+    { suffix: 'red-white-black', borderColor: '#DC2626', fillColor: '#FFFFFF', textColor: '#0F172A' },
+    { suffix: 'red-white-red', borderColor: '#DC2626', fillColor: '#FFFFFF', textColor: '#DC2626' },
+    { suffix: 'black-white-black', borderColor: '#0F172A', fillColor: '#FFFFFF', textColor: '#0F172A' },
+    { suffix: 'blue-blue-white', borderColor: '#2563EB', fillColor: '#2563EB', textColor: '#FFFFFF' },
   ];
   return defs.map((d) => ({
     id: `preset-${prefix}-${d.suffix}`,
-    name: generatePresetAutoName(d.borderColor, d.fillColor, d.fillOpacity),
+    name: generatePresetAutoName(d.borderColor, d.fillColor, 1, d.textColor),
+    isCustomName: false,
+    borderColor: d.borderColor,
+    fillColor: d.fillColor,
+    borderOpacity: 1,
+    fillOpacity: 1,
+    textColor: d.textColor,
+    textOpacity: 1,
+    isDefault: true,
+    saveMoreOptions: false,
+    allowMainTabSync: false,
+    overrideKeys: [],
+    overrideValues: {},
+  }));
+}
+
+function makeFormFieldPresets(prefix: string): FormatPreset[] {
+  const defs: Array<{
+    suffix: string;
+    borderColor: string;
+    fillColor: string;
+    fillOpacity: number;
+    textColor: string;
+  }> = [
+    {
+      suffix: 'light-blue',
+      borderColor: '#60A5FA',
+      fillColor: '#EFF6FF',
+      fillOpacity: 0.88,
+      textColor: '#0F172A',
+    },
+    {
+      suffix: 'blue-white',
+      borderColor: '#2563EB',
+      fillColor: '#FFFFFF',
+      fillOpacity: 1,
+      textColor: '#0F172A',
+    },
+    {
+      suffix: 'black-white',
+      borderColor: '#0F172A',
+      fillColor: '#FFFFFF',
+      fillOpacity: 1,
+      textColor: '#0F172A',
+    },
+    {
+      suffix: 'blue-solid',
+      borderColor: '#2563EB',
+      fillColor: '#2563EB',
+      fillOpacity: 1,
+      textColor: '#FFFFFF',
+    },
+  ];
+  return defs.map((d) => ({
+    id: `preset-${prefix}-${d.suffix}`,
+    name: generatePresetAutoName(d.borderColor, d.fillColor, d.fillOpacity, d.textColor),
     isCustomName: false,
     borderColor: d.borderColor,
     fillColor: d.fillColor,
     borderOpacity: 1,
     fillOpacity: d.fillOpacity,
+    textColor: d.textColor,
+    textOpacity: 1,
     isDefault: true,
     saveMoreOptions: false,
     allowMainTabSync: false,
@@ -479,22 +564,70 @@ function makeTextboxPresets(prefix: string): FormatPreset[] {
 }
 
 function makeTypewriterPresets(): FormatPreset[] {
+  const editableDefs: Array<{
+    suffix: string;
+    borderColor: string;
+    borderOpacity: number;
+    fillColor: string;
+    fillOpacity: number;
+    textColor: string;
+  }> = [
+    {
+      suffix: 'white-black',
+      borderColor: 'transparent',
+      borderOpacity: 0,
+      fillColor: '#FFFFFF',
+      fillOpacity: 1,
+      textColor: '#0F172A',
+    },
+    {
+      suffix: 'white-red',
+      borderColor: 'transparent',
+      borderOpacity: 0,
+      fillColor: '#FFFFFF',
+      fillOpacity: 1,
+      textColor: '#DC2626',
+    },
+    {
+      suffix: 'red-box',
+      borderColor: '#DC2626',
+      borderOpacity: 1,
+      fillColor: '#FFFFFF',
+      fillOpacity: 1,
+      textColor: '#DC2626',
+    },
+  ];
   return [
     {
       ...LOCKED_TYPEWRITER_PRESET,
       overrideKeys: [...LOCKED_TYPEWRITER_PRESET.overrideKeys],
       overrideValues: { ...LOCKED_TYPEWRITER_PRESET.overrideValues },
     },
-    ...makeTextboxPresets('typewriter'),
+    ...editableDefs.map((d) => ({
+      id: `preset-typewriter-${d.suffix}`,
+      name: generatePresetAutoName(d.borderColor, d.fillColor, d.fillOpacity, d.textColor),
+      isCustomName: false,
+      borderColor: d.borderColor,
+      fillColor: d.fillColor,
+      borderOpacity: d.borderOpacity,
+      fillOpacity: d.fillOpacity,
+      textColor: d.textColor,
+      textOpacity: 1,
+      isDefault: true,
+      saveMoreOptions: false,
+      allowMainTabSync: false,
+      overrideKeys: [],
+      overrideValues: {},
+    })),
   ];
 }
 
-export const DEFAULT_FORMAT_PRESETS: FormatPreset[] = makeShapePresets('default');
+export const DEFAULT_FORMAT_PRESETS: FormatPreset[] = makeRectPresets('default');
 
 export const DEFAULT_TOOL_PRESETS: ToolPresetsMap = {
-  rect: makeShapePresets('rect'),
-  oval: makeShapePresets('oval'),
-  cloud: makeShapePresets('cloud'),
+  rect: makeRectPresets('rect'),
+  oval: makeLinePresets('oval'),
+  cloud: makeLinePresets('cloud'),
   line: makeLinePresets('line'),
   arrow: makeLinePresets('arrow'),
   distance: makeLinePresets('distance'),
@@ -503,7 +636,7 @@ export const DEFAULT_TOOL_PRESETS: ToolPresetsMap = {
   typewriter: makeTypewriterPresets(),
   textbox: makeTextboxPresets('textbox'),
   callout: makeTextboxPresets('callout'),
-  'form-textfield': makeTextboxPresets('field'),
+  'form-textfield': makeFormFieldPresets('field'),
   checkmark: makeLinePresets('check'),
   stamp: makeLinePresets('stamp'),
 };
@@ -588,7 +721,7 @@ export const QUICK_TEXT_COLORS = [
 
 export const QUICK_HIGHLIGHT_COLORS = [
   'transparent',
-  '#FFED00',
+  '#FFF300',
   '#BBF7D0',
   '#BFDBFE',
   '#FBCFE8',
@@ -646,6 +779,9 @@ export function isStylePropertyValidForType(
         type === 'form-textfield' ||
         type === 'typewriter'
       );
+
+    case 'highlightTextOpacity':
+      return type === 'highlight' || type === 'area-highlight';
 
     case 'strokeColor':
       return type !== 'highlight' && type !== 'area-highlight';
@@ -713,6 +849,7 @@ export function isStylePropertyValidForType(
     case 'letterSpacing':
     case 'wordSpacing':
     case 'textColor':
+    case 'textOpacity':
     case 'textHighlightColor':
     case 'textAlign':
     case 'verticalAlign':
@@ -759,6 +896,7 @@ export const ALL_STYLE_DESCRIPTORS: StyleSettingDescriptor[] = [
   { key: 'borderOpacity', label: 'Border Opacity (%)', category: 'Appearance' },
   { key: 'fillColor', label: 'Fill / Background Color', category: 'Appearance' },
   { key: 'fillOpacity', label: 'Fill Opacity (%)', category: 'Appearance' },
+  { key: 'highlightTextOpacity', label: 'Highlight Text Overlay Opacity (%)', category: 'Appearance' },
   { key: 'strokeWidth', label: 'Line Thickness (pt)', category: 'Line & Caps' },
   { key: 'lineStyle', label: 'Line Style (Solid/Dashed/Dotted)', category: 'Line & Caps' },
   { key: 'lineStartCap', label: 'Start Line Cap', category: 'Line & Caps' },
@@ -776,6 +914,7 @@ export const ALL_STYLE_DESCRIPTORS: StyleSettingDescriptor[] = [
   { key: 'letterSpacing', label: 'Character Spacing (pt)', category: 'Typography' },
   { key: 'wordSpacing', label: 'Word Spacing (pt)', category: 'Typography' },
   { key: 'textColor', label: 'Text Ink Color', category: 'Typography' },
+  { key: 'textOpacity', label: 'Text Opacity (%)', category: 'Typography' },
   { key: 'textHighlightColor', label: 'Text Highlight Color', category: 'Typography' },
   { key: 'textAlign', label: 'Horizontal Alignment', category: 'Paragraph' },
   { key: 'verticalAlign', label: 'Vertical Alignment', category: 'Paragraph' },

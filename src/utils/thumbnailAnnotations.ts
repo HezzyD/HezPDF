@@ -431,24 +431,42 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
     const dashArr = parseDashArray(getStrokeDashArray(annot.style.lineStyle, sw));
 
     if (annot.type === 'highlight' || annot.type === 'area-highlight') {
-      const hlFill = fill !== 'none' ? fill : '#FACC15';
-      const hlOp = Math.min(0.45, (annot.style.fillOpacity ?? 0.35) * opacity);
-      if (hlOp <= 0) continue;
+      const hlFill = fill !== 'none' ? fill : '#FFF300';
+      const bgOp = Math.max(0, Math.min(1, (annot.style.fillOpacity ?? 1) * opacity));
+      const textOverlayOp = Math.max(
+        0,
+        Math.min(1, (annot.style.highlightTextOpacity ?? 0) * opacity)
+      );
+      if (bgOp <= 0.001 && textOverlayOp <= 0.001) continue;
+
+      const drawHighlightRects = () => {
+        if (annot.rects && annot.rects.length > 0) {
+          for (const r of annot.rects) {
+            ctx.fillRect(
+              r.x * safeW,
+              r.y * safeH,
+              Math.max(1, r.width * safeW),
+              Math.max(1, r.height * safeH)
+            );
+          }
+        } else {
+          ctx.fillRect(x, y, Math.max(1, w), Math.max(1, h));
+        }
+      };
+
       ctx.save();
       ctx.fillStyle = hlFill;
-      ctx.globalAlpha = Math.max(0, Math.min(1, hlOp));
-      if (annot.rects && annot.rects.length > 0) {
-        for (const r of annot.rects) {
-          ctx.fillRect(
-            r.x * safeW,
-            r.y * safeH,
-            Math.max(1, r.width * safeW),
-            Math.max(1, r.height * safeH)
-          );
-        }
-      } else {
-        ctx.fillRect(x, y, Math.max(1, w), Math.max(1, h));
+      if (bgOp > 0.001) {
+        ctx.globalCompositeOperation = 'multiply';
+        ctx.globalAlpha = bgOp;
+        drawHighlightRects();
       }
+      if (textOverlayOp > 0.001) {
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.globalAlpha = textOverlayOp;
+        drawHighlightRects();
+      }
+      ctx.globalCompositeOperation = 'source-over';
       ctx.restore();
       continue;
     }
