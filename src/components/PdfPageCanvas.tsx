@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
-import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { Lock, Unlock } from 'lucide-react';
 import {
   AnnotationStyle,
@@ -45,10 +45,10 @@ import {
   DEFAULT_TYPEWRITER_BASELINE_PAD_PCT,
   augmentSnapTargetsWithAnnotations,
   deduplicateVectorLineSnapTargets,
-  extractPageSnapTargets,
   getBorderBoxCenterInsetPt,
   getToolBorderOffsetPt,
   getTypewriterBaselineOffsetPt,
+  isSnapEligibleTool,
   resolveEffectiveSnapConfig,
   solveBoxMoveSnap,
   solveLineEndpointSnap,
@@ -58,6 +58,8 @@ import {
   solveStampMoveSnap,
   solveTextAnnotationMoveSnap,
 } from '../utils/snapEngine';
+import { getCachedSnapTargets, requestSnapTargets } from '../utils/snapTargetQueue';
+import { pageRenderCache } from '../utils/pageRenderCache';
 import { getStrokeDashArray } from '../utils/styleCapabilities';
 import {
   getAnnotationRuns,
@@ -103,11 +105,27 @@ import {
 } from '../utils/hoverGlow';
 import { StampSymbolSvg } from './StampSymbolSvg';
 
+let sharedMeasureCanvasCtx: CanvasRenderingContext2D | null = null;
+function getSharedMeasureCanvasCtx(): CanvasRenderingContext2D | null {
+  if (sharedMeasureCanvasCtx) return sharedMeasureCanvasCtx;
+  if (typeof document === 'undefined') return null;
+  const c = document.createElement('canvas');
+  c.width = 1;
+  c.height = 1;
+  sharedMeasureCanvasCtx = c.getContext('2d');
+  return sharedMeasureCanvasCtx;
+}
+
 export interface PdfPageCanvasProps {
   pdfDoc: PDFDocumentProxy;
   pageNumber: number;
   initialBaseSize?: { width: number; height: number };
+  initialWidthPt?: number;
+  initialHeightPt?: number;
   scale: number;
+  renderScale?: number;
+  isPrimaryPage?: boolean;
+  onPrimaryRenderComplete?: (pageNumber: number, renderedScale: number) => void;
   activeTool: ToolId;
   activeStyle: AnnotationStyle;
   distanceScale: DistanceScale;
@@ -128,6 +146,7 @@ export interface PdfPageCanvasProps {
   ocrBlocks: OcrResultBlock[];
   showOcrOverlay: boolean;
   docKey?: string;
+  docRevision?: number;
   showPostOcrHeadsUp?: boolean;
   detectedRasterLines?: VectorLineSnapTarget[];
   skipAutoLineDetect?: boolean;
@@ -463,7 +482,7 @@ function renderSvgLineCap(
     case 'half-stroke': {
       const d = m.archHalfSpan;
       const shiftX = resolvedAlign === 'edge' ? -m.capSw / 2 : 0;
-      const flipSide = cos > 1e-6 || (Math.abs(cos) <= 1e-6 && sin > 0);
+      const flipSide = cos < -1e-6 || (Math.abs(cos) <= 1e-6 && sin > 0);
       const tailY = flipSide ? d : -d;
       const tip = toScreen(shiftX, 0);
       const tail = toScreen(-d + shiftX, tailY);
@@ -1192,11 +1211,157 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
   );
 };
 
-export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
+interface MemoizedTextSpanListProps {
+  visibleNativeSpans: TextSpanItem[];
+  ocrTextSpans: SelectableTextSpan[];
+  pageNumber: number;
+}
+
+const MemoizedTextSpanList = React.memo<MemoizedTextSpanListProps>(
+  ({ visibleNativeSpans, ocrTextSpans, pageNumber }) => (
+    <>
+      {visibleNativeSpans.map((sp) =>
+        sp.isSeparator || sp.isLineBreak ? (
+          <span
+            key={sp.key}
+            aria-hidden={sp.isLineBreak ? 'true' : undefined}
+            data-text-separator={sp.isLineBreak ? 'newline' : 'space'}
+            style={{
+              left: `${sp.leftPct}%`,
+              top: `${sp.topPct}%`,
+              fontSize: '1px',
+              whiteSpace: 'pre',
+              opacity: 0,
+              pointerEvents: 'none',
+            }}
+          >
+            {sp.str}
+          </span>
+        ) : (
+          <span
+            key={sp.key}
+            data-text-span="native"
+            data-page-number={pageNumber}
+            data-line-idx={sp.lineIdx}
+            style={{
+              left: `${sp.leftPct}%`,
+              top: `${sp.topPct}%`,
+              fontSize: `${sp.fontSizePt}px`,
+              fontFamily: 'sans-serif',
+              transform: `scaleX(${sp.scaleX})${sp.angleDeg ? ` rotate(${sp.angleDeg}deg)` : ''}`,
+            }}
+          >
+            {sp.str}
+          </span>
+        )
+      )}
+      {ocrTextSpans.map((sp) =>
+        sp.isSeparator || sp.isLineBreak ? (
+          <span
+            key={sp.key}
+            aria-hidden={sp.isLineBreak ? 'true' : undefined}
+            data-ocr-separator={sp.isLineBreak ? 'newline' : 'space'}
+            style={{
+              left: `${sp.leftPct}%`,
+              top: `${sp.topPct}%`,
+              fontSize: '1px',
+              whiteSpace: 'pre',
+              opacity: 0,
+              pointerEvents: 'none',
+            }}
+          >
+            {sp.str}
+          </span>
+        ) : (
+          <span
+            key={sp.key}
+            data-text-span="ocr"
+            data-page-number={pageNumber}
+            data-line-idx={sp.lineIdx}
+            data-join-next={sp.joinNextCleanly ? 'clean' : undefined}
+            style={{
+              left: `${sp.leftPct}%`,
+              top: `${sp.topPct}%`,
+              fontSize: `${sp.fontSizePt}px`,
+              fontFamily: 'sans-serif',
+              transform: `scaleX(${sp.scaleX})${sp.angleDeg ? ` rotate(${sp.angleDeg}deg)` : ''}`,
+            }}
+          >
+            {sp.str}
+          </span>
+        )
+      )}
+    </>
+  )
+);
+
+interface MemoizedPdfTextLayerProps {
+  textLayerRef: React.RefObject<HTMLDivElement | null>;
+  className: string;
+  hlSelectionBg: string;
+  visibleNativeSpans: TextSpanItem[];
+  ocrTextSpans: SelectableTextSpan[];
+  pageNumber: number;
+  baseWidth: number;
+  baseHeight: number;
+  scale: number;
+  onMouseUp: () => void;
+  onCopy: (e: React.ClipboardEvent<HTMLDivElement>) => void;
+}
+
+const MemoizedPdfTextLayer = React.memo<MemoizedPdfTextLayerProps>(
+  ({
+    textLayerRef,
+    className,
+    hlSelectionBg,
+    visibleNativeSpans,
+    ocrTextSpans,
+    pageNumber,
+    baseWidth,
+    baseHeight,
+    scale,
+    onMouseUp,
+    onCopy,
+  }) => (
+    <div
+      ref={textLayerRef}
+      className={className}
+      style={
+        {
+          zIndex: BASE_TIER_Z.CANVAS.TEXT_LAYER,
+          '--hl-selection-bg': hlSelectionBg,
+          top: 0,
+          left: 0,
+          right: 'auto',
+          bottom: 'auto',
+          width: `${baseWidth}px`,
+          height: `${baseHeight}px`,
+          transform: `scale(${scale})`,
+          transformOrigin: '0 0',
+        } as React.CSSProperties
+      }
+      onMouseUp={onMouseUp}
+      onCopy={onCopy}
+    >
+      <MemoizedTextSpanList
+        visibleNativeSpans={visibleNativeSpans}
+        ocrTextSpans={ocrTextSpans}
+        pageNumber={pageNumber}
+      />
+    </div>
+  )
+);
+
+const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   pdfDoc,
   pageNumber,
   initialBaseSize,
+  initialWidthPt,
+  initialHeightPt,
   scale,
+  renderScale,
+  isPrimaryPage = true,
+  onPrimaryRenderComplete,
   activeTool,
   activeStyle,
   distanceScale,
@@ -1217,6 +1382,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   ocrBlocks,
   showOcrOverlay,
   docKey = 'default',
+  docRevision = 0,
   showPostOcrHeadsUp = false,
   detectedRasterLines,
   skipAutoLineDetect = false,
@@ -1249,6 +1415,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const tileCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
   const reportedRenderErrorDocRef = useRef<PDFDocumentProxy | null>(null);
   const onRenderErrorRef = useRef(onRenderError);
@@ -1264,11 +1431,62 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   hasCachedRasterLinesRef.current = detectedRasterLines !== undefined;
   skipAutoLineDetectRef.current = skipAutoLineDetect;
 
-  const [baseSize, setBaseSize] = useState<{ width: number; height: number }>(
-    initialBaseSize || { width: 612, height: 792 }
-  );
+  const activeToolRef = useRef<ToolId>(activeTool);
+  const globalSnapEnabledRef = useRef<boolean>(globalSnapEnabled);
+  activeToolRef.current = activeTool;
+  globalSnapEnabledRef.current = globalSnapEnabled;
+
+  const pageTriageRef = useRef<PageTriageInfo | null>(null);
+  const checkedBlankWhiteDocRef = useRef<PDFDocumentProxy | null>(null);
+  const hasPaintedPageKeyRef = useRef<string | null>(null);
+  const lastBaseRenderedScaleRef = useRef<number>(0);
+  const isPrimaryPageRef = useRef<boolean>(isPrimaryPage);
+  isPrimaryPageRef.current = isPrimaryPage;
+  const onPrimaryRenderCompleteRef = useRef(onPrimaryRenderComplete);
+  onPrimaryRenderCompleteRef.current = onPrimaryRenderComplete;
+  const effectiveRenderScale = renderScale ?? scale;
+  const scaleRef = useRef<number>(scale);
+  scaleRef.current = scale;
+  const effectiveRenderScaleRef = useRef<number>(effectiveRenderScale);
+  effectiveRenderScaleRef.current = effectiveRenderScale;
+
+  const [baseSize, setBaseSize] = useState<{ width: number; height: number }>(() => {
+    if (
+      typeof initialWidthPt === 'number' &&
+      initialWidthPt > 0 &&
+      typeof initialHeightPt === 'number' &&
+      initialHeightPt > 0
+    ) {
+      return { width: initialWidthPt, height: initialHeightPt };
+    }
+    return initialBaseSize || { width: 612, height: 792 };
+  });
+  const baseSizeRef = useRef(baseSize);
+  baseSizeRef.current = baseSize;
+  const tileRectPctRef = useRef<{
+    leftPct: number;
+    topPct: number;
+    widthPct: number;
+    heightPct: number;
+  } | null>(null);
+  const renderedTileMetaRef = useRef<{
+    pageKey: string;
+    renderScale: number;
+    xPt: number;
+    yPt: number;
+    rightPt: number;
+    bottomPt: number;
+  } | null>(null);
+  const triggerTileRenderRef = useRef<(() => void) | null>(null);
   const [textSpans, setTextSpans] = useState<TextSpanItem[]>([]);
-  const [baseSnapTargets, setBaseSnapTargets] = useState<PageSnapTargets>(EMPTY_TARGETS);
+  const textSpansRef = useRef<TextSpanItem[]>(textSpans);
+  textSpansRef.current = textSpans;
+  const [baseSnapTargets, setBaseSnapTargets] = useState<PageSnapTargets>(
+    () => getCachedSnapTargets(docKey, docRevision, pageNumber) ?? EMPTY_TARGETS
+  );
+  const baseSnapTargetsRef = useRef<PageSnapTargets>(baseSnapTargets);
+  baseSnapTargetsRef.current = baseSnapTargets;
+  const [canvasPaintedNonce, setCanvasPaintedNonce] = useState<number>(0);
   const [editingAnnotId, setEditingAnnotId] = useState<string | null>(null);
   const [hoveredAnnotId, setHoveredAnnotId] = useState<string | null>(null);
   const [isTextSelectingInHand, setIsTextSelectingInHand] = useState<boolean>(false);
@@ -1342,8 +1560,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     if (allPageOcrBlocks.length === 0) {
       return { ocrSpans: [] as SelectableTextSpan[], suppressedNativeKeys: new Set<string>() };
     }
-    const measureCanvas = document.createElement('canvas');
-    const measureCtx = measureCanvas.getContext('2d');
+    const measureCtx = getSharedMeasureCanvasCtx();
     const measureTextWidthPt = (text: string, fontSizePt: number): number => {
       if (!measureCtx) return text.length * fontSizePt * 0.52;
       const measureFontPx = Math.max(8, fontSizePt * 2);
@@ -1579,31 +1796,35 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     }
   }, [editingAnnotId, pageAnnotations, baseSize.width, baseSize.height, onUpdateAnnotation]);
 
-  // Load PDF page metadata, text layer spans, and snap targets
+  // Load PDF page metadata and text layer spans (snap targets are loaded via priority queue)
   useEffect(() => {
     let cancelled = false;
-    let pageRef: PDFPageProxy | null = null;
+    pageTriageRef.current = null;
+
+    const cachedTargets = getCachedSnapTargets(docKey, docRevision, pageNumber);
+    setBaseSnapTargets(cachedTargets ?? EMPTY_TARGETS);
+    setCanvasPaintedNonce(0);
 
     async function loadPageMeta() {
       try {
+        // Let the primary page paint first before neighbor pages parse text/operators on the worker
+        if (!isPrimaryPageRef.current) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 180));
+          if (cancelled) return;
+        }
+
         const page = await pdfDoc.getPage(pageNumber);
         if (cancelled) return;
-        pageRef = page;
 
         const baseVp = page.getViewport({ scale: 1 });
         setBaseSize({ width: baseVp.width, height: baseVp.height });
         onPageDimensions(pageNumber, baseVp.width, baseVp.height, page.rotate || 0);
 
-        const [textContent, extractedTargets] = await Promise.all([
-          page.getTextContent(),
-          extractPageSnapTargets(page).catch(() => EMPTY_TARGETS),
-        ]);
+        const textContent = await page.getTextContent();
         if (cancelled) return;
 
-        setBaseSnapTargets(extractedTargets);
-
-        const measureCanvas = document.createElement('canvas');
-        const measureCtx = measureCanvas.getContext('2d');
+        const measureCtx = getSharedMeasureCanvasCtx();
+        let lastMeasureFont = '';
         const nextSpans: TextSpanItem[] = [];
 
         textContent.items.forEach((item, idx) => {
@@ -1615,19 +1836,28 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           const topPt = tx[5] - fontHeight * 0.85;
 
           let scaleX = 1;
-          if (measureCtx && item.width > 0) {
-            measureCtx.font = `${fontHeight}px sans-serif`;
-            const measured = measureCtx.measureText(item.str).width;
-            if (measured > 0.5) {
-              scaleX = item.width / measured;
+          let measuredWidth = 0;
+          if (measureCtx) {
+            const fontSpec = `${fontHeight}px sans-serif`;
+            if (fontSpec !== lastMeasureFont) {
+              measureCtx.font = fontSpec;
+              lastMeasureFont = fontSpec;
+            }
+            if (item.width > 0) {
+              measuredWidth = measureCtx.measureText(item.str).width;
+              if (measuredWidth > 0.5) {
+                scaleX = item.width / measuredWidth;
+              }
             }
           }
 
           const clampedScaleX = Math.max(0.2, Math.min(12, scaleX));
-          const fallbackWidthPt = measureCtx
-            ? measureCtx.measureText(item.str).width * clampedScaleX
-            : item.str.length * fontHeight * 0.52;
-          const renderedWidthPt = item.width > 0 ? item.width : fallbackWidthPt;
+          const renderedWidthPt =
+            item.width > 0
+              ? item.width
+              : measureCtx
+              ? (measuredWidth || measureCtx.measureText(item.str).width) * clampedScaleX
+              : item.str.length * fontHeight * 0.52;
 
           nextSpans.push({
             key: `span-${pageNumber}-${idx}`,
@@ -1648,14 +1878,25 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         const engine = getOcrGeometryEngine();
         const triage = await engine.triagePage(page);
         if (cancelled) return;
+        pageTriageRef.current = triage;
         onPageTriageRef.current?.(triage);
+
+        const latestCachedSnap = getCachedSnapTargets(docKey, docRevision, pageNumber);
+        // Never mark a page as a pure scan until snap targets have actually loaded and proven 0 vector lines
+        const isPureScan = Boolean(
+          triage.hasImages &&
+            !triage.hasNativeText &&
+            latestCachedSnap !== null &&
+            latestCachedSnap.vectorLines.length === 0
+        );
+        pageRenderCache.setPagePureScan(docKey, docRevision, pageNumber, isPureScan);
 
         if (
           !skipAutoLineDetectRef.current &&
           !hasCachedRasterLinesRef.current &&
           triage.autoLineDetectEligible &&
           triage.hasImages &&
-          (!triage.hasNativeText || extractedTargets.vectorLines.length === 0)
+          (!triage.hasNativeText || (latestCachedSnap !== null && latestCachedSnap.vectorLines.length === 0))
         ) {
           const lineAbort = new AbortController();
           try {
@@ -1681,18 +1922,159 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     void loadPageMeta();
     return () => {
       cancelled = true;
-      try {
-        pageRef?.cleanup();
-      } catch {
-        // ignore
-      }
     };
-  }, [pdfDoc, pageNumber, docKey, onPageDimensions]);
+  }, [pdfDoc, pageNumber, docKey, docRevision, onPageDimensions]);
 
-  // Render PDF canvas at requested zoom + DPR
+  // Queue snap-target extraction: high priority immediately if a snap-eligible tool is active,
+  // or low priority after the page canvas has painted so Page 1 renders first.
+  useEffect(() => {
+    const cached = getCachedSnapTargets(docKey, docRevision, pageNumber);
+    if (cached) {
+      setBaseSnapTargets(cached);
+      return;
+    }
+
+    const wantsHighNow = isSnapEligibleTool(activeToolRef.current) && globalSnapEnabledRef.current;
+    if (!wantsHighNow && canvasPaintedNonce === 0) {
+      return;
+    }
+
+    let cancelled = false;
+    void requestSnapTargets({
+      docKey,
+      revision: docRevision,
+      pageNumber,
+      getPage: () => pdfDoc.getPage(pageNumber),
+      priority: wantsHighNow ? 'high' : 'low',
+    }).then((targets) => {
+      if (!cancelled) {
+        setBaseSnapTargets(targets);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfDoc, pageNumber, docKey, docRevision, canvasPaintedNonce]);
+
+  // Promote this page immediately to high priority if the user activates a snap-eligible tool
+  // while snap targets have not finished extracting yet.
+  useEffect(() => {
+    if (!isSnapEligibleTool(activeTool) || !globalSnapEnabled || baseSnapTargets !== EMPTY_TARGETS) {
+      return;
+    }
+
+    const cached = getCachedSnapTargets(docKey, docRevision, pageNumber);
+    if (cached) {
+      setBaseSnapTargets(cached);
+      return;
+    }
+
+    let cancelled = false;
+    void requestSnapTargets({
+      docKey,
+      revision: docRevision,
+      pageNumber,
+      getPage: () => pdfDoc.getPage(pageNumber),
+      priority: 'high',
+    }).then((targets) => {
+      if (!cancelled) {
+        setBaseSnapTargets(targets);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfDoc, pageNumber, docKey, docRevision, activeTool, globalSnapEnabled, baseSnapTargets]);
+
+  // Re-evaluate pure-scan classification once snap targets actually finish loading
+  useEffect(() => {
+    if (baseSnapTargets === EMPTY_TARGETS) return;
+    const triage = pageTriageRef.current;
+    if (!triage) return;
+    const isPureScan = Boolean(
+      triage.hasImages &&
+        !triage.hasNativeText &&
+        baseSnapTargets.vectorLines.length === 0
+    );
+    pageRenderCache.setPagePureScan(docKey, docRevision, pageNumber, isPureScan);
+  }, [baseSnapTargets, docKey, docRevision, pageNumber]);
+
+  const computeVisiblePageSlicePt = useCallback((marginCssPx: number) => {
+    const container = containerRef.current;
+    if (!container) return null;
+    const pageRect = container.getBoundingClientRect();
+    if (pageRect.width <= 1 || pageRect.height <= 1) return null;
+
+    const vpEl = container.closest('[data-pdf-viewport="true"]') as HTMLElement | null;
+    const vpRect = vpEl
+      ? vpEl.getBoundingClientRect()
+      : {
+          left: 0,
+          top: 0,
+          right: typeof window !== 'undefined' ? window.innerWidth : pageRect.right,
+          bottom: typeof window !== 'undefined' ? window.innerHeight : pageRect.bottom,
+        };
+
+    const visLeft = Math.max(pageRect.left, vpRect.left);
+    const visTop = Math.max(pageRect.top, vpRect.top);
+    const visRight = Math.min(pageRect.right, vpRect.right);
+    const visBottom = Math.min(pageRect.bottom, vpRect.bottom);
+    if (visRight <= visLeft + 1 || visBottom <= visTop + 1) {
+      return null;
+    }
+
+    const localLeft = Math.max(0, visLeft - pageRect.left - marginCssPx);
+    const localTop = Math.max(0, visTop - pageRect.top - marginCssPx);
+    const localRight = Math.min(pageRect.width, visRight - pageRect.left + marginCssPx);
+    const localBottom = Math.min(pageRect.height, visBottom - pageRect.top + marginCssPx);
+    const sliceCssW = Math.max(1, localRight - localLeft);
+    const sliceCssH = Math.max(1, localBottom - localTop);
+
+    const bW = Math.max(1, baseSizeRef.current.width);
+    const bH = Math.max(1, baseSizeRef.current.height);
+    const pxPerPtX = pageRect.width / bW;
+    const pxPerPtY = pageRect.height / bH;
+
+    const xPt = Math.max(0, localLeft / Math.max(0.001, pxPerPtX));
+    const yPt = Math.max(0, localTop / Math.max(0.001, pxPerPtY));
+    const rightPt = Math.min(bW, localRight / Math.max(0.001, pxPerPtX));
+    const bottomPt = Math.min(bH, localBottom / Math.max(0.001, pxPerPtY));
+    const wPt = rightPt - xPt;
+    const hPt = bottomPt - yPt;
+    if (wPt <= 1 || hPt <= 1) return null;
+
+    return { xPt, yPt, wPt, hPt, rightPt, bottomPt, sliceCssW, sliceCssH };
+  }, []);
+
+  // Compute whether viewport-tiled Hi-DPI zoom mode is needed (exceeds 4800px full-page canvas cap)
+  const dprForTile = Math.min(
+    2.5,
+    typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+  );
+  const rawTileRenderScale = effectiveRenderScale * dprForTile;
+  const maxBaseDimPtForTile = Math.max(1, baseSize.width, baseSize.height);
+  const baseSafeTileScale =
+    maxBaseDimPtForTile * rawTileRenderScale > 4800
+      ? 4800 / maxBaseDimPtForTile
+      : rawTileRenderScale;
+  const isPureScanForTile = Boolean(
+    pageTriageRef.current &&
+      pageTriageRef.current.hasImages &&
+      !pageTriageRef.current.hasNativeText &&
+      baseSnapTargets !== EMPTY_TARGETS &&
+      baseSnapTargets.vectorLines.length === 0
+  );
+  const tileModeActive = rawTileRenderScale > baseSafeTileScale * 1.05 && !isPureScanForTile;
+  const isZoomSettled = Math.abs(scale - effectiveRenderScale) <= 0.002;
+
+  // Render PDF canvas at debounced zoom + DPR using offscreen double-buffering (zero black flash)
   useEffect(() => {
     let cancelled = false;
     let renderTask: pdfjsLib.RenderTask | null = null;
+    let cleanupWaitListeners: (() => void) | null = null;
+    const pageKey = `${docKey}:${docRevision}:${pageNumber}`;
 
     const notifyRenderProblem = (message: string) => {
       if (reportedRenderErrorDocRef.current === pdfDoc) return;
@@ -1704,65 +2086,242 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       }
     };
 
+    const markPrimaryComplete = () => {
+      if (isPrimaryPageRef.current) {
+        onPrimaryRenderCompleteRef.current?.(pageNumber, effectiveRenderScale);
+      }
+    };
+
     async function renderPageCanvas() {
       const canvas = canvasRef.current;
       if (!canvas) return;
+
+      // Fast-path: if this page is already painted AND tile mode is active, skip re-rendering
+      // the full 4800px base canvas so the Hi-DPI viewport tile gets 100% exclusive PDF.js worker access!
+      const dprEst = Math.min(
+        2.5,
+        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+      );
+      const rawScaleEst = effectiveRenderScale * dprEst;
+      const maxDimEst = Math.max(1, baseSizeRef.current.width, baseSizeRef.current.height);
+      const baseSafeEst = maxDimEst * rawScaleEst > 4800 ? 4800 / maxDimEst : rawScaleEst;
+      const triageEst = pageTriageRef.current;
+      const isPureScanEst = Boolean(
+        triageEst &&
+          triageEst.hasImages &&
+          !triageEst.hasNativeText &&
+          baseSnapTargetsRef.current !== EMPTY_TARGETS &&
+          baseSnapTargetsRef.current.vectorLines.length === 0
+      );
+      if (
+        hasPaintedPageKeyRef.current === pageKey &&
+        rawScaleEst > baseSafeEst * 1.05 &&
+        !isPureScanEst
+      ) {
+        setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
+        return;
+      }
+
+      // Skip if base canvas already rendered at this exact scale for this pageKey
+      if (
+        hasPaintedPageKeyRef.current === pageKey &&
+        Math.abs(lastBaseRenderedScaleRef.current - baseSafeEst) < 0.005
+      ) {
+        markPrimaryComplete();
+        return;
+      }
+
+      let offCanvas: HTMLCanvasElement | null = null;
       try {
         const page = await pdfDoc.getPage(pageNumber);
         if (cancelled) return;
 
-        let opList: Awaited<ReturnType<PDFPageProxy['getOperatorList']>> | null = null;
-        try {
-          opList = await page.getOperatorList();
-        } catch (opErr) {
-          if (!cancelled) {
-            const opMsg = opErr instanceof Error ? opErr.message : String(opErr);
-            console.error(`Operator list decode error on page ${pageNumber}:`, opErr);
-            notifyRenderProblem(`Page ${pageNumber} failed to decode content: ${opMsg}`);
-          }
-        }
-        if (cancelled) return;
-
         const baseVp = page.getViewport({ scale: 1 });
         const dpr = Math.min(2.5, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
-        // Cap canvas pixel area safely for extreme zoom levels
-        const rawRenderScale = scale * dpr;
+        const rawRenderScale = effectiveRenderScale * dpr;
         const maxDim = Math.max(baseVp.width, baseVp.height);
-        const safeRenderScale =
+        const baseSafeScale =
           maxDim * rawRenderScale > 4800 ? 4800 / Math.max(1, maxDim) : rawRenderScale;
+        let safeRenderScale = baseSafeScale;
 
+        // Scan-only native-DPI cap: pure raster scans do not gain detail above ~2.5x while
+        // native text / CAD vector PDFs keep full sharp rendering up to the 4800px cap (and Hi-DPI tile above it).
+        const triage = pageTriageRef.current;
+        const hasLoadedSnapTargets = baseSnapTargetsRef.current !== EMPTY_TARGETS;
+        const isPureScan = Boolean(
+          triage &&
+            triage.hasImages &&
+            !triage.hasNativeText &&
+            hasLoadedSnapTargets &&
+            baseSnapTargetsRef.current.vectorLines.length === 0
+        );
+        if (isPureScan) {
+          safeRenderScale = Math.min(safeRenderScale, 2.5);
+        }
+
+        const isTileModeForScale = rawRenderScale > baseSafeScale * 1.05 && !isPureScan;
+
+        // 1. Instant L1 ImageBitmap hit (<1ms atomic paint onto standard alpha display canvas)
+        const cachedL1 = pageRenderCache.getL1Bitmap(docKey, docRevision, pageNumber, safeRenderScale);
+        if (cachedL1) {
+          const displayCtx = canvas.getContext('2d');
+          if (displayCtx) {
+            canvas.width = cachedL1.width;
+            canvas.height = cachedL1.height;
+            displayCtx.drawImage(cachedL1, 0, 0);
+          }
+          hasPaintedPageKeyRef.current = pageKey;
+          lastBaseRenderedScaleRef.current = safeRenderScale;
+          setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
+          if (!isTileModeForScale) {
+            markPrimaryComplete();
+          }
+          return;
+        }
+
+        // 2. Instant L2/L3 preview ONLY if this page has not been painted yet; if already
+        // painted from a prior zoom level, leave display canvas untouched for smooth CSS scaling.
+        if (hasPaintedPageKeyRef.current !== pageKey) {
+          const syncPreview = pageRenderCache.getCachedPreviewBlobSync(
+            docKey,
+            docRevision,
+            pageNumber
+          );
+          const previewBlob =
+            syncPreview ?? (await pageRenderCache.getPreviewBlob(docKey, docRevision, pageNumber));
+          if (cancelled) return;
+
+          if (previewBlob && typeof createImageBitmap === 'function') {
+            let previewBitmap: ImageBitmap | null = null;
+            try {
+              previewBitmap = await createImageBitmap(previewBlob);
+              if (!cancelled && hasPaintedPageKeyRef.current !== pageKey) {
+                const displayCtx = canvas.getContext('2d');
+                if (displayCtx) {
+                  canvas.width = previewBitmap.width;
+                  canvas.height = previewBitmap.height;
+                  displayCtx.drawImage(previewBitmap, 0, 0);
+                  hasPaintedPageKeyRef.current = pageKey;
+                }
+              }
+            } catch {
+              // Ignore preview decode errors
+            } finally {
+              try {
+                previewBitmap?.close();
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+
+        // If the page now has a painted backdrop (from a prior zoom or L2 preview) AND tile mode
+        // is active, skip the 4800px full-page render so the Hi-DPI tile sharpens immediately!
+        if (hasPaintedPageKeyRef.current === pageKey && isTileModeForScale) {
+          setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
+          return;
+        }
+
+        // 3. Prevent ±2 neighbor pages from fighting the active page in PDF.js worker
+        if (!isPrimaryPageRef.current) {
+          // If zoomed in (>1.5x), already painted, and off-screen (>240px outside viewport),
+          // skip heavy zoomed full-page re-renders until scrolled near view or made primary.
+          if (
+            hasPaintedPageKeyRef.current === pageKey &&
+            effectiveRenderScale > 1.5 &&
+            computeVisiblePageSlicePt(240) === null
+          ) {
+            return;
+          }
+
+          const delayMs = effectiveRenderScale > 1.5 ? 420 : 110;
+          const abortedDuringWait = await new Promise<boolean>((resolve) => {
+            const vpEl = containerRef.current?.closest(
+              '[data-pdf-viewport="true"]'
+            ) as HTMLElement | null;
+            let done = false;
+            const finish = (aborted: boolean) => {
+              if (done) return;
+              done = true;
+              window.clearTimeout(timer);
+              vpEl?.removeEventListener('scroll', onActivity);
+              vpEl?.removeEventListener('wheel', onActivity);
+              cleanupWaitListeners = null;
+              resolve(aborted);
+            };
+            const onActivity = () => {
+              if (effectiveRenderScale > 1.5) {
+                finish(true);
+              }
+            };
+            const timer = window.setTimeout(() => finish(false), delayMs);
+            if (effectiveRenderScale > 1.5 && vpEl) {
+              vpEl.addEventListener('scroll', onActivity, { passive: true });
+              vpEl.addEventListener('wheel', onActivity, { passive: true });
+            }
+            cleanupWaitListeners = () => finish(true);
+          });
+          if (cancelled || abortedDuringWait) return;
+        }
+
+        // 4. Offscreen double-buffered render: never resize/clear display canvas until frame is ready
         const renderVp = page.getViewport({ scale: safeRenderScale });
-        canvas.width = Math.max(1, Math.round(renderVp.width));
-        canvas.height = Math.max(1, Math.round(renderVp.height));
+        const targetW = Math.max(1, Math.round(renderVp.width));
+        const targetH = Math.max(1, Math.round(renderVp.height));
 
-        const ctx = canvas.getContext('2d', { alpha: false });
-        if (!ctx) return;
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        offCanvas = document.createElement('canvas');
+        offCanvas.width = targetW;
+        offCanvas.height = targetH;
+        const offCtx = offCanvas.getContext('2d', { alpha: false });
+        if (!offCtx) return;
+        offCtx.fillStyle = '#FFFFFF';
+        offCtx.fillRect(0, 0, targetW, targetH);
 
         renderTask = page.render({
-          canvas,
-          canvasContext: ctx,
+          canvas: offCanvas,
+          canvasContext: offCtx,
           viewport: renderVp,
         });
         await renderTask.promise;
         if (cancelled) return;
 
-        const hasImagePaintOp = Boolean(
-          opList?.fnArray.some(
-            (fn) =>
-              fn === pdfjsLib.OPS.paintImageXObject ||
-              fn === pdfjsLib.OPS.paintImageXObjectRepeat ||
-              fn === pdfjsLib.OPS.paintImageMaskXObject ||
-              fn === pdfjsLib.OPS.paintImageMaskXObjectGroup ||
-              fn === pdfjsLib.OPS.paintImageMaskXObjectRepeat
-          )
+        const displayCtx = canvas.getContext('2d');
+        if (!displayCtx) return;
+        canvas.width = offCanvas.width;
+        canvas.height = offCanvas.height;
+        displayCtx.drawImage(offCanvas, 0, 0);
+        hasPaintedPageKeyRef.current = pageKey;
+        lastBaseRenderedScaleRef.current = safeRenderScale;
+
+        setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
+        if (!isTileModeForScale) {
+          markPrimaryComplete();
+        }
+        void pageRenderCache.putL1FromCanvas(
+          docKey,
+          docRevision,
+          pageNumber,
+          offCanvas,
+          safeRenderScale
         );
 
-        if (hasImagePaintOp && isCanvasCompletelyBlankWhite(ctx, canvas.width, canvas.height)) {
-          const warnMsg = `Page ${pageNumber} image stream (JBIG2/CCITT/JPX) rendered blank.`;
-          console.warn(warnMsg);
-          notifyRenderProblem(warnMsg);
+        // Check for blank-white image failures at most once per (pdfDoc, pageNumber) and only
+        // when the page has no native text.
+        if (checkedBlankWhiteDocRef.current !== pdfDoc) {
+          const latestTriage = pageTriageRef.current;
+          const hasNativeText =
+            Boolean(latestTriage?.hasNativeText) || textSpansRef.current.length > 0;
+          if (!hasNativeText && (!latestTriage || latestTriage.hasImages)) {
+            checkedBlankWhiteDocRef.current = pdfDoc;
+            if (isCanvasCompletelyBlankWhite(offCtx, targetW, targetH)) {
+              const warnMsg = `Page ${pageNumber} image stream (JBIG2/CCITT/JPX) rendered blank.`;
+              console.warn(warnMsg);
+              notifyRenderProblem(warnMsg);
+            }
+          } else if (hasNativeText) {
+            checkedBlankWhiteDocRef.current = pdfDoc;
+          }
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1770,19 +2329,336 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           console.error(`PDF canvas render failed on page ${pageNumber}:`, err);
           notifyRenderProblem(`Page ${pageNumber} failed to render: ${msg}`);
         }
+      } finally {
+        if (offCanvas) {
+          offCanvas.width = 0;
+          offCanvas.height = 0;
+        }
+        if (!cancelled) {
+          setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
+        }
       }
     }
 
     void renderPageCanvas();
     return () => {
       cancelled = true;
+      cleanupWaitListeners?.();
       try {
         renderTask?.cancel();
       } catch {
         // ignore
       }
     };
-  }, [pdfDoc, pageNumber, scale]);
+  }, [
+    pdfDoc,
+    pageNumber,
+    effectiveRenderScale,
+    isPrimaryPage,
+    docKey,
+    docRevision,
+    computeVisiblePageSlicePt,
+  ]);
+
+  // Render Hi-DPI viewport tile offscreen and atomically blit + position tileCanvasRef (zero React re-renders)
+  useEffect(() => {
+    const pageKey = `${docKey}:${docRevision}:${pageNumber}`;
+    const hideTileImperatively = () => {
+      renderedTileMetaRef.current = null;
+      tileRectPctRef.current = null;
+      const tileCanvas = tileCanvasRef.current;
+      if (tileCanvas) {
+        tileCanvas.style.display = 'none';
+        if (tileCanvas.width > 0 || tileCanvas.height > 0) {
+          tileCanvas.width = 0;
+          tileCanvas.height = 0;
+        }
+      }
+    };
+
+    if (!tileModeActive) {
+      triggerTileRenderRef.current = null;
+      hideTileImperatively();
+      return;
+    }
+
+    let effectDisposed = false;
+    let activeJobToken = 0;
+    let activeTileTask: pdfjsLib.RenderTask | null = null;
+
+    const cancelActiveTileJob = () => {
+      activeJobToken += 1;
+      if (activeTileTask) {
+        try {
+          activeTileTask.cancel();
+        } catch {
+          // ignore
+        }
+        activeTileTask = null;
+      }
+    };
+
+    const runTileRender = async () => {
+      if (effectDisposed) return;
+      // Do not start stale intermediate tile renders while live zoom is still moving
+      if (Math.abs(scaleRef.current - effectiveRenderScaleRef.current) > 0.002) {
+        return;
+      }
+
+      const tileCanvas = tileCanvasRef.current;
+      if (!tileCanvas) return;
+
+      const visibleNow = computeVisiblePageSlicePt(0);
+      if (!visibleNow) {
+        hideTileImperatively();
+        if (isPrimaryPageRef.current) {
+          onPrimaryRenderCompleteRef.current?.(pageNumber, effectiveRenderScale);
+        }
+        return;
+      }
+
+      const prevMeta = renderedTileMetaRef.current;
+      const eps = 1;
+      if (
+        prevMeta &&
+        prevMeta.pageKey === pageKey &&
+        Math.abs(prevMeta.renderScale - effectiveRenderScale) < 0.001 &&
+        visibleNow.xPt >= prevMeta.xPt - eps &&
+        visibleNow.yPt >= prevMeta.yPt - eps &&
+        visibleNow.rightPt <= prevMeta.rightPt + eps &&
+        visibleNow.bottomPt <= prevMeta.bottomPt + eps
+      ) {
+        if (isPrimaryPageRef.current) {
+          onPrimaryRenderCompleteRef.current?.(pageNumber, effectiveRenderScale);
+        }
+        return;
+      }
+
+      cancelActiveTileJob();
+      const myToken = activeJobToken;
+      const isCancelled = () => effectDisposed || myToken !== activeJobToken;
+
+      if (!isPrimaryPageRef.current) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 420));
+        if (isCancelled()) return;
+        if (Math.abs(scaleRef.current - effectiveRenderScaleRef.current) > 0.002) return;
+      }
+
+      // Modest 104px CSS pan margin so dense specification pages rasterize minimal pixels at native DPR
+      const slice = computeVisiblePageSlicePt(104);
+      if (!slice) {
+        hideTileImperatively();
+        return;
+      }
+
+      let offCanvas: HTMLCanvasElement | null = null;
+      try {
+        const page = await pdfDoc.getPage(pageNumber);
+        if (isCancelled()) return;
+
+        const baseVp = page.getViewport({ scale: 1 });
+        const dpr = Math.min(2.5, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+        const rawScale = effectiveRenderScale * dpr;
+        const maxBaseDim = Math.max(1, baseVp.width, baseVp.height);
+        const baseSafe = maxBaseDim * rawScale > 4800 ? 4800 / maxBaseDim : rawScale;
+
+        const triage = pageTriageRef.current;
+        const isPureScan = Boolean(
+          triage &&
+            triage.hasImages &&
+            !triage.hasNativeText &&
+            baseSnapTargetsRef.current !== EMPTY_TARGETS &&
+            baseSnapTargetsRef.current.vectorLines.length === 0
+        );
+        if (isPureScan || rawScale <= baseSafe * 1.05) {
+          hideTileImperatively();
+          return;
+        }
+
+        // Size tile strictly to the visible viewport slice (+ 104px margin) at native DPR,
+        // never allocating an oversized buffer when the viewport is smaller, and capping at 4096px on 4K/5K displays.
+        const maxSliceCssPx = Math.max(1, slice.sliceCssW, slice.sliceCssH);
+        const maxAllowedTilePx = Math.min(4096, Math.max(1600, Math.ceil(maxSliceCssPx * dpr)));
+        const maxTileDimPt = Math.max(1, slice.wPt, slice.hPt);
+        const tileScale =
+          maxTileDimPt * rawScale > maxAllowedTilePx ? maxAllowedTilePx / maxTileDimPt : rawScale;
+        if (tileScale <= baseSafe * 1.02) {
+          hideTileImperatively();
+          return;
+        }
+
+        const tileW = Math.max(1, Math.round(slice.wPt * tileScale));
+        const tileH = Math.max(1, Math.round(slice.hPt * tileScale));
+        const tileVp = page.getViewport({
+          scale: tileScale,
+          offsetX: -slice.xPt * tileScale,
+          offsetY: -slice.yPt * tileScale,
+        });
+
+        offCanvas = document.createElement('canvas');
+        offCanvas.width = tileW;
+        offCanvas.height = tileH;
+        const offCtx = offCanvas.getContext('2d', { alpha: false });
+        if (!offCtx) return;
+        offCtx.fillStyle = '#FFFFFF';
+        offCtx.fillRect(0, 0, tileW, tileH);
+
+        const task = page.render({
+          canvas: offCanvas,
+          canvasContext: offCtx,
+          viewport: tileVp,
+        });
+        activeTileTask = task;
+        await task.promise;
+        if (activeTileTask === task) {
+          activeTileTask = null;
+        }
+        if (isCancelled()) return;
+
+        const displayCtx = tileCanvas.getContext('2d');
+        if (!displayCtx) return;
+
+        const safeBaseW = Math.max(1, baseVp.width);
+        const safeBaseH = Math.max(1, baseVp.height);
+        const nextRect = {
+          leftPct: (slice.xPt / safeBaseW) * 100,
+          topPct: (slice.yPt / safeBaseH) * 100,
+          widthPct: (slice.wPt / safeBaseW) * 100,
+          heightPct: (slice.hPt / safeBaseH) * 100,
+        };
+
+        // Atomic synchronous blit + CSS positioning (zero visual jitter, zero React re-render)
+        tileCanvas.width = tileW;
+        tileCanvas.height = tileH;
+        displayCtx.drawImage(offCanvas, 0, 0);
+        tileCanvas.style.left = `${nextRect.leftPct}%`;
+        tileCanvas.style.top = `${nextRect.topPct}%`;
+        tileCanvas.style.width = `${nextRect.widthPct}%`;
+        tileCanvas.style.height = `${nextRect.heightPct}%`;
+        tileCanvas.style.display = 'block';
+
+        tileRectPctRef.current = nextRect;
+        renderedTileMetaRef.current = {
+          pageKey,
+          renderScale: effectiveRenderScale,
+          xPt: slice.xPt,
+          yPt: slice.yPt,
+          rightPt: slice.rightPt,
+          bottomPt: slice.bottomPt,
+        };
+        if (isPrimaryPageRef.current) {
+          onPrimaryRenderCompleteRef.current?.(pageNumber, effectiveRenderScale);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!isCancelled() && !/cancelled/i.test(msg)) {
+          console.warn(`Viewport tile render skipped on page ${pageNumber}:`, err);
+        }
+      } finally {
+        if (offCanvas) {
+          offCanvas.width = 0;
+          offCanvas.height = 0;
+        }
+      }
+    };
+
+    triggerTileRenderRef.current = () => {
+      void runTileRender();
+    };
+
+    if (isZoomSettled) {
+      void runTileRender();
+    }
+
+    return () => {
+      effectDisposed = true;
+      if (triggerTileRenderRef.current) {
+        triggerTileRenderRef.current = null;
+      }
+      cancelActiveTileJob();
+    };
+  }, [
+    pdfDoc,
+    docKey,
+    docRevision,
+    pageNumber,
+    effectiveRenderScale,
+    isZoomSettled,
+     isPrimaryPage,
+    tileModeActive,
+    baseSize.width,
+    baseSize.height,
+    computeVisiblePageSlicePt,
+  ]);
+
+  // Passive scroll/resize observer for Hi-DPI viewport tile panning (pauses background cache 1200ms)
+  useEffect(() => {
+    if (!tileModeActive) return;
+    const container = containerRef.current;
+    const vpEl = container?.closest('[data-pdf-viewport="true"]') as HTMLElement | null;
+    const pageKey = `${docKey}:${docRevision}:${pageNumber}`;
+    let debounceTimer: number | null = null;
+
+    const checkTileCoverage = () => {
+      if (Math.abs(scaleRef.current - effectiveRenderScaleRef.current) > 0.002) {
+        return;
+      }
+      const visibleNow = computeVisiblePageSlicePt(0);
+      if (!visibleNow) {
+        if (renderedTileMetaRef.current !== null) {
+          renderedTileMetaRef.current = null;
+          tileRectPctRef.current = null;
+          if (tileCanvasRef.current) {
+            tileCanvasRef.current.style.display = 'none';
+          }
+        }
+        return;
+      }
+      const meta = renderedTileMetaRef.current;
+      const eps = 1;
+      if (
+        meta &&
+        meta.pageKey === pageKey &&
+        Math.abs(meta.renderScale - effectiveRenderScale) < 0.001 &&
+        visibleNow.xPt >= meta.xPt - eps &&
+        visibleNow.yPt >= meta.yPt - eps &&
+        visibleNow.rightPt <= meta.rightPt + eps &&
+        visibleNow.bottomPt <= meta.bottomPt + eps
+      ) {
+        return;
+      }
+      triggerTileRenderRef.current?.();
+    };
+
+    const scheduleCheck = () => {
+      // Immediately pause background L2/L1 caching so tile pans get 100% worker priority
+      pageRenderCache.notifyUserActivity(1200);
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        checkTileCoverage();
+      }, 80);
+    };
+
+    vpEl?.addEventListener('scroll', scheduleCheck, { passive: true });
+    window.addEventListener('resize', scheduleCheck, { passive: true });
+    return () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      vpEl?.removeEventListener('scroll', scheduleCheck);
+      window.removeEventListener('resize', scheduleCheck);
+    };
+  }, [
+    tileModeActive,
+    docKey,
+    docRevision,
+    pageNumber,
+    effectiveRenderScale,
+    computeVisiblePageSlicePt,
+  ]);
 
   const widthPx = Math.max(1, baseSize.width * scale);
   const heightPx = Math.max(1, baseSize.height * scale);
@@ -1893,7 +2769,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     const baseH =
       activeStamp.defaultHeightPt ||
       (activeStamp.kind === 'checkmark' ? 22 : activeStamp.kind === 'symbol-stamp' ? 36 : 44);
-    const effAutoShrink = activeStamp.autoShrink ?? true;
+    const effAutoShrink = Boolean(activeStamp.autoShrink);
     const effAutoExpand = Boolean(activeStamp.autoExpand);
 
     const isSymbolStamp = activeStamp.kind === 'symbol-stamp';
@@ -1924,6 +2800,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       ...(isTextStamp
         ? {
             isTextStamp: true,
+            textStampFontSizePt: activeStyle.fontSize || 12,
             snapWritingLine: activeStamp.snapWritingLine !== false,
             snapBorders:
               activeStamp.snapBorders ??
@@ -1932,7 +2809,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                   (activeStamp.borderOpacity ?? 1) > 0 &&
                   (activeStamp.borderWidth ?? 2) > 0
               ),
-            borderSnapAlign: activeStamp.borderSnapAlign ?? 'center',
+            borderSnapAlign: activeStamp.borderSnapAlign ?? 'outer-edge',
             borderWidthPt:
               activeStamp.borderColor === 'transparent' || (activeStamp.borderOpacity ?? 1) <= 0
                 ? 0
@@ -1955,6 +2832,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   }, [
     activeTool,
     activeStamp,
+    activeStyle.fontSize,
     cursorPt,
     drawDraft,
     pendingCursorPaste,
@@ -2083,9 +2961,28 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     [onTextCopied]
   );
 
+  const handleTextLayerMouseUpRef = useRef(handleTextLayerMouseUp);
+  handleTextLayerMouseUpRef.current = handleTextLayerMouseUp;
+  const handleTextLayerCopyRef = useRef(handleTextLayerCopy);
+  handleTextLayerCopyRef.current = handleTextLayerCopy;
+  const stableTextLayerMouseUp = useCallback(() => {
+    handleTextLayerMouseUpRef.current();
+  }, []);
+  const stableTextLayerCopy = useCallback((e: React.ClipboardEvent<HTMLDivElement>) => {
+    handleTextLayerCopyRef.current(e);
+  }, []);
+
+  // Clear hover ghost cursor state when switching away from ghost-preview tools
+  useEffect(() => {
+    if (activeTool !== 'typewriter' && activeTool !== 'stamp' && activeTool !== 'signature') {
+      setCursorPt((prev) => (prev === null ? null : null));
+    }
+  }, [activeTool]);
+
   // Global window pointer move/up during drag, resize, or shape creation
   useEffect(() => {
     const handleWindowPointerMove = (e: PointerEvent) => {
+      if (!dragActionRef.current && !drawDraft) return;
       const { xPt, yPt } = clientToPt(e.clientX, e.clientY);
 
       if (dragActionRef.current) {
@@ -2113,6 +3010,9 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           let snappedXPt = candXPt;
           let snappedYPt = candYPt;
           let nextGuides: SnapGuideLine[] = [];
+          let movedStampResizeAnchor:
+            | { resizeAnchorX: number | undefined; resizeAnchorY: number | undefined }
+            | null = null;
 
           const snapTargets = augmentSnapTargetsWithAnnotations(
             targetsWithRaster,
@@ -2207,6 +3107,10 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
               snappedXPt = res.xPt;
               snappedYPt = res.yPt;
               nextGuides = res.guides;
+              movedStampResizeAnchor = {
+                resizeAnchorX: res.resizeAnchorX,
+                resizeAnchorY: res.resizeAnchorY,
+              };
             } else {
               const borderInsetPt =
                 primary.type === 'textbox'
@@ -2257,6 +3161,13 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
               x: nextX,
               y: nextY,
             };
+            if (orig.id === primary.id && movedStampResizeAnchor) {
+              patch.resizeAnchorX = movedStampResizeAnchor.resizeAnchorX;
+              patch.resizeAnchorY = movedStampResizeAnchor.resizeAnchorY;
+            } else if (orig.type === 'signature' || orig.type === 'image-stamp') {
+              patch.resizeAnchorX = undefined;
+              patch.resizeAnchorY = undefined;
+            }
             if (orig.x2 !== undefined && orig.y2 !== undefined) {
               patch.x2 = Math.max(0, Math.min(1, orig.x2 + appliedDxNorm));
               patch.y2 = Math.max(0, Math.min(1, orig.y2 + appliedDyNorm));
@@ -2488,19 +3399,24 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         let wPt = Math.max(8, right - left);
         let hPt = Math.max(8, bottom - top);
 
+        const isCornerHandle =
+          handle === 'nw' || handle === 'ne' || handle === 'sw' || handle === 'se';
+        const useAnchoredStampResize =
+          primary.type === 'signature' ||
+          (primary.type === 'image-stamp' &&
+            (primary.resizeAnchorX !== undefined || primary.resizeAnchorY !== undefined));
+
         if (
           cfg.circleSnap &&
           (primary.type === 'rect' || primary.type === 'oval' || primary.type === 'textbox')
         ) {
-          const isCorner =
-            handle === 'nw' || handle === 'ne' || handle === 'sw' || handle === 'se';
           const isHorzEdge = handle === 'e' || handle === 'w';
-          let side = isCorner ? Math.max(wPt, hPt) : isHorzEdge ? wPt : hPt;
+          let side = isCornerHandle ? Math.max(wPt, hPt) : isHorzEdge ? wPt : hPt;
           const maxWAvail = handle.includes('w') ? right : baseSize.width - left;
           const maxHAvail = handle.includes('n') ? bottom : baseSize.height - top;
           const maxSideAvail = Math.max(8, Math.min(maxWAvail, maxHAvail));
           side = Math.max(8, Math.min(side, maxSideAvail));
-          if (isCorner) {
+          if (isCornerHandle) {
             if (handle.includes('w')) left = right - side;
             if (handle.includes('n')) top = bottom - side;
           } else if (isHorzEdge) {
@@ -2510,11 +3426,138 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           }
           wPt = side;
           hPt = side;
-        } else if (
-          (primary.type === 'signature' || primary.type === 'image-stamp') &&
-          (handle === 'nw' || handle === 'ne' || handle === 'sw' || handle === 'se')
-        ) {
-          const aspect = Math.max(0.05, primary.width * baseSize.width) / Math.max(0.05, primary.height * baseSize.height);
+        } else if (useAnchoredStampResize) {
+          const origW = Math.max(8, ox2 - ox1);
+          const origH = Math.max(6, oy2 - oy1);
+          const isSig = primary.type === 'signature';
+
+          const hasPinX = isSig ? true : primary.resizeAnchorX !== undefined;
+          const hasPinY = isSig ? true : primary.resizeAnchorY !== undefined;
+
+          const pinAx = isSig
+            ? primary.resizeAnchorX !== undefined
+              ? primary.resizeAnchorX
+              : handle.includes('e')
+              ? 0
+              : handle.includes('w')
+              ? 1
+              : primary.centerOffsetX ?? 0.5
+            : (primary.resizeAnchorX ?? 0.5);
+          const pinAy = isSig
+            ? primary.resizeAnchorY ?? primary.writingLineOffsetY ?? 0.85
+            : (primary.resizeAnchorY ?? 0.5);
+
+          const pinX = ox1 + pinAx * origW;
+          const pinY = oy1 + pinAy * origH;
+
+          const effAx = hasPinX ? pinAx : handle.includes('w') ? 1 : 0;
+          const effAy = hasPinY ? pinAy : handle.includes('n') ? 1 : 0;
+          const effPinX = hasPinX ? pinX : handle.includes('w') ? ox2 : ox1;
+          const effPinY = hasPinY ? pinY : handle.includes('n') ? oy2 : oy1;
+
+          if (isCornerHandle) {
+            const cornerX0 = handle.includes('e') ? ox2 : ox1;
+            const cornerY0 = handle.includes('s') ? oy2 : oy1;
+            const vx = cornerX0 - effPinX;
+            const vy = cornerY0 - effPinY;
+            const px = ptSnap.xPt - effPinX;
+            const py = ptSnap.yPt - effPinY;
+            const canUseX = Math.abs(vx) >= 0.05 * origW;
+            const canUseY = Math.abs(vy) >= 0.05 * origH;
+            const vLenSq = vx * vx + vy * vy;
+
+            let rawK = 1;
+            if (vLenSq >= 1e-3) {
+              const hasVGuide = ptSnap.guides.some((g) => g.kind === 'v');
+              const hasHGuide = ptSnap.guides.some((g) => g.kind === 'h' || g.kind === 'target-line');
+              if (hasVGuide && canUseX) {
+                rawK = px / vx;
+              } else if (hasHGuide && canUseY) {
+                rawK = py / vy;
+              } else if (canUseX && !canUseY) {
+                rawK = px / vx;
+              } else if (canUseY && !canUseX) {
+                rawK = py / vy;
+              } else {
+                rawK = (px * vx + py * vy) / vLenSq;
+              }
+            }
+
+            const kMin = Math.max(8 / origW, 6 / origH);
+            let kMax = Math.min(baseSize.width / origW, baseSize.height / origH);
+            if (effAx > 1e-6) {
+              kMax = Math.min(kMax, effPinX / (effAx * origW));
+            }
+            if (1 - effAx > 1e-6) {
+              kMax = Math.min(kMax, (baseSize.width - effPinX) / ((1 - effAx) * origW));
+            }
+            if (effAy > 1e-6) {
+              kMax = Math.min(kMax, effPinY / (effAy * origH));
+            }
+            if (1 - effAy > 1e-6) {
+              kMax = Math.min(kMax, (baseSize.height - effPinY) / ((1 - effAy) * origH));
+            }
+            const safeKMax = Math.max(kMin, kMax);
+            const k = Math.max(kMin, Math.min(safeKMax, rawK));
+            wPt = origW * k;
+            hPt = origH * k;
+            left = hasPinX ? pinX - pinAx * wPt : handle.includes('w') ? ox2 - wPt : ox1;
+            top = hasPinY ? pinY - pinAy * hPt : handle.includes('n') ? oy2 - hPt : oy1;
+          } else if (handle === 'e' || handle === 'w') {
+            top = oy1;
+            hPt = origH;
+            const maxWLeft = effAx > 1e-6 ? effPinX / effAx : baseSize.width;
+            const maxWRight = 1 - effAx > 1e-6 ? (baseSize.width - effPinX) / (1 - effAx) : baseSize.width;
+            const maxW = Math.max(8, Math.min(baseSize.width, maxWLeft, maxWRight));
+            if (handle === 'e') {
+              const frac = 1 - effAx;
+              if (frac >= 0.05) {
+                wPt = Math.max(8, Math.min(maxW, (ptSnap.xPt - effPinX) / frac));
+                left = effPinX - effAx * wPt;
+              } else {
+                left = ox1;
+                wPt = origW;
+              }
+            } else {
+              const frac = effAx;
+              if (frac >= 0.05) {
+                wPt = Math.max(8, Math.min(maxW, (effPinX - ptSnap.xPt) / frac));
+                left = effPinX - effAx * wPt;
+              } else {
+                left = ox1;
+                wPt = origW;
+              }
+            }
+          } else if (handle === 'n' || handle === 's') {
+            left = ox1;
+            wPt = origW;
+            const maxHTop = effAy > 1e-6 ? effPinY / effAy : baseSize.height;
+            const maxHBot = 1 - effAy > 1e-6 ? (baseSize.height - effPinY) / (1 - effAy) : baseSize.height;
+            const maxH = Math.max(6, Math.min(baseSize.height, maxHTop, maxHBot));
+            if (handle === 's') {
+              const frac = 1 - effAy;
+              if (frac >= 0.05) {
+                hPt = Math.max(6, Math.min(maxH, (ptSnap.yPt - effPinY) / frac));
+                top = effPinY - effAy * hPt;
+              } else {
+                top = oy1;
+                hPt = origH;
+              }
+            } else {
+              const frac = effAy;
+              if (frac >= 0.05) {
+                hPt = Math.max(6, Math.min(maxH, (effPinY - ptSnap.yPt) / frac));
+                top = effPinY - effAy * hPt;
+              } else {
+                top = oy1;
+                hPt = origH;
+              }
+            }
+          }
+        } else if (primary.type === 'image-stamp' && isCornerHandle) {
+          const aspect =
+            Math.max(0.05, primary.width * baseSize.width) /
+            Math.max(0.05, primary.height * baseSize.height);
           hPt = Math.max(8, wPt / aspect);
           if (handle.includes('n')) top = bottom - hPt;
         }
@@ -3000,7 +4043,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       const baseH =
         activeStamp.defaultHeightPt ||
         (activeStamp.kind === 'checkmark' ? 22 : activeStamp.kind === 'symbol-stamp' ? 36 : 44);
-      const effAutoShrink = activeStamp.autoShrink ?? true;
+      const effAutoShrink = Boolean(activeStamp.autoShrink);
       const effAutoExpand = Boolean(activeStamp.autoExpand);
 
       const isSymbolStamp = activeStamp.kind === 'symbol-stamp';
@@ -3031,6 +4074,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         ...(isTextStamp
           ? {
               isTextStamp: true,
+              textStampFontSizePt: activeStyle.fontSize || 12,
               snapWritingLine: activeStamp.snapWritingLine !== false,
               snapBorders:
                 activeStamp.snapBorders ??
@@ -3039,7 +4083,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                     (activeStamp.borderOpacity ?? 1) > 0 &&
                     (activeStamp.borderWidth ?? 2) > 0
                 ),
-              borderSnapAlign: activeStamp.borderSnapAlign ?? 'center',
+              borderSnapAlign: activeStamp.borderSnapAlign ?? 'outer-edge',
               borderWidthPt:
                 activeStamp.borderColor === 'transparent' || (activeStamp.borderOpacity ?? 1) <= 0
                   ? 0
@@ -3078,6 +4122,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         writingLineOffsetY: resolvedWritingLineOffsetY,
         centerOffsetX: activeStamp.centerOffsetX,
         snapAnchorAlign: res.align,
+        resizeAnchorX: res.resizeAnchorX,
+        resizeAnchorY: res.resizeAnchorY,
         style: {
           ...activeStyle,
           strokeColor: activeStamp.borderColor || activeStamp.color || activeStyle.strokeColor,
@@ -3294,6 +4340,22 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     .filter(Boolean)
     .join(' ');
 
+  const hlSelectionBg = useMemo(() => {
+    const raw = activeStyle.fillColor?.trim();
+    if (!raw || raw === 'transparent' || raw.toUpperCase() === '#FFF300') {
+      return 'rgba(255, 243, 0, 0.55)';
+    }
+    const hexMatch = /^#([0-9a-fA-F]{6})$/.exec(raw);
+    if (hexMatch) {
+      const hex = hexMatch[1];
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      return `rgba(${r}, ${g}, ${b}, 0.55)`;
+    }
+    return raw;
+  }, [activeStyle.fillColor]);
+
   return (
     <div
       ref={containerRef}
@@ -3306,12 +4368,18 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       }}
       onPointerDown={handleCanvasPointerDown}
       onPointerMove={(e) => {
-        const pt = clientToPt(e.clientX, e.clientY);
-        setCursorPt(pt);
+        if (activeTool === 'typewriter' || activeTool === 'stamp' || activeTool === 'signature') {
+          const pt = clientToPt(e.clientX, e.clientY);
+          setCursorPt(pt);
+        }
       }}
       onPointerLeave={() => {
-        setCursorPt(null);
-        setHoveredAnnotId(null);
+        if (cursorPt !== null) {
+          setCursorPt(null);
+        }
+        if (hoveredAnnotId !== null) {
+          setHoveredAnnotId(null);
+        }
       }}
       onKeyDown={(e) => {
         if (
@@ -3334,6 +4402,23 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         ref={canvasRef}
         className="block w-full h-full pointer-events-none"
         style={{ width: `${widthPx}px`, height: `${heightPx}px` }}
+      />
+
+      {/* 1b. High-DPI Viewport Tile Overlay Canvas (active only when zoomed past 4800px cap) */}
+      <canvas
+        ref={tileCanvasRef}
+        className="absolute pointer-events-none block"
+        style={
+          tileRectPctRef.current
+            ? {
+                display: 'block',
+                left: `${tileRectPctRef.current.leftPct}%`,
+                top: `${tileRectPctRef.current.topPct}%`,
+                width: `${tileRectPctRef.current.widthPct}%`,
+                height: `${tileRectPctRef.current.heightPct}%`,
+              }
+            : { display: 'none' }
+        }
       />
 
       {/* 2. Search Match & Post-OCR Heads-Up Overlays */}
@@ -3372,99 +4457,27 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         />
       ))}
 
-      {/* 3. Selectable Native + OCR Text Layer */}
-      <div
-        ref={textLayerRef}
+      {/* 3. Selectable Native + OCR Text Layer (Memoized, 1x GPU-transformed) */}
+      <MemoizedPdfTextLayer
+        textLayerRef={textLayerRef}
         className={textLayerClassNames}
-        style={
-          {
-            zIndex: BASE_TIER_Z.CANVAS.TEXT_LAYER,
-            '--hl-selection-bg': activeStyle.fillColor || 'rgba(255, 237, 0, 0.55)',
-          } as React.CSSProperties
-        }
-        onMouseUp={handleTextLayerMouseUp}
-        onCopy={handleTextLayerCopy}
-      >
-        {visibleNativeSpans.map((sp) =>
-          sp.isSeparator || sp.isLineBreak ? (
-            <span
-              key={sp.key}
-              aria-hidden={sp.isLineBreak ? 'true' : undefined}
-              data-text-separator={sp.isLineBreak ? 'newline' : 'space'}
-              style={{
-                left: `${sp.leftPct}%`,
-                top: `${sp.topPct}%`,
-                fontSize: '1px',
-                whiteSpace: 'pre',
-                opacity: 0,
-                pointerEvents: 'none',
-              }}
-            >
-              {sp.str}
-            </span>
-          ) : (
-            <span
-              key={sp.key}
-              data-text-span="native"
-              data-page-number={pageNumber}
-              data-line-idx={sp.lineIdx}
-              style={{
-                left: `${sp.leftPct}%`,
-                top: `${sp.topPct}%`,
-                fontSize: `${sp.fontSizePt * scale}px`,
-                fontFamily: 'sans-serif',
-                transform: `scaleX(${sp.scaleX})${sp.angleDeg ? ` rotate(${sp.angleDeg}deg)` : ''}`,
-              }}
-            >
-              {sp.str}
-            </span>
-          )
-        )}
-        {ocrTextSpans.map((sp) =>
-          sp.isSeparator || sp.isLineBreak ? (
-            <span
-              key={sp.key}
-              aria-hidden={sp.isLineBreak ? 'true' : undefined}
-              data-ocr-separator={sp.isLineBreak ? 'newline' : 'space'}
-              style={{
-                left: `${sp.leftPct}%`,
-                top: `${sp.topPct}%`,
-                fontSize: '1px',
-                whiteSpace: 'pre',
-                opacity: 0,
-                pointerEvents: 'none',
-              }}
-            >
-              {sp.str}
-            </span>
-          ) : (
-            <span
-              key={sp.key}
-              data-text-span="ocr"
-              data-page-number={pageNumber}
-              data-line-idx={sp.lineIdx}
-              data-join-next={sp.joinNextCleanly ? 'clean' : undefined}
-              style={{
-                left: `${sp.leftPct}%`,
-                top: `${sp.topPct}%`,
-                fontSize: `${sp.fontSizePt * scale}px`,
-                fontFamily: 'sans-serif',
-                transform: `scaleX(${sp.scaleX})${sp.angleDeg ? ` rotate(${sp.angleDeg}deg)` : ''}`,
-              }}
-            >
-              {sp.str}
-            </span>
-          )
-        )}
-      </div>
+        hlSelectionBg={hlSelectionBg}
+        visibleNativeSpans={visibleNativeSpans}
+        ocrTextSpans={ocrTextSpans}
+        pageNumber={pageNumber}
+        baseWidth={baseSize.width}
+        baseHeight={baseSize.height}
+        scale={scale}
+        onMouseUp={stableTextLayerMouseUp}
+        onCopy={stableTextLayerCopy}
+      />
 
-      {/* 4. Vector Annotations SVG Layer (preserves annotations[] / reorderAnnotations order) */}
+      {/* 3b. Shared Hidden SVG Defs for Hover Glow Filter */}
       <svg
-        width={widthPx}
-        height={heightPx}
-        viewBox={`0 0 ${widthPx} ${heightPx}`}
-        className="absolute inset-0 pointer-events-none overflow-visible"
-        style={{ zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS }}
+        width={0}
+        height={0}
+        className="absolute pointer-events-none overflow-hidden"
+        aria-hidden="true"
       >
         {hoveredSvgGlow && (
           <defs>
@@ -3483,35 +4496,189 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             </filter>
           </defs>
         )}
-        {pageAnnotations.map((annot) => {
-          const isHovered = hoveredAnnotId === annot.id && !shouldBypassAnnotationHit(annot);
-          const x = annot.x * widthPx;
-          const y = annot.y * heightPx;
-          const w = annot.width * widthPx;
-          const h = annot.height * heightPx;
-          const opacity = annot.style.opacity ?? 1;
-          const borderOp = (annot.style.borderOpacity ?? 1) * opacity;
-          const stroke = annot.style.strokeColor && annot.style.strokeColor !== 'transparent'
+      </svg>
+
+      {/* 4. Unified Placed Annotations Layer (exact pageAnnotations[] z-order across all vector, highlight, callout & HTML types) */}
+      {pageAnnotations.map((annot) => {
+        const isSelected = selectedSet.has(annot.id);
+        const isEditing = editingAnnotId === annot.id;
+        const bypassHit = shouldBypassAnnotationHit(annot) && !isEditing;
+        const isHovered = hoveredAnnotId === annot.id && !shouldBypassAnnotationHit(annot);
+        const isHoveredBody = !bypassHit && hoveredAnnotId === annot.id;
+        const isHighlightedSelection = isSelected;
+
+        const x = annot.x * widthPx;
+        const y = annot.y * heightPx;
+        const wRaw = annot.width * widthPx;
+        const hRaw = annot.height * heightPx;
+        const w = Math.max(12, wRaw);
+        const h = Math.max(12, hRaw);
+
+        const opacity = annot.style.opacity ?? 1;
+        const borderOp = (annot.style.borderOpacity ?? 1) * opacity;
+        const stroke =
+          annot.style.strokeColor && annot.style.strokeColor !== 'transparent'
             ? annot.style.strokeColor
             : 'none';
-          const fill = annot.style.fillColor && annot.style.fillColor !== 'transparent'
+        const fill =
+          annot.style.fillColor && annot.style.fillColor !== 'transparent'
             ? annot.style.fillColor
             : 'none';
-          const sw = (annot.style.strokeWidth ?? 2) * scale;
-          const dashArr = getStrokeDashArray(annot.style.lineStyle, sw);
-          const glow = isHovered ? getAnnotationHoverGlowMetrics(annot, scale, 'svg') : null;
-          const glowStrokes = glow ? getSvgHoverGlowStrokeProps(glow) : null;
-          const glowFilterUrl = `url(#${hoverGlowFilterId})`;
+        const sw = (annot.style.strokeWidth ?? 2) * scale;
+        const dashArr = getStrokeDashArray(annot.style.lineStyle, sw);
 
-          if (annot.type === 'highlight' || annot.type === 'area-highlight') {
-            const hlFill = fill === 'none' ? '#FFED00' : fill;
-            const hlOp = Math.min(0.45, (annot.style.fillOpacity ?? 0.85) * opacity);
-            if (annot.rects && annot.rects.length > 0) {
-              return (
-                <g key={annot.id}>
-                  {glowStrokes && (
-                    <g filter={glowFilterUrl}>
-                      {annot.rects.map((r, idx) => (
+        const glow = isHovered ? getAnnotationHoverGlowMetrics(annot, scale, 'svg') : null;
+        const glowStrokes = glow ? getSvgHoverGlowStrokeProps(glow) : null;
+        const glowFilterUrl = `url(#${hoverGlowFilterId})`;
+
+        const isLineLike =
+          annot.type === 'line' || annot.type === 'arrow' || annot.type === 'distance';
+        const isSvgGlowHandled =
+          isLineLike ||
+          annot.type === 'rect' ||
+          annot.type === 'oval' ||
+          annot.type === 'cloud' ||
+          annot.type === 'highlight' ||
+          annot.type === 'area-highlight' ||
+          annot.type === 'checkmark' ||
+          annot.type === 'ink';
+        const hideWrapperOutline = isLineLike || isEditing;
+
+        const hasBorder =
+          Boolean(annot.style.strokeColor && annot.style.strokeColor !== 'transparent') &&
+          (annot.style.borderOpacity ?? 1) > 0 &&
+          (annot.style.strokeWidth ?? 0) > 0;
+        const hasFill =
+          Boolean(annot.style.fillColor && annot.style.fillColor !== 'transparent') &&
+          (annot.style.fillOpacity ?? 1) > 0;
+
+        const htmlHoverGlow =
+          isHoveredBody && !isSvgGlowHandled
+            ? getAnnotationHoverGlowMetrics(annot, scale, 'html').cssBoxShadow
+            : undefined;
+        const boxSelShadow = isHighlightedSelection
+          ? '0 0 0 3px rgba(37, 99, 235, 0.14)'
+          : undefined;
+        const boxShadowStyle = htmlHoverGlow ?? boxSelShadow;
+
+        const boxOutlineStyle = hideWrapperOutline
+          ? undefined
+          : isHighlightedSelection
+          ? '1.5px dashed #2563EB'
+          : undefined;
+        const boxOutlineOffset =
+          !hideWrapperOutline && isHighlightedSelection ? '2px' : undefined;
+
+        const toRgba = (hex: string | undefined, a: number): string | undefined => {
+          if (!hex || hex === 'transparent') return undefined;
+          const clean = hex.replace('#', '');
+          const full =
+            clean.length === 3
+              ? clean
+                  .split('')
+                  .map((c) => c + c)
+                  .join('')
+              : clean;
+          const num = parseInt(full, 16);
+          if (Number.isNaN(num)) return hex;
+          return `rgba(${(num >> 16) & 255}, ${(num >> 8) & 255}, ${num & 255}, ${Math.max(
+            0,
+            Math.min(1, a)
+          )})`;
+        };
+
+        // --- Highlight & Area Highlight ---
+        if (annot.type === 'highlight' || annot.type === 'area-highlight') {
+          const hlFill = fill === 'none' ? '#FFF300' : fill;
+          const bgOpacity = Math.max(0, Math.min(1, (annot.style.fillOpacity ?? 1) * opacity));
+          const textOverlayOpacity = Math.max(
+            0,
+            Math.min(1, (annot.style.highlightTextOpacity ?? 0) * opacity)
+          );
+          const hasRects = Boolean(annot.rects && annot.rects.length > 0);
+          return (
+            <React.Fragment key={annot.id}>
+              {bgOpacity > 0.001 && (
+                <svg
+                  width={widthPx}
+                  height={heightPx}
+                  viewBox={`0 0 ${widthPx} ${heightPx}`}
+                  className="absolute inset-0 pointer-events-none overflow-visible"
+                  style={{
+                    zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                    mixBlendMode: 'multiply',
+                  }}
+                >
+                  {hasRects ? (
+                    <g opacity={bgOpacity}>
+                      {annot.rects!.map((r, idx) => (
+                        <rect
+                          key={idx}
+                          x={r.x * widthPx}
+                          y={r.y * heightPx}
+                          width={Math.max(2, r.width * widthPx)}
+                          height={Math.max(2, r.height * heightPx)}
+                          fill={hlFill}
+                        />
+                      ))}
+                    </g>
+                  ) : (
+                    <rect
+                      x={x}
+                      y={y}
+                      width={Math.max(2, wRaw)}
+                      height={Math.max(2, hRaw)}
+                      fill={hlFill}
+                      opacity={bgOpacity}
+                    />
+                  )}
+                </svg>
+              )}
+              {textOverlayOpacity > 0.001 && (
+                <svg
+                  width={widthPx}
+                  height={heightPx}
+                  viewBox={`0 0 ${widthPx} ${heightPx}`}
+                  className="absolute inset-0 pointer-events-none overflow-visible"
+                  style={{ zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS }}
+                >
+                  {hasRects ? (
+                    <g opacity={textOverlayOpacity} style={{ mixBlendMode: 'normal' }}>
+                      {annot.rects!.map((r, idx) => (
+                        <rect
+                          key={idx}
+                          x={r.x * widthPx}
+                          y={r.y * heightPx}
+                          width={Math.max(2, r.width * widthPx)}
+                          height={Math.max(2, r.height * heightPx)}
+                          fill={hlFill}
+                        />
+                      ))}
+                    </g>
+                  ) : (
+                    <rect
+                      x={x}
+                      y={y}
+                      width={Math.max(2, wRaw)}
+                      height={Math.max(2, hRaw)}
+                      fill={hlFill}
+                      opacity={textOverlayOpacity}
+                      style={{ mixBlendMode: 'normal' }}
+                    />
+                  )}
+                </svg>
+              )}
+              {glowStrokes && (
+                <svg
+                  width={widthPx}
+                  height={heightPx}
+                  viewBox={`0 0 ${widthPx} ${heightPx}`}
+                  className="absolute inset-0 pointer-events-none overflow-visible"
+                  style={{ zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS }}
+                >
+                  <g filter={glowFilterUrl}>
+                    {hasRects ? (
+                      annot.rects!.map((r, idx) => (
                         <React.Fragment key={`hl-glow-${idx}`}>
                           <rect
                             x={r.x * widthPx}
@@ -3530,227 +4697,143 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                             {...glowStrokes.inner}
                           />
                         </React.Fragment>
-                      ))}
-                    </g>
-                  )}
-                  {annot.rects.map((r, idx) => (
-                    <rect
-                      key={idx}
-                      x={r.x * widthPx}
-                      y={r.y * heightPx}
-                      width={Math.max(2, r.width * widthPx)}
-                      height={Math.max(2, r.height * heightPx)}
-                      fill={hlFill}
-                      opacity={hlOp}
-                    />
-                  ))}
-                </g>
-              );
-            }
-            return (
-              <g key={annot.id}>
-                {glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    <rect
-                      x={x}
-                      y={y}
-                      width={Math.max(2, w)}
-                      height={Math.max(2, h)}
-                      strokeLinejoin="round"
-                      {...glowStrokes.outer}
-                    />
-                    <rect
-                      x={x}
-                      y={y}
-                      width={Math.max(2, w)}
-                      height={Math.max(2, h)}
-                      strokeLinejoin="round"
-                      {...glowStrokes.inner}
-                    />
+                      ))
+                    ) : (
+                      <>
+                        <rect
+                          x={x}
+                          y={y}
+                          width={Math.max(2, wRaw)}
+                          height={Math.max(2, hRaw)}
+                          strokeLinejoin="round"
+                          {...glowStrokes.outer}
+                        />
+                        <rect
+                          x={x}
+                          y={y}
+                          width={Math.max(2, wRaw)}
+                          height={Math.max(2, hRaw)}
+                          strokeLinejoin="round"
+                          {...glowStrokes.inner}
+                        />
+                      </>
+                    )}
                   </g>
-                )}
-                <rect
-                  x={x}
-                  y={y}
-                  width={Math.max(2, w)}
-                  height={Math.max(2, h)}
-                  fill={hlFill}
-                  opacity={hlOp}
-                />
-              </g>
-            );
-          }
+                </svg>
+              )}
+              <div
+                className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
+                style={{
+                  boxSizing: 'border-box',
+                  left: `${x}px`,
+                  top: `${y}px`,
+                  width: `${w}px`,
+                  height: `${h}px`,
+                  zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                  boxShadow: boxShadowStyle,
+                  outline: boxOutlineStyle,
+                  outlineOffset: boxOutlineOffset,
+                  cursor: bypassHit ? undefined : 'move',
+                }}
+                onPointerEnter={() => {
+                  if (!bypassHit) setHoveredAnnotId(annot.id);
+                }}
+                onPointerLeave={() =>
+                  setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
+                }
+                onPointerDown={(e) => startMoveAnnotation(e, annot)}
+                onContextMenu={(e) => {
+                  if (bypassHit) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSelectAnnotations([annot.id]);
+                  onAnnotationContextMenu(e, annot);
+                }}
+              />
+            </React.Fragment>
+          );
+        }
 
-          if (annot.type === 'rect') {
-            const fillOp = (annot.style.fillOpacity ?? 1) * opacity;
-            const hasVisibleStroke = borderOp > 0 && sw > 0 && stroke !== 'none';
-            return (
-              <g key={annot.id}>
-                {glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    <rect
-                      x={x}
-                      y={y}
-                      width={Math.max(2, w)}
-                      height={Math.max(2, h)}
-                      strokeLinejoin="round"
-                      {...glowStrokes.outer}
-                    />
-                    <rect
-                      x={x}
-                      y={y}
-                      width={Math.max(2, w)}
-                      height={Math.max(2, h)}
-                      strokeLinejoin="round"
-                      {...glowStrokes.inner}
-                    />
-                  </g>
-                )}
-                <rect
-                  x={x}
-                  y={y}
-                  width={Math.max(2, w)}
-                  height={Math.max(2, h)}
-                  stroke={hasVisibleStroke ? stroke : 'none'}
-                  strokeWidth={sw}
-                  strokeDasharray={dashArr}
-                  strokeOpacity={borderOp}
-                  fill={fill}
-                  fillOpacity={fill !== 'none' ? fillOp : 0}
-                />
-              </g>
-            );
-          }
+        // --- Line, Arrow & Measure (Distance) ---
+        if (isLineLike) {
+          const x1 = annot.x * widthPx;
+          const y1 = annot.y * heightPx;
+          const x2 = (annot.x2 ?? annot.x + annot.width) * widthPx;
+          const y2 = (annot.y2 ?? annot.y + annot.height) * heightPx;
+          const startCap = getEffectiveAnnotStartCap(annot);
+          const endCap = getEffectiveAnnotEndCap(annot);
+          const startAlign = annot.style.lineStartCapAlign;
+          const endAlign = annot.style.lineEndCapAlign;
+          const strokeColor = stroke === 'none' ? '#2563EB' : stroke;
+          const linearSwPt = annot.style.strokeWidth ?? 2;
+          const clipped = computeClippedLineEndpoints(
+            x1,
+            y1,
+            x2,
+            y2,
+            startCap,
+            startAlign,
+            endCap,
+            endAlign,
+            linearSwPt,
+            scale
+          );
+          const angle = Math.atan2(y2 - y1, x2 - x1);
+          const len = Math.max(8, Math.hypot(x2 - x1, y2 - y1));
+          const angleDeg = (angle * 180) / Math.PI;
+          const lineEffSwPx = Math.max(0, linearSwPt * scale);
+          const hitHalfH = Math.max(8, lineEffSwPx / 2 + 5);
 
-          if (annot.type === 'oval') {
-            const fillOp = (annot.style.fillOpacity ?? 0.35) * opacity;
-            const hasVisibleStroke = borderOp > 0 && sw > 0 && stroke !== 'none';
-            return (
-              <g key={annot.id}>
-                {glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    <ellipse
-                      cx={x + w / 2}
-                      cy={y + h / 2}
-                      rx={Math.max(1, w / 2)}
-                      ry={Math.max(1, h / 2)}
-                      {...glowStrokes.outer}
-                    />
-                    <ellipse
-                      cx={x + w / 2}
-                      cy={y + h / 2}
-                      rx={Math.max(1, w / 2)}
-                      ry={Math.max(1, h / 2)}
-                      {...glowStrokes.inner}
-                    />
-                  </g>
-                )}
-                <ellipse
-                  cx={x + w / 2}
-                  cy={y + h / 2}
-                  rx={Math.max(1, w / 2)}
-                  ry={Math.max(1, h / 2)}
-                  stroke={hasVisibleStroke ? stroke : 'none'}
-                  strokeWidth={sw}
-                  strokeDasharray={dashArr}
-                  strokeOpacity={borderOp}
-                  fill={fill}
-                  fillOpacity={fill !== 'none' ? fillOp : 0}
-                />
-              </g>
+          let distanceBadgeLayout:
+            | {
+                midX: number;
+                midY: number;
+                rotDeg: number;
+                boxW: number;
+                boxH: number;
+                labelFs: number;
+                label: string;
+              }
+            | null = null;
+          if (annot.type === 'distance') {
+            const mCfg = annot.measureSettings || measureSettings;
+            const label = computeScaledDistanceLabel(
+              annot.x * baseSize.width,
+              annot.y * baseSize.height,
+              (annot.x2 ?? annot.x + annot.width) * baseSize.width,
+              (annot.y2 ?? annot.y + annot.height) * baseSize.height,
+              annot.distanceScale || distanceScale,
+              annot.distanceUnit,
+              mCfg
             );
-          }
-
-          if (annot.type === 'cloud') {
-            const fillOp = (annot.style.fillOpacity ?? 0.35) * opacity;
-            const hasVisibleStroke = borderOp > 0 && sw > 0 && stroke !== 'none';
-            const cloudD = buildCloudPath(x, y, w, h);
-            return (
-              <g key={annot.id}>
-                {glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    <path d={cloudD} strokeLinejoin="round" {...glowStrokes.outer} />
-                    <path d={cloudD} strokeLinejoin="round" {...glowStrokes.inner} />
-                  </g>
-                )}
-                <path
-                  d={cloudD}
-                  stroke={hasVisibleStroke ? stroke : 'none'}
-                  strokeWidth={sw}
-                  strokeDasharray={dashArr}
-                  strokeOpacity={borderOp}
-                  fill={fill}
-                  fillOpacity={fill !== 'none' ? fillOp : 0}
-                />
-              </g>
-            );
-          }
-
-          if (annot.type === 'line' || annot.type === 'arrow' || annot.type === 'distance') {
-            const x1 = annot.x * widthPx;
-            const y1 = annot.y * heightPx;
-            const x2 = (annot.x2 ?? annot.x + annot.width) * widthPx;
-            const y2 = (annot.y2 ?? annot.y + annot.height) * heightPx;
-            const startCap = getEffectiveAnnotStartCap(annot);
-            const endCap = getEffectiveAnnotEndCap(annot);
-            const startAlign = annot.style.lineStartCapAlign;
-            const endAlign = annot.style.lineEndCapAlign;
-            const strokeColor = stroke === 'none' ? '#2563EB' : stroke;
-            const linearSwPt = annot.style.strokeWidth ?? 2;
-            const clipped = computeClippedLineEndpoints(
+            const midX = (x1 + x2) / 2;
+            const midY = (y1 + y2) / 2;
+            const rotDeg = computeMeasureTextAngleDeg(
               x1,
               y1,
               x2,
               y2,
-              startCap,
-              startAlign,
-              endCap,
-              endAlign,
-              linearSwPt,
-              scale
+              mCfg.textRotationMode,
+              annot.lockedTextAngleDeg
             );
-            const angle = Math.atan2(y2 - y1, x2 - x1);
+            const labelFs = Math.max(
+              8,
+              (mCfg.fontSize || 12) * (mCfg.scaleWithZoom ? scale : 1)
+            );
+            const boxW = Math.max(labelFs * 3, label.length * labelFs * 0.64 + 10);
+            const boxH = labelFs * 1.45;
+            distanceBadgeLayout = { midX, midY, rotDeg, boxW, boxH, labelFs, label };
+          }
 
-            let distanceBadgeLayout:
-              | {
-                  midX: number;
-                  midY: number;
-                  rotDeg: number;
-                  boxW: number;
-                  boxH: number;
-                  labelFs: number;
-                  label: string;
-                }
-              | null = null;
-            if (annot.type === 'distance') {
-              const mCfg = annot.measureSettings || measureSettings;
-              const label = computeScaledDistanceLabel(
-                annot.x * baseSize.width,
-                annot.y * baseSize.height,
-                (annot.x2 ?? annot.x + annot.width) * baseSize.width,
-                (annot.y2 ?? annot.y + annot.height) * baseSize.height,
-                annot.distanceScale || distanceScale,
-                annot.distanceUnit,
-                mCfg
-              );
-              const midX = (x1 + x2) / 2;
-              const midY = (y1 + y2) / 2;
-              const rotDeg = computeMeasureTextAngleDeg(
-                x1,
-                y1,
-                x2,
-                y2,
-                mCfg.textRotationMode,
-                annot.lockedTextAngleDeg
-              );
-              const labelFs = Math.max(8, (mCfg.fontSize || 12) * (mCfg.scaleWithZoom ? scale : 1));
-              const boxW = Math.max(labelFs * 3, label.length * labelFs * 0.64 + 10);
-              const boxH = labelFs * 1.45;
-              distanceBadgeLayout = { midX, midY, rotDeg, boxW, boxH, labelFs, label };
-            }
-
-            return (
-              <g key={annot.id}>
+          return (
+            <React.Fragment key={annot.id}>
+              <svg
+                width={widthPx}
+                height={heightPx}
+                viewBox={`0 0 ${widthPx} ${heightPx}`}
+                className="absolute inset-0 pointer-events-none overflow-visible"
+                style={{ zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS }}
+              >
                 {glow && glowStrokes && (
                   <g filter={glowFilterUrl}>
                     <line
@@ -3910,33 +4993,347 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                     </text>
                   </g>
                 )}
-              </g>
-            );
-          }
+              </svg>
+              <div
+                className={`absolute ${
+                  bypassHit ? 'pointer-events-none' : 'pointer-events-auto cursor-move'
+                }`}
+                style={{
+                  left: `${x1}px`,
+                  top: `${y1 - hitHalfH}px`,
+                  width: `${len}px`,
+                  height: `${hitHalfH * 2}px`,
+                  transformOrigin: `0 ${hitHalfH}px`,
+                  transform: `rotate(${angleDeg}deg)`,
+                  zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                }}
+                onPointerEnter={() => {
+                  if (!bypassHit) setHoveredAnnotId(annot.id);
+                }}
+                onPointerLeave={() =>
+                  setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
+                }
+                onPointerDown={(e) => startMoveAnnotation(e, annot)}
+                onContextMenu={(e) => {
+                  if (bypassHit) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSelectAnnotations([annot.id]);
+                  onAnnotationContextMenu(e, annot);
+                }}
+              />
+              {distanceBadgeLayout && (
+                <div
+                  className={`absolute ${
+                    bypassHit ? 'pointer-events-none' : 'pointer-events-auto cursor-move'
+                  }`}
+                  style={{
+                    left: `${distanceBadgeLayout.midX - distanceBadgeLayout.boxW / 2}px`,
+                    top: `${distanceBadgeLayout.midY - distanceBadgeLayout.boxH / 2}px`,
+                    width: `${distanceBadgeLayout.boxW}px`,
+                    height: `${distanceBadgeLayout.boxH}px`,
+                    transform: `rotate(${distanceBadgeLayout.rotDeg}deg)`,
+                    zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                  }}
+                  onPointerEnter={() => {
+                    if (!bypassHit) setHoveredAnnotId(annot.id);
+                  }}
+                  onPointerLeave={() =>
+                    setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
+                  }
+                  onPointerDown={(e) => startMoveAnnotation(e, annot)}
+                  onContextMenu={(e) => {
+                    if (bypassHit) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onSelectAnnotations([annot.id]);
+                    onAnnotationContextMenu(e, annot);
+                  }}
+                />
+              )}
+            </React.Fragment>
+          );
+        }
 
-          if (annot.type === 'callout' && annot.pointerX !== undefined && annot.pointerY !== undefined) {
-            const px = annot.pointerX * widthPx;
-            const py = annot.pointerY * heightPx;
-            const boxMidX = x + w / 2;
-            const boxMidY = y + h / 2;
-            const anchorX = px < boxMidX ? x : x + w;
-            const anchorY = boxMidY;
-            const kneeX = anchorX + (px < boxMidX ? -14 * scale : 14 * scale);
-            const leaderColor = stroke === 'none' ? '#DC2626' : stroke;
-            const calloutSwPt = annot.style.strokeWidth ?? 1.5;
-            const angle = Math.atan2(py - anchorY, px - kneeX);
-            return (
-              <g key={annot.id}>
-                {glow && glowStrokes && (
+        // --- Vector Shapes (Rect, Oval, Cloud, Checkmark, Ink) ---
+        if (
+          annot.type === 'rect' ||
+          annot.type === 'oval' ||
+          annot.type === 'cloud' ||
+          annot.type === 'checkmark' ||
+          annot.type === 'ink'
+        ) {
+          let shapeSvgBody: React.ReactNode = null;
+          if (annot.type === 'rect') {
+            const fillOp = (annot.style.fillOpacity ?? 1) * opacity;
+            const hasVisibleStroke = borderOp > 0 && sw > 0 && stroke !== 'none';
+            shapeSvgBody = (
+              <>
+                {glowStrokes && (
+                  <g filter={glowFilterUrl}>
+                    <rect
+                      x={x}
+                      y={y}
+                      width={Math.max(2, wRaw)}
+                      height={Math.max(2, hRaw)}
+                      strokeLinejoin="round"
+                      {...glowStrokes.outer}
+                    />
+                    <rect
+                      x={x}
+                      y={y}
+                      width={Math.max(2, wRaw)}
+                      height={Math.max(2, hRaw)}
+                      strokeLinejoin="round"
+                      {...glowStrokes.inner}
+                    />
+                  </g>
+                )}
+                <rect
+                  x={x}
+                  y={y}
+                  width={Math.max(2, wRaw)}
+                  height={Math.max(2, hRaw)}
+                  stroke={hasVisibleStroke ? stroke : 'none'}
+                  strokeWidth={sw}
+                  strokeDasharray={dashArr}
+                  strokeOpacity={borderOp}
+                  fill={fill}
+                  fillOpacity={fill !== 'none' ? fillOp : 0}
+                />
+              </>
+            );
+          } else if (annot.type === 'oval') {
+            const fillOp = (annot.style.fillOpacity ?? 0.35) * opacity;
+            const hasVisibleStroke = borderOp > 0 && sw > 0 && stroke !== 'none';
+            shapeSvgBody = (
+              <>
+                {glowStrokes && (
+                  <g filter={glowFilterUrl}>
+                    <ellipse
+                      cx={x + wRaw / 2}
+                      cy={y + hRaw / 2}
+                      rx={Math.max(1, wRaw / 2)}
+                      ry={Math.max(1, hRaw / 2)}
+                      {...glowStrokes.outer}
+                    />
+                    <ellipse
+                      cx={x + wRaw / 2}
+                      cy={y + hRaw / 2}
+                      rx={Math.max(1, wRaw / 2)}
+                      ry={Math.max(1, hRaw / 2)}
+                      {...glowStrokes.inner}
+                    />
+                  </g>
+                )}
+                <ellipse
+                  cx={x + wRaw / 2}
+                  cy={y + hRaw / 2}
+                  rx={Math.max(1, wRaw / 2)}
+                  ry={Math.max(1, hRaw / 2)}
+                  stroke={hasVisibleStroke ? stroke : 'none'}
+                  strokeWidth={sw}
+                  strokeDasharray={dashArr}
+                  strokeOpacity={borderOp}
+                  fill={fill}
+                  fillOpacity={fill !== 'none' ? fillOp : 0}
+                />
+              </>
+            );
+          } else if (annot.type === 'cloud') {
+            const fillOp = (annot.style.fillOpacity ?? 0.35) * opacity;
+            const hasVisibleStroke = borderOp > 0 && sw > 0 && stroke !== 'none';
+            const cloudD = buildCloudPath(x, y, wRaw, hRaw);
+            shapeSvgBody = (
+              <>
+                {glowStrokes && (
+                  <g filter={glowFilterUrl}>
+                    <path d={cloudD} strokeLinejoin="round" {...glowStrokes.outer} />
+                    <path d={cloudD} strokeLinejoin="round" {...glowStrokes.inner} />
+                  </g>
+                )}
+                <path
+                  d={cloudD}
+                  stroke={hasVisibleStroke ? stroke : 'none'}
+                  strokeWidth={sw}
+                  strokeDasharray={dashArr}
+                  strokeOpacity={borderOp}
+                  fill={fill}
+                  fillOpacity={fill !== 'none' ? fillOp : 0}
+                />
+              </>
+            );
+          } else if (annot.type === 'checkmark') {
+            const cw = Math.max(12 * scale, wRaw);
+            const ch = Math.max(12 * scale, hRaw);
+            const strokeColor = stroke === 'none' ? '#16A34A' : stroke;
+            const effChkSw = Math.max(1.8 * scale, sw);
+            const pts = `${x + cw * 0.15},${y + ch * 0.55} ${x + cw * 0.42},${y + ch * 0.82} ${
+              x + cw * 0.88
+            },${y + ch * 0.2}`;
+            shapeSvgBody = (
+              <>
+                {glowStrokes && (
                   <g filter={glowFilterUrl}>
                     <polyline
-                      points={`${anchorX},${anchorY} ${kneeX},${anchorY} ${px},${py}`}
+                      points={pts}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       {...glowStrokes.outer}
                     />
                     <polyline
-                      points={`${anchorX},${anchorY} ${kneeX},${anchorY} ${px},${py}`}
+                      points={pts}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      {...glowStrokes.inner}
+                    />
+                  </g>
+                )}
+                <polyline
+                  points={pts}
+                  fill="none"
+                  stroke={strokeColor}
+                  strokeWidth={effChkSw}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  opacity={borderOp}
+                />
+              </>
+            );
+          } else if (annot.type === 'ink' && annot.inkPaths) {
+            const strokeColor = stroke === 'none' ? '#2563EB' : stroke;
+            shapeSvgBody = (
+              <>
+                {glowStrokes && (
+                  <g filter={glowFilterUrl}>
+                    {annot.inkPaths.map((path, idx) => (
+                      <React.Fragment key={`ink-glow-${idx}`}>
+                        <polyline
+                          points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          {...glowStrokes.outer}
+                        />
+                        <polyline
+                          points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          {...glowStrokes.inner}
+                        />
+                      </React.Fragment>
+                    ))}
+                  </g>
+                )}
+                {annot.inkPaths.map((path, idx) => (
+                  <polyline
+                    key={idx}
+                    points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
+                    fill="none"
+                    stroke={strokeColor}
+                    strokeWidth={sw}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    opacity={borderOp}
+                  />
+                ))}
+              </>
+            );
+          }
+
+          return (
+            <React.Fragment key={annot.id}>
+              {shapeSvgBody && (
+                <svg
+                  width={widthPx}
+                  height={heightPx}
+                  viewBox={`0 0 ${widthPx} ${heightPx}`}
+                  className="absolute inset-0 pointer-events-none overflow-visible"
+                  style={{ zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS }}
+                >
+                  {shapeSvgBody}
+                </svg>
+              )}
+              <div
+                className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
+                style={{
+                  boxSizing: 'border-box',
+                  left: `${x}px`,
+                  top: `${y}px`,
+                  width: `${w}px`,
+                  height: `${h}px`,
+                  zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                  boxShadow: boxShadowStyle,
+                  outline: boxOutlineStyle,
+                  outlineOffset: boxOutlineOffset,
+                  cursor: bypassHit ? undefined : 'move',
+                }}
+                onPointerEnter={() => {
+                  if (!bypassHit) setHoveredAnnotId(annot.id);
+                }}
+                onPointerLeave={() =>
+                  setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
+                }
+                onPointerDown={(e) => startMoveAnnotation(e, annot)}
+                onContextMenu={(e) => {
+                  if (bypassHit) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSelectAnnotations([annot.id]);
+                  onAnnotationContextMenu(e, annot);
+                }}
+              />
+            </React.Fragment>
+          );
+        }
+
+        // --- Textbox & Callout ---
+        if (annot.type === 'textbox' || annot.type === 'callout') {
+          const fillOp =
+            (annot.style.fillOpacity ?? (annot.type === 'callout' ? 0.95 : 1)) * opacity;
+          const geom = resolveRotatedBoxGeometry(annot, baseSize.width, baseSize.height);
+          const boxM = computeTextboxBoxMetrics(annot, geom.localWidthPt, geom.localHeightPt);
+          const localW = Math.max(TEXTBOX_MIN_SIZE_PT * scale, geom.localWidthPt * scale);
+          const localH = Math.max(TEXTBOX_MIN_SIZE_PT * scale, geom.localHeightPt * scale);
+          const localLeft = geom.centerXPt * scale - localW / 2;
+          const localTop = geom.centerYPt * scale - localH / 2;
+          const rotDeg = geom.rotationCwDeg;
+
+          let calloutLeaderSvg: React.ReactNode = null;
+          let calloutLeaderHits: React.ReactNode = null;
+          if (
+            annot.type === 'callout' &&
+            annot.pointerX !== undefined &&
+            annot.pointerY !== undefined
+          ) {
+            const px = annot.pointerX * widthPx;
+            const py = annot.pointerY * heightPx;
+            const svgBoxMidX = x + wRaw / 2;
+            const svgBoxMidY = y + hRaw / 2;
+            const svgAnchorX = px < svgBoxMidX ? x : x + wRaw;
+            const svgAnchorY = svgBoxMidY;
+            const svgKneeX = svgAnchorX + (px < svgBoxMidX ? -14 * scale : 14 * scale);
+            const leaderColor = stroke === 'none' ? '#DC2626' : stroke;
+            const calloutSwPt = annot.style.strokeWidth ?? 1.5;
+            const angle = Math.atan2(py - svgAnchorY, px - svgKneeX);
+
+            calloutLeaderSvg = (
+              <svg
+                width={widthPx}
+                height={heightPx}
+                viewBox={`0 0 ${widthPx} ${heightPx}`}
+                className="absolute inset-0 pointer-events-none overflow-visible"
+                style={{ zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS }}
+              >
+                {glow && glowStrokes && (
+                  <g filter={glowFilterUrl}>
+                    <polyline
+                      points={`${svgAnchorX},${svgAnchorY} ${svgKneeX},${svgAnchorY} ${px},${py}`}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      {...glowStrokes.outer}
+                    />
+                    <polyline
+                      points={`${svgAnchorX},${svgAnchorY} ${svgKneeX},${svgAnchorY} ${px},${py}`}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       {...glowStrokes.inner}
@@ -3970,7 +5367,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                   </g>
                 )}
                 <polyline
-                  points={`${anchorX},${anchorY} ${kneeX},${anchorY} ${px},${py}`}
+                  points={`${svgAnchorX},${svgAnchorY} ${svgKneeX},${svgAnchorY} ${px},${py}`}
                   fill="none"
                   stroke={leaderColor}
                   strokeWidth={sw}
@@ -3988,90 +5385,475 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                   scale,
                   borderOp
                 )}
-              </g>
+              </svg>
             );
-          }
 
-          if (annot.type === 'checkmark') {
-            const cw = Math.max(12 * scale, w);
-            const ch = Math.max(12 * scale, h);
-            const strokeColor = stroke === 'none' ? '#16A34A' : stroke;
-            const effChkSw = Math.max(1.8 * scale, sw);
-            const pts = `${x + cw * 0.15},${y + ch * 0.55} ${x + cw * 0.42},${y + ch * 0.82} ${x + cw * 0.88},${y + ch * 0.2}`;
-            return (
-              <g key={annot.id}>
-                {glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    <polyline
-                      points={pts}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      {...glowStrokes.outer}
-                    />
-                    <polyline
-                      points={pts}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      {...glowStrokes.inner}
-                    />
-                  </g>
-                )}
-                <polyline
-                  points={pts}
-                  fill="none"
-                  stroke={strokeColor}
-                  strokeWidth={effChkSw}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  opacity={borderOp}
+            const hitBoxMidX = x + w / 2;
+            const hitBoxMidY = y + h / 2;
+            const hitAnchorX = px < hitBoxMidX ? x : x + w;
+            const hitAnchorY = hitBoxMidY;
+            const hitKneeX = hitAnchorX + (px < hitBoxMidX ? -14 * scale : 14 * scale);
+            const segs = [
+              { x1: hitAnchorX, y1: hitAnchorY, x2: hitKneeX, y2: hitAnchorY },
+              { x1: hitKneeX, y1: hitAnchorY, x2: px, y2: py },
+            ];
+            const hitHalf = Math.max(7, (calloutSwPt * scale) / 2 + 4);
+            calloutLeaderHits = segs.map((seg, sIdx) => {
+              const segLen = Math.max(6, Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1));
+              const segDeg = (Math.atan2(seg.y2 - seg.y1, seg.x2 - seg.x1) * 180) / Math.PI;
+              return (
+                <div
+                  key={`${annot.id}-callout-hit-${sIdx}`}
+                  className={`absolute ${
+                    bypassHit ? 'pointer-events-none' : 'pointer-events-auto cursor-move'
+                  }`}
+                  style={{
+                    left: `${seg.x1}px`,
+                    top: `${seg.y1 - hitHalf}px`,
+                    width: `${segLen}px`,
+                    height: `${hitHalf * 2}px`,
+                    transformOrigin: `0 ${hitHalf}px`,
+                    transform: `rotate(${segDeg}deg)`,
+                    zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                  }}
+                  onPointerEnter={() => {
+                    if (!bypassHit) setHoveredAnnotId(annot.id);
+                  }}
+                  onPointerLeave={() =>
+                    setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
+                  }
+                  onPointerDown={(e) => startMoveAnnotation(e, annot)}
+                  onContextMenu={(e) => {
+                    if (bypassHit) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onSelectAnnotations([annot.id]);
+                    onAnnotationContextMenu(e, annot);
+                  }}
                 />
-              </g>
-            );
+              );
+            });
           }
 
-          if (annot.type === 'ink' && annot.inkPaths) {
-            const strokeColor = stroke === 'none' ? '#2563EB' : stroke;
-            return (
-              <g key={annot.id}>
-                {glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    {annot.inkPaths.map((path, idx) => (
-                      <React.Fragment key={`ink-glow-${idx}`}>
-                        <polyline
-                          points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          {...glowStrokes.outer}
-                        />
-                        <polyline
-                          points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          {...glowStrokes.inner}
-                        />
-                      </React.Fragment>
-                    ))}
-                  </g>
-                )}
-                {annot.inkPaths.map((path, idx) => (
-                  <polyline
-                    key={idx}
-                    points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
-                    fill="none"
-                    stroke={strokeColor}
-                    strokeWidth={sw}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    opacity={borderOp}
+          return (
+            <React.Fragment key={annot.id}>
+              {calloutLeaderSvg}
+              {calloutLeaderHits}
+              <div
+                data-rich-text-editing-annot={isEditing ? annot.id : undefined}
+                className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
+                style={{
+                  boxSizing: 'border-box',
+                  left: `${localLeft}px`,
+                  top: `${localTop}px`,
+                  width: `${localW}px`,
+                  height: `${localH}px`,
+                  zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                  boxShadow: boxShadowStyle,
+                  outline: boxOutlineStyle,
+                  outlineOffset: boxOutlineOffset,
+                  transform: rotDeg ? `rotate(${rotDeg}deg)` : undefined,
+                  transformOrigin: 'center center',
+                  border:
+                    boxM.borderPt > 0
+                      ? `${Math.max(1, boxM.borderPt * scale)}px ${
+                          annot.style.lineStyle === 'dashed'
+                            ? 'dashed'
+                            : annot.style.lineStyle === 'dotted'
+                            ? 'dotted'
+                            : 'solid'
+                        } ${toRgba(annot.style.strokeColor, borderOp) || annot.style.strokeColor}`
+                      : undefined,
+                  backgroundColor: hasFill ? toRgba(annot.style.fillColor, fillOp) : undefined,
+                  padding: `${boxM.innerPaddingPt * scale}px`,
+                  cursor: bypassHit ? undefined : isEditing ? 'text' : 'move',
+                }}
+                onPointerEnter={() => {
+                  if (!bypassHit) setHoveredAnnotId(annot.id);
+                }}
+                onPointerLeave={() =>
+                  setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
+                }
+                onPointerDown={(e) => startMoveAnnotation(e, annot)}
+                onDoubleClick={(e) => {
+                  if (bypassHit) return;
+                  e.stopPropagation();
+                  onSelectAnnotations([annot.id]);
+                  setEditingAnnotId(annot.id);
+                }}
+                onContextMenu={(e) => {
+                  if (bypassHit) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSelectAnnotations([annot.id]);
+                  onAnnotationContextMenu(e, annot);
+                }}
+              >
+                <RichTextInlineEditor
+                  annot={annot}
+                  scale={scale}
+                  fitScale={1}
+                  pageWidthPt={baseSize.width}
+                  pageHeightPt={baseSize.height}
+                  forceWrap={
+                    annot.type === 'textbox' && Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
+                  }
+                  isEditing={isEditing}
+                  focusNonce={
+                    focusTextareaRequest?.annotId === annot.id ? focusTextareaRequest.nonce : null
+                  }
+                  restoreFocusNonce={isEditing ? restoreRichTextFocusNonce : null}
+                  onCommit={(nextText, nextRuns) => {
+                    const textboxSquareMode = Boolean(toolSnapSettings.textbox?.circleSnapEnabled);
+                    const nextSquareWrap =
+                      annot.type === 'textbox'
+                        ? textboxSquareMode
+                          ? true
+                          : annot.style.autoGrowRight
+                          ? false
+                          : annot.squareWrap
+                        : annot.squareWrap;
+                    const candidate: PdfAnnotation = {
+                      ...annot,
+                      text: nextText,
+                      runs: nextRuns,
+                      ...(annot.type === 'textbox' ? { squareWrap: nextSquareWrap } : {}),
+                    };
+                    const growPatch = computeTextboxAutoGrowPatch(
+                      candidate,
+                      baseSize.width,
+                      baseSize.height,
+                      annot.type === 'textbox' && textboxSquareMode
+                    );
+                    if (textEditHistoryRecordedRef.current !== annot.id) {
+                      onBeginAnnotationEdit?.();
+                      textEditHistoryRecordedRef.current = annot.id;
+                    }
+                    onUpdateAnnotation(
+                      annot.id,
+                      {
+                        text: nextText,
+                        runs: nextRuns,
+                        ...(annot.type === 'textbox' ? { squareWrap: nextSquareWrap } : {}),
+                        ...(growPatch || {}),
+                      },
+                      { skipHistory: true }
+                    );
+                  }}
+                  onExit={() => {
+                    if (textEditHistoryRecordedRef.current === annot.id) {
+                      textEditHistoryRecordedRef.current = null;
+                    }
+                    setEditingAnnotId((cur) => (cur === annot.id ? null : cur));
+                  }}
+                  onManualEdit={() => onManualTextEdit(annot.id)}
+                  onSelectionChange={onRichTextSelectionChange}
+                  onShortcut={(kind, sel) => onRichTextShortcut(annot.id, kind, sel)}
+                  onSanitizationNotice={onSanitizationNotice}
+                />
+              </div>
+            </React.Fragment>
+          );
+        }
+
+        // --- Typewriter, Form Text Field, Signature & Stamp ---
+        const isTypewriter = annot.type === 'typewriter';
+        const symbolDef = annot.stampSymbolId ? getStampSymbolById(annot.stampSymbolId) : undefined;
+        const fillOp = (annot.style.fillOpacity ?? 0) * opacity;
+        const formFontSizePt =
+          annot.type === 'form-textfield'
+            ? computeFormFieldFontSizePt({
+                text: annot.text || '',
+                boxWidthPt: annot.width * baseSize.width,
+                boxHeightPt: annot.height * baseSize.height,
+                maxFontSizePt: annot.style.fontSize || 12,
+                shrinkToFit: Boolean(annot.formField?.shrinkToFit),
+                multiline: Boolean(annot.formField?.multiline),
+                lineHeight: annot.style.lineHeight ?? 1,
+              })
+            : annot.style.fontSize || 12;
+
+        const twLocal = isTypewriter
+          ? resolveTypewriterLocalSizePt(annot, baseSize.width, baseSize.height)
+          : null;
+        const typewriterFitScale =
+          isTypewriter && twLocal
+            ? computeTypewriterFitScale(annot, twLocal.localWidthPt, twLocal.localHeightPt)
+            : 1;
+        const useAutoLegacyTypewriterHeight =
+          isTypewriter && !annot.typewriterShrinkToFit && !isEditing;
+
+        const twRotDeg = twLocal ? twLocal.rotDeg : 0;
+        const twRawLocalW =
+          twLocal && (twRotDeg === 90 || twRotDeg === 270) ? hRaw : wRaw;
+        const twRawLocalH =
+          twLocal && (twRotDeg === 90 || twRotDeg === 270) ? wRaw : hRaw;
+        const twCx = (annot.x + annot.width / 2) * widthPx;
+        const twCy = (annot.y + annot.height / 2) * heightPx;
+        const divLeft = isTypewriter && twRotDeg !== 0 ? twCx - twRawLocalW / 2 : x;
+        const divTop = isTypewriter && twRotDeg !== 0 ? twCy - twRawLocalH / 2 : y;
+        const divWidth = isTypewriter && twRotDeg !== 0 ? Math.max(12, twRawLocalW) : w;
+        const divMinOrFixedH = isTypewriter && twRotDeg !== 0 ? Math.max(12, twRawLocalH) : h;
+        const divTransform = isTypewriter
+          ? twRotDeg
+            ? `rotate(${twRotDeg}deg)`
+            : undefined
+          : annot.rotation
+          ? `rotate(${annot.rotation}deg)`
+          : undefined;
+        const divTransformOrigin =
+          isTypewriter && twRotDeg !== 0
+            ? `${twRawLocalW / 2}px ${twRawLocalH / 2}px`
+            : undefined;
+
+        return (
+          <div
+            key={annot.id}
+            data-rich-text-editing-annot={isEditing ? annot.id : undefined}
+            className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
+            style={{
+              boxSizing: 'border-box',
+              left: `${divLeft}px`,
+              top: `${divTop}px`,
+              width: `${divWidth}px`,
+              height: useAutoLegacyTypewriterHeight ? 'auto' : `${divMinOrFixedH}px`,
+              minHeight: useAutoLegacyTypewriterHeight ? `${divMinOrFixedH}px` : undefined,
+              zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+              boxShadow: boxShadowStyle,
+              outline: boxOutlineStyle,
+              outlineOffset: boxOutlineOffset,
+              transform: divTransform,
+              transformOrigin: divTransformOrigin,
+              border:
+                isTypewriter && hasBorder
+                  ? `${Math.max(1, (annot.style.strokeWidth ?? 1.5) * scale)}px ${
+                      annot.style.lineStyle === 'dashed'
+                        ? 'dashed'
+                        : annot.style.lineStyle === 'dotted'
+                        ? 'dotted'
+                        : 'solid'
+                    } ${toRgba(annot.style.strokeColor, borderOp) || annot.style.strokeColor}`
+                  : annot.type === 'form-textfield'
+                  ? `1px solid ${
+                      annot.style.strokeColor && annot.style.strokeColor !== 'transparent'
+                        ? annot.style.strokeColor
+                        : '#94A3B8'
+                    }`
+                  : undefined,
+              backgroundColor:
+                isTypewriter && hasFill
+                  ? toRgba(annot.style.fillColor, fillOp)
+                  : annot.type === 'form-textfield'
+                  ? annot.style.fillColor && annot.style.fillColor !== 'transparent'
+                    ? toRgba(annot.style.fillColor, fillOp || 0.88)
+                    : 'rgba(239, 246, 255, 0.85)'
+                  : undefined,
+              padding: isTypewriter ? `0 ${2 * scale}px` : undefined,
+              cursor: bypassHit ? undefined : isEditing ? 'text' : 'move',
+            }}
+            onPointerEnter={() => {
+              if (!bypassHit) setHoveredAnnotId(annot.id);
+            }}
+            onPointerLeave={() =>
+              setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
+            }
+            onPointerDown={(e) => startMoveAnnotation(e, annot)}
+            onDoubleClick={(e) => {
+              if (bypassHit) return;
+              if (isTypewriter || annot.type === 'form-textfield') {
+                e.stopPropagation();
+                onSelectAnnotations([annot.id]);
+                setEditingAnnotId(annot.id);
+              }
+            }}
+            onContextMenu={(e) => {
+              if (bypassHit) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onSelectAnnotations([annot.id]);
+              onAnnotationContextMenu(e, annot);
+            }}
+          >
+            {isTypewriter && (
+              <RichTextInlineEditor
+                annot={annot}
+                scale={scale}
+                fitScale={typewriterFitScale}
+                isEditing={isEditing}
+                focusNonce={
+                  focusTextareaRequest?.annotId === annot.id ? focusTextareaRequest.nonce : null
+                }
+                restoreFocusNonce={isEditing ? restoreRichTextFocusNonce : null}
+                onCommit={(nextText, nextRuns) => {
+                  const candidate: PdfAnnotation = {
+                    ...annot,
+                    text: nextText,
+                    runs: nextRuns,
+                  };
+                  const growPatch = computeTypewriterTypingPatch(
+                    annot,
+                    candidate,
+                    baseSize.width,
+                    baseSize.height
+                  );
+                  if (textEditHistoryRecordedRef.current !== annot.id) {
+                    onBeginAnnotationEdit?.();
+                    textEditHistoryRecordedRef.current = annot.id;
+                  }
+                  onUpdateAnnotation(
+                    annot.id,
+                    {
+                      text: nextText,
+                      runs: nextRuns,
+                      ...(growPatch || {}),
+                    },
+                    { skipHistory: true }
+                  );
+                }}
+                onExit={() => {
+                  if (textEditHistoryRecordedRef.current === annot.id) {
+                    textEditHistoryRecordedRef.current = null;
+                  }
+                  setEditingAnnotId((cur) => (cur === annot.id ? null : cur));
+                }}
+                onManualEdit={() => onManualTextEdit(annot.id)}
+                onSelectionChange={onRichTextSelectionChange}
+                onShortcut={(kind, sel) => onRichTextShortcut(annot.id, kind, sel)}
+                onSanitizationNotice={onSanitizationNotice}
+              />
+            )}
+
+            {annot.type === 'form-textfield' && (
+              <input
+                type={annot.formField?.password ? 'password' : 'text'}
+                value={annot.text || ''}
+                readOnly={Boolean(annot.formField?.readOnly)}
+                maxLength={annot.formField?.maxLength}
+                placeholder={annot.fieldName || 'Text Field'}
+                onPointerDown={(e) => {
+                  if (isSelected) e.stopPropagation();
+                }}
+                onBlur={() => {
+                  if (textEditHistoryRecordedRef.current === annot.id) {
+                    textEditHistoryRecordedRef.current = null;
+                  }
+                }}
+                onChange={(e) => {
+                  const san = sanitizeTextForWinAnsiDetailed(e.target.value, {
+                    preserveTabs: false,
+                  });
+                  if (san.changed) {
+                    const toast = formatSanitizationToast(san);
+                    if (toast) onSanitizationNotice(toast);
+                  }
+                  if (textEditHistoryRecordedRef.current !== annot.id) {
+                    onBeginAnnotationEdit?.();
+                    textEditHistoryRecordedRef.current = annot.id;
+                  }
+                  onUpdateAnnotation(annot.id, { text: san.text }, { skipHistory: true });
+                }}
+                className="w-full h-full bg-transparent outline-none px-1.5"
+                style={{
+                  fontFamily: resolveCanvasFontFamily(annot.style.fontFamily),
+                  fontSize: `${formFontSizePt * scale}px`,
+                  color: annot.style.textColor || '#0F172A',
+                  textAlign: annot.style.textAlign || 'left',
+                }}
+              />
+            )}
+
+            {(annot.type === 'signature' || annot.type === 'image-stamp') && (
+              <div className="w-full h-full flex items-center justify-center overflow-hidden">
+                {symbolDef ? (
+                  <StampSymbolSvg
+                    symbol={symbolDef}
+                    color={annot.style.textColor || annot.style.strokeColor}
+                    opacity={annot.style.textOpacity ?? annot.style.opacity ?? 1}
                   />
-                ))}
-              </g>
-            );
-          }
+                ) : annot.imageDataUrl ? (
+                  <img
+                    src={annot.imageDataUrl}
+                    alt={annot.text || 'Stamp'}
+                    draggable={false}
+                    className="w-full h-full object-contain pointer-events-none"
+                    style={{ opacity: annot.style.opacity ?? 1 }}
+                  />
+                ) : (
+                  (() => {
+                    const masterOp = annot.style.opacity ?? 1;
+                    const borderRgba = stampColorToRgba(
+                      annot.style.strokeColor,
+                      (annot.style.borderOpacity ?? 1) * masterOp,
+                      '#DC2626'
+                    );
+                    const fillRgba = stampColorToRgba(
+                      annot.style.fillColor,
+                      (annot.style.fillOpacity ?? 1) * masterOp,
+                      'transparent'
+                    );
+                    const textRgba = stampColorToRgba(
+                      annot.style.textColor || annot.style.strokeColor || '#DC2626',
+                      (annot.style.textOpacity ?? 1) * masterOp,
+                      '#DC2626'
+                    );
+                    return (
+                      <div
+                        className="w-full h-full flex items-center justify-center font-bold uppercase tracking-wider px-1 text-center"
+                        style={{
+                          boxSizing: 'border-box',
+                          border: hasBorder
+                            ? `${Math.max(1, (annot.style.strokeWidth ?? 2) * scale)}px solid ${borderRgba}`
+                            : undefined,
+                          backgroundColor: hasFill ? fillRgba : undefined,
+                          color: textRgba,
+                          fontSize: `${(annot.style.fontSize || 12) * scale}px`,
+                        }}
+                      >
+                        {annot.text || 'STAMP'}
+                      </div>
+                    );
+                  })()
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
 
-          return null;
-        })}
-      </svg>
+      {/* 4b. Active Area-Highlight Draft Multiply Background Layer (direct child of isolated containerRef) */}
+      {drawDraft?.kind === 'box' &&
+        drawDraft.tool === 'area-highlight' &&
+        (() => {
+          const opacity = activeStyle.opacity ?? 1;
+          const fill =
+            activeStyle.fillColor && activeStyle.fillColor !== 'transparent'
+              ? activeStyle.fillColor
+              : 'none';
+          const hlFill = fill === 'none' ? '#FFF300' : fill;
+          const bgOpacity = Math.max(0, Math.min(1, (activeStyle.fillOpacity ?? 1) * opacity));
+          if (bgOpacity <= 0.001) return null;
+          return (
+            <svg
+              width={widthPx}
+              height={heightPx}
+              viewBox={`0 0 ${widthPx} ${heightPx}`}
+              className="absolute inset-0 pointer-events-none overflow-visible"
+              style={{
+                zIndex: BASE_TIER_Z.CANVAS.SNAP_AND_DRAFT,
+                mixBlendMode: 'multiply',
+              }}
+            >
+              <rect
+                x={drawDraft.xPt * scale}
+                y={drawDraft.yPt * scale}
+                width={Math.max(2, drawDraft.wPt * scale)}
+                height={Math.max(2, drawDraft.hPt * scale)}
+                fill={hlFill}
+                opacity={bgOpacity}
+              />
+            </svg>
+          );
+        })()}
 
       {/* 5. Active Drawing Draft, Live Snap Guides & Debug Highlight SVG Layer (above placed annotations & ghost previews) */}
       <svg
@@ -4102,18 +5884,40 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             const dashArr = getStrokeDashArray(activeStyle.lineStyle, sw);
 
             if (drawDraft.tool === 'area-highlight') {
-              const hlFill = fill === 'none' ? '#FFED00' : fill;
-              const hlOp = Math.min(0.45, (activeStyle.fillOpacity ?? 0.85) * opacity);
-              return (
-                <rect
-                  x={dx}
-                  y={dy}
-                  width={dw}
-                  height={dh}
-                  fill={hlFill}
-                  opacity={hlOp}
-                />
+              const hlFill = fill === 'none' ? '#FFF300' : fill;
+              const bgOpacity = Math.max(0, Math.min(1, (activeStyle.fillOpacity ?? 1) * opacity));
+              const textOverlayOpacity = Math.max(
+                0,
+                Math.min(1, (activeStyle.highlightTextOpacity ?? 0) * opacity)
               );
+              if (textOverlayOpacity > 0.001) {
+                return (
+                  <rect
+                    x={dx}
+                    y={dy}
+                    width={dw}
+                    height={dh}
+                    fill={hlFill}
+                    opacity={textOverlayOpacity}
+                    style={{ mixBlendMode: 'normal' }}
+                  />
+                );
+              }
+              if (bgOpacity <= 0.001) {
+                return (
+                  <rect
+                    x={dx}
+                    y={dy}
+                    width={dw}
+                    height={dh}
+                    fill="none"
+                    stroke="rgba(37, 99, 235, 0.45)"
+                    strokeWidth={1}
+                    strokeDasharray="4 3"
+                  />
+                );
+              }
+              return null;
             }
 
             if (drawDraft.tool === 'rect') {
@@ -4261,43 +6065,141 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             );
           })()}
 
-        {drawDraft?.kind === 'line' && (
-          <g>
-            <line
-              x1={drawDraft.x1Pt * scale}
-              y1={drawDraft.y1Pt * scale}
-              x2={drawDraft.x2Pt * scale}
-              y2={drawDraft.y2Pt * scale}
-              stroke={
-                activeStyle.strokeColor && activeStyle.strokeColor !== 'transparent'
-                  ? activeStyle.strokeColor
-                  : '#2563EB'
-              }
-              strokeWidth={Math.max(1.5, (activeStyle.strokeWidth ?? 2) * scale)}
-            />
-            {drawDraft.tool === 'distance' && (
-              <text
-                x={((drawDraft.x1Pt + drawDraft.x2Pt) / 2) * scale}
-                y={((drawDraft.y1Pt + drawDraft.y2Pt) / 2) * scale - 8}
-                textAnchor="middle"
-                fontSize={11}
-                fontFamily="JetBrains Mono, monospace"
-                fontWeight="bold"
-                fill="#2563EB"
-              >
-                {computeScaledDistanceLabel(
-                  drawDraft.x1Pt,
-                  drawDraft.y1Pt,
-                  drawDraft.x2Pt,
-                  drawDraft.y2Pt,
-                  distanceScale,
-                  undefined,
-                  measureSettings
-                )}
-              </text>
-            )}
-          </g>
-        )}
+        {drawDraft?.kind === 'line' &&
+          (() => {
+            const x1 = drawDraft.x1Pt * scale;
+            const y1 = drawDraft.y1Pt * scale;
+            const x2 = drawDraft.x2Pt * scale;
+            const y2 = drawDraft.y2Pt * scale;
+            const startCap: LineCapStyle =
+              activeStyle.lineStartCap ?? (drawDraft.tool === 'distance' ? 'half-stroke' : 'none');
+            const endCap: LineCapStyle =
+              activeStyle.lineEndCap ??
+              (drawDraft.tool === 'arrow'
+                ? 'closed-arrow'
+                : drawDraft.tool === 'distance'
+                ? 'half-stroke'
+                : 'none');
+            const startAlign = activeStyle.lineStartCapAlign;
+            const endAlign = activeStyle.lineEndCapAlign;
+            const strokeColor =
+              activeStyle.strokeColor && activeStyle.strokeColor !== 'transparent'
+                ? activeStyle.strokeColor
+                : '#2563EB';
+            const strokeWidthPt = activeStyle.strokeWidth ?? 2;
+            const sw = strokeWidthPt * scale;
+            const dashArr = getStrokeDashArray(activeStyle.lineStyle, sw);
+            const borderOp = (activeStyle.borderOpacity ?? 1) * (activeStyle.opacity ?? 1);
+            const clipped = computeClippedLineEndpoints(
+              x1,
+              y1,
+              x2,
+              y2,
+              startCap,
+              startAlign,
+              endCap,
+              endAlign,
+              strokeWidthPt,
+              scale
+            );
+            const draftLenPx = Math.hypot(x2 - x1, y2 - y1);
+            const angle = Math.atan2(y2 - y1, x2 - x1);
+
+            let draftDistanceBadge: React.ReactNode = null;
+            if (drawDraft.tool === 'distance') {
+              const label = computeScaledDistanceLabel(
+                drawDraft.x1Pt,
+                drawDraft.y1Pt,
+                drawDraft.x2Pt,
+                drawDraft.y2Pt,
+                distanceScale,
+                undefined,
+                measureSettings
+              );
+              const midX = (x1 + x2) / 2;
+              const midY = (y1 + y2) / 2;
+              const rotDeg = computeMeasureTextAngleDeg(
+                x1,
+                y1,
+                x2,
+                y2,
+                measureSettings.textRotationMode
+              );
+              const labelFs = Math.max(
+                8,
+                (measureSettings.fontSize || 12) * (measureSettings.scaleWithZoom ? scale : 1)
+              );
+              const boxW = Math.max(labelFs * 3, label.length * labelFs * 0.64 + 10);
+              const boxH = labelFs * 1.45;
+              draftDistanceBadge = (
+                <g transform={`translate(${midX}, ${midY}) rotate(${rotDeg})`}>
+                  <rect
+                    x={-boxW / 2}
+                    y={-boxH / 2}
+                    width={boxW}
+                    height={boxH}
+                    rx={2}
+                    fill="#FFFFFF"
+                    stroke={strokeColor}
+                    strokeWidth={1}
+                  />
+                  <text
+                    x={0}
+                    y={labelFs * 0.34}
+                    textAnchor="middle"
+                    fontSize={labelFs}
+                    fontFamily="JetBrains Mono, monospace"
+                    fontWeight="bold"
+                    fill={strokeColor}
+                  >
+                    {label}
+                  </text>
+                </g>
+              );
+            }
+
+            return (
+              <g>
+                <line
+                  x1={clipped.sx1}
+                  y1={clipped.sy1}
+                  x2={clipped.sx2}
+                  y2={clipped.sy2}
+                  stroke={strokeColor}
+                  strokeWidth={sw}
+                  strokeDasharray={dashArr}
+                  opacity={borderOp}
+                />
+                {draftLenPx >= 2 &&
+                  renderSvgLineCap(
+                    'draw-draft-line-start',
+                    x1,
+                    y1,
+                    angle + Math.PI,
+                    startCap,
+                    startAlign,
+                    strokeColor,
+                    strokeWidthPt,
+                    scale,
+                    borderOp
+                  )}
+                {draftLenPx >= 2 &&
+                  renderSvgLineCap(
+                    'draw-draft-line-end',
+                    x2,
+                    y2,
+                    angle,
+                    endCap,
+                    endAlign,
+                    strokeColor,
+                    strokeWidthPt,
+                    scale,
+                    borderOp
+                  )}
+                {draftDistanceBadge}
+              </g>
+            );
+          })()}
 
         {drawDraft?.kind === 'marquee' && (
           <rect
@@ -4618,518 +6520,163 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           );
         })()}
 
-      {/* 7. Interactive HTML Overlay Layer for Annotations & Selection Handles */}
+      {/* 7. Top Selection Indicators, Resize Handles & Tag Lock Overlay (always visible & clickable above all placed annotations) */}
+      <svg
+        width={widthPx}
+        height={heightPx}
+        viewBox={`0 0 ${widthPx} ${heightPx}`}
+        className="absolute inset-0 pointer-events-none overflow-visible"
+        style={{ zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_SELECTION_LINE }}
+      >
+        {pageAnnotations.map((annot) => {
+          if (
+            !selectedSet.has(annot.id) ||
+            (annot.type !== 'line' && annot.type !== 'arrow' && annot.type !== 'distance')
+          ) {
+            return null;
+          }
+          const x1 = annot.x * widthPx;
+          const y1 = annot.y * heightPx;
+          const x2 = (annot.x2 ?? annot.x + annot.width) * widthPx;
+          const y2 = (annot.y2 ?? annot.y + annot.height) * heightPx;
+          return (
+            <g key={`${annot.id}-sel-line`}>
+              <line
+                x1={x1}
+                y1={y1}
+                x2={x2}
+                y2={y2}
+                stroke="rgba(255, 255, 255, 0.6)"
+                strokeWidth={2.75}
+                strokeLinecap="round"
+              />
+              <line
+                x1={x1}
+                y1={y1}
+                x2={x2}
+                y2={y2}
+                stroke="#2563EB"
+                strokeWidth={1.5}
+                strokeLinecap="round"
+              />
+            </g>
+          );
+        })}
+      </svg>
+
       <div
         className="absolute inset-0 pointer-events-none"
-        style={{ zIndex: BASE_TIER_Z.CANVAS.HTML_ANNOTATIONS }}
+        style={{ zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE }}
       >
-        {/* Selected Line / Arrow / Distance Solid Blue Selection Indicator Layer (on top of placed lines, below handles) */}
-        <svg
-          width={widthPx}
-          height={heightPx}
-          viewBox={`0 0 ${widthPx} ${heightPx}`}
-          className="absolute inset-0 pointer-events-none overflow-visible"
-          style={{ zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_SELECTION_LINE }}
-        >
-          {pageAnnotations.map((annot) => {
-            if (
-              !selectedSet.has(annot.id) ||
-              (annot.type !== 'line' && annot.type !== 'arrow' && annot.type !== 'distance')
-            ) {
-              return null;
-            }
-            const x1 = annot.x * widthPx;
-            const y1 = annot.y * heightPx;
-            const x2 = (annot.x2 ?? annot.x + annot.width) * widthPx;
-            const y2 = (annot.y2 ?? annot.y + annot.height) * heightPx;
-            return (
-              <g key={`${annot.id}-sel-line`}>
-                <line
-                  x1={x1}
-                  y1={y1}
-                  x2={x2}
-                  y2={y2}
-                  stroke="rgba(255, 255, 255, 0.6)"
-                  strokeWidth={2.75}
-                  strokeLinecap="round"
-                />
-                <line
-                  x1={x1}
-                  y1={y1}
-                  x2={x2}
-                  y2={y2}
-                  stroke="#2563EB"
-                  strokeWidth={1.5}
-                  strokeLinecap="round"
-                />
-              </g>
-            );
-          })}
-        </svg>
-
         {pageAnnotations.map((annot) => {
           const isSelected = selectedSet.has(annot.id);
           const isEditing = editingAnnotId === annot.id;
           const bypassHit = shouldBypassAnnotationHit(annot) && !isEditing;
-          const isHoveredBody = !bypassHit && hoveredAnnotId === annot.id;
-          const isHighlightedSelection = isSelected;
+          if (!isSelected || bypassHit) return null;
+
           const isLineLike =
             annot.type === 'line' || annot.type === 'arrow' || annot.type === 'distance';
-          const isSvgGlowHandled =
-            isLineLike ||
-            annot.type === 'rect' ||
-            annot.type === 'oval' ||
-            annot.type === 'cloud' ||
-            annot.type === 'highlight' ||
-            annot.type === 'area-highlight' ||
-            annot.type === 'checkmark' ||
-            annot.type === 'ink';
-          const hideWrapperOutline = isLineLike || isEditing;
-
-          const hasBorder =
-            Boolean(annot.style.strokeColor && annot.style.strokeColor !== 'transparent') &&
-            (annot.style.borderOpacity ?? 1) > 0 &&
-            (annot.style.strokeWidth ?? 0) > 0;
-          const hasFill =
-            Boolean(annot.style.fillColor && annot.style.fillColor !== 'transparent') &&
-            (annot.style.fillOpacity ?? 1) > 0;
-
-          const htmlHoverGlow =
-            isHoveredBody && !isSvgGlowHandled
-              ? getAnnotationHoverGlowMetrics(annot, scale, 'html').cssBoxShadow
-              : undefined;
-          const boxSelShadow = isHighlightedSelection
-            ? '0 0 0 3px rgba(37, 99, 235, 0.14)'
-            : undefined;
-          const boxShadowStyle = htmlHoverGlow ?? boxSelShadow;
-
-          const boxOutlineStyle = hideWrapperOutline
-            ? undefined
-            : isHighlightedSelection
-            ? '1.5px dashed #2563EB'
-            : undefined;
-          const boxOutlineOffset =
-            !hideWrapperOutline && isHighlightedSelection ? '2px' : undefined;
-
-          const isTextBox =
-            annot.type === 'typewriter' || annot.type === 'textbox' || annot.type === 'callout';
-
-          const x = annot.x * widthPx;
-          const y = annot.y * heightPx;
-          const w = Math.max(12, annot.width * widthPx);
-          const h = Math.max(12, annot.height * heightPx);
-
           if (isLineLike) {
             const x1 = annot.x * widthPx;
             const y1 = annot.y * heightPx;
             const x2 = (annot.x2 ?? annot.x + annot.width) * widthPx;
             const y2 = (annot.y2 ?? annot.y + annot.height) * heightPx;
-            const len = Math.max(8, Math.hypot(x2 - x1, y2 - y1));
-            const angleDeg = (Math.atan2(y2 - y1, x2 - x1) * 180) / Math.PI;
-            const lineEffSwPx = Math.max(0, (annot.style.strokeWidth ?? 2) * scale);
-            const hitHalfH = Math.max(8, lineEffSwPx / 2 + 5);
-
-            let distanceHitBadge: React.ReactNode = null;
-            if (annot.type === 'distance') {
-              const mCfg = annot.measureSettings || measureSettings;
-              const label = computeScaledDistanceLabel(
-                annot.x * baseSize.width,
-                annot.y * baseSize.height,
-                (annot.x2 ?? annot.x + annot.width) * baseSize.width,
-                (annot.y2 ?? annot.y + annot.height) * baseSize.height,
-                annot.distanceScale || distanceScale,
-                annot.distanceUnit,
-                mCfg
-              );
-              const midX = (x1 + x2) / 2;
-              const midY = (y1 + y2) / 2;
-              const rotDeg = computeMeasureTextAngleDeg(
-                x1,
-                y1,
-                x2,
-                y2,
-                mCfg.textRotationMode,
-                annot.lockedTextAngleDeg
-              );
-              const labelFs = Math.max(8, (mCfg.fontSize || 12) * (mCfg.scaleWithZoom ? scale : 1));
-              const boxW = Math.max(labelFs * 3, label.length * labelFs * 0.64 + 10);
-              const boxH = labelFs * 1.45;
-              distanceHitBadge = (
-                <div
-                  className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto cursor-move'}`}
-                  style={{
-                    left: `${midX - boxW / 2}px`,
-                    top: `${midY - boxH / 2}px`,
-                    width: `${boxW}px`,
-                    height: `${boxH}px`,
-                    transform: `rotate(${rotDeg}deg)`,
-                  }}
-                  onPointerEnter={() => {
-                    if (!bypassHit) setHoveredAnnotId(annot.id);
-                  }}
-                  onPointerLeave={() =>
-                    setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
-                  }
-                  onPointerDown={(e) => startMoveAnnotation(e, annot)}
-                  onContextMenu={(e) => {
-                    if (bypassHit) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onSelectAnnotations([annot.id]);
-                    onAnnotationContextMenu(e, annot);
-                  }}
-                />
-              );
-            }
-
             return (
-              <React.Fragment key={annot.id}>
+              <React.Fragment key={`${annot.id}-handles`}>
                 <div
-                  className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto cursor-move'}`}
+                  onPointerDown={(e) => startResizeHandle(e, annot, 'p1')}
+                  className="absolute w-3 h-3 -ml-1.5 -mt-1.5 rounded-full bg-white border-2 border-blue-600 shadow pointer-events-auto cursor-grab"
                   style={{
                     left: `${x1}px`,
-                    top: `${y1 - hitHalfH}px`,
-                    width: `${len}px`,
-                    height: `${hitHalfH * 2}px`,
-                    transformOrigin: `0 ${hitHalfH}px`,
-                    transform: `rotate(${angleDeg}deg)`,
-                  }}
-                  onPointerEnter={() => {
-                    if (!bypassHit) setHoveredAnnotId(annot.id);
-                  }}
-                  onPointerLeave={() =>
-                    setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
-                  }
-                  onPointerDown={(e) => startMoveAnnotation(e, annot)}
-                  onContextMenu={(e) => {
-                    if (bypassHit) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onSelectAnnotations([annot.id]);
-                    onAnnotationContextMenu(e, annot);
+                    top: `${y1}px`,
+                    zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE,
                   }}
                 />
-                {distanceHitBadge}
-                {isSelected && !bypassHit && (
-                  <>
-                    <div
-                      onPointerDown={(e) => startResizeHandle(e, annot, 'p1')}
-                      className="absolute w-3 h-3 -ml-1.5 -mt-1.5 rounded-full bg-white border-2 border-blue-600 shadow pointer-events-auto cursor-grab"
-                      style={{
-                        left: `${x1}px`,
-                        top: `${y1}px`,
-                        zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE,
-                      }}
-                    />
-                    <div
-                      onPointerDown={(e) => startResizeHandle(e, annot, 'p2')}
-                      className="absolute w-3 h-3 -ml-1.5 -mt-1.5 rounded-full bg-white border-2 border-blue-600 shadow pointer-events-auto cursor-grab"
-                      style={{
-                        left: `${x2}px`,
-                        top: `${y2}px`,
-                        zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE,
-                      }}
-                    />
-                  </>
-                )}
+                <div
+                  onPointerDown={(e) => startResizeHandle(e, annot, 'p2')}
+                  className="absolute w-3 h-3 -ml-1.5 -mt-1.5 rounded-full bg-white border-2 border-blue-600 shadow pointer-events-auto cursor-grab"
+                  style={{
+                    left: `${x2}px`,
+                    top: `${y2}px`,
+                    zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE,
+                  }}
+                />
               </React.Fragment>
             );
           }
 
-          const symbolDef = annot.stampSymbolId ? getStampSymbolById(annot.stampSymbolId) : undefined;
-          const toRgba = (hex: string | undefined, a: number): string | undefined => {
-            if (!hex || hex === 'transparent') return undefined;
-            const clean = hex.replace('#', '');
-            const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
-            const num = parseInt(full, 16);
-            if (Number.isNaN(num)) return hex;
-            return `rgba(${(num >> 16) & 255}, ${(num >> 8) & 255}, ${num & 255}, ${Math.max(0, Math.min(1, a))})`;
-          };
-          const borderOp = (annot.style.borderOpacity ?? 1) * (annot.style.opacity ?? 1);
-          const fillOp =
-            (annot.style.fillOpacity ??
-              (annot.type === 'callout' ? 0.95 : annot.type === 'textbox' ? 1 : 0)) *
-            (annot.style.opacity ?? 1);
-          const formFontSizePt =
-            annot.type === 'form-textfield'
-              ? computeFormFieldFontSizePt({
-                  text: annot.text || '',
-                  boxWidthPt: annot.width * baseSize.width,
-                  boxHeightPt: annot.height * baseSize.height,
-                  maxFontSizePt: annot.style.fontSize || 12,
-                  shrinkToFit: Boolean(annot.formField?.shrinkToFit),
-                  multiline: Boolean(annot.formField?.multiline),
-                  lineHeight: annot.style.lineHeight ?? 1,
-                })
-              : annot.style.fontSize || 12;
-
-          const twLocal =
-            annot.type === 'typewriter'
-              ? resolveTypewriterLocalSizePt(annot, baseSize.width, baseSize.height)
-              : null;
-          const typewriterFitScale =
-            annot.type === 'typewriter' && twLocal
-              ? computeTypewriterFitScale(annot, twLocal.localWidthPt, twLocal.localHeightPt)
-              : 1;
-          const useAutoLegacyTypewriterHeight =
-            annot.type === 'typewriter' && !annot.typewriterShrinkToFit && !isEditing;
-
-          const calloutLeaderHits =
-            annot.type === 'callout' &&
-            annot.pointerX !== undefined &&
-            annot.pointerY !== undefined
-              ? (() => {
-                  const px = annot.pointerX * widthPx;
-                  const py = annot.pointerY * heightPx;
-                  const boxMidX = x + w / 2;
-                  const boxMidY = y + h / 2;
-                  const anchorX = px < boxMidX ? x : x + w;
-                  const anchorY = boxMidY;
-                  const kneeX = anchorX + (px < boxMidX ? -14 * scale : 14 * scale);
-                  const segs = [
-                    { x1: anchorX, y1: anchorY, x2: kneeX, y2: anchorY },
-                    { x1: kneeX, y1: anchorY, x2: px, y2: py },
-                  ];
-                  const hitHalf = Math.max(7, ((annot.style.strokeWidth ?? 1.5) * scale) / 2 + 4);
-                  return segs.map((seg, sIdx) => {
-                    const segLen = Math.max(6, Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1));
-                    const segDeg = (Math.atan2(seg.y2 - seg.y1, seg.x2 - seg.x1) * 180) / Math.PI;
-                    return (
-                      <div
-                        key={`${annot.id}-callout-hit-${sIdx}`}
-                        className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto cursor-move'}`}
-                        style={{
-                          left: `${seg.x1}px`,
-                          top: `${seg.y1 - hitHalf}px`,
-                          width: `${segLen}px`,
-                          height: `${hitHalf * 2}px`,
-                          transformOrigin: `0 ${hitHalf}px`,
-                          transform: `rotate(${segDeg}deg)`,
-                        }}
-                        onPointerEnter={() => {
-                          if (!bypassHit) setHoveredAnnotId(annot.id);
-                        }}
-                        onPointerLeave={() =>
-                          setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
-                        }
-                        onPointerDown={(e) => startMoveAnnotation(e, annot)}
-                        onContextMenu={(e) => {
-                          if (bypassHit) return;
-                          e.preventDefault();
-                          e.stopPropagation();
-                          onSelectAnnotations([annot.id]);
-                          onAnnotationContextMenu(e, annot);
-                        }}
-                      />
-                    );
-                  });
-                })()
-              : null;
+          if (isEditing) return null;
 
           if (annot.type === 'textbox' || annot.type === 'callout') {
             const geom = resolveRotatedBoxGeometry(annot, baseSize.width, baseSize.height);
-            const boxM = computeTextboxBoxMetrics(annot, geom.localWidthPt, geom.localHeightPt);
-            const localW = Math.max(TEXTBOX_MIN_SIZE_PT * scale, geom.localWidthPt * scale);
-            const localH = Math.max(TEXTBOX_MIN_SIZE_PT * scale, geom.localHeightPt * scale);
             const aabbW = Math.max(TEXTBOX_MIN_SIZE_PT * scale, geom.aabbWidthPt * scale);
             const aabbH = Math.max(TEXTBOX_MIN_SIZE_PT * scale, geom.aabbHeightPt * scale);
             const aabbLeft = geom.centerXPt * scale - aabbW / 2;
             const aabbTop = geom.centerYPt * scale - aabbH / 2;
-            const localLeft = geom.centerXPt * scale - localW / 2;
-            const localTop = geom.centerYPt * scale - localH / 2;
-            const rotDeg = geom.rotationCwDeg;
-
             return (
-              <React.Fragment key={annot.id}>
-                {calloutLeaderHits}
-                <div
-                  data-rich-text-editing-annot={isEditing ? annot.id : undefined}
-                  className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
-                  style={{
-                    boxSizing: 'border-box',
-                    left: `${localLeft}px`,
-                    top: `${localTop}px`,
-                    width: `${localW}px`,
-                    height: `${localH}px`,
-                    boxShadow: boxShadowStyle,
-                    outline: boxOutlineStyle,
-                    outlineOffset: boxOutlineOffset,
-                    transform: rotDeg ? `rotate(${rotDeg}deg)` : undefined,
-                    transformOrigin: 'center center',
-                    border:
-                      boxM.borderPt > 0
-                        ? `${Math.max(1, boxM.borderPt * scale)}px ${
-                            annot.style.lineStyle === 'dashed'
-                              ? 'dashed'
-                              : annot.style.lineStyle === 'dotted'
-                              ? 'dotted'
-                              : 'solid'
-                          } ${toRgba(annot.style.strokeColor, borderOp) || annot.style.strokeColor}`
-                        : undefined,
-                    backgroundColor: hasFill ? toRgba(annot.style.fillColor, fillOp) : undefined,
-                    padding: `${boxM.innerPaddingPt * scale}px`,
-                    cursor: bypassHit ? undefined : isEditing ? 'text' : 'move',
-                  }}
-                  onPointerEnter={() => {
-                    if (!bypassHit) setHoveredAnnotId(annot.id);
-                  }}
-                  onPointerLeave={() =>
-                    setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
-                  }
-                  onPointerDown={(e) => startMoveAnnotation(e, annot)}
-                  onDoubleClick={(e) => {
-                    if (bypassHit) return;
-                    e.stopPropagation();
-                    onSelectAnnotations([annot.id]);
-                    setEditingAnnotId(annot.id);
-                  }}
-                  onContextMenu={(e) => {
-                    if (bypassHit) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onSelectAnnotations([annot.id]);
-                    onAnnotationContextMenu(e, annot);
-                  }}
-                >
-                  <RichTextInlineEditor
-                    annot={annot}
-                    scale={scale}
-                    fitScale={1}
-                    pageWidthPt={baseSize.width}
-                    pageHeightPt={baseSize.height}
-                    forceWrap={
-                      annot.type === 'textbox' && Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
-                    }
-                    isEditing={isEditing}
-                    focusNonce={
-                      focusTextareaRequest?.annotId === annot.id ? focusTextareaRequest.nonce : null
-                    }
-                    restoreFocusNonce={isEditing ? restoreRichTextFocusNonce : null}
-                    onCommit={(nextText, nextRuns) => {
-                      const textboxSquareMode = Boolean(toolSnapSettings.textbox?.circleSnapEnabled);
-                      const nextSquareWrap =
-                        annot.type === 'textbox'
-                          ? textboxSquareMode
-                            ? true
-                            : annot.style.autoGrowRight
-                            ? false
-                            : annot.squareWrap
-                          : annot.squareWrap;
-                      const candidate: PdfAnnotation = {
-                        ...annot,
-                        text: nextText,
-                        runs: nextRuns,
-                        ...(annot.type === 'textbox' ? { squareWrap: nextSquareWrap } : {}),
-                      };
-                      const growPatch = computeTextboxAutoGrowPatch(
-                        candidate,
-                        baseSize.width,
-                        baseSize.height,
-                        annot.type === 'textbox' && textboxSquareMode
-                      );
-                      if (textEditHistoryRecordedRef.current !== annot.id) {
-                        onBeginAnnotationEdit?.();
-                        textEditHistoryRecordedRef.current = annot.id;
-                      }
-                      onUpdateAnnotation(
-                        annot.id,
-                        {
-                          text: nextText,
-                          runs: nextRuns,
-                          ...(annot.type === 'textbox' ? { squareWrap: nextSquareWrap } : {}),
-                          ...(growPatch || {}),
-                        },
-                        { skipHistory: true }
-                      );
-                    }}
-                    onExit={() => {
-                      if (textEditHistoryRecordedRef.current === annot.id) {
-                        textEditHistoryRecordedRef.current = null;
-                      }
-                      setEditingAnnotId((cur) => (cur === annot.id ? null : cur));
-                    }}
-                    onManualEdit={() => onManualTextEdit(annot.id)}
-                    onSelectionChange={onRichTextSelectionChange}
-                    onShortcut={(kind, sel) => onRichTextShortcut(annot.id, kind, sel)}
-                    onSanitizationNotice={onSanitizationNotice}
-                  />
-                </div>
-                {isSelected && !isEditing && !bypassHit && (
-                  <div
-                    className="absolute pointer-events-none"
-                    style={{
-                      left: `${aabbLeft}px`,
-                      top: `${aabbTop}px`,
-                      width: `${aabbW}px`,
-                      height: `${aabbH}px`,
-                    }}
-                  >
-                    {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as HandleDir[]).map((dir) => {
-                      const posStyle: React.CSSProperties = {};
-                      if (dir.includes('n')) posStyle.top = '-5px';
-                      else if (dir.includes('s')) posStyle.bottom = '-5px';
-                      else posStyle.top = 'calc(50% - 5px)';
+              <div
+                key={`${annot.id}-handles`}
+                className="absolute pointer-events-none"
+                style={{
+                  left: `${aabbLeft}px`,
+                  top: `${aabbTop}px`,
+                  width: `${aabbW}px`,
+                  height: `${aabbH}px`,
+                }}
+              >
+                {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as HandleDir[]).map((dir) => {
+                  const posStyle: React.CSSProperties = {};
+                  if (dir.includes('n')) posStyle.top = '-5px';
+                  else if (dir.includes('s')) posStyle.bottom = '-5px';
+                  else posStyle.top = 'calc(50% - 5px)';
 
-                      if (dir.includes('w')) posStyle.left = '-5px';
-                      else if (dir.includes('e')) posStyle.right = '-5px';
-                      else posStyle.left = 'calc(50% - 5px)';
+                  if (dir.includes('w')) posStyle.left = '-5px';
+                  else if (dir.includes('e')) posStyle.right = '-5px';
+                  else posStyle.left = 'calc(50% - 5px)';
 
-                      const cur =
-                        dir === 'nw' || dir === 'se'
-                          ? 'nwse-resize'
-                          : dir === 'ne' || dir === 'sw'
-                          ? 'nesw-resize'
-                          : dir === 'n' || dir === 's'
-                          ? 'ns-resize'
-                          : 'ew-resize';
+                  const cur =
+                    dir === 'nw' || dir === 'se'
+                      ? 'nwse-resize'
+                      : dir === 'ne' || dir === 'sw'
+                      ? 'nesw-resize'
+                      : dir === 'n' || dir === 's'
+                      ? 'ns-resize'
+                      : 'ew-resize';
 
-                      return (
-                        <div
-                          key={dir}
-                          onPointerDown={(e) => startResizeHandle(e, annot, dir)}
-                          className="absolute w-2.5 h-2.5 bg-white border border-blue-600 rounded-[2px] shadow-sm pointer-events-auto"
-                          style={{
-                            ...posStyle,
-                            cursor: cur,
-                            zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE,
-                          }}
-                        />
-                      );
-                    })}
-                    {annot.type === 'callout' &&
-                      annot.pointerX !== undefined &&
-                      annot.pointerY !== undefined && (
-                        <div
-                          onPointerDown={(e) => startResizeHandle(e, annot, 'ptr')}
-                          className="absolute w-3 h-3 -ml-1.5 -mt-1.5 rounded-full bg-red-500 border-2 border-white shadow pointer-events-auto cursor-grab"
-                          style={{
-                            left: `${annot.pointerX * widthPx - aabbLeft}px`,
-                            top: `${annot.pointerY * heightPx - aabbTop}px`,
-                            zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_POINTER_HANDLE,
-                          }}
-                        />
-                      )}
-                  </div>
-                )}
-              </React.Fragment>
+                  return (
+                    <div
+                      key={dir}
+                      onPointerDown={(e) => startResizeHandle(e, annot, dir)}
+                      className="absolute w-2.5 h-2.5 bg-white border border-blue-600 rounded-[2px] shadow-sm pointer-events-auto"
+                      style={{
+                        ...posStyle,
+                        cursor: cur,
+                        zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE,
+                      }}
+                    />
+                  );
+                })}
+                {annot.type === 'callout' &&
+                  annot.pointerX !== undefined &&
+                  annot.pointerY !== undefined && (
+                    <div
+                      onPointerDown={(e) => startResizeHandle(e, annot, 'ptr')}
+                      className="absolute w-3 h-3 -ml-1.5 -mt-1.5 rounded-full bg-red-500 border-2 border-white shadow pointer-events-auto cursor-grab"
+                      style={{
+                        left: `${annot.pointerX * widthPx - aabbLeft}px`,
+                        top: `${annot.pointerY * heightPx - aabbTop}px`,
+                        zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_POINTER_HANDLE,
+                      }}
+                    />
+                  )}
+              </div>
             );
           }
 
-          const twRotDeg = twLocal ? twLocal.rotDeg : 0;
-          const twRawAabbW = annot.width * widthPx;
-          const twRawAabbH = annot.height * heightPx;
-          const twRawLocalW =
-            twLocal && (twRotDeg === 90 || twRotDeg === 270) ? twRawAabbH : twRawAabbW;
-          const twRawLocalH =
-            twLocal && (twRotDeg === 90 || twRotDeg === 270) ? twRawAabbW : twRawAabbH;
-          const twCx = (annot.x + annot.width / 2) * widthPx;
-          const twCy = (annot.y + annot.height / 2) * heightPx;
-          const divLeft = annot.type === 'typewriter' && twRotDeg !== 0 ? twCx - twRawLocalW / 2 : x;
-          const divTop = annot.type === 'typewriter' && twRotDeg !== 0 ? twCy - twRawLocalH / 2 : y;
-          const divWidth =
-            annot.type === 'typewriter' && twRotDeg !== 0 ? Math.max(12, twRawLocalW) : w;
-          const divMinOrFixedH =
-            annot.type === 'typewriter' && twRotDeg !== 0 ? Math.max(12, twRawLocalH) : h;
+          const x = annot.x * widthPx;
+          const y = annot.y * heightPx;
+          const w = Math.max(12, annot.width * widthPx);
+          const h = Math.max(12, annot.height * heightPx);
           const isViewportAabbSvgShape =
             annot.type === 'highlight' ||
             annot.type === 'area-highlight' ||
@@ -5138,437 +6685,119 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             annot.type === 'cloud' ||
             annot.type === 'checkmark' ||
             annot.type === 'ink';
-          const divTransform =
-            annot.type === 'typewriter'
-              ? twRotDeg
-                ? `rotate(${twRotDeg}deg)`
-                : undefined
-              : isViewportAabbSvgShape
-              ? undefined
-              : annot.rotation
+          const handleBoxTransform =
+            annot.type !== 'typewriter' && !isViewportAabbSvgShape && annot.rotation
               ? `rotate(${annot.rotation}deg)`
               : undefined;
-          const divTransformOrigin =
-            annot.type === 'typewriter' && twRotDeg !== 0
-              ? `${twRawLocalW / 2}px ${twRawLocalH / 2}px`
-              : undefined;
-          const renderHandlesOutsideRotatedBox =
-            annot.type === 'typewriter' && twRotDeg !== 0;
 
           return (
-            <React.Fragment key={annot.id}>
-              {calloutLeaderHits}
-              <div
-                data-rich-text-editing-annot={isEditing ? annot.id : undefined}
-                className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
-                style={{
-                  boxSizing: 'border-box',
-                  left: `${divLeft}px`,
-                  top: `${divTop}px`,
-                  width: `${divWidth}px`,
-                  height: useAutoLegacyTypewriterHeight ? 'auto' : `${divMinOrFixedH}px`,
-                  minHeight: useAutoLegacyTypewriterHeight ? `${divMinOrFixedH}px` : undefined,
-                  boxShadow: boxShadowStyle,
-                  outline: boxOutlineStyle,
-                  outlineOffset: boxOutlineOffset,
-                  transform: divTransform,
-                  transformOrigin: divTransformOrigin,
-                  border:
-                    isTextBox && hasBorder
-                      ? `${Math.max(1, (annot.style.strokeWidth ?? 1.5) * scale)}px ${
-                          annot.style.lineStyle === 'dashed'
-                            ? 'dashed'
-                            : annot.style.lineStyle === 'dotted'
-                            ? 'dotted'
-                            : 'solid'
-                        } ${toRgba(annot.style.strokeColor, borderOp) || annot.style.strokeColor}`
-                      : annot.type === 'form-textfield'
-                      ? `1px solid ${
-                          annot.style.strokeColor && annot.style.strokeColor !== 'transparent'
-                            ? annot.style.strokeColor
-                            : '#94A3B8'
-                        }`
-                      : undefined,
-                  backgroundColor:
-                    isTextBox && hasFill
-                      ? toRgba(annot.style.fillColor, fillOp)
-                      : annot.type === 'form-textfield'
-                      ? annot.style.fillColor && annot.style.fillColor !== 'transparent'
-                        ? toRgba(annot.style.fillColor, fillOp || 0.88)
-                        : 'rgba(239, 246, 255, 0.85)'
-                      : undefined,
-                  padding: annot.type === 'typewriter' ? `0 ${2 * scale}px` : undefined,
-                  cursor: bypassHit ? undefined : isEditing ? 'text' : 'move',
-                }}
-                onPointerEnter={() => {
-                  if (!bypassHit) setHoveredAnnotId(annot.id);
-                }}
-                onPointerLeave={() => setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))}
-                onPointerDown={(e) => startMoveAnnotation(e, annot)}
-              onDoubleClick={(e) => {
-                if (bypassHit) return;
-                if (isTextBox || annot.type === 'form-textfield') {
-                  e.stopPropagation();
-                  onSelectAnnotations([annot.id]);
-                  setEditingAnnotId(annot.id);
-                }
-              }}
-              onContextMenu={(e) => {
-                if (bypassHit) return;
-                e.preventDefault();
-                e.stopPropagation();
-                onSelectAnnotations([annot.id]);
-                onAnnotationContextMenu(e, annot);
+            <div
+              key={`${annot.id}-handles`}
+              className="absolute pointer-events-none"
+              style={{
+                left: `${x}px`,
+                top: `${y}px`,
+                width: `${w}px`,
+                height: `${h}px`,
+                transform: handleBoxTransform,
               }}
             >
-              {isTextBox && (
-                <RichTextInlineEditor
-                  annot={annot}
-                  scale={scale}
-                  fitScale={typewriterFitScale}
-                  isEditing={isEditing}
-                  focusNonce={focusTextareaRequest?.annotId === annot.id ? focusTextareaRequest.nonce : null}
-                  restoreFocusNonce={isEditing ? restoreRichTextFocusNonce : null}
-                  onCommit={(nextText, nextRuns) => {
-                    const candidate: PdfAnnotation = {
-                      ...annot,
-                      text: nextText,
-                      runs: nextRuns,
-                    };
-                    const growPatch =
-                      annot.type === 'typewriter'
-                        ? computeTypewriterTypingPatch(
-                            annot,
-                            candidate,
-                            baseSize.width,
-                            baseSize.height
-                          )
-                        : computeTextboxAutoGrowPatch(
-                            candidate,
-                            baseSize.width,
-                            baseSize.height
-                          );
-                    if (textEditHistoryRecordedRef.current !== annot.id) {
-                      onBeginAnnotationEdit?.();
-                      textEditHistoryRecordedRef.current = annot.id;
-                    }
-                    onUpdateAnnotation(
-                      annot.id,
-                      {
-                        text: nextText,
-                        runs: nextRuns,
-                        ...(growPatch || {}),
-                      },
-                      { skipHistory: true }
-                    );
-                  }}
-                  onExit={() => {
-                    if (textEditHistoryRecordedRef.current === annot.id) {
-                      textEditHistoryRecordedRef.current = null;
-                    }
-                    setEditingAnnotId((cur) => (cur === annot.id ? null : cur));
-                  }}
-                  onManualEdit={() => onManualTextEdit(annot.id)}
-                  onSelectionChange={onRichTextSelectionChange}
-                  onShortcut={(kind, sel) => onRichTextShortcut(annot.id, kind, sel)}
-                  onSanitizationNotice={onSanitizationNotice}
-                />
-              )}
+              {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as HandleDir[]).map((dir) => {
+                const posStyle: React.CSSProperties = {};
+                if (dir.includes('n')) posStyle.top = '-5px';
+                else if (dir.includes('s')) posStyle.bottom = '-5px';
+                else posStyle.top = 'calc(50% - 5px)';
 
-              {annot.type === 'form-textfield' && (
-                <input
-                  type={annot.formField?.password ? 'password' : 'text'}
-                  value={annot.text || ''}
-                  readOnly={Boolean(annot.formField?.readOnly)}
-                  maxLength={annot.formField?.maxLength}
-                  placeholder={annot.fieldName || 'Text Field'}
-                  onPointerDown={(e) => {
-                    if (isSelected) e.stopPropagation();
-                  }}
-                  onBlur={() => {
-                    if (textEditHistoryRecordedRef.current === annot.id) {
-                      textEditHistoryRecordedRef.current = null;
+                if (dir.includes('w')) posStyle.left = '-5px';
+                else if (dir.includes('e')) posStyle.right = '-5px';
+                else posStyle.left = 'calc(50% - 5px)';
+
+                const cur =
+                  dir === 'nw' || dir === 'se'
+                    ? 'nwse-resize'
+                    : dir === 'ne' || dir === 'sw'
+                    ? 'nesw-resize'
+                    : dir === 'n' || dir === 's'
+                    ? 'ns-resize'
+                    : 'ew-resize';
+
+                return (
+                  <div
+                    key={dir}
+                    onPointerDown={(e) => startResizeHandle(e, annot, dir)}
+                    className="absolute w-2.5 h-2.5 bg-white border border-blue-600 rounded-[2px] shadow-sm pointer-events-auto"
+                    style={{
+                      ...posStyle,
+                      cursor: cur,
+                      zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE,
+                    }}
+                  />
+                );
+              })}
+              {annot.horizontalCenterLocked !== undefined && (
+                <button
+                  type="button"
+                  data-tag-lock-toggle="true"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onBeginAnnotationEdit?.();
+                    if (annot.horizontalCenterLocked) {
+                      onUpdateAnnotation(
+                        annot.id,
+                        { horizontalCenterLocked: false },
+                        { skipHistory: true }
+                      );
+                    } else {
+                      const centeredX = Math.max(
+                        0,
+                        Math.min(1 - annot.width, (1 - annot.width) / 2)
+                      );
+                      onUpdateAnnotation(
+                        annot.id,
+                        { horizontalCenterLocked: true, x: centeredX },
+                        { skipHistory: true }
+                      );
                     }
                   }}
-                  onChange={(e) => {
-                    const san = sanitizeTextForWinAnsiDetailed(e.target.value, { preserveTabs: false });
-                    if (san.changed) {
-                      const toast = formatSanitizationToast(san);
-                      if (toast) onSanitizationNotice(toast);
-                    }
-                    if (textEditHistoryRecordedRef.current !== annot.id) {
-                      onBeginAnnotationEdit?.();
-                      textEditHistoryRecordedRef.current = annot.id;
-                    }
-                    onUpdateAnnotation(annot.id, { text: san.text }, { skipHistory: true });
-                  }}
-                  className="w-full h-full bg-transparent outline-none px-1.5"
+                  title={
+                    annot.horizontalCenterLocked
+                      ? 'Horizontally locked to page center — click to unlock free dragging'
+                      : 'Horizontal movement unlocked — click to snap & lock to page center'
+                  }
+                  aria-label={
+                    annot.horizontalCenterLocked
+                      ? 'Unlock horizontal tag movement'
+                      : 'Lock tag to horizontal page center'
+                  }
+                  className={`absolute flex items-center justify-center w-6 h-6 rounded-full border shadow-md pointer-events-auto transition-colors ${
+                    annot.horizontalCenterLocked
+                      ? 'bg-amber-500 text-white border-amber-600 hover:bg-amber-600'
+                      : 'bg-white text-slate-700 border-slate-300 hover:text-blue-600 hover:border-blue-500'
+                  }`}
                   style={{
-                    fontFamily: resolveCanvasFontFamily(annot.style.fontFamily),
-                    fontSize: `${formFontSizePt * scale}px`,
-                    color: annot.style.textColor || '#0F172A',
-                    textAlign: annot.style.textAlign || 'left',
-                  }}
-                />
-              )}
-
-              {(annot.type === 'signature' || annot.type === 'image-stamp') && (
-                <div className="w-full h-full flex items-center justify-center overflow-hidden">
-                  {symbolDef ? (
-                    <StampSymbolSvg
-                      symbol={symbolDef}
-                      color={annot.style.textColor || annot.style.strokeColor}
-                      opacity={annot.style.textOpacity ?? annot.style.opacity ?? 1}
-                    />
-                  ) : annot.imageDataUrl ? (
-                    <img
-                      src={annot.imageDataUrl}
-                      alt={annot.text || 'Stamp'}
-                      draggable={false}
-                      className="w-full h-full object-contain pointer-events-none"
-                      style={{ opacity: annot.style.opacity ?? 1 }}
-                    />
-                  ) : (
-                    (() => {
-                      const masterOp = annot.style.opacity ?? 1;
-                      const borderRgba = stampColorToRgba(
-                        annot.style.strokeColor,
-                        (annot.style.borderOpacity ?? 1) * masterOp,
-                        '#DC2626'
-                      );
-                      const fillRgba = stampColorToRgba(
-                        annot.style.fillColor,
-                        (annot.style.fillOpacity ?? 1) * masterOp,
-                        'transparent'
-                      );
-                      const textRgba = stampColorToRgba(
-                        annot.style.textColor || annot.style.strokeColor || '#DC2626',
-                        (annot.style.textOpacity ?? 1) * masterOp,
-                        '#DC2626'
-                      );
-                      return (
-                        <div
-                          className="w-full h-full flex items-center justify-center font-bold uppercase tracking-wider px-1 text-center"
-                          style={{
-                            boxSizing: 'border-box',
-                            border: hasBorder
-                              ? `${Math.max(1, (annot.style.strokeWidth ?? 2) * scale)}px solid ${borderRgba}`
-                              : undefined,
-                            backgroundColor: hasFill ? fillRgba : undefined,
-                            color: textRgba,
-                            fontSize: `${(annot.style.fontSize || 12) * scale}px`,
-                          }}
-                        >
-                          {annot.text || 'STAMP'}
-                        </div>
-                      );
-                    })()
-                  )}
-                </div>
-              )}
-
-              {/* Selection Resize Handles (inside div when unrotated) */}
-              {isSelected && !isEditing && !bypassHit && !renderHandlesOutsideRotatedBox && (
-                <>
-                  {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as HandleDir[]).map((dir) => {
-                    const posStyle: React.CSSProperties = {};
-                    if (dir.includes('n')) posStyle.top = '-5px';
-                    else if (dir.includes('s')) posStyle.bottom = '-5px';
-                    else posStyle.top = 'calc(50% - 5px)';
-
-                    if (dir.includes('w')) posStyle.left = '-5px';
-                    else if (dir.includes('e')) posStyle.right = '-5px';
-                    else posStyle.left = 'calc(50% - 5px)';
-
-                    const cur =
-                      dir === 'nw' || dir === 'se'
-                        ? 'nwse-resize'
-                        : dir === 'ne' || dir === 'sw'
-                        ? 'nesw-resize'
-                        : dir === 'n' || dir === 's'
-                        ? 'ns-resize'
-                        : 'ew-resize';
-
-                    return (
-                      <div
-                        key={dir}
-                        onPointerDown={(e) => startResizeHandle(e, annot, dir)}
-                        className="absolute w-2.5 h-2.5 bg-white border border-blue-600 rounded-[2px] shadow-sm pointer-events-auto"
-                        style={{
-                          ...posStyle,
-                          cursor: cur,
-                          zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE,
-                        }}
-                      />
-                    );
-                  })}
-                  {annot.horizontalCenterLocked !== undefined && (
-                    <button
-                      type="button"
-                      data-tag-lock-toggle="true"
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onDoubleClick={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onBeginAnnotationEdit?.();
-                        if (annot.horizontalCenterLocked) {
-                          onUpdateAnnotation(
-                            annot.id,
-                            { horizontalCenterLocked: false },
-                            { skipHistory: true }
-                          );
-                        } else {
-                          const centeredX = Math.max(
-                            0,
-                            Math.min(1 - annot.width, (1 - annot.width) / 2)
-                          );
-                          onUpdateAnnotation(
-                            annot.id,
-                            { horizontalCenterLocked: true, x: centeredX },
-                            { skipHistory: true }
-                          );
-                        }
-                      }}
-                      title={
-                        annot.horizontalCenterLocked
-                          ? 'Horizontally locked to page center — click to unlock free dragging'
-                          : 'Horizontal movement unlocked — click to snap & lock to page center'
-                      }
-                      aria-label={
-                        annot.horizontalCenterLocked
-                          ? 'Unlock horizontal tag movement'
-                          : 'Lock tag to horizontal page center'
-                      }
-                      className={`absolute flex items-center justify-center w-6 h-6 rounded-full border shadow-md pointer-events-auto transition-colors ${
-                        annot.horizontalCenterLocked
-                          ? 'bg-amber-500 text-white border-amber-600 hover:bg-amber-600'
-                          : 'bg-white text-slate-700 border-slate-300 hover:text-blue-600 hover:border-blue-500'
-                      }`}
-                      style={{
-                        ...(divLeft + divWidth + 34 <= widthPx
-                          ? { left: 'calc(100% + 8px)' }
-                          : { right: 'calc(100% + 8px)' }),
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 2,
-                      }}
-                    >
-                      {annot.horizontalCenterLocked ? (
-                        <Lock className="w-3 h-3" />
-                      ) : (
-                        <Unlock className="w-3 h-3" />
-                      )}
-                    </button>
-                  )}
-                </>
-              )}
-              </div>
-              {isSelected && !isEditing && !bypassHit && renderHandlesOutsideRotatedBox && (
-                <div
-                  className="absolute pointer-events-none"
-                  style={{
-                    left: `${x}px`,
-                    top: `${y}px`,
-                    width: `${w}px`,
-                    height: `${h}px`,
+                    ...(x + w + 34 <= widthPx
+                      ? { left: 'calc(100% + 8px)' }
+                      : { right: 'calc(100% + 8px)' }),
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 2,
                   }}
                 >
-                  {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as HandleDir[]).map((dir) => {
-                    const posStyle: React.CSSProperties = {};
-                    if (dir.includes('n')) posStyle.top = '-5px';
-                    else if (dir.includes('s')) posStyle.bottom = '-5px';
-                    else posStyle.top = 'calc(50% - 5px)';
-
-                    if (dir.includes('w')) posStyle.left = '-5px';
-                    else if (dir.includes('e')) posStyle.right = '-5px';
-                    else posStyle.left = 'calc(50% - 5px)';
-
-                    const cur =
-                      dir === 'nw' || dir === 'se'
-                        ? 'nwse-resize'
-                        : dir === 'ne' || dir === 'sw'
-                        ? 'nesw-resize'
-                        : dir === 'n' || dir === 's'
-                        ? 'ns-resize'
-                        : 'ew-resize';
-
-                    return (
-                      <div
-                        key={dir}
-                        onPointerDown={(e) => startResizeHandle(e, annot, dir)}
-                        className="absolute w-2.5 h-2.5 bg-white border border-blue-600 rounded-[2px] shadow-sm pointer-events-auto"
-                        style={{
-                          ...posStyle,
-                          cursor: cur,
-                          zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE,
-                        }}
-                      />
-                    );
-                  })}
-                  {annot.horizontalCenterLocked !== undefined && (
-                    <button
-                      type="button"
-                      data-tag-lock-toggle="true"
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onDoubleClick={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onBeginAnnotationEdit?.();
-                        if (annot.horizontalCenterLocked) {
-                          onUpdateAnnotation(
-                            annot.id,
-                            { horizontalCenterLocked: false },
-                            { skipHistory: true }
-                          );
-                        } else {
-                          const centeredX = Math.max(
-                            0,
-                            Math.min(1 - annot.width, (1 - annot.width) / 2)
-                          );
-                          onUpdateAnnotation(
-                            annot.id,
-                            { horizontalCenterLocked: true, x: centeredX },
-                            { skipHistory: true }
-                          );
-                        }
-                      }}
-                      title={
-                        annot.horizontalCenterLocked
-                          ? 'Horizontally locked to page center — click to unlock free dragging'
-                          : 'Horizontal movement unlocked — click to snap & lock to page center'
-                      }
-                      aria-label={
-                        annot.horizontalCenterLocked
-                          ? 'Unlock horizontal tag movement'
-                          : 'Lock tag to horizontal page center'
-                      }
-                      className={`absolute flex items-center justify-center w-6 h-6 rounded-full border shadow-md pointer-events-auto transition-colors ${
-                        annot.horizontalCenterLocked
-                          ? 'bg-amber-500 text-white border-amber-600 hover:bg-amber-600'
-                          : 'bg-white text-slate-700 border-slate-300 hover:text-blue-600 hover:border-blue-500'
-                      }`}
-                      style={{
-                        ...(x + w + 34 <= widthPx
-                          ? { left: 'calc(100% + 8px)' }
-                          : { right: 'calc(100% + 8px)' }),
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 2,
-                      }}
-                    >
-                      {annot.horizontalCenterLocked ? (
-                        <Lock className="w-3 h-3" />
-                      ) : (
-                        <Unlock className="w-3 h-3" />
-                      )}
-                    </button>
+                  {annot.horizontalCenterLocked ? (
+                    <Lock className="w-3 h-3" />
+                  ) : (
+                    <Unlock className="w-3 h-3" />
                   )}
-                </div>
+                </button>
               )}
-            </React.Fragment>
+            </div>
           );
         })}
       </div>
     </div>
   );
 };
+
+export const PdfPageCanvas = React.memo(PdfPageCanvasInner);

@@ -1,5 +1,6 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import { PDFArray, PDFBool, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRef } from 'pdf-lib';
+import type { BackgroundSanitizeProgress } from '../types/pdf';
 import {
   createPdfJsLoadingTask,
   ensurePdfJsWorkerConfigured,
@@ -7,11 +8,24 @@ import {
   wasPdfJsPasswordCancelled,
 } from './pdfJsConfig';
 
+import type {
+  SanitizerWorkerRequest,
+  SanitizerWorkerResponse,
+  WorkerSpecialFilterPageInfo,
+} from './pdfSanitizerWorker';
+
+export type SanitizeProgressCallback = (
+  p: Omit<BackgroundSanitizeProgress, 'startedAt' | 'finishedAt'>
+) => void;
+
+const yieldToMain = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
 export interface SanitizedPdfResult {
   cleanPdfBytes: Uint8Array;
   tierUsed: 1 | 2 | 3;
   wasRepairedOrUnlocked: boolean;
   warnings: string[];
+  hasIngestableAnnotations?: boolean;
 }
 
 export class PdfPasswordCancelledError extends Error {
@@ -268,20 +282,52 @@ function findImageXObjectPages(doc: PDFDocument): PageImageXObjectInfo[] {
   return results;
 }
 
+function detectIngestableAnnotations(doc: PDFDocument): boolean {
+  const pages = doc.getPages();
+  for (let i = 0; i < pages.length; i++) {
+    const annotsArr = resolvePdfObj(doc, pages[i].node.get(PDFName.of('Annots')));
+    if (!(annotsArr instanceof PDFArray) || annotsArr.size() === 0) continue;
+    for (let j = 0; j < annotsArr.size(); j++) {
+      const annotDict = resolvePdfObj(doc, annotsArr.get(j));
+      if (!(annotDict instanceof PDFDict)) continue;
+      const subtypeVal = resolvePdfObj(doc, annotDict.get(PDFName.of('Subtype')));
+      const subtype =
+        subtypeVal instanceof PDFName ? subtypeVal.decodeText().replace(/^\//, '') : '';
+      if (subtype !== 'Link' && subtype !== 'Popup' && subtype !== 'PrinterMark' && subtype !== 'TrapNet') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 async function verifySanitizedImagesWithPdfJs(
   cleanPdfBytes: Uint8Array,
-  doc: PDFDocument,
-  tierLabel: 'Tier 1' | 'Tier 2'
+  specialFilterPages: WorkerSpecialFilterPageInfo[],
+  tierLabel: 'Tier 1' | 'Tier 2',
+  onProgress?: SanitizeProgressCallback
 ): Promise<void> {
   if (typeof document === 'undefined') return;
 
-  const imagePages = findImageXObjectPages(doc);
+  // Only verify pages carrying special compression streams (JBIG2 / JPX / CCITT / JBIG2Globals);
+  // standard JPEG/PNG photos on blueprints and documents skip offscreen canvas verification.
+  const imagePages = specialFilterPages.filter(
+    (p) => p.hasSpecialFilter || p.hasJbig2Globals
+  );
   if (imagePages.length === 0) return;
 
-  // Prioritize JBIG2 / CCITT / JPX / JBIG2Globals pages first
-  const orderedPages = [...imagePages]
-    .sort((a, b) => Number(b.hasSpecialFilter || b.hasJbig2Globals) - Number(a.hasSpecialFilter || a.hasJbig2Globals))
-    .slice(0, IMAGE_VERIFY_MAX_PAGES);
+  const orderedPages = imagePages.slice(0, IMAGE_VERIFY_MAX_PAGES);
+  const tier: 1 | 2 = tierLabel === 'Tier 1' ? 1 : 2;
+  const total = orderedPages.length;
+
+  onProgress?.({
+    status: 'running',
+    tier,
+    stage: 'Verifying scanned images',
+    completed: 0,
+    total,
+    fraction: 0.82,
+  });
 
   await ensurePdfJsWorkerConfigured();
   const loadingTask = createPdfJsLoadingTask(cleanPdfBytes);
@@ -290,7 +336,8 @@ async function verifySanitizedImagesWithPdfJs(
   try {
     pdfDoc = await loadingTask.promise;
 
-    for (const imgInfo of orderedPages) {
+    for (let idx = 0; idx < orderedPages.length; idx++) {
+      const imgInfo = orderedPages[idx];
       if (imgInfo.pageNumber > pdfDoc.numPages) {
         throw new Error(`${tierLabel} verification: missing page ${imgInfo.pageNumber}.`);
       }
@@ -348,6 +395,19 @@ async function verifySanitizedImagesWithPdfJs(
           // ignore
         }
       }
+
+      const completed = idx + 1;
+      onProgress?.({
+        status: 'running',
+        tier,
+        stage: 'Verifying scanned images',
+        completed,
+        total,
+        fraction: 0.82 + 0.16 * (completed / total),
+      });
+      if (completed < total) {
+        await yieldToMain();
+      }
     }
   } finally {
     try {
@@ -363,7 +423,11 @@ async function verifySanitizedImagesWithPdfJs(
   }
 }
 
-async function rebuildCleanPdfWithPdfLib(srcDoc: PDFDocument): Promise<{
+async function rebuildCleanPdfWithPdfLib(
+  srcDoc: PDFDocument,
+  tier: 1 | 2,
+  onProgress?: SanitizeProgressCallback
+): Promise<{
   cleanPdfBytes: Uint8Array;
   cleanDoc: PDFDocument;
 }> {
@@ -374,11 +438,43 @@ async function rebuildCleanPdfWithPdfLib(srcDoc: PDFDocument): Promise<{
   if (hasDynamicXfaPlaceholder(srcDoc)) {
     throw new Error('Dynamic XFA form requires Tier 3 visual sanitization.');
   }
+
+  onProgress?.({
+    status: 'running',
+    tier,
+    stage: 'Loading PDF structure',
+    completed: 0,
+    total: pageCount,
+    fraction: 0.15,
+  });
+
   const cleanDoc = await PDFDocument.create({ updateMetadata: false });
-  const copiedPages = await cleanDoc.copyPages(srcDoc, srcDoc.getPageIndices());
-  for (const page of copiedPages) {
-    cleanDoc.addPage(page);
-    stripPageDangerousActions(cleanDoc, page);
+  const BATCH_SIZE = 8;
+
+  for (let start = 0; start < pageCount; start += BATCH_SIZE) {
+    const end = Math.min(pageCount, start + BATCH_SIZE);
+    const batchIndices: number[] = [];
+    for (let idx = start; idx < end; idx++) {
+      batchIndices.push(idx);
+    }
+    const copiedPages = await cleanDoc.copyPages(srcDoc, batchIndices);
+    for (let j = 0; j < copiedPages.length; j++) {
+      const page = copiedPages[j];
+      cleanDoc.addPage(page);
+      stripPageDangerousActions(cleanDoc, page);
+    }
+    const lastIdx = end - 1;
+    onProgress?.({
+      status: 'running',
+      tier,
+      stage: 'Cleaning page actions',
+      completed: lastIdx + 1,
+      total: pageCount,
+      fraction: 0.2 + 0.55 * ((lastIdx + 1) / pageCount),
+    });
+    if (end < pageCount) {
+      await yieldToMain();
+    }
   }
 
   const acroForm = resolvePdfObj(cleanDoc, cleanDoc.catalog.get(PDFName.of('AcroForm')));
@@ -402,6 +498,16 @@ async function rebuildCleanPdfWithPdfLib(srcDoc: PDFDocument): Promise<{
       }
     }
   }
+
+  onProgress?.({
+    status: 'running',
+    tier,
+    stage: 'Finalizing PDF',
+    completed: pageCount,
+    total: pageCount,
+    fraction: 0.8,
+  });
+  await yieldToMain();
 
   const cleanPdfBytes = await cleanDoc.save({ useObjectStreams: false });
   return { cleanPdfBytes, cleanDoc };
@@ -462,10 +568,132 @@ async function canvasToEncodedBytes(
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-/**
- * Tier 1: Fast Native Vector Sanitization (pdf-lib)
- */
-async function runTier1VectorSanitization(rawBytes: Uint8Array): Promise<SanitizedPdfResult> {
+let nextSanitizerWorkerJobId = 1;
+
+interface Tier1WorkerResult {
+  cleanPdfBytes: Uint8Array;
+  specialFilterPages: WorkerSpecialFilterPageInfo[];
+  hasIngestableAnnotations: boolean;
+}
+
+class SanitizerWorkerUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SanitizerWorkerUnavailableError';
+  }
+}
+
+function runTier1InWebWorker(
+  rawBytes: Uint8Array,
+  onProgress?: SanitizeProgressCallback
+): Promise<Tier1WorkerResult> {
+  if (typeof Worker === 'undefined') {
+    return Promise.reject(new SanitizerWorkerUnavailableError('Web Worker API unavailable'));
+  }
+
+  return new Promise<Tier1WorkerResult>((resolve, reject) => {
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL('./pdfSanitizerWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+    } catch (spawnErr) {
+      reject(
+        new SanitizerWorkerUnavailableError(
+          spawnErr instanceof Error ? spawnErr.message : String(spawnErr)
+        )
+      );
+      return;
+    }
+
+    const jobId = nextSanitizerWorkerJobId++;
+    let settled = false;
+    let receivedAnyMessage = false;
+
+    const cleanup = () => {
+      try {
+        worker.terminate();
+      } catch {
+        // ignore
+      }
+    };
+
+    worker.onmessage = (event: MessageEvent<SanitizerWorkerResponse>) => {
+      const msg = event.data;
+      if (!msg || msg.id !== jobId) return;
+      receivedAnyMessage = true;
+
+      if (msg.type === 'progress') {
+        onProgress?.(msg.progress);
+        return;
+      }
+
+      if (settled) return;
+      settled = true;
+      cleanup();
+
+      if (msg.type === 'done') {
+        resolve({
+          cleanPdfBytes: new Uint8Array(msg.cleanBuffer),
+          specialFilterPages: msg.specialFilterPages,
+          hasIngestableAnnotations: msg.hasIngestableAnnotations,
+        });
+      } else {
+        reject(new Error(msg.message || 'Tier 1 worker sanitization failed.'));
+      }
+    };
+
+    worker.onerror = (errEvent) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const errMsg = errEvent.message || 'Tier 1 sanitizer worker crashed';
+      if (!receivedAnyMessage) {
+        reject(new SanitizerWorkerUnavailableError(errMsg));
+      } else {
+        reject(new Error(errMsg));
+      }
+    };
+
+    worker.onmessageerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new SanitizerWorkerUnavailableError('Tier 1 sanitizer worker message serialization error'));
+    };
+
+    try {
+      // Transfer a cloned ArrayBuffer so the main thread retains its original bytes untouched
+      const rawBuffer = rawBytes.slice().buffer;
+      const req: SanitizerWorkerRequest = { id: jobId, rawBuffer };
+      worker.postMessage(req, [rawBuffer]);
+    } catch (postErr) {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(
+          new SanitizerWorkerUnavailableError(
+            postErr instanceof Error ? postErr.message : String(postErr)
+          )
+        );
+      }
+    }
+  });
+}
+
+async function runTier1OnMainThread(
+  rawBytes: Uint8Array,
+  onProgress?: SanitizeProgressCallback
+): Promise<SanitizedPdfResult> {
+  onProgress?.({
+    status: 'running',
+    tier: 1,
+    stage: 'Loading PDF structure',
+    completed: 0,
+    total: 1,
+    fraction: 0.05,
+  });
+
   const srcDoc = await PDFDocument.load(rawBytes, {
     ignoreEncryption: false,
     throwOnInvalidObject: false,
@@ -479,15 +707,56 @@ async function runTier1VectorSanitization(rawBytes: Uint8Array): Promise<Sanitiz
     throw new Error('PDF has no pages; escalating to Tier 2.');
   }
 
-  const { cleanPdfBytes, cleanDoc } = await rebuildCleanPdfWithPdfLib(srcDoc);
-  await verifySanitizedImagesWithPdfJs(cleanPdfBytes, cleanDoc, 'Tier 1');
+  const { cleanPdfBytes, cleanDoc } = await rebuildCleanPdfWithPdfLib(srcDoc, 1, onProgress);
+  const specialFilterPages = findImageXObjectPages(cleanDoc).filter(
+    (p) => p.hasSpecialFilter || p.hasJbig2Globals
+  );
+  const hasIngestableAnnotations = detectIngestableAnnotations(cleanDoc);
+  await verifySanitizedImagesWithPdfJs(cleanPdfBytes, specialFilterPages, 'Tier 1', onProgress);
 
   return {
     cleanPdfBytes,
     tierUsed: 1,
     wasRepairedOrUnlocked: false,
     warnings: [],
+    hasIngestableAnnotations,
   };
+}
+
+/**
+ * Tier 1: Fast Native Vector Sanitization (pdf-lib, offloaded to a Web Worker)
+ */
+async function runTier1VectorSanitization(
+  rawBytes: Uint8Array,
+  onProgress?: SanitizeProgressCallback
+): Promise<SanitizedPdfResult> {
+  if (typeof Worker !== 'undefined') {
+    try {
+      const workerResult = await runTier1InWebWorker(rawBytes, onProgress);
+      if (workerResult.specialFilterPages.length > 0) {
+        await verifySanitizedImagesWithPdfJs(
+          workerResult.cleanPdfBytes,
+          workerResult.specialFilterPages,
+          'Tier 1',
+          onProgress
+        );
+      }
+      return {
+        cleanPdfBytes: workerResult.cleanPdfBytes,
+        tierUsed: 1,
+        wasRepairedOrUnlocked: false,
+        warnings: [],
+        hasIngestableAnnotations: workerResult.hasIngestableAnnotations,
+      };
+    } catch (workerErr) {
+      if (!(workerErr instanceof SanitizerWorkerUnavailableError)) {
+        throw workerErr;
+      }
+      console.warn('Sanitizer Web Worker unavailable; falling back to main-thread Tier 1:', workerErr);
+    }
+  }
+
+  return runTier1OnMainThread(rawBytes, onProgress);
 }
 
 /**
@@ -496,8 +765,18 @@ async function runTier1VectorSanitization(rawBytes: Uint8Array): Promise<Sanitiz
 async function runTier2QpdfSanitization(
   rawBytes: Uint8Array,
   onPasswordPrompt?: PdfPasswordPromptFn,
-  onDecryptedBytes?: (bytes: Uint8Array) => void
+  onDecryptedBytes?: (bytes: Uint8Array) => void,
+  onProgress?: SanitizeProgressCallback
 ): Promise<SanitizedPdfResult> {
+  onProgress?.({
+    status: 'running',
+    tier: 2,
+    stage: 'Repairing & unlocking PDF',
+    completed: 0,
+    total: 1,
+    fraction: 0.05,
+  });
+
   const qpdf = await import('@arshad-shah/qpdf-wasm');
   try {
     const wasmMod = await import('@arshad-shah/qpdf-wasm/qpdf.wasm?url');
@@ -559,6 +838,15 @@ async function runTier2QpdfSanitization(
 
   onDecryptedBytes?.(decryptedBytes);
 
+  onProgress?.({
+    status: 'running',
+    tier: 2,
+    stage: 'Repairing & unlocking PDF',
+    completed: 0,
+    total: 1,
+    fraction: 0.1,
+  });
+
   let normalizedBytes = decryptedBytes;
   try {
     const optRes = await qpdf.optimize(decryptedBytes, {
@@ -587,6 +875,15 @@ async function runTier2QpdfSanitization(
 
   onDecryptedBytes?.(normalizedBytes);
 
+  onProgress?.({
+    status: 'running',
+    tier: 2,
+    stage: 'Repairing & unlocking PDF',
+    completed: 0,
+    total: 1,
+    fraction: 0.13,
+  });
+
   const repairedDoc = await PDFDocument.load(normalizedBytes, {
     ignoreEncryption: false,
     throwOnInvalidObject: false,
@@ -597,14 +894,19 @@ async function runTier2QpdfSanitization(
     throw new Error('Repaired PDF remains encrypted or has zero pages.');
   }
 
-  const { cleanPdfBytes, cleanDoc } = await rebuildCleanPdfWithPdfLib(repairedDoc);
-  await verifySanitizedImagesWithPdfJs(cleanPdfBytes, cleanDoc, 'Tier 2');
+  const { cleanPdfBytes, cleanDoc } = await rebuildCleanPdfWithPdfLib(repairedDoc, 2, onProgress);
+  const specialFilterPages = findImageXObjectPages(cleanDoc).filter(
+    (p) => p.hasSpecialFilter || p.hasJbig2Globals
+  );
+  const hasIngestableAnnotations = detectIngestableAnnotations(cleanDoc);
+  await verifySanitizedImagesWithPdfJs(cleanPdfBytes, specialFilterPages, 'Tier 2', onProgress);
 
   return {
     cleanPdfBytes,
     tierUsed: 2,
     wasRepairedOrUnlocked: true,
     warnings: collectedWarnings,
+    hasIngestableAnnotations,
   };
 }
 
@@ -613,7 +915,8 @@ async function runTier2QpdfSanitization(
  */
 async function runTier3VisualSanitization(
   rawBytes: Uint8Array,
-  onPasswordPrompt?: PdfPasswordPromptFn
+  onPasswordPrompt?: PdfPasswordPromptFn,
+  onProgress?: SanitizeProgressCallback
 ): Promise<SanitizedPdfResult> {
   if (typeof document === 'undefined') {
     throw new Error('Tier 3 visual sanitization requires a browser DOM canvas.');
@@ -638,9 +941,19 @@ async function runTier3VisualSanitization(
       throw new Error('PDF contains zero renderable pages.');
     }
 
+    const totalPages = pdfDoc.numPages;
+    onProgress?.({
+      status: 'running',
+      tier: 3,
+      stage: 'Rebuilding pages visually',
+      completed: 0,
+      total: totalPages,
+      fraction: 0,
+    });
+
     const rebuiltDoc = await PDFDocument.create({ updateMetadata: false });
 
-    for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
+    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
       const page = await pdfDoc.getPage(pageNum);
       const baseViewport = page.getViewport({ scale: 1 });
       const maxBaseDim = Math.max(1, baseViewport.width, baseViewport.height);
@@ -692,6 +1005,18 @@ async function runTier3VisualSanitization(
           // ignore
         }
       }
+
+      onProgress?.({
+        status: 'running',
+        tier: 3,
+        stage: 'Rebuilding pages visually',
+        completed: pageNum,
+        total: totalPages,
+        fraction: pageNum / totalPages,
+      });
+      if (pageNum < totalPages) {
+        await yieldToMain();
+      }
     }
 
     const cleanPdfBytes = await rebuiltDoc.save({ useObjectStreams: false });
@@ -723,9 +1048,26 @@ async function runTier3VisualSanitization(
  */
 export async function sanitizeAndNormalizePdf(
   rawBytes: Uint8Array,
-  onPasswordPrompt?: PdfPasswordPromptFn
+  onPasswordPrompt?: PdfPasswordPromptFn,
+  onProgress?: SanitizeProgressCallback
 ): Promise<SanitizedPdfResult> {
+  let lastTotal = 1;
+  const emitProgress: SanitizeProgressCallback | undefined = onProgress
+    ? (p) => {
+        if (p.total > 0) lastTotal = p.total;
+        onProgress(p);
+      }
+    : undefined;
+
   const logResult = (result: SanitizedPdfResult): SanitizedPdfResult => {
+    emitProgress?.({
+      status: 'done',
+      tier: result.tierUsed,
+      stage: 'Complete',
+      completed: lastTotal,
+      total: lastTotal,
+      fraction: 1,
+    });
     console.info(
       `[HezPDF Sanitizer] Document normalized via Tier ${result.tierUsed}` +
         (result.wasRepairedOrUnlocked ? ' (repaired/unlocked)' : '') +
@@ -735,7 +1077,7 @@ export async function sanitizeAndNormalizePdf(
   };
 
   try {
-    return logResult(await runTier1VectorSanitization(rawBytes));
+    return logResult(await runTier1VectorSanitization(rawBytes, emitProgress));
   } catch (tier1Err) {
     console.info('Tier 1 PDF sanitization escalated to Tier 2:', tier1Err);
   }
@@ -743,9 +1085,14 @@ export async function sanitizeAndNormalizePdf(
   let tier2DecryptedBytes: Uint8Array | null = null;
   try {
     return logResult(
-      await runTier2QpdfSanitization(rawBytes, onPasswordPrompt, (bytes) => {
-        tier2DecryptedBytes = bytes;
-      })
+      await runTier2QpdfSanitization(
+        rawBytes,
+        onPasswordPrompt,
+        (bytes) => {
+          tier2DecryptedBytes = bytes;
+        },
+        emitProgress
+      )
     );
   } catch (tier2Err) {
     if (tier2Err instanceof PdfPasswordCancelledError) {
@@ -756,7 +1103,9 @@ export async function sanitizeAndNormalizePdf(
 
   if (tier2DecryptedBytes) {
     try {
-      return logResult(await runTier3VisualSanitization(tier2DecryptedBytes, onPasswordPrompt));
+      return logResult(
+        await runTier3VisualSanitization(tier2DecryptedBytes, onPasswordPrompt, emitProgress)
+      );
     } catch (decryptedTier3Err) {
       if (decryptedTier3Err instanceof PdfPasswordCancelledError) {
         throw decryptedTier3Err;
@@ -765,5 +1114,5 @@ export async function sanitizeAndNormalizePdf(
     }
   }
 
-  return logResult(await runTier3VisualSanitization(rawBytes, onPasswordPrompt));
+  return logResult(await runTier3VisualSanitization(rawBytes, onPasswordPrompt, emitProgress));
 }

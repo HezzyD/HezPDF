@@ -28,6 +28,11 @@ import { normalizeImportedPageGroups } from './pageGroups';
 import { ingestPdfAnnotations } from './pdfIngestion';
 import { flattenAnnotationsToPdf } from './pdfOperations';
 import {
+  createPdfJsLoadingTask,
+  ensurePdfJsWorkerConfigured,
+  wasPdfJsPasswordCancelled,
+} from './pdfJsConfig';
+import {
   PdfPasswordCancelledError,
   PdfPasswordPromptFn,
   SanitizedPdfResult,
@@ -87,6 +92,7 @@ export interface ExtractedHezProject {
   importedPageGroups?: ImportedPageGroup[];
   userModifications?: Partial<HezUserModifications>;
   sanitization?: SanitizedPdfResult;
+  needsBackgroundSanitization?: boolean;
 }
 
 export function uint8ToBase64(bytes: Uint8Array): string {
@@ -339,8 +345,157 @@ export async function exportPdfWithHezProject(params: {
 
 export async function loadPdfOrHezProject(
   incomingBytes: Uint8Array,
-  options?: { onPasswordPrompt?: PdfPasswordPromptFn }
+  options?: { onPasswordPrompt?: PdfPasswordPromptFn; deferSanitization?: boolean }
 ): Promise<ExtractedHezProject> {
+  let effectivePasswordPrompt: PdfPasswordPromptFn | undefined = options?.onPasswordPrompt;
+
+  if (options?.deferSanitization) {
+    let capturedPassword: string | null = null;
+    let promptedForPassword = false;
+    const probePasswordPrompt: PdfPasswordPromptFn | undefined = options?.onPasswordPrompt
+      ? async (isRetry: boolean) => {
+          promptedForPassword = true;
+          const pw = await options.onPasswordPrompt!(isRetry);
+          capturedPassword = pw;
+          return pw;
+        }
+      : undefined;
+
+    await ensurePdfJsWorkerConfigured();
+    const loadingTask = createPdfJsLoadingTask(incomingBytes, probePasswordPrompt);
+    let probeDoc: Awaited<typeof loadingTask.promise> | null = null;
+    let fallBackToSync = false;
+
+    try {
+      try {
+        probeDoc = await loadingTask.promise;
+      } catch (probeErr) {
+        if (wasPdfJsPasswordCancelled(loadingTask)) {
+          throw new PdfPasswordCancelledError();
+        }
+        fallBackToSync = true;
+      }
+
+      if (!fallBackToSync && probeDoc) {
+        if (probeDoc.isPureXfa || probeDoc.numPages <= 0) {
+          fallBackToSync = true;
+        } else if (promptedForPassword) {
+          // User-password-encrypted PDF: unlock synchronously once using the already-entered password
+          // so subsequent PDF.js rendering and editing operate on unlocked bytes without re-prompting.
+          if (capturedPassword !== null && options?.onPasswordPrompt) {
+            let usedCaptured = false;
+            const origPrompt = options.onPasswordPrompt;
+            const savedPw = capturedPassword;
+            effectivePasswordPrompt = async (isRetry: boolean) => {
+              if (!isRetry && !usedCaptured) {
+                usedCaptured = true;
+                return savedPw;
+              }
+              return origPrompt(isRetry);
+            };
+          }
+          fallBackToSync = true;
+        } else {
+          const pageCount = probeDoc.numPages;
+          let isHezProject = false;
+          let originalRawPdfBytes = incomingBytes;
+          let workingPdfBytes = incomingBytes;
+          let annotations: PdfAnnotation[] = [];
+          let ocrBlocks: OcrResultBlock[] = [];
+          let ocrPageMeta: Record<number, OcrPageState> = {};
+          let detectedLinesByPage: Record<number, VectorLineSnapTarget[]> = {};
+          let importedPageGroups: ImportedPageGroup[] | undefined;
+          let userModifications: Partial<HezUserModifications> | undefined;
+
+          try {
+            const attachments = (await probeDoc.getAttachments()) as Record<
+              string,
+              { filename?: string; content?: Uint8Array }
+            > | null;
+            if (attachments && typeof attachments === 'object') {
+              for (const [key, att] of Object.entries(attachments)) {
+                const candidateName =
+                  (att && typeof att.filename === 'string' && att.filename) || key;
+                if (!isHezFileName(candidateName) || !(att?.content instanceof Uint8Array)) {
+                  continue;
+                }
+                const jsonText = new TextDecoder('utf-8').decode(att.content);
+                const parsed = JSON.parse(jsonText) as Partial<HezProjectPayload>;
+                if (
+                  parsed &&
+                  parsed.magic === HEZ_MAGIC &&
+                  typeof parsed.rawPdfBase64 === 'string'
+                ) {
+                  isHezProject = true;
+                  originalRawPdfBytes = base64ToUint8(parsed.rawPdfBase64);
+                  workingPdfBytes =
+                    typeof parsed.workingPdfBase64 === 'string' &&
+                    parsed.workingPdfBase64.length > 0
+                      ? base64ToUint8(parsed.workingPdfBase64)
+                      : originalRawPdfBytes;
+                  annotations = Array.isArray(parsed.annotations)
+                    ? (parsed.annotations as PdfAnnotation[])
+                    : [];
+                  ocrBlocks = Array.isArray(parsed.ocrBlocks)
+                    ? (parsed.ocrBlocks as OcrResultBlock[])
+                    : [];
+                  ocrPageMeta =
+                    parsed.ocrPageMeta && typeof parsed.ocrPageMeta === 'object'
+                      ? (parsed.ocrPageMeta as Record<number, OcrPageState>)
+                      : {};
+                  detectedLinesByPage =
+                    parsed.detectedLinesByPage && typeof parsed.detectedLinesByPage === 'object'
+                      ? (parsed.detectedLinesByPage as Record<number, VectorLineSnapTarget[]>)
+                      : {};
+                  const rawImportedGroups = Array.isArray(parsed.importedPageGroups)
+                    ? (parsed.importedPageGroups as ImportedPageGroup[])
+                    : Array.isArray(parsed.userModifications?.importedPageGroups)
+                    ? (parsed.userModifications?.importedPageGroups as ImportedPageGroup[])
+                    : undefined;
+                  importedPageGroups = normalizeImportedPageGroups(
+                    rawImportedGroups,
+                    pageCount,
+                    parsed.fileName || 'Document.pdf'
+                  );
+                  userModifications = parsed.userModifications;
+                  break;
+                }
+              }
+            }
+          } catch (attErr) {
+            console.warn('Could not inspect PDF.js attachments for .hez payload:', attErr);
+          }
+
+          return {
+            isHezProject,
+            originalRawPdfBytes,
+            workingPdfBytes,
+            pageCount,
+            annotations,
+            ocrBlocks,
+            ocrPageMeta,
+            detectedLinesByPage,
+            importedPageGroups,
+            userModifications,
+            sanitization: undefined,
+            needsBackgroundSanitization: true,
+          };
+        }
+      }
+    } finally {
+      try {
+        await probeDoc?.cleanup();
+      } catch {
+        // ignore
+      }
+      try {
+        await loadingTask.destroy();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   try {
     const pdfDoc = await PDFDocument.load(incomingBytes, {
       ignoreEncryption: true,
@@ -466,7 +621,7 @@ export async function loadPdfOrHezProject(
         try {
           sanitization = await sanitizeAndNormalizePdf(
             workingPdfBytes,
-            options?.onPasswordPrompt
+            effectivePasswordPrompt
           );
           normalizedWorking = sanitization.cleanPdfBytes;
           if (rawWorkingSameAsOriginal) {
@@ -511,6 +666,7 @@ export async function loadPdfOrHezProject(
           importedPageGroups,
           userModifications: parsed.userModifications,
           sanitization,
+          needsBackgroundSanitization: false,
         };
       }
     }
@@ -522,7 +678,7 @@ export async function loadPdfOrHezProject(
   }
 
   // Standard flat PDF: run 3-Tier Sanitization & Normalization Funnel first, then extract native /Annots
-  const sanitized = await sanitizeAndNormalizePdf(incomingBytes, options?.onPasswordPrompt);
+  const sanitized = await sanitizeAndNormalizePdf(incomingBytes, effectivePasswordPrompt);
   const { cleanedBytes, ingestedAnnotations } = await ingestPdfAnnotations(sanitized.cleanPdfBytes);
   let pageCount = 1;
   try {
@@ -545,5 +701,6 @@ export async function loadPdfOrHezProject(
     ocrPageMeta: {},
     detectedLinesByPage: {},
     sanitization: sanitized,
+    needsBackgroundSanitization: false,
   };
 }

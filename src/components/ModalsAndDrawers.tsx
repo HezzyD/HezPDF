@@ -44,6 +44,7 @@ import {
   ExternalLink,
   Printer,
   Settings,
+  Stamp,
 } from 'lucide-react';
 import {
   AnnotationStyle,
@@ -819,6 +820,7 @@ export const FixScanModal: React.FC<{
     pages: number[];
     runOrientation: boolean;
     runDeskew: boolean;
+    runDetectLines: boolean;
     runOcr: boolean;
     ocrSpeedMode: OcrSpeedMode;
   }) => void;
@@ -827,6 +829,7 @@ export const FixScanModal: React.FC<{
     revertRotation: boolean;
     revertDeskew: boolean;
     revertOcr: boolean;
+    revertDetectedLines: boolean;
   }) => void;
 }> = ({
   currentPage,
@@ -846,12 +849,14 @@ export const FixScanModal: React.FC<{
 
   const [runOrientation, setRunOrientation] = useState<boolean>(true);
   const [runDeskew, setRunDeskew] = useState<boolean>(true);
+  const [runDetectLines, setRunDetectLines] = useState<boolean>(false);
   const [runOcr, setRunOcr] = useState<boolean>(true);
   const [ocrSpeedMode, setOcrSpeedMode] = useState<OcrSpeedMode>('fast');
 
   const [revertRotation, setRevertRotation] = useState<boolean>(true);
   const [revertDeskew, setRevertDeskew] = useState<boolean>(true);
   const [revertOcr, setRevertOcr] = useState<boolean>(true);
+  const [revertDetectedLines, setRevertDetectedLines] = useState<boolean>(true);
 
   const resolvedPages = useMemo(() => {
     if (scope === 'current') return [currentPage];
@@ -876,10 +881,14 @@ export const FixScanModal: React.FC<{
     return { ocrCount, deskewCount, rotCount };
   }, [resolvedPages, ocrPageMeta, deskewDiagnostics, rotatedSet]);
 
-  const canRun = resolvedPages.length > 0 && (runOrientation || runDeskew || runOcr) && !isBusy;
+  const effectiveRunDetectLines = runDeskew || runDetectLines;
+  const canRun =
+    resolvedPages.length > 0 &&
+    (runOrientation || runDeskew || runDetectLines || runOcr) &&
+    !isBusy;
   const canRevert =
     resolvedPages.length > 0 &&
-    (revertRotation || revertDeskew || revertOcr) &&
+    (revertRotation || revertDeskew || revertOcr || revertDetectedLines) &&
     (!(revertRotation || revertDeskew) || hasOriginalBytes) &&
     !isBusy;
 
@@ -988,20 +997,46 @@ export const FixScanModal: React.FC<{
                 </div>
               </label>
 
-              <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={runDeskew}
-                  onChange={(e) => setRunDeskew(e.target.checked)}
-                  className="mt-0.5 accent-blue-600"
-                />
-                <div>
-                  <div className="font-semibold text-slate-900">Straighten Skew (Deskew)</div>
-                  <div className="text-[11px] text-slate-500">
-                    Levels tilted scans using detected lines with text-geometry fallback.
+              <div className="p-2 rounded-md border border-slate-200 space-y-2">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={runDeskew}
+                    onChange={(e) => setRunDeskew(e.target.checked)}
+                    className="mt-0.5 accent-blue-600"
+                  />
+                  <div>
+                    <div className="font-semibold text-slate-900">Straighten Skew (Deskew)</div>
+                    <div className="text-[11px] text-slate-500">
+                      Levels tilted scans using detected lines with text-geometry fallback.
+                    </div>
                   </div>
-                </div>
-              </label>
+                </label>
+
+                <label
+                  className={`flex items-start gap-2.5 pt-2 border-t border-slate-100 pl-6 ${
+                    runDeskew ? 'cursor-not-allowed opacity-75' : 'cursor-pointer'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={effectiveRunDetectLines}
+                    disabled={runDeskew}
+                    onChange={(e) => setRunDetectLines(e.target.checked)}
+                    className="mt-0.5 accent-blue-600"
+                  />
+                  <div>
+                    <div className="font-semibold text-slate-900">
+                      Detect Lines (for snapping &amp; form fields)
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {runDeskew
+                        ? 'Included automatically with Deskew'
+                        : 'Detects horizontal and vertical raster lines without running deskew.'}
+                    </div>
+                  </div>
+                </label>
+              </div>
 
               <div className="p-2 rounded-md border border-slate-200 space-y-2">
                 <label className="flex items-start gap-2.5 cursor-pointer">
@@ -1106,6 +1141,21 @@ export const FixScanModal: React.FC<{
                 </div>
               </label>
 
+              <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={revertDetectedLines}
+                  onChange={(e) => setRevertDetectedLines(e.target.checked)}
+                  className="mt-0.5 accent-blue-600"
+                />
+                <div>
+                  <div className="font-semibold text-slate-900">Clear Detected Lines</div>
+                  <div className="text-[11px] text-slate-500">
+                    Clears cached raster lines detected on selected pages.
+                  </div>
+                </div>
+              </label>
+
               {(revertRotation || revertDeskew) && !hasOriginalBytes && (
                 <p className="text-[11px] text-amber-700">
                   Original PDF snapshot is unavailable for geometry revert on this document.
@@ -1138,6 +1188,7 @@ export const FixScanModal: React.FC<{
                   pages: resolvedPages,
                   runOrientation,
                   runDeskew,
+                  runDetectLines: effectiveRunDetectLines,
                   runOcr,
                   ocrSpeedMode,
                 })
@@ -1157,6 +1208,7 @@ export const FixScanModal: React.FC<{
                   revertRotation,
                   revertDeskew,
                   revertOcr,
+                  revertDetectedLines,
                 })
               }
               className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-md disabled:opacity-40 whitespace-nowrap"
@@ -1866,6 +1918,49 @@ function formatByteSize(bytes: number | null | undefined): string {
   return `${bytes} B`;
 }
 
+interface SettingsWindowRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+type SettingsWindowResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+
+let lastSnapSettingsWindowRect: { x: number; y: number; width: number; height: number } | null =
+  null;
+
+function computeDefaultSettingsWindowRect(): SettingsWindowRect {
+  if (typeof window === 'undefined') {
+    return { x: 24, y: 80, width: 680, height: 560 };
+  }
+  const rawWidth = Math.min(720, Math.max(460, window.innerWidth - 32));
+  const rawHeight = Math.min(580, Math.max(360, window.innerHeight - 48));
+  const width = Math.min(rawWidth, Math.max(320, window.innerWidth - 16));
+  const height = Math.min(rawHeight, Math.max(260, window.innerHeight - 16));
+  const x = Math.max(8, Math.round((window.innerWidth - width) / 2));
+  const y = Math.max(8, Math.round((window.innerHeight - height) / 2));
+  return { x, y, width, height };
+}
+
+function clampSettingsWindowRect(rect: SettingsWindowRect): SettingsWindowRect {
+  if (typeof window === 'undefined') return rect;
+  const minW = Math.min(440, Math.max(300, window.innerWidth - 16));
+  const maxW = Math.max(minW, window.innerWidth - 16);
+  const minH = Math.min(320, Math.max(240, window.innerHeight - 16));
+  const maxH = Math.max(minH, window.innerHeight - 16);
+  const width = Math.max(minW, Math.min(maxW, Math.round(rect.width)));
+  const height = Math.max(minH, Math.min(maxH, Math.round(rect.height)));
+  const minVisibleX = Math.min(120, Math.round(width * 0.5), Math.max(48, window.innerWidth - 32));
+  const minX = minVisibleX - width;
+  const maxX = window.innerWidth - minVisibleX;
+  const x = Math.max(minX, Math.min(maxX, Math.round(rect.x)));
+  const minY = 0;
+  const maxY = Math.max(0, window.innerHeight - 40);
+  const y = Math.max(minY, Math.min(maxY, Math.round(rect.y)));
+  return { x, y, width, height };
+}
+
 export const SnapSettingsModal: React.FC<{
   proximity: SnapProximitySettings;
   onChange: (next: SnapProximitySettings) => void;
@@ -1945,7 +2040,8 @@ export const SnapSettingsModal: React.FC<{
   const [debugSearch, setDebugSearch] = useState<string>('');
   const [snapshot, setSnapshot] = useState<PageDebugSnapshot | null>(null);
   const [loadingDebug, setLoadingDebug] = useState<boolean>(false);
-  const [copiedJson, setCopiedJson] = useState<boolean>(false);
+  const [copiedAllJson, setCopiedAllJson] = useState<boolean>(false);
+  const [copiedTabJson, setCopiedTabJson] = useState<boolean>(false);
 
   // OCR Debug Tab state
   const [liveModelCache, setLiveModelCache] = useState<OcrModelAssetStatus[]>([]);
@@ -1955,22 +2051,42 @@ export const SnapSettingsModal: React.FC<{
   const [copiedOcrDiagnostics, setCopiedOcrDiagnostics] = useState<boolean>(false);
   const [copiedOcrFullDiagnostics, setCopiedOcrFullDiagnostics] = useState<boolean>(false);
   const [copiedRawDump, setCopiedRawDump] = useState<boolean>(false);
+  const [showAutoCacheNote, setShowAutoCacheNote] = useState<boolean>(false);
 
-  // Floating panel position (when activeTab === 'inspector') so canvas remains clickable
-  const [panelPos, setPanelPos] = useState<{ x: number; y: number }>(() => {
-    if (typeof window === 'undefined') return { x: 24, y: 100 };
-    return {
-      x: Math.max(16, window.innerWidth - 660),
-      y: 104,
-    };
-  });
+  // Unified floating window geometry (session-only; resets on full reload)
+  const [windowRect, setWindowRect] = useState<SettingsWindowRect>(() =>
+    lastSnapSettingsWindowRect
+      ? clampSettingsWindowRect(lastSnapSettingsWindowRect)
+      : computeDefaultSettingsWindowRect()
+  );
   const dragRef = useRef<{
     startX: number;
     startY: number;
     origX: number;
     origY: number;
   } | null>(null);
+  const resizeRef = useRef<{
+    edge: SettingsWindowResizeEdge;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    origWidth: number;
+    origHeight: number;
+  } | null>(null);
   const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
+
+  useEffect(() => {
+    lastSnapSettingsWindowRect = windowRect;
+  }, [windowRect]);
+
+  useEffect(() => {
+    const handleViewportResize = () => {
+      setWindowRect((prev) => clampSettingsWindowRect(prev));
+    };
+    window.addEventListener('resize', handleViewportResize);
+    return () => window.removeEventListener('resize', handleViewportResize);
+  }, []);
 
   const inspectPageNumber = activeDebugHighlight?.pageNumber ?? currentPage;
   const pageRasterLines = detectedLinesByPage[inspectPageNumber] || [];
@@ -2043,30 +2159,116 @@ export const SnapSettingsModal: React.FC<{
   }, [activeTab, activeDebugHighlight, snapshot, debugFilter, debugSearch]);
 
   const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((activeTab !== 'inspector' && activeTab !== 'ocr') || e.button !== 0) return;
+    if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest('button')) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      origX: panelPos.x,
-      origY: panelPos.y,
+      origX: windowRect.x,
+      origY: windowRect.y,
     };
   };
 
   const handleHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const d = dragRef.current;
     if (!d) return;
-    const maxX = Math.max(16, window.innerWidth - 360);
-    const maxY = Math.max(16, window.innerHeight - 120);
-    setPanelPos({
-      x: Math.max(8, Math.min(maxX, d.origX + (e.clientX - d.startX))),
-      y: Math.max(8, Math.min(maxY, d.origY + (e.clientY - d.startY))),
-    });
+    setWindowRect((prev) =>
+      clampSettingsWindowRect({
+        ...prev,
+        x: d.origX + (e.clientX - d.startX),
+        y: d.origY + (e.clientY - d.startY),
+      })
+    );
   };
 
-  const handleHeaderPointerUp = () => {
+  const handleHeaderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current) return;
     dragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore if capture was already released
+    }
+  };
+
+  const handleHeaderDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    setWindowRect(computeDefaultSettingsWindowRect());
+  };
+
+  const handleResizePointerDown =
+    (edge: SettingsWindowResizeEdge) => (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      resizeRef.current = {
+        edge,
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: windowRect.x,
+        origY: windowRect.y,
+        origWidth: windowRect.width,
+        origHeight: windowRect.height,
+      };
+    };
+
+  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const r = resizeRef.current;
+    if (!r) return;
+    e.stopPropagation();
+    const dx = e.clientX - r.startX;
+    const dy = e.clientY - r.startY;
+    const minW = Math.min(440, Math.max(300, window.innerWidth - 16));
+    const maxW = Math.max(minW, window.innerWidth - 16);
+    const minH = Math.min(320, Math.max(240, window.innerHeight - 16));
+    const maxH = Math.max(minH, window.innerHeight - 16);
+
+    let nextX = r.origX;
+    let nextY = r.origY;
+    let nextWidth = r.origWidth;
+    let nextHeight = r.origHeight;
+
+    if (r.edge.includes('e')) {
+      nextWidth = Math.max(minW, Math.min(maxW, Math.round(r.origWidth + dx)));
+    } else if (r.edge.includes('w')) {
+      const origRight = r.origX + r.origWidth;
+      nextWidth = Math.max(minW, Math.min(maxW, Math.round(r.origWidth - dx)));
+      nextX = origRight - nextWidth;
+    }
+
+    if (r.edge.includes('s')) {
+      nextHeight = Math.max(minH, Math.min(maxH, Math.round(r.origHeight + dy)));
+    } else if (r.edge.includes('n')) {
+      const origBottom = r.origY + r.origHeight;
+      const maxHForTop = Math.min(maxH, Math.max(minH, origBottom));
+      const minHForTitleBar = Math.min(
+        maxHForTop,
+        Math.max(minH, origBottom - Math.max(0, window.innerHeight - 40))
+      );
+      nextHeight = Math.max(minHForTitleBar, Math.min(maxHForTop, Math.round(r.origHeight - dy)));
+      nextY = origBottom - nextHeight;
+    }
+
+    setWindowRect(
+      clampSettingsWindowRect({
+        x: nextX,
+        y: nextY,
+        width: nextWidth,
+        height: nextHeight,
+      })
+    );
+  };
+
+  const handleResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!resizeRef.current) return;
+    e.stopPropagation();
+    resizeRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore if capture was already released
+    }
   };
 
   const fields: Array<{
@@ -2546,76 +2748,84 @@ export const SnapSettingsModal: React.FC<{
     }
   };
 
-  const bodyContent = (
-    <div className="space-y-3.5">
-      {/* Top Mode Switcher */}
-      <div className="grid grid-cols-5 gap-1 p-1 bg-slate-100 rounded-md">
-        <button
-          type="button"
-          onClick={() => onTabChange('proximity')}
-          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
-            activeTab === 'proximity'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">Snapping</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onTabChange('groups')}
-          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
-            activeTab === 'groups'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <FolderKanban className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate tabular-nums">
-            Page Groups ({importedPageGroups.length})
-          </span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onTabChange('inspector')}
-          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
-            activeTab === 'inspector'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <Bug className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">Inspector (P{inspectPageNumber})</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onTabChange('ocr')}
-          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
-            activeTab === 'ocr'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <ScanText className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">OCR (P{currentPage})</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onTabChange('general')}
-          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
-            activeTab === 'general'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <Settings className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">General</span>
-        </button>
-      </div>
+  const windowTitle =
+    activeTab === 'ocr'
+      ? `OCR Diagnostics — Page ${currentPage}`
+      : activeTab === 'inspector'
+      ? `Debug Inspector — Page ${snapshot?.pageNumber ?? inspectPageNumber}`
+      : 'Document & Snapping Settings';
 
+  const tabSwitcher = (
+    <div className="grid grid-cols-5 gap-1 p-1 bg-slate-100 rounded-md">
+      <button
+        type="button"
+        onClick={() => onTabChange('proximity')}
+        className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+          activeTab === 'proximity'
+            ? 'bg-white text-slate-900 shadow-xs'
+            : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate">Snapping</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => onTabChange('groups')}
+        className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+          activeTab === 'groups'
+            ? 'bg-white text-slate-900 shadow-xs'
+            : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        <FolderKanban className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate tabular-nums">
+          Page Groups ({importedPageGroups.length})
+        </span>
+      </button>
+      <button
+        type="button"
+        onClick={() => onTabChange('inspector')}
+        className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+          activeTab === 'inspector'
+            ? 'bg-white text-slate-900 shadow-xs'
+            : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        <Bug className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate">Inspector (P{inspectPageNumber})</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => onTabChange('ocr')}
+        className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+          activeTab === 'ocr'
+            ? 'bg-white text-slate-900 shadow-xs'
+            : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        <ScanText className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate">OCR (P{currentPage})</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => onTabChange('general')}
+        className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+          activeTab === 'general'
+            ? 'bg-white text-slate-900 shadow-xs'
+            : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        <Settings className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate">General</span>
+      </button>
+    </div>
+  );
+
+  const tabBodyContent = (
+    <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
       {activeTab === 'general' ? (
-        <div className="space-y-3.5">
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3.5">
           <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
             <label className="flex items-start gap-2.5 cursor-pointer select-none">
               <input
@@ -2744,27 +2954,77 @@ export const SnapSettingsModal: React.FC<{
             </p>
           </div>
 
-          <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => onResetGeneralSettings?.()}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Reset Defaults</span>
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
-            >
-              Done
-            </button>
+          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-slate-900">Page Memory Cache Budget</div>
+              <span className="text-[11px] font-mono text-slate-500">
+                {generalSettings.pageCacheBudgetMb >= 1024
+                  ? `${generalSettings.pageCacheBudgetMb / 1024} GB`
+                  : `${generalSettings.pageCacheBudgetMb} MB`}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-500 leading-snug">
+              Limits how much RAM is used to keep rendered pages ready for instant scrolling and tab
+              switching. Older pages spill to local cache automatically.
+            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { mb: 256, label: '256 MB' },
+                  { mb: 512, label: '512 MB' },
+                  { mb: 1024, label: '1 GB' },
+                  { mb: 2048, label: '2 GB' },
+                ] as const
+              ).map((opt) => {
+                const isSelected = generalSettings.pageCacheBudgetMb === opt.mb;
+                return (
+                  <button
+                    key={opt.mb}
+                    type="button"
+                    onClick={() => {
+                      setShowAutoCacheNote(false);
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        pageCacheBudgetMb: opt.mb,
+                      });
+                    }}
+                    className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-colors ${
+                      isSelected
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                        : 'bg-white text-slate-700 border-slate-300 hover:border-slate-400 hover:bg-slate-50'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => setShowAutoCacheNote(true)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors ${
+                  showAutoCacheNote
+                    ? 'bg-slate-100 text-slate-800 border-slate-400'
+                    : 'bg-white text-slate-600 border-slate-300 hover:border-slate-400 hover:bg-slate-50'
+                }`}
+              >
+                <span>Auto</span>
+                <span className="px-1.5 py-0.5 rounded bg-slate-200/80 text-[10px] font-medium text-slate-600 leading-none">
+                  Desktop app
+                </span>
+              </button>
+            </div>
+            {showAutoCacheNote && (
+              <div className="px-2.5 py-1.5 rounded bg-blue-50/80 border border-blue-200/80 text-[11px] text-blue-800 leading-snug">
+                Auto RAM detection requires the installed HezPDF desktop app. Choose a manual memory
+                limit for now.
+              </div>
+            )}
           </div>
+
         </div>
       ) : activeTab === 'groups' ? (
-        <div className="space-y-3">
-          <div className="flex items-start justify-between gap-3 p-2.5 rounded-md bg-slate-50 border border-slate-200 text-xs text-slate-700">
+        <div className="flex-1 min-h-0 flex flex-col px-4 py-3 gap-3 overflow-hidden">
+          <div className="shrink-0 flex items-start justify-between gap-3 p-2.5 rounded-md bg-slate-50 border border-slate-200 text-xs text-slate-700">
             <div className="flex items-start gap-2 min-w-0">
               <FolderKanban className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
               <p className="leading-snug">
@@ -2779,11 +3039,11 @@ export const SnapSettingsModal: React.FC<{
           </div>
 
           {importedPageGroups.length === 0 ? (
-            <div className="py-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-md bg-slate-50/60">
+            <div className="flex-1 min-h-0 flex items-center justify-center p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-md bg-slate-50/60">
               Open a PDF document to inspect and manage its imported page groups.
             </div>
           ) : (
-            <div className="max-h-72 overflow-y-auto space-y-2 pr-0.5">
+            <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-0.5">
               {importedPageGroups.map((group) => {
                 const rangeLabel = formatPageGroupRanges(group.pageNumbers);
                 const isSplit =
@@ -2900,18 +3160,9 @@ export const SnapSettingsModal: React.FC<{
             </div>
           )}
 
-          <div className="flex items-center justify-end pt-2 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
-            >
-              Done
-            </button>
-          </div>
         </div>
       ) : activeTab === 'proximity' ? (
-        <>
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">
           <div className="flex items-start gap-2.5 p-2.5 rounded-md bg-cyan-50/70 border border-cyan-200/80 text-xs text-cyan-950">
             <SlidersHorizontal className="w-4 h-4 text-cyan-700 shrink-0 mt-0.5" />
             <p className="leading-snug">
@@ -2947,31 +3198,11 @@ export const SnapSettingsModal: React.FC<{
             ))}
           </div>
 
-          <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={onResetDefaults}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>
-                Reset Defaults ({DEFAULT_SNAP_PROXIMITY.textLineRadiusPx}px /{' '}
-                {DEFAULT_SNAP_PROXIMITY.textEdgeRadiusPx}px)
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
-            >
-              Done
-            </button>
-          </div>
-        </>
+        </div>
       ) : activeTab === 'inspector' ? (
-        <div className="space-y-2.5">
+        <div className="flex-1 min-h-0 flex flex-col px-4 py-3 gap-2.5 overflow-hidden">
           {/* Interactive Hint / Selected Highlight Banner */}
-          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-cyan-50/80 border border-cyan-200 text-[11px] text-cyan-950">
+          <div className="shrink-0 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-cyan-50/80 border border-cyan-200 text-[11px] text-cyan-950">
             <div className="flex items-center gap-2 min-w-0">
               <Crosshair className="w-3.5 h-3.5 text-cyan-700 shrink-0" />
               {activeDebugHighlight ? (
@@ -3000,7 +3231,7 @@ export const SnapSettingsModal: React.FC<{
           </div>
 
           {/* Inspector Summary Metrics */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-md bg-slate-50 border border-slate-200 text-[11px]">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-md bg-slate-50 border border-slate-200 text-[11px]">
             <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums text-slate-700">
               <span>
                 Page:{' '}
@@ -3051,7 +3282,7 @@ export const SnapSettingsModal: React.FC<{
           </div>
 
           {/* Filter & Search Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
             <div className="inline-flex flex-wrap items-center rounded-md border border-slate-200 bg-slate-100 p-0.5 text-[11px]">
               {(
                 [
@@ -3066,7 +3297,10 @@ export const SnapSettingsModal: React.FC<{
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setDebugFilter(tab.id)}
+                  onClick={() => {
+                    onSelectDebugHighlight(null);
+                    setDebugFilter(tab.id);
+                  }}
                   className={`px-2 py-1 rounded font-medium whitespace-nowrap transition-colors ${
                     debugFilter === tab.id
                       ? 'bg-white text-slate-900 shadow-2xs'
@@ -3092,15 +3326,15 @@ export const SnapSettingsModal: React.FC<{
 
           {/* Parsed Elements List */}
           {!pdfDoc ? (
-            <div className="py-10 text-center text-xs text-slate-500 border border-slate-200 rounded-md bg-slate-50/50">
+            <div className="flex-1 min-h-0 flex items-center justify-center p-6 text-center text-xs text-slate-500 border border-slate-200 rounded-md bg-slate-50/50">
               Load a PDF document to inspect raw text and vector elements.
             </div>
           ) : loadingDebug ? (
-            <div className="py-10 text-center text-xs text-slate-500 border border-slate-200 rounded-md bg-slate-50/50">
+            <div className="flex-1 min-h-0 flex items-center justify-center p-6 text-center text-xs text-slate-500 border border-slate-200 rounded-md bg-slate-50/50">
               Extracting page {inspectPageNumber} text items & path operators...
             </div>
           ) : (
-            <div className="max-h-[340px] overflow-auto border border-slate-200 rounded-md divide-y divide-slate-200 bg-white">
+            <div className="flex-1 min-h-0 overflow-auto border border-slate-200 rounded-md divide-y divide-slate-200 bg-white">
               {filteredTextItems.length > 0 && (
                 <div>
                   <div
@@ -3214,192 +3448,132 @@ export const SnapSettingsModal: React.FC<{
                         : 'Snapping Engine Routes'}
                     </span>
                   </div>
-                  {debugFilter === 'horz-lines' || debugFilter === 'vert-lines' ? (
-                    <table className="w-full text-left border-collapse text-[11px]">
-                      <thead className="bg-slate-50 text-[10px] text-slate-500 border-b border-slate-200">
-                        <tr>
-                          <th className="py-1.5 px-2 font-medium w-9">#</th>
-                          <th className="py-1.5 px-1.5 font-medium">
-                            {debugFilter === 'horz-lines' ? 'Y-Pos' : 'X-Pos'}
-                          </th>
-                          <th className="py-1.5 px-1.5 font-medium">
-                            {debugFilter === 'horz-lines' ? 'X-Start' : 'Y-Start'}
-                          </th>
-                          <th className="py-1.5 px-1.5 font-medium">
-                            {debugFilter === 'horz-lines' ? 'X-End' : 'Y-End'}
-                          </th>
-                          <th className="py-1.5 px-1.5 font-medium text-right">Length</th>
-                          <th className="py-1.5 px-1.5 font-medium text-right">Thickness</th>
-                          <th className="py-1.5 px-2 font-medium w-24">Origin</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {filteredVectorLines.map((vl) => {
-                          const isSelected =
-                            activeDebugHighlight?.kind === 'line' &&
-                            activeDebugHighlight.pageNumber === snapshot?.pageNumber &&
-                            activeDebugHighlight.index === vl.index;
-                          const thicknessLabel =
-                            typeof vl.thicknessPt === 'number' && Number.isFinite(vl.thicknessPt)
-                              ? `${vl.thicknessPt.toFixed(2)} pt`
-                              : '—';
-                          return (
-                            <tr
-                              key={`vl-${vl.index}`}
-                              ref={(el) => {
-                                rowRefs.current[`line-${vl.index}`] = el;
-                              }}
-                              onClick={() => {
-                                if (!snapshot) return;
-                                onSelectDebugHighlight({
-                                  pageNumber: snapshot.pageNumber,
-                                  kind: 'line',
-                                  index: vl.index,
-                                  xMinPt: vl.orientation === 'h' ? vl.startPt : vl.posPt,
-                                  yMinPt: vl.orientation === 'h' ? vl.posPt : vl.startPt,
-                                  xMaxPt: vl.orientation === 'h' ? vl.endPt : vl.posPt,
-                                  yMaxPt: vl.orientation === 'h' ? vl.posPt : vl.endPt,
-                                  label: `#${vl.index} ${vl.orientation.toUpperCase()} (${vl.origin}) @ ${vl.posPt.toFixed(1)}pt`,
-                                  classification: vl.origin,
-                                });
-                              }}
-                              className={`cursor-pointer transition-colors ${
-                                isSelected
-                                  ? 'bg-cyan-100/80 ring-1 ring-inset ring-cyan-500'
-                                  : 'hover:bg-slate-50/90'
-                              }`}
-                            >
-                              <td className="py-1.5 px-2 font-mono tabular-nums text-slate-400">
-                                {vl.index}
-                              </td>
-                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-800 font-medium whitespace-nowrap">
-                                {vl.posPt.toFixed(1)} pt
-                              </td>
-                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                                {vl.startPt.toFixed(1)} pt
-                              </td>
-                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                                {vl.endPt.toFixed(1)} pt
-                              </td>
-                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-700 text-right whitespace-nowrap">
-                                {vl.lengthPt.toFixed(1)} pt
-                              </td>
-                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 text-right whitespace-nowrap">
-                                {thicknessLabel}
-                              </td>
-                              <td className="py-1.5 px-2 whitespace-nowrap">
-                                <span
-                                  className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                                    vl.origin === 'line-equiv-text'
-                                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                  {(() => {
+                    const isAxisSpecificTab =
+                      debugFilter === 'horz-lines' || debugFilter === 'vert-lines';
+                    return (
+                      <table className="w-full text-left border-collapse text-[11px]">
+                        <thead className="bg-slate-50 text-[10px] text-slate-500 border-b border-slate-200">
+                          <tr>
+                            <th className="py-1.5 px-2 font-medium w-9">#</th>
+                            {!isAxisSpecificTab && (
+                              <th className="py-1.5 px-1.5 font-medium w-10">Axis</th>
+                            )}
+                            <th className="py-1.5 px-1.5 font-medium">
+                              {debugFilter === 'horz-lines'
+                                ? 'Y-Pos'
+                                : debugFilter === 'vert-lines'
+                                ? 'X-Pos'
+                                : 'Pos'}
+                            </th>
+                            <th className="py-1.5 px-1.5 font-medium">
+                              {debugFilter === 'horz-lines'
+                                ? 'X-Start'
+                                : debugFilter === 'vert-lines'
+                                ? 'Y-Start'
+                                : 'Start'}
+                            </th>
+                            <th className="py-1.5 px-1.5 font-medium">
+                              {debugFilter === 'horz-lines'
+                                ? 'X-End'
+                                : debugFilter === 'vert-lines'
+                                ? 'Y-End'
+                                : 'End'}
+                            </th>
+                            <th className="py-1.5 px-1.5 font-medium text-right">Length</th>
+                            <th className="py-1.5 px-1.5 font-medium text-right">Thickness</th>
+                            <th className="py-1.5 px-2 font-medium w-24">Origin</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {filteredVectorLines.map((vl) => {
+                            const isSelected =
+                              activeDebugHighlight?.kind === 'line' &&
+                              activeDebugHighlight.pageNumber === snapshot?.pageNumber &&
+                              activeDebugHighlight.index === vl.index;
+                            const thicknessLabel =
+                              typeof vl.thicknessPt === 'number' && Number.isFinite(vl.thicknessPt)
+                                ? `${vl.thicknessPt.toFixed(2)} pt`
+                                : '—';
+                            return (
+                              <tr
+                                key={`vl-${vl.index}`}
+                                ref={(el) => {
+                                  rowRefs.current[`line-${vl.index}`] = el;
+                                }}
+                                onClick={() => {
+                                  if (!snapshot) return;
+                                  onSelectDebugHighlight({
+                                    pageNumber: snapshot.pageNumber,
+                                    kind: 'line',
+                                    index: vl.index,
+                                    xMinPt: vl.orientation === 'h' ? vl.startPt : vl.posPt,
+                                    yMinPt: vl.orientation === 'h' ? vl.posPt : vl.startPt,
+                                    xMaxPt: vl.orientation === 'h' ? vl.endPt : vl.posPt,
+                                    yMaxPt: vl.orientation === 'h' ? vl.posPt : vl.endPt,
+                                    label: `#${vl.index} ${vl.orientation.toUpperCase()} (${vl.origin}) @ ${vl.posPt.toFixed(1)}pt`,
+                                    classification: vl.origin,
+                                  });
+                                }}
+                                className={`cursor-pointer transition-colors ${
+                                  isSelected
+                                    ? 'bg-cyan-100/80 ring-1 ring-inset ring-cyan-500'
+                                    : 'hover:bg-slate-50/90'
+                                }`}
+                              >
+                                <td className="py-1.5 px-2 font-mono tabular-nums text-slate-400">
+                                  {vl.index}
+                                </td>
+                                {!isAxisSpecificTab && (
+                                  <td className="py-1.5 px-1.5 font-mono font-semibold text-slate-800 uppercase">
+                                    {vl.orientation === 'h' ? 'H' : 'V'}
+                                  </td>
+                                )}
+                                <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-800 font-medium whitespace-nowrap">
+                                  {!isAxisSpecificTab
+                                    ? `${vl.orientation === 'h' ? 'y=' : 'x='}${vl.posPt.toFixed(1)} pt`
+                                    : `${vl.posPt.toFixed(1)} pt`}
+                                </td>
+                                <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                                  {vl.startPt.toFixed(1)} pt
+                                </td>
+                                <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                                  {vl.endPt.toFixed(1)} pt
+                                </td>
+                                <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-700 text-right whitespace-nowrap">
+                                  {vl.lengthPt.toFixed(1)} pt
+                                </td>
+                                <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 text-right whitespace-nowrap">
+                                  {thicknessLabel}
+                                </td>
+                                <td className="py-1.5 px-2 whitespace-nowrap">
+                                  <span
+                                    className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                      vl.origin === 'line-equiv-text'
+                                        ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                        : vl.origin === 'text-grid'
+                                        ? 'bg-purple-50 text-purple-700 border border-purple-200'
+                                        : vl.origin === 'raster-line'
+                                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                        : 'bg-cyan-50 text-cyan-800 border border-cyan-200'
+                                    }`}
+                                  >
+                                    {vl.origin === 'line-equiv-text'
+                                      ? 'Line-Equiv'
                                       : vl.origin === 'text-grid'
-                                      ? 'bg-purple-50 text-purple-700 border border-purple-200'
+                                      ? 'Text Grid'
                                       : vl.origin === 'raster-line'
-                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                      : 'bg-cyan-50 text-cyan-800 border border-cyan-200'
-                                  }`}
-                                >
-                                  {vl.origin === 'line-equiv-text'
-                                    ? 'Line-Equiv'
-                                    : vl.origin === 'text-grid'
-                                    ? 'Text Grid'
-                                    : vl.origin === 'raster-line'
-                                    ? 'Raster Line'
-                                    : 'PDF Vector'}
-                                </span>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  ) : (
-                    <table className="w-full text-left border-collapse text-[11px]">
-                      <thead className="bg-slate-50 text-[10px] text-slate-500 border-b border-slate-200">
-                        <tr>
-                          <th className="py-1.5 px-2 font-medium w-9">#</th>
-                          <th className="py-1.5 px-1.5 font-medium w-12">Axis</th>
-                          <th className="py-1.5 px-1.5 font-medium w-24">Origin</th>
-                          <th className="py-1.5 px-1.5 font-medium">Axis Pos</th>
-                          <th className="py-1.5 px-1.5 font-medium">Span (start → end)</th>
-                          <th className="py-1.5 px-2 font-medium text-right w-18">Length</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {filteredVectorLines.map((vl) => {
-                          const isSelected =
-                            activeDebugHighlight?.kind === 'line' &&
-                            activeDebugHighlight.pageNumber === snapshot?.pageNumber &&
-                            activeDebugHighlight.index === vl.index;
-                          return (
-                            <tr
-                              key={`vl-${vl.index}`}
-                              ref={(el) => {
-                                rowRefs.current[`line-${vl.index}`] = el;
-                              }}
-                              onClick={() => {
-                                if (!snapshot) return;
-                                onSelectDebugHighlight({
-                                  pageNumber: snapshot.pageNumber,
-                                  kind: 'line',
-                                  index: vl.index,
-                                  xMinPt: vl.orientation === 'h' ? vl.startPt : vl.posPt,
-                                  yMinPt: vl.orientation === 'h' ? vl.posPt : vl.startPt,
-                                  xMaxPt: vl.orientation === 'h' ? vl.endPt : vl.posPt,
-                                  yMaxPt: vl.orientation === 'h' ? vl.posPt : vl.endPt,
-                                  label: `#${vl.index} ${vl.orientation.toUpperCase()} (${vl.origin}) @ ${vl.posPt.toFixed(1)}pt`,
-                                  classification: vl.origin,
-                                });
-                              }}
-                              className={`cursor-pointer transition-colors ${
-                                isSelected
-                                  ? 'bg-cyan-100/80 ring-1 ring-inset ring-cyan-500'
-                                  : 'hover:bg-slate-50/90'
-                              }`}
-                            >
-                              <td className="py-1.5 px-2 font-mono tabular-nums text-slate-400">
-                                {vl.index}
-                              </td>
-                              <td className="py-1.5 px-1.5 font-mono font-semibold text-slate-800 uppercase">
-                                {vl.orientation === 'h' ? 'H' : 'V'}
-                              </td>
-                              <td className="py-1.5 px-1.5">
-                                <span
-                                  className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                                    vl.origin === 'line-equiv-text'
-                                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
-                                      : vl.origin === 'text-grid'
-                                      ? 'bg-purple-50 text-purple-700 border border-purple-200'
-                                      : vl.origin === 'raster-line'
-                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                      : 'bg-cyan-50 text-cyan-800 border border-cyan-200'
-                                  }`}
-                                >
-                                  {vl.origin === 'line-equiv-text'
-                                    ? 'Line-Equiv'
-                                    : vl.origin === 'text-grid'
-                                    ? 'Text Grid'
-                                    : vl.origin === 'raster-line'
-                                    ? 'Raster Line'
-                                    : 'PDF Vector'}
-                                </span>
-                              </td>
-                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-700">
-                                {vl.orientation === 'h' ? 'y=' : 'x='}
-                                {vl.posPt.toFixed(1)} pt
-                              </td>
-                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600">
-                                {vl.startPt.toFixed(1)} → {vl.endPt.toFixed(1)} pt
-                              </td>
-                              <td className="py-1.5 px-2 font-mono tabular-nums text-slate-700 text-right">
-                                {vl.lengthPt.toFixed(1)} pt
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  )}
+                                      ? 'Raster Line'
+                                      : 'PDF Vector'}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    );
+                  })()}
                 </div>
               )}
 
@@ -3411,34 +3585,11 @@ export const SnapSettingsModal: React.FC<{
             </div>
           )}
 
-          <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-            <button
-              type="button"
-              disabled={!snapshot}
-              onClick={() => {
-                if (!snapshot) return;
-                navigator.clipboard?.writeText(JSON.stringify(snapshot, null, 2)).catch(() => {});
-                setCopiedJson(true);
-                setTimeout(() => setCopiedJson(false), 1800);
-              }}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md disabled:opacity-40"
-            >
-              {copiedJson ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copiedJson ? 'Copied JSON' : 'Copy Snapshot JSON'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
-            >
-              Done
-            </button>
-          </div>
         </div>
       ) : (
-        <div className="space-y-2.5">
+        <div className="flex-1 min-h-0 flex flex-col px-4 py-3 gap-2.5 overflow-hidden">
           {/* Page OCR Status & Quick Mode Test Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-md bg-slate-50 border border-slate-200 text-[11px]">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-md bg-slate-50 border border-slate-200 text-[11px]">
             <div className="flex flex-wrap items-center gap-2 text-slate-700">
               <span className="font-semibold text-slate-900">Page {currentPage}</span>
               <span className="font-mono">
@@ -3477,7 +3628,7 @@ export const SnapSettingsModal: React.FC<{
             )}
           </div>
 
-          <div className="max-h-[410px] overflow-auto space-y-2.5 pr-0.5">
+          <div className="flex-1 min-h-0 overflow-y-auto space-y-2.5 pr-0.5">
             {/* Word-Spacing Threshold & Tuning */}
             <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
               <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-slate-600">
@@ -4008,96 +4159,289 @@ export const SnapSettingsModal: React.FC<{
             </div>
           </div>
 
-          <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => handleCopyOcrDiagnostics('compact')}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-md"
-              >
-                {copiedOcrDiagnostics ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-                <span>{copiedOcrDiagnostics ? 'Copied Compact' : 'Copy Compact'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleCopyOcrDiagnostics('full')}
-                title="Copy full diagnostics including box coordinates and all model URLs"
-                className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 border border-slate-200 bg-slate-50 hover:bg-slate-100 rounded-md"
-              >
-                {copiedOcrFullDiagnostics ? (
-                  <Check className="w-3 h-3 text-emerald-600" />
-                ) : (
-                  <Copy className="w-3 h-3" />
-                )}
-                <span>{copiedOcrFullDiagnostics ? 'Copied Full' : 'Copy Full'}</span>
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
-            >
-              Done
-            </button>
-          </div>
         </div>
       )}
     </div>
   );
 
-  // In Debug Inspector / OCR Diagnostics mode, render as a non-blocking draggable floating window so PDF canvas stays visible & clickable
-  if (activeTab === 'inspector' || activeTab === 'ocr') {
-    return (
-      <OverlayPortal id="snap-settings-modal">
-        {({ zIndex, bringToFront }) => (
-          <div
-            data-overlay-floating="true"
-            onPointerDownCapture={bringToFront}
-            style={{ left: panelPos.x, top: panelPos.y, zIndex }}
-            className="fixed w-[660px] max-w-[calc(100vw-2rem)] bg-white rounded-lg border border-slate-300 shadow-2xl overflow-hidden"
+  const pinnedFooter = (
+    <div className="shrink-0 px-4 py-2.5 pr-6 border-t border-slate-200 bg-slate-50/70">
+      {activeTab === 'general' ? (
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => onResetGeneralSettings?.()}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
           >
-            <div
-              onPointerDown={handleHeaderPointerDown}
-              onPointerMove={handleHeaderPointerMove}
-              onPointerUp={handleHeaderPointerUp}
-              className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Reset Defaults</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shrink-0"
+          >
+            Done
+          </button>
+        </div>
+      ) : activeTab === 'groups' ? (
+        <div className="flex items-center justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shrink-0"
+          >
+            Done
+          </button>
+        </div>
+      ) : activeTab === 'proximity' ? (
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={onResetDefaults}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>
+              Reset Defaults ({DEFAULT_SNAP_PROXIMITY.textLineRadiusPx}px /{' '}
+              {DEFAULT_SNAP_PROXIMITY.textEdgeRadiusPx}px)
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shrink-0"
+          >
+            Done
+          </button>
+        </div>
+      ) : activeTab === 'inspector' ? (
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              disabled={!snapshot}
+              onClick={() => {
+                if (!snapshot) return;
+                navigator.clipboard?.writeText(JSON.stringify(snapshot, null, 2)).catch(() => {});
+                setCopiedAllJson(true);
+                setTimeout(() => setCopiedAllJson(false), 1800);
+              }}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-md disabled:opacity-40"
             >
-              <div className="flex items-center gap-2">
-                <GripHorizontal className="w-4 h-4 text-slate-400" />
-                <h3 className="text-sm font-semibold text-slate-900">
-                  {activeTab === 'ocr'
-                    ? `OCR Diagnostics — Page ${currentPage}`
-                    : `Debug Inspector — Page ${snapshot?.pageNumber ?? inspectPageNumber}`}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={onClose}
-                className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70 transition-colors"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-4">{bodyContent}</div>
+              {copiedAllJson ? (
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              <span>{copiedAllJson ? 'Copied All' : 'Copy All'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={!snapshot}
+              onClick={() => {
+                if (!snapshot) return;
+                const payload = {
+                  pageNumber: snapshot.pageNumber,
+                  pageWidthPt: snapshot.pageWidthPt,
+                  pageHeightPt: snapshot.pageHeightPt,
+                  filter: debugFilter,
+                  search: debugSearch || undefined,
+                  ...(filteredTextItems.length > 0 ? { textItems: filteredTextItems } : {}),
+                  ...(filteredVectorLines.length > 0 ? { vectorLines: filteredVectorLines } : {}),
+                };
+                navigator.clipboard?.writeText(JSON.stringify(payload, null, 2)).catch(() => {});
+                setCopiedTabJson(true);
+                setTimeout(() => setCopiedTabJson(false), 1800);
+              }}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-md disabled:opacity-40"
+            >
+              {copiedTabJson ? (
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              <span>{copiedTabJson ? 'Copied Tab' : 'Copy This Tab'}</span>
+            </button>
+            <span className="text-[10px] text-slate-400 select-none pl-0.5">JSON format</span>
           </div>
-        )}
-      </OverlayPortal>
-    );
-  }
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shrink-0"
+          >
+            Done
+          </button>
+        </div>
+      ) : (
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => handleCopyOcrDiagnostics('compact')}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-md"
+            >
+              {copiedOcrDiagnostics ? (
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              <span>{copiedOcrDiagnostics ? 'Copied Compact' : 'Copy Compact'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleCopyOcrDiagnostics('full')}
+              title="Copy full diagnostics including box coordinates and all model URLs"
+              className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 border border-slate-200 bg-slate-50 hover:bg-slate-100 rounded-md"
+            >
+              {copiedOcrFullDiagnostics ? (
+                <Check className="w-3 h-3 text-emerald-600" />
+              ) : (
+                <Copy className="w-3 h-3" />
+              )}
+              <span>{copiedOcrFullDiagnostics ? 'Copied Full' : 'Copy Full'}</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shrink-0"
+          >
+            Done
+          </button>
+        </div>
+      )}
+    </div>
+  );
 
   return (
-    <ModalShell
-      overlayId="snap-settings-modal"
-      title="Document & Snapping Settings"
-      onClose={onClose}
-      maxWidth="max-w-xl"
-    >
-      {bodyContent}
-    </ModalShell>
+    <OverlayPortal id="snap-settings-modal">
+      {({ zIndex, bringToFront }) => (
+        <div
+          data-overlay-floating="true"
+          onPointerDownCapture={bringToFront}
+          style={{
+            left: windowRect.x,
+            top: windowRect.y,
+            width: windowRect.width,
+            height: windowRect.height,
+            zIndex,
+          }}
+          className="fixed bg-white rounded-lg border border-slate-300 shadow-2xl overflow-hidden flex flex-col"
+        >
+          {/* Pinned Draggable Header */}
+          <div
+            onPointerDown={handleHeaderPointerDown}
+            onPointerMove={handleHeaderPointerMove}
+            onPointerUp={handleHeaderPointerUp}
+            onPointerCancel={handleHeaderPointerUp}
+            onDoubleClick={handleHeaderDoubleClick}
+            title="Drag to move · Double-click to reset position and size"
+            className="shrink-0 flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <GripHorizontal className="w-4 h-4 text-slate-400 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-900 truncate">{windowTitle}</h3>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close settings"
+              className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70 transition-colors shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Pinned 5-Tab Switcher */}
+          <div className="shrink-0 px-4 pt-3 pb-2.5 border-b border-slate-100 bg-white">
+            {tabSwitcher}
+          </div>
+
+          {/* Scrollable / Flexible Tab Body */}
+          {tabBodyContent}
+
+          {/* Pinned Footer Controls */}
+          {pinnedFooter}
+
+          {/* Edge & Corner Resize Handles */}
+          <div
+            aria-hidden="true"
+            onPointerDown={handleResizePointerDown('n')}
+            onPointerMove={handleResizePointerMove}
+            onPointerUp={handleResizePointerUp}
+            onPointerCancel={handleResizePointerUp}
+            className="absolute top-0 left-3 right-3 h-1.5 cursor-ns-resize touch-none"
+          />
+          <div
+            aria-hidden="true"
+            onPointerDown={handleResizePointerDown('s')}
+            onPointerMove={handleResizePointerMove}
+            onPointerUp={handleResizePointerUp}
+            onPointerCancel={handleResizePointerUp}
+            className="absolute bottom-0 left-3 right-4 h-1.5 cursor-ns-resize touch-none"
+          />
+          <div
+            aria-hidden="true"
+            onPointerDown={handleResizePointerDown('w')}
+            onPointerMove={handleResizePointerMove}
+            onPointerUp={handleResizePointerUp}
+            onPointerCancel={handleResizePointerUp}
+            className="absolute top-3 bottom-3 left-0 w-1.5 cursor-ew-resize touch-none"
+          />
+          <div
+            aria-hidden="true"
+            onPointerDown={handleResizePointerDown('e')}
+            onPointerMove={handleResizePointerMove}
+            onPointerUp={handleResizePointerUp}
+            onPointerCancel={handleResizePointerUp}
+            className="absolute top-3 bottom-4 right-0 w-1.5 cursor-ew-resize touch-none"
+          />
+          <div
+            aria-hidden="true"
+            onPointerDown={handleResizePointerDown('nw')}
+            onPointerMove={handleResizePointerMove}
+            onPointerUp={handleResizePointerUp}
+            onPointerCancel={handleResizePointerUp}
+            className="absolute top-0 left-0 w-3 h-3 cursor-nwse-resize touch-none"
+          />
+          <div
+            aria-hidden="true"
+            onPointerDown={handleResizePointerDown('ne')}
+            onPointerMove={handleResizePointerMove}
+            onPointerUp={handleResizePointerUp}
+            onPointerCancel={handleResizePointerUp}
+            className="absolute top-0 right-0 w-2.5 h-2.5 cursor-nesw-resize touch-none"
+          />
+          <div
+            aria-hidden="true"
+            onPointerDown={handleResizePointerDown('sw')}
+            onPointerMove={handleResizePointerMove}
+            onPointerUp={handleResizePointerUp}
+            onPointerCancel={handleResizePointerUp}
+            className="absolute bottom-0 left-0 w-3 h-3 cursor-nesw-resize touch-none"
+          />
+          <div
+            role="presentation"
+            title="Drag to resize window"
+            onPointerDown={handleResizePointerDown('se')}
+            onPointerMove={handleResizePointerMove}
+            onPointerUp={handleResizePointerUp}
+            onPointerCancel={handleResizePointerUp}
+            className="absolute bottom-0 right-0 w-4 h-4 cursor-nwse-resize touch-none flex items-end justify-end p-0.5 text-slate-400 hover:text-slate-600 transition-colors"
+          >
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+              <path
+                d="M9 1L1 9M9 4.5L4.5 9M9 8L8 9"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinecap="round"
+              />
+            </svg>
+          </div>
+        </div>
+      )}
+    </OverlayPortal>
   );
 };
 
@@ -4346,7 +4690,7 @@ export const LineCapListModal: React.FC<{
         <div className="flex items-center justify-between pt-1">
           <button
             type="button"
-            onClick={() => onUpdateToolCapList(selectedTool, createDefaultLineCapListConfig())}
+            onClick={() => onUpdateToolCapList(selectedTool, createDefaultLineCapListConfig(selectedTool))}
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-300 rounded-md hover:bg-slate-50"
           >
             <RotateCcw className="w-3.5 h-3.5" />
@@ -5915,6 +6259,7 @@ export const SavedTextFloatingWidget: React.FC<{
   onTogglePin: () => void;
   onOpenEditModal: () => void;
   onOpenSignatureDropdown: () => void;
+  onOpenStampDropdown: () => void;
   onClose: () => void;
 }> = ({
   entries,
@@ -5931,6 +6276,7 @@ export const SavedTextFloatingWidget: React.FC<{
   onTogglePin,
   onOpenEditModal,
   onOpenSignatureDropdown,
+  onOpenStampDropdown,
   onClose,
 }) => {
   const widgetRef = useRef<HTMLDivElement | null>(null);
@@ -6890,24 +7236,34 @@ export const SavedTextFloatingWidget: React.FC<{
           </div>
         )}
 
-        {/* Footer: Signatures (Pacifico) + Edit list */}
-        <div className="border-t border-slate-200 bg-slate-50 px-2 py-1.5 flex items-center gap-1.5">
+        {/* Footer: Signatures (Pacifico) + Stamps + Edit list */}
+        <div className="border-t border-slate-200 bg-slate-50 px-2 py-1.5 flex items-center gap-1">
           <button
             type="button"
             onClick={onOpenSignatureDropdown}
-            title="Open Signatures & Stamps menu"
+            title="Open Signatures menu"
             style={{ fontFamily: '"Pacifico", cursive' }}
-            className="flex-1 flex items-center justify-center px-2.5 py-1 rounded text-[14px] leading-tight text-slate-700 hover:text-blue-700 hover:bg-blue-50 border border-transparent hover:border-blue-200 transition-colors"
+            className="flex-1 flex items-center justify-center px-2 py-1 rounded text-[14px] leading-tight text-slate-700 hover:text-blue-700 hover:bg-blue-50 border border-transparent hover:border-blue-200 transition-colors whitespace-nowrap"
           >
             Signatures
           </button>
           <div className="w-px h-4 bg-slate-200 shrink-0" />
           <button
             type="button"
-            onClick={onOpenEditModal}
-            className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium text-slate-700 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+            onClick={onOpenStampDropdown}
+            title="Open Stamps menu"
+            className="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium text-slate-700 hover:text-blue-700 hover:bg-blue-50 border border-transparent hover:border-blue-200 transition-colors whitespace-nowrap"
           >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <Stamp className="w-3.5 h-3.5 shrink-0" />
+            <span>Stamps</span>
+          </button>
+          <div className="w-px h-4 bg-slate-200 shrink-0" />
+          <button
+            type="button"
+            onClick={onOpenEditModal}
+            className="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium text-slate-700 hover:text-blue-700 hover:bg-blue-50 transition-colors whitespace-nowrap"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
             <span>Edit list</span>
           </button>
         </div>

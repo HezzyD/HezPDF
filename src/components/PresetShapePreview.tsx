@@ -19,9 +19,14 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
     1.8
   );
 
+  const resolvedTextColor =
+    preset.textColor || preset.overrideValues?.textColor || '#0F172A';
+  const resolvedTextOp =
+    preset.textOpacity ?? preset.overrideValues?.textOpacity ?? 1;
+
   // Area Highlight & Text Highlight: strictly borderless swatch ONLY
   if (tool === 'area-highlight' || tool === 'highlight') {
-    const hlColor = fill === 'none' ? '#FFED00' : fill;
+    const hlColor = fill === 'none' ? '#FFF300' : fill;
     return (
       <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
         <rect
@@ -84,7 +89,7 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
           y1="14"
           x2="17"
           y2="4"
-          stroke={border === 'none' ? '#2563EB' : border}
+          stroke={border === 'none' ? '#DC2626' : border}
           strokeOpacity={Math.max(0.2, borderOp)}
           strokeWidth="2.4"
           strokeDasharray={dash}
@@ -118,7 +123,7 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
 
   // Distance tool
   if (tool === 'distance') {
-    const c = border === 'none' ? '#2563EB' : border;
+    const c = border === 'none' ? '#DC2626' : border;
     return (
       <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
         <g opacity={Math.max(0.2, borderOp)}>
@@ -189,26 +194,23 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
 
   // Typewriter Presets (Locked Default 1 + independent custom/stock Typewriter presets)
   if (tool === 'typewriter') {
-    const txtColor =
-      preset.saveMoreOptions && preset.overrideKeys.includes('textColor') && preset.overrideValues.textColor
-        ? preset.overrideValues.textColor
-        : '#0F172A';
-    const showBox =
-      !preset.isLocked &&
-      ((border !== 'none' && borderOp > 0) || (fill !== 'none' && fillOp > 0));
+    const hasBorder = border !== 'none' && borderOp > 0;
+    const hasFill = fill !== 'none' && fillOp > 0;
+    const showBox = !preset.isLocked && (hasBorder || hasFill);
     if (!showBox) {
       return (
         <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
           <text
             x="10"
-            y="12.5"
+            y="12.8"
             textAnchor="middle"
-            fontSize="11"
-            fontWeight="700"
+            fontSize="11.5"
+            fontWeight="800"
             fontFamily="sans-serif"
-            fill={txtColor}
+            fill={resolvedTextColor}
+            fillOpacity={resolvedTextOp}
           >
-            T
+            A
           </text>
         </svg>
       );
@@ -222,22 +224,23 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
           height="12"
           rx="1.5"
           fill={fill}
-          fillOpacity={fill === 'none' ? 0 : Math.max(0.25, fillOp)}
-          stroke={border}
-          strokeOpacity={borderOp}
-          strokeWidth="1.6"
-          strokeDasharray={dash}
+          fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
+          stroke={hasBorder ? border : '#CBD5E1'}
+          strokeOpacity={hasBorder ? borderOp : 0.9}
+          strokeWidth={hasBorder ? '1.7' : '0.9'}
+          strokeDasharray={hasBorder ? dash : '2 1.5'}
         />
         <text
           x="10"
-          y="12"
+          y="12.4"
           textAnchor="middle"
-          fontSize="9.5"
-          fontWeight="700"
+          fontSize="10"
+          fontWeight="800"
           fontFamily="sans-serif"
-          fill={txtColor}
+          fill={resolvedTextColor}
+          fillOpacity={resolvedTextOp}
         >
-          T
+          A
         </text>
       </svg>
     );
@@ -245,10 +248,8 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
 
   // Callout tool
   if (tool === 'callout') {
-    const txtColor =
-      preset.saveMoreOptions && preset.overrideKeys.includes('textColor') && preset.overrideValues.textColor
-        ? preset.overrideValues.textColor
-        : '#0F172A';
+    const hasBorder = border !== 'none' && borderOp > 0;
+    const hasFill = fill !== 'none' && fillOp > 0;
     return (
       <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
         <line
@@ -256,8 +257,8 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
           y1="12"
           x2="2"
           y2="16"
-          stroke={border === 'none' ? '#DC2626' : border}
-          strokeOpacity={borderOp}
+          stroke={hasBorder ? border : '#DC2626'}
+          strokeOpacity={hasBorder ? borderOp : 0.65}
           strokeWidth="1.6"
           strokeLinecap="round"
         />
@@ -268,14 +269,23 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
           height="11"
           rx="1.5"
           fill={fill}
-          fillOpacity={fill === 'none' ? 0 : Math.max(0.25, fillOp)}
-          stroke={border}
-          strokeOpacity={borderOp}
-          strokeWidth="1.8"
-          strokeDasharray={dash}
+          fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
+          stroke={hasBorder ? border : '#CBD5E1'}
+          strokeOpacity={hasBorder ? borderOp : 0.9}
+          strokeWidth={hasBorder ? '1.7' : '0.9'}
+          strokeDasharray={hasBorder ? dash : '2 1.5'}
         />
-        <text x="11" y="10" textAnchor="middle" fontSize="7" fontWeight="700" fill={txtColor}>
-          Aa
+        <text
+          x="11"
+          y="10.4"
+          textAnchor="middle"
+          fontSize="8.5"
+          fontWeight="800"
+          fontFamily="sans-serif"
+          fill={resolvedTextColor}
+          fillOpacity={resolvedTextOp}
+        >
+          A
         </text>
       </svg>
     );
@@ -283,32 +293,43 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
 
   // Form Text Field
   if (tool === 'form-textfield') {
+    const hasBorder = border !== 'none' && borderOp > 0;
+    const hasFill = fill !== 'none' && fillOp > 0;
     return (
       <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
         <rect
           x="2"
-          y="4"
+          y="3.5"
           width="16"
-          height="10"
+          height="11"
           rx="1.5"
           fill={fill}
-          fillOpacity={fill === 'none' ? 0 : Math.max(0.25, fillOp)}
-          stroke={border}
-          strokeOpacity={borderOp}
-          strokeWidth="1.7"
-          strokeDasharray={dash}
+          fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
+          stroke={hasBorder ? border : '#CBD5E1'}
+          strokeOpacity={hasBorder ? borderOp : 0.9}
+          strokeWidth={hasBorder ? '1.6' : '0.9'}
+          strokeDasharray={hasBorder ? dash : '2 1.5'}
         />
-        <line x1="5" y1="6.5" x2="5" y2="11.5" stroke="#0F172A" strokeWidth="1.3" />
+        <text
+          x="10"
+          y="12.2"
+          textAnchor="middle"
+          fontSize="9.2"
+          fontWeight="800"
+          fontFamily="sans-serif"
+          fill={resolvedTextColor}
+          fillOpacity={resolvedTextOp}
+        >
+          A
+        </text>
       </svg>
     );
   }
 
   // Textbox Presets
   if (tool === 'textbox') {
-    const txtColor =
-      preset.saveMoreOptions && preset.overrideKeys.includes('textColor') && preset.overrideValues.textColor
-        ? preset.overrideValues.textColor
-        : '#0F172A';
+    const hasBorder = border !== 'none' && borderOp > 0;
+    const hasFill = fill !== 'none' && fillOp > 0;
     return (
       <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
         <rect
@@ -318,14 +339,23 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
           height="12"
           rx="1.5"
           fill={fill}
-          fillOpacity={fill === 'none' ? 0 : Math.max(0.25, fillOp)}
-          stroke={border}
-          strokeOpacity={borderOp}
-          strokeWidth="1.8"
-          strokeDasharray={dash}
+          fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
+          stroke={hasBorder ? border : '#CBD5E1'}
+          strokeOpacity={hasBorder ? borderOp : 0.9}
+          strokeWidth={hasBorder ? '1.7' : '0.9'}
+          strokeDasharray={hasBorder ? dash : '2 1.5'}
         />
-        <text x="10" y="11.5" textAnchor="middle" fontSize="7.5" fontWeight="700" fill={txtColor}>
-          Aa
+        <text
+          x="10"
+          y="12.4"
+          textAnchor="middle"
+          fontSize="10"
+          fontWeight="800"
+          fontFamily="sans-serif"
+          fill={resolvedTextColor}
+          fillOpacity={resolvedTextOp}
+        >
+          A
         </text>
       </svg>
     );

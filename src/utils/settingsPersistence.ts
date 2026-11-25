@@ -31,13 +31,17 @@ import {
   DEFAULT_MEASURE_SETTINGS,
   DEFAULT_SYMBOL_ALIGNMENTS,
   INITIAL_TOOL_CAP_LINK_SETTINGS,
+  createDefaultLineCapListConfig,
   getLineCapListConfigForTool,
 } from './lineCaps';
 import { createDefaultSavedTextEntries, sanitizeDateConfig } from './savedText';
 import {
+  DEFAULT_TOOL_PRESETS,
+  INITIAL_TOOL_STYLES,
   LEGACY_STOCK_PRESET_NAMES,
   LOCKED_TYPEWRITER_PRESET,
   generatePresetAutoName,
+  isTextCapableToolOrType,
   normalizeToStandardPdfFontFamily,
 } from './styleCapabilities';
 
@@ -67,7 +71,23 @@ const KEYS = {
   stamps: 'hezpdf.stamps.v1',
   defaultsV2Applied: 'hezpdf.defaultsMigration.v2',
   defaultsV3Applied: 'hezpdf.defaultsMigration.v3',
+  defaultsV4Applied: 'hezpdf.defaultsMigration.v4',
+  measureCapsV1Applied: 'hezpdf.measureCapsMigration.v1',
 } as const;
+
+const V4_STYLE_MIGRATION_TOOLS: ToolId[] = [
+  'typewriter',
+  'textbox',
+  'callout',
+  'rect',
+  'oval',
+  'cloud',
+  'line',
+  'arrow',
+  'distance',
+  'highlight',
+  'area-highlight',
+];
 
 function needsV2DefaultsMigration(): boolean {
   try {
@@ -102,6 +122,124 @@ function markV3DefaultsMigrated(): void {
     window.localStorage.setItem(KEYS.defaultsV3Applied, '1');
   } catch {
     // ignore
+  }
+}
+
+function cloneToolPresetsMap(source: ToolPresetsMap): ToolPresetsMap {
+  const cloned: ToolPresetsMap = {};
+  (Object.keys(source) as ToolId[]).forEach((k) => {
+    const list = source[k];
+    if (Array.isArray(list)) {
+      cloned[k] = list.map((p) => ({
+        ...p,
+        overrideKeys: [...p.overrideKeys],
+        overrideValues: { ...p.overrideValues },
+      }));
+    }
+  });
+  return cloned;
+}
+
+export function ensureV4DefaultsMigration(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (window.localStorage.getItem(KEYS.defaultsV4Applied) === '1') return;
+
+    // 1. Reset persisted toolPresets to new v4 defaults
+    const refreshedPresets = cloneToolPresetsMap(DEFAULT_TOOL_PRESETS);
+    safeWriteJson(KEYS.toolPresets, refreshedPresets);
+
+    // 2. Reset persisted toolActivePresets so stale preset IDs do not linger
+    safeWriteJson(KEYS.toolActivePresets, {});
+
+    // 3. Refresh style colors/opacities for updated default tools while preserving non-color preferences
+    const savedStyles = safeReadJson<ToolStyleMap>(KEYS.toolStyles);
+    const refreshedStyles: ToolStyleMap = {};
+    const styleKeys = new Set<ToolId>([
+      ...(Object.keys(INITIAL_TOOL_STYLES) as ToolId[]),
+      ...(savedStyles && typeof savedStyles === 'object' ? (Object.keys(savedStyles) as ToolId[]) : []),
+    ]);
+    const migrationToolSet = new Set<ToolId>(V4_STYLE_MIGRATION_TOOLS);
+
+    styleKeys.forEach((k) => {
+      const def = INITIAL_TOOL_STYLES[k];
+      const stored = savedStyles && typeof savedStyles === 'object' ? savedStyles[k] : undefined;
+      if (stored && typeof stored === 'object') {
+        const merged = def ? { ...def, ...stored } : { ...stored };
+        if (def && migrationToolSet.has(k)) {
+          merged.strokeColor = def.strokeColor;
+          merged.fillColor = def.fillColor;
+          merged.opacity = def.opacity;
+          merged.borderOpacity = def.borderOpacity;
+          merged.fillOpacity = def.fillOpacity;
+          merged.textColor = def.textColor;
+          merged.textOpacity = def.textOpacity;
+          if (k === 'highlight' || k === 'area-highlight') {
+            merged.highlightTextOpacity = def.highlightTextOpacity ?? 0;
+          }
+        }
+        refreshedStyles[k] = merged;
+      } else if (def) {
+        refreshedStyles[k] = { ...def };
+      }
+    });
+    safeWriteJson(KEYS.toolStyles, refreshedStyles);
+
+    // 4. Mark v4 (and superseded v2/v3) migrations complete
+    window.localStorage.setItem(KEYS.defaultsV2Applied, '1');
+    window.localStorage.setItem(KEYS.defaultsV3Applied, '1');
+    window.localStorage.setItem(KEYS.defaultsV4Applied, '1');
+  } catch {
+    // ignore storage quota or private-mode errors
+  }
+}
+
+export function ensureMeasureCapsV1Migration(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (window.localStorage.getItem(KEYS.measureCapsV1Applied) === '1') return;
+
+    // 1. Update stored toolLineCapLists.distance to Measure's custom cap order
+    const savedCapLists = safeReadJson<ToolLineCapListMap>(KEYS.toolLineCapLists);
+    const nextCapLists: ToolLineCapListMap =
+      savedCapLists && typeof savedCapLists === 'object' ? { ...savedCapLists } : {};
+    nextCapLists.distance = createDefaultLineCapListConfig('distance');
+    safeWriteJson(KEYS.toolLineCapLists, nextCapLists);
+
+    // 2. Flip stored symbolAlignments['arch-slash'] to 'center'
+    const savedAlignments = safeReadJson<Partial<Record<LineCapStyle, LineCapAlign>>>(
+      KEYS.symbolAlignments
+    );
+    const nextAlignments: Record<LineCapStyle, LineCapAlign> = {
+      ...DEFAULT_SYMBOL_ALIGNMENTS,
+      ...(savedAlignments && typeof savedAlignments === 'object' ? savedAlignments : {}),
+      'arch-slash': 'center',
+    };
+    safeWriteJson(KEYS.symbolAlignments, nextAlignments);
+
+    // 3. Update stored toolStyles.distance caps to half-stroke + edge alignment
+    const savedStyles = safeReadJson<ToolStyleMap>(KEYS.toolStyles);
+    const nextStyles: ToolStyleMap =
+      savedStyles && typeof savedStyles === 'object' ? { ...savedStyles } : {};
+    const existingDistance =
+      nextStyles.distance && typeof nextStyles.distance === 'object'
+        ? nextStyles.distance
+        : INITIAL_TOOL_STYLES.distance;
+    if (existingDistance) {
+      nextStyles.distance = {
+        ...existingDistance,
+        lineStartCap: 'half-stroke',
+        lineEndCap: 'half-stroke',
+        lineStartCapAlign: 'edge',
+        lineEndCapAlign: 'edge',
+      };
+      safeWriteJson(KEYS.toolStyles, nextStyles);
+    }
+
+    // 4. Mark migration complete
+    window.localStorage.setItem(KEYS.measureCapsV1Applied, '1');
+  } catch {
+    // ignore storage quota or private-mode errors
   }
 }
 
@@ -254,6 +392,8 @@ export function saveSnapOffsetSettings(settings: SnapOffsetSettings): void {
 }
 
 export function loadToolStyles(defaults: ToolStyleMap): ToolStyleMap {
+  ensureV4DefaultsMigration();
+  ensureMeasureCapsV1Migration();
   const saved = safeReadJson<ToolStyleMap>(KEYS.toolStyles);
   if (!saved || typeof saved !== 'object') {
     return { ...defaults };
@@ -470,6 +610,7 @@ export function saveActivePresetId(id: string | null): void {
 }
 
 export function loadToolPresets(defaults: ToolPresetsMap): ToolPresetsMap {
+  ensureV4DefaultsMigration();
   const saved = safeReadJson<ToolPresetsMap>(KEYS.toolPresets);
   const migrateV2 = needsV2DefaultsMigration();
   const result: ToolPresetsMap = {};
@@ -481,9 +622,12 @@ export function loadToolPresets(defaults: ToolPresetsMap): ToolPresetsMap {
   allKeys.forEach((k) => {
     const defList = defaults[k] || [];
     const savedList = saved && typeof saved === 'object' ? saved[k] : undefined;
+    const isTextTool = isTextCapableToolOrType(k);
+    const isHighlightTool = k === 'highlight' || k === 'area-highlight';
     if (Array.isArray(savedList) && savedList.length > 0) {
       result[k] = savedList.map((p) => {
-        const borderOpacity = p.borderOpacity ?? 1;
+        const borderOpacity =
+          p.borderOpacity ?? (p.borderColor === 'transparent' ? 0 : 1);
         let fillOpacity = p.fillOpacity ?? (p.fillColor === 'transparent' ? 0 : 1);
         if (migrateV2 && p.isDefault) {
           if (k === 'rect' && fillOpacity === 0.45) fillOpacity = 1;
@@ -494,7 +638,37 @@ export function loadToolPresets(defaults: ToolPresetsMap): ToolPresetsMap {
         if (overrideValues.fontFamily) {
           overrideValues.fontFamily = normalizeToStandardPdfFontFamily(overrideValues.fontFamily);
         }
-        const autoName = generatePresetAutoName(p.borderColor, p.fillColor, fillOpacity);
+        const resolvedTextColor =
+          typeof p.textColor === 'string' && p.textColor.trim()
+            ? p.textColor
+            : typeof overrideValues.textColor === 'string' && overrideValues.textColor.trim()
+            ? overrideValues.textColor
+            : isTextTool
+            ? '#0F172A'
+            : undefined;
+        const resolvedTextOpacity =
+          typeof p.textOpacity === 'number' && Number.isFinite(p.textOpacity)
+            ? Math.max(0, Math.min(1, p.textOpacity))
+            : typeof overrideValues.textOpacity === 'number' && Number.isFinite(overrideValues.textOpacity)
+            ? Math.max(0, Math.min(1, overrideValues.textOpacity))
+            : isTextTool
+            ? 1
+            : undefined;
+        const resolvedHighlightTextOpacity =
+          typeof p.highlightTextOpacity === 'number' && Number.isFinite(p.highlightTextOpacity)
+            ? Math.max(0, Math.min(1, p.highlightTextOpacity))
+            : typeof overrideValues.highlightTextOpacity === 'number' &&
+              Number.isFinite(overrideValues.highlightTextOpacity)
+            ? Math.max(0, Math.min(1, overrideValues.highlightTextOpacity))
+            : isHighlightTool
+            ? 0
+            : undefined;
+        const autoName = generatePresetAutoName(
+          p.borderColor,
+          p.fillColor,
+          fillOpacity,
+          isTextTool ? resolvedTextColor : undefined
+        );
         const isLocked = Boolean(p.isLocked);
         const shouldMigrateLegacyName =
           !isLocked && !p.isCustomName && (!p.name || LEGACY_STOCK_PRESET_NAMES.has(p.name));
@@ -509,6 +683,13 @@ export function loadToolPresets(defaults: ToolPresetsMap): ToolPresetsMap {
               : !isLocked && Boolean(p.name) && !LEGACY_STOCK_PRESET_NAMES.has(p.name) && p.name !== autoName,
           borderOpacity,
           fillOpacity,
+          ...(isHighlightTool || resolvedHighlightTextOpacity !== undefined
+            ? { highlightTextOpacity: resolvedHighlightTextOpacity }
+            : {}),
+          ...(isTextTool || resolvedTextColor !== undefined ? { textColor: resolvedTextColor } : {}),
+          ...(isTextTool || resolvedTextOpacity !== undefined
+            ? { textOpacity: resolvedTextOpacity }
+            : {}),
           saveMoreOptions: Boolean(p.saveMoreOptions),
           allowMainTabSync: Boolean(p.allowMainTabSync),
           overrideKeys: Array.isArray(p.overrideKeys) ? p.overrideKeys : [],
@@ -546,6 +727,7 @@ export function saveToolPresets(presetsMap: ToolPresetsMap): void {
 }
 
 export function loadToolActivePresets(): ToolActivePresetMap {
+  ensureV4DefaultsMigration();
   const saved = safeReadJson<ToolActivePresetMap>(KEYS.toolActivePresets);
   if (!saved || typeof saved !== 'object') return {};
   return { ...saved };
@@ -606,6 +788,7 @@ export function saveToolCapLinkSettings(settings: ToolCapLinkSettingsMap): void 
 export function loadSymbolAlignments(
   fallback = DEFAULT_SYMBOL_ALIGNMENTS
 ): Record<LineCapStyle, LineCapAlign> {
+  ensureMeasureCapsV1Migration();
   const saved = safeReadJson<Partial<Record<LineCapStyle, LineCapAlign>>>(KEYS.symbolAlignments);
   if (!saved || typeof saved !== 'object') return { ...fallback };
   const merged: Record<LineCapStyle, LineCapAlign> = { ...fallback };
@@ -624,6 +807,7 @@ export function saveSymbolAlignments(alignments: Record<LineCapStyle, LineCapAli
 const CAP_TOOLS: ToolId[] = ['line', 'arrow', 'distance'];
 
 export function loadToolLineCapLists(): ToolLineCapListMap {
+  ensureMeasureCapsV1Migration();
   const saved = safeReadJson<ToolLineCapListMap>(KEYS.toolLineCapLists);
   const result: ToolLineCapListMap = {};
   const keys = new Set<ToolId>([
@@ -737,10 +921,10 @@ export function loadStamps(defaults: PredefinedStamp[]): PredefinedStamp[] {
           ? {
               snapWritingLine: typeof s.snapWritingLine === 'boolean' ? s.snapWritingLine : true,
               snapBorders: typeof s.snapBorders === 'boolean' ? s.snapBorders : hasVisibleBorder,
-              borderSnapAlign: s.borderSnapAlign === 'outer-edge' ? 'outer-edge' : 'center',
+              borderSnapAlign: s.borderSnapAlign === 'center' ? 'center' : 'outer-edge',
             }
           : {}),
-        autoShrink: s.autoShrink ?? (s.kind === 'signature-image'),
+        autoShrink: typeof s.autoShrink === 'boolean' ? s.autoShrink : false,
         autoExpand: s.autoExpand ?? false,
         updateSizeOnPdfResize: s.updateSizeOnPdfResize ?? true,
         dimensionsLinked: s.dimensionsLinked ?? true,
@@ -811,10 +995,10 @@ export function loadStamps(defaults: PredefinedStamp[]): PredefinedStamp[] {
           ? {
               snapWritingLine: typeof s.snapWritingLine === 'boolean' ? s.snapWritingLine : true,
               snapBorders: typeof s.snapBorders === 'boolean' ? s.snapBorders : hasVisibleBorder,
-              borderSnapAlign: s.borderSnapAlign === 'outer-edge' ? 'outer-edge' : 'center',
+              borderSnapAlign: s.borderSnapAlign === 'center' ? 'center' : 'outer-edge',
             }
           : {}),
-        autoShrink: typeof s.autoShrink === 'boolean' ? s.autoShrink : kind === 'signature-image',
+        autoShrink: typeof s.autoShrink === 'boolean' ? s.autoShrink : false,
         autoExpand: typeof s.autoExpand === 'boolean' ? s.autoExpand : false,
         updateSizeOnPdfResize:
           typeof s.updateSizeOnPdfResize === 'boolean' ? s.updateSizeOnPdfResize : true,
@@ -910,11 +1094,14 @@ export function saveQuickTagSettings(settings: QuickTagSettings): void {
   safeWriteJson(KEYS.quickTagSettings, settings);
 }
 
+export const ALLOWED_PAGE_CACHE_BUDGETS_MB = [256, 512, 1024, 2048] as const;
+
 export const DEFAULT_GENERAL_APP_SETTINGS: GeneralAppSettings = {
   showExportButton: true,
   showTagInput: true,
   saveAsFilenameTemplate: '{name}',
   exportFilenameTemplate: '{name}_edited',
+  pageCacheBudgetMb: 512,
 };
 
 export function loadGeneralAppSettings(): GeneralAppSettings {
@@ -922,6 +1109,11 @@ export function loadGeneralAppSettings(): GeneralAppSettings {
   if (!saved || typeof saved !== 'object') {
     return { ...DEFAULT_GENERAL_APP_SETTINGS };
   }
+  const savedBudget =
+    typeof saved.pageCacheBudgetMb === 'number' &&
+    (ALLOWED_PAGE_CACHE_BUDGETS_MB as readonly number[]).includes(saved.pageCacheBudgetMb)
+      ? saved.pageCacheBudgetMb
+      : DEFAULT_GENERAL_APP_SETTINGS.pageCacheBudgetMb;
   return {
     showExportButton:
       typeof saved.showExportButton === 'boolean'
@@ -939,6 +1131,7 @@ export function loadGeneralAppSettings(): GeneralAppSettings {
       typeof saved.exportFilenameTemplate === 'string'
         ? saved.exportFilenameTemplate
         : DEFAULT_GENERAL_APP_SETTINGS.exportFilenameTemplate,
+    pageCacheBudgetMb: savedBudget,
   };
 }
 

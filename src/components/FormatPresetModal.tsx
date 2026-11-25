@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   Lock,
   Palette,
   Plus,
@@ -32,6 +34,7 @@ import {
   formatToolOrTypeLabel,
   generatePresetAutoName,
   getAvailableStyleDescriptorsForTool,
+  isTextCapableToolOrType,
   normalizeToStandardPdfFontFamily,
 } from '../utils/styleCapabilities';
 import { PresetShapePreview } from './PresetShapePreview';
@@ -43,6 +46,7 @@ interface FormatPresetModalProps {
   activeTool: ToolId | null;
   allowBorder?: boolean;
   allowFill?: boolean;
+  allowTextColor?: boolean;
   currentStyle: AnnotationStyle;
   onSelectPreset: (presetId: string) => void;
   onUpdatePreset: (presetId: string, patch: Partial<FormatPreset>) => void;
@@ -175,7 +179,7 @@ const SWATCH_GRID = [
   '#FFFFFF',
   '#FEE2E2',
   '#FFEDD5',
-  '#FFED00',
+  '#FFF300',
   '#DCFCE7',
   '#CFFAFE',
   '#DBEAFE',
@@ -190,6 +194,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   activeTool,
   allowBorder = true,
   allowFill = true,
+  allowTextColor,
   currentStyle,
   onSelectPreset,
   onUpdatePreset,
@@ -198,20 +203,30 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   onApplyColorsToCurrent,
   onClose,
 }) => {
+  const showTextColor =
+    allowTextColor ?? Boolean(activeTool && isTextCapableToolOrType(activeTool));
+  const isHighlightTool = activeTool === 'highlight' || activeTool === 'area-highlight';
+
   const [editingPresetId, setEditingPresetId] = useState<string>(
     activePresetId && presets.some((p) => p.id === activePresetId)
       ? activePresetId
       : presets[0]?.id || ''
   );
-  const [colorTab, setColorTab] = useState<'border' | 'fill'>(() =>
+  const [colorTab, setColorTab] = useState<'border' | 'fill' | 'text'>(() =>
     !allowBorder && allowFill ? 'fill' : 'border'
   );
   const [expandedOverrides, setExpandedOverrides] = useState<boolean>(false);
+  const [advancedBlendingOpen, setAdvancedBlendingOpen] = useState<boolean>(false);
 
   useEffect(() => {
-    if (!allowBorder && allowFill) setColorTab('fill');
-    else if (allowBorder && !allowFill) setColorTab('border');
-  }, [allowBorder, allowFill]);
+    if (colorTab === 'border' && !allowBorder) {
+      setColorTab(allowFill ? 'fill' : showTextColor ? 'text' : 'border');
+    } else if (colorTab === 'fill' && !allowFill) {
+      setColorTab(allowBorder ? 'border' : showTextColor ? 'text' : 'fill');
+    } else if (colorTab === 'text' && !showTextColor) {
+      setColorTab(allowBorder ? 'border' : 'fill');
+    }
+  }, [allowBorder, allowFill, showTextColor, colorTab]);
 
   const selectedPreset = presets.find((p) => p.id === editingPresetId) || presets[0];
   const isLockedPreset = Boolean(selectedPreset?.isLocked);
@@ -222,10 +237,36 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
     }
   }, [isLockedPreset, expandedOverrides]);
 
+  const selectedPresetTextColor =
+    selectedPreset?.textColor ||
+    selectedPreset?.overrideValues?.textColor ||
+    currentStyle.textColor ||
+    '#0F172A';
+  const selectedPresetTextOpacity =
+    selectedPreset?.textOpacity ??
+    selectedPreset?.overrideValues?.textOpacity ??
+    currentStyle.textOpacity ??
+    1;
+  const selectedPresetFillOpacity =
+    selectedPreset?.fillOpacity ?? currentStyle.fillOpacity ?? 1;
+  const selectedPresetHighlightTextOpacity =
+    selectedPreset?.highlightTextOpacity ??
+    selectedPreset?.overrideValues?.highlightTextOpacity ??
+    currentStyle.highlightTextOpacity ??
+    0;
+  const previewHighlightColor =
+    selectedPreset?.fillColor && selectedPreset.fillColor !== 'transparent'
+      ? selectedPreset.fillColor
+      : currentStyle.fillColor && currentStyle.fillColor !== 'transparent'
+      ? currentStyle.fillColor
+      : '#FFF300';
+
   const activeColorValue =
     colorTab === 'border'
-      ? selectedPreset?.borderColor || currentStyle.strokeColor || '#2563EB'
-      : selectedPreset?.fillColor || currentStyle.fillColor || 'transparent';
+      ? selectedPreset?.borderColor || currentStyle.strokeColor || '#DC2626'
+      : colorTab === 'fill'
+      ? selectedPreset?.fillColor || currentStyle.fillColor || 'transparent'
+      : selectedPresetTextColor;
 
   const isTransparent = activeColorValue === 'transparent';
   const effectiveHex = isTransparent ? '#FFFFFF' : activeColorValue.toUpperCase();
@@ -243,7 +284,12 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
     const val =
       colorTab === 'border'
         ? selectedPreset?.borderColor || currentStyle.strokeColor
-        : selectedPreset?.fillColor || currentStyle.fillColor;
+        : colorTab === 'fill'
+        ? selectedPreset?.fillColor || currentStyle.fillColor
+        : selectedPreset?.textColor ||
+          selectedPreset?.overrideValues?.textColor ||
+          currentStyle.textColor ||
+          '#0F172A';
     if (val && val !== 'transparent') {
       const upper = val.toUpperCase();
       setHsl(hexToHsl(upper));
@@ -256,8 +302,11 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
     colorTab,
     selectedPreset?.borderColor,
     selectedPreset?.fillColor,
+    selectedPreset?.textColor,
+    selectedPreset?.overrideValues?.textColor,
     currentStyle.strokeColor,
     currentStyle.fillColor,
+    currentStyle.textColor,
   ]);
 
   useEffect(() => {
@@ -275,17 +324,27 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
     const normalized = nextColor === 'transparent' ? 'transparent' : nextColor.toUpperCase();
     if (colorTab === 'border') {
       if (!allowBorder) return;
-      const presetPatch: Partial<FormatPreset> = { borderColor: normalized };
+      const nextBorderOp =
+        normalized === 'transparent'
+          ? 0
+          : (selectedPreset.borderOpacity ?? currentStyle.borderOpacity ?? 0) <= 0
+          ? 1
+          : selectedPreset.borderOpacity ?? currentStyle.borderOpacity ?? 1;
+      const presetPatch: Partial<FormatPreset> = {
+        borderColor: normalized,
+        borderOpacity: nextBorderOp,
+      };
       if (!selectedPreset.isCustomName) {
         presetPatch.name = generatePresetAutoName(
           normalized,
           selectedPreset.fillColor,
-          selectedPreset.fillOpacity
+          selectedPreset.fillOpacity,
+          showTextColor ? selectedPresetTextColor : undefined
         );
       }
       onUpdatePreset(selectedPreset.id, presetPatch);
-      onApplyColorsToCurrent({ strokeColor: normalized });
-    } else {
+      onApplyColorsToCurrent({ strokeColor: normalized, borderOpacity: nextBorderOp });
+    } else if (colorTab === 'fill') {
       if (!allowFill) return;
       const nextFillOp =
         normalized === 'transparent'
@@ -298,11 +357,30 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         presetPatch.name = generatePresetAutoName(
           selectedPreset.borderColor,
           normalized,
-          nextFillOp
+          nextFillOp,
+          showTextColor ? selectedPresetTextColor : undefined
         );
       }
       onUpdatePreset(selectedPreset.id, presetPatch);
       onApplyColorsToCurrent({ fillColor: normalized, fillOpacity: nextFillOp });
+    } else {
+      if (!showTextColor || normalized === 'transparent') return;
+      const nextTextOp =
+        selectedPresetTextOpacity <= 0 ? 1 : selectedPresetTextOpacity;
+      const presetPatch: Partial<FormatPreset> = {
+        textColor: normalized,
+        textOpacity: nextTextOp,
+      };
+      if (!selectedPreset.isCustomName) {
+        presetPatch.name = generatePresetAutoName(
+          selectedPreset.borderColor,
+          selectedPreset.fillColor,
+          selectedPreset.fillOpacity,
+          normalized
+        );
+      }
+      onUpdatePreset(selectedPreset.id, presetPatch);
+      onApplyColorsToCurrent({ textColor: normalized, textOpacity: nextTextOp });
     }
     if (normalized !== 'transparent') {
       setHexDraft(normalized);
@@ -345,24 +423,48 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
     const newId = `preset-custom-${Date.now()}`;
     const basePreset = isLockedPreset
       ? presets.find((p) => !p.isLocked) || {
-          borderColor: '#2563EB',
+          borderColor: '#DC2626',
           fillColor: '#FFFFFF',
           borderOpacity: 1,
           fillOpacity: 1,
+          textColor: '#0F172A',
+          textOpacity: 1,
         }
       : selectedPreset;
     const nextBorder = allowBorder ? basePreset.borderColor : 'transparent';
     const nextFill = allowFill ? basePreset.fillColor : 'transparent';
-    const nextBorderOp = allowBorder ? basePreset.borderOpacity ?? 1 : 0;
-    const nextFillOp = allowFill ? basePreset.fillOpacity ?? 1 : 0;
+    const nextBorderOp = allowBorder ? basePreset.borderOpacity ?? (nextBorder === 'transparent' ? 0 : 1) : 0;
+    const nextFillOp = allowFill ? basePreset.fillOpacity ?? (nextFill === 'transparent' ? 0 : 1) : 0;
+    const nextTextColor = showTextColor
+      ? basePreset.textColor ||
+        ('overrideValues' in basePreset ? basePreset.overrideValues?.textColor : undefined) ||
+        currentStyle.textColor ||
+        '#0F172A'
+      : undefined;
+    const nextTextOp = showTextColor
+      ? basePreset.textOpacity ??
+        ('overrideValues' in basePreset ? basePreset.overrideValues?.textOpacity : undefined) ??
+        currentStyle.textOpacity ??
+        1
+      : undefined;
+    const nextHighlightTextOp = isHighlightTool
+      ? ('highlightTextOpacity' in basePreset ? basePreset.highlightTextOpacity : undefined) ??
+        ('overrideValues' in basePreset
+          ? basePreset.overrideValues?.highlightTextOpacity
+          : undefined) ??
+        currentStyle.highlightTextOpacity ??
+        0
+      : undefined;
     const newPreset: FormatPreset = {
       id: newId,
-      name: generatePresetAutoName(nextBorder, nextFill, nextFillOp),
+      name: generatePresetAutoName(nextBorder, nextFill, nextFillOp, nextTextColor),
       isCustomName: false,
       borderColor: nextBorder,
       fillColor: nextFill,
       borderOpacity: nextBorderOp,
       fillOpacity: nextFillOp,
+      ...(isHighlightTool ? { highlightTextOpacity: nextHighlightTextOp } : {}),
+      ...(showTextColor ? { textColor: nextTextColor, textOpacity: nextTextOp } : {}),
       isDefault: false,
       saveMoreOptions: false,
       allowMainTabSync: false,
@@ -446,6 +548,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       case 'opacity':
       case 'borderOpacity':
       case 'fillOpacity':
+      case 'highlightTextOpacity':
+      case 'textOpacity': {
+        const defaultOp = key === 'highlightTextOpacity' ? 0 : 1;
         return (
           <div className="flex items-center gap-1.5">
             <input
@@ -453,15 +558,16 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
               min={0}
               max={1}
               step={0.05}
-              value={Number(val ?? 1)}
+              value={Number(val ?? defaultOp)}
               onChange={(e) => setOverrideValue(key, Number(e.target.value))}
               className="w-20 accent-blue-600"
             />
             <span className="text-[11px] font-mono tabular-nums w-9 text-right">
-              {Math.round(Number(val ?? 1) * 100)}%
+              {Math.round(Number(val ?? defaultOp) * 100)}%
             </span>
           </div>
         );
+      }
       case 'strokeWidth':
         return (
           <select
@@ -733,7 +839,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
           <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50">
             <div className="flex items-center gap-2">
               <Palette className="w-4 h-4 text-blue-600" />
-              <h3 className="text-sm font-semibold text-slate-900">Border, Fill & Preset Studio</h3>
+              <h3 className="text-sm font-semibold text-slate-900">
+                {showTextColor ? 'Border, Fill & Text Color Studio' : 'Border, Fill & Preset Studio'}
+              </h3>
             </div>
             {!expandedOverrides && (
               <button
@@ -838,7 +946,8 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                     const autoName = generatePresetAutoName(
                       selectedPreset.borderColor,
                       selectedPreset.fillColor,
-                      selectedPreset.fillOpacity
+                      selectedPreset.fillOpacity,
+                      showTextColor ? selectedPresetTextColor : undefined
                     );
                     if (!selectedPreset.isCustomName && selectedPreset.name === autoName) {
                       return null;
@@ -872,8 +981,8 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
               </div>
             )}
 
-            {/* Border Color / Fill Color Tabs (respecting Area Highlight borderless & Line fill-less rules) */}
-            {(allowBorder || allowFill) && (
+            {/* Border Color / Fill Color / Text Color Tabs */}
+            {(allowBorder || allowFill || showTextColor) && (
               <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
                 {allowBorder && (
                   <button
@@ -886,7 +995,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                     }`}
                   >
                     <span
-                      className="w-3 h-3 rounded-[2px] border border-slate-400"
+                      className="w-3 h-3 rounded-[2px] border border-slate-400 shrink-0"
                       style={{
                         backgroundColor:
                           selectedPreset.borderColor === 'transparent'
@@ -912,7 +1021,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                     }`}
                   >
                     <span
-                      className="w-3 h-3 rounded-[2px] border border-slate-400"
+                      className="w-3 h-3 rounded-[2px] border border-slate-400 shrink-0"
                       style={{
                         backgroundColor:
                           selectedPreset.fillColor === 'transparent'
@@ -925,6 +1034,31 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                       }}
                     />
                     <span>Fill Color</span>
+                  </button>
+                )}
+                {showTextColor && (
+                  <button
+                    type="button"
+                    onClick={() => setColorTab('text')}
+                    className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-semibold rounded transition-colors ${
+                      colorTab === 'text'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <span
+                      className="w-3.5 h-3.5 rounded-[2px] border border-slate-400 flex items-center justify-center text-[9px] font-extrabold leading-none shrink-0"
+                      style={{
+                        backgroundColor:
+                          selectedPresetTextColor.toUpperCase() === '#FFFFFF'
+                            ? '#334155'
+                            : '#FFFFFF',
+                        color: selectedPresetTextColor,
+                      }}
+                    >
+                      A
+                    </span>
+                    <span>Text Color</span>
                   </button>
                 )}
               </div>
@@ -1061,7 +1195,21 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                   ))}
                 </div>
 
-                {colorTab === 'fill' && allowFill && (
+                {colorTab === 'border' && allowBorder && allowFill && (
+                  <button
+                    type="button"
+                    onClick={() => commitColor('transparent')}
+                    className={`w-full py-1.5 text-xs font-medium rounded border transition-colors ${
+                      isTransparent
+                        ? 'bg-blue-50 border-blue-500 text-blue-700'
+                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    No Border (Transparent)
+                  </button>
+                )}
+
+                {colorTab === 'fill' && allowFill && !isHighlightTool && (
                   <button
                     type="button"
                     onClick={() => commitColor('transparent')}
@@ -1076,66 +1224,243 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                 )}
               </div>
 
-              {/* Dedicated Border Opacity & Fill Opacity Sliders (Relocated from Ribbon) */}
-              <div className="pt-2 border-t border-slate-200 space-y-2">
-                {allowBorder && (
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
-                      <span>Border Opacity</span>
-                      <span className="font-mono tabular-nums text-slate-900 font-semibold">
-                        {Math.round((selectedPreset.borderOpacity ?? currentStyle.borderOpacity ?? 1) * 100)}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      aria-label="Border Opacity"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={selectedPreset.borderOpacity ?? currentStyle.borderOpacity ?? 1}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        onUpdatePreset(selectedPreset.id, { borderOpacity: v });
-                        onApplyColorsToCurrent({ borderOpacity: v });
-                      }}
-                      className="w-full accent-blue-600 h-1.5 cursor-pointer"
-                    />
-                  </div>
-                )}
+              {/* Opacity Sliders (Standard Tools) OR Collapsible Advanced Blending (Highlight Tools) */}
+              {isHighlightTool ? (
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setAdvancedBlendingOpen((v) => !v)}
+                    className="w-full flex items-center justify-between px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded transition-colors"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      {advancedBlendingOpen ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                      )}
+                      <span>Advanced Blending...</span>
+                    </span>
+                    <span className="text-[10px] font-mono tabular-nums text-slate-500">
+                      {Math.round(selectedPresetFillOpacity * 100)}% /{' '}
+                      {Math.round(selectedPresetHighlightTextOpacity * 100)}%
+                    </span>
+                  </button>
 
-                {allowFill && (
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
-                      <span>Fill Opacity</span>
-                      <span className="font-mono tabular-nums text-slate-900 font-semibold">
-                        {Math.round((selectedPreset.fillOpacity ?? currentStyle.fillOpacity ?? 1) * 100)}%
-                      </span>
+                  {advancedBlendingOpen && (
+                    <div className="p-2.5 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
+                      {/* Live Dual-Pass Multiply + Normal Preview */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                            Live Preview
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const presetPatch: Partial<FormatPreset> = {
+                                fillOpacity: 1,
+                                highlightTextOpacity: 0,
+                              };
+                              if (!selectedPreset.isCustomName) {
+                                presetPatch.name = generatePresetAutoName(
+                                  selectedPreset.borderColor,
+                                  selectedPreset.fillColor,
+                                  1
+                                );
+                              }
+                              onUpdatePreset(selectedPreset.id, presetPatch);
+                              onApplyColorsToCurrent({
+                                fillOpacity: 1,
+                                highlightTextOpacity: 0,
+                              });
+                            }}
+                            className="flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors"
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" />
+                            <span>Reset (100% / 0%)</span>
+                          </button>
+                        </div>
+                        <div
+                          className="relative h-10 rounded border border-slate-300 bg-white flex items-center justify-center overflow-hidden select-none"
+                          style={{ isolation: 'isolate' }}
+                        >
+                          <span className="text-sm font-semibold tracking-tight text-black">
+                            Sample PDF Text
+                          </span>
+                          {selectedPresetFillOpacity > 0.001 && (
+                            <div
+                              className="absolute inset-x-4 inset-y-1.5 rounded-[2px] pointer-events-none"
+                              style={{
+                                backgroundColor: previewHighlightColor,
+                                opacity: selectedPresetFillOpacity,
+                                mixBlendMode: 'multiply',
+                              }}
+                            />
+                          )}
+                          {selectedPresetHighlightTextOpacity > 0.001 && (
+                            <div
+                              className="absolute inset-x-4 inset-y-1.5 rounded-[2px] pointer-events-none"
+                              style={{
+                                backgroundColor: previewHighlightColor,
+                                opacity: selectedPresetHighlightTextOpacity,
+                                mixBlendMode: 'normal',
+                              }}
+                            />
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Background Opacity Slider (Multiply Pass) */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
+                          <span>Background Opacity</span>
+                          <span className="font-mono tabular-nums text-slate-900 font-semibold">
+                            {Math.round(selectedPresetFillOpacity * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Background Opacity"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={selectedPresetFillOpacity}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            const presetPatch: Partial<FormatPreset> = { fillOpacity: v };
+                            if (!selectedPreset.isCustomName) {
+                              presetPatch.name = generatePresetAutoName(
+                                selectedPreset.borderColor,
+                                selectedPreset.fillColor,
+                                v
+                              );
+                            }
+                            onUpdatePreset(selectedPreset.id, presetPatch);
+                            onApplyColorsToCurrent({ fillOpacity: v });
+                          }}
+                          className="w-full accent-blue-600 h-1.5 cursor-pointer"
+                        />
+                        <p className="text-[10px] text-slate-500 leading-snug">
+                          Colors paper behind text while keeping black ink sharp.
+                        </p>
+                      </div>
+
+                      {/* Text Overlay Opacity Slider (Normal Pass) */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
+                          <span>Text Overlay Opacity</span>
+                          <span className="font-mono tabular-nums text-slate-900 font-semibold">
+                            {Math.round(selectedPresetHighlightTextOpacity * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Text Overlay Opacity"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={selectedPresetHighlightTextOpacity}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            onUpdatePreset(selectedPreset.id, { highlightTextOpacity: v });
+                            onApplyColorsToCurrent({ highlightTextOpacity: v });
+                          }}
+                          className="w-full accent-blue-600 h-1.5 cursor-pointer"
+                        />
+                        <p className="text-[10px] text-slate-500 leading-snug">
+                          Applies a translucent wash on top of text (0% = behind text only; increase to cover/tint text).
+                        </p>
+                      </div>
                     </div>
-                    <input
-                      type="range"
-                      aria-label="Fill Opacity"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={selectedPreset.fillOpacity ?? currentStyle.fillOpacity ?? 1}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        const presetPatch: Partial<FormatPreset> = { fillOpacity: v };
-                        if (!selectedPreset.isCustomName) {
-                          presetPatch.name = generatePresetAutoName(
-                            selectedPreset.borderColor,
-                            selectedPreset.fillColor,
-                            v
-                          );
-                        }
-                        onUpdatePreset(selectedPreset.id, presetPatch);
-                        onApplyColorsToCurrent({ fillOpacity: v });
-                      }}
-                      className="w-full accent-blue-600 h-1.5 cursor-pointer"
-                    />
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              ) : (
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  {allowBorder && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
+                        <span>Border Opacity</span>
+                        <span className="font-mono tabular-nums text-slate-900 font-semibold">
+                          {Math.round((selectedPreset.borderOpacity ?? currentStyle.borderOpacity ?? 1) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Border Opacity"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={selectedPreset.borderOpacity ?? currentStyle.borderOpacity ?? 1}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          onUpdatePreset(selectedPreset.id, { borderOpacity: v });
+                          onApplyColorsToCurrent({ borderOpacity: v });
+                        }}
+                        className="w-full accent-blue-600 h-1.5 cursor-pointer"
+                      />
+                    </div>
+                  )}
+
+                  {allowFill && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
+                        <span>Fill Opacity</span>
+                        <span className="font-mono tabular-nums text-slate-900 font-semibold">
+                          {Math.round((selectedPreset.fillOpacity ?? currentStyle.fillOpacity ?? 1) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Fill Opacity"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={selectedPreset.fillOpacity ?? currentStyle.fillOpacity ?? 1}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          const presetPatch: Partial<FormatPreset> = { fillOpacity: v };
+                          if (!selectedPreset.isCustomName) {
+                            presetPatch.name = generatePresetAutoName(
+                              selectedPreset.borderColor,
+                              selectedPreset.fillColor,
+                              v,
+                              showTextColor ? selectedPresetTextColor : undefined
+                            );
+                          }
+                          onUpdatePreset(selectedPreset.id, presetPatch);
+                          onApplyColorsToCurrent({ fillOpacity: v });
+                        }}
+                        className="w-full accent-blue-600 h-1.5 cursor-pointer"
+                      />
+                    </div>
+                  )}
+
+                  {showTextColor && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
+                        <span>Text Opacity</span>
+                        <span className="font-mono tabular-nums text-slate-900 font-semibold">
+                          {Math.round(selectedPresetTextOpacity * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Text Opacity"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={selectedPresetTextOpacity}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          onUpdatePreset(selectedPreset.id, { textOpacity: v });
+                          onApplyColorsToCurrent({ textOpacity: v });
+                        }}
+                        className="w-full accent-blue-600 h-1.5 cursor-pointer"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Preset Override Mechanics Checkbox + Configure Button */}

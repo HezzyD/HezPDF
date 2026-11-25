@@ -92,7 +92,7 @@ export function getCapLinkSettingsForTool(
 export function getEffectiveAnnotStartCap(
   annot: Pick<PdfAnnotation, 'type' | 'style'>
 ): LineCapStyle {
-  return annot.style.lineStartCap ?? (annot.type === 'distance' ? 'tick' : 'none');
+  return annot.style.lineStartCap ?? (annot.type === 'distance' ? 'half-stroke' : 'none');
 }
 
 export function getEffectiveAnnotEndCap(
@@ -100,7 +100,7 @@ export function getEffectiveAnnotEndCap(
 ): LineCapStyle {
   return (
     annot.style.lineEndCap ??
-    (annot.type === 'arrow' ? 'closed-arrow' : annot.type === 'distance' ? 'tick' : 'none')
+    (annot.type === 'arrow' ? 'closed-arrow' : annot.type === 'distance' ? 'half-stroke' : 'none')
   );
 }
 
@@ -146,6 +146,23 @@ export const ALL_LINE_CAP_STYLES: LineCapStyle[] = [
   'half-stroke',
 ];
 
+export const MEASURE_LINE_CAP_ORDER: LineCapStyle[] = [
+  'none',
+  'half-stroke',
+  'arch-slash',
+  'tick',
+  'closed-arrow',
+  'open-arrow',
+  'stealth-arrow',
+  'reverse-closed-arrow',
+  'reverse-open-arrow',
+  'reverse-stealth-arrow',
+  'dot',
+  'open-dot',
+  'square',
+  'diamond',
+];
+
 export const DEFAULT_LINE_CAP_VISIBLE: Record<LineCapStyle, boolean> = {
   none: true,
   'closed-arrow': true,
@@ -163,9 +180,9 @@ export const DEFAULT_LINE_CAP_VISIBLE: Record<LineCapStyle, boolean> = {
   'half-stroke': true,
 };
 
-export function createDefaultLineCapListConfig(): LineCapListConfig {
+export function createDefaultLineCapListConfig(tool?: ToolId): LineCapListConfig {
   return {
-    order: [...ALL_LINE_CAP_STYLES],
+    order: tool === 'distance' ? [...MEASURE_LINE_CAP_ORDER] : [...ALL_LINE_CAP_STYLES],
     visible: { ...DEFAULT_LINE_CAP_VISIBLE },
   };
 }
@@ -174,7 +191,8 @@ export function getLineCapListConfigForTool(
   map: ToolLineCapListMap,
   tool: ToolId | null | undefined
 ): LineCapListConfig {
-  const raw = tool && map[tool] ? map[tool]! : createDefaultLineCapListConfig();
+  const defaultOrder = tool === 'distance' ? MEASURE_LINE_CAP_ORDER : ALL_LINE_CAP_STYLES;
+  const raw = tool && map[tool] ? map[tool]! : createDefaultLineCapListConfig(tool ?? undefined);
   const seen = new Set<LineCapStyle>();
   const order: LineCapStyle[] = [];
   for (const cap of raw.order || []) {
@@ -183,7 +201,7 @@ export function getLineCapListConfigForTool(
       order.push(cap);
     }
   }
-  for (const cap of ALL_LINE_CAP_STYLES) {
+  for (const cap of defaultOrder) {
     if (!seen.has(cap)) {
       order.push(cap);
     }
@@ -210,7 +228,7 @@ export const DEFAULT_SYMBOL_ALIGNMENTS: Record<LineCapStyle, LineCapAlign> = {
   square: 'center',
   diamond: 'center',
   tick: 'center',
-  'arch-slash': 'edge',
+  'arch-slash': 'center',
   'half-stroke': 'edge',
 };
 
@@ -223,7 +241,6 @@ export function getDefaultCapAlign(cap: LineCapStyle | undefined): LineCapAlign 
     case 'reverse-closed-arrow':
     case 'reverse-open-arrow':
     case 'reverse-stealth-arrow':
-    case 'arch-slash':
     case 'half-stroke':
       return 'edge';
     case 'dot':
@@ -231,6 +248,7 @@ export function getDefaultCapAlign(cap: LineCapStyle | undefined): LineCapAlign 
     case 'square':
     case 'diamond':
     case 'tick':
+    case 'arch-slash':
       return 'center';
     default:
       return 'center';

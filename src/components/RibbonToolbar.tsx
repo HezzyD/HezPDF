@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Hand,
   Type,
@@ -169,7 +169,6 @@ interface RibbonToolbarProps {
   onOpenFixScanModal: () => void;
   ocrRunning?: boolean;
   deskewRunning?: boolean;
-  onRunDetectLines?: () => void;
   onToggleSearchBar: () => void;
   searchBarOpen: boolean;
   onRunFormRecognition: () => void;
@@ -233,6 +232,7 @@ interface RibbonToolbarProps {
   activeStamp: PredefinedStamp | null;
   onSelectStamp: (stamp: PredefinedStamp) => void;
   openSignatureDropdownNonce?: number;
+  openStampDropdownNonce?: number;
   onOpenAdjustSnapModal: (initialTool?: 'typewriter' | 'signature') => void;
   insertionMode?: boolean;
   onOpenInsertionModeModal?: () => void;
@@ -387,14 +387,12 @@ const RibbonGroup: React.FC<{
   compact?: boolean;
 }> = ({ label, children, isLast, compact }) => (
   <div
-    className={`flex flex-col justify-between ${
-      compact ? 'px-1 pt-0.5 pb-0.5' : 'px-2 pt-1 pb-0.5'
-    } shrink-0 ${isLast ? '' : 'border-r border-slate-200'}`}
+    aria-label={label}
+    className={`flex items-center gap-1 h-[66px] ${compact ? 'px-1' : 'px-2'} shrink-0 ${
+      isLast ? '' : 'border-r border-slate-200'
+    }`}
   >
-    <div className="flex items-center gap-1 h-[66px]">{children}</div>
-    <div className="text-[10px] font-medium text-slate-400 text-center tracking-wide pt-0.5 select-none whitespace-nowrap">
-      {label}
-    </div>
+    {children}
   </div>
 );
 
@@ -782,7 +780,6 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onOpenFixScanModal,
   ocrRunning = false,
   deskewRunning = false,
-  onRunDetectLines,
   onToggleSearchBar,
   searchBarOpen,
   onRunFormRecognition,
@@ -842,6 +839,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   activeStamp,
   onSelectStamp,
   openSignatureDropdownNonce = 0,
+  openStampDropdownNonce = 0,
   onOpenAdjustSnapModal,
   insertionMode = false,
   onOpenInsertionModeModal,
@@ -952,6 +950,144 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const savedTextFullLabel = savedTextCount === 0 ? 'Add Text' : 'Saved Text';
   const savedTextShortLabel = savedTextCount === 0 ? 'Add' : 'Saved';
   const [homeSavedBtnLabel, setHomeSavedBtnLabel] = useState<string>(savedTextFullLabel);
+
+  // Horizontal ribbon overflow scroll state (hidden native scrollbar + smooth wheel + edge arrows)
+  const ribbonScrollRef = useRef<HTMLDivElement | null>(null);
+  const ribbonWheelTargetRef = useRef<number | null>(null);
+  const ribbonWheelRafRef = useRef<number | null>(null);
+  const [canScrollRibbonLeft, setCanScrollRibbonLeft] = useState(false);
+  const [canScrollRibbonRight, setCanScrollRibbonRight] = useState(false);
+
+  const updateRibbonScrollArrows = useCallback(() => {
+    const el = ribbonScrollRef.current;
+    if (!el) {
+      setCanScrollRibbonLeft(false);
+      setCanScrollRibbonRight(false);
+      return;
+    }
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    const nextLeft = el.scrollLeft > 2;
+    const nextRight = maxScroll > 2 && el.scrollLeft < maxScroll - 2;
+    setCanScrollRibbonLeft((prev) => (prev === nextLeft ? prev : nextLeft));
+    setCanScrollRibbonRight((prev) => (prev === nextRight ? prev : nextRight));
+  }, []);
+
+  const stopRibbonWheelAnim = useCallback(() => {
+    if (ribbonWheelRafRef.current !== null) {
+      window.cancelAnimationFrame(ribbonWheelRafRef.current);
+      ribbonWheelRafRef.current = null;
+    }
+    ribbonWheelTargetRef.current = null;
+  }, []);
+
+  const scrollRibbonBy = useCallback(
+    (delta: number) => {
+      const el = ribbonScrollRef.current;
+      if (!el) return;
+      stopRibbonWheelAnim();
+      el.scrollBy({ left: delta, behavior: 'smooth' });
+    },
+    [stopRibbonWheelAnim]
+  );
+
+  // Reset horizontal ribbon scroll when switching tabs
+  useLayoutEffect(() => {
+    stopRibbonWheelAnim();
+    const el = ribbonScrollRef.current;
+    if (el) {
+      el.scrollLeft = 0;
+    }
+    updateRibbonScrollArrows();
+  }, [activeTab, stopRibbonWheelAnim, updateRibbonScrollArrows]);
+
+  // Keep overflow scroll arrows synced with layout, content changes, and viewport resizing
+  useLayoutEffect(() => {
+    const el = ribbonScrollRef.current;
+    if (!el) return;
+    updateRibbonScrollArrows();
+    const rafId = window.requestAnimationFrame(updateRibbonScrollArrows);
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => updateRibbonScrollArrows())
+        : null;
+    resizeObserver?.observe(el);
+
+    const mutationObserver =
+      typeof MutationObserver !== 'undefined'
+        ? new MutationObserver(() => updateRibbonScrollArrows())
+        : null;
+    mutationObserver?.observe(el, { childList: true, subtree: true });
+
+    window.addEventListener('resize', updateRibbonScrollArrows);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+      window.removeEventListener('resize', updateRibbonScrollArrows);
+    };
+  }, [
+    activeTab,
+    activeTool,
+    selectedAnnotations.length,
+    showTagInput,
+    presets.length,
+    updateRibbonScrollArrows,
+  ]);
+
+  // Smooth horizontal mouse-wheel scrolling on the ribbon strip when tools overflow
+  useEffect(() => {
+    const el = ribbonScrollRef.current;
+    if (!el) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      const maxScroll = el.scrollWidth - el.clientWidth;
+      if (maxScroll <= 2) return;
+
+      // Preserve native horizontal trackpad swipes
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (e.deltaY === 0) return;
+
+      e.preventDefault();
+
+      const scaleFactor =
+        e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientWidth * 0.85 : 1;
+      const deltaPx = e.deltaY * scaleFactor;
+
+      const base =
+        ribbonWheelTargetRef.current !== null ? ribbonWheelTargetRef.current : el.scrollLeft;
+      const nextTarget = Math.max(0, Math.min(maxScroll, base + deltaPx));
+      ribbonWheelTargetRef.current = nextTarget;
+
+      if (ribbonWheelRafRef.current === null) {
+        const step = () => {
+          const target = ribbonWheelTargetRef.current;
+          if (target === null) {
+            ribbonWheelRafRef.current = null;
+            return;
+          }
+          const diff = target - el.scrollLeft;
+          if (Math.abs(diff) <= 0.75) {
+            el.scrollLeft = target;
+            ribbonWheelTargetRef.current = null;
+            ribbonWheelRafRef.current = null;
+            updateRibbonScrollArrows();
+            return;
+          }
+          el.scrollLeft += diff * 0.28;
+          updateRibbonScrollArrows();
+          ribbonWheelRafRef.current = window.requestAnimationFrame(step);
+        };
+        ribbonWheelRafRef.current = window.requestAnimationFrame(step);
+      }
+    };
+
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', handleWheel);
+      stopRibbonWheelAnim();
+    };
+  }, [stopRibbonWheelAnim, updateRibbonScrollArrows]);
 
   useEffect(() => {
     setQuickTagMarginDraft(
@@ -1216,11 +1352,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   // Close snap and advanced menus when switching tabs or switching active tool
   const handledSigDropNonceRef = useRef(0);
   const skipNextSigDropCloseRef = useRef(false);
+  const handledStampDropNonceRef = useRef(0);
+  const skipNextStampDropCloseRef = useRef(false);
   useEffect(() => {
     setSnapDropOpen(false);
     setMeasureAdvOpen(false);
     setCapAdvOpen(false);
-    setStampDropOpen(false);
+    if (skipNextStampDropCloseRef.current) {
+      skipNextStampDropCloseRef.current = false;
+    } else {
+      setStampDropOpen(false);
+    }
     if (skipNextSigDropCloseRef.current) {
       skipNextSigDropCloseRef.current = false;
     } else {
@@ -1247,6 +1389,26 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     });
     return () => window.cancelAnimationFrame(raf);
   }, [openSignatureDropdownNonce, activeTab]);
+
+  useEffect(() => {
+    if (!openStampDropdownNonce || openStampDropdownNonce === handledStampDropNonceRef.current) {
+      return;
+    }
+    handledStampDropNonceRef.current = openStampDropdownNonce;
+    skipNextStampDropCloseRef.current = true;
+    const raf = window.requestAnimationFrame(() => {
+      skipNextStampDropCloseRef.current = false;
+      const btn = stampWrapRef.current?.querySelector('button');
+      if (btn) {
+        setStampDropPos(computeFixedPos(btn as HTMLElement, 268));
+      } else {
+        setStampDropPos({ top: 108, left: 160 });
+      }
+      setSigDropOpen(false);
+      setStampDropOpen(true);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [openStampDropdownNonce, activeTab]);
 
   const computeFixedPos = (el: HTMLElement, widthEst = 220) => {
     const rect = el.getBoundingClientRect();
@@ -2102,7 +2264,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       style={{ zIndex: TOOLBAR_TIER_Z.RIBBON }}
       className="relative bg-white border-b border-slate-200 select-none shrink-0"
     >
-      {/* Ribbon Category Tabs — Home, Comment Format, and Arrange / Align are ALWAYS visible */}
+      {/* Ribbon Category Tabs — Home, Tool Format, and Arrange / Align are ALWAYS visible */}
       <div className="flex items-center justify-between px-3 h-8 bg-slate-50 border-b border-slate-200/80">
         <div className="flex items-center gap-1">
           <button
@@ -2125,7 +2287,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
             }`}
           >
-            Comment Format
+            Tool Format
           </button>
           <button
             type="button"
@@ -2532,7 +2694,25 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       </div>
 
       {/* Ribbon Groups Strip */}
-      <div className="flex items-stretch px-1.5 py-1 overflow-x-auto bg-white">
+      <div className="relative bg-white">
+        {canScrollRibbonLeft && (
+          <div className="pointer-events-none absolute inset-y-0 left-0 z-10 flex items-center pl-1 pr-4 bg-gradient-to-r from-white via-white/95 to-transparent">
+            <button
+              type="button"
+              aria-label="Scroll ribbon left"
+              title="Scroll ribbon left"
+              onClick={() => scrollRibbonBy(-240)}
+              className="pointer-events-auto flex items-center justify-center w-6 h-10 rounded-md bg-white/95 border border-slate-200/90 shadow-sm text-slate-600 hover:text-blue-700 hover:bg-blue-50 hover:border-blue-300 transition-colors cursor-pointer"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+        <div
+          ref={ribbonScrollRef}
+          onScroll={updateRibbonScrollArrows}
+          className="flex items-stretch px-1.5 py-1 overflow-x-auto overflow-y-hidden bg-white [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+        >
         {/* Permanently Fixed Vertical 3-Button Navigation Stack (Hand, Text, Annot) */}
         <RibbonGroup label="Mode" compact>
           <div className="flex flex-col justify-center gap-0.5">
@@ -2825,29 +3005,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 onClick={(e) => onSelectTool('form-textfield', e.detail >= 2)}
                 onDoubleClick={() => onLockTool('form-textfield')}
               />
-              {onRunDetectLines && (
-                <div className="flex flex-col justify-center gap-0.5 pl-0.5">
-                  <SmallRibbonButton
-                    icon={<Scan className="w-3.5 h-3.5" />}
-                    label="Detect Lines"
-                    title="Detect horizontal & vertical lines on current page (for snapping & form recognition)"
-                    disabled={isBusy}
-                    onClick={onRunDetectLines}
-                  />
-                </div>
-              )}
             </RibbonGroup>
           </>
         )}
 
         {/* =================================================================== */}
-        {/* TAB 2: COMMENT FORMAT                                               */}
+        {/* TAB 2: TOOL FORMAT                                                  */}
         {/* =================================================================== */}
         {activeTab === 'format' && (
           <>
             {/* 1. ACTIVE TOOL SECTION — Typewriter stack, Signatures/Stamps + Split Typewriter + Snap, Shape + 1:1 button, or Active Tool + Snap */}
             <div
-              className={`flex flex-col justify-between p-0 m-0 border-r border-slate-200 shrink-0 ${
+              aria-label="Tool"
+              className={`h-[66px] flex items-center m-0 border-r border-slate-200 shrink-0 ${
                 formatTool === 'typewriter' ||
                 formatTool === 'signature' ||
                 formatTool === 'stamp' ||
@@ -2855,7 +3025,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 formatTool === 'oval' ||
                 formatTool === 'textbox'
                   ? 'px-1 mr-1'
-                  : ''
+                  : 'p-0'
               }`}
             >
               <div className="flex items-center gap-1 h-[66px] p-0 m-0">
@@ -3441,13 +3611,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   </button>
                 )}
               </div>
-              <div className="text-[10px] font-medium text-slate-400 text-center tracking-wide pt-0.5 select-none">
-                Tool
-              </div>
             </div>
 
             {/* 2. BORDER & FILL SECTION — Dense 2-High Tool-Specific Presets + Color Palette Modal Trigger */}
-            {formatTool !== 'signature' && (
+            {formatTool !== 'signature' && formatTool !== 'stamp' && (
               <RibbonGroup label="Border & Fill" compact>
                 <div
                   className={`flex items-center gap-1 ${
@@ -3514,7 +3681,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             )}
 
             {/* 3. LINE STYLE SECTION — Line Thickness (top) + Line Style (bottom) */}
-            {formatTool !== 'signature' && (!ctx.hasContext || ctx.showLineWidth || ctx.showLineStyle) && (
+            {formatTool !== 'signature' &&
+              formatTool !== 'stamp' &&
+              (!ctx.hasContext || ctx.showLineWidth || ctx.showLineStyle) && (
               <RibbonGroup label="Line Style">
                 <div
                   className={`flex items-center gap-1.5 ${
@@ -5022,10 +5191,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             {/* 1. Direct Alignment Button Group (3-column directional layout, requires 2+ items) */}
             <div
               data-align-group="true"
-              className="flex items-center gap-1.5 px-2 py-0 shrink-0 border-r border-slate-200"
+              className="flex items-center gap-1.5 px-2 h-[66px] shrink-0 border-r border-slate-200"
             >
-              {/* Left Column: sideways "Left" (writing line on button, 1px padding) + Align Left button */}
-              <div className="flex items-center gap-[1px] p-0 m-0">
+              {/* Left Column: sideways "Left" + 32x32px Align Left button */}
+              <div className="flex items-center gap-[2px] p-0 m-0">
                 <span
                   className="p-0 m-0 text-[10px] font-medium text-slate-400 tracking-wide leading-none select-none whitespace-nowrap"
                   style={{ writingMode: 'vertical-rl', transform: 'rotate(180deg)' }}
@@ -5038,7 +5207,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   title="Align Leftmost Edges (requires 2+ selected)"
                   aria-label="Align Left"
                   onClick={() => onAlignSelected('align-left')}
-                  className={`flex items-center justify-center p-0 m-0 w-[32px] h-[36px] overflow-hidden rounded border transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  className={`w-[32px] h-[32px] p-[1px] m-0 flex items-center justify-center overflow-hidden rounded border transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
                     !canMultiAlign
                       ? 'opacity-40 cursor-not-allowed text-slate-400 border-slate-200/70 bg-slate-50/50'
                       : 'text-slate-700 border-slate-200/90 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
@@ -5048,18 +5217,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 </button>
               </div>
 
-              {/* Center Column: Top -> Align Top -> Align -> Align Bottom -> Bottom */}
-              <div className="flex flex-col items-center self-stretch gap-0 p-0 m-0">
-                <span className="p-0 -my-0.5 text-[10px] font-medium text-slate-400 text-center tracking-wide leading-none select-none whitespace-nowrap shrink-0">
-                  Top
-                </span>
+              {/* Center Column: 32x32px Align Top + 2px gap + 32x32px Align Bottom (66px exact) */}
+              <div className="flex flex-col items-center justify-center gap-[2px] h-full p-0 m-0">
                 <button
                   type="button"
                   disabled={!canMultiAlign}
                   title="Align Topmost Edges (requires 2+ selected)"
                   aria-label="Align Top"
                   onClick={() => onAlignSelected('align-top')}
-                  className={`flex items-center justify-center p-0 m-0 w-[38px] flex-1 basis-0 min-h-0 overflow-hidden rounded border transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  className={`w-[32px] h-[32px] p-[1px] m-0 flex items-center justify-center overflow-hidden rounded border transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
                     !canMultiAlign
                       ? 'opacity-40 cursor-not-allowed text-slate-400 border-slate-200/70 bg-slate-50/50'
                       : 'text-slate-700 border-slate-200/90 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
@@ -5067,16 +5233,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 >
                   <AlignDirectionIcon dir="top" />
                 </button>
-                <span className="p-0 m-0 text-[10px] font-medium text-slate-400 text-center tracking-wide leading-none select-none whitespace-nowrap shrink-0">
-                  Align
-                </span>
                 <button
                   type="button"
                   disabled={!canMultiAlign}
                   title="Align Bottommost Edges (requires 2+ selected)"
                   aria-label="Align Bottom"
                   onClick={() => onAlignSelected('align-bottom')}
-                  className={`flex items-center justify-center p-0 m-0 w-[38px] flex-1 basis-0 min-h-0 overflow-hidden rounded border transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  className={`w-[32px] h-[32px] p-[1px] m-0 flex items-center justify-center overflow-hidden rounded border transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
                     !canMultiAlign
                       ? 'opacity-40 cursor-not-allowed text-slate-400 border-slate-200/70 bg-slate-50/50'
                       : 'text-slate-700 border-slate-200/90 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
@@ -5084,20 +5247,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 >
                   <AlignDirectionIcon dir="bottom" />
                 </button>
-                <span className="p-0 -my-0.5 text-[10px] font-medium text-slate-400 text-center tracking-wide leading-none select-none whitespace-nowrap shrink-0">
-                  Bottom
-                </span>
               </div>
 
-              {/* Right Column: Align Right button + sideways "Right" (writing line on button, 1px padding) */}
-              <div className="flex items-center gap-[1px] p-0 m-0">
+              {/* Right Column: 32x32px Align Right button + sideways "Right" */}
+              <div className="flex items-center gap-[2px] p-0 m-0">
                 <button
                   type="button"
                   disabled={!canMultiAlign}
                   title="Align Rightmost Edges (requires 2+ selected)"
                   aria-label="Align Right"
                   onClick={() => onAlignSelected('align-right')}
-                  className={`flex items-center justify-center p-0 m-0 w-[32px] h-[36px] overflow-hidden rounded border transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  className={`w-[32px] h-[32px] p-[1px] m-0 flex items-center justify-center overflow-hidden rounded border transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
                     !canMultiAlign
                       ? 'opacity-40 cursor-not-allowed text-slate-400 border-slate-200/70 bg-slate-50/50'
                       : 'text-slate-700 border-slate-200/90 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
@@ -5313,6 +5473,20 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             </RibbonGroup>
           </>
         )}
+        </div>
+        {canScrollRibbonRight && (
+          <div className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center pr-1 pl-4 bg-gradient-to-l from-white via-white/95 to-transparent">
+            <button
+              type="button"
+              aria-label="Scroll ribbon right"
+              title="Scroll ribbon right"
+              onClick={() => scrollRibbonBy(240)}
+              className="pointer-events-auto flex items-center justify-center w-6 h-10 rounded-md bg-white/95 border border-slate-200/90 shadow-sm text-slate-600 hover:text-blue-700 hover:bg-blue-50 hover:border-blue-300 transition-colors cursor-pointer"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Contextual Measure Scale Bar on Home tab */}
@@ -5384,7 +5558,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         </div>
       )}
 
-      {/* Measure Advanced Settings Submenu Popover (shared across Home & Comment Format tabs) */}
+      {/* Measure Advanced Settings Submenu Popover (shared across Home & Tool Format tabs) */}
       <OverlayPortal id="ribbon-measure-adv-popover" open={measureAdvOpen && ctx.showDistanceScale}>
         {({ zIndex, bringToFront }) => (
           <div
