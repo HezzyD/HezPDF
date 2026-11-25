@@ -15,6 +15,7 @@ import {
   DistanceScale,
   ExportSanitizationSummary,
   FitMode,
+  ImportedPageGroup,
   MeasureSettings,
   OcrPageState,
   OcrResultBlock,
@@ -23,6 +24,7 @@ import {
   VectorLineSnapTarget,
   ZoomMode,
 } from '../types/pdf';
+import { normalizeImportedPageGroups } from './pageGroups';
 import { ingestPdfAnnotations } from './pdfIngestion';
 import { flattenAnnotationsToPdf } from './pdfOperations';
 import {
@@ -47,6 +49,7 @@ export interface HezUserModifications {
   pageDimensions: Record<number, PageDimension>;
   distanceScale: DistanceScale;
   measureSettings: MeasureSettings;
+  importedPageGroups?: ImportedPageGroup[];
   modifiedAt: number;
 }
 
@@ -68,6 +71,7 @@ export interface HezProjectPayload {
   ocrBlocks: OcrResultBlock[];
   ocrPageMeta?: Record<number, OcrPageState>;
   detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+  importedPageGroups?: ImportedPageGroup[];
   userModifications: HezUserModifications;
 }
 
@@ -75,10 +79,12 @@ export interface ExtractedHezProject {
   isHezProject: boolean;
   originalRawPdfBytes: Uint8Array;
   workingPdfBytes: Uint8Array;
+  pageCount: number;
   annotations: PdfAnnotation[];
   ocrBlocks: OcrResultBlock[];
   ocrPageMeta?: Record<number, OcrPageState>;
   detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+  importedPageGroups?: ImportedPageGroup[];
   userModifications?: Partial<HezUserModifications>;
   sanitization?: SanitizedPdfResult;
 }
@@ -220,6 +226,7 @@ export async function exportPdfWithHezProject(params: {
   ocrBlocks: OcrResultBlock[];
   ocrPageMeta?: Record<number, OcrPageState>;
   detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+  importedPageGroups?: ImportedPageGroup[];
   userModifications: HezUserModifications;
   stepLogs?: string[];
   exportSanitizationOut?: ExportSanitizationSummary;
@@ -232,6 +239,7 @@ export async function exportPdfWithHezProject(params: {
     ocrBlocks,
     ocrPageMeta,
     detectedLinesByPage,
+    importedPageGroups,
     userModifications,
     stepLogs,
     exportSanitizationOut,
@@ -313,6 +321,7 @@ export async function exportPdfWithHezProject(params: {
     ocrBlocks,
     ocrPageMeta,
     detectedLinesByPage,
+    importedPageGroups: importedPageGroups ?? userModifications.importedPageGroups,
     userModifications,
   };
 
@@ -443,6 +452,11 @@ export async function loadPdfOrHezProject(
           parsed.detectedLinesByPage && typeof parsed.detectedLinesByPage === 'object'
             ? (parsed.detectedLinesByPage as Record<number, VectorLineSnapTarget[]>)
             : undefined;
+        const rawImportedGroups = Array.isArray(parsed.importedPageGroups)
+          ? (parsed.importedPageGroups as ImportedPageGroup[])
+          : Array.isArray(parsed.userModifications?.importedPageGroups)
+          ? (parsed.userModifications?.importedPageGroups as ImportedPageGroup[])
+          : undefined;
 
         const rawWorkingSameAsOriginal = areBytesEqual(workingPdfBytes, originalRawPdfBytes);
         let normalizedOriginal = originalRawPdfBytes;
@@ -465,14 +479,36 @@ export async function loadPdfOrHezProject(
           console.warn('Could not normalize restored .hez working PDF; using stored bytes.', sanErr);
         }
 
+        let resolvedPageCount = pdfDoc.getPageCount();
+        try {
+          const workingDoc = await PDFDocument.load(normalizedWorking, {
+            ignoreEncryption: true,
+            throwOnInvalidObject: false,
+            updateMetadata: false,
+          });
+          if (workingDoc.getPageCount() > 0) {
+            resolvedPageCount = workingDoc.getPageCount();
+          }
+        } catch {
+          // keep outer pdfDoc count
+        }
+
+        const importedPageGroups = normalizeImportedPageGroups(
+          rawImportedGroups,
+          resolvedPageCount,
+          parsed.fileName || 'Document.pdf'
+        );
+
         return {
           isHezProject: true,
           originalRawPdfBytes: normalizedOriginal,
           workingPdfBytes: normalizedWorking,
+          pageCount: resolvedPageCount,
           annotations,
           ocrBlocks,
           ocrPageMeta,
           detectedLinesByPage,
+          importedPageGroups,
           userModifications: parsed.userModifications,
           sanitization,
         };
@@ -488,10 +524,22 @@ export async function loadPdfOrHezProject(
   // Standard flat PDF: run 3-Tier Sanitization & Normalization Funnel first, then extract native /Annots
   const sanitized = await sanitizeAndNormalizePdf(incomingBytes, options?.onPasswordPrompt);
   const { cleanedBytes, ingestedAnnotations } = await ingestPdfAnnotations(sanitized.cleanPdfBytes);
+  let pageCount = 1;
+  try {
+    const cleanDoc = await PDFDocument.load(cleanedBytes, {
+      ignoreEncryption: true,
+      throwOnInvalidObject: false,
+      updateMetadata: false,
+    });
+    pageCount = Math.max(1, cleanDoc.getPageCount());
+  } catch {
+    pageCount = 1;
+  }
   return {
     isHezProject: false,
     originalRawPdfBytes: sanitized.cleanPdfBytes,
     workingPdfBytes: cleanedBytes,
+    pageCount,
     annotations: ingestedAnnotations,
     ocrBlocks: [],
     ocrPageMeta: {},

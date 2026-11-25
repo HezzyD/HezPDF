@@ -50,8 +50,8 @@ export function detectRasterLinesWithSkew(
     mask[i] = lum[i] <= darkThresh ? 1 : 0;
   }
 
-  const minLenH = Math.max(22, Math.round(18 * pxPerPtX));
-  const minLenV = Math.max(18, Math.round(15 * pxPerPtY));
+  const minLenH = Math.max(9, Math.round(7.5 * pxPerPtX));
+  const minLenV = Math.max(9, Math.round(7.5 * pxPerPtY));
   const maxThickH = Math.max(3, Math.round(3.8 * pxPerPtY));
   const maxThickV = Math.max(3, Math.round(3.8 * pxPerPtX));
   const maxGapPx = 1;
@@ -101,12 +101,17 @@ export function detectRasterLinesWithSkew(
       const runLen = lastDarkX - startX + 1;
       if (runLen >= minLenH && darkPxCount / runLen >= 0.88) {
         const samples = Math.min(24, Math.max(8, Math.floor(runLen / 4)));
+        const inset = Math.min(Math.floor(runLen * 0.18), Math.max(2, maxThickH + 1));
+        const useInset = lastDarkX - startX > inset * 2 + 2;
+        const sampleStartX = useInset ? startX + inset : startX;
+        const sampleEndX = useInset ? lastDarkX - inset : lastDarkX;
+        const sampleSpanX = Math.max(0, sampleEndX - sampleStartX);
         const thinSamples: Array<{ span: number; center: number }> = [];
         let stemHits = 0;
         for (let s = 0; s < samples; s++) {
           const sx = Math.min(
-            lastDarkX,
-            startX + Math.round((s / Math.max(1, samples - 1)) * (runLen - 1))
+            sampleEndX,
+            sampleStartX + Math.round((s / Math.max(1, samples - 1)) * sampleSpanX)
           );
           let topY = y;
           let botY = y;
@@ -124,8 +129,8 @@ export function detectRasterLinesWithSkew(
           }
         }
         if (
-          stemHits <= Math.floor(samples * 0.12) &&
-          thinSamples.length >= Math.ceil(samples * 0.88)
+          stemHits <= Math.floor(samples * 0.25) &&
+          thinSamples.length >= Math.max(4, Math.ceil(samples * 0.75))
         ) {
           const medSpan = medianOfSorted(thinSamples.map((t) => t.span));
           const medCenter = medianOfSorted(thinSamples.map((t) => t.center));
@@ -193,12 +198,17 @@ export function detectRasterLinesWithSkew(
       const runLen = lastDarkY - startY + 1;
       if (runLen >= minLenV && darkPxCount / runLen >= 0.88) {
         const samples = Math.min(24, Math.max(8, Math.floor(runLen / 4)));
+        const inset = Math.min(Math.floor(runLen * 0.18), Math.max(2, maxThickV + 1));
+        const useInset = lastDarkY - startY > inset * 2 + 2;
+        const sampleStartY = useInset ? startY + inset : startY;
+        const sampleEndY = useInset ? lastDarkY - inset : lastDarkY;
+        const sampleSpanY = Math.max(0, sampleEndY - sampleStartY);
         const thinSamples: Array<{ span: number; center: number }> = [];
         let stemHits = 0;
         for (let s = 0; s < samples; s++) {
           const sy = Math.min(
-            lastDarkY,
-            startY + Math.round((s / Math.max(1, samples - 1)) * (runLen - 1))
+            sampleEndY,
+            sampleStartY + Math.round((s / Math.max(1, samples - 1)) * sampleSpanY)
           );
           let leftX = x;
           let rightX = x;
@@ -220,8 +230,8 @@ export function detectRasterLinesWithSkew(
           }
         }
         if (
-          stemHits <= Math.floor(samples * 0.12) &&
-          thinSamples.length >= Math.ceil(samples * 0.88)
+          stemHits <= Math.floor(samples * 0.25) &&
+          thinSamples.length >= Math.max(4, Math.ceil(samples * 0.75))
         ) {
           const medSpan = medianOfSorted(thinSamples.map((t) => t.span));
           const medCenter = medianOfSorted(thinSamples.map((t) => t.center));
@@ -261,6 +271,96 @@ export function detectRasterLinesWithSkew(
       }
     }
   }
+
+  // Checks within +/-2px around (px, py) whether a perpendicular dark run of at least minRunPx exists
+  const hasPerpendicularStrokeAt = (
+    px: number,
+    py: number,
+    perpAxis: 'h' | 'v',
+    minRunPx: number
+  ): boolean => {
+    const offsets = [0, -1, 1, -2, 2];
+    if (perpAxis === 'v') {
+      for (const ox of offsets) {
+        const cx = px + ox;
+        if (cx < 0 || cx >= imgW) continue;
+        for (const oy of offsets) {
+          const seedY = py + oy;
+          if (seedY < 0 || seedY >= imgH || mask[seedY * imgW + cx] === 0) continue;
+          let topY = seedY;
+          let darkPx = 1;
+          let gap = 0;
+          for (let y = seedY - 1; y >= 0 && seedY - y <= minRunPx + 4; y--) {
+            if (mask[y * imgW + cx] === 1) {
+              topY = y;
+              darkPx++;
+              gap = 0;
+            } else {
+              gap++;
+              if (gap > maxGapPx) break;
+            }
+          }
+          let botY = seedY;
+          gap = 0;
+          for (let y = seedY + 1; y < imgH && y - seedY <= minRunPx + 4; y++) {
+            if (mask[y * imgW + cx] === 1) {
+              botY = y;
+              darkPx++;
+              gap = 0;
+            } else {
+              gap++;
+              if (gap > maxGapPx) break;
+            }
+          }
+          const runLen = botY - topY + 1;
+          if (runLen >= minRunPx && darkPx >= Math.ceil(runLen * 0.8)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    for (const oy of offsets) {
+      const cy = py + oy;
+      if (cy < 0 || cy >= imgH) continue;
+      const rowOff = cy * imgW;
+      for (const ox of offsets) {
+        const seedX = px + ox;
+        if (seedX < 0 || seedX >= imgW || mask[rowOff + seedX] === 0) continue;
+        let leftX = seedX;
+        let darkPx = 1;
+        let gap = 0;
+        for (let x = seedX - 1; x >= 0 && seedX - x <= minRunPx + 4; x--) {
+          if (mask[rowOff + x] === 1) {
+            leftX = x;
+            darkPx++;
+            gap = 0;
+          } else {
+            gap++;
+            if (gap > maxGapPx) break;
+          }
+        }
+        let rightX = seedX;
+        gap = 0;
+        for (let x = seedX + 1; x < imgW && x - seedX <= minRunPx + 4; x++) {
+          if (mask[rowOff + x] === 1) {
+            rightX = x;
+            darkPx++;
+            gap = 0;
+          } else {
+            gap++;
+            if (gap > maxGapPx) break;
+          }
+        }
+        const runLen = rightX - leftX + 1;
+        if (runLen >= minRunPx && darkPx >= Math.ceil(runLen * 0.8)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
 
   // Merge collinear/adjacent scanlines and suppress shorter overlapping sub-segments along the same span
   const mergeOrientation = (orient: 'h' | 'v'): VectorLineSnapTarget[] => {
@@ -376,9 +476,34 @@ export function detectRasterLinesWithSkew(
       }
     }
 
-    const minFinalLenPt = orient === 'h' ? 18 : 15;
+    const minFinalLenPt = 7.5;
+    const openLineLenPt = orient === 'h' ? 18 : 15;
+    const perpAxis: 'h' | 'v' = orient === 'h' ? 'v' : 'h';
+    const perpPxPerPt = orient === 'h' ? pxPerPtY : pxPerPtX;
+    const cornerMinRunPx = Math.max(5, Math.round(4.5 * perpPxPerPt));
+
     return deduped
-      .filter((c) => c.endPt - c.startPt >= minFinalLenPt)
+      .filter((c) => {
+        const lenPt = c.endPt - c.startPt;
+        if (lenPt < minFinalLenPt) return false;
+        if (lenPt >= openLineLenPt) return true;
+        if (orient === 'h') {
+          const py = Math.max(0, Math.min(imgH - 1, Math.floor(c.posPt * pxPerPtY)));
+          const pxStart = Math.max(0, Math.min(imgW - 1, Math.round(c.startPt * pxPerPtX)));
+          const pxEnd = Math.max(0, Math.min(imgW - 1, Math.round(c.endPt * pxPerPtX) - 1));
+          return (
+            hasPerpendicularStrokeAt(pxStart, py, perpAxis, cornerMinRunPx) &&
+            hasPerpendicularStrokeAt(pxEnd, py, perpAxis, cornerMinRunPx)
+          );
+        }
+        const px = Math.max(0, Math.min(imgW - 1, Math.floor(c.posPt * pxPerPtX)));
+        const pyStart = Math.max(0, Math.min(imgH - 1, Math.round(c.startPt * pxPerPtY)));
+        const pyEnd = Math.max(0, Math.min(imgH - 1, Math.round(c.endPt * pxPerPtY) - 1));
+        return (
+          hasPerpendicularStrokeAt(px, pyStart, perpAxis, cornerMinRunPx) &&
+          hasPerpendicularStrokeAt(px, pyEnd, perpAxis, cornerMinRunPx)
+        );
+      })
       .sort((a, b) => a.posPt - b.posPt || a.startPt - b.startPt)
       .map((c) => ({
         orientation: orient,

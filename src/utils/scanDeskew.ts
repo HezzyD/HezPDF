@@ -910,28 +910,29 @@ export function hasSufficientTextSignalForRotation(
 ): boolean {
   if (candidate.sampleCount <= 0) return false;
   // Clear word signal (even on modest scan confidence)
-  if (candidate.totalWords >= 1 && candidate.totalAlphaLetters >= 3 && candidate.avgConf >= 0.45) {
+  if (candidate.totalWords >= 1 && candidate.totalAlphaLetters >= 2 && candidate.avgConf >= 0.42) {
     return true;
   }
   // Readable multi-letter uppercase labels/codes without vowel words
-  if (candidate.totalAlphaLetters >= 4 && candidate.avgConf >= 0.5) {
+  if (candidate.totalAlphaLetters >= 4 && candidate.avgConf >= 0.46) {
     return true;
   }
-  // When page layout is predominantly vertical (90 vs 270), trust modest alphanumeric evidence rather than leaving page sideways at 0
+  // For sideways candidates (90 or 270), trust modest alphanumeric evidence when layout is vertical or sparse/mixed
   if (
-    layoutHint === 'vertical' &&
     (candidate.deltaDeg === 90 || candidate.deltaDeg === 270) &&
-    candidate.avgConf >= 0.46 &&
-    (candidate.totalAlphaLetters >= 2 || candidate.totalAlphaNum >= 3)
+    candidate.avgConf >= 0.44 &&
+    (layoutHint === 'vertical'
+      ? candidate.totalAlphaLetters >= 2 || candidate.totalAlphaNum >= 3
+      : candidate.totalAlphaLetters >= 3 || (candidate.totalAlphaNum >= 4 && candidate.sampleCount >= 2))
   ) {
     return true;
   }
   // Allow structured numeric-only forms/serial stamps when multiple boxes decode cleanly
   return (
-    candidate.totalAlphaNum >= 6 &&
+    candidate.totalAlphaNum >= 5 &&
     candidate.sampleCount >= 2 &&
-    candidate.avgConf >= 0.65 &&
-    candidate.score >= 38
+    candidate.avgConf >= 0.6 &&
+    candidate.score >= 34
   );
 }
 
@@ -976,9 +977,9 @@ export function selectRecommendedOrientation(
     const hasSignal = hasSufficientTextSignalForRotation(top, layoutHint);
     const rotatedClearlyBeatsZero =
       Boolean(zeroEntry) &&
-      top.score - (zeroEntry?.score ?? 0) >= 4.0 &&
+      top.score - (zeroEntry?.score ?? 0) >= 3.0 &&
       (top.totalAlphaLetters >= 2 || top.totalAlphaNum >= 3) &&
-      top.avgConf >= 0.45;
+      top.avgConf >= 0.42;
 
     if (!hasSignal && !rotatedClearlyBeatsZero) {
       recommendedDeltaDeg = 0;
@@ -987,7 +988,8 @@ export function selectRecommendedOrientation(
       top.score - zeroEntry.score < 2.0 &&
       zeroEntry.sampleCount >= 2 &&
       zeroEntry.cleanWordCount >= top.cleanWordCount &&
-      zeroEntry.totalWords >= top.totalWords
+      zeroEntry.totalWords >= top.totalWords &&
+      (zeroEntry.totalWords >= 1 || zeroEntry.totalAlphaLetters >= top.totalAlphaLetters)
     ) {
       recommendedDeltaDeg = 0;
     }

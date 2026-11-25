@@ -33,6 +33,7 @@ import {
   Wand2,
   FormInput,
   PenTool,
+  Stamp,
   Copy,
   Palette,
   ChevronLeft,
@@ -43,6 +44,7 @@ import {
   ArrowUpToLine,
   ArrowUp,
   ArrowDown,
+  ArrowUpDown,
   ArrowDownToLine,
   Lock,
   ChevronDown,
@@ -71,6 +73,7 @@ import {
   Link,
   Unlink,
   Edit3,
+  Sparkles,
 } from 'lucide-react';
 import {
   AlignOperation,
@@ -89,6 +92,7 @@ import {
   PaperUnit,
   PdfAnnotation,
   PredefinedStamp,
+  QuickTagSettings,
   RibbonTab,
   TextCaseMode,
   TextListType,
@@ -136,6 +140,7 @@ import { getStampSymbolById, stampColorToRgba } from '../utils/stampSymbols';
 import { StampSymbolSvg } from './StampSymbolSvg';
 import { OverlayPortal, TOOLBAR_TIER_Z } from '../utils/uiStacking';
 import { markRibbonPointerInteraction } from '../utils/richText';
+import { DEFAULT_QUICK_TAG_SETTINGS } from '../utils/settingsPersistence';
 
 export function isCreationToolId(tool: ToolId): boolean {
   return (
@@ -168,7 +173,8 @@ interface RibbonToolbarProps {
   onToggleSearchBar: () => void;
   searchBarOpen: boolean;
   onRunFormRecognition: () => void;
-  onOpenFillSignModal: () => void;
+  onOpenSignaturesModal: () => void;
+  onOpenStampsModal: () => void;
   onOpenClipboardPopover: () => void;
   clipboard: ClipboardPayload | null;
   annotationCount: number;
@@ -222,6 +228,8 @@ interface RibbonToolbarProps {
   savedTextWidgetOpen: boolean;
   onToggleSavedTextWidget: (anchorRect: { left: number; top: number }) => void;
   stamps: PredefinedStamp[];
+  activeSignature: PredefinedStamp | null;
+  onSelectSignature: (sig: PredefinedStamp) => void;
   activeStamp: PredefinedStamp | null;
   onSelectStamp: (stamp: PredefinedStamp) => void;
   openSignatureDropdownNonce?: number;
@@ -231,6 +239,14 @@ interface RibbonToolbarProps {
   richTextRangeStyle?: AnnotationStyle | null;
   richTextMixedKeys?: Array<keyof AnnotationStyle>;
   onRestoreRichTextFocus?: () => void;
+  pagesPanelOpen?: boolean;
+  onTogglePagesPanel?: (anchorRect: { left: number; top: number }) => void;
+  quickTagSettings?: QuickTagSettings;
+  onUpdateQuickTagSettings?: (patch: Partial<QuickTagSettings>) => void;
+  onResetQuickTagSettings?: () => void;
+  onCreateQuickTag?: (text: string) => boolean;
+  showTagInput?: boolean;
+  onFutureButtonClick?: () => void;
 }
 
 interface LargeButtonProps {
@@ -633,6 +649,7 @@ function getContextRelevance(
           ) {
             return [];
           }
+          if (activeTool === 'signature') return ['signature'];
           if (activeTool === 'stamp') return ['text-stamp'];
           return [activeTool];
         })();
@@ -769,7 +786,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onToggleSearchBar,
   searchBarOpen,
   onRunFormRecognition,
-  onOpenFillSignModal,
+  onOpenSignaturesModal,
+  onOpenStampsModal,
   onOpenClipboardPopover,
   clipboard,
   annotationCount,
@@ -819,6 +837,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   savedTextWidgetOpen,
   onToggleSavedTextWidget,
   stamps,
+  activeSignature,
+  onSelectSignature,
   activeStamp,
   onSelectStamp,
   openSignatureDropdownNonce = 0,
@@ -828,6 +848,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   richTextRangeStyle = null,
   richTextMixedKeys = [],
   onRestoreRichTextFocus,
+  pagesPanelOpen = false,
+  onTogglePagesPanel,
+  quickTagSettings = DEFAULT_QUICK_TAG_SETTINGS,
+  onUpdateQuickTagSettings,
+  onResetQuickTagSettings,
+  onCreateQuickTag,
+  showTagInput = true,
+  onFutureButtonClick,
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -863,8 +891,21 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [measureAdvPos, setMeasureAdvPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [capAdvOpen, setCapAdvOpen] = useState(false);
   const [capAdvPos, setCapAdvPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [sigDropOpen, setSigDropOpen] = useState(false);
+  const [sigDropPos, setSigDropPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [stampDropOpen, setStampDropOpen] = useState(false);
   const [stampDropPos, setStampDropPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [quickTagText, setQuickTagText] = useState('');
+  const [quickTagOpen, setQuickTagOpen] = useState(false);
+  const [quickTagPos, setQuickTagPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [quickTagMarginDraft, setQuickTagMarginDraft] = useState<string>(() =>
+    quickTagSettings.unit === 'in'
+      ? Number((quickTagSettings.topMarginPt / 72).toFixed(3)).toString()
+      : Number(quickTagSettings.topMarginPt.toFixed(1)).toString()
+  );
+  const [quickTagFontDraft, setQuickTagFontDraft] = useState<string>(() =>
+    String(quickTagSettings.fontSize)
+  );
 
   const [pageDraft, setPageDraft] = useState(String(currentPage));
 
@@ -876,8 +917,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const rotateMenuRef = useRef<HTMLDivElement | null>(null);
   const snapWrapRef = useRef<HTMLDivElement | null>(null);
   const snapMenuRef = useRef<HTMLDivElement | null>(null);
+  const sigWrapRef = useRef<HTMLDivElement | null>(null);
+  const sigMenuRef = useRef<HTMLDivElement | null>(null);
   const stampWrapRef = useRef<HTMLDivElement | null>(null);
   const stampMenuRef = useRef<HTMLDivElement | null>(null);
+  const quickTagWrapRef = useRef<HTMLDivElement | null>(null);
+  const quickTagBtnRef = useRef<HTMLButtonElement | null>(null);
+  const quickTagMenuRef = useRef<HTMLDivElement | null>(null);
   const fontMenuRef = useRef<HTMLDivElement | null>(null);
   const fontDropListRef = useRef<HTMLDivElement | null>(null);
   const moreTextRef = useRef<HTMLDivElement | null>(null);
@@ -906,6 +952,24 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const savedTextFullLabel = savedTextCount === 0 ? 'Add Text' : 'Saved Text';
   const savedTextShortLabel = savedTextCount === 0 ? 'Add' : 'Saved';
   const [homeSavedBtnLabel, setHomeSavedBtnLabel] = useState<string>(savedTextFullLabel);
+
+  useEffect(() => {
+    setQuickTagMarginDraft(
+      quickTagSettings.unit === 'in'
+        ? Number((quickTagSettings.topMarginPt / 72).toFixed(3)).toString()
+        : Number(quickTagSettings.topMarginPt.toFixed(1)).toString()
+    );
+  }, [quickTagSettings.topMarginPt, quickTagSettings.unit, quickTagOpen]);
+
+  useEffect(() => {
+    setQuickTagFontDraft(String(quickTagSettings.fontSize));
+  }, [quickTagSettings.fontSize, quickTagOpen]);
+
+  useEffect(() => {
+    if (!showTagInput) {
+      setQuickTagOpen(false);
+    }
+  }, [showTagInput]);
 
   useLayoutEffect(() => {
     const measure = () => {
@@ -945,7 +1009,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     moreAlignOpen ||
     measureAdvOpen ||
     capAdvOpen ||
-    stampDropOpen;
+    sigDropOpen ||
+    stampDropOpen ||
+    quickTagOpen;
 
   useEffect(() => {
     if (!anyStandardMenuOpen && !snapDropOpen) return;
@@ -1053,11 +1119,25 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setMeasureAdvOpen(false);
       }
       if (
+        quickTagOpen &&
+        !quickTagWrapRef.current?.contains(target) &&
+        !quickTagMenuRef.current?.contains(target)
+      ) {
+        setQuickTagOpen(false);
+      }
+      if (
         capAdvOpen &&
         !capAdvMenuRef.current?.contains(target) &&
         !target.closest('[data-cap-adv-trigger="true"]')
       ) {
         setCapAdvOpen(false);
+      }
+      if (
+        sigDropOpen &&
+        !sigWrapRef.current?.contains(target) &&
+        !sigMenuRef.current?.contains(target)
+      ) {
+        setSigDropOpen(false);
       }
       if (
         stampDropOpen &&
@@ -1100,6 +1180,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setMoreAlignOpen(false);
         setMeasureAdvOpen(false);
         setCapAdvOpen(false);
+        setSigDropOpen(false);
         setStampDropOpen(false);
       }
     };
@@ -1128,6 +1209,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     moreAlignOpen,
     measureAdvOpen,
     capAdvOpen,
+    sigDropOpen,
     stampDropOpen,
   ]);
 
@@ -1138,10 +1220,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     setSnapDropOpen(false);
     setMeasureAdvOpen(false);
     setCapAdvOpen(false);
+    setStampDropOpen(false);
     if (skipNextSigDropCloseRef.current) {
       skipNextSigDropCloseRef.current = false;
     } else {
-      setStampDropOpen(false);
+      setSigDropOpen(false);
     }
   }, [activeTab, activeTool]);
 
@@ -1153,13 +1236,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     skipNextSigDropCloseRef.current = true;
     const raf = window.requestAnimationFrame(() => {
       skipNextSigDropCloseRef.current = false;
-      const btn = stampWrapRef.current?.querySelector('button');
+      const btn = sigWrapRef.current?.querySelector('button');
       if (btn) {
-        setStampDropPos(computeFixedPos(btn as HTMLElement, 268));
+        setSigDropPos(computeFixedPos(btn as HTMLElement, 268));
       } else {
-        setStampDropPos({ top: 108, left: 160 });
+        setSigDropPos({ top: 108, left: 160 });
       }
-      setStampDropOpen(true);
+      setStampDropOpen(false);
+      setSigDropOpen(true);
     });
     return () => window.cancelAnimationFrame(raf);
   }, [openSignatureDropdownNonce, activeTab]);
@@ -1266,7 +1350,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const snapToolKey: ToolId = (() => {
     if (selectedAnnotations.length > 0) {
       const t = selectedAnnotations[0].type;
-      if (t === 'image-stamp' || t === 'signature') return 'stamp';
+      if (t === 'signature') return 'signature';
+      if (t === 'image-stamp') return 'stamp';
       if (t === 'ink') return 'rect';
       return t as ToolId;
     }
@@ -1287,7 +1372,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const formatTool: ToolId | null = (() => {
     if (selectedAnnotations.length > 0) {
       const t = selectedAnnotations[0].type;
-      if (t === 'image-stamp' || t === 'signature') return 'stamp';
+      if (t === 'signature') return 'signature';
+      if (t === 'image-stamp') return 'stamp';
       if (t === 'ink') return lastCreationTool;
       return t as ToolId;
     }
@@ -1377,11 +1463,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           label: 'Text Field',
           title: 'Form Text Field — Click to activate, double-click to lock sticky mode',
         };
-      case 'stamp':
+      case 'signature':
         return {
           icon: <PenTool className="w-[17px] h-[17px]" />,
-          label: 'Sig & Stamps',
-          title: 'Signature & Stamps — Click to activate, double-click to lock sticky mode',
+          label: 'Signatures',
+          title: 'Signatures — Click to activate, double-click to lock sticky mode',
+        };
+      case 'stamp':
+        return {
+          icon: <Stamp className="w-[17px] h-[17px]" />,
+          label: 'Stamps',
+          title: 'Stamps — Click to activate, double-click to lock sticky mode',
         };
       default:
         return null;
@@ -1391,15 +1483,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
   const isSignatureSelected =
     selectedAnnotations.length > 0
-      ? selectedAnnotations.every(
-          (a) => a.type === 'signature' || (a.type === 'image-stamp' && Boolean(a.imageDataUrl))
-        )
-      : formatTool === 'stamp' &&
-        (activeStamp?.kind === 'signature-image' || Boolean(activeStamp?.imageDataUrl));
+      ? selectedAnnotations.every((a) => a.type === 'signature')
+      : formatTool === 'signature';
 
   const formatDisabled = !ctx.hasContext && selectedAnnotations.length === 0;
-  const colorPresetsDisabled =
-    formatDisabled || (formatTool === 'stamp' && isSignatureSelected);
+  const colorPresetsDisabled = formatDisabled || isSignatureSelected;
   const selCount = selectedAnnotations.length;
   const canSingleArrange = selCount >= 1;
   const canMultiAlign = selCount >= 2;
@@ -1487,45 +1575,269 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     </div>
   );
 
-  const renderSignatureStampsDropdown = () => (
-    <div ref={stampWrapRef} className="relative shrink-0">
+  const visibleSignatures = stamps.filter(
+    (s) => s.kind === 'signature-image' && s.visible !== false
+  );
+  const visibleStamps = stamps.filter(
+    (s) => s.kind !== 'signature-image' && s.visible !== false
+  );
+
+  const renderSignaturesDropdown = (mode: 'large' | 'stack-2' | 'stack-3' = 'large') => {
+    const stacked = mode !== 'large';
+    const compact = mode === 'stack-3';
+    return (
+    <div
+      ref={sigWrapRef}
+      className={`relative shrink-0 ${
+        compact ? 'h-[20px] flex' : stacked ? 'flex-1 min-h-0 flex' : ''
+      }`}
+    >
+      <button
+        type="button"
+        title={
+          activeSignature
+            ? `Signatures (${activeSignature.label}) — Click to choose or edit`
+            : 'Signatures — Choose or manage signatures'
+        }
+        onClick={(e) => {
+          if (!sigDropOpen) {
+            setSigDropPos(computeFixedPos(e.currentTarget, 268));
+            setStampDropOpen(false);
+          }
+          setSigDropOpen((v) => !v);
+        }}
+        className={
+          stacked
+            ? `relative ${
+                compact ? 'h-[20px]' : 'flex-1 min-h-0'
+              } w-full flex items-center justify-between gap-1.5 px-2 min-w-[96px] rounded text-[11px] font-medium leading-none transition-colors select-none border ${
+                lockedTool === 'signature'
+                  ? 'bg-blue-50 text-blue-700 border-amber-400'
+                  : activeTool === 'signature' || sigDropOpen
+                  ? 'bg-blue-50 text-blue-700 border-blue-300'
+                  : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+              }`
+            : `relative flex flex-col items-center justify-center gap-0.5 px-2 py-1 min-w-[66px] h-[64px] rounded-md text-[11px] font-medium leading-[1.12] transition-colors select-none shrink-0 border ${
+                lockedTool === 'signature'
+                  ? 'bg-blue-50 text-blue-700 border-amber-400'
+                  : activeTool === 'signature' ||
+                    sigDropOpen ||
+                    (activeTab === 'format' && formatTool === 'signature')
+                  ? 'bg-blue-50 text-blue-700 border-blue-300'
+                  : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+              }`
+        }
+      >
+        {stacked ? (
+          <>
+            <span className="flex items-center gap-1.5 min-w-0">
+              <PenTool className="w-3.5 h-3.5 shrink-0" />
+              <span className="tracking-[-0.01em] whitespace-nowrap">Signatures</span>
+            </span>
+            <span className="flex items-center gap-0.5 shrink-0">
+              {lockedTool === 'signature' && (
+                <span
+                  className="text-amber-600 pointer-events-none"
+                  title="Locked in multi-use sticky mode"
+                >
+                  <Lock className="w-2.5 h-2.5" />
+                </span>
+              )}
+              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+            </span>
+          </>
+        ) : (
+          <>
+            {lockedTool === 'signature' && (
+              <span
+                className="absolute top-1 right-1 text-amber-600 pointer-events-none"
+                title="Locked in multi-use sticky mode"
+              >
+                <Lock className="w-2.5 h-2.5" />
+              </span>
+            )}
+            <span className="flex items-center justify-center w-5 h-5">
+              <PenTool className="w-[17px] h-[17px]" />
+            </span>
+            <span className="flex items-center gap-0.5 tracking-[-0.01em] whitespace-nowrap">
+              <span>Signatures</span>
+              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+            </span>
+          </>
+        )}
+      </button>
+
+      <OverlayPortal id="ribbon-signature-dropdown" open={sigDropOpen}>
+        {({ zIndex, bringToFront }) => (
+          <div
+            ref={sigMenuRef}
+            onPointerDownCapture={bringToFront}
+            style={{ top: sigDropPos.top, left: sigDropPos.left, zIndex }}
+            className="fixed w-68 bg-white border border-slate-200 rounded-md shadow-2xl py-1.5 text-left select-none"
+          >
+            <div className="px-3 pb-1 mb-1 border-b border-slate-100 flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Signatures
+              </span>
+              {activeSignature && (
+                <span className="text-[10px] text-slate-400">
+                  {Math.round(activeSignature.defaultWidthPt || 150)}×
+                  {Math.round(activeSignature.defaultHeightPt || 54)}pt
+                </span>
+              )}
+            </div>
+
+            <div className="max-h-64 overflow-y-auto px-1 space-y-0.5">
+              {visibleSignatures.length === 0 ? (
+                <div className="px-3 py-3 text-xs text-slate-400 text-center">
+                  No visible signatures. Click Edit below to add or show signatures.
+                </div>
+              ) : (
+                visibleSignatures.map((s) => {
+                  const isSelected = activeSignature?.id === s.id && activeTool === 'signature';
+                  const isCurrent = activeSignature?.id === s.id;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      title={s.label}
+                      onClick={() => {
+                        onSelectSignature(s);
+                        setSigDropOpen(false);
+                      }}
+                      className={`w-full px-2 py-1.5 rounded flex items-center gap-2.5 text-xs transition-colors ${
+                        isSelected
+                          ? 'bg-blue-50 text-blue-700 font-semibold'
+                          : isCurrent
+                          ? 'bg-slate-50 text-slate-800 hover:bg-blue-50/70'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1">
+                        {s.imageDataUrl ? (
+                          <img
+                            src={s.imageDataUrl}
+                            alt={s.label}
+                            className="max-w-full max-h-full object-contain pointer-events-none"
+                          />
+                        ) : (
+                          <PenTool className="w-4 h-4 text-slate-400" />
+                        )}
+                      </div>
+                      <div className="flex-1 min-w-0 text-left">
+                        <div className="truncate font-medium">{s.label}</div>
+                        <div className="text-[10px] text-slate-400 truncate">Signature</div>
+                      </div>
+                      {isCurrent && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="mt-1 pt-1 border-t border-slate-100 px-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setSigDropOpen(false);
+                  onOpenSignaturesModal();
+                }}
+                className="w-full px-2.5 py-1.5 rounded flex items-center gap-2 text-xs font-medium text-blue-700 hover:bg-blue-50 transition-colors"
+              >
+                <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                <span>Edit Signatures...</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </OverlayPortal>
+    </div>
+    );
+  };
+
+  const renderStampsDropdown = (mode: 'large' | 'stack-2' | 'stack-3' = 'large') => {
+    const stacked = mode !== 'large';
+    const compact = mode === 'stack-3';
+    return (
+    <div
+      ref={stampWrapRef}
+      className={`relative shrink-0 ${
+        compact ? 'h-[20px] flex' : stacked ? 'flex-1 min-h-0 flex' : ''
+      }`}
+    >
       <button
         type="button"
         title={
           activeStamp
-            ? `Signature & Stamps (${activeStamp.label}) — Click to choose or edit`
-            : 'Signature & Stamps — Choose or manage signatures and stamps'
+            ? `Stamps (${activeStamp.label}) — Click to choose or edit`
+            : 'Stamps — Choose or manage stamps'
         }
         onClick={(e) => {
           if (!stampDropOpen) {
             setStampDropPos(computeFixedPos(e.currentTarget, 268));
+            setSigDropOpen(false);
           }
           setStampDropOpen((v) => !v);
         }}
-        className={`relative flex flex-col items-center justify-center gap-0.5 px-2 py-1 min-w-[68px] h-[64px] rounded-md text-[11px] font-medium leading-[1.12] transition-colors select-none shrink-0 border ${
-          lockedTool === 'stamp'
-            ? 'bg-blue-50 text-blue-700 border-amber-400'
-            : activeTool === 'stamp' || stampDropOpen || (activeTab === 'format' && formatTool === 'stamp')
-            ? 'bg-blue-50 text-blue-700 border-blue-300'
-            : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-        }`}
+        className={
+          stacked
+            ? `relative ${
+                compact ? 'h-[20px]' : 'flex-1 min-h-0'
+              } w-full flex items-center justify-between gap-1.5 px-2 min-w-[96px] rounded text-[11px] font-medium leading-none transition-colors select-none border ${
+                lockedTool === 'stamp'
+                  ? 'bg-blue-50 text-blue-700 border-amber-400'
+                  : activeTool === 'stamp' || stampDropOpen
+                  ? 'bg-blue-50 text-blue-700 border-blue-300'
+                  : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+              }`
+            : `relative flex flex-col items-center justify-center gap-0.5 px-2 py-1 min-w-[60px] h-[64px] rounded-md text-[11px] font-medium leading-[1.12] transition-colors select-none shrink-0 border ${
+                lockedTool === 'stamp'
+                  ? 'bg-blue-50 text-blue-700 border-amber-400'
+                  : activeTool === 'stamp' ||
+                    stampDropOpen ||
+                    (activeTab === 'format' && formatTool === 'stamp')
+                  ? 'bg-blue-50 text-blue-700 border-blue-300'
+                  : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+              }`
+        }
       >
-        {lockedTool === 'stamp' && (
-          <span
-            className="absolute top-1 right-1 text-amber-600 pointer-events-none"
-            title="Locked in multi-use sticky mode"
-          >
-            <Lock className="w-2.5 h-2.5" />
-          </span>
+        {stacked ? (
+          <>
+            <span className="flex items-center gap-1.5 min-w-0">
+              <Stamp className="w-3.5 h-3.5 shrink-0" />
+              <span className="tracking-[-0.01em] whitespace-nowrap">Stamps</span>
+            </span>
+            <span className="flex items-center gap-0.5 shrink-0">
+              {lockedTool === 'stamp' && (
+                <span
+                  className="text-amber-600 pointer-events-none"
+                  title="Locked in multi-use sticky mode"
+                >
+                  <Lock className="w-2.5 h-2.5" />
+                </span>
+              )}
+              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+            </span>
+          </>
+        ) : (
+          <>
+            {lockedTool === 'stamp' && (
+              <span
+                className="absolute top-1 right-1 text-amber-600 pointer-events-none"
+                title="Locked in multi-use sticky mode"
+              >
+                <Lock className="w-2.5 h-2.5" />
+              </span>
+            )}
+            <span className="flex items-center justify-center w-5 h-5">
+              <Stamp className="w-[17px] h-[17px]" />
+            </span>
+            <span className="flex items-center gap-0.5 tracking-[-0.01em] whitespace-nowrap">
+              <span>Stamps</span>
+              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+            </span>
+          </>
         )}
-        <span className="flex items-center justify-center w-5 h-5">
-          <PenTool className="w-[17px] h-[17px]" />
-        </span>
-        <span className="text-center tracking-[-0.01em] whitespace-nowrap">Signature</span>
-        <span className="flex items-center gap-0.5 text-[10px] tracking-[-0.01em] whitespace-nowrap">
-          <span>&amp; Stamps</span>
-          <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-        </span>
       </button>
 
       <OverlayPortal id="ribbon-stamp-dropdown" open={stampDropOpen}>
@@ -1536,35 +1848,25 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             style={{ top: stampDropPos.top, left: stampDropPos.left, zIndex }}
             className="fixed w-68 bg-white border border-slate-200 rounded-md shadow-2xl py-1.5 text-left select-none"
           >
-          <div className="px-3 pb-1 mb-1 border-b border-slate-100 flex items-center justify-between">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-              Signatures &amp; Stamps
-            </span>
-            {activeStamp && (
-              <span className="text-[10px] text-slate-400">
-                {Math.round(
-                  activeStamp.defaultWidthPt ||
-                    (activeStamp.kind === 'signature-image' ? 150 : 120)
-                )}
-                ×
-                {Math.round(
-                  activeStamp.defaultHeightPt ||
-                    (activeStamp.kind === 'signature-image' ? 54 : 30)
-                )}
-                pt
+            <div className="px-3 pb-1 mb-1 border-b border-slate-100 flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Stamps
               </span>
-            )}
-          </div>
+              {activeStamp && (
+                <span className="text-[10px] text-slate-400">
+                  {Math.round(activeStamp.defaultWidthPt || 120)}×
+                  {Math.round(activeStamp.defaultHeightPt || 30)}pt
+                </span>
+              )}
+            </div>
 
-          <div className="max-h-64 overflow-y-auto px-1 space-y-0.5">
-            {stamps.filter((s) => s.visible !== false).length === 0 ? (
-              <div className="px-3 py-3 text-xs text-slate-400 text-center">
-                No visible signatures or stamps. Click Edit below to add or show items.
-              </div>
-            ) : (
-              stamps
-                .filter((s) => s.visible !== false)
-                .map((s) => {
+            <div className="max-h-64 overflow-y-auto px-1 space-y-0.5">
+              {visibleStamps.length === 0 ? (
+                <div className="px-3 py-3 text-xs text-slate-400 text-center">
+                  No visible stamps. Click Edit below to add or show stamps.
+                </div>
+              ) : (
+                visibleStamps.map((s) => {
                   const isSelected = activeStamp?.id === s.id && activeTool === 'stamp';
                   const isCurrent = activeStamp?.id === s.id;
                   const symDef = s.symbolId ? getStampSymbolById(s.symbolId) : undefined;
@@ -1638,40 +1940,35 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       <div className="flex-1 min-w-0 text-left">
                         <div className="truncate font-medium">{s.label}</div>
                         <div className="text-[10px] text-slate-400 truncate">
-                          {s.kind === 'signature-image'
-                            ? 'Signature'
-                            : s.kind === 'symbol-stamp'
-                            ? symSubtitle
-                            : 'Stamp'}
+                          {s.kind === 'symbol-stamp' ? symSubtitle : 'Stamp'}
                         </div>
                       </div>
-                      {isCurrent && (
-                        <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                      )}
+                      {isCurrent && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
                     </button>
                   );
                 })
-            )}
-          </div>
+              )}
+            </div>
 
-          <div className="mt-1 pt-1 border-t border-slate-100 px-1">
-            <button
-              type="button"
-              onClick={() => {
-                setStampDropOpen(false);
-                onOpenFillSignModal();
-              }}
-              className="w-full px-2.5 py-1.5 rounded flex items-center gap-2 text-xs font-medium text-blue-700 hover:bg-blue-50 transition-colors"
-            >
-              <Edit3 className="w-3.5 h-3.5 shrink-0" />
-              <span>Edit Signatures &amp; Stamps...</span>
-            </button>
+            <div className="mt-1 pt-1 border-t border-slate-100 px-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setStampDropOpen(false);
+                  onOpenStampsModal();
+                }}
+                className="w-full px-2.5 py-1.5 rounded flex items-center gap-2 text-xs font-medium text-blue-700 hover:bg-blue-50 transition-colors"
+              >
+                <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                <span>Edit Stamps...</span>
+              </button>
+            </div>
           </div>
-        </div>
         )}
       </OverlayPortal>
     </div>
-  );
+    );
+  };
 
   const isMixedFontFamily = richTextMixedKeys.includes('fontFamily');
   const isMixedFontSize = richTextMixedKeys.includes('fontSize');
@@ -2098,12 +2395,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             </OverlayPortal>
           </div>
 
-          {/* Snapping Proximity & Distance Settings Gear Button */}
+          {/* Document, Page Groups & Snapping Settings Gear Button */}
           <button
             type="button"
             onClick={onOpenSnapSettings}
-            title="Snapping Distance & Proximity Settings"
-            aria-label="Snapping Distance and Proximity Settings"
+            title="Document Page Groups, Snapping & Diagnostics Settings"
+            aria-label="Document Page Groups, Snapping and Diagnostics Settings"
             className="flex items-center justify-center w-6 h-6 rounded border bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors shrink-0"
           >
             <Settings className="w-3.5 h-3.5" />
@@ -2269,9 +2566,66 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         {activeTab === 'home' && (
           <>
             <RibbonGroup label="Comment">
-              {/* Split Typewriter Button + Signature & Stamps Dropdown Button */}
+              {/* Split Typewriter Button + Stacked Signatures & Stamps (+ Optional Quick Tag) */}
               {renderSplitTypewriterButton(false)}
-              {renderSignatureStampsDropdown()}
+              {showTagInput ? (
+                <div className="flex flex-col justify-center gap-0.5 h-[64px] shrink-0">
+                  {renderSignaturesDropdown('stack-3')}
+                  {renderStampsDropdown('stack-3')}
+                  <div
+                    ref={quickTagWrapRef}
+                    className="w-0 min-w-full flex items-center gap-0.5 h-[20px]"
+                  >
+                    <input
+                      type="text"
+                      value={quickTagText}
+                      onChange={(e) => setQuickTagText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const created = onCreateQuickTag?.(quickTagText);
+                          if (created) {
+                            setQuickTagText('');
+                          }
+                        } else if (e.key === 'Escape') {
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      disabled={numPages === 0}
+                      placeholder="Tag..."
+                      title="Type short tag text and press Enter to place centered at top of current page"
+                      aria-label="Quick tag input"
+                      className="w-0 min-w-0 flex-1 h-full px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-400/50 disabled:opacity-45 disabled:bg-slate-100"
+                    />
+                    <button
+                      ref={quickTagBtnRef}
+                      type="button"
+                      onClick={() => {
+                        if (!quickTagOpen && quickTagBtnRef.current) {
+                          setQuickTagPos(computeFixedPos(quickTagBtnRef.current, 268));
+                        }
+                        setQuickTagOpen((v) => !v);
+                      }}
+                      title="Quick Tag Settings (top margin, font size, color, background)"
+                      aria-label="Quick Tag settings"
+                      aria-expanded={quickTagOpen}
+                      className={`h-full w-[20px] flex items-center justify-center rounded border transition-colors shrink-0 ${
+                        quickTagOpen
+                          ? 'bg-blue-50 text-blue-700 border-blue-300'
+                          : 'bg-white text-slate-600 border-slate-300 hover:text-slate-900 hover:bg-slate-100'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-0.5 h-[64px] shrink-0">
+                  {renderSignaturesDropdown('stack-2')}
+                  {renderStampsDropdown('stack-2')}
+                </div>
+              )}
               <LargeRibbonButton
                 icon={<Highlighter className="w-[18px] h-[18px]" />}
                 label="Highlight"
@@ -2300,13 +2654,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   onClick={onToggleSearchBar}
                 />
                 <SmallRibbonButton
-                  icon={<Check className="w-3.5 h-3.5" />}
-                  label="Checkmark"
-                  title="Stamp Checkmark (double-click to lock)"
-                  active={activeTool === 'checkmark'}
-                  locked={lockedTool === 'checkmark'}
-                  onClick={(e) => onSelectTool('checkmark', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('checkmark')}
+                  icon={<Sparkles className="w-3.5 h-3.5" />}
+                  label="Future"
+                  title="Reserved slot for a future feature"
+                  onClick={() => onFutureButtonClick?.()}
                 />
               </div>
 
@@ -2432,6 +2783,29 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   onClick={onOpenExtractModal}
                 />
               </div>
+              <button
+                type="button"
+                data-pages-panel-trigger="true"
+                disabled={numPages === 0}
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const panelWidth = 312;
+                  const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
+                  const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
+                  onTogglePagesPanel?.({ left, top });
+                }}
+                title="Open floating Pages panel to inspect, jump to, and reorder imported PDF page groups"
+                className={`relative group flex flex-col items-center justify-center gap-1 px-2.5 py-1.5 min-w-[54px] h-[64px] rounded-md text-[11px] font-medium leading-tight transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  numPages === 0
+                    ? 'opacity-40 cursor-not-allowed text-slate-400'
+                    : pagesPanelOpen
+                    ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
+                    : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+                }`}
+              >
+                <Layers className="w-[18px] h-[18px]" />
+                <span>Pages</span>
+              </button>
             </RibbonGroup>
 
             <RibbonGroup label="Forms" isLast>
@@ -2471,13 +2845,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         {/* =================================================================== */}
         {activeTab === 'format' && (
           <>
-            {/* 1. ACTIVE TOOL SECTION — Typewriter stack, Signature & Stamps + Split Typewriter + Snap, Shape + 1:1 button, or Active Tool + Snap */}
+            {/* 1. ACTIVE TOOL SECTION — Typewriter stack, Signatures/Stamps + Split Typewriter + Snap, Shape + 1:1 button, or Active Tool + Snap */}
             <div
               className={`flex flex-col justify-between p-0 m-0 border-r border-slate-200 shrink-0 ${
                 formatTool === 'typewriter' ||
+                formatTool === 'signature' ||
                 formatTool === 'stamp' ||
                 formatTool === 'rect' ||
-                formatTool === 'oval'
+                formatTool === 'oval' ||
+                formatTool === 'textbox'
                   ? 'px-1 mr-1'
                   : ''
               }`}
@@ -2485,7 +2861,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               <div className="flex items-center gap-1 h-[66px] p-0 m-0">
                 <div
                   className={`${
-                    formatTool === 'stamp'
+                    formatTool === 'signature' || formatTool === 'stamp'
                       ? 'flex items-center gap-1 h-[66px] p-0 m-0'
                       : `flex flex-col gap-0.5 h-[66px] p-0 m-0 ${
                           formatTool === 'typewriter' ? 'min-w-[98px]' : 'justify-center min-w-[54px]'
@@ -2551,10 +2927,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         <ChevronDown className="w-2.5 h-2.5 shrink-0" />
                       </button>
                     </>
+                  ) : formatTool === 'signature' ? (
+                    <>
+                      {renderSplitTypewriterButton(true)}
+                      {renderSignaturesDropdown()}
+                    </>
                   ) : formatTool === 'stamp' ? (
                     <>
                       {renderSplitTypewriterButton(true)}
-                      {renderSignatureStampsDropdown()}
+                      {renderStampsDropdown()}
                     </>
                   ) : (
                     /* Top: Active Tool Button (zero internal padding/margin overhead) */
@@ -2596,7 +2977,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     className={`relative ${
                       formatTool === 'typewriter'
                         ? 'flex-1 min-h-0 flex'
-                        : formatTool === 'stamp'
+                        : formatTool === 'signature' || formatTool === 'stamp'
                         ? 'h-[64px] flex'
                         : ''
                     }`}
@@ -2615,7 +2996,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     className={`${
                       formatTool === 'typewriter'
                         ? 'w-full h-full flex items-center justify-between gap-1 px-1.5 rounded border text-[10px] font-semibold transition-colors whitespace-nowrap'
-                        : formatTool === 'stamp'
+                        : formatTool === 'signature' || formatTool === 'stamp'
                         ? 'w-[50px] h-[64px] flex flex-col items-center justify-center gap-1 px-1 rounded-md border text-[11px] font-medium leading-none transition-colors whitespace-nowrap'
                         : 'w-full flex items-center justify-center gap-1 h-[22px] px-1 rounded border text-[10px] font-semibold transition-colors whitespace-nowrap'
                     } ${
@@ -2636,7 +3017,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         </span>
                         <ChevronDown className="w-2.5 h-2.5 shrink-0" />
                       </>
-                    ) : formatTool === 'stamp' ? (
+                    ) : formatTool === 'signature' || formatTool === 'stamp' ? (
                       <>
                         <Magnet className="w-4 h-4 shrink-0" />
                         <span className="flex items-center gap-0.5 text-[10px]">
@@ -2660,7 +3041,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         data-overlay-floating="true"
                         onPointerDownCapture={bringToFront}
                         style={{ top: snapDropPos.top, left: snapDropPos.left, zIndex }}
-                        className="fixed w-60 bg-white border border-slate-200 rounded-md shadow-2xl p-2.5 space-y-2 text-left whitespace-normal"
+                        className="fixed w-64 bg-white border border-slate-200 rounded-md shadow-2xl p-2.5 space-y-2 text-left whitespace-normal"
                       >
                       <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
                         <span className="text-[11px] font-semibold text-slate-800 capitalize">
@@ -2680,91 +3061,156 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       </div>
 
                       <div className="space-y-1">
-                        {snapToolKey === 'typewriter' || snapToolKey === 'stamp' ? (
-                          <>
-                            <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
-                              <span className="text-slate-700">Below Text</span>
-                              <input
-                                type="checkbox"
-                                checked={effectiveSnap.snapBelowText}
-                                onChange={() =>
-                                  onUpdateToolSnap(snapToolKey, {
-                                    snapBelowText: !rawSnapSettings.snapBelowText,
-                                  })
-                                }
-                                className="w-3.5 h-3.5 accent-cyan-600"
-                              />
-                            </label>
-                            <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
-                              <span className="text-slate-700">Top of Text</span>
-                              <input
-                                type="checkbox"
-                                checked={effectiveSnap.snapTopOfText}
-                                onChange={() =>
-                                  onUpdateToolSnap(snapToolKey, {
-                                    snapTopOfText: !rawSnapSettings.snapTopOfText,
-                                  })
-                                }
-                                className="w-3.5 h-3.5 accent-cyan-600"
-                              />
-                            </label>
-                            <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
-                              <span className="text-slate-700">Vertical Line Snap</span>
-                              <input
-                                type="checkbox"
-                                checked={effectiveSnap.lineSnap}
-                                onChange={() =>
-                                  onUpdateToolSnap(snapToolKey, {
-                                    lineSnapEnabled: !rawSnapSettings.lineSnapEnabled,
-                                  })
-                                }
-                                className="w-3.5 h-3.5 accent-cyan-600"
-                              />
-                            </label>
-                            <div className="pt-1 border-t border-slate-100 space-y-1">
+                        {snapToolKey === 'typewriter' ||
+                        snapToolKey === 'signature' ||
+                        snapToolKey === 'stamp' ? (
+                          (() => {
+                            const isStampSnapKey = snapToolKey === 'stamp';
+                            const rawHorzOn = isStampSnapKey
+                              ? rawSnapSettings.snapHorizontalLines !== false
+                              : Boolean(rawSnapSettings.snapHorizontalLines);
+                            const rawCellCenterOn = rawSnapSettings.snapCellCenter !== false;
+                            const showHorzWritingTip = Boolean(rawSnapSettings.snapBaseline && rawHorzOn);
+
+                            const cellCenterRow = (
                               <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
-                                <span className="text-slate-700">Writing Line</span>
+                                <span className="text-slate-700">Cell Center</span>
                                 <input
                                   type="checkbox"
-                                  checked={effectiveSnap.snapBaseline}
-                                  onChange={() => {
-                                    const nextBaseline = !rawSnapSettings.snapBaseline;
+                                  checked={effectiveSnap.snapCellCenter}
+                                  onChange={() =>
                                     onUpdateToolSnap(snapToolKey, {
-                                      snapBaseline: nextBaseline,
-                                      ...(!nextBaseline ? { smartAlignEnabled: false } : {}),
-                                    });
-                                  }}
+                                      snapCellCenter: !rawCellCenterOn,
+                                    })
+                                  }
                                   className="w-3.5 h-3.5 accent-cyan-600"
                                 />
                               </label>
-                              <label
-                                className={`ml-3 pl-2.5 border-l-2 border-slate-200 flex items-center justify-between px-1.5 py-1 rounded text-xs ${
-                                  rawSnapSettings.snapBaseline
-                                    ? 'hover:bg-slate-50 cursor-pointer text-slate-700'
-                                    : 'opacity-45 cursor-not-allowed text-slate-400'
-                                }`}
-                                title={
-                                  rawSnapSettings.snapBaseline
-                                    ? 'Automatically align to left, center, or right of writing lines'
-                                    : 'Enable Writing Line above to toggle Smart Alignment'
-                                }
-                              >
-                                <span>Smart Alignment</span>
-                                <input
-                                  type="checkbox"
-                                  disabled={!rawSnapSettings.snapBaseline}
-                                  checked={Boolean(rawSnapSettings.snapBaseline && effectiveSnap.smartAlign)}
-                                  onChange={() => {
-                                    if (!rawSnapSettings.snapBaseline) return;
-                                    onUpdateToolSnap(snapToolKey, {
-                                      smartAlignEnabled: !(rawSnapSettings.smartAlignEnabled !== false),
-                                    });
-                                  }}
-                                  className="w-3.5 h-3.5 accent-cyan-600 disabled:opacity-50"
-                                />
-                              </label>
-                            </div>
-                          </>
+                            );
+
+                            const writingLineBlock = (
+                              <>
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">Writing Line</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.snapBaseline}
+                                    onChange={() => {
+                                      const nextBaseline = !rawSnapSettings.snapBaseline;
+                                      onUpdateToolSnap(snapToolKey, {
+                                        snapBaseline: nextBaseline,
+                                        ...(!nextBaseline ? { smartAlignEnabled: false } : {}),
+                                      });
+                                    }}
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                <label
+                                  className={`ml-3 pl-2.5 border-l-2 border-slate-200 flex items-center justify-between px-1.5 py-1 rounded text-xs ${
+                                    rawSnapSettings.snapBaseline
+                                      ? 'hover:bg-slate-50 cursor-pointer text-slate-700'
+                                      : 'opacity-45 cursor-not-allowed text-slate-400'
+                                  }`}
+                                  title={
+                                    rawSnapSettings.snapBaseline
+                                      ? 'Automatically align to left, center, or right of writing lines'
+                                      : 'Enable Writing Line above to toggle Smart Alignment'
+                                  }
+                                >
+                                  <span>Smart Alignment</span>
+                                  <input
+                                    type="checkbox"
+                                    disabled={!rawSnapSettings.snapBaseline}
+                                    checked={effectiveSnap.smartAlign}
+                                    onChange={() => {
+                                      if (!rawSnapSettings.snapBaseline) return;
+                                      onUpdateToolSnap(snapToolKey, {
+                                        smartAlignEnabled: !(rawSnapSettings.smartAlignEnabled !== false),
+                                      });
+                                    }}
+                                    className="w-3.5 h-3.5 accent-cyan-600 disabled:opacity-50"
+                                  />
+                                </label>
+                              </>
+                            );
+
+                            return (
+                              <>
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">Below Text</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.snapBelowText}
+                                    onChange={() =>
+                                      onUpdateToolSnap(snapToolKey, {
+                                        snapBelowText: !rawSnapSettings.snapBelowText,
+                                      })
+                                    }
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">Top of Text</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.snapTopOfText}
+                                    onChange={() =>
+                                      onUpdateToolSnap(snapToolKey, {
+                                        snapTopOfText: !rawSnapSettings.snapTopOfText,
+                                      })
+                                    }
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">Vertical Line Snap</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.lineSnap}
+                                    onChange={() =>
+                                      onUpdateToolSnap(snapToolKey, {
+                                        lineSnapEnabled: !rawSnapSettings.lineSnapEnabled,
+                                      })
+                                    }
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">Horizontal Line Snap</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.snapHorizontalLines}
+                                    onChange={() =>
+                                      onUpdateToolSnap(snapToolKey, {
+                                        snapHorizontalLines: !rawHorzOn,
+                                      })
+                                    }
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                {showHorzWritingTip && (
+                                  <div className="text-[10px] text-amber-700 px-1.5 leading-tight">
+                                    Tip: Best off while Writing Line is on
+                                  </div>
+                                )}
+                                {isStampSnapKey ? (
+                                  <>
+                                    {writingLineBlock}
+                                    <div className="pt-1 border-t border-slate-100 space-y-1">
+                                      {cellCenterRow}
+                                    </div>
+                                  </>
+                                ) : (
+                                  <>
+                                    {cellCenterRow}
+                                    <div className="pt-1 border-t border-slate-100 space-y-1">
+                                      {writingLineBlock}
+                                    </div>
+                                  </>
+                                )}
+                              </>
+                            );
+                          })()
                         ) : (
                           <>
                             {canUseWritingLine && (
@@ -2875,10 +3321,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               </div>
                             )}
 
-                            {(snapToolKey === 'oval' || snapToolKey === 'rect') && (
+                            {(snapToolKey === 'oval' ||
+                              snapToolKey === 'rect' ||
+                              snapToolKey === 'textbox') && (
                               <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs border-t border-slate-100 pt-1.5">
                                 <span className="text-slate-700">
-                                  {snapToolKey === 'rect' ? 'Square' : 'Circle'}
+                                  {snapToolKey === 'oval' ? 'Circle' : 'Square'}
                                 </span>
                                 <input
                                   type="checkbox"
@@ -2896,25 +3344,30 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         )}
                       </div>
 
-                      <div className="pt-1 border-t border-slate-100 flex items-center justify-between gap-2">
-                        <span className="text-[10px] text-slate-400">
-                          {snapToolKey === 'typewriter'
-                            ? 'Ctrl: Normal · Shift: Smart Align'
+                      <div className="pt-1.5 border-t border-slate-100 space-y-1">
+                        <div className="text-[10px] text-slate-400 leading-tight">
+                          {snapToolKey === 'typewriter' || snapToolKey === 'signature'
+                            ? 'Ctrl: Main · Shift: Smart Align · Both: All'
                             : snapToolKey === 'stamp'
-                            ? 'Ctrl: No Snap · Shift: Auto-Fit'
-                            : snapToolKey === 'oval' || snapToolKey === 'rect'
+                            ? 'Ctrl: Main · Shift: Cell Center · Both: All'
+                            : snapToolKey === 'oval' ||
+                              snapToolKey === 'rect' ||
+                              snapToolKey === 'textbox'
                             ? 'Ctrl: Snaps · Shift: 1:1'
                             : ctrlPressed
                             ? 'Ctrl inverted'
                             : 'Hold Ctrl to invert'}
-                        </span>
-                        <div className="flex items-center gap-2 shrink-0">
-                          {(snapToolKey === 'typewriter' || snapToolKey === 'stamp') && (
+                        </div>
+                        <div className="flex items-center justify-end gap-2">
+                          {(snapToolKey === 'typewriter' ||
+                            snapToolKey === 'signature') && (
                             <button
                               type="button"
                               onClick={() => {
                                 onOpenAdjustSnapModal(
-                                  snapToolKey === 'stamp' ? 'signature' : 'typewriter'
+                                  snapToolKey === 'signature'
+                                    ? 'signature'
+                                    : 'typewriter'
                                 );
                                 setSnapDropOpen(false);
                               }}
@@ -2940,11 +3393,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   </OverlayPortal>
                 </div>
                 </div>
-                {(formatTool === 'typewriter' || formatTool === 'stamp') && (
+                {(formatTool === 'typewriter' ||
+                  formatTool === 'signature') && (
                   <button
                     type="button"
                     onClick={() =>
-                      onOpenAdjustSnapModal(formatTool === 'stamp' ? 'signature' : 'typewriter')
+                      onOpenAdjustSnapModal(
+                        formatTool === 'signature'
+                          ? 'signature'
+                          : 'typewriter'
+                      )
                     }
                     title="Adjust global snap offsets for Text Underscores and Vector Lines"
                     className="h-[64px] w-[54px] flex flex-col items-center justify-center gap-1 px-1 rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-cyan-50 hover:border-cyan-300 hover:text-cyan-900 text-[10px] font-semibold leading-tight transition-colors text-center shrink-0"
@@ -2953,7 +3411,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     <span className="leading-[1.1]">Adjust Snap</span>
                   </button>
                 )}
-                {(formatTool === 'rect' || formatTool === 'oval') && (
+                {(formatTool === 'rect' || formatTool === 'oval' || formatTool === 'textbox') && (
                   <button
                     type="button"
                     onClick={() =>
@@ -2962,9 +3420,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       })
                     }
                     title={
-                      formatTool === 'rect'
-                        ? 'Perfect Square (1:1 aspect ratio) — synced with Square in Snap menu'
-                        : 'Perfect Circle (1:1 aspect ratio) — synced with Circle in Snap menu'
+                      formatTool === 'oval'
+                        ? 'Perfect Circle (1:1 aspect ratio) — synced with Circle in Snap menu'
+                        : 'Perfect Square (1:1 aspect ratio) — synced with Square in Snap menu'
                     }
                     className={`h-[64px] w-[54px] flex flex-col items-center justify-center gap-1 px-1 rounded-md border text-[10px] font-semibold leading-tight transition-colors text-center shrink-0 ${
                       effectiveSnap.circleSnap
@@ -2972,13 +3430,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
                     }`}
                   >
-                    {formatTool === 'rect' ? (
-                      <Square className="w-4 h-4 shrink-0" />
-                    ) : (
+                    {formatTool === 'oval' ? (
                       <Circle className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <Square className="w-4 h-4 shrink-0" />
                     )}
                     <span className="leading-[1.1]">
-                      {formatTool === 'rect' ? 'Perfect Square' : 'Perfect Circle'}
+                      {formatTool === 'oval' ? 'Perfect Circle' : 'Perfect Square'}
                     </span>
                   </button>
                 )}
@@ -2989,80 +3447,74 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             </div>
 
             {/* 2. BORDER & FILL SECTION — Dense 2-High Tool-Specific Presets + Color Palette Modal Trigger */}
-            <RibbonGroup label="Border & Fill" compact>
-              <div
-                className={`flex items-center gap-1 ${
-                  colorPresetsDisabled ? 'opacity-40 pointer-events-none grayscale' : ''
-                }`}
-              >
-                <div className="grid grid-rows-2 grid-flow-col gap-1 h-[62px] content-center">
-                  {presets.map((preset) => {
-                    const isActive = activePresetId === preset.id;
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        disabled={colorPresetsDisabled}
-                        onClick={() => onSelectPreset(preset.id)}
-                        title={`${
-                          colorPresetsDisabled && formatTool === 'stamp'
-                            ? 'Colors apply to Stamps only (disabled for Signatures)'
-                            : preset.name
-                        }${
-                          preset.isLocked
-                            ? ' (Locked Default Typewriter)'
-                            : preset.saveMoreOptions
-                            ? ' (Includes saved tool options)'
-                            : ''
-                        }`}
-                        className={`relative w-[30px] h-[29px] p-0 rounded border flex items-center justify-center transition-all shrink-0 ${
-                          isActive && !colorPresetsDisabled
-                            ? 'ring-2 ring-blue-600 border-blue-500 bg-blue-50/40'
-                            : 'border-slate-300 bg-white hover:border-slate-400 hover:bg-slate-50'
-                        }`}
-                      >
-                        <PresetShapePreview preset={preset} tool={formatTool} />
-                        {preset.isLocked && (
-                          <span
-                            title="Locked Preset 1"
-                            className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-amber-500 text-white flex items-center justify-center shadow-xs"
-                          >
-                            <Lock className="w-2 h-2" />
-                          </span>
-                        )}
-                        {!preset.isLocked && preset.saveMoreOptions && (
-                          <span
-                            title="Custom tool settings attached to this preset"
-                            className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-xs"
-                          >
-                            <SlidersHorizontal className="w-2 h-2" />
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Color Wheel / Palette Icon Button -> Opens Color & Preset Studio Modal */}
-                <button
-                  type="button"
-                  disabled={colorPresetsDisabled}
-                  onClick={onOpenPresetModal}
-                  title={
-                    colorPresetsDisabled && formatTool === 'stamp'
-                      ? 'Preset colors only apply to Stamps (disabled while Signature is selected)'
-                      : 'Border & Fill Color Studio / Opacity / Manage Presets'
-                  }
-                  className="flex flex-col items-center justify-center gap-0.5 w-[32px] h-[62px] rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700 text-slate-700 transition-colors shrink-0"
+            {formatTool !== 'signature' && (
+              <RibbonGroup label="Border & Fill" compact>
+                <div
+                  className={`flex items-center gap-1 ${
+                    colorPresetsDisabled ? 'opacity-40 pointer-events-none grayscale' : ''
+                  }`}
                 >
-                  <Palette className="w-4 h-4" />
-                  <span className="text-[9px] font-medium leading-none">Colors</span>
-                </button>
-              </div>
-            </RibbonGroup>
+                  <div className="grid grid-rows-2 grid-flow-col gap-1 h-[62px] content-center">
+                    {presets.map((preset) => {
+                      const isActive = activePresetId === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          disabled={colorPresetsDisabled}
+                          onClick={() => onSelectPreset(preset.id)}
+                          title={`${preset.name}${
+                            preset.isLocked
+                              ? ' (Locked Default Typewriter)'
+                              : preset.saveMoreOptions
+                              ? ' (Includes saved tool options)'
+                              : ''
+                          }`}
+                          className={`relative w-[30px] h-[29px] p-0 rounded border flex items-center justify-center transition-all shrink-0 ${
+                            isActive && !colorPresetsDisabled
+                              ? 'ring-2 ring-blue-600 border-blue-500 bg-blue-50/40'
+                              : 'border-slate-300 bg-white hover:border-slate-400 hover:bg-slate-50'
+                          }`}
+                        >
+                          <PresetShapePreview preset={preset} tool={formatTool} />
+                          {preset.isLocked && (
+                            <span
+                              title="Locked Preset 1"
+                              className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-amber-500 text-white flex items-center justify-center shadow-xs"
+                            >
+                              <Lock className="w-2 h-2" />
+                            </span>
+                          )}
+                          {!preset.isLocked && preset.saveMoreOptions && (
+                            <span
+                              title="Custom tool settings attached to this preset"
+                              className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-xs"
+                            >
+                              <SlidersHorizontal className="w-2 h-2" />
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Color Wheel / Palette Icon Button -> Opens Color & Preset Studio Modal */}
+                  <button
+                    type="button"
+                    disabled={colorPresetsDisabled}
+                    onClick={onOpenPresetModal}
+                    title="Border & Fill Color Studio / Opacity / Manage Presets"
+                    className="flex flex-col items-center justify-center gap-0.5 w-[32px] h-[62px] rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700 text-slate-700 transition-colors shrink-0"
+                  >
+                    <Palette className="w-4 h-4" />
+                    <span className="text-[9px] font-medium leading-none">Colors</span>
+                  </button>
+                </div>
+              </RibbonGroup>
+            )}
 
             {/* 3. LINE STYLE SECTION — Line Thickness (top) + Line Style (bottom) */}
-            {(!ctx.hasContext || ctx.showLineWidth || ctx.showLineStyle) && (
+            {formatTool !== 'signature' && (!ctx.hasContext || ctx.showLineWidth || ctx.showLineStyle) && (
               <RibbonGroup label="Line Style">
                 <div
                   className={`flex items-center gap-1.5 ${
@@ -4333,7 +4785,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           type="button"
                           disabled={formatDisabled}
                           aria-pressed={autoGrowRightOn}
-                          title="Auto Grow Right — Automatically expand textbox width dynamically as text reaches the right edge"
+                          title="Auto Grow Sides — Expands width based on horizontal text alignment (Left: right, Right: left, Center: both sides equally)"
                           onClick={() => onUpdateStyle({ autoGrowRight: !autoGrowRightOn })}
                           className={`flex items-center gap-1.5 h-[24px] px-2 rounded border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                             autoGrowRightOn
@@ -4358,14 +4810,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             )}
                           </span>
                           <MoveHorizontal className="w-3.5 h-3.5 shrink-0" />
-                          <span>Auto Grow Right</span>
+                          <span>Auto Grow Sides</span>
                         </button>
 
                         <button
                           type="button"
                           disabled={formatDisabled}
                           aria-pressed={autoGrowDownOn}
-                          title="Auto Grow Down — Automatically expand textbox height downward as text wraps or adds lines"
+                          title="Auto Grow Height — Expands height based on vertical text alignment (Top: down, Bottom: up, Middle: up and down equally)"
                           onClick={() => onUpdateStyle({ autoGrowDown: !autoGrowDownOn })}
                           className={`flex items-center gap-1.5 h-[24px] px-2 rounded border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                             autoGrowDownOn
@@ -4389,8 +4841,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               <span className="w-1.5 h-0.5 bg-white rounded-full" />
                             )}
                           </span>
-                          <ArrowDown className="w-3.5 h-3.5 shrink-0" />
-                          <span>Auto Grow Down</span>
+                          <ArrowUpDown className="w-3.5 h-3.5 shrink-0" />
+                          <span>Auto Grow Height</span>
                         </button>
                       </div>
                     </RibbonGroup>
@@ -5264,6 +5716,269 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           </div>
         </div>
         )}
+      </OverlayPortal>
+
+      {/* Quick Tag Settings Popover */}
+      <OverlayPortal id="ribbon-quick-tag-popover" open={quickTagOpen}>
+        {({ zIndex, bringToFront }) => {
+          const commitMarginDraft = () => {
+            const parsed = parseFloat(quickTagMarginDraft);
+            if (!Number.isFinite(parsed) || parsed < 0) {
+              setQuickTagMarginDraft(
+                quickTagSettings.unit === 'in'
+                  ? Number((quickTagSettings.topMarginPt / 72).toFixed(3)).toString()
+                  : Number(quickTagSettings.topMarginPt.toFixed(1)).toString()
+              );
+              return;
+            }
+            const nextPt = quickTagSettings.unit === 'in' ? parsed * 72 : parsed;
+            const clampedPt = Math.max(0, Math.min(720, Math.round(nextPt * 100) / 100));
+            onUpdateQuickTagSettings?.({ topMarginPt: clampedPt });
+          };
+
+          const commitFontDraft = () => {
+            const parsed = parseFloat(quickTagFontDraft);
+            if (!Number.isFinite(parsed) || parsed < 6) {
+              setQuickTagFontDraft(String(quickTagSettings.fontSize));
+              return;
+            }
+            const clamped = Math.max(6, Math.min(144, Math.round(parsed * 10) / 10));
+            onUpdateQuickTagSettings?.({ fontSize: clamped });
+          };
+
+          return (
+            <div
+              ref={quickTagMenuRef}
+              onPointerDownCapture={bringToFront}
+              style={{
+                top: Math.min(quickTagPos.top, window.innerHeight - 310),
+                left: Math.max(8, Math.min(quickTagPos.left, window.innerWidth - 276)),
+                zIndex,
+              }}
+              className="fixed w-[268px] bg-white border border-slate-200 rounded-lg shadow-2xl p-3 space-y-3 text-left whitespace-normal"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <div className="flex items-center gap-1.5">
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600" />
+                  <span className="text-xs font-semibold text-slate-900">Tag Settings</span>
+                </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onResetQuickTagSettings?.()}
+                    title="Reset to defaults (0.5 in, 32 pt, Red, Transparent)"
+                    className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-500 hover:text-slate-800 px-1.5 py-0.5 rounded hover:bg-slate-100"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5" />
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      commitMarginDraft();
+                      commitFontDraft();
+                      setQuickTagOpen(false);
+                    }}
+                    className="text-[11px] font-medium text-slate-600 hover:text-slate-900 px-1.5 py-0.5 rounded hover:bg-slate-100"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+
+              {/* 1. Top Margin */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    Top Margin
+                  </span>
+                  <span className="text-[10px] text-slate-400 tabular-nums">
+                    {quickTagSettings.unit === 'in'
+                      ? `${Number(quickTagSettings.topMarginPt.toFixed(1))} pt`
+                      : `${Number((quickTagSettings.topMarginPt / 72).toFixed(2))} in`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    step={quickTagSettings.unit === 'in' ? '0.05' : '1'}
+                    min="0"
+                    max={quickTagSettings.unit === 'in' ? '10' : '720'}
+                    value={quickTagMarginDraft}
+                    onChange={(e) => setQuickTagMarginDraft(e.target.value)}
+                    onBlur={commitMarginDraft}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        commitMarginDraft();
+                      }
+                    }}
+                    aria-label="Tag top margin"
+                    className="flex-1 h-7 px-2 text-xs border border-slate-300 rounded text-slate-800 bg-white tabular-nums focus:outline-none focus:border-blue-500"
+                  />
+                  <div className="inline-flex rounded border border-slate-300 overflow-hidden shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        commitMarginDraft();
+                        onUpdateQuickTagSettings?.({ unit: 'in' });
+                      }}
+                      className={`px-2 py-1 text-[11px] font-medium transition-colors ${
+                        quickTagSettings.unit === 'in'
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      in
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        commitMarginDraft();
+                        onUpdateQuickTagSettings?.({ unit: 'pt' });
+                      }}
+                      className={`px-2 py-1 text-[11px] font-medium border-l border-slate-300 transition-colors ${
+                        quickTagSettings.unit === 'pt'
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      pt
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Font Size */}
+              <div className="space-y-1">
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Font Size (pt)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateQuickTagSettings?.({
+                        fontSize: Math.max(6, quickTagSettings.fontSize - 2),
+                      })
+                    }
+                    className="w-7 h-7 flex items-center justify-center rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-xs font-semibold"
+                    aria-label="Decrease tag font size"
+                  >
+                    -
+                  </button>
+                  <input
+                    type="number"
+                    min="6"
+                    max="144"
+                    step="1"
+                    value={quickTagFontDraft}
+                    onChange={(e) => setQuickTagFontDraft(e.target.value)}
+                    onBlur={commitFontDraft}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        commitFontDraft();
+                      }
+                    }}
+                    aria-label="Tag font size in points"
+                    className="flex-1 h-7 px-2 text-xs text-center border border-slate-300 rounded text-slate-800 bg-white tabular-nums focus:outline-none focus:border-blue-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateQuickTagSettings?.({
+                        fontSize: Math.min(144, quickTagSettings.fontSize + 2),
+                      })
+                    }
+                    className="w-7 h-7 flex items-center justify-center rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-xs font-semibold"
+                    aria-label="Increase tag font size"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+
+              {/* 3. Text Color */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    Text Color
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400 uppercase">
+                    {quickTagSettings.textColor}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {QUICK_TEXT_COLORS.map((c) => {
+                    const active =
+                      quickTagSettings.textColor.toUpperCase() === c.toUpperCase();
+                    return (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => onUpdateQuickTagSettings?.({ textColor: c })}
+                        title={c}
+                        aria-label={`Set tag color ${c}`}
+                        className={`w-5 h-5 rounded border transition-transform ${
+                          active
+                            ? 'ring-2 ring-blue-500 ring-offset-1 border-slate-400 scale-105'
+                            : 'border-slate-300 hover:scale-105'
+                        }`}
+                        style={{ backgroundColor: c }}
+                      />
+                    );
+                  })}
+                  <label
+                    title="Custom color"
+                    className="ml-auto w-6 h-6 rounded border border-slate-300 overflow-hidden cursor-pointer flex items-center justify-center bg-white hover:border-slate-400"
+                  >
+                    <input
+                      type="color"
+                      value={quickTagSettings.textColor}
+                      onChange={(e) =>
+                        onUpdateQuickTagSettings?.({ textColor: e.target.value })
+                      }
+                      aria-label="Custom tag text color"
+                      className="w-8 h-8 -m-1 cursor-pointer border-0 p-0"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {/* 4. Background */}
+              <div className="space-y-1">
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Background
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateQuickTagSettings?.({ background: 'transparent' })
+                    }
+                    className={`px-2 py-1.5 rounded border text-[11px] font-medium transition-colors ${
+                      quickTagSettings.background === 'transparent'
+                        ? 'bg-blue-50 border-blue-500 text-blue-700'
+                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    Transparent
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateQuickTagSettings?.({ background: 'white' })}
+                    className={`px-2 py-1.5 rounded border text-[11px] font-medium transition-colors ${
+                      quickTagSettings.background === 'white'
+                        ? 'bg-blue-50 border-blue-500 text-blue-700'
+                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    White
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        }}
       </OverlayPortal>
     </div>
   );

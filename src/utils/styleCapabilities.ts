@@ -201,6 +201,15 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     strokeWidth: 1.5,
     fontSize: 11,
   },
+  signature: {
+    ...DEFAULT_STYLE,
+    strokeColor: 'transparent',
+    fillColor: 'transparent',
+    opacity: 1,
+    borderOpacity: 0,
+    fillOpacity: 0,
+    strokeWidth: 0,
+  },
   stamp: {
     ...DEFAULT_STYLE,
     strokeColor: '#DC2626',
@@ -559,7 +568,7 @@ export function formatToolOrTypeLabel(raw: string): string {
   if (raw === 'form-textfield') return 'Text Field';
   if (raw === 'text-select') return 'Text Select';
   if (raw === 'annot-select') return 'Annot Select';
-  if (raw === 'stamp') return 'Signature & Stamps';
+  if (raw === 'stamp') return 'Stamp';
   if (raw === 'signature') return 'Signature';
   if (raw === 'image-stamp') return 'Stamp / Image';
   if (raw === 'text-stamp') return 'Stamp';
@@ -612,6 +621,10 @@ export function isStylePropertyValidForType(
     type === 'snapshot'
   ) {
     return false;
+  }
+
+  if (type === 'signature') {
+    return prop === 'opacity';
   }
 
   switch (prop) {
@@ -771,8 +784,8 @@ export const ALL_STYLE_DESCRIPTORS: StyleSettingDescriptor[] = [
   { key: 'spaceBefore', label: 'Space Before Paragraph (pt)', category: 'Paragraph' },
   { key: 'spaceAfter', label: 'Space After Paragraph (pt)', category: 'Paragraph' },
   { key: 'textIndentLevel', label: 'Indentation Level', category: 'Paragraph' },
-  { key: 'autoGrowRight', label: 'Auto Grow Right', category: 'Paragraph' },
-  { key: 'autoGrowDown', label: 'Auto Grow Down', category: 'Paragraph' },
+  { key: 'autoGrowRight', label: 'Auto Grow Sides', category: 'Paragraph' },
+  { key: 'autoGrowDown', label: 'Auto Grow Height', category: 'Paragraph' },
 ];
 
 export function getAvailableStyleDescriptorsForTool(tool: ToolId | null): StyleSettingDescriptor[] {
@@ -901,7 +914,8 @@ export function getNormalizedAnnotationBounds(a: PdfAnnotation): NormalizedBound
 
 function shiftAnnotationBy(a: PdfAnnotation, dx: number, dy: number): PdfAnnotation {
   const b = getNormalizedAnnotationBounds(a);
-  const clampedDx = Math.max(-b.minX, Math.min(1 - b.maxX, dx));
+  const targetDx = a.horizontalCenterLocked ? 0 : dx;
+  const clampedDx = Math.max(-b.minX, Math.min(1 - b.maxX, targetDx));
   const clampedDy = Math.max(-b.minY, Math.min(1 - b.maxY, dy));
 
   return {

@@ -1909,6 +1909,8 @@ async function detectPageOrientationOnnx(params: {
   const targetRecH = 48;
 
   let boxes90: DetectedTextBox[] | null = null;
+  let lastEval0: OrientationEvalCandidate | null = null;
+  let lastEval90: OrientationEvalCandidate | null = null;
   const isCleanHorizSample = (b: DetectedTextBox, strictHeight: boolean) => {
     const bw = b.x1 - b.x0;
     const bh = b.y1 - b.y0;
@@ -1918,11 +1920,21 @@ async function detectPageOrientationOnnx(params: {
   const evalOrientation = async (deltaDeg: 0 | 90 | 180 | 270): Promise<OrientationEvalCandidate> => {
     const rot = rotateRgbaOrtho(rgba, width, height, deltaDeg);
     let boxes: DetectedTextBox[];
+    const canReuseFrom0 =
+      deltaDeg === 180 &&
+      boxes0.filter((b) => isCleanHorizSample(b, true)).length >= 3 &&
+      Boolean(lastEval0 && (lastEval0.cleanWordCount >= 1 || lastEval0.totalWords >= 2));
+    const canReuseFrom90 =
+      deltaDeg === 270 &&
+      boxes90 !== null &&
+      boxes90.filter((b) => isCleanHorizSample(b, true)).length >= 3 &&
+      Boolean(lastEval90 && (lastEval90.cleanWordCount >= 1 || lastEval90.totalWords >= 2));
+
     if (deltaDeg === 0) {
       boxes = boxes0;
-    } else if (deltaDeg === 180 && boxes0.some((b) => isCleanHorizSample(b, false))) {
+    } else if (canReuseFrom0) {
       boxes = rotateBoxes180(boxes0, rot.width, rot.height);
-    } else if (deltaDeg === 270 && boxes90 && boxes90.some((b) => isCleanHorizSample(b, false))) {
+    } else if (canReuseFrom90 && boxes90) {
       boxes = rotateBoxes180(boxes90, rot.width, rot.height);
     } else {
       const detRes = await runDbNetOnRgba(
@@ -1946,6 +1958,7 @@ async function detectPageOrientationOnnx(params: {
     const eligibleBoxes =
       strictBoxes.length >= 2 ? strictBoxes : boxes.filter((b) => isCleanHorizSample(b, false));
 
+    const maxReasonableLineH = Math.max(64, Math.round(rot.height * 0.08));
     const sampleBoxes = eligibleBoxes
       .sort((a, b) => {
         const aw = a.x1 - a.x0;
@@ -1956,17 +1969,21 @@ async function detectPageOrientationOnnx(params: {
         const bAspect = bw / Math.max(1, bh);
         const aLinePenalty = aAspect > 26 ? 0.65 : 1;
         const bLinePenalty = bAspect > 26 ? 0.65 : 1;
+        const aTallPenalty = ah > maxReasonableLineH ? 0.35 : 1;
+        const bTallPenalty = bh > maxReasonableLineH ? 0.35 : 1;
         const aRank =
           Math.min(aw, 420) *
           Math.min(ah, 44) *
           Math.min(3.5, aAspect) *
           aLinePenalty *
+          aTallPenalty *
           Math.max(0.5, a.score);
         const bRank =
           Math.min(bw, 420) *
           Math.min(bh, 44) *
           Math.min(3.5, bAspect) *
           bLinePenalty *
+          bTallPenalty *
           Math.max(0.5, b.score);
         return bRank - aRank;
       })
@@ -2221,6 +2238,8 @@ async function detectPageOrientationOnnx(params: {
   for (let idx = 0; idx < candidates.length; idx++) {
     const deg = candidates[idx];
     const evalRes = await evalOrientation(deg);
+    if (deg === 0) lastEval0 = evalRes;
+    if (deg === 90) lastEval90 = evalRes;
     evaluatedResults.push(evalRes);
     if (
       idx === 0 &&
@@ -2233,19 +2252,34 @@ async function detectPageOrientationOnnx(params: {
     }
   }
 
-  // Only check 0/180 as a cheap fallback when [90, 270] produced neither words nor multi-letter evidence
+  // Bidirectional fallback: if only [90, 270] ran without solid text signal, verify [0, 180];
+  // if only [0, 180] ran without solid text signal, verify [90, 270] so sideways pages with wide lines never miss rotation
+  const hasStrongCandidateSignal = (r: OrientationEvalCandidate) =>
+    r.sampleCount >= 1 &&
+    (r.cleanWordCount >= 1 ||
+      (r.totalWords >= 1 && r.avgConf >= 0.48) ||
+      (r.totalAlphaLetters >= 3 && r.avgConf >= 0.52));
+
   if (
     candidates.length === 2 &&
     !candidates.includes(0) &&
-    !evaluatedResults.some(
-      (r) => r.sampleCount >= 1 && (r.totalWords >= 1 || r.totalAlphaLetters >= 3) && r.avgConf >= 0.48
-    )
+    !evaluatedResults.some(hasStrongCandidateSignal)
   ) {
     const res0 = await evalOrientation(0);
+    lastEval0 = res0;
     evaluatedResults.push(res0);
     if (!shouldSkipRemainingOrientationChecks({ candidates: [0, 180], firstResult: res0 })) {
       evaluatedResults.push(await evalOrientation(180));
     }
+  } else if (
+    candidates.length === 2 &&
+    candidates.includes(0) &&
+    !evaluatedResults.some(hasStrongCandidateSignal)
+  ) {
+    const res90 = await evalOrientation(90);
+    lastEval90 = res90;
+    evaluatedResults.push(res90);
+    evaluatedResults.push(await evalOrientation(270));
   }
 
   const selection = selectRecommendedOrientation(evaluatedResults, { layoutHint });

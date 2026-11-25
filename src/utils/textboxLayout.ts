@@ -486,19 +486,31 @@ export function isTextboxAutoGrowRightClamped(annot: PdfAnnotation): boolean {
   if (annot.type !== 'textbox' || !annot.style.autoGrowRight) return false;
   const rot = Math.round(normalizeAngleDeg(annot.rotation || 0) / 90) * 90;
   const modRot = ((rot % 360) + 360) % 360;
+  const hAlign = annot.style.textAlign || annot.textAlign || 'left';
+
+  let inlineStartClamped = false;
+  let inlineEndClamped = false;
   if (modRot === 90) {
-    return annot.y + annot.height >= PAGE_RIGHT_CLAMP_NORM;
+    inlineStartClamped = annot.y <= PAGE_LEFT_CLAMP_NORM;
+    inlineEndClamped = annot.y + annot.height >= PAGE_RIGHT_CLAMP_NORM;
+  } else if (modRot === 180) {
+    inlineStartClamped = annot.x + annot.width >= PAGE_RIGHT_CLAMP_NORM;
+    inlineEndClamped = annot.x <= PAGE_LEFT_CLAMP_NORM;
+  } else if (modRot === 270) {
+    inlineStartClamped = annot.y + annot.height >= PAGE_RIGHT_CLAMP_NORM;
+    inlineEndClamped = annot.y <= PAGE_LEFT_CLAMP_NORM;
+  } else {
+    inlineStartClamped = annot.x <= PAGE_LEFT_CLAMP_NORM;
+    inlineEndClamped = annot.x + annot.width >= PAGE_RIGHT_CLAMP_NORM;
   }
-  if (modRot === 180) {
-    return annot.x <= PAGE_LEFT_CLAMP_NORM;
-  }
-  if (modRot === 270) {
-    return annot.y <= PAGE_LEFT_CLAMP_NORM;
-  }
-  return annot.x + annot.width >= PAGE_RIGHT_CLAMP_NORM;
+
+  if (hAlign === 'right') return inlineStartClamped;
+  if (hAlign === 'center') return inlineStartClamped || inlineEndClamped;
+  return inlineEndClamped;
 }
 
-export function resolveTextboxNoWrap(annot: PdfAnnotation): boolean {
+export function resolveTextboxNoWrap(annot: PdfAnnotation, keepSquare = false): boolean {
+  if (keepSquare || Boolean(annot.squareWrap)) return false;
   if (annot.type === 'typewriter') return true;
   if (annot.type !== 'textbox') return false;
   if (!annot.style.autoGrowRight) return false;
@@ -508,12 +520,13 @@ export function resolveTextboxNoWrap(annot: PdfAnnotation): boolean {
 export function computeTextboxAutoGrowPatch(
   annot: PdfAnnotation,
   pageWidthPt: number,
-  pageHeightPt: number
+  pageHeightPt: number,
+  keepSquare = false
 ): Partial<Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height'>> | null {
   if (annot.type !== 'textbox') return null;
-  const growRight = Boolean(annot.style.autoGrowRight);
-  const growDown = Boolean(annot.style.autoGrowDown);
-  if (!growRight && !growDown) return null;
+  const growSides = Boolean(annot.style.autoGrowRight);
+  const growHeight = Boolean(annot.style.autoGrowDown);
+  if (!growSides && !growHeight) return null;
 
   const safePw = Math.max(1, pageWidthPt || 612);
   const safePh = Math.max(1, pageHeightPt || 792);
@@ -525,102 +538,195 @@ export function computeTextboxAutoGrowPatch(
   const rot = Math.round(normalizeAngleDeg(annot.rotation || 0) / 90) * 90;
   const modRot = ((rot % 360) + 360) % 360;
 
+  const xPt = xNorm * safePw;
+  const yPt = yNorm * safePh;
   const curAabbWPt = wNorm * safePw;
   const curAabbHPt = hNorm * safePh;
   const curLocalWPt = modRot === 90 || modRot === 270 ? curAabbHPt : curAabbWPt;
   const curLocalHPt = modRot === 90 || modRot === 270 ? curAabbWPt : curAabbHPt;
 
-  const maxLocalWPt =
-    modRot === 90
-      ? Math.max(TEXTBOX_MIN_SIZE_PT, (1 - yNorm) * safePh)
-      : modRot === 180
-      ? Math.max(TEXTBOX_MIN_SIZE_PT, (xNorm + wNorm) * safePw)
-      : modRot === 270
-      ? Math.max(TEXTBOX_MIN_SIZE_PT, (yNorm + hNorm) * safePh)
-      : Math.max(TEXTBOX_MIN_SIZE_PT, (1 - xNorm) * safePw);
-
-  const maxLocalHPt =
-    modRot === 90
-      ? Math.max(TEXTBOX_MIN_SIZE_PT, (xNorm + wNorm) * safePw)
-      : modRot === 180
-      ? Math.max(TEXTBOX_MIN_SIZE_PT, (yNorm + hNorm) * safePh)
-      : modRot === 270
-      ? Math.max(TEXTBOX_MIN_SIZE_PT, (1 - xNorm) * safePw)
-      : Math.max(TEXTBOX_MIN_SIZE_PT, (1 - yNorm) * safePh);
-
-  let nextLocalWPt = curLocalWPt;
-  let nextLocalHPt = curLocalHPt;
-  let neededUnwrappedWPt = curLocalWPt;
-
-  if (growRight) {
-    neededUnwrappedWPt = measureUnwrappedOuterWidthPt(annot);
-    nextLocalWPt = Math.min(maxLocalWPt, Math.max(curLocalWPt, neededUnwrappedWPt));
-  }
-
-  if (growDown) {
-    const allowWrap = !growRight || neededUnwrappedWPt > maxLocalWPt - 0.5;
-    const neededHPt = measureWrappedOuterHeightPt(annot, nextLocalWPt, allowWrap);
-    nextLocalHPt = Math.min(maxLocalHPt, Math.max(curLocalHPt, neededHPt));
-  }
-
-  const localWChanged = Math.abs(nextLocalWPt - curLocalWPt) > 0.25;
-  const localHChanged = Math.abs(nextLocalHPt - curLocalHPt) > 0.25;
-  if (!localWChanged && !localHChanged) return null;
-
-  const patch: Partial<Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height'>> = {};
+  // Available page margins in all 4 local directions mapped for 0 / 90 / 180 / 270 deg CW rotations
+  let availLeft = 0;
+  let availRight = 0;
+  let availTop = 0;
+  let availBottom = 0;
   if (modRot === 90) {
-    if (localWChanged) {
-      patch.height = Math.max(0.005, Math.min(1 - yNorm, nextLocalWPt / safePh));
-    }
-    if (localHChanged) {
-      const rightEdgePt = (xNorm + wNorm) * safePw;
-      const nextWidthPt = Math.min(rightEdgePt, nextLocalHPt);
-      patch.x = Math.max(0, (rightEdgePt - nextWidthPt) / safePw);
-      patch.width = Math.max(0.005, nextWidthPt / safePw);
-    }
+    availLeft = Math.max(0, yPt);
+    availRight = Math.max(0, safePh - (yPt + curAabbHPt));
+    availTop = Math.max(0, safePw - (xPt + curAabbWPt));
+    availBottom = Math.max(0, xPt);
   } else if (modRot === 180) {
-    if (localWChanged) {
-      const rightEdgePt = (xNorm + wNorm) * safePw;
-      const nextWidthPt = Math.min(rightEdgePt, nextLocalWPt);
-      patch.x = Math.max(0, (rightEdgePt - nextWidthPt) / safePw);
-      patch.width = Math.max(0.005, nextWidthPt / safePw);
-    }
-    if (localHChanged) {
-      const bottomEdgePt = (yNorm + hNorm) * safePh;
-      const nextHeightPt = Math.min(bottomEdgePt, nextLocalHPt);
-      patch.y = Math.max(0, (bottomEdgePt - nextHeightPt) / safePh);
-      patch.height = Math.max(0.005, nextHeightPt / safePh);
-    }
+    availLeft = Math.max(0, safePw - (xPt + curAabbWPt));
+    availRight = Math.max(0, xPt);
+    availTop = Math.max(0, safePh - (yPt + curAabbHPt));
+    availBottom = Math.max(0, yPt);
   } else if (modRot === 270) {
-    if (localWChanged) {
-      const bottomEdgePt = (yNorm + hNorm) * safePh;
-      const nextHeightPt = Math.min(bottomEdgePt, nextLocalWPt);
-      patch.y = Math.max(0, (bottomEdgePt - nextHeightPt) / safePh);
-      patch.height = Math.max(0.005, nextHeightPt / safePh);
-    }
-    if (localHChanged) {
-      patch.width = Math.max(0.005, Math.min(1 - xNorm, nextLocalHPt / safePw));
-    }
+    availLeft = Math.max(0, safePh - (yPt + curAabbHPt));
+    availRight = Math.max(0, yPt);
+    availTop = Math.max(0, xPt);
+    availBottom = Math.max(0, safePw - (xPt + curAabbWPt));
   } else {
-    if (localWChanged) {
-      patch.width = Math.max(0.005, Math.min(1 - xNorm, nextLocalWPt / safePw));
+    availLeft = Math.max(0, xPt);
+    availRight = Math.max(0, safePw - (xPt + curAabbWPt));
+    availTop = Math.max(0, yPt);
+    availBottom = Math.max(0, safePh - (yPt + curAabbHPt));
+  }
+
+  const hAlign = annot.style.textAlign || annot.textAlign || 'left';
+  const vAlign = annot.style.verticalAlign || 'top';
+
+  const distributeHorizontal = (addW: number): { dLeft: number; dRight: number } => {
+    const safeAdd = Math.max(0, addW);
+    if (hAlign === 'right') {
+      return { dLeft: Math.min(safeAdd, availLeft), dRight: 0 };
     }
-    if (localHChanged) {
-      patch.height = Math.max(0.005, Math.min(1 - yNorm, nextLocalHPt / safePh));
+    if (hAlign === 'center') {
+      const half = Math.min(safeAdd / 2, availLeft, availRight);
+      return { dLeft: half, dRight: half };
+    }
+    return { dLeft: 0, dRight: Math.min(safeAdd, availRight) };
+  };
+
+  const distributeVertical = (addH: number): { dTop: number; dBottom: number } => {
+    const safeAdd = Math.max(0, addH);
+    if (vAlign === 'bottom') {
+      return { dTop: Math.min(safeAdd, availTop), dBottom: 0 };
+    }
+    if (vAlign === 'middle') {
+      const half = Math.min(safeAdd / 2, availTop, availBottom);
+      return { dTop: half, dBottom: half };
+    }
+    return { dTop: 0, dBottom: Math.min(safeAdd, availBottom) };
+  };
+
+  let dLeft = 0;
+  let dRight = 0;
+  let dTop = 0;
+  let dBottom = 0;
+
+  if (keepSquare) {
+    // Branch A — Square Mode: text always wraps; only expand if wrapped text overflows current box
+    const neededHAtCur = measureWrappedOuterHeightPt(annot, curLocalWPt, true);
+    if (neededHAtCur <= curLocalHPt + 0.25) {
+      return null;
+    }
+
+    const maxAddW =
+      hAlign === 'right'
+        ? availLeft
+        : hAlign === 'center'
+        ? 2 * Math.min(availLeft, availRight)
+        : availRight;
+    const maxAddH =
+      vAlign === 'bottom'
+        ? availTop
+        : vAlign === 'middle'
+        ? 2 * Math.min(availTop, availBottom)
+        : availBottom;
+
+    const minSide = Math.max(curLocalWPt, curLocalHPt);
+    const maxSide = Math.max(minSide, Math.min(curLocalWPt + maxAddW, curLocalHPt + maxAddH));
+
+    let targetSide = maxSide;
+    if (measureWrappedOuterHeightPt(annot, minSide, true) <= minSide) {
+      targetSide = minSide;
+    } else if (measureWrappedOuterHeightPt(annot, maxSide, true) <= maxSide) {
+      let lo = minSide;
+      let hi = maxSide;
+      for (let i = 0; i < 10; i++) {
+        const mid = (lo + hi) / 2;
+        if (measureWrappedOuterHeightPt(annot, mid, true) <= mid) {
+          hi = mid;
+        } else {
+          lo = mid;
+        }
+      }
+      targetSide = hi;
+    }
+
+    const addW = Math.max(0, targetSide - curLocalWPt);
+    const addH = Math.max(0, targetSide - curLocalHPt);
+    ({ dLeft, dRight } = distributeHorizontal(addW));
+    ({ dTop, dBottom } = distributeVertical(addH));
+  } else {
+    // Branch B — Normal Mode: alignment-aware directional growth
+    let neededUnwrappedW = curLocalWPt;
+    let nextLocalW = curLocalWPt;
+
+    if (growSides) {
+      neededUnwrappedW = measureUnwrappedOuterWidthPt(annot);
+      const addW = Math.max(0, neededUnwrappedW - curLocalWPt);
+      ({ dLeft, dRight } = distributeHorizontal(addW));
+      nextLocalW = curLocalWPt + dLeft + dRight;
+    }
+
+    if (growHeight) {
+      const clampedHorizontally = growSides && neededUnwrappedW > nextLocalW + 0.5;
+      const allowWrap = !growSides || clampedHorizontally;
+      const neededH = measureWrappedOuterHeightPt(annot, nextLocalW, allowWrap);
+      const addH = Math.max(0, neededH - curLocalHPt);
+      ({ dTop, dBottom } = distributeVertical(addH));
     }
   }
 
-  return patch;
+  if (dLeft <= 0.25 && dRight <= 0.25 && dTop <= 0.25 && dBottom <= 0.25) {
+    return null;
+  }
+
+  // Map local edge deltas back into page AABB coordinates
+  let nextXPt = xPt;
+  let nextYPt = yPt;
+  let nextAabbWPt = curAabbWPt;
+  let nextAabbHPt = curAabbHPt;
+
+  if (modRot === 90) {
+    nextXPt = xPt - dBottom;
+    nextAabbWPt = curAabbWPt + dBottom + dTop;
+    nextYPt = yPt - dLeft;
+    nextAabbHPt = curAabbHPt + dLeft + dRight;
+  } else if (modRot === 180) {
+    nextXPt = xPt - dRight;
+    nextAabbWPt = curAabbWPt + dRight + dLeft;
+    nextYPt = yPt - dBottom;
+    nextAabbHPt = curAabbHPt + dBottom + dTop;
+  } else if (modRot === 270) {
+    nextXPt = xPt - dTop;
+    nextAabbWPt = curAabbWPt + dTop + dBottom;
+    nextYPt = yPt - dRight;
+    nextAabbHPt = curAabbHPt + dRight + dLeft;
+  } else {
+    nextXPt = xPt - dLeft;
+    nextAabbWPt = curAabbWPt + dLeft + dRight;
+    nextYPt = yPt - dTop;
+    nextAabbHPt = curAabbHPt + dTop + dBottom;
+  }
+
+  const finalXNorm = Math.max(0, Math.min(1, nextXPt / safePw));
+  const finalYNorm = Math.max(0, Math.min(1, nextYPt / safePh));
+  const finalWNorm = Math.max(0.005, Math.min(1 - finalXNorm, nextAabbWPt / safePw));
+  const finalHNorm = Math.max(0.005, Math.min(1 - finalYNorm, nextAabbHPt / safePh));
+
+  return {
+    x: finalXNorm,
+    y: finalYNorm,
+    width: finalWNorm,
+    height: finalHNorm,
+  };
 }
 
 export function applyTextboxAutoGrow(
   annot: PdfAnnotation,
-  dim?: Pick<PageDimension, 'width' | 'height'>
+  dim?: Pick<PageDimension, 'width' | 'height'>,
+  keepSquare = false
 ): PdfAnnotation {
   if (annot.type !== 'textbox') return annot;
   const pw = dim?.width || 612;
   const ph = dim?.height || 792;
-  const patch = computeTextboxAutoGrowPatch(annot, pw, ph);
+  const patch = computeTextboxAutoGrowPatch(annot, pw, ph, keepSquare);
   if (!patch) return annot;
-  return { ...annot, ...patch };
+  return {
+    ...annot,
+    ...patch,
+    ...(keepSquare ? { squareWrap: true } : {}),
+  };
 }

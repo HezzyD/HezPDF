@@ -50,6 +50,8 @@ export const DEFAULT_TOOL_SNAP: ToolSnapSettings = {
   snapBelowText: true,
   snapTopOfText: true,
   lineSnapEnabled: true,
+  snapHorizontalLines: false,
+  snapCellCenter: false,
   snapUnderscoreLines: true,
   angleSnapEnabled: true,
   angleStep: 45,
@@ -131,6 +133,7 @@ export const INITIAL_TOOL_SNAP_SETTINGS: ToolSnapSettingsMap = {
     snapUnderscoreLines: true,
     angleSnapEnabled: false,
     angleStep: 45,
+    circleSnapEnabled: false,
   },
   callout: {
     snapBaseline: false,
@@ -146,6 +149,8 @@ export const INITIAL_TOOL_SNAP_SETTINGS: ToolSnapSettingsMap = {
     snapBelowText: true,
     snapTopOfText: true,
     lineSnapEnabled: true,
+    snapHorizontalLines: false,
+    snapCellCenter: true,
     snapUnderscoreLines: true,
     angleSnapEnabled: false,
     angleStep: 45,
@@ -165,19 +170,35 @@ export const INITIAL_TOOL_SNAP_SETTINGS: ToolSnapSettingsMap = {
     snapBelowText: true,
     snapTopOfText: true,
     lineSnapEnabled: true,
+    snapHorizontalLines: true,
+    snapCellCenter: true,
     snapUnderscoreLines: true,
     angleSnapEnabled: false,
     angleStep: 45,
   },
-  stamp: {
+  signature: {
     snapBaseline: true,
     snapBelowText: true,
     snapTopOfText: true,
     lineSnapEnabled: true,
+    snapHorizontalLines: false,
+    snapCellCenter: true,
     snapUnderscoreLines: true,
     angleSnapEnabled: false,
     angleStep: 45,
     smartAlignEnabled: true,
+  },
+  stamp: {
+    snapBaseline: false,
+    snapBelowText: true,
+    snapTopOfText: true,
+    lineSnapEnabled: true,
+    snapHorizontalLines: true,
+    snapCellCenter: true,
+    snapUnderscoreLines: true,
+    angleSnapEnabled: false,
+    angleStep: 45,
+    smartAlignEnabled: false,
   },
 };
 
@@ -256,6 +277,8 @@ export function resolveEffectiveSnapConfig(params: {
   snapBelowText: boolean;
   snapTopOfText: boolean;
   lineSnap: boolean;
+  snapHorizontalLines: boolean;
+  snapCellCenter: boolean;
   snapUnderscoreLines: boolean;
   angleSnap: boolean;
   angleStep: AngleSnapStep;
@@ -264,17 +287,19 @@ export function resolveEffectiveSnapConfig(params: {
   autoFitToggle: boolean;
 } {
   const { tool, settingsMap, globalSnapEnabled, ctrlPressed, shiftPressed } = params;
-  const isStampTool = tool === 'stamp' || tool === 'signature' || tool === 'image-stamp';
-  const mapKey: ToolId = isStampTool ? 'stamp' : (tool as ToolId);
+  const mapKey: ToolId =
+    tool === 'signature' ? 'signature' : tool === 'image-stamp' ? 'stamp' : (tool as ToolId);
   const raw = settingsMap[mapKey] || DEFAULT_TOOL_SNAP;
   const canBaseline = allowsWritingLineTarget(tool);
 
-  // Shift toggles 1:1 for Oval and Rectangle; Ctrl never toggles 1:1
+  // Shift toggles 1:1 for Oval, Rectangle, and Textbox; Ctrl never toggles 1:1
   const baseCircle = Boolean(raw.circleSnapEnabled);
   const circleSnap =
-    tool === 'oval' || tool === 'rect' ? (shiftPressed ? !baseCircle : baseCircle) : false;
-
-  const autoFitToggle = isStampTool ? shiftPressed : false;
+    tool === 'oval' || tool === 'rect' || tool === 'textbox'
+      ? shiftPressed
+        ? !baseCircle
+        : baseCircle
+      : false;
 
   if (!globalSnapEnabled || !isSnapEligibleTool(tool)) {
     return {
@@ -282,12 +307,14 @@ export function resolveEffectiveSnapConfig(params: {
       snapBelowText: false,
       snapTopOfText: false,
       lineSnap: false,
+      snapHorizontalLines: false,
+      snapCellCenter: false,
       snapUnderscoreLines: false,
       angleSnap: false,
       angleStep: raw.angleStep,
       circleSnap,
       smartAlign: false,
-      autoFitToggle,
+      autoFitToggle: false,
     };
   }
 
@@ -298,54 +325,135 @@ export function resolveEffectiveSnapConfig(params: {
   const baseUnderscore = raw.snapUnderscoreLines !== false;
   const rawSmartAlign = raw.smartAlignEnabled !== false;
 
-  // Signature / Stamp tool:
-  // - Holding Ctrl turns off snapping during signature placement
-  // - Smart Alignment requires Writing Line (snapBaseline) to be ON
-  // - Holding Shift toggles Auto-Fit (Shrink/Expand), NOT Smart Alignment
-  if (isStampTool) {
-    const snapBaseline = ctrlPressed ? false : baseBaseline;
-    const snapBelowText = ctrlPressed ? false : baseBelow;
-    const snapTopOfText = ctrlPressed ? false : baseTop;
-    const lineSnap = ctrlPressed ? false : baseLine;
-    const smartAlign = ctrlPressed ? false : snapBaseline && rawSmartAlign;
+  // Typewriter & Signature modifier matrix:
+  // - Main group: Below Text, Top of Text, Vertical Lines, Horizontal Lines, Cell Center
+  // - Shift target: Smart Alignment (coupled to Writing Line)
+  if (tool === 'typewriter' || tool === 'signature') {
+    const baseVertLine = baseLine;
+    const baseHorzLine = Boolean(raw.snapHorizontalLines);
+    const baseCellCenter = raw.snapCellCenter !== false;
+    const baseSmartAlign = baseBaseline && rawSmartAlign;
+    const anyMainOn = baseBelow || baseTop || baseVertLine || baseHorzLine || baseCellCenter;
+    const allOff = !anyMainOn && !baseBaseline && !baseSmartAlign;
+
+    let snapBelowText = baseBelow;
+    let snapTopOfText = baseTop;
+    let lineSnap = baseVertLine;
+    let snapHorizontalLines = baseHorzLine;
+    let snapCellCenter = baseCellCenter;
+    let snapBaseline = baseBaseline;
+    let smartAlign = baseSmartAlign;
+
+    if (ctrlPressed && shiftPressed) {
+      const target = allOff;
+      snapBelowText = target;
+      snapTopOfText = target;
+      lineSnap = target;
+      snapHorizontalLines = target;
+      snapCellCenter = target;
+      snapBaseline = target;
+      smartAlign = target;
+    } else if (ctrlPressed) {
+      if (anyMainOn) {
+        snapBelowText = false;
+        snapTopOfText = false;
+        lineSnap = false;
+        snapHorizontalLines = false;
+        snapCellCenter = false;
+        snapBaseline = baseBaseline;
+        smartAlign = baseSmartAlign;
+      } else {
+        snapBelowText = true;
+        snapTopOfText = true;
+        lineSnap = true;
+        snapHorizontalLines = true;
+        snapCellCenter = true;
+        snapBaseline = true;
+        smartAlign = baseSmartAlign;
+      }
+    } else if (shiftPressed) {
+      if (baseSmartAlign) {
+        smartAlign = false;
+        snapBaseline = baseBaseline;
+      } else {
+        snapBaseline = true;
+        smartAlign = true;
+      }
+    }
 
     return {
       snapBaseline,
       snapBelowText,
       snapTopOfText,
       lineSnap,
+      snapHorizontalLines,
+      snapCellCenter,
       snapUnderscoreLines: lineSnap,
       angleSnap: false,
       angleStep: raw.angleStep,
       circleSnap,
       smartAlign,
-      autoFitToggle,
+      autoFitToggle: false,
     };
   }
 
-  // Typewriter tool:
-  // - Holding Shift toggles Smart Alignment (when Writing Line is ON)
-  // - Holding Ctrl toggles 'normal' snapping features (Below Text, Top of Text, Vertical Line Snap),
-  //   while leaving Writing Line snapping ON (and Smart Alignment matching its setting)
-  if (tool === 'typewriter') {
-    const anyNormalOn = baseBelow || baseTop || baseLine;
-    const snapBelowText = ctrlPressed ? !anyNormalOn : baseBelow;
-    const snapTopOfText = ctrlPressed ? !anyNormalOn : baseTop;
-    const lineSnap = ctrlPressed ? !anyNormalOn : baseLine;
-    const snapBaseline = ctrlPressed ? true : baseBaseline;
-    const smartAlign = !snapBaseline
-      ? false
-      : ctrlPressed
-      ? rawSmartAlign
-      : shiftPressed
-      ? !rawSmartAlign
-      : rawSmartAlign;
+  // Stamp / Image-Stamp / Checkmark modifier matrix:
+  // - Main group: Below Text, Top of Text, Vertical Lines, Horizontal Lines, Writing Line, Smart Alignment
+  // - Shift target: Cell Center
+  if (tool === 'stamp' || tool === 'image-stamp' || tool === 'checkmark') {
+    const baseVertLine = baseLine;
+    const baseHorzLine = raw.snapHorizontalLines !== false;
+    const baseSmartAlign = baseBaseline && rawSmartAlign;
+    const baseCellCenter = raw.snapCellCenter !== false;
+    const anyMainOn =
+      baseBelow || baseTop || baseVertLine || baseHorzLine || baseBaseline || baseSmartAlign;
+    const allOff = !anyMainOn && !baseCellCenter;
+
+    let snapBelowText = baseBelow;
+    let snapTopOfText = baseTop;
+    let lineSnap = baseVertLine;
+    let snapHorizontalLines = baseHorzLine;
+    let snapBaseline = baseBaseline;
+    let smartAlign = baseSmartAlign;
+    let snapCellCenter = baseCellCenter;
+
+    if (ctrlPressed && shiftPressed) {
+      const target = allOff;
+      snapBelowText = target;
+      snapTopOfText = target;
+      lineSnap = target;
+      snapHorizontalLines = target;
+      snapBaseline = target;
+      smartAlign = target;
+      snapCellCenter = target;
+    } else if (ctrlPressed) {
+      if (anyMainOn) {
+        snapBelowText = false;
+        snapTopOfText = false;
+        lineSnap = false;
+        snapHorizontalLines = false;
+        snapBaseline = false;
+        smartAlign = false;
+      } else {
+        snapBelowText = true;
+        snapTopOfText = true;
+        lineSnap = true;
+        snapHorizontalLines = true;
+        snapBaseline = true;
+        smartAlign = false;
+      }
+      snapCellCenter = baseCellCenter;
+    } else if (shiftPressed) {
+      snapCellCenter = !baseCellCenter;
+    }
 
     return {
       snapBaseline,
       snapBelowText,
       snapTopOfText,
       lineSnap,
+      snapHorizontalLines,
+      snapCellCenter,
       snapUnderscoreLines: lineSnap,
       angleSnap: false,
       angleStep: raw.angleStep,
@@ -369,6 +477,8 @@ export function resolveEffectiveSnapConfig(params: {
     snapBelowText,
     snapTopOfText,
     lineSnap,
+    snapHorizontalLines: lineSnap,
+    snapCellCenter: false,
     snapUnderscoreLines,
     angleSnap: isAngleSnapTool(tool)
       ? shiftPressed
@@ -1074,7 +1184,8 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
     let curY = 0;
     let startX = 0;
     let startY = 0;
-    let pendingSegments: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    let pendingSubpaths: Array<Array<{ x1: number; y1: number; x2: number; y2: number }>> = [];
+    let activePendingSubpath: Array<{ x1: number; y1: number; x2: number; y2: number }> | null = null;
 
     const addAxisSegment = (
       x1: number,
@@ -1087,12 +1198,13 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
       if (!Number.isFinite(x1 + y1 + x2 + y2)) return;
       const dx = Math.abs(x2 - x1);
       const dy = Math.abs(y2 - y1);
-      if (dy <= 0.75 && dx >= 8) {
+      if (dy <= 1.0 && dx >= Math.max(6, dy * 6)) {
         const posPt = (y1 + y2) / 2;
-        const thicknessPt = explicitThickness !== undefined ? explicitThickness : Math.max(0.5, Math.abs(y2 - y1));
+        const thicknessPt =
+          explicitThickness !== undefined ? explicitThickness : Math.max(0.5, Math.abs(y2 - y1));
         const s = Math.max(0, Math.min(x1, x2));
         const e = Math.min(pageW, Math.max(x1, x2));
-        if (posPt >= 2 && posPt <= pageH - 2 && e - s >= 8) {
+        if (posPt >= 2 && posPt <= pageH - 2 && e - s >= 6) {
           vectorLines.push({
             orientation: 'h',
             posPt,
@@ -1103,11 +1215,13 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
             thicknessPt,
           });
         }
-      } else if (dx <= 0.75 && dy >= 8) {
+      } else if (dx <= 1.0 && dy >= Math.max(6, dx * 6)) {
         const posPt = (x1 + x2) / 2;
+        const thicknessPt =
+          explicitThickness !== undefined ? explicitThickness : Math.max(0.5, Math.abs(x2 - x1));
         const s = Math.max(0, Math.min(y1, y2));
         const e = Math.min(pageH, Math.max(y1, y2));
-        if (posPt >= 2 && posPt <= pageW - 2 && e - s >= 8) {
+        if (posPt >= 2 && posPt <= pageW - 2 && e - s >= 6) {
           vectorLines.push({
             orientation: 'v',
             posPt,
@@ -1115,18 +1229,19 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
             endPt: e,
             source: src,
             origin: src,
-            thicknessPt: explicitThickness,
+            thicknessPt,
           });
         }
       }
     };
 
     const flushSubpathSegments = (
-      segs: Array<{ x1: number; y1: number; x2: number; y2: number }>,
+      subpaths: Array<Array<{ x1: number; y1: number; x2: number; y2: number }>>,
       paintOp: number,
-      strokeThickPt: number
+      strokeThickHPt: number,
+      strokeThickVPt: number
     ) => {
-      if (segs.length === 0) return;
+      if (subpaths.length === 0) return;
       const isStroke =
         paintOp === OPS.stroke ||
         paintOp === OPS.closeStroke ||
@@ -1138,27 +1253,44 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
         paintOp === OPS.fill || paintOp === OPS.eoFill;
 
       if (isStroke) {
-        for (const sg of segs) {
-          addAxisSegment(sg.x1, sg.y1, sg.x2, sg.y2, 'vector', strokeThickPt);
+        for (const segs of subpaths) {
+          for (const sg of segs) {
+            const dx = Math.abs(sg.x2 - sg.x1);
+            const dy = Math.abs(sg.y2 - sg.y1);
+            const thick = dx >= dy ? strokeThickHPt : strokeThickVPt;
+            addAxisSegment(sg.x1, sg.y1, sg.x2, sg.y2, 'vector', thick);
+          }
         }
       } else if (isFillOnly) {
-        // Many PDFs render thin rules & form underlines as narrow filled rectangles
-        const xs = segs.flatMap((s) => [s.x1, s.x2]);
-        const ys = segs.flatMap((s) => [s.y1, s.y2]);
-        const minX = Math.min(...xs);
-        const maxX = Math.max(...xs);
-        const minY = Math.min(...ys);
-        const maxY = Math.max(...ys);
-        const w = maxX - minX;
-        const h = maxY - minY;
-        const isPageBg = w > pageW * 0.94 && h > pageH * 0.94;
-        if (!isPageBg) {
-          if (h > 0 && h <= 4 && w >= 12) {
-            const cy = (minY + maxY) / 2;
-            addAxisSegment(minX, cy, maxX, cy, 'vector', h);
-          } else if (w > 0 && w <= 4 && h >= 12) {
-            const cx = (minX + maxX) / 2;
-            addAxisSegment(cx, minY, cx, maxY, 'vector', w);
+        // Many PDFs render thin rules & form underlines as narrow filled rectangles,
+        // often batched across multiple subpaths in a single fill call.
+        for (const segs of subpaths) {
+          if (segs.length === 0) continue;
+          let minX = Infinity;
+          let maxX = -Infinity;
+          let minY = Infinity;
+          let maxY = -Infinity;
+          for (const s of segs) {
+            if (s.x1 < minX) minX = s.x1;
+            if (s.x1 > maxX) maxX = s.x1;
+            if (s.x2 < minX) minX = s.x2;
+            if (s.x2 > maxX) maxX = s.x2;
+            if (s.y1 < minY) minY = s.y1;
+            if (s.y1 > maxY) maxY = s.y1;
+            if (s.y2 < minY) minY = s.y2;
+            if (s.y2 > maxY) maxY = s.y2;
+          }
+          const w = maxX - minX;
+          const h = maxY - minY;
+          const isPageBg = w > pageW * 0.94 && h > pageH * 0.94;
+          if (!isPageBg) {
+            if (h > 0 && h <= 4 && w >= 6) {
+              const cy = (minY + maxY) / 2;
+              addAxisSegment(minX, cy, maxX, cy, 'vector', h);
+            } else if (w > 0 && w <= 4 && h >= 6) {
+              const cx = (minX + maxX) / 2;
+              addAxisSegment(cx, minY, cx, maxY, 'vector', w);
+            }
           }
         }
       }
@@ -1174,6 +1306,15 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
       } else if (fn === OPS.restore) {
         ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
         currentLineWidth = lineWidthStack.pop() ?? 1;
+      } else if (fn === OPS.paintFormXObjectBegin) {
+        ctmStack.push([...ctm]);
+        lineWidthStack.push(currentLineWidth);
+        if (Array.isArray(args) && Array.isArray(args[0]) && args[0].length >= 6) {
+          ctm = pdfjsLib.Util.transform(ctm, args[0] as number[]);
+        }
+      } else if (fn === OPS.paintFormXObjectEnd) {
+        ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
+        currentLineWidth = lineWidthStack.pop() ?? 1;
       } else if (fn === OPS.setLineWidth && Array.isArray(args) && args.length >= 1) {
         const lw = Number(args[0]);
         if (Number.isFinite(lw) && lw > 0) {
@@ -1187,7 +1328,8 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
         if (!rawData || typeof rawData.length !== 'number') continue;
 
         const combined = pdfjsLib.Util.transform(baseVp.transform, ctm);
-        const segs: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+        const subpaths: Array<Array<{ x1: number; y1: number; x2: number; y2: number }>> = [];
+        let currentSubpath: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
         let sx = 0;
         let sy = 0;
         let lx = 0;
@@ -1197,7 +1339,11 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
         while (idx < rawData.length) {
           const subOp = rawData[idx++];
           if (subOp === 0) {
-            // DrawOPS.moveTo
+            // DrawOPS.moveTo — start a fresh subpath
+            if (currentSubpath.length > 0) {
+              subpaths.push(currentSubpath);
+              currentSubpath = [];
+            }
             const p = applyMatrix(combined, rawData[idx++], rawData[idx++]);
             sx = p.x;
             sy = p.y;
@@ -1206,7 +1352,7 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
           } else if (subOp === 1) {
             // DrawOPS.lineTo
             const p = applyMatrix(combined, rawData[idx++], rawData[idx++]);
-            segs.push({ x1: lx, y1: ly, x2: p.x, y2: p.y });
+            currentSubpath.push({ x1: lx, y1: ly, x2: p.x, y2: p.y });
             lx = p.x;
             ly = p.y;
           } else if (subOp === 2) {
@@ -1223,8 +1369,8 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
             ly = p.y;
           } else if (subOp === 4) {
             // DrawOPS.closePath
-            if (Math.hypot(lx - sx, ly - sy) > 0.5) {
-              segs.push({ x1: lx, y1: ly, x2: sx, y2: sy });
+            if (Math.hypot(lx - sx, ly - sy) > 0.01) {
+              currentSubpath.push({ x1: lx, y1: ly, x2: sx, y2: sy });
             }
             lx = sx;
             ly = sy;
@@ -1232,8 +1378,18 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
             break;
           }
         }
-        const strokeThickPt = Math.max(0.5, currentLineWidth * Math.hypot(combined[2], combined[3]));
-        flushSubpathSegments(segs, paintOp, strokeThickPt);
+        if (currentSubpath.length > 0) {
+          subpaths.push(currentSubpath);
+        }
+        const strokeThickHPt = Math.max(
+          0.5,
+          currentLineWidth * Math.hypot(combined[2], combined[3])
+        );
+        const strokeThickVPt = Math.max(
+          0.5,
+          currentLineWidth * Math.hypot(combined[0], combined[1])
+        );
+        flushSubpathSegments(subpaths, paintOp, strokeThickHPt, strokeThickVPt);
       } else if (fn === OPS.moveTo && Array.isArray(args) && args.length >= 2) {
         const combined = pdfjsLib.Util.transform(baseVp.transform, ctm);
         const p = applyMatrix(combined, args[0], args[1]);
@@ -1241,14 +1397,26 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
         curY = p.y;
         startX = p.x;
         startY = p.y;
+        activePendingSubpath = [];
+        pendingSubpaths.push(activePendingSubpath);
       } else if (fn === OPS.lineTo && Array.isArray(args) && args.length >= 2) {
         const combined = pdfjsLib.Util.transform(baseVp.transform, ctm);
         const p = applyMatrix(combined, args[0], args[1]);
-        pendingSegments.push({ x1: curX, y1: curY, x2: p.x, y2: p.y });
+        if (!activePendingSubpath) {
+          activePendingSubpath = [];
+          pendingSubpaths.push(activePendingSubpath);
+        }
+        activePendingSubpath.push({ x1: curX, y1: curY, x2: p.x, y2: p.y });
         curX = p.x;
         curY = p.y;
       } else if (fn === OPS.closePath) {
-        pendingSegments.push({ x1: curX, y1: curY, x2: startX, y2: startY });
+        if (Math.hypot(curX - startX, curY - startY) > 0.01) {
+          if (!activePendingSubpath) {
+            activePendingSubpath = [];
+            pendingSubpaths.push(activePendingSubpath);
+          }
+          activePendingSubpath.push({ x1: curX, y1: curY, x2: startX, y2: startY });
+        }
         curX = startX;
         curY = startY;
       } else if (fn === OPS.rectangle && Array.isArray(args) && args.length >= 4) {
@@ -1258,12 +1426,20 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
         const p2 = applyMatrix(combined, rx + rw, ry);
         const p3 = applyMatrix(combined, rx + rw, ry + rh);
         const p4 = applyMatrix(combined, rx, ry + rh);
-        pendingSegments.push(
+        pendingSubpaths.push([
           { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y },
           { x1: p2.x, y1: p2.y, x2: p3.x, y2: p3.y },
           { x1: p3.x, y1: p3.y, x2: p4.x, y2: p4.y },
-          { x1: p4.x, y1: p4.y, x2: p1.x, y2: p1.y }
-        );
+          { x1: p4.x, y1: p4.y, x2: p1.x, y2: p1.y },
+        ]);
+        activePendingSubpath = null;
+        curX = p1.x;
+        curY = p1.y;
+        startX = p1.x;
+        startY = p1.y;
+      } else if (fn === OPS.endPath) {
+        pendingSubpaths = [];
+        activePendingSubpath = null;
       } else if (
         fn === OPS.stroke ||
         fn === OPS.closeStroke ||
@@ -1274,10 +1450,27 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
         fn === OPS.closeFillStroke ||
         fn === OPS.closeEOFillStroke
       ) {
+        if (
+          (fn === OPS.closeStroke || fn === OPS.closeFillStroke || fn === OPS.closeEOFillStroke) &&
+          activePendingSubpath &&
+          Math.hypot(curX - startX, curY - startY) > 0.01
+        ) {
+          activePendingSubpath.push({ x1: curX, y1: curY, x2: startX, y2: startY });
+          curX = startX;
+          curY = startY;
+        }
         const combined = pdfjsLib.Util.transform(baseVp.transform, ctm);
-        const strokeThickPt = Math.max(0.5, currentLineWidth * Math.hypot(combined[2], combined[3]));
-        flushSubpathSegments(pendingSegments, fn, strokeThickPt);
-        pendingSegments = [];
+        const strokeThickHPt = Math.max(
+          0.5,
+          currentLineWidth * Math.hypot(combined[2], combined[3])
+        );
+        const strokeThickVPt = Math.max(
+          0.5,
+          currentLineWidth * Math.hypot(combined[0], combined[1])
+        );
+        flushSubpathSegments(pendingSubpaths, fn, strokeThickHPt, strokeThickVPt);
+        pendingSubpaths = [];
+        activePendingSubpath = null;
       }
     }
   } catch {
@@ -1323,8 +1516,10 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
     }
   }
 
-  // Deduplicate identical/collinear/overlapping vector segments
-  const deduped = deduplicateVectorLineSnapTargets(vectorLines);
+  // Deduplicate identical/collinear/overlapping vector segments and drop isolated <8pt vector speckles
+  const deduped = deduplicateVectorLineSnapTargets(vectorLines).filter(
+    (vl) => vl.origin !== 'vector' || vl.endPt - vl.startPt >= 8
+  );
 
   return { textLines, textChunks, vectorLines: deduped };
 }
@@ -1381,8 +1576,15 @@ export function deduplicateVectorLineSnapTargets(
         parent.startPt = Math.min(parent.startPt, vl.startPt);
         parent.endPt = Math.max(parent.endPt, vl.endPt);
       }
-      if (parent.origin === 'text-grid' && vl.origin && vl.origin !== 'text-grid') {
+      if (originPriority(vl) > originPriority(parent)) {
         parent.origin = vl.origin;
+        parent.source = vl.source;
+      }
+      if (vl.thicknessPt !== undefined) {
+        parent.thicknessPt =
+          parent.thicknessPt !== undefined
+            ? Math.max(parent.thicknessPt, vl.thicknessPt)
+            : vl.thicknessPt;
       }
       if (parent.baselineYPt === undefined && vl.baselineYPt !== undefined) {
         parent.baselineYPt = vl.baselineYPt;
@@ -1392,6 +1594,52 @@ export function deduplicateVectorLineSnapTargets(
       }
     } else {
       keep.push(vl);
+    }
+  }
+
+  // Iterative fixed-point collinear stitching so chained segments (e.g. stacked cell borders)
+  // always stitch completely into one continuous line regardless of segment order.
+  let mergedAny = true;
+  while (mergedAny && keep.length > 1) {
+    mergedAny = false;
+    for (let i = 0; i < keep.length; i++) {
+      const a = keep[i];
+      for (let j = i + 1; j < keep.length; j++) {
+        const b = keep[j];
+        if (a.orientation !== b.orientation) continue;
+        const hasRaster = a.origin === 'raster-line' || b.origin === 'raster-line';
+        const mergePosTol = hasRaster ? 1.8 : 0.8;
+        if (Math.abs(a.posPt - b.posPt) > mergePosTol) continue;
+        if (b.startPt > a.endPt + 2.0 || b.endPt < a.startPt - 2.0) continue;
+
+        const prioA = originPriority(a);
+        const prioB = originPriority(b);
+        const lenA = Math.max(0, a.endPt - a.startPt);
+        const lenB = Math.max(0, b.endPt - b.startPt);
+        if (prioB > prioA || (prioB === prioA && lenB > lenA)) {
+          a.posPt = b.posPt;
+          a.origin = b.origin;
+          a.source = b.source;
+        }
+        a.startPt = Math.min(a.startPt, b.startPt);
+        a.endPt = Math.max(a.endPt, b.endPt);
+        if (b.thicknessPt !== undefined) {
+          a.thicknessPt =
+            a.thicknessPt !== undefined
+              ? Math.max(a.thicknessPt, b.thicknessPt)
+              : b.thicknessPt;
+        }
+        if (a.baselineYPt === undefined && b.baselineYPt !== undefined) {
+          a.baselineYPt = b.baselineYPt;
+        }
+        if (a.fontSizePt === undefined && b.fontSizePt !== undefined) {
+          a.fontSizePt = b.fontSizePt;
+        }
+
+        keep.splice(j, 1);
+        j--;
+        mergedAny = true;
+      }
     }
   }
 
@@ -1498,6 +1746,7 @@ export async function extractPageDebugData(
     startPt: vl.startPt,
     endPt: vl.endPt,
     lengthPt: Math.max(0, vl.endPt - vl.startPt),
+    thicknessPt: vl.thicknessPt,
     origin: vl.origin || vl.source,
   }));
 
@@ -2300,6 +2549,8 @@ export function solveTextAnnotationMoveSnap(params: {
   useBelowText: boolean;
   useTopOfText: boolean;
   useLineSnap: boolean;
+  useHorizontalLines?: boolean;
+  useCellCenter?: boolean;
   smartAlign?: boolean;
   thicknessOffsetPt: number;
   proximity?: SnapProximitySettings;
@@ -2325,6 +2576,7 @@ export function solveTextAnnotationMoveSnap(params: {
     useBelowText,
     useTopOfText,
     useLineSnap,
+    useHorizontalLines = false,
     smartAlign = true,
     thicknessOffsetPt,
     proximity = DEFAULT_SNAP_PROXIMITY,
@@ -2344,6 +2596,8 @@ export function solveTextAnnotationMoveSnap(params: {
   const guides: SnapGuideLine[] = [];
 
   const resolveLineTargets = (vl: VectorLineSnapTarget) => {
+    const thickness = vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1);
+    const topEdgeY = vl.posPt - thickness / 2;
     const isUnderscoreLine = vl.origin === 'line-equiv-text' && vl.baselineYPt !== undefined;
     if (isUnderscoreLine) {
       const expectedBaselineY =
@@ -2351,29 +2605,31 @@ export function solveTextAnnotationMoveSnap(params: {
       return {
         expectedBaselineY,
         visualGuideY: vl.baselineYPt!,
+        topEdgeY,
       };
     }
-    const thickness = vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1);
-    const topEdgeY = vl.posPt - thickness / 2;
     const expectedBaselineY =
       topEdgeY - autoVectorOffsetPt - (singleLineHeightPt * twOffsets.vectorOffsetPct) / 100;
     return {
       expectedBaselineY,
       visualGuideY: topEdgeY,
+      topEdgeY,
     };
   };
 
   const candidateBaselineYPt = yPt + baselineOffsetPt;
 
-  // 1. Check horizontal target lines first (exact same coordinate & offset math as placement preview)
-  let targetLine: VectorLineSnapTarget | null = null;
-  if (useLineSnap || (smartAlign && useBaseline)) {
+  // 1. Check horizontal target lines first (strictly separated into Writing Line vs visible Horizontal Line)
+  let targetMatch: {
+    vl: VectorLineSnapTarget;
+    mode: 'writing-line' | 'horizontal-line';
+    targetY: number;
+    visualGuideY: number;
+  } | null = null;
+  if (useBaseline || useHorizontalLines) {
     let bestScore = Infinity;
     for (const vl of targets.vectorLines) {
       if (vl.orientation !== 'h') continue;
-      const { expectedBaselineY } = resolveLineTargets(vl);
-      const dy = Math.abs(candidateBaselineYPt - expectedBaselineY);
-      if (dy > lineThresholdPt) continue;
       if (
         xPt + wPt < vl.startPt - lineExtensionReachPt ||
         xPt > vl.endPt + lineExtensionReachPt
@@ -2382,10 +2638,39 @@ export function solveTextAnnotationMoveSnap(params: {
       }
       const inside = xPt + wPt >= vl.startPt - 2 && xPt <= vl.endPt + 2;
       const distOut = Math.max(0, vl.startPt - (xPt + wPt), xPt - vl.endPt);
-      const score = dy + (inside ? 0 : 2 + distOut * 0.25);
-      if (score < bestScore) {
-        bestScore = score;
-        targetLine = vl;
+      const rangePenalty = inside ? 0 : 2 + distOut * 0.25;
+      const { expectedBaselineY, visualGuideY, topEdgeY } = resolveLineTargets(vl);
+
+      if (useBaseline) {
+        const dy = Math.abs(candidateBaselineYPt - expectedBaselineY);
+        if (dy <= lineThresholdPt) {
+          const score = dy + rangePenalty;
+          if (score < bestScore) {
+            bestScore = score;
+            targetMatch = {
+              vl,
+              mode: 'writing-line',
+              targetY: expectedBaselineY,
+              visualGuideY,
+            };
+          }
+        }
+      }
+      if (useHorizontalLines) {
+        const dy = Math.abs(candidateBaselineYPt - topEdgeY);
+        if (dy <= lineThresholdPt) {
+          const score = dy + rangePenalty;
+          // Prefer 'writing-line' on exact ties
+          if (score < bestScore - 1e-4) {
+            bestScore = score;
+            targetMatch = {
+              vl,
+              mode: 'horizontal-line',
+              targetY: topEdgeY,
+              visualGuideY: topEdgeY,
+            };
+          }
+        }
       }
     }
   }
@@ -2394,9 +2679,10 @@ export function solveTextAnnotationMoveSnap(params: {
   let nextY = yPt;
   let smartSnappedX = false;
 
-  if (targetLine) {
-    const { expectedBaselineY, visualGuideY } = resolveLineTargets(targetLine);
-    nextY = expectedBaselineY - baselineOffsetPt;
+  if (targetMatch) {
+    const targetLine = targetMatch.vl;
+    const { targetY, visualGuideY } = targetMatch;
+    nextY = targetY - baselineOffsetPt;
     guides.push({
       kind: 'target-line',
       x1Pt: targetLine.startPt,
@@ -2405,7 +2691,7 @@ export function solveTextAnnotationMoveSnap(params: {
       y2Pt: visualGuideY,
     });
 
-    if (smartAlign && useBaseline) {
+    if (targetMatch.mode === 'writing-line' && smartAlign && useBaseline) {
       const lineStartPt = targetLine.startPt;
       const lineEndPt = targetLine.endPt;
       const lineLenPt = Math.max(4, lineEndPt - lineStartPt);
@@ -2533,7 +2819,7 @@ export function solveTextAnnotationMoveSnap(params: {
   }
 
   // 3. Fallback to prose text baseline / below / top when no horizontal vector rule line matched
-  if (!targetLine) {
+  if (!targetMatch) {
     const hMatch = findBestHorizontalTarget({
       candidateYPt: candidateBaselineYPt,
       refXMinPt: nextX,
@@ -2680,6 +2966,8 @@ export function solveSmartTypewriterSnap(params: {
   useBelowText: boolean;
   useTopOfText: boolean;
   useLineSnap: boolean;
+  useHorizontalLines?: boolean;
+  useCellCenter?: boolean;
   smartAlign: boolean;
   proximity?: SnapProximitySettings;
   snapOffsetSettings?: SnapOffsetSettings;
@@ -2707,6 +2995,8 @@ export function solveSmartTypewriterSnap(params: {
     useBelowText,
     useTopOfText,
     useLineSnap,
+    useHorizontalLines = false,
+    useCellCenter = false,
     smartAlign,
     proximity = DEFAULT_SNAP_PROXIMITY,
     snapOffsetSettings = DEFAULT_SNAP_OFFSET_SETTINGS,
@@ -2732,7 +3022,96 @@ export function solveSmartTypewriterSnap(params: {
           wordSpacing,
         });
 
+  // 0. Grid-Cell / Box-Center Detection (4-way ray-cast + 3-wall fallback for spreadsheet tables)
+  if (useCellCenter) {
+    const gridCell = detectGridCellCenter(rawXPt, rawYPt, targets.vectorLines);
+    if (gridCell) {
+      const anchorXPt = gridCell.centerX;
+      const placeholderText = resolvedPlaceholder(Math.max(8, gridCell.width - 2));
+      const lineCount = Math.max(1, (placeholderText || '').split('\n').length);
+      const lineStepPt = singleLineHeightPt + spaceBefore + spaceAfter;
+      const baselineYPt =
+        lineCount === 1
+          ? gridCell.centerY + fontSizePt * 0.36
+          : gridCell.centerY - ((lineCount - 1) * lineStepPt) / 2 + fontSizePt * 0.36;
+      const boxTopPt = Math.max(
+        0,
+        Math.min(pageHeightPt - singleLineHeightPt, baselineYPt - baselineOffsetPt)
+      );
+      const measuredPreviewW = measureTypewriterTextWidthPt(
+        placeholderText,
+        fontSizePt,
+        fontFamily,
+        {
+          fontWeight,
+          fontStyle,
+          charScaleX,
+          letterSpacing,
+          wordSpacing,
+        }
+      );
+      const sampleW = Math.max(hasCustomText ? 8 : 16, Math.ceil(measuredPreviewW) + 5);
+      const maxSymW = Math.max(8, Math.min(anchorXPt, pageWidthPt - anchorXPt) * 2);
+      const boxWidthPt = Math.min(maxSymW, sampleW);
+      const boxLeftPt = Math.max(0, anchorXPt - boxWidthPt / 2);
+
+      const cellGuides: SnapGuideLine[] = [
+        {
+          kind: 'target-line',
+          x1Pt: gridCell.leftX,
+          y1Pt: gridCell.topY,
+          x2Pt: gridCell.rightX,
+          y2Pt: gridCell.topY,
+        },
+        {
+          kind: 'target-line',
+          x1Pt: gridCell.leftX,
+          y1Pt: gridCell.bottomY,
+          x2Pt: gridCell.rightX,
+          y2Pt: gridCell.bottomY,
+        },
+        {
+          kind: 'h',
+          x1Pt: gridCell.leftX,
+          y1Pt: gridCell.centerY,
+          x2Pt: gridCell.rightX,
+          y2Pt: gridCell.centerY,
+        },
+        {
+          kind: 'v',
+          x1Pt: gridCell.centerX,
+          y1Pt: gridCell.topY,
+          x2Pt: gridCell.centerX,
+          y2Pt: gridCell.bottomY,
+        },
+        {
+          kind: 'point',
+          x1Pt: gridCell.centerX,
+          y1Pt: gridCell.centerY,
+          x2Pt: gridCell.centerX,
+          y2Pt: gridCell.centerY,
+          label: gridCell.wallCount === 3 ? 'Cell Center (3-Wall)' : 'Cell Center',
+        },
+      ];
+
+      return {
+        anchorXPt,
+        baselineYPt,
+        boxLeftPt,
+        boxTopPt,
+        boxWidthPt,
+        textAlign: 'center',
+        placeholderText,
+        zone: 'center',
+        snapped: true,
+        guides: cellGuides,
+      };
+    }
+  }
+
   const resolveLineTargets = (vl: VectorLineSnapTarget) => {
+    const thickness = vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1);
+    const topEdgeY = vl.posPt - thickness / 2;
     const isUnderscoreLine = vl.origin === 'line-equiv-text' && vl.baselineYPt !== undefined;
     if (isUnderscoreLine) {
       const expectedBaselineY =
@@ -2740,27 +3119,29 @@ export function solveSmartTypewriterSnap(params: {
       return {
         expectedBaselineY,
         visualGuideY: vl.baselineYPt!,
+        topEdgeY,
       };
     }
-    const thickness = vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1);
-    const topEdgeY = vl.posPt - thickness / 2;
     const expectedBaselineY =
       topEdgeY - autoVectorOffsetPt - (singleLineHeightPt * twOffsets.vectorOffsetPct) / 100;
     return {
       expectedBaselineY,
       visualGuideY: topEdgeY,
+      topEdgeY,
     };
   };
 
-  // 1. Check if a horizontal target line is captured (vector line or reclassified fill-in line)
-  let targetLine: VectorLineSnapTarget | null = null;
-  if (useLineSnap || (smartAlign && useBaseline)) {
+  // 1. Check if a horizontal target line is captured (Writing Line vs visible Horizontal Line)
+  let targetMatch: {
+    vl: VectorLineSnapTarget;
+    mode: 'writing-line' | 'horizontal-line';
+    targetY: number;
+    visualGuideY: number;
+  } | null = null;
+  if (useBaseline || useHorizontalLines) {
     let bestScore = Infinity;
     for (const vl of targets.vectorLines) {
       if (vl.orientation !== 'h') continue;
-      const { expectedBaselineY, visualGuideY } = resolveLineTargets(vl);
-      const dy = Math.min(Math.abs(rawYPt - visualGuideY), Math.abs(rawYPt - expectedBaselineY));
-      if (dy > lineThresholdPt) continue;
       if (
         rawXPt < vl.startPt - lineExtensionReachPt ||
         rawXPt > vl.endPt + lineExtensionReachPt
@@ -2769,10 +3150,41 @@ export function solveSmartTypewriterSnap(params: {
       }
       const inside = rawXPt >= vl.startPt - 2 && rawXPt <= vl.endPt + 2;
       const distOut = Math.max(0, vl.startPt - rawXPt, rawXPt - vl.endPt);
-      const score = dy + (inside ? 0 : 2 + distOut * 0.25);
-      if (score < bestScore) {
-        bestScore = score;
-        targetLine = vl;
+      const rangePenalty = inside ? 0 : 2 + distOut * 0.25;
+      const { expectedBaselineY, visualGuideY, topEdgeY } = resolveLineTargets(vl);
+
+      if (useBaseline) {
+        const dy = useHorizontalLines
+          ? Math.abs(rawYPt - expectedBaselineY)
+          : Math.min(Math.abs(rawYPt - visualGuideY), Math.abs(rawYPt - expectedBaselineY));
+        if (dy <= lineThresholdPt) {
+          const score = dy + rangePenalty;
+          if (score < bestScore) {
+            bestScore = score;
+            targetMatch = {
+              vl,
+              mode: 'writing-line',
+              targetY: expectedBaselineY,
+              visualGuideY,
+            };
+          }
+        }
+      }
+      if (useHorizontalLines) {
+        const dy = Math.abs(rawYPt - topEdgeY);
+        if (dy <= lineThresholdPt) {
+          const score = dy + rangePenalty;
+          // Prefer 'writing-line' on exact ties
+          if (score < bestScore - 1e-4) {
+            bestScore = score;
+            targetMatch = {
+              vl,
+              mode: 'horizontal-line',
+              targetY: topEdgeY,
+              visualGuideY: topEdgeY,
+            };
+          }
+        }
       }
     }
   }
@@ -2785,10 +3197,11 @@ export function solveSmartTypewriterSnap(params: {
   let snapped = false;
   const guides: SnapGuideLine[] = [];
 
-  if (targetLine) {
+  if (targetMatch) {
     snapped = true;
-    const { expectedBaselineY, visualGuideY } = resolveLineTargets(targetLine);
-    baselineYPt = expectedBaselineY;
+    const targetLine = targetMatch.vl;
+    const { targetY, visualGuideY } = targetMatch;
+    baselineYPt = targetY;
     const lineStartPt = targetLine.startPt;
     const lineEndPt = targetLine.endPt;
     const lineLenPt = Math.max(4, lineEndPt - lineStartPt);
@@ -2801,7 +3214,7 @@ export function solveSmartTypewriterSnap(params: {
       y2Pt: visualGuideY,
     });
 
-    if (smartAlign && useBaseline) {
+    if (targetMatch.mode === 'writing-line' && smartAlign && useBaseline) {
       const relX = Math.max(0, Math.min(1, (rawXPt - lineStartPt) / lineLenPt));
 
       if (relX <= 0.25) {
@@ -2894,7 +3307,7 @@ export function solveSmartTypewriterSnap(params: {
         });
       }
     } else {
-      // Smart Alignment disabled / Shift-inverted: left-justified normal line snap
+      // Horizontal line top-edge snap OR Smart Alignment disabled: left-justified normal snap
       textAlign = 'left';
       zone = 'default';
       const vRes = solvePointSnap({
@@ -2926,7 +3339,7 @@ export function solveSmartTypewriterSnap(params: {
       });
     }
   } else {
-    // 2. Default normal snapping: Writing Line & Left-Edge primary default
+    // 2. Default normal snapping: Prose text (Writing Line / Below / Top) & Vertical Lines
     const textEdgeThresholdPt = proximity.textEdgeRadiusPx * invScale;
     const textThresholdPt = proximity.textLineRadiusPx * invScale;
     const useTextEdges = useBaseline || useBelowText || useTopOfText;
@@ -2957,8 +3370,8 @@ export function solveSmartTypewriterSnap(params: {
       useBaseline,
       useBelowText,
       useTopOfText,
-      useLineSnap,
-      useUnderscoreLines: useLineSnap,
+      useLineSnap: false,
+      useUnderscoreLines: false,
       thicknessOffsetPt,
       baselineExtraRatio: 0,
     });
@@ -3220,7 +3633,7 @@ function detectGridCellCenter(
 ): DetectedGridCell | null {
   if (!vectorLines || vectorLines.length === 0) return null;
 
-  const spanTol = 2.5;
+  const spanTol = 4.0;
   let topWall: VectorLineSnapTarget | null = null;
   let topDist = Infinity;
   let bottomWall: VectorLineSnapTarget | null = null;
@@ -3232,7 +3645,7 @@ function detectGridCellCenter(
 
   for (let i = 0; i < vectorLines.length; i++) {
     const vl = vectorLines[i];
-    if (vl.origin === 'line-equiv-text') continue;
+    if (vl.origin === 'line-equiv-text' || vl.origin === 'text-grid') continue;
 
     if (vl.orientation === 'h') {
       if (rawXPt < vl.startPt - spanTol || rawXPt > vl.endPt + spanTol) continue;
@@ -3358,6 +3771,13 @@ export function solveSmartStampSnap(params: {
   baseHeightPt: number;
   writingLineOffsetY?: number;
   centerOffsetX?: number;
+  cellCenterOffsetX?: number;
+  cellCenterOffsetY?: number;
+  isTextStamp?: boolean;
+  snapWritingLine?: boolean;
+  snapBorders?: boolean;
+  borderSnapAlign?: 'center' | 'outer-edge';
+  borderWidthPt?: number;
   autoShrink?: boolean;
   autoExpand?: boolean;
   targets: PageSnapTargets;
@@ -3365,6 +3785,8 @@ export function solveSmartStampSnap(params: {
   useBelowText: boolean;
   useTopOfText: boolean;
   useLineSnap: boolean;
+  useHorizontalLines?: boolean;
+  useCellCenter?: boolean;
   smartAlign: boolean;
   proximity?: SnapProximitySettings;
   snapOffsetSettings?: SnapOffsetSettings;
@@ -3379,6 +3801,13 @@ export function solveSmartStampSnap(params: {
     baseHeightPt,
     writingLineOffsetY = 0.85,
     centerOffsetX = 0.5,
+    cellCenterOffsetX = 0.5,
+    cellCenterOffsetY = 0.5,
+    isTextStamp = false,
+    snapWritingLine = true,
+    snapBorders = false,
+    borderSnapAlign = 'center',
+    borderWidthPt = 0,
     autoShrink = false,
     autoExpand = false,
     targets,
@@ -3386,6 +3815,8 @@ export function solveSmartStampSnap(params: {
     useBelowText,
     useTopOfText,
     useLineSnap,
+    useHorizontalLines = false,
+    useCellCenter = false,
     smartAlign,
     proximity = DEFAULT_SNAP_PROXIMITY,
     snapOffsetSettings = DEFAULT_SNAP_OFFSET_SETTINGS,
@@ -3402,7 +3833,7 @@ export function solveSmartStampSnap(params: {
   const sigOffsets = snapOffsetSettings.signature || DEFAULT_SNAP_OFFSET_SETTINGS.signature;
 
   // 0. Grid-Cell / Box-Center Detection (4-way ray-cast + 3-wall fallback for spreadsheet tables)
-  if (useLineSnap) {
+  if (useCellCenter) {
     const gridCell = detectGridCellCenter(rawXPt, rawYPt, targets.vectorLines);
     if (gridCell) {
       const marginPt = 2;
@@ -3422,13 +3853,15 @@ export function solveSmartStampSnap(params: {
       const clampedFit = Math.max(minFitScale, Math.min(maxFitScale, appliedScale));
       const boxWidthPt = w0 * clampedFit;
       const boxHeightPt = h0 * clampedFit;
+      const cellAnchorX = Math.max(-0.25, Math.min(1.25, cellCenterOffsetX ?? 0.5));
+      const cellAnchorY = Math.max(-0.25, Math.min(1.25, cellCenterOffsetY ?? 0.5));
       const boxLeftPt = Math.max(
         0,
-        Math.min(pageWidthPt - boxWidthPt, gridCell.centerX - boxWidthPt / 2)
+        Math.min(pageWidthPt - boxWidthPt, gridCell.centerX - cellAnchorX * boxWidthPt)
       );
       const boxTopPt = Math.max(
         0,
-        Math.min(pageHeightPt - boxHeightPt, gridCell.centerY - boxHeightPt / 2)
+        Math.min(pageHeightPt - boxHeightPt, gridCell.centerY - cellAnchorY * boxHeightPt)
       );
       const guides: SnapGuideLine[] = [
         {
@@ -3485,28 +3918,657 @@ export function solveSmartStampSnap(params: {
   }
 
   const resolveStampLineTargets = (vl: VectorLineSnapTarget) => {
+    const thickness = vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1);
+    const topEdgeY = vl.posPt - thickness / 2;
     const isUnderscoreLine = vl.origin === 'line-equiv-text' && vl.baselineYPt !== undefined;
     if (isUnderscoreLine) {
       const expectedWritingY =
         vl.baselineYPt! - (SIGNATURE_REF_TEXT_HEIGHT_PT * sigOffsets.underscoreOffsetPct) / 100;
-      return { expectedWritingY, visualGuideY: vl.baselineYPt! };
+      return { expectedWritingY, visualGuideY: vl.baselineYPt!, topEdgeY };
     }
-    const thickness = vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1);
-    const topEdgeY = vl.posPt - thickness / 2;
     const expectedWritingY =
       topEdgeY - (SIGNATURE_REF_TEXT_HEIGHT_PT * sigOffsets.vectorOffsetPct) / 100;
-    return { expectedWritingY, visualGuideY: topEdgeY };
+    return { expectedWritingY, visualGuideY: topEdgeY, topEdgeY };
   };
 
-  // 1. Check horizontal target line capture (vector line or fill-in underscore line)
-  let targetLine: VectorLineSnapTarget | null = null;
-  if (useLineSnap || (smartAlign && useBaseline)) {
+  // Text Stamp Closest-Aimer Branch (Writing Line & Top/Bottom/Left/Right Borders)
+  if (isTextStamp) {
+    const aimWritingLine = snapWritingLine !== false;
+    const aimBorders = Boolean(snapBorders);
+    const effBorderPt = borderWidthPt && borderWidthPt > 0 ? borderWidthPt : 0;
+    const halfBorder = effBorderPt / 2;
+    const alignMode: 'center' | 'outer-edge' =
+      borderSnapAlign === 'outer-edge' ? 'outer-edge' : 'center';
+    const borderInset = alignMode === 'center' ? halfBorder : 0;
+
+    const unsnappedLeft = rawXPt - cx * w0;
+    const unsnappedRight = unsnappedLeft + w0;
+    const unsnappedTop = rawYPt - wy * h0;
+    const unsnappedBottom = unsnappedTop + h0;
+
+    const textThresholdPt = proximity.textLineRadiusPx * invScale;
+    const textEdgeThresholdPt = proximity.textEdgeRadiusPx * invScale;
+    const textBandReachPt = proximity.textBandReachPt;
+
+    interface TextStampYCandidate {
+      distPt: number;
+      score: number;
+      aimer: 'writing-line-vector' | 'writing-line-text' | 'bottom-border' | 'top-border';
+      boxTopPt: number;
+      guideY: number;
+      targetY: number;
+      label: string;
+      vl?: VectorLineSnapTarget;
+    }
+
+    let bestY: TextStampYCandidate | null = null;
+    const considerY = (cand: TextStampYCandidate) => {
+      if (!bestY || cand.score < bestY.score) {
+        bestY = cand;
+      }
+    };
+
+    // 1. Vertical (Y) Closest-Aimer Competition
+    // 1a. Writing Line aimer (only if aimWritingLine && useBaseline)
+    if (aimWritingLine && useBaseline) {
+      for (const vl of targets.vectorLines) {
+        if (vl.orientation !== 'h') continue;
+        if (
+          rawXPt < vl.startPt - lineExtensionReachPt ||
+          rawXPt > vl.endPt + lineExtensionReachPt
+        ) {
+          continue;
+        }
+        const inside = rawXPt >= vl.startPt - 2 && rawXPt <= vl.endPt + 2;
+        const { expectedWritingY, visualGuideY } = resolveStampLineTargets(vl);
+        const dist = Math.abs(rawYPt - expectedWritingY);
+        if (dist <= lineThresholdPt) {
+          considerY({
+            distPt: dist,
+            score: dist + (inside ? 0 : 0.001),
+            aimer: 'writing-line-vector',
+            boxTopPt: expectedWritingY - wy * h0,
+            guideY: visualGuideY,
+            targetY: expectedWritingY,
+            label: 'Writing Line',
+            vl,
+          });
+        }
+      }
+      for (const tl of targets.textLines) {
+        const overlaps =
+          unsnappedRight >= tl.xMinPt - textBandReachPt &&
+          unsnappedLeft <= tl.xMaxPt + textBandReachPt;
+        if (!overlaps) continue;
+        const dist = Math.abs(rawYPt - tl.baselineYPt);
+        if (dist <= textThresholdPt) {
+          considerY({
+            distPt: dist,
+            score: dist + 0.002,
+            aimer: 'writing-line-text',
+            boxTopPt: tl.baselineYPt - wy * h0,
+            guideY: tl.baselineYPt,
+            targetY: tl.baselineYPt,
+            label: 'Writing Line',
+          });
+        }
+      }
+    }
+
+    // 1b. Border aimers — Bottom Border & Top Border (only if aimBorders)
+    if (aimBorders) {
+      if (useHorizontalLines) {
+        for (const vl of targets.vectorLines) {
+          if (vl.orientation !== 'h') continue;
+          if (
+            unsnappedRight < vl.startPt - lineExtensionReachPt ||
+            unsnappedLeft > vl.endPt + lineExtensionReachPt
+          ) {
+            continue;
+          }
+          const inside = unsnappedRight >= vl.startPt - 2 && unsnappedLeft <= vl.endPt + 2;
+          const tiePad = inside ? 0.0005 : 0.0015;
+          const halfLine = (vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1)) / 2;
+
+          // Bottom border
+          if (alignMode === 'center') {
+            const dist = Math.abs(unsnappedBottom - halfBorder - vl.posPt);
+            if (dist <= lineThresholdPt) {
+              considerY({
+                distPt: dist,
+                score: dist + tiePad,
+                aimer: 'bottom-border',
+                boxTopPt: vl.posPt - h0 + halfBorder,
+                guideY: vl.posPt,
+                targetY: vl.posPt,
+                label: 'Bottom Border',
+                vl,
+              });
+            }
+          } else {
+            const targetEdge = vl.posPt - halfLine;
+            const dist = Math.abs(unsnappedBottom - targetEdge);
+            if (dist <= lineThresholdPt) {
+              considerY({
+                distPt: dist,
+                score: dist + tiePad,
+                aimer: 'bottom-border',
+                boxTopPt: targetEdge - h0,
+                guideY: targetEdge,
+                targetY: targetEdge,
+                label: 'Bottom Border',
+                vl,
+              });
+            }
+          }
+
+          // Top border
+          if (alignMode === 'center') {
+            const dist = Math.abs(unsnappedTop + halfBorder - vl.posPt);
+            if (dist <= lineThresholdPt) {
+              considerY({
+                distPt: dist,
+                score: dist + tiePad,
+                aimer: 'top-border',
+                boxTopPt: vl.posPt - halfBorder,
+                guideY: vl.posPt,
+                targetY: vl.posPt,
+                label: 'Top Border',
+                vl,
+              });
+            }
+          } else {
+            const targetEdge = vl.posPt + halfLine;
+            const dist = Math.abs(unsnappedTop - targetEdge);
+            if (dist <= lineThresholdPt) {
+              considerY({
+                distPt: dist,
+                score: dist + tiePad,
+                aimer: 'top-border',
+                boxTopPt: targetEdge,
+                guideY: targetEdge,
+                targetY: targetEdge,
+                label: 'Top Border',
+                vl,
+              });
+            }
+          }
+        }
+      }
+
+      if (useBelowText || useTopOfText) {
+        for (const tl of targets.textLines) {
+          const overlaps =
+            unsnappedRight >= tl.xMinPt - textBandReachPt &&
+            unsnappedLeft <= tl.xMaxPt + textBandReachPt;
+          if (!overlaps) continue;
+
+          if (useBelowText) {
+            const distTop = Math.abs(unsnappedTop + borderInset - tl.descenderYPt);
+            if (distTop <= textThresholdPt) {
+              considerY({
+                distPt: distTop,
+                score: distTop + 0.0025,
+                aimer: 'top-border',
+                boxTopPt: tl.descenderYPt - borderInset,
+                guideY: tl.descenderYPt,
+                targetY: tl.descenderYPt,
+                label: 'Top Border',
+              });
+            }
+            const distBot = Math.abs(unsnappedBottom - borderInset - tl.descenderYPt);
+            if (distBot <= textThresholdPt) {
+              considerY({
+                distPt: distBot,
+                score: distBot + 0.0025,
+                aimer: 'bottom-border',
+                boxTopPt: tl.descenderYPt - h0 + borderInset,
+                guideY: tl.descenderYPt,
+                targetY: tl.descenderYPt,
+                label: 'Bottom Border',
+              });
+            }
+          }
+
+          if (useTopOfText) {
+            const distBot = Math.abs(unsnappedBottom - borderInset - tl.ascenderYPt);
+            if (distBot <= textThresholdPt) {
+              considerY({
+                distPt: distBot,
+                score: distBot + 0.0025,
+                aimer: 'bottom-border',
+                boxTopPt: tl.ascenderYPt - h0 + borderInset,
+                guideY: tl.ascenderYPt,
+                targetY: tl.ascenderYPt,
+                label: 'Bottom Border',
+              });
+            }
+            const distTop = Math.abs(unsnappedTop + borderInset - tl.ascenderYPt);
+            if (distTop <= textThresholdPt) {
+              considerY({
+                distPt: distTop,
+                score: distTop + 0.0025,
+                aimer: 'top-border',
+                boxTopPt: tl.ascenderYPt - borderInset,
+                guideY: tl.ascenderYPt,
+                targetY: tl.ascenderYPt,
+                label: 'Top Border',
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Horizontal (X) Closest-Aimer Competition
+    const resolvedBestY = bestY as TextStampYCandidate | null;
+    let align: 'left' | 'center' | 'right' = 'center';
+    let zone: SmartStampSnapResult['zone'] = 'default';
+    let smartAlignXAnchor: number | null = null;
+    let smartAlignLabel: string | undefined;
+
+    if (
+      resolvedBestY &&
+      resolvedBestY.aimer === 'writing-line-vector' &&
+      resolvedBestY.vl &&
+      smartAlign &&
+      useBaseline
+    ) {
+      const vl = resolvedBestY.vl;
+      const lineStartPt = vl.startPt;
+      const lineEndPt = vl.endPt;
+      const lineLenPt = Math.max(4, lineEndPt - lineStartPt);
+      const relX = Math.max(0, Math.min(1, (rawXPt - lineStartPt) / lineLenPt));
+
+      if (relX <= 0.25) {
+        align = 'left';
+        const tabXPt = lineStartPt + 18;
+        const centerZoneStartPt = lineStartPt + lineLenPt * 0.25;
+        const tabAllowed =
+          tabXPt <= centerZoneStartPt - 6 &&
+          rawXPt >= tabXPt &&
+          rawXPt <= centerZoneStartPt - 2;
+        if (tabAllowed) {
+          zone = 'tab';
+          smartAlignXAnchor = tabXPt;
+          smartAlignLabel = 'Tab Indent';
+        } else {
+          zone = 'left';
+          smartAlignXAnchor = lineStartPt;
+          smartAlignLabel = 'Left Edge';
+        }
+      } else if (relX < 0.75) {
+        align = 'center';
+        zone = 'center';
+        smartAlignXAnchor = (lineStartPt + lineEndPt) / 2;
+        smartAlignLabel = 'Center';
+      } else {
+        align = 'right';
+        zone = 'right';
+        smartAlignXAnchor = lineEndPt;
+        smartAlignLabel = 'Right Edge';
+      }
+    }
+
+    interface TextStampXCandidate {
+      distPt: number;
+      score: number;
+      aimer: 'left-border' | 'right-border' | 'anchor-x';
+      boxLeftPt: number;
+      guideX: number;
+      targetX: number;
+      label: string;
+    }
+
+    let bestX: TextStampXCandidate | null = null;
+    const considerX = (cand: TextStampXCandidate) => {
+      if (!bestX || cand.score < bestX.score) {
+        bestX = cand;
+      }
+    };
+
+    if (smartAlignXAnchor === null) {
+      const refYMin = resolvedBestY ? resolvedBestY.boxTopPt : unsnappedTop;
+      const refYMax = refYMin + h0;
+      const useTextEdges = useBaseline || useBelowText || useTopOfText;
+
+      if (useLineSnap) {
+        for (const vl of targets.vectorLines) {
+          if (vl.orientation === 'v') {
+            const overlapsV =
+              refYMax >= vl.startPt - lineExtensionReachPt &&
+              refYMin <= vl.endPt + lineExtensionReachPt;
+            const rangePen = overlapsV ? 0 : 1.5;
+            const halfLine = (vl.thicknessPt || 1) / 2;
+
+            if (aimBorders) {
+              const targetLeft = alignMode === 'center' ? vl.posPt : vl.posPt + halfLine;
+              const distLeft = Math.abs(unsnappedLeft + borderInset - targetLeft);
+              if (distLeft <= lineThresholdPt) {
+                considerX({
+                  distPt: distLeft,
+                  score: distLeft + rangePen,
+                  aimer: 'left-border',
+                  boxLeftPt: targetLeft - borderInset,
+                  guideX: targetLeft,
+                  targetX: targetLeft,
+                  label: 'Left Border',
+                });
+              }
+
+              const targetRight = alignMode === 'center' ? vl.posPt : vl.posPt - halfLine;
+              const distRight = Math.abs(unsnappedRight - borderInset - targetRight);
+              if (distRight <= lineThresholdPt) {
+                considerX({
+                  distPt: distRight,
+                  score: distRight + rangePen,
+                  aimer: 'right-border',
+                  boxLeftPt: targetRight - w0 + borderInset,
+                  guideX: targetRight,
+                  targetX: targetRight,
+                  label: 'Right Border',
+                });
+              }
+            }
+
+            if (aimWritingLine) {
+              const distAnchor = Math.abs(rawXPt - vl.posPt);
+              if (distAnchor <= lineThresholdPt) {
+                considerX({
+                  distPt: distAnchor,
+                  score: distAnchor + rangePen + 0.0005,
+                  aimer: 'anchor-x',
+                  boxLeftPt: vl.posPt - cx * w0,
+                  guideX: vl.posPt,
+                  targetX: vl.posPt,
+                  label: 'Aligned Edge',
+                });
+              }
+            }
+          } else if (
+            vl.orientation === 'h' &&
+            refYMax >= vl.posPt - lineExtensionReachPt &&
+            refYMin <= vl.posPt + lineExtensionReachPt
+          ) {
+            for (const endX of [vl.startPt, vl.endPt]) {
+              if (aimBorders) {
+                const distLeft = Math.abs(unsnappedLeft + borderInset - endX);
+                if (distLeft <= lineThresholdPt) {
+                  considerX({
+                    distPt: distLeft,
+                    score: distLeft + 0.35,
+                    aimer: 'left-border',
+                    boxLeftPt: endX - borderInset,
+                    guideX: endX,
+                    targetX: endX,
+                    label: 'Left Border',
+                  });
+                }
+                const distRight = Math.abs(unsnappedRight - borderInset - endX);
+                if (distRight <= lineThresholdPt) {
+                  considerX({
+                    distPt: distRight,
+                    score: distRight + 0.35,
+                    aimer: 'right-border',
+                    boxLeftPt: endX - w0 + borderInset,
+                    guideX: endX,
+                    targetX: endX,
+                    label: 'Right Border',
+                  });
+                }
+              }
+              if (aimWritingLine) {
+                const distAnchor = Math.abs(rawXPt - endX);
+                if (distAnchor <= lineThresholdPt) {
+                  considerX({
+                    distPt: distAnchor,
+                    score: distAnchor + 0.3505,
+                    aimer: 'anchor-x',
+                    boxLeftPt: endX - cx * w0,
+                    guideX: endX,
+                    targetX: endX,
+                    label: 'Aligned Edge',
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (useTextEdges && targets.textChunks && targets.textChunks.length > 0) {
+        for (const chunk of targets.textChunks) {
+          if (refYMax < chunk.topYPt - 80 || refYMin > chunk.bottomYPt + 80) continue;
+          const sameBand = refYMax >= chunk.topYPt - 18 && refYMin <= chunk.bottomYPt + 18;
+          const bandPenalty = sameBand ? 0.1 : 1.1;
+
+          for (const edgeX of [chunk.xMinPt, chunk.xMaxPt]) {
+            if (aimBorders) {
+              const distLeft = Math.abs(unsnappedLeft + borderInset - edgeX);
+              if (distLeft <= textEdgeThresholdPt) {
+                considerX({
+                  distPt: distLeft,
+                  score: distLeft + bandPenalty,
+                  aimer: 'left-border',
+                  boxLeftPt: edgeX - borderInset,
+                  guideX: edgeX,
+                  targetX: edgeX,
+                  label: 'Left Border',
+                });
+              }
+              const distRight = Math.abs(unsnappedRight - borderInset - edgeX);
+              if (distRight <= textEdgeThresholdPt) {
+                considerX({
+                  distPt: distRight,
+                  score: distRight + bandPenalty,
+                  aimer: 'right-border',
+                  boxLeftPt: edgeX - w0 + borderInset,
+                  guideX: edgeX,
+                  targetX: edgeX,
+                  label: 'Right Border',
+                });
+              }
+            }
+            if (aimWritingLine) {
+              const distAnchor = Math.abs(rawXPt - edgeX);
+              if (distAnchor <= textEdgeThresholdPt) {
+                considerX({
+                  distPt: distAnchor,
+                  score: distAnchor + bandPenalty + 0.0005,
+                  aimer: 'anchor-x',
+                  boxLeftPt: edgeX - cx * w0,
+                  guideX: edgeX,
+                  targetX: edgeX,
+                  label: 'Aligned Edge',
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const resolvedBestX = bestX as TextStampXCandidate | null;
+
+    // Optional Auto Shrink / Auto Expand (base size unchanged when both are off)
+    let boxWidthPt = w0;
+    let boxHeightPt = h0;
+    if (autoShrink || autoExpand) {
+      const prelimTop = resolvedBestY ? resolvedBestY.boxTopPt : unsnappedTop;
+      const prelimLeft =
+        smartAlignXAnchor !== null
+          ? align === 'left'
+            ? smartAlignXAnchor
+            : align === 'right'
+            ? smartAlignXAnchor - w0
+            : smartAlignXAnchor - cx * w0
+          : resolvedBestX
+          ? resolvedBestX.boxLeftPt
+          : unsnappedLeft;
+      const kMax = computeSignatureMaxSafeScale({
+        anchorXPt: smartAlignXAnchor ?? prelimLeft + cx * w0,
+        writingLineYPt: prelimTop + wy * h0,
+        align,
+        baseWidthPt: w0,
+        baseHeightPt: h0,
+        writingLineOffsetY: wy,
+        centerOffsetX: cx,
+        pageWidthPt,
+        pageHeightPt,
+        targetLine: resolvedBestY?.vl ?? null,
+        targets,
+      });
+      const fitFactor =
+        autoShrink && autoExpand
+          ? kMax
+          : autoShrink
+          ? Math.min(1.0, kMax)
+          : Math.max(1.0, kMax);
+      const minFitScale = Math.min(1, Math.max(12 / w0, 6 / h0));
+      const maxFitScale = Math.min((pageWidthPt - 4) / w0, (pageHeightPt - 4) / h0);
+      const clampedFit = Math.max(minFitScale, Math.min(maxFitScale, fitFactor));
+      boxWidthPt = w0 * clampedFit;
+      boxHeightPt = h0 * clampedFit;
+    }
+
+    // Resolve final boxTopPt directly from winning Y aimer (never overwrite border aimer)
+    let boxTopPt = rawYPt - wy * boxHeightPt;
+    if (resolvedBestY) {
+      if (resolvedBestY.aimer === 'bottom-border') {
+        boxTopPt = resolvedBestY.targetY - boxHeightPt + borderInset;
+      } else if (resolvedBestY.aimer === 'top-border') {
+        boxTopPt = resolvedBestY.targetY - borderInset;
+      } else {
+        boxTopPt = resolvedBestY.targetY - wy * boxHeightPt;
+      }
+    }
+
+    // Resolve final boxLeftPt directly from winning X aimer (never overwrite border aimer)
+    let boxLeftPt = rawXPt - cx * boxWidthPt;
+    if (smartAlignXAnchor !== null) {
+      if (align === 'left') {
+        boxLeftPt = smartAlignXAnchor;
+      } else if (align === 'right') {
+        boxLeftPt = smartAlignXAnchor - boxWidthPt;
+      } else {
+        boxLeftPt = smartAlignXAnchor - cx * boxWidthPt;
+      }
+    } else if (resolvedBestX) {
+      if (resolvedBestX.aimer === 'left-border') {
+        boxLeftPt = resolvedBestX.targetX - borderInset;
+      } else if (resolvedBestX.aimer === 'right-border') {
+        boxLeftPt = resolvedBestX.targetX - boxWidthPt + borderInset;
+      } else {
+        boxLeftPt = resolvedBestX.targetX - cx * boxWidthPt;
+      }
+    }
+
+    boxLeftPt = Math.max(0, Math.min(pageWidthPt - boxWidthPt, boxLeftPt));
+    boxTopPt = Math.max(0, Math.min(pageHeightPt - boxHeightPt, boxTopPt));
+
+    const writingLineYPt = boxTopPt + wy * boxHeightPt;
+    const anchorXPt =
+      smartAlignXAnchor !== null
+        ? smartAlignXAnchor
+        : resolvedBestX
+        ? resolvedBestX.guideX
+        : boxLeftPt + cx * boxWidthPt;
+
+    const snapped = Boolean(resolvedBestY || resolvedBestX || smartAlignXAnchor !== null);
+    const guides: SnapGuideLine[] = [];
+
+    if (resolvedBestY) {
+      if (resolvedBestY.vl) {
+        guides.push({
+          kind: 'target-line',
+          x1Pt: resolvedBestY.vl.startPt,
+          y1Pt: resolvedBestY.guideY,
+          x2Pt: resolvedBestY.vl.endPt,
+          y2Pt: resolvedBestY.guideY,
+        });
+      } else {
+        guides.push({
+          kind: 'h',
+          x1Pt: 0,
+          y1Pt: resolvedBestY.guideY,
+          x2Pt: pageWidthPt,
+          y2Pt: resolvedBestY.guideY,
+        });
+      }
+    }
+
+    if (smartAlignXAnchor !== null) {
+      guides.push({
+        kind: 'v',
+        x1Pt: smartAlignXAnchor,
+        y1Pt: Math.max(0, boxTopPt - 10),
+        x2Pt: smartAlignXAnchor,
+        y2Pt: Math.min(pageHeightPt, boxTopPt + boxHeightPt + 8),
+      });
+    } else if (resolvedBestX) {
+      guides.push({
+        kind: 'v',
+        x1Pt: resolvedBestX.guideX,
+        y1Pt: 0,
+        x2Pt: resolvedBestX.guideX,
+        y2Pt: pageHeightPt,
+      });
+    }
+
+    const snapLabel =
+      smartAlignLabel ||
+      (resolvedBestY && resolvedBestX
+        ? resolvedBestX.aimer === 'anchor-x'
+          ? resolvedBestY.label
+          : `${resolvedBestY.label} · ${resolvedBestX.label}`
+        : resolvedBestY
+        ? resolvedBestY.label
+        : resolvedBestX?.label);
+
+    if (snapped) {
+      const pointX =
+        smartAlignXAnchor !== null
+          ? smartAlignXAnchor
+          : resolvedBestX
+          ? resolvedBestX.guideX
+          : boxLeftPt + cx * boxWidthPt;
+      const pointY = resolvedBestY ? resolvedBestY.guideY : writingLineYPt;
+      guides.push({
+        kind: 'point',
+        x1Pt: pointX,
+        y1Pt: pointY,
+        x2Pt: pointX,
+        y2Pt: pointY,
+        label: snapLabel,
+      });
+    }
+
+    return {
+      anchorXPt,
+      writingLineYPt,
+      boxLeftPt,
+      boxTopPt,
+      boxWidthPt,
+      boxHeightPt,
+      align,
+      zone,
+      snapLabel,
+      snapped,
+      guides,
+    };
+  }
+
+  // 1. Check horizontal target line capture (Writing Line vs visible Horizontal Line)
+  let targetMatch: {
+    vl: VectorLineSnapTarget;
+    mode: 'writing-line' | 'horizontal-line';
+    targetY: number;
+    visualGuideY: number;
+  } | null = null;
+  if (useBaseline || useHorizontalLines) {
     let bestScore = Infinity;
     for (const vl of targets.vectorLines) {
       if (vl.orientation !== 'h') continue;
-      const { expectedWritingY, visualGuideY } = resolveStampLineTargets(vl);
-      const dy = Math.min(Math.abs(rawYPt - visualGuideY), Math.abs(rawYPt - expectedWritingY));
-      if (dy > lineThresholdPt) continue;
       if (
         rawXPt < vl.startPt - lineExtensionReachPt ||
         rawXPt > vl.endPt + lineExtensionReachPt
@@ -3515,13 +4577,45 @@ export function solveSmartStampSnap(params: {
       }
       const inside = rawXPt >= vl.startPt - 2 && rawXPt <= vl.endPt + 2;
       const distOut = Math.max(0, vl.startPt - rawXPt, rawXPt - vl.endPt);
-      const score = dy + (inside ? 0 : 2 + distOut * 0.25);
-      if (score < bestScore) {
-        bestScore = score;
-        targetLine = vl;
+      const rangePenalty = inside ? 0 : 2 + distOut * 0.25;
+      const { expectedWritingY, visualGuideY, topEdgeY } = resolveStampLineTargets(vl);
+
+      if (useBaseline) {
+        const dy = useHorizontalLines
+          ? Math.abs(rawYPt - expectedWritingY)
+          : Math.min(Math.abs(rawYPt - visualGuideY), Math.abs(rawYPt - expectedWritingY));
+        if (dy <= lineThresholdPt) {
+          const score = dy + rangePenalty;
+          if (score < bestScore) {
+            bestScore = score;
+            targetMatch = {
+              vl,
+              mode: 'writing-line',
+              targetY: expectedWritingY,
+              visualGuideY,
+            };
+          }
+        }
+      }
+      if (useHorizontalLines) {
+        const dy = Math.abs(rawYPt - topEdgeY);
+        if (dy <= lineThresholdPt) {
+          const score = dy + rangePenalty;
+          // Prefer 'writing-line' on exact ties
+          if (score < bestScore - 1e-4) {
+            bestScore = score;
+            targetMatch = {
+              vl,
+              mode: 'horizontal-line',
+              targetY: topEdgeY,
+              visualGuideY: topEdgeY,
+            };
+          }
+        }
       }
     }
   }
+  const targetLine: VectorLineSnapTarget | null = targetMatch ? targetMatch.vl : null;
 
   let anchorXPt = rawXPt;
   let writingLineYPt = rawYPt;
@@ -3532,13 +4626,14 @@ export function solveSmartStampSnap(params: {
   let snapped = false;
   const guides: SnapGuideLine[] = [];
 
-  if (targetLine) {
+  if (targetMatch) {
     snapped = true;
-    const { expectedWritingY, visualGuideY } = resolveStampLineTargets(targetLine);
-    writingLineYPt = expectedWritingY;
+    const vl = targetMatch.vl;
+    const { targetY, visualGuideY } = targetMatch;
+    writingLineYPt = targetY;
     pointGuideYPt = visualGuideY;
-    const lineStartPt = targetLine.startPt;
-    const lineEndPt = targetLine.endPt;
+    const lineStartPt = vl.startPt;
+    const lineEndPt = vl.endPt;
     const lineLenPt = Math.max(4, lineEndPt - lineStartPt);
 
     guides.push({
@@ -3549,7 +4644,7 @@ export function solveSmartStampSnap(params: {
       y2Pt: visualGuideY,
     });
 
-    if (smartAlign) {
+    if (targetMatch.mode === 'writing-line' && smartAlign && useBaseline) {
       const relX = Math.max(0, Math.min(1, (rawXPt - lineStartPt) / lineLenPt));
 
       if (relX <= 0.25) {
@@ -3594,15 +4689,15 @@ export function solveSmartStampSnap(params: {
         useBaseline: false,
         useBelowText: false,
         useTopOfText: false,
-        useLineSnap: true,
-        useUnderscoreLines: true,
+        useLineSnap,
+        useUnderscoreLines: useLineSnap,
         thicknessOffsetPt: 0,
         proximity,
         snapX: true,
         snapY: false,
       });
       anchorXPt = vRes.xPt;
-      snapLabel = 'Writing Line';
+      snapLabel = targetMatch.mode === 'horizontal-line' ? 'Horizontal Line' : 'Writing Line';
       guides.push(...vRes.guides);
     }
   } else {
@@ -3637,8 +4732,8 @@ export function solveSmartStampSnap(params: {
       useBaseline,
       useBelowText,
       useTopOfText,
-      useLineSnap,
-      useUnderscoreLines: useLineSnap,
+      useLineSnap: false,
+      useUnderscoreLines: false,
       thicknessOffsetPt: 0,
       baselineExtraRatio: 0,
     });
@@ -3722,7 +4817,7 @@ export function solveSmartStampSnap(params: {
   );
 
   if (snapped) {
-    if (targetLine && smartAlign) {
+    if (targetMatch && targetMatch.mode === 'writing-line' && smartAlign && useBaseline) {
       guides.push({
         kind: 'v',
         x1Pt: anchorXPt,
@@ -3775,6 +4870,8 @@ export function solveStampMoveSnap(params: {
   useBelowText: boolean;
   useTopOfText: boolean;
   useLineSnap: boolean;
+  useHorizontalLines?: boolean;
+  useCellCenter?: boolean;
   proximity?: SnapProximitySettings;
   snapOffsetSettings?: SnapOffsetSettings;
 }): { xPt: number; yPt: number; guides: SnapGuideLine[] } {
@@ -3793,6 +4890,7 @@ export function solveStampMoveSnap(params: {
     useBelowText,
     useTopOfText,
     useLineSnap,
+    useHorizontalLines = false,
     proximity = DEFAULT_SNAP_PROXIMITY,
     snapOffsetSettings = DEFAULT_SNAP_OFFSET_SETTINGS,
   } = params;
@@ -3809,17 +4907,17 @@ export function solveStampMoveSnap(params: {
   const guides: SnapGuideLine[] = [];
 
   const resolveStampLineTargets = (vl: VectorLineSnapTarget) => {
+    const thickness = vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1);
+    const topEdgeY = vl.posPt - thickness / 2;
     const isUnderscoreLine = vl.origin === 'line-equiv-text' && vl.baselineYPt !== undefined;
     if (isUnderscoreLine) {
       const expectedWritingY =
         vl.baselineYPt! - (SIGNATURE_REF_TEXT_HEIGHT_PT * sigOffsets.underscoreOffsetPct) / 100;
-      return { expectedWritingY, visualGuideY: vl.baselineYPt! };
+      return { expectedWritingY, visualGuideY: vl.baselineYPt!, topEdgeY };
     }
-    const thickness = vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1);
-    const topEdgeY = vl.posPt - thickness / 2;
     const expectedWritingY =
       topEdgeY - (SIGNATURE_REF_TEXT_HEIGHT_PT * sigOffsets.vectorOffsetPct) / 100;
-    return { expectedWritingY, visualGuideY: topEdgeY };
+    return { expectedWritingY, visualGuideY: topEdgeY, topEdgeY };
   };
 
   // Horizontal candidates: Left edge, Calibrated Center, Right edge
@@ -3883,16 +4981,18 @@ export function solveStampMoveSnap(params: {
     });
   }
 
-  // Also check midpoint of any nearby horizontal target line for center alignment
+  // Also check nearby horizontal target line (Writing Line vs visible Horizontal Line)
   const candidateLineY = yPt + wy * hPt;
-  let targetLine: VectorLineSnapTarget | null = null;
-  if (useLineSnap) {
+  let targetMatch: {
+    vl: VectorLineSnapTarget;
+    mode: 'writing-line' | 'horizontal-line';
+    targetY: number;
+    visualGuideY: number;
+  } | null = null;
+  if (useBaseline || useHorizontalLines) {
     let bestScore = Infinity;
     for (const vl of targets.vectorLines) {
       if (vl.orientation !== 'h') continue;
-      const { expectedWritingY } = resolveStampLineTargets(vl);
-      const dy = Math.abs(candidateLineY - expectedWritingY);
-      if (dy > lineThresholdPt) continue;
       if (
         nextX + wPt < vl.startPt - lineExtensionReachPt ||
         nextX > vl.endPt + lineExtensionReachPt
@@ -3901,18 +5001,48 @@ export function solveStampMoveSnap(params: {
       }
       const inside = nextX + wPt >= vl.startPt - 2 && nextX <= vl.endPt + 2;
       const distOut = Math.max(0, vl.startPt - nextX, nextX - vl.endPt);
-      const score = dy + (inside ? 0 : 2 + distOut * 0.25);
-      if (score < bestScore) {
-        bestScore = score;
-        targetLine = vl;
+      const rangePenalty = inside ? 0 : 2 + distOut * 0.25;
+      const { expectedWritingY, visualGuideY, topEdgeY } = resolveStampLineTargets(vl);
+
+      if (useBaseline) {
+        const dy = Math.abs(candidateLineY - expectedWritingY);
+        if (dy <= lineThresholdPt) {
+          const score = dy + rangePenalty;
+          if (score < bestScore) {
+            bestScore = score;
+            targetMatch = {
+              vl,
+              mode: 'writing-line',
+              targetY: expectedWritingY,
+              visualGuideY,
+            };
+          }
+        }
+      }
+      if (useHorizontalLines) {
+        const dy = Math.abs(candidateLineY - topEdgeY);
+        if (dy <= lineThresholdPt) {
+          const score = dy + rangePenalty;
+          // Prefer 'writing-line' on exact ties
+          if (score < bestScore - 1e-4) {
+            bestScore = score;
+            targetMatch = {
+              vl,
+              mode: 'horizontal-line',
+              targetY: topEdgeY,
+              visualGuideY: topEdgeY,
+            };
+          }
+        }
       }
     }
   }
 
   let nextY = yPt;
-  if (targetLine) {
-    const { expectedWritingY, visualGuideY } = resolveStampLineTargets(targetLine);
-    nextY = expectedWritingY - wy * hPt;
+  if (targetMatch) {
+    const targetLine = targetMatch.vl;
+    const { targetY, visualGuideY } = targetMatch;
+    nextY = targetY - wy * hPt;
     guides.push({
       kind: 'target-line',
       x1Pt: targetLine.startPt,
@@ -3921,10 +5051,10 @@ export function solveStampMoveSnap(params: {
       y2Pt: visualGuideY,
     });
     // Also snap to target line start, center, or end if close and no vertical line already matched
-    if (vCandidates.length === 0) {
+    if (vCandidates.length === 0 && (targetMatch.mode === 'writing-line' || useLineSnap)) {
       const lineMid = (targetLine.startPt + targetLine.endPt) / 2;
       const sigCenter = nextX + cx * wPt;
-      if (Math.abs(sigCenter - lineMid) <= lineThresholdPt) {
+      if (targetMatch.mode === 'writing-line' && Math.abs(sigCenter - lineMid) <= lineThresholdPt) {
         nextX = lineMid - cx * wPt;
         guides.push({ kind: 'v', x1Pt: lineMid, y1Pt: 0, x2Pt: lineMid, y2Pt: pageHeightPt });
       } else if (Math.abs(nextX - targetLine.startPt) <= lineThresholdPt) {

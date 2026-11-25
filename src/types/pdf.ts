@@ -130,6 +130,7 @@ export type ToolId =
   | 'callout'
   | 'textbox'
   | 'form-textfield'
+  | 'signature'
   | 'stamp';
 
 export type FitMode = 'custom' | 'fit-width' | 'fit-page';
@@ -328,6 +329,10 @@ export interface PdfAnnotation {
   centerOffsetX?: number;
   snapAnchorAlign?: 'left' | 'center' | 'right';
   typewriterShrinkToFit?: boolean;
+  /** Marks textboxes typed/created in Square mode so wrapped layout persists if Square is toggled off or exported. */
+  squareWrap?: boolean;
+  /** When defined on a quick-tag typewriter box: true = horizontally locked to page center, false = unlocked free drag. */
+  horizontalCenterLocked?: boolean;
   distanceUnit?: DistanceUnit;
   distanceScale?: DistanceScale;
   measureSettings?: MeasureSettings;
@@ -581,6 +586,11 @@ export interface PredefinedStamp {
   defaultHeightPt?: number;
   writingLineOffsetY?: number; // 0..1 from top edge where top of writing line touches
   centerOffsetX?: number; // 0..1 from left edge where horizontal center anchor sits
+  cellCenterOffsetX?: number; // Normalized X inside stamp box that aligns with a grid cell's center (default 0.5)
+  cellCenterOffsetY?: number; // Normalized Y inside stamp box that aligns with a grid cell's center (default 0.5)
+  snapWritingLine?: boolean;
+  snapBorders?: boolean;
+  borderSnapAlign?: 'center' | 'outer-edge';
   autoShrink?: boolean;
   autoExpand?: boolean;
   updateSizeOnPdfResize?: boolean;
@@ -605,6 +615,8 @@ export interface ToolSnapSettings {
   snapBelowText: boolean; // Below Text (lowest text extent including descenders)
   snapTopOfText: boolean; // Top of Text (upper text ascender/cap extent)
   lineSnapEnabled: boolean; // Line Snap (vector lines & text-grid lines)
+  snapHorizontalLines?: boolean; // Horizontal line visible top-edge snapping (Typewriter / Signature / Stamp)
+  snapCellCenter?: boolean; // Grid-cell / box center snapping (Typewriter / Signature / Stamp)
   snapUnderscoreLines?: boolean; // Snap to estimated center of underscore text lines (non-typewriter/non-sig tools)
   angleSnapEnabled: boolean;
   angleStep: AngleSnapStep;
@@ -698,6 +710,7 @@ export interface DebugVectorLineInfo {
   startPt: number;
   endPt: number;
   lengthPt: number;
+  thicknessPt?: number;
   origin: 'vector' | 'text-grid' | 'line-equiv-text' | 'annotation' | 'raster-line';
 }
 
@@ -795,6 +808,21 @@ export interface OcrRunDiagnostics {
   timestamp: number;
 }
 
+export interface ImportedPageGroup {
+  id: string;
+  fileName: string;
+  pageCount: number;
+  startPage: number;
+  endPage: number;
+  /** Ordered 1-indexed document page numbers belonging to this group. */
+  pageNumbers: number[];
+  /** Stable per-page IDs aligned 1:1 with pageNumbers for split/reorder tracking. */
+  pageIds: string[];
+  insertedAt: number;
+  isPinned?: boolean;
+  isBaseDocument?: boolean;
+}
+
 export interface PdfDocumentTab {
   id: string;
   fileName: string;
@@ -807,6 +835,7 @@ export interface PdfDocumentTab {
   ocrPageMeta?: Record<number, OcrPageState>;
   detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
   pageDimensions: Record<number, PageDimension>;
+  importedPageGroups?: ImportedPageGroup[];
   currentPage: number;
   scale: number;
   fitMode: FitMode;
@@ -819,3 +848,19 @@ export interface PdfDocumentTab {
   createdAt: number;
   updatedAt: number;
 }
+
+export interface QuickTagSettings {
+  topMarginPt: number; // Distance from upright page top edge in PDF points (default 36 = 0.5 in)
+  unit: 'in' | 'pt';
+  fontSize: number; // Default 32 pt
+  textColor: string; // Default '#DC2626'
+  background: 'transparent' | 'white'; // Default 'transparent'
+}
+
+export interface GeneralAppSettings {
+  showExportButton: boolean;
+  showTagInput: boolean;
+  saveAsFilenameTemplate: string;
+  exportFilenameTemplate: string;
+}
+

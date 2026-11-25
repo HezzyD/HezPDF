@@ -86,7 +86,7 @@ export const UndoRedoControls: React.FC<UndoRedoControlsProps> = ({
     const widthEst = 244;
     return {
       top: rect.bottom + 4,
-      left: Math.max(8, Math.min(rect.right - widthEst, window.innerWidth - widthEst - 8)),
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - widthEst - 8)),
     };
   };
 

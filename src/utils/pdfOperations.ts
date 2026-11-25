@@ -570,6 +570,55 @@ export async function mergeExternalPdf(
 }
 
 /**
+ * Returns the page count of a PDF byte buffer without modifying its contents.
+ */
+export async function getPdfPageCount(pdfBytes: Uint8Array): Promise<number> {
+  const doc = await loadNormalizedPdfDocument(pdfBytes);
+  return doc.getPageCount();
+}
+
+/**
+ * Merges one or more external PDF buffers sequentially starting at `insertAtPage` (1-indexed;
+ * pass `1` to insert at start, or `targetPageCount + 1` to append at end).
+ */
+export async function mergeExternalPdfsAtPosition(
+  pdfBytes: Uint8Array,
+  externalFilesBytes: Uint8Array[],
+  insertAtPage: number
+): Promise<{
+  bytes: Uint8Array;
+  insertedCounts: number[];
+  totalInserted: number;
+  targetTotalBefore: number;
+}> {
+  const targetDoc = await loadNormalizedPdfDocument(pdfBytes);
+  const targetTotalBefore = targetDoc.getPageCount();
+  let insertIndex = Math.max(0, Math.min(targetTotalBefore, Math.floor(insertAtPage) - 1));
+
+  const insertedCounts: number[] = [];
+  let totalInserted = 0;
+
+  for (const extBytes of externalFilesBytes) {
+    const sourceDoc = await loadNormalizedPdfDocument(extBytes);
+    const indices = sourceDoc.getPageIndices();
+    const copiedPages = await targetDoc.copyPages(sourceDoc, indices);
+    copiedPages.forEach((page) => {
+      targetDoc.insertPage(insertIndex, page);
+      insertIndex += 1;
+    });
+    insertedCounts.push(copiedPages.length);
+    totalInserted += copiedPages.length;
+  }
+
+  return {
+    bytes: await targetDoc.save({ useObjectStreams: false }),
+    insertedCounts,
+    totalInserted,
+    targetTotalBefore,
+  };
+}
+
+/**
  * Deletes specified 1-indexed pages from the document.
  */
 export async function deletePdfPages(pdfBytes: Uint8Array, pageNumbers: number[]): Promise<Uint8Array> {
@@ -607,6 +656,36 @@ export async function extractPdfPages(pdfBytes: Uint8Array, pageNumbers: number[
 
   const outDoc = await PDFDocument.create({ updateMetadata: false });
   const copied = await outDoc.copyPages(sourceDoc, validIndices);
+  copied.forEach((p) => outDoc.addPage(p));
+  return outDoc.save({ useObjectStreams: false });
+}
+
+/**
+ * Reorders pages of a PDF document according to a complete 1-indexed permutation
+ * (`newOrderOldPages[newIdx] = oldPageNumber`).
+ */
+export async function reorderPdfPages(
+  pdfBytes: Uint8Array,
+  newOrderOldPages: number[]
+): Promise<Uint8Array> {
+  const sourceDoc = await loadNormalizedPdfDocument(pdfBytes);
+  const total = sourceDoc.getPageCount();
+  if (newOrderOldPages.length !== total) {
+    throw new Error('Invalid page permutation length.');
+  }
+  const seen = new Set<number>();
+  const zeroIndices: number[] = [];
+  for (const oldPage of newOrderOldPages) {
+    const p = Math.floor(oldPage);
+    if (p < 1 || p > total || seen.has(p)) {
+      throw new Error('Invalid page permutation indices.');
+    }
+    seen.add(p);
+    zeroIndices.push(p - 1);
+  }
+
+  const outDoc = await PDFDocument.create({ updateMetadata: false });
+  const copied = await outDoc.copyPages(sourceDoc, zeroIndices);
   copied.forEach((p) => outDoc.addPage(p));
   return outDoc.save({ useObjectStreams: false });
 }

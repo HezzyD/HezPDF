@@ -1,6 +1,7 @@
 import {
   DistanceScale,
   FitMode,
+  ImportedPageGroup,
   MeasureSettings,
   OcrPageState,
   OcrResultBlock,
@@ -31,6 +32,7 @@ export interface StoredTabState {
   ocrPageMeta?: Record<number, OcrPageState>;
   detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
   pageDimensions: Record<number, PageDimension>;
+  importedPageGroups?: ImportedPageGroup[];
   currentPage: number;
   scale: number;
   fitMode: FitMode;
@@ -99,6 +101,7 @@ export function extractTabStateForStorage(tab: PdfDocumentTab): StoredTabState {
     ocrPageMeta: tab.ocrPageMeta,
     detectedLinesByPage: tab.detectedLinesByPage,
     pageDimensions: tab.pageDimensions,
+    importedPageGroups: tab.importedPageGroups,
     currentPage: tab.currentPage,
     scale: tab.scale,
     fitMode: tab.fitMode,
@@ -250,6 +253,9 @@ export async function loadPersistedWorkspace(): Promise<PersistedWorkspaceSnapsh
                 ? st.detectedLinesByPage
                 : {},
             pageDimensions: st.pageDimensions || {},
+            importedPageGroups: Array.isArray(st.importedPageGroups)
+              ? st.importedPageGroups
+              : undefined,
             currentPage: st.currentPage || 1,
             scale: typeof st.scale === 'number' && st.scale > 0 ? st.scale : 1.15,
             fitMode: st.fitMode || 'fit-width',

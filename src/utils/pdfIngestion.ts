@@ -2,151 +2,102 @@ import {
   PDFArray,
   PDFDict,
   PDFDocument,
-  PDFHexString,
   PDFName,
   PDFNumber,
   PDFRef,
-  PDFString,
 } from 'pdf-lib';
-import { AnnotationStyle, FormFieldConfig, PdfAnnotation, TextAlignment } from '../types/pdf';
-import { rotateAnnotationsForPages } from './pdfOperations';
 import {
-  STANDARD_PDF_FONT_COURIER,
-  STANDARD_PDF_FONT_HELVETICA,
-  STANDARD_PDF_FONT_TIMES,
-} from './styleCapabilities';
-
-function normalizeDeg(deg: number): 0 | 90 | 180 | 270 {
-  const m = (((Math.round(deg / 90) * 90) % 360) + 360) % 360;
-  if (m === 90 || m === 180 || m === 270) return m;
-  return 0;
-}
-
-function clamp01(v: number): number {
-  if (!Number.isFinite(v)) return 0;
-  return Math.max(0, Math.min(1, v));
-}
-
-function toHexByte(n: number): string {
-  const clamped = Math.max(0, Math.min(255, Math.round(n * 255)));
-  return clamped.toString(16).padStart(2, '0');
-}
-
-function rgbArrayToHex(nums: number[]): string | null {
-  if (nums.length === 1) {
-    const g = toHexByte(nums[0]);
-    return `#${g}${g}${g}`.toUpperCase();
-  }
-  if (nums.length === 3) {
-    return `#${toHexByte(nums[0])}${toHexByte(nums[1])}${toHexByte(nums[2])}`.toUpperCase();
-  }
-  if (nums.length === 4) {
-    // CMYK -> RGB approximation
-    const [c, m, y, k] = nums;
-    const r = (1 - c) * (1 - k);
-    const g = (1 - m) * (1 - k);
-    const b = (1 - y) * (1 - k);
-    return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`.toUpperCase();
-  }
-  return null;
-}
-
-function decodePdfText(obj: unknown): string {
-  if (obj instanceof PDFString || obj instanceof PDFHexString) {
-    return obj.decodeText();
-  }
-  if (obj instanceof PDFName) {
-    return obj.decodeText();
-  }
-  return '';
-}
-
-function parseDefaultAppearance(da: string): {
-  fontSize?: number;
-  shrinkToFit?: boolean;
-  textColor?: string;
-  fontFamily?: string;
-  fontWeight?: 'normal' | 'bold';
-  fontStyle?: 'normal' | 'italic';
-} {
-  const result: {
-    fontSize?: number;
-    shrinkToFit?: boolean;
-    textColor?: string;
-    fontFamily?: string;
-    fontWeight?: 'normal' | 'bold';
-    fontStyle?: 'normal' | 'italic';
-  } = {};
-  if (!da) return result;
-
-  const fontMatch = da.match(/\/(\S+)\s+([\d.]+)\s+Tf/);
-  if (fontMatch) {
-    const fontAlias = fontMatch[1].toLowerCase();
-    if (fontAlias.includes('ti') || fontAlias.includes('times') || fontAlias.includes('serif')) {
-      if (!fontAlias.includes('sans')) result.fontFamily = STANDARD_PDF_FONT_TIMES;
-    } else if (fontAlias.includes('co') || fontAlias.includes('cour') || fontAlias.includes('mono')) {
-      result.fontFamily = STANDARD_PDF_FONT_COURIER;
-    } else if (fontAlias.includes('he') || fontAlias.includes('helv')) {
-      result.fontFamily = STANDARD_PDF_FONT_HELVETICA;
-    }
-    if (
-      fontAlias.includes('bold') ||
-      fontAlias.endsWith('bo') ||
-      fontAlias.endsWith('bd') ||
-      fontAlias.endsWith('bi')
-    ) {
-      result.fontWeight = 'bold';
-    }
-    if (
-      fontAlias.includes('italic') ||
-      fontAlias.includes('oblique') ||
-      fontAlias.endsWith('it') ||
-      fontAlias.endsWith('ob') ||
-      fontAlias.endsWith('bi') ||
-      fontAlias.endsWith('bo')
-    ) {
-      if (fontAlias.includes('it') || fontAlias.includes('ob') || fontAlias.endsWith('bi')) {
-        result.fontStyle = 'italic';
-      }
-    }
-
-    const sz = parseFloat(fontMatch[2]);
-    if (Number.isFinite(sz)) {
-      if (sz === 0) {
-        result.shrinkToFit = true;
-      } else if (sz >= 4 && sz <= 144) {
-        result.fontSize = Math.round(sz * 10) / 10;
-      }
-    }
-  }
-
-  const rgbMatch = da.match(/([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+rg/);
-  if (rgbMatch) {
-    const hex = rgbArrayToHex([
-      parseFloat(rgbMatch[1]),
-      parseFloat(rgbMatch[2]),
-      parseFloat(rgbMatch[3]),
-    ]);
-    if (hex) result.textColor = hex;
-  } else {
-    const grayMatch = da.match(/([\d.]+)\s+g\b/);
-    if (grayMatch) {
-      const hex = rgbArrayToHex([parseFloat(grayMatch[1])]);
-      if (hex) result.textColor = hex;
-    }
-  }
-  return result;
-}
+  AnnotationStyle,
+  FormFieldConfig,
+  PdfAnnotation,
+  RichTextRun,
+  TextAlignment,
+} from '../types/pdf';
+import {
+  clamp01,
+  decodePdfNameHex,
+  decodePdfTextNormalized,
+  decodePdfTextRaw,
+  extractFontResourceMap,
+  mapPdfLineEndingToCap,
+  normalizeOrthoDeg,
+  parseAppearanceStream,
+  parseBorderStyle,
+  parseCssStyleDeclarations,
+  parseDefaultAppearance,
+  parsePdfColorArray,
+  parseRichContent,
+} from './pdfAnnotationParser';
+import { rotateAnnotationsForPages } from './pdfOperations';
+import { normalizeRuns } from './richText';
+import { STANDARD_PDF_FONT_HELVETICA } from './styleCapabilities';
+import { fitImportedTypewriterBox } from './typewriterLayout';
 
 function stampColorForLabel(label: string): string {
   const lower = label.toLowerCase();
   if (lower.includes('approv') || lower.includes('accept')) return '#16A34A';
   if (lower.includes('review') || lower.includes('final')) return '#2563EB';
-  if (lower.includes('conf') || lower.includes('secret') || lower.includes('reject') || lower.includes('void')) {
+  if (
+    lower.includes('conf') ||
+    lower.includes('secret') ||
+    lower.includes('reject') ||
+    lower.includes('void')
+  ) {
     return '#DC2626';
   }
   if (lower.includes('draft')) return '#D97706';
   return '#DC2626';
+}
+
+function applyRectDifferences(rectNums: number[], rdNums: number[]): number[] {
+  if (rectNums.length < 4 || rdNums.length < 4) return rectNums;
+  const minX = Math.min(rectNums[0], rectNums[2]);
+  const maxX = Math.max(rectNums[0], rectNums[2]);
+  const minY = Math.min(rectNums[1], rectNums[3]);
+  const maxY = Math.max(rectNums[1], rectNums[3]);
+  const left = Math.max(0, rdNums[0]);
+  const bottom = Math.max(0, rdNums[1]);
+  const right = Math.max(0, rdNums[2]);
+  const top = Math.max(0, rdNums[3]);
+  const innerMinX = minX + left;
+  const innerMinY = minY + bottom;
+  const innerMaxX = maxX - right;
+  const innerMaxY = maxY - top;
+  if (innerMaxX - innerMinX > 2 && innerMaxY - innerMinY > 2) {
+    return [innerMinX, innerMinY, innerMaxX, innerMaxY];
+  }
+  return rectNums;
+}
+
+function normalizeTextForComparison(text: string): string {
+  return text.replace(/\s+/g, '');
+}
+
+function scaleRichRunsFontSize(
+  runs: RichTextRun[],
+  scaleFactor: number
+): RichTextRun[] {
+  if (!Number.isFinite(scaleFactor) || Math.abs(scaleFactor - 1) <= 0.05) {
+    return runs;
+  }
+  return runs.map((run) => {
+    if (!run.style?.fontSize) return run;
+    const scaled = Math.max(
+      4,
+      Math.min(300, Math.round(run.style.fontSize * scaleFactor * 10) / 10)
+    );
+    return {
+      ...run,
+      style: {
+        ...run.style,
+        fontSize: scaled,
+      },
+    };
+  });
+}
+
+function hasAnyRunStyleOverride(runs: RichTextRun[]): boolean {
+  return runs.some((r) => Boolean(r.style && Object.keys(r.style).length > 0));
 }
 
 export interface PdfIngestionResult {
@@ -157,9 +108,10 @@ export interface PdfIngestionResult {
 /**
  * Inspects every page's `/Annots` dictionary in a PDF file and converts standard
  * PDF annotation subtypes (FreeText, Text, Square, Circle, Line/Arrow/Dimension,
- * Highlight, Underline/StrikeOut, Ink, Stamp, Polygon/PolyLine, Widget fields/signatures)
- * into interactive, editable PdfAnnotation objects, stripping ingested entries from the
- * working PDF so they neither duplicate nor stick as static graphics on export.
+ * Highlight, Underline/StrikeOut/Squiggly, Ink, Stamp, Polygon/PolyLine, Widget
+ * fields/signatures) into interactive, editable PdfAnnotation objects, stripping
+ * ingested entries from the working PDF so they neither duplicate nor stick as
+ * static graphics on export.
  */
 export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIngestionResult> {
   try {
@@ -213,25 +165,60 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
     const readNameStr = (val: unknown): string => {
       const resolved = resolve(val);
       if (resolved instanceof PDFName) {
-        return resolved.decodeText().replace(/^\//, '');
+        return decodePdfNameHex(resolved.decodeText());
       }
-      return decodePdfText(resolved);
+      return decodePdfTextNormalized(resolved);
     };
+
+    const readOptionalNumber = (val: unknown): number | undefined => {
+      const resolved = resolve(val);
+      if (resolved instanceof PDFNumber) {
+        const n = resolved.asNumber();
+        return Number.isFinite(n) ? n : undefined;
+      }
+      return undefined;
+    };
+
+    const acroForm = resolve(pdfDoc.catalog.get(PDFName.of('AcroForm')));
+    const acroFormFontMap =
+      acroForm instanceof PDFDict
+        ? extractFontResourceMap(acroForm.get(PDFName.of('DR')), resolve)
+        : new Map<string, string>();
 
     pages.forEach((page, pIdx) => {
       const pageNumber = pIdx + 1;
       const annotsRaw = resolve(page.node.get(PDFName.of('Annots')));
       if (!(annotsRaw instanceof PDFArray) || annotsRaw.size() === 0) return;
 
+      // Intersect CropBox with MediaBox to match PDF.js page.view exactly
       const mediaBox = page.getMediaBox();
       const cropBox = page.getCropBox();
-      const box =
-        cropBox && cropBox.width > 0 && cropBox.height > 0 ? cropBox : mediaBox;
-      const bw = Math.max(1, box.width);
-      const bh = Math.max(1, box.height);
-      const bx = box.x;
-      const by = box.y;
-      const pageRot = normalizeDeg(page.getRotation().angle);
+      let bx = mediaBox.x;
+      let by = mediaBox.y;
+      let bx2 = mediaBox.x + mediaBox.width;
+      let by2 = mediaBox.y + mediaBox.height;
+      if (cropBox && cropBox.width > 0 && cropBox.height > 0) {
+        const ix1 = Math.max(bx, cropBox.x);
+        const iy1 = Math.max(by, cropBox.y);
+        const ix2 = Math.min(bx2, cropBox.x + cropBox.width);
+        const iy2 = Math.min(by2, cropBox.y + cropBox.height);
+        if (ix2 - ix1 > 1 && iy2 - iy1 > 1) {
+          bx = ix1;
+          by = iy1;
+          bx2 = ix2;
+          by2 = iy2;
+        }
+      }
+      const bw = Math.max(1, bx2 - bx);
+      const bh = Math.max(1, by2 - by);
+      const pageRot = normalizeOrthoDeg(page.getRotation().angle);
+      const displayedW = pageRot === 90 || pageRot === 270 ? bh : bw;
+      const displayedH = pageRot === 90 || pageRot === 270 ? bw : bh;
+
+      const pageFontMap = extractFontResourceMap(
+        page.node.get(PDFName.of('Resources')),
+        resolve
+      );
 
       const toPagePt = (pdfX: number, pdfY: number) => ({
         xPt: pdfX - bx,
@@ -313,10 +300,24 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
         }
 
         const subtype = readNameStr(dict.get(PDFName.of('Subtype')));
-        if (!subtype || subtype === 'Link' || subtype === 'Popup' || subtype === 'PrinterMark' || subtype === 'TrapNet') {
+        if (
+          !subtype ||
+          subtype === 'Link' ||
+          subtype === 'Popup' ||
+          subtype === 'PrinterMark' ||
+          subtype === 'TrapNet'
+        ) {
           if (subtype === 'Link') remainingRefs.push(rawEntry);
           continue;
         }
+
+        // Skip Hidden (bit 2) and NoView (bit 6 / value 32) annotations
+        const annotFlags = readOptionalNumber(dict.get(PDFName.of('F'))) ?? 0;
+        if ((annotFlags & 2) !== 0 || (annotFlags & 32) !== 0) {
+          remainingRefs.push(rawEntry);
+          continue;
+        }
+        const isNoRotate = (annotFlags & 16) !== 0;
 
         const ft = readNameStr(getInheritable(dict, 'FT'));
         if (ft === 'Sig') {
@@ -328,7 +329,13 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
         if (rectNums.length >= 4) {
           const rawW = Math.abs(rectNums[2] - rectNums[0]);
           const rawH = Math.abs(rectNums[3] - rectNums[1]);
-          if (rawW < 2 && rawH < 2 && subtype !== 'Line' && subtype !== 'Ink' && subtype !== 'PolyLine') {
+          if (
+            rawW < 2 &&
+            rawH < 2 &&
+            subtype !== 'Line' &&
+            subtype !== 'Ink' &&
+            subtype !== 'PolyLine'
+          ) {
             pageModified = true;
             continue;
           }
@@ -344,38 +351,47 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
           continue;
         }
 
-        const cArr = readNumArray(dict.get(PDFName.of('C')));
-        const icArr = readNumArray(dict.get(PDFName.of('IC')));
-        const caVal = resolve(dict.get(PDFName.of('CA')));
-        const opacity = caVal instanceof PDFNumber ? Math.max(0.15, Math.min(1, caVal.asNumber())) : 1;
+        const rdNums = readNumArray(dict.get(PDFName.of('RD')));
+        const insetRectNums = applyRectDifferences(rectNums, rdNums);
+        const insetRect = toNormRect(insetRectNums) || baseRect;
 
-        let strokeWidth = 2;
-        const bsDict = resolve(dict.get(PDFName.of('BS')));
-        if (bsDict instanceof PDFDict) {
-          const wVal = resolve(bsDict.get(PDFName.of('W')));
-          if (wVal instanceof PDFNumber) strokeWidth = Math.max(0, Math.min(10, wVal.asNumber()));
-        } else {
-          const borderArr = readNumArray(dict.get(PDFName.of('Border')));
-          if (borderArr.length >= 3) strokeWidth = Math.max(0, Math.min(10, borderArr[2]));
-        }
+        const cColor = parsePdfColorArray(dict.get(PDFName.of('C')), resolve);
+        const icColor = parsePdfColorArray(dict.get(PDFName.of('IC')), resolve);
+        const caNum = readOptionalNumber(dict.get(PDFName.of('CA')));
+        const opacity = caNum !== undefined ? Math.max(0.05, Math.min(1, caNum)) : 1;
+
+        const borderInfo = parseBorderStyle(dict, resolve);
 
         const beDict = resolve(dict.get(PDFName.of('BE')));
         const isCloudy =
           beDict instanceof PDFDict && readNameStr(beDict.get(PDFName.of('S'))) === 'C';
 
         const intent = readNameStr(dict.get(PDFName.of('IT')));
-        const contents = decodePdfText(resolve(dict.get(PDFName.of('Contents'))));
-        const daRaw = decodePdfText(getInheritable(dict, 'DA'));
-        const daStyle = parseDefaultAppearance(daRaw);
+        const contents = decodePdfTextNormalized(resolve(dict.get(PDFName.of('Contents'))));
 
-        const parsedStroke = rgbArrayToHex(cArr);
-        const parsedFill = rgbArrayToHex(icArr);
+        // Merge AcroForm, Page, and Annotation DR font maps so /DA and /AP aliases resolve cleanly
+        const annotFontMap = new Map<string, string>(acroFormFontMap);
+        for (const [k, v] of pageFontMap.entries()) annotFontMap.set(k, v);
+        const annotDrFonts = extractFontResourceMap(getInheritable(dict, 'DR'), resolve);
+        for (const [k, v] of annotDrFonts.entries()) annotFontMap.set(k, v);
+
+        const daRaw = decodePdfTextRaw(getInheritable(dict, 'DA'));
+        const daStyle = parseDefaultAppearance(daRaw, annotFontMap);
+        const dsRaw = decodePdfTextRaw(dict.get(PDFName.of('DS')));
+        const dsStyle = parseCssStyleDeclarations(dsRaw);
+        const rcRaw = decodePdfTextRaw(dict.get(PDFName.of('RC')));
+        const rcParsed = rcRaw ? parseRichContent(rcRaw) : null;
+
+        const apInfo = parseAppearanceStream(dict, rectNums, pdfDoc, resolve, annotFontMap);
+
+        const parsedStroke = cColor.hex;
+        const parsedFill = icColor.hex;
 
         const makeStyle = (overrides?: Partial<AnnotationStyle>): AnnotationStyle => ({
           strokeColor: parsedStroke || '#2563EB',
           fillColor: parsedFill || 'transparent',
           opacity,
-          strokeWidth: strokeWidth || 2,
+          strokeWidth: borderInfo.explicitWidth ?? apInfo.strokeWidth ?? 2,
           fontSize: daStyle.fontSize || 12,
           textColor: daStyle.textColor || parsedStroke || '#0F172A',
           ...overrides,
@@ -386,38 +402,275 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
 
         if (subtype === 'FreeText' && baseRect) {
           const clNums = readNumArray(dict.get(PDFName.of('CL')));
+          const qNum = readOptionalNumber(dict.get(PDFName.of('Q')));
+          const qAlign: TextAlignment | undefined =
+            qNum === 1 ? 'center' : qNum === 2 ? 'right' : qNum === 0 ? 'left' : undefined;
+
+          // Resolve fill color: on FreeText, /C is the background fill ([] = transparent)
+          const ftFillColor =
+            cColor.presence === 'color' && cColor.hex
+              ? cColor.hex
+              : cColor.presence === 'empty'
+              ? 'transparent'
+              : apInfo.hasVisibleFill && apInfo.fillColor
+              ? apInfo.fillColor
+              : 'transparent';
+          const hasFtFill = ftFillColor !== 'transparent';
+          const ftFillOpacity = hasFtFill ? apInfo.fillOpacity ?? 1 : 0;
+
+          // Resolve border stroke color & width
+          const hasExplicitZeroBorder = borderInfo.explicitWidth === 0;
+          const inferredBorderColor =
+            (apInfo.hasVisibleStroke && apInfo.strokeColor) || daStyle.strokeColor || null;
+
+          let freeTextKind: 'callout' | 'typewriter' | 'textbox';
           if (intent === 'FreeTextCallout' || clNums.length >= 4) {
+            freeTextKind = 'callout';
+          } else if (intent === 'FreeTextTypewriter') {
+            freeTextKind = 'typewriter';
+          } else if (intent === 'FreeText' || !intent) {
+            const hasBoxChrome =
+              hasFtFill ||
+              (apInfo.hasVisibleStroke && !hasExplicitZeroBorder) ||
+              (borderInfo.explicitWidth !== undefined &&
+                borderInfo.explicitWidth > 0 &&
+                Boolean(inferredBorderColor));
+            freeTextKind = hasBoxChrome ? 'textbox' : 'typewriter';
+          } else {
+            freeTextKind = 'textbox';
+          }
+
+          // Reconcile text content from /RC, /Contents, and /AP /N
+          const rcText = rcParsed?.text ?? '';
+          const rcMatchesContents =
+            Boolean(rcParsed) &&
+            rcText.length > 0 &&
+            (!contents ||
+              normalizeTextForComparison(rcText) === normalizeTextForComparison(contents));
+          let resolvedText = rcMatchesContents
+            ? rcText
+            : contents || (apInfo.extractedTextLines.length > 0 ? apInfo.extractedTextLines.join('\n') : '');
+
+          // Preserve Foxit visual soft-wraps for multi-line typewriter boxes whose /Contents omitted newlines
+          let usedApLineBreaks = false;
+          if (
+            freeTextKind === 'typewriter' &&
+            resolvedText.length > 0 &&
+            !resolvedText.includes('\n') &&
+            apInfo.extractedTextLines.length >= 2
+          ) {
+            const apJoined = apInfo.extractedTextLines.join('\n');
+            if (
+              normalizeTextForComparison(apJoined) === normalizeTextForComparison(resolvedText) &&
+              apInfo.extractedTextLines.every((l) => l.trim().length > 0)
+            ) {
+              resolvedText = apJoined;
+              usedApLineBreaks = true;
+            }
+          }
+
+          // Reconcile font size across /AP /N (actual rendered size), /RC, /DS, and /DA
+          const apFontSize = apInfo.hasTextOps ? apInfo.dominantTextFontSizePt : undefined;
+          const rcFontSize = rcParsed?.dominantStyle.fontSize;
+          const dsFontSize = dsStyle.fontSize;
+          const daFontSize = daStyle.fontSize;
+          const metaFontSize = rcFontSize ?? dsFontSize ?? daFontSize;
+          const bboxScaleDrift = Math.max(
+            Math.abs(apInfo.bboxToRectScaleX - 1),
+            Math.abs(apInfo.bboxToRectScaleY - 1)
+          );
+
+          let resolvedFontSize: number;
+          let runFontScaleFactor = 1;
+          if (apFontSize !== undefined) {
+            if (
+              metaFontSize === undefined ||
+              bboxScaleDrift > 0.05 ||
+              Math.abs(apFontSize - metaFontSize) / Math.max(1, metaFontSize) > 0.08
+            ) {
+              resolvedFontSize = apFontSize;
+              if (metaFontSize !== undefined && metaFontSize > 0) {
+                runFontScaleFactor = apFontSize / metaFontSize;
+              }
+            } else {
+              resolvedFontSize = rcFontSize ?? dsFontSize ?? apFontSize ?? daFontSize ?? 12;
+            }
+          } else {
+            resolvedFontSize = metaFontSize ?? 12;
+          }
+          resolvedFontSize = Math.max(4, Math.min(300, Math.round(resolvedFontSize * 10) / 10));
+
+          const resolvedTextColor =
+            (apInfo.hasTextOps && apInfo.dominantTextColor) ||
+            rcParsed?.dominantStyle.textColor ||
+            dsStyle.textColor ||
+            daStyle.textColor ||
+            '#0F172A';
+
+          const resolvedTextOpacity =
+            apInfo.dominantTextOpacity ??
+            rcParsed?.dominantStyle.textOpacity ??
+            dsStyle.textOpacity;
+
+          const resolvedFontFamily =
+            (apInfo.hasTextOps && apInfo.dominantFontFamily) ||
+            rcParsed?.dominantStyle.fontFamily ||
+            dsStyle.fontFamily ||
+            daStyle.fontFamily ||
+            STANDARD_PDF_FONT_HELVETICA;
+
+          const resolvedFontWeight =
+            (apInfo.hasTextOps && apInfo.dominantFontWeight) ||
+            rcParsed?.dominantStyle.fontWeight ||
+            dsStyle.fontWeight ||
+            daStyle.fontWeight ||
+            'normal';
+
+          const resolvedFontStyle =
+            (apInfo.hasTextOps && apInfo.dominantFontStyle) ||
+            rcParsed?.dominantStyle.fontStyle ||
+            dsStyle.fontStyle ||
+            daStyle.fontStyle ||
+            'normal';
+
+          const resolvedUnderline =
+            rcParsed?.dominantStyle.underline ?? dsStyle.underline;
+          const resolvedStrikethrough =
+            rcParsed?.dominantStyle.strikethrough ?? dsStyle.strikethrough;
+          const resolvedCharScaleX =
+            apInfo.dominantCharScaleX ??
+            rcParsed?.dominantStyle.charScaleX ??
+            dsStyle.charScaleX ??
+            daStyle.charScaleX;
+          const resolvedLetterSpacing =
+            rcParsed?.dominantStyle.letterSpacing ??
+            dsStyle.letterSpacing ??
+            daStyle.letterSpacing;
+          const resolvedWordSpacing =
+            rcParsed?.dominantStyle.wordSpacing ??
+            dsStyle.wordSpacing ??
+            daStyle.wordSpacing;
+          const resolvedLineHeight =
+            rcParsed?.dominantStyle.lineHeight ??
+            dsStyle.lineHeight ??
+            apInfo.estimatedLineHeight;
+          const resolvedTextAlign: TextAlignment =
+            rcParsed?.textAlign || dsStyle.textAlign || qAlign || 'left';
+
+          // Rotation: PDF text baseline CCW angle -> HezPDF pre-page-rotation CW angle
+          const dictRot =
+            readOptionalNumber(dict.get(PDFName.of('Rotate'))) ??
+            readOptionalNumber(dict.get(PDFName.of('Rotation')));
+          const textCcwDeg: 0 | 90 | 180 | 270 =
+            apInfo.dominantTextCcwDeg !== undefined
+              ? apInfo.dominantTextCcwDeg
+              : apInfo.apMatrixCcwDeg !== undefined && apInfo.apMatrixCcwDeg !== 0
+              ? apInfo.apMatrixCcwDeg
+              : dictRot !== undefined
+              ? normalizeOrthoDeg(dictRot)
+              : isNoRotate && pageRot !== 0
+              ? pageRot
+              : 0;
+          const rawCwRotation = normalizeOrthoDeg(-textCcwDeg);
+
+          // Border styling per FreeText kind
+          let resolvedStrokeColor: string;
+          let resolvedStrokeWidth: number;
+          let resolvedBorderOpacity: number;
+          const resolvedLineStyle = borderInfo.lineStyle || apInfo.strokeLineStyle || 'solid';
+
+          if (freeTextKind === 'typewriter') {
+            const showTwBorder =
+              !hasExplicitZeroBorder && apInfo.hasVisibleStroke && Boolean(apInfo.strokeColor);
+            resolvedStrokeColor = showTwBorder ? apInfo.strokeColor! : 'transparent';
+            resolvedStrokeWidth = showTwBorder
+              ? Math.max(0.5, borderInfo.explicitWidth ?? apInfo.strokeWidth ?? 1)
+              : 1;
+            resolvedBorderOpacity = showTwBorder ? apInfo.strokeOpacity ?? 1 : 0;
+          } else {
+            const hasVisibleBorder =
+              !hasExplicitZeroBorder &&
+              (apInfo.hasVisibleStroke ||
+                (borderInfo.explicitWidth !== undefined && borderInfo.explicitWidth > 0) ||
+                Boolean(daStyle.strokeColor) ||
+                (!apInfo.hasAppearance && !hasFtFill));
+            resolvedStrokeColor = hasVisibleBorder
+              ? inferredBorderColor ||
+                (freeTextKind === 'callout' ? resolvedTextColor || '#DC2626' : '#2563EB')
+              : 'transparent';
+            resolvedStrokeWidth = hasVisibleBorder
+              ? Math.max(
+                  0.5,
+                  borderInfo.explicitWidth ?? apInfo.strokeWidth ?? daStyle.lineWidth ?? 1.5
+                )
+              : 1;
+            resolvedBorderOpacity = hasVisibleBorder ? apInfo.strokeOpacity ?? 1 : 0;
+          }
+
+          const ftStyle: AnnotationStyle = {
+            strokeColor: resolvedStrokeColor,
+            fillColor: ftFillColor,
+            opacity,
+            borderOpacity: resolvedBorderOpacity,
+            fillOpacity: ftFillOpacity,
+            strokeWidth: resolvedStrokeWidth,
+            lineStyle: resolvedLineStyle,
+            fontSize: resolvedFontSize,
+            fontFamily: resolvedFontFamily,
+            fontWeight: resolvedFontWeight,
+            fontStyle: resolvedFontStyle,
+            textColor: resolvedTextColor,
+            textAlign: resolvedTextAlign,
+            ...(resolvedTextOpacity !== undefined ? { textOpacity: resolvedTextOpacity } : {}),
+            ...(resolvedUnderline ? { underline: true } : {}),
+            ...(resolvedStrikethrough ? { strikethrough: true } : {}),
+            ...(resolvedCharScaleX !== undefined && resolvedCharScaleX !== 100
+              ? { charScaleX: resolvedCharScaleX }
+              : {}),
+            ...(resolvedLetterSpacing !== undefined ? { letterSpacing: resolvedLetterSpacing } : {}),
+            ...(resolvedWordSpacing !== undefined ? { wordSpacing: resolvedWordSpacing } : {}),
+            ...(resolvedLineHeight !== undefined ? { lineHeight: resolvedLineHeight } : {}),
+          };
+
+          // Attach inline rich runs only when /RC matches final text and contains per-run overrides
+          let resolvedRuns: RichTextRun[] | undefined;
+          if (rcMatchesContents && !usedApLineBreaks && rcParsed && rcParsed.runs.length > 0) {
+            const scaledRuns = scaleRichRunsFontSize(rcParsed.runs, runFontScaleFactor);
+            const normalizedRuns = normalizeRuns(scaledRuns, ftStyle);
+            if (hasAnyRunStyleOverride(normalizedRuns)) {
+              resolvedRuns = normalizedRuns;
+            }
+          }
+
+          const ftRect = insetRect || baseRect;
+
+          if (freeTextKind === 'callout') {
             const ptr = clNums.length >= 2 ? toNormPoint(clNums[0], clNums[1]) : undefined;
             created = {
               id: nextId(),
               type: 'callout',
               pageNumber,
-              ...baseRect,
+              ...ftRect,
+              ...(rawCwRotation !== 0 ? { rotation: rawCwRotation } : {}),
               pointerX: ptr?.x,
               pointerY: ptr?.y,
-              text: contents,
-              style: makeStyle({
-                strokeColor: parsedStroke || '#DC2626',
-                strokeWidth: Math.max(1, strokeWidth || 1.5),
-              }),
+              text: resolvedText,
+              textAlign: resolvedTextAlign,
+              ...(resolvedRuns ? { runs: resolvedRuns } : {}),
+              style: ftStyle,
               createdAt: baseTime + seq,
             };
-          } else if (
-            intent === 'FreeTextTypewriter' ||
-            (strokeWidth === 0 && !parsedFill) ||
-            (!parsedStroke && !parsedFill)
-          ) {
+          } else if (freeTextKind === 'typewriter') {
             created = {
               id: nextId(),
               type: 'typewriter',
               pageNumber,
-              ...baseRect,
-              text: contents,
-              style: makeStyle({
-                strokeColor: daStyle.textColor || parsedStroke || '#0F172A',
-                textColor: daStyle.textColor || parsedStroke || '#0F172A',
-                strokeWidth: 1,
-              }),
+              ...ftRect,
+              ...(rawCwRotation !== 0 ? { rotation: rawCwRotation } : {}),
+              text: resolvedText,
+              textAlign: resolvedTextAlign,
+              ...(resolvedRuns ? { runs: resolvedRuns } : {}),
+              style: ftStyle,
               createdAt: baseTime + seq,
             };
           } else {
@@ -425,12 +678,12 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               id: nextId(),
               type: 'textbox',
               pageNumber,
-              ...baseRect,
-              text: contents,
-              style: makeStyle({
-                strokeColor: parsedStroke || '#2563EB',
-                strokeWidth: Math.max(1, strokeWidth || 1.5),
-              }),
+              ...ftRect,
+              ...(rawCwRotation !== 0 ? { rotation: rawCwRotation } : {}),
+              text: resolvedText,
+              textAlign: resolvedTextAlign,
+              ...(resolvedRuns ? { runs: resolvedRuns } : {}),
+              style: ftStyle,
               createdAt: baseTime + seq,
             };
           }
@@ -446,36 +699,104 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             width: Math.min(0.9, minW),
             height: Math.min(0.9, minH),
             text: contents || 'Sticky Note',
-            style: makeStyle({ strokeColor: parsedStroke || '#D97706', strokeWidth: 1.5 }),
+            style: makeStyle({
+              strokeColor: parsedStroke || '#D97706',
+              fillColor: '#FEF9C3',
+              borderOpacity: 1,
+              fillOpacity: 1,
+              strokeWidth: 1.5,
+            }),
             createdAt: baseTime + seq,
           };
-        } else if (subtype === 'Square' && baseRect) {
-          created = {
-            id: nextId(),
-            type: isCloudy || intent === 'SquareCloud' ? 'cloud' : 'rect',
-            pageNumber,
-            ...baseRect,
-            style: makeStyle({ strokeColor: parsedStroke || '#2563EB' }),
-            createdAt: baseTime + seq,
-          };
-        } else if (subtype === 'Polygon' && baseRect) {
-          created = {
-            id: nextId(),
-            type: isCloudy || intent === 'PolygonCloud' ? 'cloud' : 'rect',
-            pageNumber,
-            ...baseRect,
-            style: makeStyle({ strokeColor: parsedStroke || '#DC2626' }),
-            createdAt: baseTime + seq,
-          };
-        } else if (subtype === 'Circle' && baseRect) {
-          created = {
-            id: nextId(),
-            type: 'oval',
-            pageNumber,
-            ...baseRect,
-            style: makeStyle({ strokeColor: parsedStroke || '#2563EB' }),
-            createdAt: baseTime + seq,
-          };
+        } else if ((subtype === 'Square' || subtype === 'Circle' || subtype === 'Polygon') && baseRect) {
+          const shapeRect =
+            (subtype === 'Square' || subtype === 'Circle') && insetRect ? insetRect : baseRect;
+          const shapeFillColor =
+            icColor.presence === 'color' && icColor.hex
+              ? icColor.hex
+              : icColor.presence === 'empty'
+              ? 'transparent'
+              : apInfo.hasVisibleFill && apInfo.fillColor
+              ? apInfo.fillColor
+              : 'transparent';
+          const hasShapeFill = shapeFillColor !== 'transparent';
+          const hasZeroBorder = borderInfo.explicitWidth === 0;
+          const hasShapeStroke =
+            !hasZeroBorder &&
+            cColor.presence !== 'empty' &&
+            (cColor.presence === 'color' || apInfo.hasVisibleStroke || !hasShapeFill);
+          const shapeStrokeColor = hasShapeStroke
+            ? cColor.hex ||
+              apInfo.strokeColor ||
+              (subtype === 'Polygon' ? '#DC2626' : '#2563EB')
+            : 'transparent';
+          const shapeStrokeWidth = hasShapeStroke
+            ? Math.max(0.5, borderInfo.explicitWidth ?? apInfo.strokeWidth ?? 2)
+            : 1;
+          const shapeBorderOpacity = hasShapeStroke ? apInfo.strokeOpacity ?? 1 : 0;
+          const shapeFillOpacity = hasShapeFill ? apInfo.fillOpacity ?? 1 : 0;
+          const shapeLineStyle = borderInfo.lineStyle || apInfo.strokeLineStyle || 'solid';
+
+          const shapeStyle = makeStyle({
+            strokeColor: shapeStrokeColor,
+            fillColor: shapeFillColor,
+            strokeWidth: shapeStrokeWidth,
+            borderOpacity: shapeBorderOpacity,
+            fillOpacity: shapeFillOpacity,
+            lineStyle: shapeLineStyle,
+          });
+
+          if (subtype === 'Polygon' && !isCloudy && intent !== 'PolygonCloud' && !hasShapeFill) {
+            const verts = readNumArray(dict.get(PDFName.of('Vertices')));
+            if (verts.length >= 6) {
+              const rawPts: Array<{ xPt: number; yPt: number }> = [];
+              for (let k = 0; k + 1 < verts.length; k += 2) {
+                rawPts.push(toPagePt(verts[k], verts[k + 1]));
+              }
+              if (rawPts.length >= 3) {
+                // Close polygon path
+                const closed = [...rawPts, rawPts[0]].map((pt) => {
+                  const cpt = clampPtToPage(pt.xPt, pt.yPt);
+                  return { x: clamp01(cpt.xPt / bw), y: clamp01(cpt.yPt / bh) };
+                });
+                const allX = closed.map((p) => p.x);
+                const allY = closed.map((p) => p.y);
+                const minX = Math.min(...allX);
+                const maxX = Math.max(...allX);
+                const minY = Math.min(...allY);
+                const maxY = Math.max(...allY);
+                created = {
+                  id: nextId(),
+                  type: 'ink',
+                  pageNumber,
+                  x: clamp01(minX),
+                  y: clamp01(minY),
+                  width: Math.min(1 - clamp01(minX), Math.max(0.004, maxX - minX)),
+                  height: Math.min(1 - clamp01(minY), Math.max(0.004, maxY - minY)),
+                  inkPaths: [closed],
+                  style: shapeStyle,
+                  createdAt: baseTime + seq,
+                };
+              }
+            }
+          }
+
+          if (!created) {
+            const shapeType =
+              subtype === 'Circle'
+                ? 'oval'
+                : isCloudy || intent === 'SquareCloud' || intent === 'PolygonCloud'
+                ? 'cloud'
+                : 'rect';
+            created = {
+              id: nextId(),
+              type: shapeType,
+              pageNumber,
+              ...shapeRect,
+              style: shapeStyle,
+              createdAt: baseTime + seq,
+            };
+          }
         } else if (subtype === 'Line') {
           const lNums = readNumArray(dict.get(PDFName.of('L')));
           if (lNums.length < 4 && !baseRect) {
@@ -531,6 +852,10 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             if (leRaw.size() > 0) le0 = readNameStr(leRaw.get(0));
             if (leRaw.size() > 1) le1 = readNameStr(leRaw.get(1));
           }
+          const hasCapFill = icColor.presence === 'color' || apInfo.hasVisibleFill;
+          let startCapInfo = mapPdfLineEndingToCap(le0, hasCapFill);
+          let endCapInfo = mapPdfLineEndingToCap(le1, hasCapFill);
+
           const isArrowEnd = /Arrow/i.test(le1);
           const isArrowStart = /Arrow/i.test(le0);
 
@@ -544,8 +869,19 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             if (isArrowStart && !isArrowEnd) {
               startPt = p2;
               endPt = p1;
+              const tmp = startCapInfo;
+              startCapInfo = endCapInfo;
+              endCapInfo = tmp;
             }
           }
+
+          const lineStrokeColor =
+            cColor.hex || apInfo.strokeColor || (lineType === 'arrow' ? '#DC2626' : '#2563EB');
+          const lineStrokeWidth = Math.max(
+            0.5,
+            borderInfo.explicitWidth ?? apInfo.strokeWidth ?? 2
+          );
+          const lineStyle = borderInfo.lineStyle || apInfo.strokeLineStyle || 'solid';
 
           const minNormX = Math.min(startPt.x, endPt.x);
           const minNormY = Math.min(startPt.y, endPt.y);
@@ -559,7 +895,26 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             y2: endPt.y,
             width: Math.min(1 - minNormX, Math.abs(endPt.x - startPt.x)),
             height: Math.min(1 - minNormY, Math.abs(endPt.y - startPt.y)),
-            style: makeStyle({ strokeColor: parsedStroke || (lineType === 'arrow' ? '#DC2626' : '#2563EB') }),
+            style: makeStyle({
+              strokeColor: lineStrokeColor,
+              fillColor: icColor.hex || 'transparent',
+              strokeWidth: lineStrokeWidth,
+              borderOpacity: apInfo.strokeOpacity ?? 1,
+              fillOpacity: icColor.hex ? 1 : 0,
+              lineStyle,
+              ...(startCapInfo.cap !== 'none'
+                ? {
+                    lineStartCap: startCapInfo.cap,
+                    ...(startCapInfo.align ? { lineStartCapAlign: startCapInfo.align } : {}),
+                  }
+                : {}),
+              ...(endCapInfo.cap !== 'none'
+                ? {
+                    lineEndCap: endCapInfo.cap,
+                    ...(endCapInfo.align ? { lineEndCapAlign: endCapInfo.align } : {}),
+                  }
+                : {}),
+            }),
             createdAt: baseTime + seq,
           };
         } else if (subtype === 'Highlight' && baseRect) {
@@ -578,6 +933,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
           }
 
           const isSingleAreaBox = rects.length === 0 && baseRect.height * bh > 28;
+          const hlColor = cColor.hex || apInfo.fillColor || '#FFED00';
           created = {
             id: nextId(),
             type: isSingleAreaBox ? 'area-highlight' : 'highlight',
@@ -586,9 +942,11 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             rects: isSingleAreaBox ? undefined : rects.length > 0 ? rects : [baseRect],
             text: contents || undefined,
             style: makeStyle({
-              fillColor: parsedStroke || '#FFED00',
-              strokeColor: '#D97706',
-              opacity: Math.min(1, opacity || 0.85),
+              fillColor: hlColor,
+              strokeColor: hlColor,
+              borderOpacity: 0,
+              fillOpacity: apInfo.fillOpacity ?? 1,
+              opacity: Math.min(1, caNum !== undefined ? opacity : 0.85),
             }),
             createdAt: baseTime + seq,
           };
@@ -609,8 +967,13 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             width: baseRect.width,
             height: 0.01,
             style: makeStyle({
-              strokeColor: parsedStroke || (subtype === 'StrikeOut' ? '#DC2626' : '#16A34A'),
-              strokeWidth: 1.5,
+              strokeColor:
+                cColor.hex ||
+                apInfo.strokeColor ||
+                (subtype === 'StrikeOut' ? '#DC2626' : '#16A34A'),
+              strokeWidth: Math.max(0.75, borderInfo.explicitWidth ?? apInfo.strokeWidth ?? 1.5),
+              borderOpacity: apInfo.strokeOpacity ?? 1,
+              lineStyle: subtype === 'Squiggly' ? 'dotted' : borderInfo.lineStyle || 'solid',
             }),
             createdAt: baseTime + seq,
           };
@@ -687,7 +1050,12 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               width: inkWidth,
               height: inkHeight,
               inkPaths: paths,
-              style: makeStyle({ strokeColor: parsedStroke || '#2563EB' }),
+              style: makeStyle({
+                strokeColor: cColor.hex || apInfo.strokeColor || '#2563EB',
+                strokeWidth: Math.max(0.5, borderInfo.explicitWidth ?? apInfo.strokeWidth ?? 2),
+                borderOpacity: apInfo.strokeOpacity ?? 1,
+                lineStyle: borderInfo.lineStyle || apInfo.strokeLineStyle || 'solid',
+              }),
               createdAt: baseTime + seq,
             };
           } else if (baseRect) {
@@ -696,38 +1064,57 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               type: 'rect',
               pageNumber,
               ...baseRect,
-              style: makeStyle({ strokeColor: parsedStroke || '#2563EB' }),
+              style: makeStyle({
+                strokeColor: cColor.hex || apInfo.strokeColor || '#2563EB',
+                borderOpacity: apInfo.strokeOpacity ?? 1,
+              }),
               createdAt: baseTime + seq,
             };
           }
         } else if (subtype === 'Stamp' && baseRect) {
           const stampName = readNameStr(dict.get(PDFName.of('Name')));
-          const subj = decodePdfText(resolve(dict.get(PDFName.of('Subj'))));
-          const label = (contents || subj || stampName || 'APPROVED').replace(/^SB/, '').toUpperCase();
+          const subj = decodePdfTextNormalized(resolve(dict.get(PDFName.of('Subj'))));
+          const label = (contents || subj || stampName || 'APPROVED')
+            .replace(/^SB/, '')
+            .toUpperCase();
+          const stampDictRot =
+            readOptionalNumber(dict.get(PDFName.of('Rotate'))) ??
+            readOptionalNumber(dict.get(PDFName.of('Rotation')));
+          const stampCcw =
+            apInfo.dominantTextCcwDeg ??
+            (apInfo.apMatrixCcwDeg !== undefined && apInfo.apMatrixCcwDeg !== 0
+              ? apInfo.apMatrixCcwDeg
+              : undefined) ??
+            (stampDictRot !== undefined ? normalizeOrthoDeg(stampDictRot) : undefined) ??
+            (isNoRotate && pageRot !== 0 ? pageRot : 0);
+          const stampCwRot = normalizeOrthoDeg(-stampCcw);
           created = {
             id: nextId(),
             type: 'image-stamp',
             pageNumber,
             ...baseRect,
+            ...(stampCwRot !== 0 ? { rotation: stampCwRot } : {}),
             text: label,
-            style: makeStyle({ strokeColor: parsedStroke || stampColorForLabel(label) }),
+            style: makeStyle({
+              strokeColor:
+                cColor.hex ||
+                apInfo.strokeColor ||
+                apInfo.dominantTextColor ||
+                stampColorForLabel(label),
+              borderOpacity: apInfo.strokeOpacity ?? 1,
+            }),
             createdAt: baseTime + seq,
           };
         } else if (subtype === 'Widget' && baseRect) {
-          const ft = readNameStr(getInheritable(dict, 'FT'));
-          const fieldName = decodePdfText(getInheritable(dict, 'T'));
-          const fieldVal = decodePdfText(getInheritable(dict, 'V'));
-          const defaultVal = decodePdfText(getInheritable(dict, 'DV'));
+          const fieldName = decodePdfTextNormalized(getInheritable(dict, 'T'));
+          const fieldVal = decodePdfTextNormalized(getInheritable(dict, 'V'));
+          const defaultVal = decodePdfTextNormalized(getInheritable(dict, 'DV'));
           if (ft === 'Tx') {
-            const ffObj = resolve(getInheritable(dict, 'Ff'));
-            const ffFlags = ffObj instanceof PDFNumber ? ffObj.asNumber() : 0;
-            const maxLenObj = resolve(getInheritable(dict, 'MaxLen'));
+            const ffFlags = readOptionalNumber(getInheritable(dict, 'Ff')) ?? 0;
+            const maxLenNum = readOptionalNumber(getInheritable(dict, 'MaxLen'));
             const maxLength =
-              maxLenObj instanceof PDFNumber && maxLenObj.asNumber() > 0
-                ? Math.round(maxLenObj.asNumber())
-                : undefined;
-            const qObj = resolve(getInheritable(dict, 'Q'));
-            const qVal = qObj instanceof PDFNumber ? qObj.asNumber() : 0;
+              maxLenNum !== undefined && maxLenNum > 0 ? Math.round(maxLenNum) : undefined;
+            const qVal = readOptionalNumber(getInheritable(dict, 'Q')) ?? 0;
             const textAlign: TextAlignment =
               qVal === 1 ? 'center' : qVal === 2 ? 'right' : 'left';
 
@@ -735,20 +1122,24 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             let mkBorderHex: string | null = null;
             let mkBgHex: string | null = null;
             let hasExplicitEmptyBorder = false;
+            let mkRotCcw: number | undefined;
             if (mkDict instanceof PDFDict) {
-              const bcRaw = resolve(mkDict.get(PDFName.of('BC')));
-              if (bcRaw instanceof PDFArray) {
-                if (bcRaw.size() === 0) hasExplicitEmptyBorder = true;
-                else mkBorderHex = rgbArrayToHex(readNumArray(bcRaw));
-              }
-              const bgRaw = resolve(mkDict.get(PDFName.of('BG')));
-              if (bgRaw instanceof PDFArray && bgRaw.size() > 0) {
-                mkBgHex = rgbArrayToHex(readNumArray(bgRaw));
-              }
+              const bcParsed = parsePdfColorArray(mkDict.get(PDFName.of('BC')), resolve);
+              if (bcParsed.presence === 'empty') hasExplicitEmptyBorder = true;
+              else if (bcParsed.presence === 'color') mkBorderHex = bcParsed.hex;
+
+              const bgParsed = parsePdfColorArray(mkDict.get(PDFName.of('BG')), resolve);
+              if (bgParsed.presence === 'color') mkBgHex = bgParsed.hex;
+
+              mkRotCcw = readOptionalNumber(mkDict.get(PDFName.of('R')));
             }
 
-            const bsStyle =
-              bsDict instanceof PDFDict ? readNameStr(bsDict.get(PDFName.of('S'))) : '';
+            const widgetCcw =
+              mkRotCcw !== undefined
+                ? normalizeOrthoDeg(mkRotCcw)
+                : apInfo.dominantTextCcwDeg ?? (isNoRotate && pageRot !== 0 ? pageRot : 0);
+            const widgetCwRot = normalizeOrthoDeg(-widgetCcw);
+
             const multiline = Boolean(ffFlags & (1 << 12));
             const formField: FormFieldConfig = {
               shrinkToFit: daStyle.shrinkToFit === true,
@@ -768,8 +1159,8 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               ? 'transparent'
               : mkBorderHex || parsedStroke || '#60A5FA';
             const resolvedStrokeWidth =
-              bsDict instanceof PDFDict && resolve(bsDict.get(PDFName.of('W'))) instanceof PDFNumber
-                ? strokeWidth
+              borderInfo.explicitWidth !== undefined
+                ? borderInfo.explicitWidth
                 : hasExplicitEmptyBorder
                 ? 0
                 : 1.5;
@@ -779,6 +1170,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               type: 'form-textfield',
               pageNumber,
               ...baseRect,
+              ...(widgetCwRot !== 0 ? { rotation: widgetCwRot } : {}),
               fieldName: fieldName || `Field_${seq}`,
               text: fieldVal || defaultVal || '',
               textAlign,
@@ -786,15 +1178,17 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               style: makeStyle({
                 strokeColor: resolvedStrokeColor,
                 fillColor: mkBgHex || parsedFill || '#EFF6FF',
-                borderOpacity: resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
+                borderOpacity:
+                  resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
                 fillOpacity: mkBgHex || parsedFill ? 1 : 0.88,
                 strokeWidth: resolvedStrokeWidth,
-                lineStyle: bsStyle === 'D' ? 'dashed' : 'solid',
-                fontSize: daStyle.fontSize || 11,
-                fontFamily: daStyle.fontFamily || STANDARD_PDF_FONT_HELVETICA,
-                fontWeight: daStyle.fontWeight || 'normal',
-                fontStyle: daStyle.fontStyle || 'normal',
-                textColor: daStyle.textColor || '#0F172A',
+                lineStyle: borderInfo.lineStyle || 'solid',
+                fontSize: daStyle.fontSize || apInfo.dominantTextFontSizePt || 11,
+                fontFamily:
+                  daStyle.fontFamily || apInfo.dominantFontFamily || STANDARD_PDF_FONT_HELVETICA,
+                fontWeight: daStyle.fontWeight || apInfo.dominantFontWeight || 'normal',
+                fontStyle: daStyle.fontStyle || apInfo.dominantFontStyle || 'normal',
+                textColor: daStyle.textColor || apInfo.dominantTextColor || '#0F172A',
                 textAlign,
                 verticalAlign: multiline ? 'top' : 'middle',
               }),
@@ -811,7 +1205,12 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
                 type: 'checkmark',
                 pageNumber,
                 ...baseRect,
-                style: makeStyle({ strokeColor: '#000000', textColor: '#000000', strokeWidth: 2.5 }),
+                style: makeStyle({
+                  strokeColor: '#000000',
+                  textColor: '#000000',
+                  strokeWidth: 2.5,
+                  borderOpacity: 1,
+                }),
                 createdAt: baseTime + seq,
               };
             }
@@ -824,7 +1223,11 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
         if (created) {
           // Final bounds check & clamp against actual CropBox/MediaBox dimensions before page rotation
           let keepCreated = true;
-          if (created.type === 'line' || created.type === 'arrow' || created.type === 'distance') {
+          if (
+            created.type === 'line' ||
+            created.type === 'arrow' ||
+            created.type === 'distance'
+          ) {
             const sx = clamp01(created.x);
             const sy = clamp01(created.y);
             const ex = clamp01(created.x2 ?? created.x + created.width);
@@ -857,21 +1260,39 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               keepCreated = false;
             } else {
               const clampedSubRects = created.rects
-                ?.map((r) => clampPtBoxToNorm(r.x * bw, r.y * bh, r.width * bw, r.height * bh))
-                .filter((r): r is { x: number; y: number; width: number; height: number } => r !== null);
+                ?.map((r) =>
+                  clampPtBoxToNorm(r.x * bw, r.y * bh, r.width * bw, r.height * bh)
+                )
+                .filter(
+                  (r): r is { x: number; y: number; width: number; height: number } =>
+                    r !== null
+                );
               created = {
                 ...created,
                 ...clampedMain,
-                ...(created.rects ? { rects: clampedSubRects?.length ? clampedSubRects : [clampedMain] } : {}),
-                ...(created.pointerX !== undefined ? { pointerX: clamp01(created.pointerX) } : {}),
-                ...(created.pointerY !== undefined ? { pointerY: clamp01(created.pointerY) } : {}),
+                ...(created.rects
+                  ? { rects: clampedSubRects?.length ? clampedSubRects : [clampedMain] }
+                  : {}),
+                ...(created.pointerX !== undefined
+                  ? { pointerX: clamp01(created.pointerX) }
+                  : {}),
+                ...(created.pointerY !== undefined
+                  ? { pointerY: clamp01(created.pointerY) }
+                  : {}),
               };
             }
           }
 
           if (keepCreated) {
+            const rotatedAnnot =
+              pageRot !== 0
+                ? rotateAnnotationsForPages([created], [pageNumber], pageRot)[0]
+                : created;
+            // Ensure imported typewriter boxes fit their full text + caret buffer in the final displayed frame
             const finalAnnot =
-              pageRot !== 0 ? rotateAnnotationsForPages([created], [pageNumber], pageRot)[0] : created;
+              rotatedAnnot.type === 'typewriter'
+                ? fitImportedTypewriterBox(rotatedAnnot, displayedW, displayedH)
+                : rotatedAnnot;
             ingested.push(finalAnnot);
             pageModified = true;
           } else {
@@ -897,7 +1318,6 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
       return { cleanedBytes: pdfBytes, ingestedAnnotations: [] };
     }
 
-    const acroForm = resolve(pdfDoc.catalog.get(PDFName.of('AcroForm')));
     if (acroForm instanceof PDFDict) {
       acroForm.delete(PDFName.of('SigFlags'));
     }

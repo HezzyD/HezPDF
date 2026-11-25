@@ -1,11 +1,13 @@
 import {
   DistanceScale,
   FormatPreset,
+  GeneralAppSettings,
   LineCapAlign,
   LineCapStyle,
   LineCapLinkSettings,
   MeasureSettings,
   PredefinedStamp,
+  QuickTagSettings,
   SavedTextEntry,
   ToolActivePresetMap,
   ToolCapLinkSettingsMap,
@@ -59,6 +61,9 @@ const KEYS = {
   toolActivePresets: 'hezpdf.toolActivePresets.v1',
   savedTextEntries: 'hezpdf.savedTextEntries.v1',
   savedTextPins: 'hezpdf.savedTextPins.v1',
+  pagesPanel: 'hezpdf.pagesPanel.v1',
+  quickTagSettings: 'hezpdf.quickTagSettings.v1',
+  generalSettings: 'hezpdf.generalSettings.v1',
   stamps: 'hezpdf.stamps.v1',
   defaultsV2Applied: 'hezpdf.defaultsMigration.v2',
   defaultsV3Applied: 'hezpdf.defaultsMigration.v3',
@@ -132,19 +137,23 @@ export function loadToolSnapSettings(): ToolSnapSettingsMap {
   ]);
   allKeys.forEach((k) => {
     const base = INITIAL_TOOL_SNAP_SETTINGS[k] || DEFAULT_TOOL_SNAP;
-    const stored = saved[k];
+    const isLegacySignatureMigration =
+      k === 'signature' && !saved.signature && Boolean(saved.stamp && typeof saved.stamp === 'object');
+    const stored = isLegacySignatureMigration ? saved.stamp : saved[k];
     if (stored && typeof stored === 'object') {
       const next = {
         ...base,
         ...stored,
         snapUnderscoreLines: stored.snapUnderscoreLines ?? base.snapUnderscoreLines ?? true,
+        snapHorizontalLines: stored.snapHorizontalLines ?? base.snapHorizontalLines ?? false,
+        snapCellCenter: stored.snapCellCenter ?? base.snapCellCenter ?? false,
       };
-      // Upgrade legacy stamp defaults created before signature smart alignment & writing-line snap
-      if (k === 'stamp' && stored.smartAlignEnabled === undefined) {
+      // Upgrade legacy stamp defaults migrated into signature before smart alignment & writing-line snap
+      if (isLegacySignatureMigration && stored.smartAlignEnabled === undefined) {
         next.snapBaseline = true;
         next.smartAlignEnabled = true;
       }
-      if ((k === 'typewriter' || k === 'stamp') && !next.snapBaseline) {
+      if ((k === 'typewriter' || k === 'signature' || k === 'stamp') && !next.snapBaseline) {
         next.smartAlignEnabled = false;
       }
       merged[k] = next;
@@ -408,7 +417,7 @@ export function sanitizeToolSnapPatch(
 ): ToolSnapSettings {
   const base = current || INITIAL_TOOL_SNAP_SETTINGS[tool] || DEFAULT_TOOL_SNAP;
   const next = { ...base, ...patch };
-  if (tool === 'typewriter' || tool === 'stamp') {
+  if (tool === 'typewriter' || tool === 'signature' || tool === 'stamp') {
     if (!next.snapBaseline) {
       next.smartAlignEnabled = false;
     }
@@ -692,23 +701,51 @@ export function saveSavedTextPins(pins: SavedTextPinSettings): void {
 export function loadStamps(defaults: PredefinedStamp[]): PredefinedStamp[] {
   const saved = safeReadJson<PredefinedStamp[]>(KEYS.stamps);
   if (!Array.isArray(saved) || saved.length === 0) {
-    return defaults.map((s) => ({
-      ...s,
-      visible: s.visible !== false,
-      borderOpacity: s.borderOpacity ?? 1,
-      fillOpacity: s.fillOpacity ?? 1,
-      textOpacity: s.textOpacity ?? 1,
-      defaultWidthPt:
-        s.defaultWidthPt ?? (s.kind === 'signature-image' ? 150 : s.kind === 'symbol-stamp' ? 48 : 120),
-      defaultHeightPt:
-        s.defaultHeightPt ?? (s.kind === 'signature-image' ? 54 : s.kind === 'symbol-stamp' ? 48 : 30),
-      writingLineOffsetY: s.writingLineOffsetY ?? (s.kind === 'signature-image' ? 0.85 : 1.0),
-      centerOffsetX: s.centerOffsetX ?? 0.5,
-      autoShrink: s.autoShrink ?? (s.kind === 'signature-image'),
-      autoExpand: s.autoExpand ?? false,
-      updateSizeOnPdfResize: s.updateSizeOnPdfResize ?? true,
-      dimensionsLinked: s.dimensionsLinked ?? true,
-    }));
+    return defaults.map((s) => {
+      const hasVisibleBorder = Boolean(
+        s.borderColor !== 'transparent' &&
+          (s.borderOpacity ?? 1) > 0 &&
+          (s.borderWidth ?? 2) > 0
+      );
+      return {
+        ...s,
+        visible: s.visible !== false,
+        borderOpacity: s.borderOpacity ?? 1,
+        fillOpacity: s.fillOpacity ?? 1,
+        textOpacity: s.textOpacity ?? 1,
+        defaultWidthPt:
+          s.defaultWidthPt ?? (s.kind === 'signature-image' ? 150 : s.kind === 'symbol-stamp' ? 48 : 120),
+        defaultHeightPt:
+          s.defaultHeightPt ?? (s.kind === 'signature-image' ? 54 : s.kind === 'symbol-stamp' ? 48 : 30),
+        writingLineOffsetY:
+          s.writingLineOffsetY ??
+          (s.kind === 'signature-image' ? 0.85 : s.kind === 'text-stamp' ? 0.68 : 1.0),
+        centerOffsetX: s.centerOffsetX ?? 0.5,
+        ...(s.kind === 'symbol-stamp'
+          ? {
+              cellCenterOffsetX:
+                typeof s.cellCenterOffsetX === 'number' && Number.isFinite(s.cellCenterOffsetX)
+                  ? Math.max(-0.25, Math.min(1.25, s.cellCenterOffsetX))
+                  : 0.5,
+              cellCenterOffsetY:
+                typeof s.cellCenterOffsetY === 'number' && Number.isFinite(s.cellCenterOffsetY)
+                  ? Math.max(-0.25, Math.min(1.25, s.cellCenterOffsetY))
+                  : 0.5,
+            }
+          : {}),
+        ...(s.kind === 'text-stamp'
+          ? {
+              snapWritingLine: typeof s.snapWritingLine === 'boolean' ? s.snapWritingLine : true,
+              snapBorders: typeof s.snapBorders === 'boolean' ? s.snapBorders : hasVisibleBorder,
+              borderSnapAlign: s.borderSnapAlign === 'outer-edge' ? 'outer-edge' : 'center',
+            }
+          : {}),
+        autoShrink: s.autoShrink ?? (s.kind === 'signature-image'),
+        autoExpand: s.autoExpand ?? false,
+        updateSizeOnPdfResize: s.updateSizeOnPdfResize ?? true,
+        dimensionsLinked: s.dimensionsLinked ?? true,
+      };
+    });
   }
   return saved
     .filter((s) => s && typeof s === 'object' && typeof s.id === 'string')
@@ -717,6 +754,11 @@ export function loadStamps(defaults: PredefinedStamp[]): PredefinedStamp[] {
         s.kind === 'signature-image' || s.kind === 'checkmark' || s.kind === 'symbol-stamp'
           ? s.kind
           : 'text-stamp';
+      const hasVisibleBorder = Boolean(
+        s.borderColor !== 'transparent' &&
+          (s.borderOpacity ?? 1) > 0 &&
+          (s.borderWidth ?? 2) > 0
+      );
       return {
         ...s,
         kind,
@@ -746,11 +788,32 @@ export function loadStamps(defaults: PredefinedStamp[]): PredefinedStamp[] {
             ? Math.max(0.05, Math.min(1.25, s.writingLineOffsetY))
             : kind === 'signature-image'
             ? 0.85
+            : kind === 'text-stamp'
+            ? 0.68
             : 1.0,
         centerOffsetX:
           typeof s.centerOffsetX === 'number' && Number.isFinite(s.centerOffsetX)
             ? Math.max(0.05, Math.min(0.95, s.centerOffsetX))
             : 0.5,
+        ...(kind === 'symbol-stamp'
+          ? {
+              cellCenterOffsetX:
+                typeof s.cellCenterOffsetX === 'number' && Number.isFinite(s.cellCenterOffsetX)
+                  ? Math.max(-0.25, Math.min(1.25, s.cellCenterOffsetX))
+                  : 0.5,
+              cellCenterOffsetY:
+                typeof s.cellCenterOffsetY === 'number' && Number.isFinite(s.cellCenterOffsetY)
+                  ? Math.max(-0.25, Math.min(1.25, s.cellCenterOffsetY))
+                  : 0.5,
+            }
+          : {}),
+        ...(kind === 'text-stamp'
+          ? {
+              snapWritingLine: typeof s.snapWritingLine === 'boolean' ? s.snapWritingLine : true,
+              snapBorders: typeof s.snapBorders === 'boolean' ? s.snapBorders : hasVisibleBorder,
+              borderSnapAlign: s.borderSnapAlign === 'outer-edge' ? 'outer-edge' : 'center',
+            }
+          : {}),
         autoShrink: typeof s.autoShrink === 'boolean' ? s.autoShrink : kind === 'signature-image',
         autoExpand: typeof s.autoExpand === 'boolean' ? s.autoExpand : false,
         updateSizeOnPdfResize:
@@ -763,5 +826,159 @@ export function loadStamps(defaults: PredefinedStamp[]): PredefinedStamp[] {
 
 export function saveStamps(stamps: PredefinedStamp[]): void {
   safeWriteJson(KEYS.stamps, stamps);
+}
+
+export interface PagesPanelState {
+  x: number;
+  y: number;
+  isDetached: boolean;
+  isPinned: boolean;
+  isCollapsed: boolean;
+}
+
+export const DEFAULT_PAGES_PANEL_STATE: PagesPanelState = {
+  x: 24,
+  y: 148,
+  isDetached: false,
+  isPinned: false,
+  isCollapsed: false,
+};
+
+export function loadPagesPanelState(): PagesPanelState {
+  const saved = safeReadJson<Partial<PagesPanelState>>(KEYS.pagesPanel);
+  if (!saved || typeof saved !== 'object') {
+    return { ...DEFAULT_PAGES_PANEL_STATE };
+  }
+  const winW = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const winH = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const rawX = typeof saved.x === 'number' && Number.isFinite(saved.x) ? saved.x : DEFAULT_PAGES_PANEL_STATE.x;
+  const rawY = typeof saved.y === 'number' && Number.isFinite(saved.y) ? saved.y : DEFAULT_PAGES_PANEL_STATE.y;
+  return {
+    x: Math.max(8, Math.min(Math.max(8, winW - 316), rawX)),
+    y: Math.max(8, Math.min(Math.max(8, winH - 64), rawY)),
+    isDetached:
+      typeof saved.isDetached === 'boolean'
+        ? saved.isDetached
+        : DEFAULT_PAGES_PANEL_STATE.isDetached,
+    isPinned:
+      typeof saved.isPinned === 'boolean' ? saved.isPinned : DEFAULT_PAGES_PANEL_STATE.isPinned,
+    isCollapsed:
+      typeof saved.isCollapsed === 'boolean'
+        ? saved.isCollapsed
+        : DEFAULT_PAGES_PANEL_STATE.isCollapsed,
+  };
+}
+
+export function savePagesPanelState(state: PagesPanelState): void {
+  safeWriteJson(KEYS.pagesPanel, state);
+}
+
+export const DEFAULT_QUICK_TAG_SETTINGS: QuickTagSettings = {
+  topMarginPt: 36, // 0.5 in
+  unit: 'in',
+  fontSize: 32,
+  textColor: '#DC2626',
+  background: 'transparent',
+};
+
+export function loadQuickTagSettings(): QuickTagSettings {
+  const saved = safeReadJson<Partial<QuickTagSettings>>(KEYS.quickTagSettings);
+  if (!saved || typeof saved !== 'object') {
+    return { ...DEFAULT_QUICK_TAG_SETTINGS };
+  }
+  const topMarginPt =
+    typeof saved.topMarginPt === 'number' && Number.isFinite(saved.topMarginPt)
+      ? Math.max(0, Math.min(720, saved.topMarginPt))
+      : DEFAULT_QUICK_TAG_SETTINGS.topMarginPt;
+  const fontSize =
+    typeof saved.fontSize === 'number' && Number.isFinite(saved.fontSize)
+      ? Math.max(6, Math.min(144, saved.fontSize))
+      : DEFAULT_QUICK_TAG_SETTINGS.fontSize;
+  return {
+    topMarginPt,
+    unit: saved.unit === 'pt' ? 'pt' : 'in',
+    fontSize,
+    textColor:
+      typeof saved.textColor === 'string' && saved.textColor.trim()
+        ? saved.textColor
+        : DEFAULT_QUICK_TAG_SETTINGS.textColor,
+    background: saved.background === 'white' ? 'white' : 'transparent',
+  };
+}
+
+export function saveQuickTagSettings(settings: QuickTagSettings): void {
+  safeWriteJson(KEYS.quickTagSettings, settings);
+}
+
+export const DEFAULT_GENERAL_APP_SETTINGS: GeneralAppSettings = {
+  showExportButton: true,
+  showTagInput: true,
+  saveAsFilenameTemplate: '{name}',
+  exportFilenameTemplate: '{name}_edited',
+};
+
+export function loadGeneralAppSettings(): GeneralAppSettings {
+  const saved = safeReadJson<Partial<GeneralAppSettings>>(KEYS.generalSettings);
+  if (!saved || typeof saved !== 'object') {
+    return { ...DEFAULT_GENERAL_APP_SETTINGS };
+  }
+  return {
+    showExportButton:
+      typeof saved.showExportButton === 'boolean'
+        ? saved.showExportButton
+        : DEFAULT_GENERAL_APP_SETTINGS.showExportButton,
+    showTagInput:
+      typeof saved.showTagInput === 'boolean'
+        ? saved.showTagInput
+        : DEFAULT_GENERAL_APP_SETTINGS.showTagInput,
+    saveAsFilenameTemplate:
+      typeof saved.saveAsFilenameTemplate === 'string'
+        ? saved.saveAsFilenameTemplate
+        : DEFAULT_GENERAL_APP_SETTINGS.saveAsFilenameTemplate,
+    exportFilenameTemplate:
+      typeof saved.exportFilenameTemplate === 'string'
+        ? saved.exportFilenameTemplate
+        : DEFAULT_GENERAL_APP_SETTINGS.exportFilenameTemplate,
+  };
+}
+
+export function saveGeneralAppSettings(settings: GeneralAppSettings): void {
+  safeWriteJson(KEYS.generalSettings, settings);
+}
+
+export function resolveOutputPdfFilename(
+  template: string,
+  originalFileName: string,
+  fallbackTemplate: string = '{name}'
+): string {
+  const base = (originalFileName || '').replace(/(_edited)?\.pdf$/i, '').trim() || 'document';
+  const now = new Date();
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  const localDate = `${yyyy}-${mm}-${dd}`;
+
+  const applyTemplate = (rawTpl: string): string => {
+    const replaced = rawTpl
+      .replace(/\{name\}/gi, base)
+      .replace(/\{date\}/gi, localDate)
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+      .trim()
+      .replace(/^\.+|\.+$/g, '')
+      .trim();
+    const stem = replaced
+      .replace(/\.pdf$/i, '')
+      .trim()
+      .replace(/^\.+|\.+$/g, '')
+      .trim();
+    if (!stem) return '';
+    return `${stem}.pdf`;
+  };
+
+  return (
+    applyTemplate(template || '') ||
+    applyTemplate(fallbackTemplate || '{name}') ||
+    `${base}.pdf`
+  );
 }
 

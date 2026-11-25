@@ -655,6 +655,9 @@ export function computeTypewriterTypingPatch(
     wChanged ? clampedWPt : curWPt,
     hChanged ? clampedHPt : curHPt
   );
+  if (prevAnnot.horizontalCenterLocked) {
+    vp.xPt = Math.max(0, (pw - vp.wPt) / 2);
+  }
 
   const origXPt = prevAnnot.x * pw;
   const origYPt = prevAnnot.y * ph;
@@ -742,13 +745,27 @@ export function computeTypewriterResizePatch(
 
   let candLeft = origLeft;
   let candRight = origRight;
-  if (handle.includes('w')) {
-    const rawLeft = localSnappedX !== null ? localSnappedX : origLeft + dxPt;
-    candLeft = Math.max(0, Math.min(origRight - minBoxW, rawLeft));
-  }
-  if (handle.includes('e')) {
-    const rawRight = localSnappedX !== null ? localSnappedX : origRight + dxPt;
-    candRight = Math.min(localPageW, Math.max(origLeft + minBoxW, rawRight));
+  if (orig.horizontalCenterLocked && rotDeg !== 90 && rotDeg !== 270) {
+    if (handle.includes('w')) {
+      const rawLeft = localSnappedX !== null ? localSnappedX : origLeft + dxPt;
+      const halfW = Math.max(minBoxW / 2, Math.min(localPageW / 2, localPageW / 2 - rawLeft));
+      candLeft = localPageW / 2 - halfW;
+      candRight = localPageW / 2 + halfW;
+    } else if (handle.includes('e')) {
+      const rawRight = localSnappedX !== null ? localSnappedX : origRight + dxPt;
+      const halfW = Math.max(minBoxW / 2, Math.min(localPageW / 2, rawRight - localPageW / 2));
+      candLeft = localPageW / 2 - halfW;
+      candRight = localPageW / 2 + halfW;
+    }
+  } else {
+    if (handle.includes('w')) {
+      const rawLeft = localSnappedX !== null ? localSnappedX : origLeft + dxPt;
+      candLeft = Math.max(0, Math.min(origRight - minBoxW, rawLeft));
+    }
+    if (handle.includes('e')) {
+      const rawRight = localSnappedX !== null ? localSnappedX : origRight + dxPt;
+      candRight = Math.min(localPageW, Math.max(origLeft + minBoxW, rawRight));
+    }
   }
   const candW = Math.max(minBoxW, candRight - candLeft);
 
@@ -795,6 +812,9 @@ export function computeTypewriterResizePatch(
     candW < natural1W - 0.5 || clampedH < natural1H - 0.5 || Boolean(orig.typewriterShrinkToFit);
 
   const vp = localFrameBoxToViewport(frame, candLeft, clampedTop, candW, clampedH);
+  if (orig.horizontalCenterLocked) {
+    vp.xPt = Math.max(0, (pw - vp.wPt) / 2);
+  }
 
   return {
     x: Math.max(0, vp.xPt / pw),
@@ -881,6 +901,9 @@ export function applyTypewriterLayoutAfterStyleChange(
   const clampedHPt = Math.max(6, Math.min(localPageH - nextTopPt, targetHPt));
 
   const vp = localFrameBoxToViewport(frame, nextXPt, nextTopPt, clampedWPt, clampedHPt);
+  if (resetShrinkAnnot.horizontalCenterLocked) {
+    vp.xPt = Math.max(0, (pw - vp.wPt) / 2);
+  }
 
   return {
     ...resetShrinkAnnot,
@@ -903,3 +926,112 @@ export function applyTypewriterTextLayout(
   if (!patch) return nextAnnot;
   return { ...nextAnnot, ...patch };
 }
+
+/**
+ * Ensures an imported or newly entered-for-edit Typewriter box is large enough
+ * in its local rotated frame (0/90/180/270) to hold its full text content,
+ * horizontal padding, border, and editing caret buffer without clipping.
+ * Never shrinks an already generously sized box.
+ */
+export function computeTypewriterFitBoxPatch(
+  annot: PdfAnnotation,
+  pageWidthPt: number,
+  pageHeightPt: number
+): Partial<Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height'>> | null {
+  if (annot.type !== 'typewriter' || annot.typewriterShrinkToFit) return null;
+
+  const frame = viewportBoxToLocalFrame(annot, pageWidthPt, pageHeightPt);
+  const { pw, ph, localPageW, localPageH, lx: curXPt, ly: curYPt, lw: curWPt, lh: curHPt } = frame;
+
+  const borderPt = getTypewriterBorderPt(annot.style);
+  const padXPt = 4;
+  const content = measureTypewriterContentAtScale1Pt(annot);
+  const effFontPt = getMaxTypewriterFontPt(annot);
+  const caretBufferPt = Math.max(4, effFontPt * 0.45);
+  const emptyMinWPt = measurePlaceholderFloorWidthPt(annot);
+
+  const hasText = Boolean((annot.text || '').length);
+  const requiredWPt = hasText
+    ? Math.max(emptyMinWPt, content.contentW + padXPt + borderPt * 2 + caretBufferPt)
+    : emptyMinWPt;
+  const requiredHPt = Math.max(6, content.contentH + borderPt * 2);
+
+  const needsW = curWPt < requiredWPt - 0.25;
+  const needsH = curHPt < requiredHPt - 0.25;
+  if (!needsW && !needsH) return null;
+
+  const align = annot.style.textAlign || annot.textAlign || 'left';
+  let nextXPt = curXPt;
+  let nextWPt = curWPt;
+
+  if (needsW) {
+    const desiredWPt = Math.max(curWPt, requiredWPt);
+    if (align === 'center') {
+      const centerPt = curXPt + curWPt / 2;
+      nextWPt = Math.min(localPageW, desiredWPt);
+      nextXPt = Math.max(0, Math.min(localPageW - nextWPt, centerPt - nextWPt / 2));
+    } else if (align === 'right') {
+      const rightPt = curXPt + curWPt;
+      nextWPt = Math.min(localPageW, desiredWPt);
+      nextXPt = Math.max(0, Math.min(localPageW - nextWPt, rightPt - nextWPt));
+    } else {
+      const availRight = Math.max(curWPt, localPageW - curXPt);
+      if (desiredWPt <= availRight) {
+        nextWPt = desiredWPt;
+      } else {
+        // Keep left anchor whenever possible; only shift left if the box would clip at page edge
+        nextWPt = Math.min(localPageW, desiredWPt);
+        nextXPt = Math.max(0, Math.min(curXPt, localPageW - nextWPt));
+      }
+    }
+  }
+
+  let nextYPt = curYPt;
+  let nextHPt = curHPt;
+  if (needsH) {
+    const desiredHPt = Math.min(localPageH, Math.max(curHPt, requiredHPt));
+    if (curYPt + desiredHPt <= localPageH) {
+      nextHPt = desiredHPt;
+    } else {
+      nextYPt = Math.max(0, localPageH - desiredHPt);
+      nextHPt = Math.min(localPageH - nextYPt, desiredHPt);
+    }
+  }
+
+  const vp = localFrameBoxToViewport(frame, nextXPt, nextYPt, nextWPt, nextHPt);
+  if (annot.horizontalCenterLocked) {
+    vp.xPt = Math.max(0, (pw - vp.wPt) / 2);
+  }
+
+  const origXPt = annot.x * pw;
+  const origYPt = annot.y * ph;
+  const origWPt = annot.width * pw;
+  const origHPt = annot.height * ph;
+
+  const patch: Partial<Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height'>> = {};
+  if (Math.abs(vp.xPt - origXPt) > 0.25) {
+    patch.x = Math.max(0, Math.min(1 - PAGE_CLAMP_EPS, vp.xPt / pw));
+  }
+  if (Math.abs(vp.yPt - origYPt) > 0.25) {
+    patch.y = Math.max(0, Math.min(1 - PAGE_CLAMP_EPS, vp.yPt / ph));
+  }
+  if (Math.abs(vp.wPt - origWPt) > 0.25) {
+    const effX = patch.x ?? annot.x;
+    patch.width = Math.max(0.005, Math.min(1 - effX, vp.wPt / pw));
+  }
+  if (Math.abs(vp.hPt - origHPt) > 0.25) {
+    const effY = patch.y ?? annot.y;
+    patch.height = Math.max(0.005, Math.min(1 - effY, vp.hPt / ph));
+  }
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+
+export function fitImportedTypewriterBox(
+  annot: PdfAnnotation,
+  pageWidthPt: number,
+  pageHeightPt: number
+): PdfAnnotation {
+  const patch = computeTypewriterFitBoxPatch(annot, pageWidthPt, pageHeightPt);
+  return patch ? { ...annot, ...patch } : annot;
+}
+

@@ -39,6 +39,11 @@ import {
   ScanText,
   Loader2,
   Scan,
+  FolderKanban,
+  FileText,
+  ExternalLink,
+  Printer,
+  Settings,
 } from 'lucide-react';
 import {
   AnnotationStyle,
@@ -50,6 +55,8 @@ import {
   ExportDiagnosticReport,
   ExportSanitizationSummary,
   FormFieldConfig,
+  GeneralAppSettings,
+  ImportedPageGroup,
   LineCapListConfig,
   LineCapStyle,
   LineStyle,
@@ -78,6 +85,7 @@ import {
 import { getOcrGeometryEngine } from '../utils/ocrEngine';
 import { getOcrModelConfig, inspectOcrAssetCache } from '../utils/ocrModelConfig';
 import { buildNormalizedOcrTextLayout } from '../utils/ocrTextLayout';
+import { formatPageGroupRanges } from '../utils/pageGroups';
 import { parsePageRange } from '../utils/pdfOperations';
 import {
   DEFAULT_SNAP_OFFSET_SETTINGS,
@@ -88,6 +96,10 @@ import {
   solveSmartStampSnap,
   solveSmartTypewriterSnap,
 } from '../utils/snapEngine';
+import {
+  DEFAULT_GENERAL_APP_SETTINGS,
+  resolveOutputPdfFilename,
+} from '../utils/settingsPersistence';
 import { createDefaultLineCapListConfig, getLineCapListConfigForTool } from '../utils/lineCaps';
 import {
   LINE_CAP_OPTIONS,
@@ -1593,79 +1605,77 @@ export const StraightenInspectionBar: React.FC<{
     <div
       ref={containerRef}
       style={dragStyle}
-      className={`fixed bottom-4 left-5 flex flex-wrap items-center gap-2.5 bg-white border border-slate-300 shadow-xl rounded-lg px-3 py-2 text-xs text-slate-800 max-w-[calc(100vw-2.5rem)] ${
+      className={`fixed bottom-4 left-5 w-80 max-w-[calc(100vw-2.5rem)] bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 text-xs text-slate-800 ${
         isDragging ? 'select-none ring-1 ring-blue-300' : ''
       }`}
     >
       <div
         onPointerDown={handleDragPointerDown}
-        title="Drag inspection bar"
-        aria-label="Drag inspection bar"
-        className="flex items-center justify-center self-stretch pr-1.5 border-r border-slate-200 text-slate-400 hover:text-slate-600 cursor-grab active:cursor-grabbing select-none touch-none shrink-0"
+        title="Drag inspection window"
+        aria-label="Drag inspection window"
+        className="flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none touch-none"
       >
-        <GripVertical className="w-3.5 h-3.5" />
-      </div>
-
-      {totalItems > 1 && onCyclePage && (
-        <div className="flex items-center gap-1 pr-1 border-r border-slate-200 shrink-0">
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() => onCyclePage(-1)}
-            title="Previous straightened page"
-            aria-label="Previous straightened page"
-            className="p-1 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 disabled:opacity-40"
-          >
-            <ChevronLeft className="w-3.5 h-3.5" />
-          </button>
-          <span className="font-mono text-[11px] font-semibold tabular-nums text-slate-700 px-1 whitespace-nowrap">
-            {safeIndex + 1} / {totalItems}
+        <div className="flex items-center gap-1.5 min-w-0">
+          <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          <Scan className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+          <span className="font-semibold text-slate-900 truncate">
+            Page {item.pageNumber} Straightened
           </span>
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() => onCyclePage(1)}
-            title="Next straightened page"
-            aria-label="Next straightened page"
-            className="p-1 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 disabled:opacity-40"
-          >
-            <ChevronRight className="w-3.5 h-3.5" />
-          </button>
         </div>
-      )}
 
-      <div
-        onPointerDown={handleDragPointerDown}
-        title="Drag inspection bar"
-        className="flex items-center gap-2 min-w-0 cursor-grab active:cursor-grabbing select-none touch-none"
-      >
-        <Scan className="w-4 h-4 text-blue-600 shrink-0" />
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 font-semibold text-slate-900">
-            <span>Page {item.pageNumber} Straightened</span>
-            <span className="font-mono text-[11px] tabular-nums text-slate-600">
-              {appliedStr}
-              {item.coarseRotationAppliedDeg !== 0
-                ? ` (+${item.coarseRotationAppliedDeg}° orient)`
-                : ''}
+        {totalItems > 1 && onCyclePage ? (
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onCyclePage(-1)}
+              title="Previous straightened page"
+              aria-label="Previous straightened page"
+              className="p-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 disabled:opacity-40"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <span className="font-mono text-[11px] font-semibold tabular-nums text-slate-700 px-0.5 whitespace-nowrap">
+              {safeIndex + 1}/{totalItems}
             </span>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onCyclePage(1)}
+              title="Next straightened page"
+              aria-label="Next straightened page"
+              className="p-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 disabled:opacity-40"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
           </div>
-          <div className="text-[11px] text-slate-600 leading-tight">
-            {isMild
-              ? 'Minor skew straightened (may not be noticeable)'
-              : `Source: ${
-                  item.source === 'text-geometry'
-                    ? `Text geometry (${item.ocrBlockCountUsed} boxes)`
-                    : `Detected lines (${item.lineCountUsed})`
-                } · conf ${(item.confidence * 100).toFixed(0)}%`}
-            {postDeg !== null ? ` · residual ${postDeg.toFixed(1)}°` : ''}
-          </div>
+        ) : (
+          <span className="font-mono text-[11px] font-semibold tabular-nums text-slate-600 shrink-0">
+            {appliedStr}
+          </span>
+        )}
+      </div>
+
+      <div className="space-y-0.5 text-[11px] text-slate-600 leading-snug">
+        <div className="font-mono tabular-nums text-slate-700 truncate">
+          Skew {appliedStr}
+          {item.coarseRotationAppliedDeg !== 0
+            ? ` · +${item.coarseRotationAppliedDeg}° orient`
+            : ''}
+          {postDeg !== null ? ` · residual ${postDeg.toFixed(1)}°` : ''}
+        </div>
+        <div className="truncate">
+          {isMild
+            ? 'Minor skew straightened (may not be noticeable)'
+            : `Source: ${
+                item.source === 'text-geometry'
+                  ? `Text geometry (${item.ocrBlockCountUsed} boxes)`
+                  : `Detected lines (${item.lineCountUsed})`
+              } · conf ${(item.confidence * 100).toFixed(0)}%`}
         </div>
       </div>
 
-      <div className="h-5 w-px bg-slate-200 hidden sm:block" />
-
-      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+      <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
           disabled={isBusy}
@@ -1727,32 +1737,32 @@ export const StraightenInspectionBar: React.FC<{
         )}
       </div>
 
-      <div className="h-5 w-px bg-slate-200 hidden sm:block" />
-
-      <div className="flex items-center gap-1 shrink-0">
-        <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 mr-0.5 whitespace-nowrap">
-          Run OCR:
+      <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+        <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 whitespace-nowrap">
+          Run OCR
         </span>
-        {(
-          [
-            { id: 'fast' as const, label: 'Fast' },
-            { id: 'accurate' as const, label: 'Accurate' },
-          ]
-        ).map((tier) => (
-          <button
-            key={tier.id}
-            type="button"
-            disabled={isBusy || ocrRunning}
-            onClick={() => onRunOcr(tier.id)}
-            className={`px-2 py-1 rounded text-[11px] font-medium border disabled:opacity-40 whitespace-nowrap ${
-              tier.id === 'accurate'
-                ? 'border-blue-300 bg-blue-50 hover:bg-blue-100 text-blue-800'
-                : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-700'
-            }`}
-          >
-            {tier.label}
-          </button>
-        ))}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {(
+            [
+              { id: 'fast' as const, label: 'Fast' },
+              { id: 'accurate' as const, label: 'Accurate' },
+            ]
+          ).map((tier) => (
+            <button
+              key={tier.id}
+              type="button"
+              disabled={isBusy || ocrRunning}
+              onClick={() => onRunOcr(tier.id)}
+              className={`px-2.5 py-0.5 rounded text-[11px] font-medium border disabled:opacity-40 whitespace-nowrap ${
+                tier.id === 'accurate'
+                  ? 'border-blue-300 bg-blue-50 hover:bg-blue-100 text-blue-800'
+                  : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-700'
+              }`}
+            >
+              {tier.label}
+            </button>
+          ))}
+        </div>
       </div>
     </div>
   );
@@ -1841,7 +1851,13 @@ export const ClipboardModal: React.FC<{
 // =========================================================================
 // 7. GLOBAL SNAPPING PROXIMITY SETTINGS & INTERACTIVE DEBUG INSPECTOR
 // =========================================================================
-type DebugFilterMode = 'all' | 'prose' | 'line-equivalent' | 'vector' | 'raster-line';
+type DebugFilterMode =
+  | 'all'
+  | 'prose'
+  | 'line-equivalent'
+  | 'horz-lines'
+  | 'vert-lines'
+  | 'raster-line';
 
 function formatByteSize(bytes: number | null | undefined): string {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '—';
@@ -1857,8 +1873,9 @@ export const SnapSettingsModal: React.FC<{
   onClose: () => void;
   pdfDoc?: PDFDocumentProxy | null;
   currentPage?: number;
-  activeTab: 'proximity' | 'inspector' | 'ocr';
-  onTabChange: (tab: 'proximity' | 'inspector' | 'ocr') => void;
+  numPages?: number;
+  activeTab: 'proximity' | 'groups' | 'inspector' | 'ocr' | 'general';
+  onTabChange: (tab: 'proximity' | 'groups' | 'inspector' | 'ocr' | 'general') => void;
   activeDebugHighlight: DebugHighlightSelection | null;
   onSelectDebugHighlight: (sel: DebugHighlightSelection | null) => void;
   detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
@@ -1876,6 +1893,16 @@ export const SnapSettingsModal: React.FC<{
   ocrSpaceGapMultiplier?: number;
   onChangeOcrSpaceGapMultiplier?: (next: number) => void;
   onRunPageOcr?: (mode: OcrSpeedMode) => void;
+  importedPageGroups?: ImportedPageGroup[];
+  onJumpToPage?: (page: number) => void;
+  onTogglePinPageGroup?: (groupId: string) => void;
+  onRotatePageGroup?: (groupId: string, deltaDeg: number) => void;
+  onExtractPageGroup?: (groupId: string) => void;
+  onDeletePageGroup?: (groupId: string) => void;
+  generalSettings?: GeneralAppSettings;
+  onChangeGeneralSettings?: (next: GeneralAppSettings) => void;
+  onResetGeneralSettings?: () => void;
+  sampleFileName?: string;
 }> = ({
   proximity,
   onChange,
@@ -1883,6 +1910,7 @@ export const SnapSettingsModal: React.FC<{
   onClose,
   pdfDoc = null,
   currentPage = 1,
+  numPages = 0,
   activeTab,
   onTabChange,
   activeDebugHighlight,
@@ -1902,6 +1930,16 @@ export const SnapSettingsModal: React.FC<{
   ocrSpaceGapMultiplier = 0.75,
   onChangeOcrSpaceGapMultiplier,
   onRunPageOcr,
+  importedPageGroups = [],
+  onJumpToPage,
+  onTogglePinPageGroup,
+  onRotatePageGroup,
+  onExtractPageGroup,
+  onDeletePageGroup,
+  generalSettings = DEFAULT_GENERAL_APP_SETTINGS,
+  onChangeGeneralSettings,
+  onResetGeneralSettings,
+  sampleFileName = 'Document.pdf',
 }) => {
   const [debugFilter, setDebugFilter] = useState<DebugFilterMode>('all');
   const [debugSearch, setDebugSearch] = useState<string>('');
@@ -2101,15 +2139,18 @@ export const SnapSettingsModal: React.FC<{
 
   const debugCounts = useMemo(() => {
     if (!snapshot) {
-      return { prose: 0, lineEquiv: 0, vector: 0, raster: 0, totalText: 0 };
+      return { prose: 0, lineEquiv: 0, horz: 0, vert: 0, raster: 0, totalText: 0 };
     }
     const prose = snapshot.textItems.filter((t) => t.classification === 'prose').length;
     const lineEquiv = snapshot.textItems.filter((t) => t.classification === 'line-equivalent').length;
+    const horz = snapshot.vectorLines.filter((vl) => vl.orientation === 'h').length;
+    const vert = snapshot.vectorLines.filter((vl) => vl.orientation === 'v').length;
     const raster = snapshot.vectorLines.filter((vl) => vl.origin === 'raster-line').length;
     return {
       prose,
       lineEquiv,
-      vector: snapshot.vectorLines.length,
+      horz,
+      vert,
       raster,
       totalText: snapshot.textItems.length,
     };
@@ -2117,7 +2158,13 @@ export const SnapSettingsModal: React.FC<{
 
   const filteredTextItems = useMemo(() => {
     if (!snapshot) return [];
-    if (debugFilter === 'vector' || debugFilter === 'raster-line') return [];
+    if (
+      debugFilter === 'horz-lines' ||
+      debugFilter === 'vert-lines' ||
+      debugFilter === 'raster-line'
+    ) {
+      return [];
+    }
     const q = debugSearch.trim().toLowerCase();
     return snapshot.textItems.filter((t) => {
       if (debugFilter === 'prose' && t.classification !== 'prose') return false;
@@ -2135,8 +2182,28 @@ export const SnapSettingsModal: React.FC<{
   const filteredVectorLines = useMemo(() => {
     if (!snapshot) return [];
     if (debugFilter === 'prose') return [];
+    const q = debugSearch.trim().toLowerCase();
+    if (debugFilter === 'horz-lines' || debugFilter === 'vert-lines') {
+      const targetOrientation = debugFilter === 'horz-lines' ? 'h' : 'v';
+      return snapshot.vectorLines
+        .filter((vl) => {
+          if (vl.orientation !== targetOrientation) return false;
+          if (!q) return true;
+          const thickStr =
+            typeof vl.thicknessPt === 'number' && Number.isFinite(vl.thicknessPt)
+              ? vl.thicknessPt.toFixed(2)
+              : '';
+          return (
+            vl.origin.includes(q) ||
+            vl.orientation.includes(q) ||
+            `${vl.posPt.toFixed(1)} ${vl.startPt.toFixed(1)} ${vl.endPt.toFixed(1)} ${vl.lengthPt.toFixed(1)} ${thickStr}`.includes(
+              q
+            )
+          );
+        })
+        .sort((a, b) => a.posPt - b.posPt || a.startPt - b.startPt);
+    }
     if (debugFilter === 'line-equivalent') {
-      const q = debugSearch.trim().toLowerCase();
       return snapshot.vectorLines.filter(
         (vl) =>
           vl.origin === 'line-equiv-text' &&
@@ -2146,7 +2213,6 @@ export const SnapSettingsModal: React.FC<{
       );
     }
     if (debugFilter === 'raster-line') {
-      const q = debugSearch.trim().toLowerCase();
       return snapshot.vectorLines.filter(
         (vl) =>
           vl.origin === 'raster-line' &&
@@ -2156,7 +2222,6 @@ export const SnapSettingsModal: React.FC<{
             `${vl.posPt.toFixed(1)} ${vl.startPt.toFixed(1)} ${vl.endPt.toFixed(1)}`.includes(q))
       );
     }
-    const q = debugSearch.trim().toLowerCase();
     return snapshot.vectorLines.filter((vl) => {
       if (!q) return true;
       return (
@@ -2484,46 +2549,368 @@ export const SnapSettingsModal: React.FC<{
   const bodyContent = (
     <div className="space-y-3.5">
       {/* Top Mode Switcher */}
-      <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+      <div className="grid grid-cols-5 gap-1 p-1 bg-slate-100 rounded-md">
         <button
           type="button"
           onClick={() => onTabChange('proximity')}
-          className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded transition-colors ${
+          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
             activeTab === 'proximity'
               ? 'bg-white text-slate-900 shadow-xs'
               : 'text-slate-600 hover:text-slate-900'
           }`}
         >
-          <SlidersHorizontal className="w-3.5 h-3.5" />
-          <span>Proximity Settings</span>
+          <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">Snapping</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onTabChange('groups')}
+          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+            activeTab === 'groups'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <FolderKanban className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate tabular-nums">
+            Page Groups ({importedPageGroups.length})
+          </span>
         </button>
         <button
           type="button"
           onClick={() => onTabChange('inspector')}
-          className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded transition-colors ${
+          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
             activeTab === 'inspector'
               ? 'bg-white text-slate-900 shadow-xs'
               : 'text-slate-600 hover:text-slate-900'
           }`}
         >
-          <Bug className="w-3.5 h-3.5" />
-          <span>Debug Inspector (Page {inspectPageNumber})</span>
+          <Bug className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">Inspector (P{inspectPageNumber})</span>
         </button>
         <button
           type="button"
           onClick={() => onTabChange('ocr')}
-          className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded transition-colors ${
+          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
             activeTab === 'ocr'
               ? 'bg-white text-slate-900 shadow-xs'
               : 'text-slate-600 hover:text-slate-900'
           }`}
         >
-          <ScanText className="w-3.5 h-3.5" />
-          <span>OCR (Page {currentPage})</span>
+          <ScanText className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">OCR (P{currentPage})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onTabChange('general')}
+          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+            activeTab === 'general'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <Settings className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">General</span>
         </button>
       </div>
 
-      {activeTab === 'proximity' ? (
+      {activeTab === 'general' ? (
+        <div className="space-y-3.5">
+          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
+            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={generalSettings.showExportButton}
+                onChange={(e) =>
+                  onChangeGeneralSettings?.({
+                    ...generalSettings,
+                    showExportButton: e.target.checked,
+                  })
+                }
+                className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900">
+                  Show Export PDF button in top bar
+                </div>
+                <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                  Hides the right-side Export PDF button when you prefer using Save and Save As in
+                  the top-left bar.
+                </div>
+              </div>
+            </label>
+
+            <div className="border-t border-slate-200/80 pt-3">
+              <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={generalSettings.showTagInput}
+                  onChange={(e) =>
+                    onChangeGeneralSettings?.({
+                      ...generalSettings,
+                      showTagInput: e.target.checked,
+                    })
+                  }
+                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900">
+                    Show Quick Tag input in Home ribbon
+                  </div>
+                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                    Places the Quick Tag box below Signatures and Stamps. Turn off to hide it and
+                    give Signatures and Stamps taller stacked buttons.
+                  </div>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
+            <div className="text-xs font-semibold text-slate-900">Default Output Filenames</div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="hez-general-saveas-template"
+                  className="text-xs font-medium text-slate-700"
+                >
+                  Save As Filename Template
+                </label>
+                <span
+                  title="Resolved filename preview"
+                  className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-mono text-slate-700 truncate max-w-[240px]"
+                >
+                  {resolveOutputPdfFilename(
+                    generalSettings.saveAsFilenameTemplate,
+                    sampleFileName || 'Document.pdf',
+                    '{name}'
+                  )}
+                </span>
+              </div>
+              <input
+                id="hez-general-saveas-template"
+                type="text"
+                value={generalSettings.saveAsFilenameTemplate}
+                onChange={(e) =>
+                  onChangeGeneralSettings?.({
+                    ...generalSettings,
+                    saveAsFilenameTemplate: e.target.value,
+                  })
+                }
+                placeholder="{name}"
+                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="hez-general-export-template"
+                  className="text-xs font-medium text-slate-700"
+                >
+                  Export PDF Filename Template
+                </label>
+                <span
+                  title="Resolved filename preview"
+                  className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-mono text-slate-700 truncate max-w-[240px]"
+                >
+                  {resolveOutputPdfFilename(
+                    generalSettings.exportFilenameTemplate,
+                    sampleFileName || 'Document.pdf',
+                    '{name}_edited'
+                  )}
+                </span>
+              </div>
+              <input
+                id="hez-general-export-template"
+                type="text"
+                value={generalSettings.exportFilenameTemplate}
+                onChange={(e) =>
+                  onChangeGeneralSettings?.({
+                    ...generalSettings,
+                    exportFilenameTemplate: e.target.value,
+                  })
+                }
+                placeholder="{name}_edited"
+                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <p className="text-[11px] text-slate-500 leading-snug">
+              Use <span className="font-mono text-slate-700">{'{name}'}</span> for the original file
+              name and <span className="font-mono text-slate-700">{'{date}'}</span> for today&apos;s
+              date (<span className="font-mono text-slate-700">.pdf</span> is added automatically).
+            </p>
+          </div>
+
+          <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => onResetGeneralSettings?.()}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reset Defaults</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      ) : activeTab === 'groups' ? (
+        <div className="space-y-3">
+          <div className="flex items-start justify-between gap-3 p-2.5 rounded-md bg-slate-50 border border-slate-200 text-xs text-slate-700">
+            <div className="flex items-start gap-2 min-w-0">
+              <FolderKanban className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+              <p className="leading-snug">
+                Every file opened or inserted via Insertion Mode is tracked as a page group so you
+                can inspect page ranges, pin batches against deletion, rotate, extract, or remove
+                them cleanly.
+              </p>
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
+              {numPages} {numPages === 1 ? 'pg' : 'pgs'}
+            </div>
+          </div>
+
+          {importedPageGroups.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-md bg-slate-50/60">
+              Open a PDF document to inspect and manage its imported page groups.
+            </div>
+          ) : (
+            <div className="max-h-72 overflow-y-auto space-y-2 pr-0.5">
+              {importedPageGroups.map((group) => {
+                const rangeLabel = formatPageGroupRanges(group.pageNumbers);
+                const isSplit =
+                  group.pageNumbers.length > 0 &&
+                  group.endPage - group.startPage + 1 !== group.pageNumbers.length;
+                const canDelete =
+                  !group.isPinned && numPages - group.pageCount >= 1 && group.pageCount > 0;
+                const deleteTitle = group.isPinned
+                  ? 'Unpin this group before deleting'
+                  : numPages - group.pageCount < 1
+                  ? 'Cannot delete the only remaining pages in the document'
+                  : `Delete ${group.pageCount} page(s) in "${group.fileName}"`;
+
+                return (
+                  <div
+                    key={group.id}
+                    className={`p-2.5 rounded-md border transition-colors ${
+                      group.isPinned
+                        ? 'border-amber-300 bg-amber-50/40'
+                        : 'border-slate-200 bg-white'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <span
+                            className="text-xs font-semibold text-slate-900 truncate"
+                            title={group.fileName}
+                          >
+                            {group.fileName}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
+                          <span>
+                            {group.isBaseDocument ? 'Base Document' : 'Inserted Batch'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono text-slate-700">
+                            pp. {rangeLabel} ({group.pageCount}{' '}
+                            {group.pageCount === 1 ? 'pg' : 'pgs'})
+                          </span>
+                          {isSplit && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-blue-700 font-medium">Split range</span>
+                            </>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {new Date(group.insertedAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onJumpToPage?.(group.startPage)}
+                          title={`Jump to Page ${group.startPage}`}
+                          className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors tabular-nums"
+                        >
+                          p. {group.startPage}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onTogglePinPageGroup?.(group.id)}
+                          title={group.isPinned ? 'Unpin group' : 'Pin group to protect from deletion'}
+                          className={`p-1.5 rounded border transition-colors ${
+                            group.isPinned
+                              ? 'border-amber-300 bg-amber-100 text-amber-800 hover:bg-amber-200'
+                              : 'border-slate-200 bg-white text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                          }`}
+                        >
+                          {group.isPinned ? (
+                            <PinOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <Pin className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRotatePageGroup?.(group.id, 90)}
+                          title={`Rotate all ${group.pageCount} page(s) 90° clockwise`}
+                          className="p-1.5 rounded border border-slate-200 bg-white text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition-colors"
+                        >
+                          <RotateCw className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onExtractPageGroup?.(group.id)}
+                          title={`Extract group into a new document tab`}
+                          className="p-1.5 rounded border border-slate-200 bg-white text-slate-600 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canDelete}
+                          onClick={() => onDeletePageGroup?.(group.id)}
+                          title={deleteTitle}
+                          className="p-1.5 rounded border border-slate-200 bg-white text-red-600 hover:bg-red-50 disabled:opacity-35 disabled:hover:bg-white transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      ) : activeTab === 'proximity' ? (
         <>
           <div className="flex items-start gap-2.5 p-2.5 rounded-md bg-cyan-50/70 border border-cyan-200/80 text-xs text-cyan-950">
             <SlidersHorizontal className="w-4 h-4 text-cyan-700 shrink-0 mt-0.5" />
@@ -2630,7 +3017,10 @@ export const SnapSettingsModal: React.FC<{
                 Line-Equiv: <strong className="text-amber-700">{debugCounts.lineEquiv}</strong>
               </span>
               <span>
-                Lines: <strong className="text-cyan-700">{debugCounts.vector}</strong>
+                Horz: <strong className="text-cyan-700">{debugCounts.horz}</strong>
+              </span>
+              <span>
+                Vert: <strong className="text-cyan-700">{debugCounts.vert}</strong>
               </span>
               <span>
                 Raster: <strong className="text-emerald-700">{debugCounts.raster}</strong>
@@ -2662,13 +3052,14 @@ export const SnapSettingsModal: React.FC<{
 
           {/* Filter & Search Controls */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 p-0.5 text-[11px]">
+            <div className="inline-flex flex-wrap items-center rounded-md border border-slate-200 bg-slate-100 p-0.5 text-[11px]">
               {(
                 [
                   { id: 'all', label: 'All' },
                   { id: 'prose', label: `Prose (${debugCounts.prose})` },
                   { id: 'line-equivalent', label: `Line-Equiv (${debugCounts.lineEquiv})` },
-                  { id: 'vector', label: `Lines (${debugCounts.vector})` },
+                  { id: 'horz-lines', label: `Horz Lines (${debugCounts.horz})` },
+                  { id: 'vert-lines', label: `Vert Lines (${debugCounts.vert})` },
                   { id: 'raster-line', label: `Raster (${debugCounts.raster})` },
                 ] as const
               ).map((tab) => (
@@ -2676,7 +3067,7 @@ export const SnapSettingsModal: React.FC<{
                   key={tab.id}
                   type="button"
                   onClick={() => setDebugFilter(tab.id)}
-                  className={`px-2 py-1 rounded font-medium transition-colors ${
+                  className={`px-2 py-1 rounded font-medium whitespace-nowrap transition-colors ${
                     debugFilter === tab.id
                       ? 'bg-white text-slate-900 shadow-2xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -2808,94 +3199,207 @@ export const SnapSettingsModal: React.FC<{
                     style={{ zIndex: OVERLAY_TIER_Z.LOCAL_STICKY }}
                     className="sticky top-0 px-3 py-1.5 bg-slate-100 border-b border-slate-200 text-[10px] font-semibold uppercase tracking-wide text-slate-600 flex items-center justify-between"
                   >
-                    <span>Extracted Line & Grid Targets ({filteredVectorLines.length})</span>
-                    <span className="font-mono">Snapping Engine Routes</span>
+                    <span>
+                      {debugFilter === 'horz-lines'
+                        ? `Horizontal Lines (${filteredVectorLines.length})`
+                        : debugFilter === 'vert-lines'
+                        ? `Vertical Lines (${filteredVectorLines.length})`
+                        : `Extracted Line & Grid Targets (${filteredVectorLines.length})`}
+                    </span>
+                    <span className="font-mono">
+                      {debugFilter === 'horz-lines'
+                        ? 'Sorted Top → Bottom (pt)'
+                        : debugFilter === 'vert-lines'
+                        ? 'Sorted Left → Right (pt)'
+                        : 'Snapping Engine Routes'}
+                    </span>
                   </div>
-                  <table className="w-full text-left border-collapse text-[11px]">
-                    <thead className="bg-slate-50 text-[10px] text-slate-500 border-b border-slate-200">
-                      <tr>
-                        <th className="py-1.5 px-2 font-medium w-9">#</th>
-                        <th className="py-1.5 px-1.5 font-medium w-12">Axis</th>
-                        <th className="py-1.5 px-1.5 font-medium w-24">Origin</th>
-                        <th className="py-1.5 px-1.5 font-medium">Axis Pos</th>
-                        <th className="py-1.5 px-1.5 font-medium">Span (start → end)</th>
-                        <th className="py-1.5 px-2 font-medium text-right w-18">Length</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {filteredVectorLines.map((vl) => {
-                        const isSelected =
-                          activeDebugHighlight?.kind === 'line' &&
-                          activeDebugHighlight.pageNumber === snapshot?.pageNumber &&
-                          activeDebugHighlight.index === vl.index;
-                        return (
-                          <tr
-                            key={`vl-${vl.index}`}
-                            ref={(el) => {
-                              rowRefs.current[`line-${vl.index}`] = el;
-                            }}
-                            onClick={() => {
-                              if (!snapshot) return;
-                              onSelectDebugHighlight({
-                                pageNumber: snapshot.pageNumber,
-                                kind: 'line',
-                                index: vl.index,
-                                xMinPt: vl.orientation === 'h' ? vl.startPt : vl.posPt,
-                                yMinPt: vl.orientation === 'h' ? vl.posPt : vl.startPt,
-                                xMaxPt: vl.orientation === 'h' ? vl.endPt : vl.posPt,
-                                yMaxPt: vl.orientation === 'h' ? vl.posPt : vl.endPt,
-                                label: `#${vl.index} ${vl.orientation.toUpperCase()} (${vl.origin}) @ ${vl.posPt.toFixed(1)}pt`,
-                                classification: vl.origin,
-                              });
-                            }}
-                            className={`cursor-pointer transition-colors ${
-                              isSelected
-                                ? 'bg-cyan-100/80 ring-1 ring-inset ring-cyan-500'
-                                : 'hover:bg-slate-50/90'
-                            }`}
-                          >
-                            <td className="py-1.5 px-2 font-mono tabular-nums text-slate-400">
-                              {vl.index}
-                            </td>
-                            <td className="py-1.5 px-1.5 font-mono font-semibold text-slate-800 uppercase">
-                              {vl.orientation === 'h' ? 'H' : 'V'}
-                            </td>
-                            <td className="py-1.5 px-1.5">
-                              <span
-                                className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                                  vl.origin === 'line-equiv-text'
-                                    ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                  {debugFilter === 'horz-lines' || debugFilter === 'vert-lines' ? (
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead className="bg-slate-50 text-[10px] text-slate-500 border-b border-slate-200">
+                        <tr>
+                          <th className="py-1.5 px-2 font-medium w-9">#</th>
+                          <th className="py-1.5 px-1.5 font-medium">
+                            {debugFilter === 'horz-lines' ? 'Y-Pos' : 'X-Pos'}
+                          </th>
+                          <th className="py-1.5 px-1.5 font-medium">
+                            {debugFilter === 'horz-lines' ? 'X-Start' : 'Y-Start'}
+                          </th>
+                          <th className="py-1.5 px-1.5 font-medium">
+                            {debugFilter === 'horz-lines' ? 'X-End' : 'Y-End'}
+                          </th>
+                          <th className="py-1.5 px-1.5 font-medium text-right">Length</th>
+                          <th className="py-1.5 px-1.5 font-medium text-right">Thickness</th>
+                          <th className="py-1.5 px-2 font-medium w-24">Origin</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredVectorLines.map((vl) => {
+                          const isSelected =
+                            activeDebugHighlight?.kind === 'line' &&
+                            activeDebugHighlight.pageNumber === snapshot?.pageNumber &&
+                            activeDebugHighlight.index === vl.index;
+                          const thicknessLabel =
+                            typeof vl.thicknessPt === 'number' && Number.isFinite(vl.thicknessPt)
+                              ? `${vl.thicknessPt.toFixed(2)} pt`
+                              : '—';
+                          return (
+                            <tr
+                              key={`vl-${vl.index}`}
+                              ref={(el) => {
+                                rowRefs.current[`line-${vl.index}`] = el;
+                              }}
+                              onClick={() => {
+                                if (!snapshot) return;
+                                onSelectDebugHighlight({
+                                  pageNumber: snapshot.pageNumber,
+                                  kind: 'line',
+                                  index: vl.index,
+                                  xMinPt: vl.orientation === 'h' ? vl.startPt : vl.posPt,
+                                  yMinPt: vl.orientation === 'h' ? vl.posPt : vl.startPt,
+                                  xMaxPt: vl.orientation === 'h' ? vl.endPt : vl.posPt,
+                                  yMaxPt: vl.orientation === 'h' ? vl.posPt : vl.endPt,
+                                  label: `#${vl.index} ${vl.orientation.toUpperCase()} (${vl.origin}) @ ${vl.posPt.toFixed(1)}pt`,
+                                  classification: vl.origin,
+                                });
+                              }}
+                              className={`cursor-pointer transition-colors ${
+                                isSelected
+                                  ? 'bg-cyan-100/80 ring-1 ring-inset ring-cyan-500'
+                                  : 'hover:bg-slate-50/90'
+                              }`}
+                            >
+                              <td className="py-1.5 px-2 font-mono tabular-nums text-slate-400">
+                                {vl.index}
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-800 font-medium whitespace-nowrap">
+                                {vl.posPt.toFixed(1)} pt
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                                {vl.startPt.toFixed(1)} pt
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                                {vl.endPt.toFixed(1)} pt
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-700 text-right whitespace-nowrap">
+                                {vl.lengthPt.toFixed(1)} pt
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600 text-right whitespace-nowrap">
+                                {thicknessLabel}
+                              </td>
+                              <td className="py-1.5 px-2 whitespace-nowrap">
+                                <span
+                                  className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                    vl.origin === 'line-equiv-text'
+                                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                      : vl.origin === 'text-grid'
+                                      ? 'bg-purple-50 text-purple-700 border border-purple-200'
+                                      : vl.origin === 'raster-line'
+                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                      : 'bg-cyan-50 text-cyan-800 border border-cyan-200'
+                                  }`}
+                                >
+                                  {vl.origin === 'line-equiv-text'
+                                    ? 'Line-Equiv'
                                     : vl.origin === 'text-grid'
-                                    ? 'bg-purple-50 text-purple-700 border border-purple-200'
+                                    ? 'Text Grid'
                                     : vl.origin === 'raster-line'
-                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                    : 'bg-cyan-50 text-cyan-800 border border-cyan-200'
-                                }`}
-                              >
-                                {vl.origin === 'line-equiv-text'
-                                  ? 'Line-Equiv'
-                                  : vl.origin === 'text-grid'
-                                  ? 'Text Grid'
-                                  : vl.origin === 'raster-line'
-                                  ? 'Raster Line'
-                                  : 'PDF Vector'}
-                              </span>
-                            </td>
-                            <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-700">
-                              {vl.orientation === 'h' ? 'y=' : 'x='}
-                              {vl.posPt.toFixed(1)} pt
-                            </td>
-                            <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600">
-                              {vl.startPt.toFixed(1)} → {vl.endPt.toFixed(1)} pt
-                            </td>
-                            <td className="py-1.5 px-2 font-mono tabular-nums text-slate-700 text-right">
-                              {vl.lengthPt.toFixed(1)} pt
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                                    ? 'Raster Line'
+                                    : 'PDF Vector'}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  ) : (
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead className="bg-slate-50 text-[10px] text-slate-500 border-b border-slate-200">
+                        <tr>
+                          <th className="py-1.5 px-2 font-medium w-9">#</th>
+                          <th className="py-1.5 px-1.5 font-medium w-12">Axis</th>
+                          <th className="py-1.5 px-1.5 font-medium w-24">Origin</th>
+                          <th className="py-1.5 px-1.5 font-medium">Axis Pos</th>
+                          <th className="py-1.5 px-1.5 font-medium">Span (start → end)</th>
+                          <th className="py-1.5 px-2 font-medium text-right w-18">Length</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredVectorLines.map((vl) => {
+                          const isSelected =
+                            activeDebugHighlight?.kind === 'line' &&
+                            activeDebugHighlight.pageNumber === snapshot?.pageNumber &&
+                            activeDebugHighlight.index === vl.index;
+                          return (
+                            <tr
+                              key={`vl-${vl.index}`}
+                              ref={(el) => {
+                                rowRefs.current[`line-${vl.index}`] = el;
+                              }}
+                              onClick={() => {
+                                if (!snapshot) return;
+                                onSelectDebugHighlight({
+                                  pageNumber: snapshot.pageNumber,
+                                  kind: 'line',
+                                  index: vl.index,
+                                  xMinPt: vl.orientation === 'h' ? vl.startPt : vl.posPt,
+                                  yMinPt: vl.orientation === 'h' ? vl.posPt : vl.startPt,
+                                  xMaxPt: vl.orientation === 'h' ? vl.endPt : vl.posPt,
+                                  yMaxPt: vl.orientation === 'h' ? vl.posPt : vl.endPt,
+                                  label: `#${vl.index} ${vl.orientation.toUpperCase()} (${vl.origin}) @ ${vl.posPt.toFixed(1)}pt`,
+                                  classification: vl.origin,
+                                });
+                              }}
+                              className={`cursor-pointer transition-colors ${
+                                isSelected
+                                  ? 'bg-cyan-100/80 ring-1 ring-inset ring-cyan-500'
+                                  : 'hover:bg-slate-50/90'
+                              }`}
+                            >
+                              <td className="py-1.5 px-2 font-mono tabular-nums text-slate-400">
+                                {vl.index}
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono font-semibold text-slate-800 uppercase">
+                                {vl.orientation === 'h' ? 'H' : 'V'}
+                              </td>
+                              <td className="py-1.5 px-1.5">
+                                <span
+                                  className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                    vl.origin === 'line-equiv-text'
+                                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                      : vl.origin === 'text-grid'
+                                      ? 'bg-purple-50 text-purple-700 border border-purple-200'
+                                      : vl.origin === 'raster-line'
+                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                      : 'bg-cyan-50 text-cyan-800 border border-cyan-200'
+                                  }`}
+                                >
+                                  {vl.origin === 'line-equiv-text'
+                                    ? 'Line-Equiv'
+                                    : vl.origin === 'text-grid'
+                                    ? 'Text Grid'
+                                    : vl.origin === 'raster-line'
+                                    ? 'Raster Line'
+                                    : 'PDF Vector'}
+                                </span>
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-700">
+                                {vl.orientation === 'h' ? 'y=' : 'x='}
+                                {vl.posPt.toFixed(1)} pt
+                              </td>
+                              <td className="py-1.5 px-1.5 font-mono tabular-nums text-slate-600">
+                                {vl.startPt.toFixed(1)} → {vl.endPt.toFixed(1)} pt
+                              </td>
+                              <td className="py-1.5 px-2 font-mono tabular-nums text-slate-700 text-right">
+                                {vl.lengthPt.toFixed(1)} pt
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
                 </div>
               )}
 
@@ -3588,9 +4092,9 @@ export const SnapSettingsModal: React.FC<{
   return (
     <ModalShell
       overlayId="snap-settings-modal"
-      title="Snapping Settings & Debug Inspector"
+      title="Document & Snapping Settings"
       onClose={onClose}
-      maxWidth="max-w-lg"
+      maxWidth="max-w-xl"
     >
       {bodyContent}
     </ModalShell>
@@ -7674,37 +8178,138 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
 // INSERTION MODE MODAL
 // =========================================================================
 export const InsertionModeModal: React.FC<{
-  onImportFiles: () => void;
+  currentPage: number;
+  numPages: number;
+  importedGroupCount?: number;
+  onImportFiles: (placement: 'start' | 'after-current' | 'end') => void;
+  onOpenPageGroups?: () => void;
   onTurnOff: () => void;
   onClose: () => void;
-}> = ({ onImportFiles, onTurnOff, onClose }) => (
-  <ModalShell title="Insertion Mode Active" onClose={onClose} maxWidth="max-w-sm">
-    <div className="space-y-4">
-      <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900 leading-relaxed">
-        <strong>Inserting Mode is ON.</strong> Any PDF files you drag and drop onto the viewport—or
-        import below—will be appended to the end of the active document.
+}> = ({
+  currentPage,
+  numPages,
+  importedGroupCount = 0,
+  onImportFiles,
+  onOpenPageGroups,
+  onTurnOff,
+  onClose,
+}) => {
+  const [placement, setPlacement] = useState<'start' | 'after-current' | 'end'>('end');
+
+  useEffect(() => {
+    if (numPages <= 1 && placement === 'after-current') {
+      setPlacement('end');
+    }
+  }, [numPages, placement]);
+
+  return (
+    <ModalShell title="Insertion Mode Active" onClose={onClose} maxWidth="max-w-md">
+      <div className="space-y-4">
+        <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-950 leading-relaxed space-y-1.5">
+          <div>
+            <strong>Insertion Mode is ON.</strong> Drag and drop PDF files onto the viewport to
+            reveal contextual drop zones:
+          </div>
+          {numPages <= 1 ? (
+            <ul className="text-[11px] text-blue-900 space-y-0.5 pl-3 list-disc">
+              <li>
+                <strong>Top Half (50%):</strong> Insert at the start (before Page 1)
+              </li>
+              <li>
+                <strong>Bottom Half (50%):</strong> Insert at the end (after Page 1)
+              </li>
+            </ul>
+          ) : (
+            <ul className="text-[11px] text-blue-900 space-y-0.5 pl-3 list-disc">
+              <li>
+                <strong>Top Zone:</strong> Insert at the start (before Page 1)
+              </li>
+              <li>
+                <strong>Middle Zone:</strong> Aligns dynamically to visible page seams to insert
+                between pages (or merges cleanly when no seam is visible on the first/last page)
+              </li>
+              <li>
+                <strong>Bottom Zone:</strong> Insert at the end (after Page {numPages})
+              </li>
+            </ul>
+          )}
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            Import Placement (for file picker)
+          </div>
+          <div className={`grid gap-1.5 ${numPages > 1 ? 'grid-cols-3' : 'grid-cols-2'}`}>
+            <button
+              type="button"
+              onClick={() => setPlacement('start')}
+              className={`py-1.5 px-2 rounded border text-xs font-medium transition-colors ${
+                placement === 'start'
+                  ? 'bg-blue-50 border-blue-500 text-blue-700'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              At Start
+            </button>
+            {numPages > 1 && (
+              <button
+                type="button"
+                onClick={() => setPlacement('after-current')}
+                className={`py-1.5 px-2 rounded border text-xs font-medium transition-colors tabular-nums ${
+                  placement === 'after-current'
+                    ? 'bg-blue-50 border-blue-500 text-blue-700'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                After p. {currentPage}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setPlacement('end')}
+              className={`py-1.5 px-2 rounded border text-xs font-medium transition-colors ${
+                placement === 'end'
+                  ? 'bg-blue-50 border-blue-500 text-blue-700'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              At End
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2">
+          <button
+            type="button"
+            onClick={() => onImportFiles(placement)}
+            className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors"
+          >
+            <Upload className="w-4 h-4" />
+            <span>Import PDF Files...</span>
+          </button>
+          {onOpenPageGroups && (
+            <button
+              type="button"
+              onClick={onOpenPageGroups}
+              className="w-full flex items-center justify-center gap-2 py-2 px-4 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors tabular-nums"
+            >
+              <FolderKanban className="w-3.5 h-3.5" />
+              <span>View Page Groups ({importedGroupCount})</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onTurnOff}
+            className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-md bg-red-600 hover:bg-red-700 text-white text-xs font-semibold shadow-sm transition-colors"
+          >
+            <Power className="w-4 h-4" />
+            <span>Turn off Inserting Mode</span>
+          </button>
+        </div>
       </div>
-      <div className="grid grid-cols-1 gap-2">
-        <button
-          type="button"
-          onClick={onImportFiles}
-          className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors"
-        >
-          <Upload className="w-4 h-4" />
-          <span>Import PDF Files...</span>
-        </button>
-        <button
-          type="button"
-          onClick={onTurnOff}
-          className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-md bg-red-600 hover:bg-red-700 text-white text-xs font-semibold shadow-sm transition-colors"
-        >
-          <Power className="w-4 h-4" />
-          <span>Turn off Inserting Mode</span>
-        </button>
-      </div>
-    </div>
-  </ModalShell>
-);
+    </ModalShell>
+  );
+};
 
 // =========================================================================
 // PDF EXPORT DIAGNOSTIC MODAL
@@ -8209,3 +8814,125 @@ export const PdfPasswordModal: React.FC<{
     </ModalShell>
   );
 };
+
+// =========================================================================
+// PRINT SPECIAL CHARACTERS COMPATIBILITY PROMPT MODAL
+// =========================================================================
+export const PrintSanitizationModal: React.FC<{
+  summary: ExportSanitizationSummary;
+  isRenderingExact: boolean;
+  onPrintFast: () => void;
+  onPrintExact: () => void;
+  onCancel: () => void;
+}> = ({ summary, isRenderingExact, onPrintFast, onPrintExact, onCancel }) => {
+  return (
+    <ModalShell
+      title="Special Characters Found Before Printing"
+      onClose={isRenderingExact ? () => undefined : onCancel}
+      maxWidth="max-w-xl"
+    >
+      <div className="space-y-4 max-h-[78vh] overflow-y-auto pr-1">
+        <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="text-sm font-bold text-amber-950">
+              Some markups contain characters that fast PDF printing cannot display directly
+            </div>
+            <p className="text-xs text-amber-900 leading-relaxed">
+              We found special symbols, emojis, or accented letters in{' '}
+              <span className="font-semibold">
+                {summary.totalAffectedAnnotations}{' '}
+                {summary.totalAffectedAnnotations === 1 ? 'markup' : 'markups'}
+              </span>
+              . Choose <span className="font-semibold">Print Fast</span> to simplify or skip those
+              characters, or choose{' '}
+              <span className="font-semibold">Print Exactly As Shown</span> to print every page
+              exactly as it appears on screen (takes a moment longer).
+            </p>
+          </div>
+        </div>
+
+        {summary.entries.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-xs font-semibold text-slate-800">
+              Affected Markups ({summary.entries.length})
+            </div>
+            <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+              {summary.entries.map((item) => (
+                <div
+                  key={item.annotationId}
+                  className="p-2.5 rounded-md bg-slate-50 border border-slate-200 text-xs space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900">
+                      Page {item.pageNumber} &middot; {item.annotationType}
+                    </span>
+                  </div>
+                  <div className="bg-white px-2.5 py-1.5 rounded border border-slate-200 text-slate-800 break-words">
+                    {item.originalSample || '(empty)'}
+                  </div>
+                  <div className="flex flex-wrap gap-2 text-[11px]">
+                    {item.strippedOutliers.length > 0 && (
+                      <span className="text-red-700 font-medium">
+                        Would be skipped: {item.strippedOutliers.join(', ')}
+                      </span>
+                    )}
+                    {item.diacriticFallbacks.length > 0 && (
+                      <span className="text-blue-700 font-medium">
+                        Would be simplified:{' '}
+                        {item.diacriticFallbacks.map((f) => `${f.from} \u2192 ${f.to}`).join(', ')}
+                      </span>
+                    )}
+                    {item.strippedControlCount > 0 && (
+                      <span className="text-slate-600">
+                        Hidden formatting characters removed: {item.strippedControlCount}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-2.5 border-t border-slate-200">
+          <button
+            type="button"
+            disabled={isRenderingExact}
+            onClick={onCancel}
+            className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md disabled:opacity-50"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={isRenderingExact}
+            onClick={onPrintFast}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-md disabled:opacity-50"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            <span>Print Fast (Adjust Characters)</span>
+          </button>
+          <button
+            type="button"
+            disabled={isRenderingExact}
+            onClick={onPrintExact}
+            className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs disabled:opacity-70"
+          >
+            {isRenderingExact ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Printer className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {isRenderingExact
+                ? 'Preparing Exact Print...'
+                : 'Print Exactly As Shown (Slower)'}
+            </span>
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+

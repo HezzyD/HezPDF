@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
+import { Lock, Unlock } from 'lucide-react';
 import {
   AnnotationStyle,
   DebugHighlightSelection,
@@ -71,7 +72,7 @@ import {
   wasRecentRibbonInteraction,
 } from '../utils/richText';
 import { computeFormFieldFontSizePt, resolveCanvasFontFamily } from '../utils/formFieldFit';
-import { getStampSymbolById } from '../utils/stampSymbols';
+import { getStampSymbolById, stampColorToRgba } from '../utils/stampSymbols';
 import {
   TEXTBOX_INDENT_STEP_PT,
   TEXTBOX_MIN_SIZE_PT,
@@ -83,6 +84,7 @@ import {
   resolveTextboxNoWrap,
 } from '../utils/textboxLayout';
 import {
+  computeTypewriterFitBoxPatch,
   computeTypewriterFitScale,
   computeTypewriterInitialHeightPt,
   computeTypewriterResizePatch,
@@ -488,6 +490,7 @@ interface RichTextInlineEditorProps {
   fitScale?: number;
   pageWidthPt?: number;
   pageHeightPt?: number;
+  forceWrap?: boolean;
   isEditing: boolean;
   focusNonce: number | null;
   restoreFocusNonce?: number | null;
@@ -647,6 +650,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
   annot,
   scale,
   fitScale = 1,
+  forceWrap = false,
   isEditing,
   focusNonce,
   restoreFocusNonce = null,
@@ -673,7 +677,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     x: false,
     y: false,
   });
-  const noWrapLineForEffect = resolveTextboxNoWrap(annot);
+  const noWrapLineForEffect = resolveTextboxNoWrap(annot, forceWrap);
 
   // Sync focus & caret to end when entering edit mode or receiving an explicit focus request
   useEffect(() => {
@@ -997,9 +1001,9 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     scale;
   const spaceBeforePx = (annot.style.spaceBefore ?? 0) * effScale * scale;
   const spaceAfterPx = (annot.style.spaceAfter ?? 0) * effScale * scale;
-  const noWrapLine = resolveTextboxNoWrap(annot);
+  const noWrapLine = resolveTextboxNoWrap(annot, forceWrap);
   const showPlaceholder = !(annot.text || '').length;
-  const placeholderText = annot.type === 'typewriter' ? 'Type text...' : 'Enter text...';
+  const placeholderText = annot.type === 'typewriter' ? 'Type' : 'Enter text...';
 
   const editableEl = (
     <div
@@ -1434,7 +1438,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
   const isArmedSavedText =
     activeTool === 'typewriter' && pendingTypewriterText !== null && pendingTypewriterText.length > 0;
-  const isArmedStampPlacement = activeTool === 'stamp';
+  const isArmedStampPlacement = activeTool === 'stamp' || activeTool === 'signature';
   const isArmedCursorPaste = Boolean(pendingCursorPaste);
   const isCreationOrPlacementTool =
     activeTool !== 'hand' && activeTool !== 'annot-select' && activeTool !== 'text-select';
@@ -1555,11 +1559,25 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
   useEffect(() => () => setHoveredAnnotId(null), []);
 
+  const lastFittedEditAnnotIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (!editingAnnotId) {
       textEditHistoryRecordedRef.current = null;
+      lastFittedEditAnnotIdRef.current = null;
+      return;
     }
-  }, [editingAnnotId]);
+    if (lastFittedEditAnnotIdRef.current === editingAnnotId) return;
+    const editing = pageAnnotations.find((a) => a.id === editingAnnotId);
+    if (!editing || baseSize.width <= 0 || baseSize.height <= 0) return;
+    lastFittedEditAnnotIdRef.current = editingAnnotId;
+    if (editing.type === 'typewriter' && !editing.typewriterShrinkToFit) {
+      const fitPatch = computeTypewriterFitBoxPatch(editing, baseSize.width, baseSize.height);
+      if (fitPatch) {
+        onUpdateAnnotation(editing.id, fitPatch, { skipHistory: true });
+      }
+    }
+  }, [editingAnnotId, pageAnnotations, baseSize.width, baseSize.height, onUpdateAnnotation]);
 
   // Load PDF page metadata, text layer spans, and snap targets
   useEffect(() => {
@@ -1824,6 +1842,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       useBelowText: cfg.snapBelowText,
       useTopOfText: cfg.snapTopOfText,
       useLineSnap: cfg.lineSnap,
+      useHorizontalLines: cfg.snapHorizontalLines,
+      useCellCenter: cfg.snapCellCenter,
       smartAlign: cfg.smartAlign,
       proximity: snapProximity,
       snapOffsetSettings,
@@ -1850,7 +1870,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
   const stampPreview = useMemo(() => {
     if (
-      activeTool !== 'stamp' ||
+      (activeTool !== 'stamp' && activeTool !== 'signature') ||
       !activeStamp ||
       !cursorPt ||
       drawDraft ||
@@ -1861,7 +1881,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       return null;
     }
     const cfg = resolveEffectiveSnapConfig({
-      tool: 'stamp',
+      tool: activeTool,
       settingsMap: toolSnapSettings,
       globalSnapEnabled,
       ctrlPressed,
@@ -1873,12 +1893,21 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     const baseH =
       activeStamp.defaultHeightPt ||
       (activeStamp.kind === 'checkmark' ? 22 : activeStamp.kind === 'symbol-stamp' ? 36 : 44);
-    const effAutoShrink = cfg.autoFitToggle
-      ? !(activeStamp.autoShrink ?? true)
-      : (activeStamp.autoShrink ?? true);
-    const effAutoExpand = cfg.autoFitToggle
-      ? !Boolean(activeStamp.autoExpand)
-      : Boolean(activeStamp.autoExpand);
+    const effAutoShrink = activeStamp.autoShrink ?? true;
+    const effAutoExpand = Boolean(activeStamp.autoExpand);
+
+    const isSymbolStamp = activeStamp.kind === 'symbol-stamp';
+    const cellCenterOffsetX = isSymbolStamp ? (activeStamp.cellCenterOffsetX ?? 0.5) : 0.5;
+    const cellCenterOffsetY = isSymbolStamp ? (activeStamp.cellCenterOffsetY ?? 0.5) : 0.5;
+
+    const resolvedWritingLineOffsetY =
+      activeStamp.writingLineOffsetY ??
+      (activeStamp.kind === 'text-stamp'
+        ? 0.68
+        : activeStamp.kind === 'symbol-stamp'
+        ? 1.0
+        : 0.85);
+    const isTextStamp = activeStamp.kind === 'text-stamp';
 
     return solveSmartStampSnap({
       rawXPt: cursorPt.xPt,
@@ -1888,8 +1917,28 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       scale,
       baseWidthPt: baseW,
       baseHeightPt: baseH,
-      writingLineOffsetY: activeStamp.writingLineOffsetY ?? 0.85,
+      writingLineOffsetY: resolvedWritingLineOffsetY,
       centerOffsetX: activeStamp.centerOffsetX ?? 0.5,
+      cellCenterOffsetX,
+      cellCenterOffsetY,
+      ...(isTextStamp
+        ? {
+            isTextStamp: true,
+            snapWritingLine: activeStamp.snapWritingLine !== false,
+            snapBorders:
+              activeStamp.snapBorders ??
+              Boolean(
+                activeStamp.borderColor !== 'transparent' &&
+                  (activeStamp.borderOpacity ?? 1) > 0 &&
+                  (activeStamp.borderWidth ?? 2) > 0
+              ),
+            borderSnapAlign: activeStamp.borderSnapAlign ?? 'center',
+            borderWidthPt:
+              activeStamp.borderColor === 'transparent' || (activeStamp.borderOpacity ?? 1) <= 0
+                ? 0
+                : activeStamp.borderWidth ?? 2,
+          }
+        : {}),
       autoShrink: effAutoShrink,
       autoExpand: effAutoExpand,
       targets: effectiveTargets,
@@ -1897,6 +1946,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       useBelowText: cfg.snapBelowText,
       useTopOfText: cfg.snapTopOfText,
       useLineSnap: cfg.lineSnap,
+      useHorizontalLines: cfg.snapHorizontalLines,
+      useCellCenter: cfg.snapCellCenter,
       smartAlign: cfg.smartAlign,
       proximity: snapProximity,
       snapOffsetSettings,
@@ -2056,7 +2107,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           const origYPt = primary.y * baseSize.height;
           const origWPt = primary.width * baseSize.width;
           const origHPt = primary.height * baseSize.height;
-          const candXPt = origXPt + dxPt;
+          const candXPt = primary.horizontalCenterLocked ? origXPt : origXPt + dxPt;
           const candYPt = origYPt + dyPt;
 
           let snappedXPt = candXPt;
@@ -2122,6 +2173,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                 useBelowText: cfg.snapBelowText,
                 useTopOfText: cfg.snapTopOfText,
                 useLineSnap: cfg.lineSnap,
+                useHorizontalLines: cfg.snapHorizontalLines,
+                useCellCenter: cfg.snapCellCenter,
                 smartAlign: cfg.smartAlign,
                 thicknessOffsetPt: thickOff,
                 proximity: snapProximity,
@@ -2146,6 +2199,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                 useBelowText: cfg.snapBelowText,
                 useTopOfText: cfg.snapTopOfText,
                 useLineSnap: cfg.lineSnap,
+                useHorizontalLines: cfg.snapHorizontalLines,
+                useCellCenter: cfg.snapCellCenter,
                 proximity: snapProximity,
                 snapOffsetSettings,
               });
@@ -2181,13 +2236,20 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             }
           }
 
+          if (primary.horizontalCenterLocked) {
+            snappedXPt = origXPt;
+            nextGuides = nextGuides.filter((g) => !(g.x1Pt === g.x2Pt));
+          }
+
           setSnapGuides(nextGuides);
           const appliedDxNorm = (snappedXPt - origXPt) / Math.max(1, baseSize.width);
           const appliedDyNorm = (snappedYPt - origYPt) / Math.max(1, baseSize.height);
 
           const updates: Array<{ id: string; patch: Partial<PdfAnnotation> }> = [];
           Object.values(drag.origById).forEach((orig) => {
-            const nextX = Math.max(0, Math.min(1 - orig.width, orig.x + appliedDxNorm));
+            const nextX = orig.horizontalCenterLocked
+              ? Math.max(0, Math.min(1 - orig.width, (1 - orig.width) / 2))
+              : Math.max(0, Math.min(1 - orig.width, orig.x + appliedDxNorm));
             const nextY = Math.max(0, Math.min(1 - orig.height, orig.y + appliedDyNorm));
             const actualDxNorm = nextX - orig.x;
             const actualDyNorm = nextY - orig.y;
@@ -2426,10 +2488,26 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         let wPt = Math.max(8, right - left);
         let hPt = Math.max(8, bottom - top);
 
-        if (cfg.circleSnap && (primary.type === 'rect' || primary.type === 'oval')) {
-          const side = Math.max(wPt, hPt);
-          if (handle.includes('w')) left = right - side;
-          if (handle.includes('n')) top = bottom - side;
+        if (
+          cfg.circleSnap &&
+          (primary.type === 'rect' || primary.type === 'oval' || primary.type === 'textbox')
+        ) {
+          const isCorner =
+            handle === 'nw' || handle === 'ne' || handle === 'sw' || handle === 'se';
+          const isHorzEdge = handle === 'e' || handle === 'w';
+          let side = isCorner ? Math.max(wPt, hPt) : isHorzEdge ? wPt : hPt;
+          const maxWAvail = handle.includes('w') ? right : baseSize.width - left;
+          const maxHAvail = handle.includes('n') ? bottom : baseSize.height - top;
+          const maxSideAvail = Math.max(8, Math.min(maxWAvail, maxHAvail));
+          side = Math.max(8, Math.min(side, maxSideAvail));
+          if (isCorner) {
+            if (handle.includes('w')) left = right - side;
+            if (handle.includes('n')) top = bottom - side;
+          } else if (isHorzEdge) {
+            if (handle === 'w') left = right - side;
+          } else {
+            if (handle === 'n') top = bottom - side;
+          }
           wPt = side;
           hPt = side;
         } else if (
@@ -2454,6 +2532,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           y: newYNorm,
           width: newWNorm,
           height: newHNorm,
+          ...(primary.type === 'textbox' && cfg.circleSnap ? { squareWrap: true } : {}),
         };
         if (primary.rects && primary.rects.length > 0) {
           const oldW = Math.max(1e-6, primary.width);
@@ -2550,10 +2629,19 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         let ry = Math.min(drawDraft.startYPt, res.yPt) - tbInsetPt;
         let rw = Math.abs(res.xPt - drawDraft.startXPt) + tbInsetPt * 2;
         let rh = Math.abs(res.yPt - drawDraft.startYPt) + tbInsetPt * 2;
-        if (cfg.circleSnap && (drawDraft.tool === 'rect' || drawDraft.tool === 'oval')) {
+        if (
+          cfg.circleSnap &&
+          (drawDraft.tool === 'rect' || drawDraft.tool === 'oval' || drawDraft.tool === 'textbox')
+        ) {
           const side = Math.max(rw, rh);
-          rx = res.xPt < drawDraft.startXPt ? drawDraft.startXPt - side : drawDraft.startXPt;
-          ry = res.yPt < drawDraft.startYPt ? drawDraft.startYPt - side : drawDraft.startYPt;
+          rx =
+            res.xPt < drawDraft.startXPt
+              ? drawDraft.startXPt + tbInsetPt - side
+              : drawDraft.startXPt - tbInsetPt;
+          ry =
+            res.yPt < drawDraft.startYPt
+              ? drawDraft.startYPt + tbInsetPt - side
+              : drawDraft.startYPt - tbInsetPt;
           rw = side;
           rh = side;
         }
@@ -2573,7 +2661,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       }
     };
 
-    const handleWindowPointerUp = () => {
+    const handleWindowPointerUp = (e: PointerEvent) => {
       if (dragActionRef.current) {
         const drag = dragActionRef.current;
         if (drag.kind === 'resize') {
@@ -2678,8 +2766,22 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           drawDraft.tool === 'form-textfield';
 
         if (!isClick || isTextual) {
-          const wPt = isClick ? 160 : Math.max(12, drawDraft.wPt);
-          const hPt = isClick ? (drawDraft.tool === 'form-textfield' ? 24 : 56) : Math.max(12, drawDraft.hPt);
+          const upCfg = resolveEffectiveSnapConfig({
+            tool: drawDraft.tool,
+            settingsMap: toolSnapSettings,
+            globalSnapEnabled,
+            ctrlPressed: e.ctrlKey,
+            shiftPressed: e.shiftKey,
+          });
+          const isSquareTextboxDrop = drawDraft.tool === 'textbox' && upCfg.circleSnap;
+          const wPt = isClick ? (isSquareTextboxDrop ? 80 : 160) : Math.max(12, drawDraft.wPt);
+          const hPt = isClick
+            ? drawDraft.tool === 'form-textfield'
+              ? 24
+              : isSquareTextboxDrop
+              ? 80
+              : 56
+            : Math.max(12, drawDraft.hPt);
           const xPt = Math.min(Math.max(0, drawDraft.xPt), Math.max(0, baseSize.width - wPt));
           const yPt = Math.min(Math.max(0, drawDraft.yPt), Math.max(0, baseSize.height - hPt));
           const id = `annot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -2696,6 +2798,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             y: normY,
             width: normW,
             height: normH,
+            ...(drawDraft.tool === 'textbox' && upCfg.circleSnap ? { squareWrap: true } : {}),
             ...(drawDraft.tool === 'callout'
               ? {
                   pointerX: Math.max(0, normX - 0.06),
@@ -2844,6 +2947,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         useBelowText: cfg.snapBelowText,
         useTopOfText: cfg.snapTopOfText,
         useLineSnap: cfg.lineSnap,
+        useHorizontalLines: cfg.snapHorizontalLines,
+        useCellCenter: cfg.snapCellCenter,
         smartAlign: cfg.smartAlign,
         proximity: snapProximity,
         snapOffsetSettings,
@@ -2880,10 +2985,10 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       return;
     }
 
-    if (activeTool === 'stamp' && activeStamp) {
+    if ((activeTool === 'stamp' || activeTool === 'signature') && activeStamp) {
       e.stopPropagation();
       const cfg = resolveEffectiveSnapConfig({
-        tool: 'stamp',
+        tool: activeTool,
         settingsMap: toolSnapSettings,
         globalSnapEnabled,
         ctrlPressed: e.ctrlKey,
@@ -2895,12 +3000,21 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       const baseH =
         activeStamp.defaultHeightPt ||
         (activeStamp.kind === 'checkmark' ? 22 : activeStamp.kind === 'symbol-stamp' ? 36 : 44);
-      const effAutoShrink = cfg.autoFitToggle
-        ? !(activeStamp.autoShrink ?? true)
-        : (activeStamp.autoShrink ?? true);
-      const effAutoExpand = cfg.autoFitToggle
-        ? !Boolean(activeStamp.autoExpand)
-        : Boolean(activeStamp.autoExpand);
+      const effAutoShrink = activeStamp.autoShrink ?? true;
+      const effAutoExpand = Boolean(activeStamp.autoExpand);
+
+      const isSymbolStamp = activeStamp.kind === 'symbol-stamp';
+      const cellCenterOffsetX = isSymbolStamp ? (activeStamp.cellCenterOffsetX ?? 0.5) : 0.5;
+      const cellCenterOffsetY = isSymbolStamp ? (activeStamp.cellCenterOffsetY ?? 0.5) : 0.5;
+
+      const resolvedWritingLineOffsetY =
+        activeStamp.writingLineOffsetY ??
+        (activeStamp.kind === 'text-stamp'
+          ? 0.68
+          : activeStamp.kind === 'symbol-stamp'
+          ? 1.0
+          : 0.85);
+      const isTextStamp = activeStamp.kind === 'text-stamp';
 
       const res = solveSmartStampSnap({
         rawXPt: xPt,
@@ -2910,8 +3024,28 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         scale,
         baseWidthPt: baseW,
         baseHeightPt: baseH,
-        writingLineOffsetY: activeStamp.writingLineOffsetY ?? 0.85,
+        writingLineOffsetY: resolvedWritingLineOffsetY,
         centerOffsetX: activeStamp.centerOffsetX ?? 0.5,
+        cellCenterOffsetX,
+        cellCenterOffsetY,
+        ...(isTextStamp
+          ? {
+              isTextStamp: true,
+              snapWritingLine: activeStamp.snapWritingLine !== false,
+              snapBorders:
+                activeStamp.snapBorders ??
+                Boolean(
+                  activeStamp.borderColor !== 'transparent' &&
+                    (activeStamp.borderOpacity ?? 1) > 0 &&
+                    (activeStamp.borderWidth ?? 2) > 0
+                ),
+              borderSnapAlign: activeStamp.borderSnapAlign ?? 'center',
+              borderWidthPt:
+                activeStamp.borderColor === 'transparent' || (activeStamp.borderOpacity ?? 1) <= 0
+                  ? 0
+                  : activeStamp.borderWidth ?? 2,
+            }
+          : {}),
         autoShrink: effAutoShrink,
         autoExpand: effAutoExpand,
         targets: effectiveTargets,
@@ -2919,6 +3053,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         useBelowText: cfg.snapBelowText,
         useTopOfText: cfg.snapTopOfText,
         useLineSnap: cfg.lineSnap,
+        useHorizontalLines: cfg.snapHorizontalLines,
+        useCellCenter: cfg.snapCellCenter,
         smartAlign: cfg.smartAlign,
         proximity: snapProximity,
         snapOffsetSettings,
@@ -2939,7 +3075,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         stampId: activeStamp.id,
         stampSymbolId: activeStamp.symbolId,
         text: activeStamp.text || activeStamp.label,
-        writingLineOffsetY: activeStamp.writingLineOffsetY,
+        writingLineOffsetY: resolvedWritingLineOffsetY,
         centerOffsetX: activeStamp.centerOffsetX,
         snapAnchorAlign: res.align,
         style: {
@@ -4400,39 +4536,87 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         );
       })()}
 
-      {stampPreview && activeStamp && (
-        <div
-          className="absolute pointer-events-none border border-dashed border-blue-500 bg-blue-50/25 flex items-center justify-center"
-          style={{
-            zIndex: BASE_TIER_Z.CANVAS.GHOST_PREVIEW,
-            left: `${stampPreview.boxLeftPt * scale}px`,
-            top: `${stampPreview.boxTopPt * scale}px`,
-            width: `${stampPreview.boxWidthPt * scale}px`,
-            height: `${stampPreview.boxHeightPt * scale}px`,
-          }}
-        >
-          {activeStamp.imageDataUrl ? (
-            <img
-              src={activeStamp.imageDataUrl}
-              alt={activeStamp.label}
-              className="w-full h-full object-contain opacity-65"
-            />
-          ) : activeStamp.symbolId && getStampSymbolById(activeStamp.symbolId) ? (
-            <StampSymbolSvg
-              symbol={getStampSymbolById(activeStamp.symbolId)!}
-              color={activeStamp.color || activeStyle.textColor}
-              opacity={0.65}
-            />
-          ) : (
-            <span
-              className="text-xs font-bold uppercase tracking-wider opacity-70 truncate px-1"
-              style={{ color: activeStamp.textColor || activeStamp.color || '#DC2626' }}
+      {stampPreview &&
+        activeStamp &&
+        (() => {
+          const previewSymbol = activeStamp.symbolId
+            ? getStampSymbolById(activeStamp.symbolId)
+            : undefined;
+          const isTextStampGhost = !activeStamp.imageDataUrl && !previewSymbol;
+          if (isTextStampGhost) {
+            const bCol = activeStamp.borderColor || activeStamp.color || activeStyle.strokeColor;
+            const bOp = activeStamp.borderOpacity ?? activeStyle.borderOpacity ?? 1;
+            const bw = activeStamp.borderWidth ?? activeStyle.strokeWidth ?? 2;
+            const hasVisBorder = Boolean(bCol && bCol !== 'transparent' && bOp > 0 && bw > 0);
+            const fCol = activeStamp.fillColor || 'transparent';
+            const fOp = activeStamp.fillOpacity ?? activeStyle.fillOpacity ?? 1;
+            const hasVisFill = Boolean(fCol && fCol !== 'transparent' && fOp > 0);
+            const tCol = activeStamp.textColor || activeStamp.color || activeStyle.textColor || '#DC2626';
+            const tOp = activeStamp.textOpacity ?? activeStyle.textOpacity ?? 1;
+            const masterOp = activeStyle.opacity ?? 1;
+            return (
+              <div
+                className="absolute pointer-events-none flex items-center justify-center overflow-hidden"
+                style={{
+                  zIndex: BASE_TIER_Z.CANVAS.GHOST_PREVIEW,
+                  left: `${stampPreview.boxLeftPt * scale}px`,
+                  top: `${stampPreview.boxTopPt * scale}px`,
+                  width: `${stampPreview.boxWidthPt * scale}px`,
+                  height: `${stampPreview.boxHeightPt * scale}px`,
+                  opacity: 0.78,
+                }}
+              >
+                <div
+                  className="w-full h-full flex items-center justify-center font-bold uppercase tracking-wider px-1 text-center"
+                  style={{
+                    boxSizing: 'border-box',
+                    border: hasVisBorder
+                      ? `${Math.max(1, bw * scale)}px solid ${stampColorToRgba(
+                          bCol,
+                          bOp * masterOp,
+                          '#DC2626'
+                        )}`
+                      : '1px dashed rgba(37, 99, 235, 0.55)',
+                    backgroundColor: hasVisFill
+                      ? stampColorToRgba(fCol, fOp * masterOp, 'transparent')
+                      : undefined,
+                    color: stampColorToRgba(tCol, tOp * masterOp, '#DC2626'),
+                    fontSize: `${(activeStyle.fontSize || 12) * scale}px`,
+                  }}
+                >
+                  {activeStamp.text || activeStamp.label}
+                </div>
+              </div>
+            );
+          }
+
+          return (
+            <div
+              className="absolute pointer-events-none border border-dashed border-blue-500 bg-blue-50/25 flex items-center justify-center"
+              style={{
+                zIndex: BASE_TIER_Z.CANVAS.GHOST_PREVIEW,
+                left: `${stampPreview.boxLeftPt * scale}px`,
+                top: `${stampPreview.boxTopPt * scale}px`,
+                width: `${stampPreview.boxWidthPt * scale}px`,
+                height: `${stampPreview.boxHeightPt * scale}px`,
+              }}
             >
-              {activeStamp.text || activeStamp.label}
-            </span>
-          )}
-        </div>
-      )}
+              {activeStamp.imageDataUrl ? (
+                <img
+                  src={activeStamp.imageDataUrl}
+                  alt={activeStamp.label}
+                  className="w-full h-full object-contain opacity-65"
+                />
+              ) : previewSymbol ? (
+                <StampSymbolSvg
+                  symbol={previewSymbol}
+                  color={activeStamp.color || activeStyle.textColor}
+                  opacity={0.65}
+                />
+              ) : null}
+            </div>
+          );
+        })()}
 
       {/* 7. Interactive HTML Overlay Layer for Annotations & Selection Handles */}
       <div
@@ -4813,21 +4997,35 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                     fitScale={1}
                     pageWidthPt={baseSize.width}
                     pageHeightPt={baseSize.height}
+                    forceWrap={
+                      annot.type === 'textbox' && Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
+                    }
                     isEditing={isEditing}
                     focusNonce={
                       focusTextareaRequest?.annotId === annot.id ? focusTextareaRequest.nonce : null
                     }
                     restoreFocusNonce={isEditing ? restoreRichTextFocusNonce : null}
                     onCommit={(nextText, nextRuns) => {
+                      const textboxSquareMode = Boolean(toolSnapSettings.textbox?.circleSnapEnabled);
+                      const nextSquareWrap =
+                        annot.type === 'textbox'
+                          ? textboxSquareMode
+                            ? true
+                            : annot.style.autoGrowRight
+                            ? false
+                            : annot.squareWrap
+                          : annot.squareWrap;
                       const candidate: PdfAnnotation = {
                         ...annot,
                         text: nextText,
                         runs: nextRuns,
+                        ...(annot.type === 'textbox' ? { squareWrap: nextSquareWrap } : {}),
                       };
                       const growPatch = computeTextboxAutoGrowPatch(
                         candidate,
                         baseSize.width,
-                        baseSize.height
+                        baseSize.height,
+                        annot.type === 'textbox' && textboxSquareMode
                       );
                       if (textEditHistoryRecordedRef.current !== annot.id) {
                         onBeginAnnotationEdit?.();
@@ -4838,6 +5036,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                         {
                           text: nextText,
                           runs: nextRuns,
+                          ...(annot.type === 'textbox' ? { squareWrap: nextSquareWrap } : {}),
                           ...(growPatch || {}),
                         },
                         { skipHistory: true }
@@ -5130,21 +5329,40 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                       style={{ opacity: annot.style.opacity ?? 1 }}
                     />
                   ) : (
-                    <div
-                      className="w-full h-full flex items-center justify-center font-bold uppercase tracking-wider px-1 text-center"
-                      style={{
-                        border: hasBorder
-                          ? `${Math.max(1, (annot.style.strokeWidth ?? 2) * scale)}px solid ${
-                              annot.style.strokeColor
-                            }`
-                          : undefined,
-                        backgroundColor: hasFill ? annot.style.fillColor : undefined,
-                        color: annot.style.textColor || annot.style.strokeColor || '#DC2626',
-                        fontSize: `${(annot.style.fontSize || 12) * scale}px`,
-                      }}
-                    >
-                      {annot.text || 'STAMP'}
-                    </div>
+                    (() => {
+                      const masterOp = annot.style.opacity ?? 1;
+                      const borderRgba = stampColorToRgba(
+                        annot.style.strokeColor,
+                        (annot.style.borderOpacity ?? 1) * masterOp,
+                        '#DC2626'
+                      );
+                      const fillRgba = stampColorToRgba(
+                        annot.style.fillColor,
+                        (annot.style.fillOpacity ?? 1) * masterOp,
+                        'transparent'
+                      );
+                      const textRgba = stampColorToRgba(
+                        annot.style.textColor || annot.style.strokeColor || '#DC2626',
+                        (annot.style.textOpacity ?? 1) * masterOp,
+                        '#DC2626'
+                      );
+                      return (
+                        <div
+                          className="w-full h-full flex items-center justify-center font-bold uppercase tracking-wider px-1 text-center"
+                          style={{
+                            boxSizing: 'border-box',
+                            border: hasBorder
+                              ? `${Math.max(1, (annot.style.strokeWidth ?? 2) * scale)}px solid ${borderRgba}`
+                              : undefined,
+                            backgroundColor: hasFill ? fillRgba : undefined,
+                            color: textRgba,
+                            fontSize: `${(annot.style.fontSize || 12) * scale}px`,
+                          }}
+                        >
+                          {annot.text || 'STAMP'}
+                        </div>
+                      );
+                    })()
                   )}
                 </div>
               )}
@@ -5184,6 +5402,64 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                       />
                     );
                   })}
+                  {annot.horizontalCenterLocked !== undefined && (
+                    <button
+                      type="button"
+                      data-tag-lock-toggle="true"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onBeginAnnotationEdit?.();
+                        if (annot.horizontalCenterLocked) {
+                          onUpdateAnnotation(
+                            annot.id,
+                            { horizontalCenterLocked: false },
+                            { skipHistory: true }
+                          );
+                        } else {
+                          const centeredX = Math.max(
+                            0,
+                            Math.min(1 - annot.width, (1 - annot.width) / 2)
+                          );
+                          onUpdateAnnotation(
+                            annot.id,
+                            { horizontalCenterLocked: true, x: centeredX },
+                            { skipHistory: true }
+                          );
+                        }
+                      }}
+                      title={
+                        annot.horizontalCenterLocked
+                          ? 'Horizontally locked to page center — click to unlock free dragging'
+                          : 'Horizontal movement unlocked — click to snap & lock to page center'
+                      }
+                      aria-label={
+                        annot.horizontalCenterLocked
+                          ? 'Unlock horizontal tag movement'
+                          : 'Lock tag to horizontal page center'
+                      }
+                      className={`absolute flex items-center justify-center w-6 h-6 rounded-full border shadow-md pointer-events-auto transition-colors ${
+                        annot.horizontalCenterLocked
+                          ? 'bg-amber-500 text-white border-amber-600 hover:bg-amber-600'
+                          : 'bg-white text-slate-700 border-slate-300 hover:text-blue-600 hover:border-blue-500'
+                      }`}
+                      style={{
+                        ...(divLeft + divWidth + 34 <= widthPx
+                          ? { left: 'calc(100% + 8px)' }
+                          : { right: 'calc(100% + 8px)' }),
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 2,
+                      }}
+                    >
+                      {annot.horizontalCenterLocked ? (
+                        <Lock className="w-3 h-3" />
+                      ) : (
+                        <Unlock className="w-3 h-3" />
+                      )}
+                    </button>
+                  )}
                 </>
               )}
               </div>
@@ -5229,6 +5505,64 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                       />
                     );
                   })}
+                  {annot.horizontalCenterLocked !== undefined && (
+                    <button
+                      type="button"
+                      data-tag-lock-toggle="true"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onBeginAnnotationEdit?.();
+                        if (annot.horizontalCenterLocked) {
+                          onUpdateAnnotation(
+                            annot.id,
+                            { horizontalCenterLocked: false },
+                            { skipHistory: true }
+                          );
+                        } else {
+                          const centeredX = Math.max(
+                            0,
+                            Math.min(1 - annot.width, (1 - annot.width) / 2)
+                          );
+                          onUpdateAnnotation(
+                            annot.id,
+                            { horizontalCenterLocked: true, x: centeredX },
+                            { skipHistory: true }
+                          );
+                        }
+                      }}
+                      title={
+                        annot.horizontalCenterLocked
+                          ? 'Horizontally locked to page center — click to unlock free dragging'
+                          : 'Horizontal movement unlocked — click to snap & lock to page center'
+                      }
+                      aria-label={
+                        annot.horizontalCenterLocked
+                          ? 'Unlock horizontal tag movement'
+                          : 'Lock tag to horizontal page center'
+                      }
+                      className={`absolute flex items-center justify-center w-6 h-6 rounded-full border shadow-md pointer-events-auto transition-colors ${
+                        annot.horizontalCenterLocked
+                          ? 'bg-amber-500 text-white border-amber-600 hover:bg-amber-600'
+                          : 'bg-white text-slate-700 border-slate-300 hover:text-blue-600 hover:border-blue-500'
+                      }`}
+                      style={{
+                        ...(x + w + 34 <= widthPx
+                          ? { left: 'calc(100% + 8px)' }
+                          : { right: 'calc(100% + 8px)' }),
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 2,
+                      }}
+                    >
+                      {annot.horizontalCenterLocked ? (
+                        <Lock className="w-3 h-3" />
+                      ) : (
+                        <Unlock className="w-3 h-3" />
+                      )}
+                    </button>
+                  )}
                 </div>
               )}
             </React.Fragment>
