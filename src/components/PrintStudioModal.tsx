@@ -2789,6 +2789,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   const desktopBridge = getDesktopBridge();
   const hasDesktopNativePrint = Boolean(desktopBridge?.printPdfNative);
   const [desktopPrinters, setDesktopPrinters] = useState<DesktopPrinterInfo[]>([]);
+  const lastSyncedPrinterRef = useRef<string>('');
   const [copiesDraft, setCopiesDraft] = useState<string>(() =>
     String(Math.max(1, Math.min(999, Math.round(settings.copies ?? 1))))
   );
@@ -2899,9 +2900,11 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   useEffect(() => {
     if (!open) {
       userEditedMarginInSessionRef.current = false;
+      lastSyncedPrinterRef.current = '';
       return;
     }
     userEditedMarginInSessionRef.current = false;
+    lastSyncedPrinterRef.current = '';
     const desktop = getDesktopBridge();
     if (!desktop?.listPrinters) {
       setDesktopPrinters([]);
@@ -2916,40 +2919,6 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
           ? list.filter((p) => p && typeof p.name === 'string' && p.name.trim().length > 0)
           : [];
         setDesktopPrinters(valid);
-        if (valid.length > 0) {
-          const cur = settingsRef.current;
-          const matched =
-            (cur.printerName && valid.find((p) => p.name === cur.printerName)) ||
-            valid.find((p) => p.isDefault) ||
-            valid[0];
-          if (matched) {
-            const patch: Partial<PrintSettings> = {};
-            if (cur.printerName !== matched.name) {
-              patch.printerName = matched.name;
-            }
-            if (matched.supportsDuplex === false && cur.duplex && cur.duplex !== 'none') {
-              patch.duplex = 'none';
-            }
-            if (cur.paperTray && (!matched.trays || !matched.trays.includes(cur.paperTray))) {
-              patch.paperTray = '';
-            }
-            if (!userEditedMarginInSessionRef.current && matched.hardwareMarginIn) {
-              const m = matched.hardwareMarginIn;
-              const vals = [m.top, m.right, m.bottom, m.left].filter(
-                (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
-              );
-              if (vals.length > 0) {
-                const maxMargin = getSafePrinterMarginIn(Number(Math.max(...vals).toFixed(3)));
-                if (Math.abs(getSafePrinterMarginIn(cur.printerMarginIn) - maxMargin) > 0.0005) {
-                  patch.printerMarginIn = maxMargin;
-                }
-              }
-            }
-            if (Object.keys(patch).length > 0) {
-              onChangeSettingsRef.current({ ...cur, ...patch });
-            }
-          }
-        }
       } catch (err) {
         if (!cancelled) {
           console.warn('Desktop listPrinters failed:', err);
@@ -2970,6 +2939,51 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     }
     return desktopPrinters.find((p) => p.isDefault) ?? desktopPrinters[0] ?? null;
   }, [desktopPrinters, settings.printerName]);
+
+  // Dynamically sync hardware margins, paper tray validity, and duplex whenever the active printer changes
+  useEffect(() => {
+    if (!open || desktopPrinters.length === 0 || !selectedDesktopPrinter) {
+      return;
+    }
+    const targetName = selectedDesktopPrinter.name;
+    if (lastSyncedPrinterRef.current === targetName) {
+      return;
+    }
+    lastSyncedPrinterRef.current = targetName;
+    // Reset manual margin override flag on printer change so switching printers always picks up the new hardware margin
+    userEditedMarginInSessionRef.current = false;
+
+    const cur = settingsRef.current;
+    const patch: Partial<PrintSettings> = {};
+    if (cur.printerName !== targetName) {
+      patch.printerName = targetName;
+    }
+    if (selectedDesktopPrinter.supportsDuplex === false && cur.duplex && cur.duplex !== 'none') {
+      patch.duplex = 'none';
+    }
+    if (
+      cur.paperTray &&
+      (!selectedDesktopPrinter.trays || !selectedDesktopPrinter.trays.includes(cur.paperTray))
+    ) {
+      patch.paperTray = '';
+    }
+    if (selectedDesktopPrinter.hardwareMarginIn) {
+      const m = selectedDesktopPrinter.hardwareMarginIn;
+      const vals = [m.top, m.right, m.bottom, m.left].filter(
+        (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
+      );
+      if (vals.length > 0) {
+        const maxMargin = getSafePrinterMarginIn(Number(Math.max(...vals).toFixed(3)));
+        setMarginDraft(formatScaleNumber(maxMargin));
+        if (Math.abs(getSafePrinterMarginIn(cur.printerMarginIn) - maxMargin) > 0.0005) {
+          patch.printerMarginIn = maxMargin;
+        }
+      }
+    }
+    if (Object.keys(patch).length > 0) {
+      onChangeSettingsRef.current({ ...cur, ...patch });
+    }
+  }, [open, desktopPrinters, selectedDesktopPrinter, settings.printerName]);
 
   const detectedHardwareMarginIn = useMemo<number | null>(() => {
     const m = selectedDesktopPrinter?.hardwareMarginIn;
@@ -3953,7 +3967,15 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       if (tag === 'BUTTON' || tag === 'A' || tag === 'SELECT') return;
       e.preventDefault();
       e.stopPropagation();
-      onPrint({ pages: rawRangePages, settings, customPaperSizes: allPaperSizesForCalc });
+      const effectiveSettings =
+        selectedDesktopPrinter && !settings.printerName
+          ? { ...settings, printerName: selectedDesktopPrinter.name }
+          : settings;
+      onPrint({
+        pages: rawRangePages,
+        settings: effectiveSettings,
+        customPaperSizes: allPaperSizesForCalc,
+      });
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
@@ -3967,6 +3989,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     resolvedPages.length,
     rawRangePages,
     settings,
+    selectedDesktopPrinter,
     allPaperSizesForCalc,
     onPrint,
   ]);
@@ -4066,31 +4089,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     updateSettings({ printerMarginIn: clamped });
   };
 
-  // Switch active native desktop printer & auto-fill hardware margins unless user edited margin this session
+  // Switch active native desktop printer (margin, tray & duplex sync automatically via lastSyncedPrinterRef effect)
   const handleSelectDesktopPrinter = (printerName: string) => {
-    const nextPrinter = desktopPrinters.find((p) => p.name === printerName) ?? null;
-    const patch: Partial<PrintSettings> = { printerName };
-    if (nextPrinter?.supportsDuplex === false) {
-      patch.duplex = 'none';
-    }
-    if (
-      settings.paperTray &&
-      (!nextPrinter?.trays || !nextPrinter.trays.includes(settings.paperTray))
-    ) {
-      patch.paperTray = '';
-    }
-    if (!userEditedMarginInSessionRef.current && nextPrinter?.hardwareMarginIn) {
-      const m = nextPrinter.hardwareMarginIn;
-      const vals = [m.top, m.right, m.bottom, m.left].filter(
-        (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
-      );
-      if (vals.length > 0) {
-        const maxMargin = getSafePrinterMarginIn(Number(Math.max(...vals).toFixed(3)));
-        patch.printerMarginIn = maxMargin;
-        setMarginDraft(formatScaleNumber(maxMargin));
-      }
-    }
-    updateSettings(patch);
+    updateSettings({ printerName });
   };
 
   // Switch scope away from region without wiping printRegion in memory
@@ -4529,9 +4530,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                         </button>
                       </div>
 
-                      {/* Row 2: Compact inline Copies, Collate, Duplex, and optional Paper Tray */}
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[11px] text-slate-700">
-                        <div className="inline-flex items-center gap-1">
+                      {/* Row 2: Copies input + Duplex selector */}
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-slate-700">
+                        <div className="inline-flex items-center gap-1.5">
                           <label
                             htmlFor="hez-studio-copies"
                             className="text-[11px] font-medium text-slate-600"
@@ -4566,31 +4567,14 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                               setCopiesDraft(String(clamped));
                               updateSettings({ copies: clamped });
                             }}
-                            className="w-12 px-1.5 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                            className="w-14 px-1.5 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                           />
                         </div>
 
-                        <label
-                          className={`inline-flex items-center gap-1 select-none ${
-                            (settings.copies ?? 1) <= 1
-                              ? 'text-slate-400 cursor-not-allowed'
-                              : 'cursor-pointer'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            disabled={isPreparing || (settings.copies ?? 1) <= 1}
-                            checked={settings.collate ?? true}
-                            onChange={(e) => updateSettings({ collate: e.target.checked })}
-                            className="accent-blue-600"
-                          />
-                          <span>Collate</span>
-                        </label>
-
-                        <div className="inline-flex items-center gap-1 min-w-0">
+                        <div className="inline-flex items-center gap-1.5 flex-1 min-w-0">
                           <label
                             htmlFor="hez-studio-duplex"
-                            className="text-[11px] font-medium text-slate-600"
+                            className="text-[11px] font-medium text-slate-600 shrink-0"
                           >
                             Duplex
                           </label>
@@ -4609,38 +4593,13 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                                 duplex: e.target.value as 'none' | 'long-edge' | 'short-edge',
                               })
                             }
-                            className="px-1.5 py-1 text-[11px] bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500 disabled:bg-slate-50 disabled:text-slate-400"
+                            className="flex-1 min-w-0 px-2 py-1 text-[11px] bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500 disabled:bg-slate-50 disabled:text-slate-400"
                           >
                             <option value="none">Off</option>
                             <option value="long-edge">Long Edge</option>
                             <option value="short-edge">Short Edge</option>
                           </select>
                         </div>
-
-                        {selectedDesktopPrinter?.trays && selectedDesktopPrinter.trays.length > 0 && (
-                          <div className="inline-flex items-center gap-1 min-w-0 max-w-full">
-                            <label
-                              htmlFor="hez-studio-paper-tray"
-                              className="text-[11px] font-medium text-slate-600 shrink-0"
-                            >
-                              Tray
-                            </label>
-                            <select
-                              id="hez-studio-paper-tray"
-                              disabled={isPreparing}
-                              value={settings.paperTray ?? ''}
-                              onChange={(e) => updateSettings({ paperTray: e.target.value })}
-                              className="max-w-[140px] px-1.5 py-1 text-[11px] bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500"
-                            >
-                              <option value="">Auto</option>
-                              {selectedDesktopPrinter.trays.map((tray) => (
-                                <option key={tray} value={tray}>
-                                  {tray}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )}
                       </div>
                     </section>
                   )}
@@ -5503,6 +5462,55 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                           </p>
                         </div>
 
+                        {/* Native Desktop Collate & Paper Tray (shown only when desktop printers exist) */}
+                        {desktopPrinters.length > 0 && (
+                          <div className="space-y-2 pt-0.5">
+                            <label className="flex items-center gap-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                disabled={isPreparing}
+                                checked={settings.collate ?? true}
+                                onChange={(e) => updateSettings({ collate: e.target.checked })}
+                                className="accent-blue-600"
+                              />
+                              <span>Collate</span>
+                              {(settings.copies ?? 1) <= 1 && (
+                                <span className="text-[11px] text-slate-400">
+                                  (applies when Copies &gt; 1)
+                                </span>
+                              )}
+                            </label>
+
+                            {selectedDesktopPrinter?.trays &&
+                              selectedDesktopPrinter.trays.length > 0 && (
+                                <div className="space-y-1">
+                                  <label
+                                    htmlFor="hez-studio-paper-tray"
+                                    className="block text-[11px] font-medium text-slate-600"
+                                  >
+                                    Paper Tray
+                                  </label>
+                                  <select
+                                    id="hez-studio-paper-tray"
+                                    disabled={isPreparing}
+                                    value={settings.paperTray ?? ''}
+                                    onChange={(e) =>
+                                      updateSettings({ paperTray: e.target.value })
+                                    }
+                                    className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                                  >
+                                    <option value="">Printer Default (Auto)</option>
+                                    {selectedDesktopPrinter.trays.map((tray) => (
+                                      <option key={tray} value={tray}>
+                                        {tray}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              )}
+                          </div>
+                        )}
+
                         {/* 4. Print as Grayscale */}
                         <label className="flex items-center gap-2 cursor-pointer">
                           <input
@@ -6032,13 +6040,17 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                         <button
                           type="button"
                           disabled={resolvedPages.length === 0}
-                          onClick={() =>
+                          onClick={() => {
+                            const effectiveSettings =
+                              selectedDesktopPrinter && !settings.printerName
+                                ? { ...settings, printerName: selectedDesktopPrinter.name }
+                                : settings;
                             onPrint({
                               pages: rawRangePages,
-                              settings,
+                              settings: effectiveSettings,
                               customPaperSizes: allPaperSizesForCalc,
-                            })
-                          }
+                            });
+                          }}
                           className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs disabled:opacity-40 whitespace-nowrap cursor-pointer"
                         >
                           <Printer className="w-3.5 h-3.5" />
