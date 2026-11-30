@@ -1,5 +1,5 @@
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
-import { degrees, PDFDict, PDFDocument, PDFName, rgb, StandardFonts } from 'pdf-lib';
+import { degrees, PDFDocument, rgb, StandardFonts } from 'pdf-lib';
 import type {
   DistanceScale,
   MeasureSettings,
@@ -22,94 +22,6 @@ import {
 
 const MAX_SIDE_PX = 12288;
 const MAX_CANVAS_PIXELS = 200_000_000;
-
-const HELVETICA_TO_ARIAL_FONT_MAP: Record<string, string> = {
-  Helvetica: 'Arial',
-  'Helvetica-Bold': 'Arial-BoldMT',
-  'Helvetica-Oblique': 'Arial-ItalicMT',
-  'Helvetica-BoldOblique': 'Arial-BoldItalicMT',
-};
-
-/**
- * Replaces unembedded Standard-14 Helvetica /Font dictionaries with metric-identical
- * Arial TrueType names so Windows GDI printer drivers render crisp Arial instead of
- * substituting Courier. Leaves embedded font subsets untouched.
- */
-function remapUnembeddedHelveticaToArial(pdfDoc: PDFDocument): number {
-  const { context } = pdfDoc;
-  const typeKey = PDFName.of('Type');
-  const fontVal = PDFName.of('Font');
-  const subtypeKey = PDFName.of('Subtype');
-  const type1Val = PDFName.of('Type1');
-  const trueTypeVal = PDFName.of('TrueType');
-  const baseFontKey = PDFName.of('BaseFont');
-  const fontDescKey = PDFName.of('FontDescriptor');
-  const fontNameKey = PDFName.of('FontName');
-  const fontFileKeys = [
-    PDFName.of('FontFile'),
-    PDFName.of('FontFile2'),
-    PDFName.of('FontFile3'),
-  ];
-  const visited = new Set<PDFDict>();
-  let remappedCount = 0;
-
-  const inspectDict = (dict: PDFDict) => {
-    if (visited.has(dict)) return;
-    visited.add(dict);
-
-    const typeObj = context.lookup(dict.get(typeKey));
-    const subtypeObj = context.lookup(dict.get(subtypeKey));
-    const baseFontObj = context.lookup(dict.get(baseFontKey));
-
-    const isFontDict =
-      typeObj === fontVal ||
-      (baseFontObj instanceof PDFName &&
-        (subtypeObj === type1Val || subtypeObj === trueTypeVal));
-
-    if (isFontDict && baseFontObj instanceof PDFName) {
-      const baseFontName = baseFontObj.decodeText();
-      const mappedArial = HELVETICA_TO_ARIAL_FONT_MAP[baseFontName];
-      if (mappedArial && (subtypeObj === type1Val || subtypeObj === trueTypeVal || !subtypeObj)) {
-        const descObj = context.lookup(dict.get(fontDescKey));
-        const descDict = descObj instanceof PDFDict ? descObj : null;
-        const isEmbedded = Boolean(
-          descDict && fontFileKeys.some((k) => descDict.has(k))
-        );
-        if (!isEmbedded) {
-          dict.set(baseFontKey, PDFName.of(mappedArial));
-          if (subtypeObj === type1Val) {
-            dict.set(subtypeKey, trueTypeVal);
-          }
-          if (descDict) {
-            const descFontName = context.lookup(descDict.get(fontNameKey));
-            if (
-              descFontName instanceof PDFName &&
-              descFontName.decodeText() === baseFontName
-            ) {
-              descDict.set(fontNameKey, PDFName.of(mappedArial));
-            }
-          }
-          remappedCount += 1;
-        }
-      }
-    }
-
-    // Also inspect any inline child PDFDicts (e.g. inline /Resources -> /Font dicts)
-    for (const [, val] of dict.entries()) {
-      if (val instanceof PDFDict) {
-        inspectDict(val);
-      }
-    }
-  };
-
-  for (const [, obj] of context.enumerateIndirectObjects()) {
-    if (obj instanceof PDFDict) {
-      inspectDict(obj);
-    }
-  }
-
-  return remappedCount;
-}
 
 export interface BuildNativePrintPdfOptions {
   pdfDoc: PDFDocumentProxy;
@@ -386,19 +298,14 @@ export async function buildNativePrintPdfBytes(
       !settings.bleedMarks &&
       settings.orientation === 'auto';
 
-    const readySrcPdf = await PDFDocument.load(vectorSourceBytes, { ignoreEncryption: true });
-    const remappedSourceFonts = remapUnembeddedHelveticaToArial(readySrcPdf);
-
     if (isDirectPassThrough) {
-      const firstPageObj = readySrcPdf.getPage(0);
+      const firstPageObj = subsetPdf.getPage(0);
       const { visW, visH } = getPageCropAndVisualSize(firstPageObj);
       firstPaperWIn = Math.max(0.1, visW / 72);
       firstPaperHIn = Math.max(0.1, visH / 72);
-      const finalDirectBytes =
-        remappedSourceFonts > 0 ? await readySrcPdf.save() : vectorSourceBytes;
       onProgress?.({ current: targetPages.length, total: targetPages.length });
       return {
-        pdfBytes: finalDirectBytes,
+        pdfBytes: vectorSourceBytes,
         firstPaperWIn,
         firstPaperHIn,
         sheetCount: targetPages.length,
@@ -407,6 +314,7 @@ export async function buildNativePrintPdfBytes(
       };
     }
 
+    const readySrcPdf = await PDFDocument.load(vectorSourceBytes, { ignoreEncryption: true });
     const outPdf = await PDFDocument.create();
     const tileLabelFont = settings.tileLargePages
       ? await outPdf.embedFont(StandardFonts.Courier)
@@ -662,7 +570,6 @@ export async function buildNativePrintPdfBytes(
     }
 
     if (signal.aborted) return null;
-    remapUnembeddedHelveticaToArial(outPdf);
     const pdfBytes = await outPdf.save();
     return {
       pdfBytes,
