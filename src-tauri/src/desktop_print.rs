@@ -1,0 +1,1260 @@
+use serde::{Deserialize, Serialize};
+use tauri::{Manager, WebviewWindow};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPrinterPaperSize {
+    pub id: String,
+    pub label: String,
+    pub width_in: f64,
+    pub height_in: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareMarginIn {
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub left: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPrinterInfo {
+    pub name: String,
+    pub is_default: bool,
+    pub hardware_margin_in: Option<HardwareMarginIn>,
+    pub supports_duplex: Option<bool>,
+    pub trays: Option<Vec<String>>,
+    pub paper_sizes: Option<Vec<DesktopPrinterPaperSize>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativePrintMetadata {
+    pub job_name: String,
+    pub printer_name: String,
+    pub copies: u32,
+    pub collate: bool,
+    pub duplex: String,
+    #[serde(default)]
+    pub paper_tray: Option<String>,
+    pub paper_width_in: f64,
+    pub paper_height_in: f64,
+    pub landscape: bool,
+    pub print_as_image: bool,
+    pub print_as_image_dpi: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopNativePrintResult {
+    pub dispatched: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Incomplete percent-encoding in x-print-payload header".to_string());
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "Invalid UTF-8 in percent-encoded sequence".to_string())?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| format!("Invalid hex in percent-encoded sequence: %{hex}"))?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("Decoded x-print-payload is not valid UTF-8: {e}"))
+}
+
+#[tauri::command]
+pub async fn desktop_list_printers() -> Result<Vec<DesktopPrinterInfo>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(windows_impl::list_printers)
+            .await
+            .map_err(|e| format!("Printer enumeration task failed: {e}"))?
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_open_printer_properties(
+    window: WebviewWindow,
+    printer_name: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd_raw = window
+            .hwnd()
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+
+        tauri::async_runtime::spawn_blocking(move || {
+            windows_impl::open_printer_properties(hwnd_raw, &printer_name)
+        })
+        .await
+        .map_err(|e| format!("Printer properties task failed: {e}"))?
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, printer_name);
+        Err("Printer properties dialog is only supported on Windows".into())
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_print_pdf_native(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<DesktopNativePrintResult, String> {
+    let raw_header = request
+        .headers()
+        .get("x-print-payload")
+        .ok_or_else(|| "Missing x-print-payload header".to_string())?
+        .to_str()
+        .map_err(|e| format!("Invalid x-print-payload header: {e}"))?;
+
+    let json_str = percent_decode(raw_header)?;
+    let meta: NativePrintMetadata = serde_json::from_str(&json_str)
+        .map_err(|e| format!("Failed to parse x-print-payload JSON: {e}"))?;
+
+    let pdf_bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("Expected raw binary PDF body for desktop_print_pdf_native".to_string());
+        }
+    };
+
+    if pdf_bytes.is_empty() {
+        return Err("PDF payload is empty".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let resource_dir = app.path().resource_dir().ok();
+        tauri::async_runtime::spawn_blocking(move || {
+            windows_impl::print_pdf_native(resource_dir.as_deref(), &meta, &pdf_bytes)
+        })
+        .await
+        .map_err(|e| format!("Native print task failed: {e}"))?
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(move || {
+            unix_impl::print_pdf_native(&meta, &pdf_bytes)
+        })
+        .await
+        .map_err(|e| format!("Native print task failed: {e}"))?
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_impl {
+    use super::{
+        DesktopNativePrintResult, DesktopPrinterInfo, DesktopPrinterPaperSize, HardwareMarginIn,
+        NativePrintMetadata,
+    };
+    use pdfium_render::prelude::*;
+    use std::ffi::c_void;
+    use std::path::{Path, PathBuf};
+    use windows::core::{s, w, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::{
+        CreateDCW, DeleteDC, GetDeviceCaps, RestoreDC, SaveDC, SetBrushOrgEx, SetMapMode,
+        SetStretchBltMode, SetViewportExtEx, SetWindowExtEx, StretchDIBits, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_FALSE, DMCOLLATE_TRUE,
+        DMDUP_HORIZONTAL, DMDUP_SIMPLEX, DMDUP_VERTICAL, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT,
+        DM_COLLATE, DM_COPIES, DM_DEFAULTSOURCE, DM_DUPLEX, DM_IN_BUFFER, DM_IN_PROMPT,
+        DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH,
+        DM_PRINTQUALITY, DM_YRESOLUTION, HALFTONE, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY,
+        MM_ANISOTROPIC, PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH,
+        POSTSCRIPT_PASSTHROUGH, QUERYESCSUPPORT, SRCCOPY, VERTRES,
+    };
+    use windows::Win32::Graphics::Printing::{
+        ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW,
+        PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_2W,
+    };
+    use windows::Win32::Storage::Xps::{
+        AbortDoc, DeviceCapabilitiesW, EndDoc, EndPage, ExtEscape, StartDocW, StartPage,
+        DC_BINNAMES, DC_BINS, DC_DUPLEX, DC_PAPERNAMES, DC_PAPERS, DC_PAPERSIZE, DOCINFOW,
+    };
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    struct PrinterHandleGuard(PRINTER_HANDLE);
+
+    impl Drop for PrinterHandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = ClosePrinter(self.0);
+            }
+        }
+    }
+
+    struct DcGuard(HDC);
+
+    impl Drop for DcGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+
+    struct PrintDocGuard {
+        hdc: HDC,
+        active: bool,
+    }
+
+    impl Drop for PrintDocGuard {
+        fn drop(&mut self) {
+            if self.active {
+                unsafe {
+                    let _ = AbortDoc(self.hdc);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn decode_fixed_wide(slice: &[u16]) -> String {
+        let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        String::from_utf16_lossy(&slice[..len]).trim().to_string()
+    }
+
+    fn round_decimals(value: f64, places: u32) -> f64 {
+        let factor = 10_f64.powi(places as i32);
+        (value * factor).round() / factor
+    }
+
+    fn get_default_printer_name() -> Option<String> {
+        unsafe {
+            let mut needed: u32 = 0;
+            let _ = GetDefaultPrinterW(None, &mut needed);
+            if needed == 0 {
+                return None;
+            }
+
+            let mut buf = vec![0u16; needed as usize];
+            if GetDefaultPrinterW(Some(PWSTR(buf.as_mut_ptr())), &mut needed).as_bool() {
+                let name = decode_fixed_wide(&buf);
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+            None
+        }
+    }
+
+    fn query_hardware_margins(name_wide: &[u16]) -> Option<HardwareMarginIn> {
+        unsafe {
+            let hdc = CreateDCW(
+                w!("WINSPOOL"),
+                PCWSTR(name_wide.as_ptr()),
+                PCWSTR::null(),
+                None,
+            );
+            if hdc.is_invalid() {
+                return None;
+            }
+
+            let dpi_x = GetDeviceCaps(Some(hdc), LOGPIXELSX);
+            let dpi_y = GetDeviceCaps(Some(hdc), LOGPIXELSY);
+            let phys_w = GetDeviceCaps(Some(hdc), PHYSICALWIDTH);
+            let phys_h = GetDeviceCaps(Some(hdc), PHYSICALHEIGHT);
+            let horz_res = GetDeviceCaps(Some(hdc), HORZRES);
+            let vert_res = GetDeviceCaps(Some(hdc), VERTRES);
+            let off_x = GetDeviceCaps(Some(hdc), PHYSICALOFFSETX);
+            let off_y = GetDeviceCaps(Some(hdc), PHYSICALOFFSETY);
+
+            let _ = DeleteDC(hdc);
+
+            if dpi_x <= 0 || dpi_y <= 0 {
+                return None;
+            }
+
+            let left = round_decimals(off_x.max(0) as f64 / dpi_x as f64, 4);
+            let top = round_decimals(off_y.max(0) as f64 / dpi_y as f64, 4);
+            let right = round_decimals((phys_w - off_x - horz_res).max(0) as f64 / dpi_x as f64, 4);
+            let bottom =
+                round_decimals((phys_h - off_y - vert_res).max(0) as f64 / dpi_y as f64, 4);
+
+            Some(HardwareMarginIn {
+                top,
+                right,
+                bottom,
+                left,
+            })
+        }
+    }
+
+    fn query_supports_duplex(name_wide: &[u16], port_pcwstr: PCWSTR) -> Option<bool> {
+        unsafe {
+            let res = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                port_pcwstr,
+                DC_DUPLEX,
+                None,
+                None,
+            );
+            if res < 0 {
+                None
+            } else {
+                Some(res == 1)
+            }
+        }
+    }
+
+    fn query_trays(name_wide: &[u16], port_pcwstr: PCWSTR) -> Option<Vec<String>> {
+        unsafe {
+            let count = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                port_pcwstr,
+                DC_BINNAMES,
+                None,
+                None,
+            );
+            if count <= 0 {
+                return None;
+            }
+
+            let count_usize = count as usize;
+            let mut buf = vec![0u16; count_usize * 24];
+            let filled = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                port_pcwstr,
+                DC_BINNAMES,
+                Some(PWSTR(buf.as_mut_ptr())),
+                None,
+            );
+            if filled <= 0 {
+                return None;
+            }
+
+            let actual = (filled as usize).min(count_usize);
+            let mut trays = Vec::with_capacity(actual);
+            for chunk in buf.chunks_exact(24).take(actual) {
+                let name = decode_fixed_wide(chunk);
+                if !name.is_empty() && !trays.contains(&name) {
+                    trays.push(name);
+                }
+            }
+
+            if trays.is_empty() {
+                None
+            } else {
+                Some(trays)
+            }
+        }
+    }
+
+    fn query_paper_sizes(
+        name_wide: &[u16],
+        port_pcwstr: PCWSTR,
+    ) -> Option<Vec<DesktopPrinterPaperSize>> {
+        unsafe {
+            let paper_id_count = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                port_pcwstr,
+                DC_PAPERS,
+                None,
+                None,
+            );
+            let paper_name_count = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                port_pcwstr,
+                DC_PAPERNAMES,
+                None,
+                None,
+            );
+            let paper_size_count = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                port_pcwstr,
+                DC_PAPERSIZE,
+                None,
+                None,
+            );
+
+            if paper_id_count <= 0 || paper_name_count <= 0 || paper_size_count <= 0 {
+                return None;
+            }
+
+            let mut paper_ids = vec![0u16; paper_id_count as usize];
+            let filled_ids = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                port_pcwstr,
+                DC_PAPERS,
+                Some(PWSTR(paper_ids.as_mut_ptr())),
+                None,
+            );
+
+            let mut paper_names = vec![0u16; paper_name_count as usize * 64];
+            let filled_names = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                port_pcwstr,
+                DC_PAPERNAMES,
+                Some(PWSTR(paper_names.as_mut_ptr())),
+                None,
+            );
+
+            let mut paper_dims = vec![POINT::default(); paper_size_count as usize];
+            let filled_dims = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                port_pcwstr,
+                DC_PAPERSIZE,
+                Some(PWSTR(paper_dims.as_mut_ptr() as *mut u16)),
+                None,
+            );
+
+            if filled_ids <= 0 || filled_names <= 0 || filled_dims <= 0 {
+                return None;
+            }
+
+            let count = (filled_ids as usize)
+                .min(filled_names as usize)
+                .min(filled_dims as usize);
+
+            let mut result = Vec::with_capacity(count);
+            for i in 0..count {
+                let label = decode_fixed_wide(&paper_names[i * 64..(i + 1) * 64]);
+                let width_in = round_decimals(paper_dims[i].x as f64 / 254.0, 3);
+                let height_in = round_decimals(paper_dims[i].y as f64 / 254.0, 3);
+
+                if label.is_empty() || width_in <= 0.0 || height_in <= 0.0 {
+                    continue;
+                }
+
+                result.push(DesktopPrinterPaperSize {
+                    id: paper_ids[i].to_string(),
+                    label,
+                    width_in,
+                    height_in,
+                });
+            }
+
+            if result.is_empty() {
+                None
+            } else {
+                Some(result)
+            }
+        }
+    }
+
+    pub fn list_printers() -> Result<Vec<DesktopPrinterInfo>, String> {
+        let default_printer = get_default_printer_name();
+
+        let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+        let mut needed: u32 = 0;
+        let mut returned: u32 = 0;
+
+        unsafe {
+            let _ = EnumPrintersW(flags, PCWSTR::null(), 2, None, &mut needed, &mut returned);
+        }
+
+        if needed == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut buf = vec![0u8; needed as usize];
+        unsafe {
+            EnumPrintersW(
+                flags,
+                PCWSTR::null(),
+                2,
+                Some(&mut buf),
+                &mut needed,
+                &mut returned,
+            )
+            .map_err(|e| format!("EnumPrintersW failed: {e}"))?;
+        }
+
+        let info_slice = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, returned as usize)
+        };
+
+        let mut printers = Vec::with_capacity(info_slice.len());
+        for info in info_slice {
+            if info.pPrinterName.is_null() {
+                continue;
+            }
+
+            let name = unsafe { info.pPrinterName.to_string() }
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+
+            let name_wide = to_wide_null(&name);
+            let port_wide = if !info.pPortName.is_null() {
+                unsafe { info.pPortName.to_string() }
+                    .ok()
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .map(|p| to_wide_null(&p))
+            } else {
+                None
+            };
+            let port_pcwstr = port_wide
+                .as_ref()
+                .map(|w| PCWSTR(w.as_ptr()))
+                .unwrap_or_else(PCWSTR::null);
+
+            let is_default = default_printer
+                .as_deref()
+                .map(|def| def.eq_ignore_ascii_case(&name))
+                .unwrap_or(false);
+
+            let hardware_margin_in = query_hardware_margins(&name_wide);
+            let supports_duplex = query_supports_duplex(&name_wide, port_pcwstr);
+            let trays = query_trays(&name_wide, port_pcwstr);
+            let paper_sizes = query_paper_sizes(&name_wide, port_pcwstr);
+
+            printers.push(DesktopPrinterInfo {
+                name,
+                is_default,
+                hardware_margin_in,
+                supports_duplex,
+                trays,
+                paper_sizes,
+            });
+        }
+
+        printers.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        Ok(printers)
+    }
+
+    pub fn open_printer_properties(hwnd_raw: isize, printer_name: &str) -> Result<(), String> {
+        let trimmed = printer_name.trim();
+        if trimmed.is_empty() {
+            return Err("Printer name cannot be empty".into());
+        }
+
+        let name_wide = to_wide_null(trimmed);
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+
+        unsafe {
+            let mut hprinter = PRINTER_HANDLE::default();
+            OpenPrinterW(PCWSTR(name_wide.as_ptr()), &mut hprinter, None)
+                .map_err(|e| format!("Failed to open printer '{trimmed}': {e}"))?;
+            let _guard = PrinterHandleGuard(hprinter);
+
+            let needed = DocumentPropertiesW(
+                Some(hwnd),
+                hprinter,
+                PCWSTR(name_wide.as_ptr()),
+                None,
+                None,
+                0,
+            );
+            if needed <= 0 {
+                return Err(format!(
+                    "Failed to query DEVMODE size for printer '{trimmed}'"
+                ));
+            }
+
+            let mut devmode_buf = vec![0u64; (needed as usize).div_ceil(8)];
+            let devmode_ptr = devmode_buf.as_mut_ptr() as *mut DEVMODEW;
+
+            let init_res = DocumentPropertiesW(
+                Some(hwnd),
+                hprinter,
+                PCWSTR(name_wide.as_ptr()),
+                Some(devmode_ptr),
+                None,
+                DM_OUT_BUFFER.0,
+            );
+            if init_res < 0 {
+                return Err(format!(
+                    "Failed to read default printer settings for '{trimmed}'"
+                ));
+            }
+
+            let prompt_res = DocumentPropertiesW(
+                Some(hwnd),
+                hprinter,
+                PCWSTR(name_wide.as_ptr()),
+                Some(devmode_ptr),
+                Some(devmode_ptr as *const DEVMODEW),
+                (DM_IN_BUFFER | DM_IN_PROMPT | DM_OUT_BUFFER).0,
+            );
+            if prompt_res < 0 {
+                return Err(format!(
+                    "Failed to open printer properties dialog for '{trimmed}'"
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn bind_pdfium(resource_dir: Option<&Path>) -> Result<Pdfium, String> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+
+        // 1. Tauri resource_dir
+        if let Some(dir) = resource_dir {
+            candidates.push(dir.join("pdfium.dll"));
+            candidates.push(dir.join("resources").join("pdfium.dll"));
+        }
+
+        // 2. Dev fallback: src-tauri/resources/pdfium.dll
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("resources")
+                .join("pdfium.dll"),
+        );
+        candidates.push(PathBuf::from("src-tauri").join("resources").join("pdfium.dll"));
+
+        // 3. Directory next to current executable
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                candidates.push(exe_dir.join("pdfium.dll"));
+                candidates.push(exe_dir.join("resources").join("pdfium.dll"));
+            }
+        }
+
+        let mut errors: Vec<String> = Vec::new();
+        for path in &candidates {
+            if path.is_file() {
+                match Pdfium::bind_to_library(path) {
+                    Ok(bindings) => return Ok(Pdfium::new(bindings)),
+                    Err(e) => errors.push(format!("{}: {e}", path.display())),
+                }
+            }
+        }
+
+        // 4. System PATH
+        match Pdfium::bind_to_system_library() {
+            Ok(bindings) => Ok(Pdfium::new(bindings)),
+            Err(sys_err) => {
+                let searched: Vec<String> = candidates
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                let detail = if errors.is_empty() {
+                    format!("system PATH: {sys_err}")
+                } else {
+                    format!("{}; system PATH: {sys_err}", errors.join("; "))
+                };
+                Err(format!(
+                    "Could not load pdfium.dll. Searched: [{}]. Errors: {detail}",
+                    searched.join(", ")
+                ))
+            }
+        }
+    }
+
+    fn find_bin_id_for_tray(name_wide: &[u16], tray_name: &str) -> Option<i16> {
+        let target = tray_name.trim();
+        if target.is_empty() {
+            return None;
+        }
+
+        unsafe {
+            let bin_name_count = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                PCWSTR::null(),
+                DC_BINNAMES,
+                None,
+                None,
+            );
+            let bin_id_count = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                PCWSTR::null(),
+                DC_BINS,
+                None,
+                None,
+            );
+            if bin_name_count <= 0 || bin_id_count <= 0 {
+                return None;
+            }
+
+            let mut names_buf = vec![0u16; bin_name_count as usize * 24];
+            let filled_names = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                PCWSTR::null(),
+                DC_BINNAMES,
+                Some(PWSTR(names_buf.as_mut_ptr())),
+                None,
+            );
+
+            let mut bins_buf = vec![0u16; bin_id_count as usize];
+            let filled_bins = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                PCWSTR::null(),
+                DC_BINS,
+                Some(PWSTR(bins_buf.as_mut_ptr())),
+                None,
+            );
+
+            if filled_names <= 0 || filled_bins <= 0 {
+                return None;
+            }
+
+            let count = (filled_names as usize).min(filled_bins as usize);
+            for i in 0..count {
+                let name = decode_fixed_wide(&names_buf[i * 24..(i + 1) * 24]);
+                if name.eq_ignore_ascii_case(target) {
+                    return Some(bins_buf[i] as i16);
+                }
+            }
+        }
+
+        None
+    }
+
+    type FpdfRenderPageFn = unsafe extern "system" fn(
+        dc: *mut c_void,
+        page: FPDF_PAGE,
+        start_x: i32,
+        start_y: i32,
+        size_x: i32,
+        size_y: i32,
+        rotate: i32,
+        flags: i32,
+    );
+
+    type FpdfSetPrintModeFn = unsafe extern "system" fn(mode: i32);
+
+    fn resolve_fpdf_render_page() -> Result<FpdfRenderPageFn, String> {
+        unsafe {
+            let hmod = GetModuleHandleW(w!("pdfium.dll"))
+                .map_err(|e| format!("Failed to locate loaded pdfium.dll module: {e}"))?;
+            let proc = GetProcAddress(hmod, s!("FPDF_RenderPage")).ok_or_else(|| {
+                "pdfium.dll does not export FPDF_RenderPage (Windows GDI vector rendering symbol)"
+                    .to_string()
+            })?;
+            Ok(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                FpdfRenderPageFn,
+            >(proc))
+        }
+    }
+
+    fn resolve_fpdf_set_print_mode() -> Option<FpdfSetPrintModeFn> {
+        unsafe {
+            let hmod = GetModuleHandleW(w!("pdfium.dll")).ok()?;
+            let proc = GetProcAddress(hmod, s!("FPDF_SetPrintMode"))?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                FpdfSetPrintModeFn,
+            >(proc))
+        }
+    }
+
+    struct RawPdfDocGuard<'a> {
+        bindings: &'a dyn PdfiumLibraryBindings,
+        handle: FPDF_DOCUMENT,
+    }
+
+    impl Drop for RawPdfDocGuard<'_> {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                self.bindings.FPDF_CloseDocument(self.handle);
+            }
+        }
+    }
+
+    struct RawPdfPageGuard<'a> {
+        bindings: &'a dyn PdfiumLibraryBindings,
+        handle: FPDF_PAGE,
+    }
+
+    impl Drop for RawPdfPageGuard<'_> {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                self.bindings.FPDF_ClosePage(self.handle);
+            }
+        }
+    }
+
+    pub fn print_pdf_native(
+        resource_dir: Option<&Path>,
+        meta: &NativePrintMetadata,
+        pdf_bytes: &[u8],
+    ) -> Result<DesktopNativePrintResult, String> {
+        let printer_name = meta.printer_name.trim();
+        if printer_name.is_empty() {
+            return Err("Printer name cannot be empty".into());
+        }
+
+        let pdfium = bind_pdfium(resource_dir)?;
+        let (render_page_fn, set_print_mode_fn) = if !meta.print_as_image {
+            (
+                Some(resolve_fpdf_render_page()?),
+                resolve_fpdf_set_print_mode(),
+            )
+        } else {
+            (None, None)
+        };
+
+        let name_wide = to_wide_null(printer_name);
+        let job_title = if meta.job_name.trim().is_empty() {
+            "HezPDF Studio Document"
+        } else {
+            meta.job_name.trim()
+        };
+        let job_name_wide = to_wide_null(job_title);
+
+        unsafe {
+            let mut hprinter = PRINTER_HANDLE::default();
+            OpenPrinterW(PCWSTR(name_wide.as_ptr()), &mut hprinter, None)
+                .map_err(|e| format!("Failed to open printer '{printer_name}': {e}"))?;
+            let _printer_guard = PrinterHandleGuard(hprinter);
+
+            let needed = DocumentPropertiesW(
+                None,
+                hprinter,
+                PCWSTR(name_wide.as_ptr()),
+                None,
+                None,
+                0,
+            );
+            if needed <= 0 {
+                return Err(format!(
+                    "Failed to query DEVMODE size for printer '{printer_name}'"
+                ));
+            }
+
+            let mut devmode_buf = vec![0u64; (needed as usize).div_ceil(8)];
+            let devmode_ptr = devmode_buf.as_mut_ptr() as *mut DEVMODEW;
+
+            let init_res = DocumentPropertiesW(
+                None,
+                hprinter,
+                PCWSTR(name_wide.as_ptr()),
+                Some(devmode_ptr),
+                None,
+                DM_OUT_BUFFER.0,
+            );
+            if init_res < 0 {
+                return Err(format!(
+                    "Failed to read default DEVMODE for printer '{printer_name}'"
+                ));
+            }
+
+            {
+                let dm = &mut *devmode_ptr;
+                let copies = meta.copies.max(1).min(i16::MAX as u32) as i16;
+                dm.Anonymous1.Anonymous1.dmCopies = copies;
+                dm.dmFields |= DM_COPIES;
+
+                dm.dmCollate = if meta.collate {
+                    DMCOLLATE_TRUE
+                } else {
+                    DMCOLLATE_FALSE
+                };
+                dm.dmFields |= DM_COLLATE;
+
+                dm.dmDuplex = match meta.duplex.as_str() {
+                    "long-edge" => DMDUP_VERTICAL,
+                    "short-edge" => DMDUP_HORIZONTAL,
+                    _ => DMDUP_SIMPLEX,
+                };
+                dm.dmFields |= DM_DUPLEX;
+
+                dm.Anonymous1.Anonymous1.dmOrientation = if meta.landscape {
+                    DMORIENT_LANDSCAPE as i16
+                } else {
+                    DMORIENT_PORTRAIT as i16
+                };
+                dm.dmFields |= DM_ORIENTATION;
+
+                if meta.paper_width_in > 0.0 && meta.paper_height_in > 0.0 {
+                    dm.Anonymous1.Anonymous1.dmPaperSize = 0;
+                    dm.Anonymous1.Anonymous1.dmPaperWidth = (meta.paper_width_in * 254.0)
+                        .round()
+                        .clamp(1.0, i16::MAX as f64)
+                        as i16;
+                    dm.Anonymous1.Anonymous1.dmPaperLength = (meta.paper_height_in * 254.0)
+                        .round()
+                        .clamp(1.0, i16::MAX as f64)
+                        as i16;
+                    dm.dmFields |= DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH;
+                }
+
+                if let Some(ref tray) = meta.paper_tray {
+                    if let Some(bin_id) = find_bin_id_for_tray(&name_wide, tray) {
+                        dm.Anonymous1.Anonymous1.dmDefaultSource = bin_id;
+                        dm.dmFields |= DM_DEFAULTSOURCE;
+                    }
+                }
+
+                dm.Anonymous1.Anonymous1.dmPrintQuality = 600;
+                dm.dmYResolution = 600;
+                dm.dmFields |= DM_PRINTQUALITY | DM_YRESOLUTION;
+            }
+
+            let merge_res = DocumentPropertiesW(
+                None,
+                hprinter,
+                PCWSTR(name_wide.as_ptr()),
+                Some(devmode_ptr),
+                Some(devmode_ptr as *const DEVMODEW),
+                (DM_IN_BUFFER | DM_OUT_BUFFER).0,
+            );
+            if merge_res < 0 {
+                return Err(format!(
+                    "Failed to apply print settings to DEVMODE for printer '{printer_name}'"
+                ));
+            }
+
+            let hdc = CreateDCW(
+                w!("WINSPOOL"),
+                PCWSTR(name_wide.as_ptr()),
+                PCWSTR::null(),
+                Some(devmode_ptr as *const DEVMODEW),
+            );
+            if hdc.is_invalid() {
+                return Err(format!(
+                    "Failed to create printer device context for '{printer_name}'"
+                ));
+            }
+            let _dc_guard = DcGuard(hdc);
+
+            let doc_info = DOCINFOW {
+                cbSize: std::mem::size_of::<DOCINFOW>() as i32,
+                lpszDocName: PCWSTR(job_name_wide.as_ptr()),
+                lpszOutput: PCWSTR::null(),
+                lpszDatatype: PCWSTR::null(),
+                fwType: 0,
+            };
+
+            let doc_id = StartDocW(hdc, &doc_info);
+            if doc_id <= 0 {
+                return Err(format!(
+                    "StartDocW failed for printer '{printer_name}' (code {doc_id})"
+                ));
+            }
+            let mut doc_guard = PrintDocGuard { hdc, active: true };
+
+            if let Some(fpdf_render_page) = render_page_fn {
+                // True Vector printing path via PDFium FPDF_RenderPage directly onto Win32 HDC
+                if let Some(fpdf_set_print_mode) = set_print_mode_fn {
+                    let ps_escape = POSTSCRIPT_PASSTHROUGH as i32;
+                    let ps_escape_bytes = ps_escape.to_ne_bytes();
+                    let supports_ps = ExtEscape(
+                        hdc,
+                        QUERYESCSUPPORT as i32,
+                        Some(&ps_escape_bytes),
+                        None,
+                    ) > 0;
+                    if supports_ps {
+                        // FPDF_PRINTMODE_POSTSCRIPT3
+                        fpdf_set_print_mode(3);
+                    }
+                }
+
+                let bindings = pdfium.bindings();
+                let doc_handle = bindings.FPDF_LoadMemDocument(pdf_bytes, None);
+                if doc_handle.is_null() {
+                    return Err("Failed to load PDF document with PDFium".into());
+                }
+                let _raw_doc = RawPdfDocGuard {
+                    bindings,
+                    handle: doc_handle,
+                };
+
+                let page_count = bindings.FPDF_GetPageCount(doc_handle);
+                if page_count <= 0 {
+                    return Err("PDF document contains no pages".into());
+                }
+
+                for page_idx in 0..page_count {
+                    let page_handle = bindings.FPDF_LoadPage(doc_handle, page_idx);
+                    if page_handle.is_null() {
+                        return Err(format!("Failed to load PDF page {}", page_idx + 1));
+                    }
+                    let _raw_page = RawPdfPageGuard {
+                        bindings,
+                        handle: page_handle,
+                    };
+
+                    let start_page_res = StartPage(hdc);
+                    if start_page_res <= 0 {
+                        return Err(format!(
+                            "StartPage failed on page {} (code {start_page_res})",
+                            page_idx + 1
+                        ));
+                    }
+
+                    let horz_res = GetDeviceCaps(Some(hdc), HORZRES).max(1);
+                    let vert_res = GetDeviceCaps(Some(hdc), VERTRES).max(1);
+                    let phys_w = GetDeviceCaps(Some(hdc), PHYSICALWIDTH).max(horz_res);
+                    let phys_h = GetDeviceCaps(Some(hdc), PHYSICALHEIGHT).max(vert_res);
+                    let off_x = GetDeviceCaps(Some(hdc), PHYSICALOFFSETX).max(0);
+                    let off_y = GetDeviceCaps(Some(hdc), PHYSICALOFFSETY).max(0);
+
+                    const SUBSAMPLE: i32 = 8;
+                    let saved_dc = SaveDC(hdc);
+                    let (log_w, log_h, log_off_x, log_off_y) = match (
+                        phys_w.checked_mul(SUBSAMPLE),
+                        phys_h.checked_mul(SUBSAMPLE),
+                        off_x.checked_mul(SUBSAMPLE),
+                        off_y.checked_mul(SUBSAMPLE),
+                    ) {
+                        (Some(sw), Some(sh), Some(sx), Some(sy)) => {
+                            let _ = SetMapMode(hdc, MM_ANISOTROPIC);
+                            let _ = SetWindowExtEx(hdc, sw, sh, None);
+                            let _ = SetViewportExtEx(hdc, phys_w, phys_h, None);
+                            (sw, sh, sx, sy)
+                        }
+                        _ => (phys_w, phys_h, off_x, off_y),
+                    };
+
+                    fpdf_render_page(
+                        hdc.0 as *mut c_void,
+                        page_handle,
+                        -log_off_x,
+                        -log_off_y,
+                        log_w,
+                        log_h,
+                        0,
+                        0x0800 | 0x0001, // FPDF_PRINTING | FPDF_ANNOT
+                    );
+
+                    if saved_dc != 0 {
+                        let _ = RestoreDC(hdc, saved_dc);
+                    }
+
+                    let end_page_res = EndPage(hdc);
+                    if end_page_res <= 0 {
+                        return Err(format!(
+                            "EndPage failed on page {} (code {end_page_res})",
+                            page_idx + 1
+                        ));
+                    }
+                }
+            } else {
+                // Optional Raster ("Print as Image") path
+                const MAX_RASTER_DIM: i32 = 14400;
+
+                let document = pdfium
+                    .load_pdf_from_byte_slice(pdf_bytes, None)
+                    .map_err(|e| format!("Failed to load PDF document with PDFium: {e}"))?;
+
+                if document.pages().is_empty() {
+                    return Err("PDF document contains no pages".into());
+                }
+
+                for (idx, page) in document.pages().iter().enumerate() {
+                    let start_page_res = StartPage(hdc);
+                    if start_page_res <= 0 {
+                        return Err(format!(
+                            "StartPage failed on page {} (code {start_page_res})",
+                            idx + 1
+                        ));
+                    }
+
+                    let horz_res = GetDeviceCaps(Some(hdc), HORZRES).max(1);
+                    let vert_res = GetDeviceCaps(Some(hdc), VERTRES).max(1);
+                    let phys_w = GetDeviceCaps(Some(hdc), PHYSICALWIDTH).max(horz_res);
+                    let phys_h = GetDeviceCaps(Some(hdc), PHYSICALHEIGHT).max(vert_res);
+                    let off_x = GetDeviceCaps(Some(hdc), PHYSICALOFFSETX).max(0);
+                    let off_y = GetDeviceCaps(Some(hdc), PHYSICALOFFSETY).max(0);
+
+                    let dpi = meta.print_as_image_dpi.clamp(72, 1200) as f32;
+                    let page_w_in = (page.width().value / 72.0).max(0.1);
+                    let page_h_in = (page.height().value / 72.0).max(0.1);
+                    let target_w_from_dpi = (page_w_in * dpi).round().max(1.0) as i32;
+                    let target_h_from_dpi = (page_h_in * dpi).round().max(1.0) as i32;
+                    let raw_target_w = target_w_from_dpi.min(phys_w.max(target_w_from_dpi));
+                    let raw_target_h = target_h_from_dpi.min(phys_h.max(target_h_from_dpi));
+                    let max_dim = raw_target_w.max(raw_target_h);
+                    let (target_w, target_h) = if max_dim > MAX_RASTER_DIM {
+                        let scale = MAX_RASTER_DIM as f32 / max_dim as f32;
+                        (
+                            ((raw_target_w as f32 * scale).round() as i32).max(1),
+                            ((raw_target_h as f32 * scale).round() as i32).max(1),
+                        )
+                    } else {
+                        (raw_target_w, raw_target_h)
+                    };
+
+                    let render_config = PdfRenderConfig::new()
+                        .set_target_width(target_w)
+                        .set_target_height(target_h)
+                        .use_print_quality(true);
+
+                    let bitmap = page.render_with_config(&render_config).map_err(|e| {
+                        format!("Failed to render page {} as image: {e}", idx + 1)
+                    })?;
+
+                    let bmp_w = bitmap.width() as i32;
+                    let bmp_h = bitmap.height() as i32;
+                    let mut bgra = bitmap.as_rgba_bytes();
+                    for px in bgra.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                    }
+
+                    let bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: bmp_w,
+                            biHeight: -bmp_h, // top-down DIB
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            biSizeImage: 0,
+                            biXPelsPerMeter: 0,
+                            biYPelsPerMeter: 0,
+                            biClrUsed: 0,
+                            biClrImportant: 0,
+                        },
+                        bmiColors: [Default::default()],
+                    };
+
+                    let _ = SetStretchBltMode(hdc, HALFTONE);
+                    let _ = SetBrushOrgEx(hdc, 0, 0, None);
+
+                    let lines = StretchDIBits(
+                        hdc,
+                        -off_x,
+                        -off_y,
+                        phys_w,
+                        phys_h,
+                        0,
+                        0,
+                        bmp_w,
+                        bmp_h,
+                        Some(bgra.as_ptr() as *const c_void),
+                        &bmi,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                    if lines == 0 {
+                        return Err(format!("StretchDIBits failed on page {}", idx + 1));
+                    }
+
+                    let end_page_res = EndPage(hdc);
+                    if end_page_res <= 0 {
+                        return Err(format!(
+                            "EndPage failed on page {} (code {end_page_res})",
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+
+            let end_doc_res = EndDoc(hdc);
+            doc_guard.active = false;
+            if end_doc_res <= 0 {
+                return Err(format!(
+                    "EndDoc failed for printer '{printer_name}' (code {end_doc_res})"
+                ));
+            }
+        }
+
+        Ok(DesktopNativePrintResult {
+            dispatched: true,
+            cancelled: None,
+            error: None,
+        })
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod unix_impl {
+    use super::{DesktopNativePrintResult, NativePrintMetadata};
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub fn print_pdf_native(
+        meta: &NativePrintMetadata,
+        pdf_bytes: &[u8],
+    ) -> Result<DesktopNativePrintResult, String> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_path = std::env::temp_dir().join(format!(
+            "hezpdf_print_{}_{}.pdf",
+            std::process::id(),
+            stamp
+        ));
+
+        std::fs::write(&temp_path, pdf_bytes)
+            .map_err(|e| format!("Failed to write temporary print PDF: {e}"))?;
+
+        let mut cmd = Command::new("lp");
+
+        let printer = meta.printer_name.trim();
+        if !printer.is_empty() {
+            cmd.arg("-d").arg(printer);
+        }
+
+        let job_name = meta.job_name.trim();
+        if !job_name.is_empty() {
+            cmd.arg("-t").arg(job_name);
+        }
+
+        cmd.arg("-n").arg(meta.copies.max(1).to_string());
+
+        let sides = match meta.duplex.as_str() {
+            "long-edge" => "two-sided-long-edge",
+            "short-edge" => "two-sided-short-edge",
+            _ => "one-sided",
+        };
+        cmd.arg("-o").arg(format!("sides={sides}"));
+
+        if meta.paper_width_in > 0.0 && meta.paper_height_in > 0.0 {
+            cmd.arg("-o").arg(format!(
+                "media=Custom.{:.3}x{:.3}in",
+                meta.paper_width_in, meta.paper_height_in
+            ));
+        }
+
+        if meta.landscape {
+            cmd.arg("-o").arg("landscape");
+        }
+
+        cmd.arg("-o")
+            .arg(if meta.collate { "collate=true" } else { "collate=false" });
+
+        cmd.arg(&temp_path);
+
+        let output_res = cmd.output();
+        let _ = std::fs::remove_file(&temp_path);
+
+        let output = output_res.map_err(|e| format!("Failed to execute 'lp': {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!("lp exited with status {}: {stderr}", output.status));
+        }
+
+        Ok(DesktopNativePrintResult {
+            dispatched: true,
+            cancelled: None,
+            error: None,
+        })
+    }
+}

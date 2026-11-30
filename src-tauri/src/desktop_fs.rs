@@ -1,0 +1,202 @@
+use std::path::Path;
+use std::process::Command;
+use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
+
+/// Converts a Tauri dialog `FilePath` into a UTF-8 `String`.
+fn file_path_to_string(fp: FilePath) -> Result<String, String> {
+    fp.into_path()
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|e| format!("Failed to resolve selected path: {e}"))
+}
+
+/// Applies `default_dir` to a `FileDialogBuilder` when it points to an existing directory.
+fn apply_default_dir<R: tauri::Runtime>(
+    builder: FileDialogBuilder<R>,
+    default_dir: Option<String>,
+) -> FileDialogBuilder<R> {
+    if let Some(dir) = default_dir {
+        let path = Path::new(&dir);
+        if path.is_dir() {
+            return builder.set_directory(path);
+        }
+    }
+    builder
+}
+
+/// Decodes a percent-encoded UTF-8 string (e.g. from `encodeURIComponent`).
+fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Incomplete percent-encoding in header".to_string());
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "Invalid UTF-8 in percent-encoded sequence".to_string())?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| format!("Invalid hex in percent-encoded sequence: %{hex}"))?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("Decoded path is not valid UTF-8: {e}"))
+}
+
+/// Opens a native file picker filtered to PDF and HezPDF files.
+#[tauri::command]
+pub fn desktop_open_file_dialog(
+    app: tauri::AppHandle,
+    multiple: bool,
+    default_dir: Option<String>,
+) -> Result<Vec<String>, String> {
+    let builder = apply_default_dir(app.dialog().file(), default_dir)
+        .add_filter("PDF & HezPDF Files", &["pdf", "hez"]);
+
+    if multiple {
+        match builder.blocking_pick_files() {
+            Some(paths) => paths.into_iter().map(file_path_to_string).collect(),
+            None => Ok(Vec::new()),
+        }
+    } else {
+        match builder.blocking_pick_file() {
+            Some(path) => Ok(vec![file_path_to_string(path)?]),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+/// Reads raw file bytes and returns them as a binary IPC response (`ArrayBuffer` in JS).
+#[tauri::command]
+pub fn desktop_read_file_bytes(path: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = std::fs::read(&path).map_err(|e| format!("Failed to read file '{path}': {e}"))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Writes raw binary request body bytes to the percent-decoded `x-file-path` header target.
+#[tauri::command]
+pub fn desktop_write_file_bytes(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let raw_header = request
+        .headers()
+        .get("x-file-path")
+        .ok_or_else(|| "Missing x-file-path header".to_string())?
+        .to_str()
+        .map_err(|e| format!("Invalid x-file-path header: {e}"))?;
+
+    let path_str = percent_decode(raw_header)?;
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.as_slice(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("Expected raw binary body for desktop_write_file_bytes".to_string());
+        }
+    };
+
+    let path = Path::new(&path_str);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create parent directory: {e}"))?;
+        }
+    }
+
+    std::fs::write(path, bytes).map_err(|e| format!("Failed to write file '{path_str}': {e}"))
+}
+
+/// Opens a native Save As dialog for PDF documents.
+#[tauri::command]
+pub fn desktop_save_file_as_dialog(
+    app: tauri::AppHandle,
+    default_name: String,
+    default_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let builder = apply_default_dir(app.dialog().file(), default_dir)
+        .add_filter("PDF Document", &["pdf"])
+        .set_file_name(&default_name);
+
+    match builder.blocking_save_file() {
+        Some(path) => Ok(Some(file_path_to_string(path)?)),
+        None => Ok(None),
+    }
+}
+
+/// Opens a native folder picker dialog.
+#[tauri::command]
+pub fn desktop_pick_folder_dialog(
+    app: tauri::AppHandle,
+    default_dir: Option<String>,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    let mut builder = apply_default_dir(app.dialog().file(), default_dir);
+    if let Some(t) = title {
+        builder = builder.set_title(&t);
+    }
+
+    match builder.blocking_pick_folder() {
+        Some(path) => Ok(Some(file_path_to_string(path)?)),
+        None => Ok(None),
+    }
+}
+
+/// Reveals a file or directory in the OS file manager.
+#[tauri::command]
+pub fn desktop_reveal_in_explorer(path: String) -> Result<(), String> {
+    let target = Path::new(&path);
+
+    #[cfg(target_os = "windows")]
+    {
+        if target.exists() {
+            Command::new("explorer")
+                .arg(format!("/select,{path}"))
+                .spawn()
+                .map_err(|e| format!("Failed to launch explorer: {e}"))?;
+        } else if let Some(parent) = target.parent().filter(|p| p.exists()) {
+            Command::new("explorer")
+                .arg(parent)
+                .spawn()
+                .map_err(|e| format!("Failed to open parent directory in explorer: {e}"))?;
+        } else {
+            return Err(format!("Path does not exist: {path}"));
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if target.exists() {
+            Command::new("open")
+                .arg("-R")
+                .arg(&path)
+                .spawn()
+                .map_err(|e| format!("Failed to launch Finder: {e}"))?;
+        } else if let Some(parent) = target.parent().filter(|p| p.exists()) {
+            Command::new("open")
+                .arg(parent)
+                .spawn()
+                .map_err(|e| format!("Failed to open parent directory in Finder: {e}"))?;
+        } else {
+            return Err(format!("Path does not exist: {path}"));
+        }
+        return Ok(());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let open_target = if target.is_dir() {
+            target
+        } else {
+            target
+                .parent()
+                .filter(|p| p.exists())
+                .ok_or_else(|| format!("Path does not exist: {path}"))?
+        };
+        Command::new("xdg-open")
+            .arg(open_target)
+            .spawn()
+            .map_err(|e| format!("Failed to launch file manager: {e}"))?;
+        return Ok(());
+    }
+}

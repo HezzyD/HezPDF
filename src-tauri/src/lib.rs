@@ -1,4 +1,7 @@
-﻿use tauri::{LogicalPosition, LogicalSize, Manager, WebviewWindow};
+﻿mod desktop_fs;
+mod desktop_print;
+
+use tauri::{LogicalPosition, LogicalSize, Manager, WebviewWindow};
 
 #[tauri::command]
 fn app_minimize(window: WebviewWindow) -> Result<(), String> {
@@ -167,20 +170,172 @@ const TITLEBAR_SCRIPT: &str = r#"
 })();
 "#;
 
+const DESKTOP_BRIDGE_SCRIPT: &str = r#"
+(function () {
+  if (window.__HEZPDF_DESKTOP__ && window.__HEZPDF_DESKTOP__.__fsWired) return;
+
+  function tauriInvoke(cmd, args, options) {
+    if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {
+      return window.__TAURI_INTERNALS__.invoke(cmd, args, options);
+    }
+    return Promise.reject(new Error('Tauri internals invoke is unavailable'));
+  }
+
+  function basename(filePath) {
+    const parts = String(filePath).split(/[\\/]/);
+    return parts[parts.length - 1] || filePath;
+  }
+
+  async function readFileFromPath(path) {
+    const buf = await tauriInvoke('desktop_read_file_bytes', { path });
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    return {
+      path,
+      name: basename(path),
+      bytes,
+    };
+  }
+
+  async function openFileDialog(options) {
+    const opts = options || {};
+    const paths = await tauriInvoke('desktop_open_file_dialog', {
+      multiple: Boolean(opts.multiple),
+      defaultDir: opts.defaultDir || null,
+    });
+    if (!Array.isArray(paths) || paths.length === 0) return null;
+
+    const files = [];
+    for (const p of paths) {
+      const file = await readFileFromPath(p);
+      if (file) files.push(file);
+    }
+    return files.length > 0 ? files : null;
+  }
+
+  async function saveFileInPlace(path, bytes) {
+    const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    await tauriInvoke('desktop_write_file_bytes', payload, {
+      headers: {
+        'x-file-path': encodeURIComponent(path),
+      },
+    });
+  }
+
+  async function saveFileAsDialog(options) {
+    const opts = options || {};
+    const chosenPath = await tauriInvoke('desktop_save_file_as_dialog', {
+      defaultName: opts.defaultName,
+      defaultDir: opts.defaultDir || null,
+    });
+    if (!chosenPath) return null;
+
+    await saveFileInPlace(chosenPath, opts.bytes);
+    return {
+      path: chosenPath,
+      name: basename(chosenPath),
+    };
+  }
+
+  async function pickFolderDialog(options) {
+    const opts = options || {};
+    return await tauriInvoke('desktop_pick_folder_dialog', {
+      defaultDir: opts.defaultDir || null,
+      title: opts.title || null,
+    });
+  }
+
+  async function writeFilesToFolder(folderPath, files) {
+    if (!Array.isArray(files) || files.length === 0) return;
+    const trimmed = String(folderPath).replace(/[\\/]+$/, '');
+    const sep = trimmed.includes('\\') || /^[a-zA-Z]:$/.test(trimmed) ? '\\' : '/';
+    for (const file of files) {
+      const targetPath = trimmed + sep + file.name;
+      await saveFileInPlace(targetPath, file.bytes);
+    }
+  }
+
+  async function revealInExplorer(path) {
+    await tauriInvoke('desktop_reveal_in_explorer', { path });
+  }
+
+  async function listPrinters() {
+    return await tauriInvoke('desktop_list_printers');
+  }
+
+  async function openPrinterProperties(printerName) {
+    await tauriInvoke('desktop_open_printer_properties', { printerName });
+  }
+
+  async function printPdfNative(payload) {
+    const p = payload || {};
+    const pdfBytes = p.pdfBytes instanceof Uint8Array ? p.pdfBytes : new Uint8Array(p.pdfBytes || []);
+    const meta = {
+      jobName: p.jobName || '',
+      printerName: p.printerName || '',
+      copies: Number(p.copies) || 1,
+      collate: Boolean(p.collate),
+      duplex: p.duplex || 'none',
+      paperTray: p.paperTray || undefined,
+      paperWidthIn: Number(p.paperWidthIn) || 0,
+      paperHeightIn: Number(p.paperHeightIn) || 0,
+      landscape: Boolean(p.landscape),
+      printAsImage: Boolean(p.printAsImage),
+      printAsImageDpi: Number(p.printAsImageDpi) || 300,
+    };
+    return await tauriInvoke('desktop_print_pdf_native', pdfBytes, {
+      headers: {
+        'x-print-payload': encodeURIComponent(JSON.stringify(meta)),
+      },
+    });
+  }
+
+  window.__HEZPDF_DESKTOP__ = Object.assign(window.__HEZPDF_DESKTOP__ || {}, {
+    __fsWired: true,
+    isDesktop: true,
+    platform: 'windows',
+    openFileDialog,
+    readFileFromPath,
+    saveFileInPlace,
+    saveFileAsDialog,
+    pickFolderDialog,
+    writeFilesToFolder,
+    revealInExplorer,
+    listPrinters,
+    openPrinterProperties,
+    printPdfNative,
+  });
+})();
+"#;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let window_controls_plugin = tauri::plugin::Builder::<tauri::Wry, ()>::new("window-controls")
         .js_init_script(TITLEBAR_SCRIPT)
         .build();
 
+    let desktop_bridge_plugin = tauri::plugin::Builder::<tauri::Wry, ()>::new("desktop-bridge")
+        .js_init_script(DESKTOP_BRIDGE_SCRIPT)
+        .build();
+
     tauri::Builder::default()
         .plugin(window_controls_plugin)
+        .plugin(desktop_bridge_plugin)
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .invoke_handler(tauri::generate_handler![
             app_minimize,
             app_toggle_maximize,
             app_close,
-            app_start_dragging
+            app_start_dragging,
+            desktop_fs::desktop_open_file_dialog,
+            desktop_fs::desktop_read_file_bytes,
+            desktop_fs::desktop_write_file_bytes,
+            desktop_fs::desktop_save_file_as_dialog,
+            desktop_fs::desktop_pick_folder_dialog,
+            desktop_fs::desktop_reveal_in_explorer,
+            desktop_print::desktop_list_printers,
+            desktop_print::desktop_open_printer_properties,
+            desktop_print::desktop_print_pdf_native
         ])
         .setup(|app| {
             if cfg!(debug_assertions) {
