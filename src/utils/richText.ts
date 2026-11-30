@@ -1062,8 +1062,171 @@ function isEditableBlockElement(el: HTMLElement): boolean {
   return el.tagName === 'DIV' || el.tagName === 'P' || el.tagName === 'LI';
 }
 
+function containsMeaningfulInlineOrBr(node: Node): boolean {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return (node.nodeValue || '').replace(/[\u200B\uFEFF]/g, '').length > 0;
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return false;
+  const el = node as HTMLElement;
+  if (el.dataset.sentinel === 'true') return false;
+  if (el.tagName === 'BR') return true;
+  if (isEditableBlockElement(el)) return false;
+  for (let i = 0; i < el.childNodes.length; i++) {
+    if (containsMeaningfulInlineOrBr(el.childNodes[i])) return true;
+  }
+  return false;
+}
+
 /**
- * Reads plain text from our rich-text contentEditable root, ignoring sentinel trailing <br>.
+ * Returns true if `brEl` is either our explicit `<br data-sentinel="true">` or a browser-injected
+ * trailing placeholder `<br>` (e.g. Chromium leaving `<br>`, `<div><br></div>`, or
+ * `<div><span><br></span></div>` after deleting the last character of a line/editor).
+ *
+ * A `<br>` is treated as a trailing placeholder when nothing meaningful (no non-zero-width text
+ * and no subsequent non-sentinel `<br>`) follows it inside its nearest enclosing editable block
+ * (or `root` if directly inside `root`) before any next block boundary.
+ */
+function isTrailingPlaceholderBr(brEl: HTMLElement, root: HTMLElement): boolean {
+  if (brEl.dataset.sentinel === 'true') return true;
+
+  let container: HTMLElement = root;
+  let parent = brEl.parentElement;
+  while (parent && parent !== root) {
+    if (isEditableBlockElement(parent)) {
+      container = parent;
+      break;
+    }
+    parent = parent.parentElement;
+  }
+
+  let cur: Node | null = brEl;
+  while (cur && cur !== container) {
+    let sib = cur.nextSibling;
+    while (sib) {
+      if (sib.nodeType === Node.TEXT_NODE) {
+        if ((sib.nodeValue || '').replace(/[\u200B\uFEFF]/g, '').length > 0) {
+          return false;
+        }
+      } else if (sib.nodeType === Node.ELEMENT_NODE) {
+        const sibEl = sib as HTMLElement;
+        if (isEditableBlockElement(sibEl)) {
+          // A following block element creates its own line break; this <br> is trailing.
+          return true;
+        }
+        if (sibEl.tagName === 'BR') {
+          if (sibEl.dataset.sentinel !== 'true') return false;
+        } else if (containsMeaningfulInlineOrBr(sibEl)) {
+          return false;
+        }
+      }
+      sib = sib.nextSibling;
+    }
+    cur = cur.parentNode;
+  }
+
+  return true;
+}
+
+/**
+ * Returns true when a serialized contentEditable HTML fragment represents a visually empty
+ * single-line editor (zero visible characters, at most 1 block wrapper and at most 1 `<br>`),
+ * such as `""`, `"<br>"`, `"<div><br></div>"`, `"<p><br></p>"`, or empty formatting wrappers
+ * around a single `<br>`.
+ *
+ * Intentionally returns false for multi-line empty states (`<div><br></div><div><br></div>` or
+ * `<br><br>`) so intentional blank lines from pressing Enter are preserved.
+ */
+export function isVisuallyEmptyRichHtml(html: string): boolean {
+  if (!html) return true;
+  const cleaned = html.replace(/<!--[\s\S]*?-->/g, '').replace(/[\u200B\uFEFF]/g, '');
+  const strippedText = cleaned.replace(/<[^>]+>/g, '');
+  if (strippedText.length > 0) return false;
+  const blockCount = (cleaned.match(/<(div|p|li)\b[^>]*>/gi) || []).length;
+  const brCount = (cleaned.match(/<br\b[^>]*>/gi) || []).length;
+  return blockCount <= 1 && brCount <= 1;
+}
+
+/**
+ * Normalizes Chromium/WebKit contentEditable empty-state artifacts so deleting the last
+ * character NEVER leaves a phantom `"\n"` or `<br>` / `<div><br></div>` that causes the
+ * Typewriter box to jump from 1 row to 2 rows.
+ *
+ * INVARIANT (preserve across future refactors):
+ * - In Chromium, deleting the last character inside a contentEditable element leaves a phantom
+ *   `<br>`, `<div><br></div>`, `<p><br></p>`, or empty formatting wrapper around a `<br>` whose
+ *   `innerText` is `"\n"`.
+ * - When the editor DOM/HTML is visually empty (zero text characters and at most 1 block / 1 `<br>`),
+ *   this helper normalizes BOTH `text` and `richHtml` to `""`.
+ * - Intentional multi-line content (non-empty text with Enter, or 2+ empty lines) is preserved.
+ */
+export function normalizeContentEditableEmptyState(input: {
+  root?: HTMLElement | null;
+  text?: string;
+  richHtml?: string;
+}): {
+  isVisuallyEmpty: boolean;
+  text: string;
+  richHtml: string;
+} {
+  const { root } = input;
+  if (root) {
+    const domText = readPlainTextFromEditable(root);
+    const rawHtml = root.innerHTML || '';
+    const plainWithoutZws = domText.replace(/[\u200B\uFEFF]/g, '');
+    if (plainWithoutZws.length === 0 && isVisuallyEmptyRichHtml(rawHtml)) {
+      return {
+        isVisuallyEmpty: true,
+        text: '',
+        richHtml: '',
+      };
+    }
+    return {
+      isVisuallyEmpty: false,
+      text: domText,
+      richHtml: rawHtml,
+    };
+  }
+
+  const rawText = input.text ?? '';
+  const rawHtml = input.richHtml ?? '';
+  const textWithoutZws = rawText.replace(/[\u200B\uFEFF]/g, '');
+
+  if (rawHtml) {
+    if (
+      (textWithoutZws.length === 0 || textWithoutZws === '\n') &&
+      isVisuallyEmptyRichHtml(rawHtml)
+    ) {
+      return {
+        isVisuallyEmpty: true,
+        text: '',
+        richHtml: '',
+      };
+    }
+    return {
+      isVisuallyEmpty: false,
+      text: rawText,
+      richHtml: rawHtml,
+    };
+  }
+
+  if (textWithoutZws.length === 0 || textWithoutZws === '\n') {
+    return {
+      isVisuallyEmpty: true,
+      text: '',
+      richHtml: '',
+    };
+  }
+
+  return {
+    isVisuallyEmpty: false,
+    text: rawText,
+    richHtml: rawHtml,
+  };
+}
+
+/**
+ * Reads plain text from our rich-text contentEditable root, ignoring sentinel and browser-injected
+ * trailing placeholder `<br>` elements.
  * Handles leading/consecutive/trailing empty block lines accurately (`"\nabc"`, `"a\n\nb"`, `"abc\n"`).
  */
 export function readPlainTextFromEditable(root: HTMLElement): string {
@@ -1085,6 +1248,7 @@ export function readPlainTextFromEditable(root: HTMLElement): string {
     const el = node as HTMLElement;
     if (el.dataset.sentinel === 'true') return;
     if (el.tagName === 'BR') {
+      if (isTrailingPlaceholderBr(el, root)) return;
       out += '\n';
       sawBlockOrInlineContent = true;
       lastWasExplicitBr = true;
@@ -1149,6 +1313,9 @@ export function getEditableSelectionOffsets(root: HTMLElement): { start: number;
       if (el.tagName === 'BR') {
         if (node === targetNode) {
           found = true;
+          return;
+        }
+        if (isTrailingPlaceholderBr(el, root)) {
           return;
         }
         count += 1;
@@ -1231,6 +1398,7 @@ export function setEditableSelectionOffsets(
       if (el.dataset.sentinel === 'true') return null;
 
       if (el.tagName === 'BR') {
+        if (isTrailingPlaceholderBr(el, root)) return null;
         if (remaining === 0) {
           const parent = el.parentNode || root;
           const idx = Array.prototype.indexOf.call(parent.childNodes, el);

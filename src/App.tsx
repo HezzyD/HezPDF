@@ -398,6 +398,40 @@ function hasBlueprintPageDimensions(
   return false;
 }
 
+/**
+ * Reads authoritative scale-1 viewports directly from a freshly loaded PDF.js document
+ * for the specified 1-based page numbers so React pageDimensions immediately match
+ * deskewed, rotated, or reverted page bounds without waiting for lazy page metadata loads.
+ */
+async function readFreshPageDimensionsFromDoc(
+  doc: PDFDocumentProxy,
+  pageNumbers: number[]
+): Promise<Record<number, PageDimension>> {
+  const uniquePages = Array.from(
+    new Set(pageNumbers.filter((p) => Number.isInteger(p) && p >= 1 && p <= doc.numPages))
+  );
+  const fresh: Record<number, PageDimension> = {};
+  await Promise.all(
+    uniquePages.map(async (pNum) => {
+      try {
+        const page = await doc.getPage(pNum);
+        const vp = page.getViewport({ scale: 1 });
+        if (vp.width > 0 && vp.height > 0) {
+          fresh[pNum] = {
+            pageNumber: pNum,
+            width: vp.width,
+            height: vp.height,
+            rotation: page.rotate || 0,
+          };
+        }
+      } catch {
+        // Non-fatal: PdfPageCanvas will fall back to querying page viewport directly
+      }
+    })
+  );
+  return fresh;
+}
+
 const RAM_TARGET_STORAGE_KEY = 'hezpdf_ram_target_mb_v1';
 const DEFAULT_RAM_TARGET_MB = 1024;
 const MIN_RAM_TARGET_MB = 256;
@@ -2237,6 +2271,12 @@ export default function App() {
         setRedoStackState(nextRedo);
       }
 
+      // Re-fetch authoritative page viewports for deskewed/rotated pages so Undo/Redo never stretches a page
+      const freshRestoredDims =
+        entry.cacheOp.kind === 'deskew' || entry.cacheOp.kind === 'rotate'
+          ? await readFreshPageDimensionsFromDoc(nextDoc, entry.cacheOp.pages)
+          : {};
+
       // Commit reloaded document and restored state atomically
       const totalPages = nextDoc.numPages;
       const clampedFocusPage = Math.max(
@@ -2277,9 +2317,9 @@ export default function App() {
       setActivePageQueueId(validActiveQueue);
 
       if (entry.pageDimensions) {
-        setPageDimensions({ ...entry.pageDimensions });
+        setPageDimensions({ ...entry.pageDimensions, ...freshRestoredDims });
       } else {
-        setPageDimensions({});
+        setPageDimensions({ ...freshRestoredDims });
       }
       if (entry.importedPageGroups) {
         setImportedPageGroups(
@@ -5363,9 +5403,10 @@ export default function App() {
 
   // Open one or multiple PDF / .hez-embedded PDF files into workspace tabs
   const handleOpenFiles = async (fileList: File[] | FileList) => {
-    const validFiles = Array.from(fileList).filter(
-      (f) => f.name.toLowerCase().endsWith('.pdf') || f.type === 'application/pdf'
-    );
+    const validFiles = Array.from(fileList).filter((f) => {
+      const lower = f.name.toLowerCase();
+      return lower.endsWith('.pdf') || lower.endsWith('.hez') || f.type === 'application/pdf';
+    });
     if (validFiles.length === 0) {
       showToast('Please select valid PDF file(s).');
       return;
@@ -5433,12 +5474,15 @@ export default function App() {
                 }),
               ];
 
-        const isInitialBlueprint = hasBlueprintPageDimensions(uMod?.pageDimensions || {});
+        const isHezRestored = Boolean(loaded.hasHezProject || loaded.isHezProject);
+        const cleanWorkingBytes = loaded.cleanPdfBytes || loaded.workingPdfBytes;
+        const isInitialBlueprint =
+          uMod?.viewMode === 'blueprint' || hasBlueprintPageDimensions(uMod?.pageDimensions || {});
         const tab: PdfDocumentTab = {
           id: tabId,
           fileName: file.name,
           originalRawPdfBytes: loaded.originalRawPdfBytes,
-          pdfBytes: loaded.workingPdfBytes,
+          pdfBytes: cleanWorkingBytes,
           annotations: loaded.annotations,
           ocrBlocks: loaded.ocrBlocks,
           ocrPageMeta: loaded.ocrPageMeta || {},
@@ -5464,8 +5508,10 @@ export default function App() {
             (isInitialBlueprint
               ? loadBlueprintMeasureSettings(DEFAULT_MEASURE_SETTINGS)
               : { ...defaultMeasureCfg }),
-          hasEmbeddedHez: loaded.isHezProject,
-          hasHezDistanceScale: Boolean(loaded.isHezProject && uMod?.distanceScale),
+          hasEmbeddedHez: isHezRestored,
+          hasHezDistanceScale: Boolean(isHezRestored && uMod?.distanceScale),
+          viewMode: uMod?.viewMode,
+          viewModeUserOverridden: uMod?.viewModeUserOverridden,
           createdAt: now,
           updatedAt: now,
         };
@@ -5475,20 +5521,21 @@ export default function App() {
           top: tab.scrollTop,
         };
 
-        void savePersistedTabBinary(tabId, loaded.originalRawPdfBytes, loaded.workingPdfBytes).then(
+        void savePersistedTabBinary(tabId, loaded.originalRawPdfBytes, cleanWorkingBytes).then(
           () => savePersistedTabState(extractTabStateForStorage(tab))
         );
 
-        if (loaded.needsBackgroundSanitization) {
+        // Only run background sanitization + Foxit/native /Annots ingestion for non-.hez PDFs
+        if (!isHezRestored && loaded.needsBackgroundSanitization) {
           tabsForBgSanitize.push({
             tabId,
-            bytes: loaded.workingPdfBytes,
+            bytes: cleanWorkingBytes,
             fileName: file.name,
-            isHezProject: loaded.isHezProject,
+            isHezProject: false,
           });
         }
 
-        if (loaded.isHezProject) restoredHezCount += 1;
+        if (isHezRestored) restoredHezCount += 1;
         if (loaded.sanitization?.tierUsed === 2) tier2RepairedCount += 1;
         if (loaded.sanitization?.tierUsed === 3) tier3FlattenedCount += 1;
         totalLoadedAnnots += loaded.annotations.length;
@@ -5683,40 +5730,56 @@ export default function App() {
       entries: [],
       layoutWarnings: [],
     };
+    const liveAnnotations = annotationsRef.current;
+    const liveOcrBlocks = ocrBlocksRef.current;
+    const liveOcrPageMeta = ocrPageMetaRef.current;
+    const liveDetectedLines = detectedLinesByPageRef.current;
+    const livePageQueues = pageQueuesRef.current;
+    const liveActiveQueueId = activePageQueueIdRef.current;
+    const livePrintHistory = printHistoryRef.current;
+    const livePageDimensions = pageDimensionsRef.current;
+    const liveImportedPageGroups = importedPageGroupsRef.current;
+    const liveNumPages = Math.max(1, numPagesRef.current || numPages);
+    const liveCurrentPage = currentPageRef.current || currentPage;
+    const liveFileName = fileNameRef.current || fileName;
+    const liveViewMode = viewModeRef.current || viewMode;
+
     stepLogs.push(
-      `[${new Date().toISOString()}] Preparing output "${outName}" from "${fileName}" (${numPages} pages, ${annotations.length} annotations)`
+      `[${new Date().toISOString()}] Preparing output "${outName}" from "${liveFileName}" (${liveNumPages} pages, ${liveAnnotations.length} annotations)`
     );
     const exportGroups = normalizeImportedPageGroups(
-      importedPageGroups,
-      Math.max(1, numPages),
-      fileName || 'document.pdf'
+      liveImportedPageGroups,
+      liveNumPages,
+      liveFileName || 'document.pdf'
     );
     const outBytes = await exportPdfWithHezProject({
       originalRawPdfBytes: originalRawPdfBytesRef.current || workingBytes,
       workingPdfBytes: workingBytes,
-      fileName,
-      annotations,
-      ocrBlocks,
-      ocrPageMeta,
-      detectedLinesByPage,
+      fileName: liveFileName,
+      annotations: liveAnnotations,
+      ocrBlocks: liveOcrBlocks,
+      ocrPageMeta: liveOcrPageMeta,
+      detectedLinesByPage: liveDetectedLines,
       importedPageGroups: exportGroups,
-      pageQueues,
-      activePageQueueId,
-      printHistory: printHistoryRef.current,
+      pageQueues: livePageQueues,
+      activePageQueueId: liveActiveQueueId,
+      printHistory: livePrintHistory,
       userModifications: {
-        currentPage,
+        currentPage: liveCurrentPage,
         scale,
         fitMode,
         zoomMode,
         scrollLeft: activeScroll.left,
         scrollTop: activeScroll.top,
-        pageDimensions,
+        pageDimensions: livePageDimensions,
         distanceScale,
         measureSettings,
         importedPageGroups: exportGroups,
-        pageQueues,
-        activePageQueueId,
-        printHistory: printHistoryRef.current,
+        pageQueues: livePageQueues,
+        activePageQueueId: liveActiveQueueId,
+        printHistory: livePrintHistory,
+        viewMode: liveViewMode,
+        viewModeUserOverridden,
         modifiedAt: Date.now(),
       },
       stepLogs,
@@ -6813,11 +6876,30 @@ export default function App() {
         return copy;
       });
       setSearchMatches([]);
+      let reloadedDoc: PDFDocumentProxy | null = null;
+      let nextRev: number | null = null;
+      let freshDims: Record<number, PageDimension> = {};
+      if (activeDocTabId) {
+        reloadedDoc = await pageRenderCache.getOrLoadTabPdfDoc(activeDocTabId, next);
+        await pageRenderCache.applyStructuralCacheTransform(
+          activeDocTabId,
+          { kind: 'rotate', pages: targetPages },
+          'forward'
+        );
+        nextRev = pageRenderCache.getTabRevision(activeDocTabId);
+        clearPageDataHubRevision(activeDocTabId, nextRev);
+        invalidateDocSnapTargets(activeDocTabId);
+        freshDims = await readFreshPageDimensionsFromDoc(reloadedDoc, targetPages);
+      }
       setPageDimensions((prev) => {
         const nextDims = { ...prev };
         const normDelta = (((Math.round(delta / 90) * 90) % 360) + 360) % 360;
         const swapsAxes = normDelta === 90 || normDelta === 270;
         targetPages.forEach((p) => {
+          if (freshDims[p]) {
+            nextDims[p] = freshDims[p];
+            return;
+          }
           const existing = nextDims[p];
           if (!existing) return;
           nextDims[p] = {
@@ -6829,13 +6911,11 @@ export default function App() {
         });
         return nextDims;
       });
-      if (activeDocTabId) {
-        await pageRenderCache.applyStructuralCacheTransform(
-          activeDocTabId,
-          { kind: 'rotate', pages: targetPages },
-          'forward'
-        );
-        invalidateDocSnapTargets(activeDocTabId);
+      if (reloadedDoc && nextRev !== null) {
+        pdfDocForBytesRef.current = next;
+        pdfBytesRef.current = next;
+        setPdfDoc(reloadedDoc);
+        setPdfDocRevision(nextRev);
       }
       setPdfBytes(next);
       if (activeDocTabId) {
@@ -7379,14 +7459,24 @@ export default function App() {
                   const commitBytes = await doc.save({ useObjectStreams: false });
                   workingBytes = commitBytes;
                   pendingBinaryPersistBytes = commitBytes;
+                  const nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, commitBytes);
                   await pageRenderCache.applyStructuralCacheTransform(
                     tabId,
                     { kind: 'deskew', pages: [pNum] },
                     'forward'
                   );
+                  const nextRev = pageRenderCache.getTabRevision(tabId);
+                  clearPageDataHubRevision(tabId, nextRev);
                   invalidateDocSnapTargets(tabId);
+                  const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, [pNum]);
+                  if (freshDims[pNum]) {
+                    workingDimensions[pNum] = freshDims[pNum];
+                  }
                   if (activeDocTabIdRef.current === tabId) {
+                    pdfDocForBytesRef.current = commitBytes;
                     pdfBytesRef.current = commitBytes;
+                    setPdfDoc(nextDoc);
+                    setPdfDocRevision(nextRev);
                     setPdfBytes(commitBytes);
                   }
                 }
@@ -7767,16 +7857,26 @@ export default function App() {
                 }
                 workingBytes = commitBytes;
                 pendingBinaryPersistBytes = commitBytes;
+                const nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, commitBytes);
                 await pageRenderCache.applyStructuralCacheTransform(
                   tabId,
                   { kind: 'deskew', pages: [pNum] },
                   'forward'
                 );
+                const nextRev = pageRenderCache.getTabRevision(tabId);
+                clearPageDataHubRevision(tabId, nextRev);
                 invalidateDocSnapTargets(tabId);
+                const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, [pNum]);
+                if (freshDims[pNum]) {
+                  workingDimensions[pNum] = freshDims[pNum];
+                }
 
                 if (activeDocTabIdRef.current === tabId) {
+                  pdfDocForBytesRef.current = commitBytes;
                   pdfBytesRef.current = commitBytes;
                   const nextPageAnnots = workingAnnotations.filter((a) => a.pageNumber === pNum);
+                  setPdfDoc(nextDoc);
+                  setPdfDocRevision(nextRev);
                   setAnnotations((prev) => [
                     ...prev.filter((a) => a.pageNumber !== pNum),
                     ...nextPageAnnots,
@@ -8267,13 +8367,26 @@ export default function App() {
         }
 
         setSearchMatches([]);
+        const nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, nextBytes);
         await pageRenderCache.applyStructuralCacheTransform(
           tabId,
           { kind: 'deskew', pages: [pNum] },
           'forward'
         );
+        const nextRev = pageRenderCache.getTabRevision(tabId);
+        clearPageDataHubRevision(tabId, nextRev);
         invalidateDocSnapTargets(tabId);
+        const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, [pNum]);
+        if (freshDims[pNum]) {
+          setPageDimensions((prev) => ({
+            ...prev,
+            [pNum]: freshDims[pNum],
+          }));
+        }
+        pdfDocForBytesRef.current = nextBytes;
         pdfBytesRef.current = nextBytes;
+        setPdfDoc(nextDoc);
+        setPdfDocRevision(nextRev);
         setPdfBytes(nextBytes);
         void savePersistedTabBinary(tabId, originalRawPdfBytes || nextBytes, nextBytes);
       });
@@ -8464,15 +8577,24 @@ export default function App() {
         }
 
         setSearchMatches([]);
+        const nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, nextBytes);
         await pageRenderCache.applyStructuralCacheTransform(
           tabId,
           { kind: 'deskew', pages: sortedRevertedPages },
           'forward'
         );
+        const nextRev = pageRenderCache.getTabRevision(tabId);
         clearBlueprintSheetMetaCache(tabId);
-        clearPageDataHubRevision(tabId, pageRenderCache.getTabRevision(tabId));
+        clearPageDataHubRevision(tabId, nextRev);
         invalidateDocSnapTargets(tabId);
+        const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, sortedRevertedPages);
+        if (Object.keys(freshDims).length > 0) {
+          setPageDimensions((prev) => ({ ...prev, ...freshDims }));
+        }
+        pdfDocForBytesRef.current = nextBytes;
         pdfBytesRef.current = nextBytes;
+        setPdfDoc(nextDoc);
+        setPdfDocRevision(nextRev);
         setPdfBytes(nextBytes);
         void savePersistedTabBinary(tabId, originalRawPdfBytes || nextBytes, nextBytes);
       });
@@ -8856,15 +8978,24 @@ export default function App() {
           return copy;
         });
         setSearchMatches([]);
+        const nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(targetTabId, nextBytes);
         await pageRenderCache.applyStructuralCacheTransform(
           targetTabId,
           { kind: 'deskew', pages: [...targetPages] },
           'forward'
         );
+        const nextRev = pageRenderCache.getTabRevision(targetTabId);
         clearBlueprintSheetMetaCache(targetTabId);
-        clearPageDataHubTab(targetTabId);
+        clearPageDataHubRevision(targetTabId, nextRev);
         invalidateDocSnapTargets(targetTabId);
+        const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, targetPages);
+        if (Object.keys(freshDims).length > 0) {
+          setPageDimensions((prev) => ({ ...prev, ...freshDims }));
+        }
+        pdfDocForBytesRef.current = nextBytes;
         pdfBytesRef.current = nextBytes;
+        setPdfDoc(nextDoc);
+        setPdfDocRevision(nextRev);
         setPdfBytes(nextBytes);
         void savePersistedTabBinary(targetTabId, origBytes || nextBytes, nextBytes);
         setStraightenInspectionByTab((prev) => {
@@ -14928,7 +15059,7 @@ export default function App() {
             ref={openFileInputRef}
             type="file"
             multiple
-            accept="application/pdf,.pdf"
+            accept="application/pdf,.pdf,.hez"
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {
