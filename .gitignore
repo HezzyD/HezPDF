@@ -6,3 +6,18 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Tauri / Rust build artifacts & installers
+src-tauri/target/
+src-tauri/gen/
+*.exe
+*.msi
+
+# Local test PDFs & project files
+*.pdf
+*.hez
+
+# Local IDE & agent state
+.antigravity/
+.aistudio/
+.vscode/
