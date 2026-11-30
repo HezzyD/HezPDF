@@ -877,6 +877,7 @@ export function isStructuralUndoPayload(
 export interface PdfDocumentTab {
   id: string;
   fileName: string;
+  filePath?: string | null;
   originalRawPdfBytes: Uint8Array | null;
   pdfBytes: Uint8Array | null;
   annotations: PdfAnnotation[];
@@ -1038,7 +1039,13 @@ export interface PrintSettings {
   autoCenter: boolean;
   orientation: PrintOrientationMode;
   bleedMarks: boolean;
-  printAsImageDpi: 'auto' | 150 | 240 | 300;
+  printAsImageDpi: 'auto' | 150 | 240 | 300 | 600;
+  printerName?: string;
+  copies?: number;
+  collate?: boolean;
+  duplex?: 'none' | 'long-edge' | 'short-edge';
+  paperTray?: string;
+  printAsImage?: boolean;
 }
 
 export interface NamedPrintPreset {

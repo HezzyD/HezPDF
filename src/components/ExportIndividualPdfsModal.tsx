@@ -34,6 +34,7 @@ import {
   parseSplitPageGroups,
 } from '../utils/splitPdfExport';
 import { OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
+import { getDesktopBridge } from '../utils/desktopBridge';
 
 type ExportScopeMode = 'all' | 'queue' | 'custom';
 
@@ -355,12 +356,16 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
     setIsResizing(true);
   };
 
+  const hasDesktopFolderExport = useMemo(() => {
+    const desktop = getDesktopBridge();
+    return Boolean(desktop?.pickFolderDialog && desktop?.writeFilesToFolder);
+  }, []);
   const deliveryMode = useMemo(() => getSplitExportDeliveryMode(), []);
   const isEmbeddedFrame = useMemo(
-    () => deliveryMode !== 'tauri' && isLikelyCrossOriginIframe(),
-    [deliveryMode]
+    () => !hasDesktopFolderExport && deliveryMode !== 'tauri' && isLikelyCrossOriginIframe(),
+    [deliveryMode, hasDesktopFolderExport]
   );
-  const willUseZip = deliveryMode === 'zip' || isEmbeddedFrame;
+  const willUseZip = !hasDesktopFolderExport && (deliveryMode === 'zip' || isEmbeddedFrame);
 
   // Live-update sheet metadata & Universal Page Data Hub text snippets while widget is open
   useEffect(() => {

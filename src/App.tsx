@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
-import { degrees, PDFDocument } from 'pdf-lib';
+import { degrees, PDFDocument, rgb } from 'pdf-lib';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   ArrowDown,
@@ -13,6 +13,7 @@ import {
   Download,
   FileText,
   FileUp,
+  FolderOpen,
   Lock,
   Plus,
   Printer,
@@ -333,6 +334,11 @@ import {
 } from './components/PrintStudioModal';
 import { loadImageElement } from './utils/signatureCleanup';
 import { drawAnnotationsOnThumbnailCanvas } from './utils/thumbnailAnnotations';
+import {
+  type DesktopOpenedFile,
+  dirnameFromPath,
+  getDesktopBridge,
+} from './utils/desktopBridge';
 import {
   AdjustSnapModal,
   ClipboardModal,
@@ -1068,6 +1074,13 @@ export default function App() {
     top: number;
   } | null>(null);
   const tabModeMenuRef = useRef<HTMLDivElement | null>(null);
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    tabId: string;
+    filePath: string;
+    left: number;
+    top: number;
+  } | null>(null);
+  const tabContextMenuRef = useRef<HTMLDivElement | null>(null);
   const [pageDimensions, setPageDimensions] = useState<Record<number, PageDimension>>({});
   const pageDimensionsRef = useRef<Record<number, PageDimension>>(pageDimensions);
   pageDimensionsRef.current = pageDimensions;
@@ -1795,6 +1808,23 @@ export default function App() {
 
   // Feedback toast
   const [toast, setToast] = useState<string | null>(null);
+  const [toastAction, setToastAction] = useState<{ label: string; onClick: () => void } | null>(
+    null
+  );
+
+  // Per-tab unsaved/dirty state tracking (used for desktop window close guard)
+  const [dirtyTabIds, setDirtyTabIds] = useState<Record<string, boolean>>({});
+  const cleanBaselineByTabRef = useRef<
+    Record<
+      string,
+      {
+        pdfBytes: Uint8Array | null;
+        annotations: PdfAnnotation[];
+        ocrBlocks: OcrResultBlock[];
+        pageQueuesKey: string;
+      }
+    >
+  >({});
 
   // Refs
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -1907,15 +1937,96 @@ export default function App() {
     []
   );
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-  }, []);
+  const showToast = useCallback(
+    (msg: string, action?: { label: string; onClick: () => void } | null) => {
+      setToast(msg);
+      setToastAction(action ?? null);
+    },
+    []
+  );
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 3200);
+    const duration = toastAction ? 5500 : 3200;
+    const t = setTimeout(() => {
+      setToast(null);
+      setToastAction(null);
+    }, duration);
     return () => clearTimeout(t);
-  }, [toast]);
+  }, [toast, toastAction]);
+
+  // Lightweight localStorage persistence for desktop tab file paths (never writes in browser mode)
+  const TAB_FILE_PATHS_STORAGE_KEY = 'hezpdf_desktop_tab_file_paths_v1';
+  const loadPersistedTabFilePaths = useCallback((): Record<string, string> => {
+    try {
+      const raw = window.localStorage.getItem(TAB_FILE_PATHS_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  }, []);
+
+  const persistTabFilePath = useCallback(
+    (tabId: string, filePath?: string | null) => {
+      if (!filePath) return;
+      try {
+        const map = loadPersistedTabFilePaths();
+        map[tabId] = filePath;
+        window.localStorage.setItem(TAB_FILE_PATHS_STORAGE_KEY, JSON.stringify(map));
+      } catch {
+        // ignore storage errors
+      }
+    },
+    [loadPersistedTabFilePaths]
+  );
+
+  const deletePersistedTabFilePath = useCallback(
+    (tabId: string) => {
+      try {
+        const map = loadPersistedTabFilePaths();
+        if (!(tabId in map)) return;
+        delete map[tabId];
+        if (Object.keys(map).length === 0) {
+          window.localStorage.removeItem(TAB_FILE_PATHS_STORAGE_KEY);
+        } else {
+          window.localStorage.setItem(TAB_FILE_PATHS_STORAGE_KEY, JSON.stringify(map));
+        }
+      } catch {
+        // ignore storage errors
+      }
+    },
+    [loadPersistedTabFilePaths]
+  );
+
+  const markTabClean = useCallback(
+    (
+      tabId: string,
+      snapshot?: {
+        pdfBytes: Uint8Array | null;
+        annotations: PdfAnnotation[];
+        ocrBlocks: OcrResultBlock[];
+        pageQueues: PageQueue[];
+      }
+    ) => {
+      const bytesVal = snapshot ? snapshot.pdfBytes : pdfBytesRef.current;
+      const annotsVal = snapshot ? snapshot.annotations : annotationsRef.current;
+      const ocrVal = snapshot ? snapshot.ocrBlocks : ocrBlocksRef.current;
+      const queuesVal = snapshot ? snapshot.pageQueues : pageQueuesRef.current;
+      cleanBaselineByTabRef.current[tabId] = {
+        pdfBytes: bytesVal,
+        annotations: annotsVal,
+        ocrBlocks: ocrVal,
+        pageQueuesKey: JSON.stringify(queuesVal || []),
+      };
+      setDirtyTabIds((prev) => {
+        if (!prev[tabId]) return prev;
+        return { ...prev, [tabId]: false };
+      });
+    },
+    []
+  );
 
   const applyRestoredAnnotationsState = useCallback((restored: PdfAnnotation[]) => {
     const cloned = restored.map(cloneAnnotationDeep);
@@ -2765,19 +2876,31 @@ export default function App() {
         if (cancelled) return;
         if (snapshot.tabs.length > 0) {
           const restoredBlueprintMeta = snapshot.blueprintSheetMetaByTab || {};
+          const savedFilePaths = loadPersistedTabFilePaths();
           const normalizedTabs = snapshot.tabs.map((t) => {
             tabScrollMapRef.current[t.id] = {
               left: t.scrollLeft || 0,
               top: t.scrollTop || 0,
+            };
+            const restoredFilePath = t.filePath ?? savedFilePaths[t.id] ?? null;
+            cleanBaselineByTabRef.current[t.id] = {
+              pdfBytes: t.pdfBytes,
+              annotations: t.annotations || [],
+              ocrBlocks: t.ocrBlocks || [],
+              pageQueuesKey: JSON.stringify(t.pageQueues || []),
             };
             const savedSheetMeta = restoredBlueprintMeta[t.id];
             if (savedSheetMeta && savedSheetMeta.length > 0) {
               hydrateBlueprintSheetMeta(t.id, pageRenderCache.getTabRevision(t.id), savedSheetMeta);
             }
             if (!t.viewModeUserOverridden && hasBlueprintPageDimensions(t.pageDimensions)) {
-              return { ...t, viewMode: 'blueprint' as DocumentViewMode };
+              return {
+                ...t,
+                ...(restoredFilePath ? { filePath: restoredFilePath } : {}),
+                viewMode: 'blueprint' as DocumentViewMode,
+              };
             }
-            return t;
+            return restoredFilePath ? { ...t, filePath: restoredFilePath } : t;
           });
           setDocTabs(normalizedTabs);
           const initialActive =
@@ -2797,7 +2920,41 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [hydrateTabToWorkspace]);
+  }, [hydrateTabToWorkspace, loadPersistedTabFilePaths]);
+
+  // Track active tab dirty/unsaved state and notify desktop wrapper bridge
+  useEffect(() => {
+    if (isRestoringWorkspace || isHydratingTabRef.current || !activeDocTabId || !pdfBytes) {
+      return;
+    }
+    const pageQueuesKey = JSON.stringify(pageQueues || []);
+    const baseline = cleanBaselineByTabRef.current[activeDocTabId];
+    if (!baseline) {
+      cleanBaselineByTabRef.current[activeDocTabId] = {
+        pdfBytes,
+        annotations,
+        ocrBlocks,
+        pageQueuesKey,
+      };
+      return;
+    }
+    const isDirty =
+      baseline.pdfBytes !== pdfBytes ||
+      baseline.annotations !== annotations ||
+      baseline.ocrBlocks !== ocrBlocks ||
+      baseline.pageQueuesKey !== pageQueuesKey;
+    setDirtyTabIds((prev) => {
+      if (Boolean(prev[activeDocTabId]) === isDirty) return prev;
+      return { ...prev, [activeDocTabId]: isDirty };
+    });
+  }, [isRestoringWorkspace, activeDocTabId, pdfBytes, annotations, ocrBlocks, pageQueues]);
+
+  useEffect(() => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.setHasUnsavedChanges) return;
+    const hasAnyDirty = Object.values(dirtyTabIds).some(Boolean);
+    desktop.setHasUnsavedChanges(hasAnyDirty);
+  }, [dirtyTabIds]);
 
   // Synchronize active document state edits back into docTabs and debounce-persist to IndexedDB
   useEffect(() => {
@@ -2809,6 +2966,7 @@ export default function App() {
     const updatedTab: PdfDocumentTab = {
       id: activeDocTabId,
       fileName,
+      filePath: existingTab?.filePath ?? null,
       originalRawPdfBytes: originalRawPdfBytes || pdfBytes,
       pdfBytes,
       annotations,
@@ -2954,6 +3112,28 @@ export default function App() {
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [tabModeMenu]);
+
+  // Close desktop tab right-click context menu on outside click or Escape
+  useEffect(() => {
+    if (!tabContextMenu) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (tabContextMenuRef.current?.contains(target)) return;
+      setTabContextMenu(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTabContextMenu(null);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [tabContextMenu]);
 
   const handleSelectTabViewMode = useCallback(
     (nextMode: DocumentViewMode) => {
@@ -4901,6 +5081,14 @@ export default function App() {
       delete pageTransformHistoryByTabRef.current[tabId];
       delete savedFileHandleByTabRef.current[tabId];
       delete printSettingsByTabRef.current[tabId];
+      delete cleanBaselineByTabRef.current[tabId];
+      deletePersistedTabFilePath(tabId);
+      setDirtyTabIds((prev) => {
+        if (!(tabId in prev)) return prev;
+        const next = { ...prev };
+        delete next[tabId];
+        return next;
+      });
       autoScanTriggeredTabsRef.current.delete(tabId);
       setAutoScanRunningByTab((prev) => {
         if (!(tabId in prev)) return prev;
@@ -4976,6 +5164,7 @@ export default function App() {
       buildActiveTabSnapshot,
       cancelOcrJobForTab,
       clearViewHistoryTimers,
+      deletePersistedTabFilePath,
       hydrateTabToWorkspace,
       syncActiveTabViewHistoryState,
       setAnnotations,
@@ -5401,13 +5590,11 @@ export default function App() {
     }
   };
 
-  // Open one or multiple PDF / .hez-embedded PDF files into workspace tabs
-  const handleOpenFiles = async (fileList: File[] | FileList) => {
-    const validFiles = Array.from(fileList).filter((f) => {
-      const lower = f.name.toLowerCase();
-      return lower.endsWith('.pdf') || lower.endsWith('.hez') || f.type === 'application/pdf';
-    });
-    if (validFiles.length === 0) {
+  // Shared pipeline for opening one or multiple PDF / .hez sources (browser FileList or desktop bridge)
+  const openIncomingPdfSources = async (
+    incomingSources: Array<{ name: string; bytes: Uint8Array; filePath?: string | null }>
+  ) => {
+    if (incomingSources.length === 0) {
       showToast('Please select valid PDF file(s).');
       return;
     }
@@ -5422,6 +5609,34 @@ export default function App() {
     setIsBusy(true);
     try {
       const snapshottedTabs = buildActiveTabSnapshot(docTabsRef.current);
+
+      // Deduplicate incoming desktop file opens by exact filePath so OS file-open requests focus existing tabs
+      let lastMatchedExistingTabId: string | null = null;
+      const seenBatchPaths = new Set<string>();
+      const sourcesToOpen: Array<{ name: string; bytes: Uint8Array; filePath?: string | null }> = [];
+      for (const src of incomingSources) {
+        const normalizedPath = src.filePath?.trim() || null;
+        if (normalizedPath) {
+          const existingMatch = snapshottedTabs.find((t) => t.filePath === normalizedPath);
+          if (existingMatch) {
+            lastMatchedExistingTabId = existingMatch.id;
+            continue;
+          }
+          if (seenBatchPaths.has(normalizedPath)) {
+            continue;
+          }
+          seenBatchPaths.add(normalizedPath);
+        }
+        sourcesToOpen.push({ ...src, filePath: normalizedPath });
+      }
+
+      if (sourcesToOpen.length === 0) {
+        if (lastMatchedExistingTabId) {
+          handleSwitchDocTab(lastMatchedExistingTabId);
+        }
+        return;
+      }
+
       const prevActive = snapshottedTabs.find((t) => t.id === activeDocTabIdRef.current);
       if (prevActive && prevActive.pdfBytes) {
         void savePersistedTabState(extractTabStateForStorage(prevActive));
@@ -5436,13 +5651,11 @@ export default function App() {
       let tier3FlattenedCount = 0;
       let cancelledCount = 0;
 
-      for (const file of validFiles) {
-        const buf = await file.arrayBuffer();
-        const incomingBytes = new Uint8Array(buf);
+      for (const source of sourcesToOpen) {
         let loaded;
         try {
-          loaded = await loadPdfOrHezProject(incomingBytes, {
-            onPasswordPrompt: requestPdfPassword(file.name),
+          loaded = await loadPdfOrHezProject(source.bytes, {
+            onPasswordPrompt: requestPdfPassword(source.name),
             deferSanitization: true,
           });
         } catch (fileErr) {
@@ -5460,12 +5673,12 @@ export default function App() {
             ? normalizeImportedPageGroups(
                 loaded.importedPageGroups,
                 loaded.pageCount,
-                file.name,
+                source.name,
                 now
               )
             : [
                 createPageGroupFromRange({
-                  fileName: file.name,
+                  fileName: source.name,
                   startPage: 1,
                   pageCount: loaded.pageCount,
                   insertedAt: now,
@@ -5480,7 +5693,8 @@ export default function App() {
           uMod?.viewMode === 'blueprint' || hasBlueprintPageDimensions(uMod?.pageDimensions || {});
         const tab: PdfDocumentTab = {
           id: tabId,
-          fileName: file.name,
+          fileName: source.name,
+          filePath: source.filePath ?? null,
           originalRawPdfBytes: loaded.originalRawPdfBytes,
           pdfBytes: cleanWorkingBytes,
           annotations: loaded.annotations,
@@ -5521,6 +5735,16 @@ export default function App() {
           top: tab.scrollTop,
         };
 
+        if (source.filePath) {
+          persistTabFilePath(tabId, source.filePath);
+        }
+        markTabClean(tabId, {
+          pdfBytes: cleanWorkingBytes,
+          annotations: loaded.annotations,
+          ocrBlocks: loaded.ocrBlocks,
+          pageQueues: loaded.pageQueues || [],
+        });
+
         void savePersistedTabBinary(tabId, loaded.originalRawPdfBytes, cleanWorkingBytes).then(
           () => savePersistedTabState(extractTabStateForStorage(tab))
         );
@@ -5530,7 +5754,7 @@ export default function App() {
           tabsForBgSanitize.push({
             tabId,
             bytes: cleanWorkingBytes,
-            fileName: file.name,
+            fileName: source.name,
             isHezProject: false,
           });
         }
@@ -5545,6 +5769,8 @@ export default function App() {
       if (newlyCreatedTabs.length === 0) {
         if (cancelledCount > 0) {
           showToast('Opening cancelled — password required for encrypted PDF.');
+        } else if (lastMatchedExistingTabId) {
+          handleSwitchDocTab(lastMatchedExistingTabId);
         }
         return;
       }
@@ -5596,21 +5822,21 @@ export default function App() {
           : '';
 
       if (newlyCreatedTabs.length === 1 && cancelledCount === 0) {
-        const f = validFiles[0];
+        const openedName = newlyCreatedTabs[0].fileName;
         if (restoredHezCount > 0) {
           showToast(
-            `Opened ${f.name} (.hez project restored with ${totalLoadedAnnots} editable item${
+            `Opened ${openedName} (.hez project restored with ${totalLoadedAnnots} editable item${
               totalLoadedAnnots === 1 ? '' : 's'
             }${repairNote})`
           );
         } else if (totalLoadedAnnots > 0) {
           showToast(
-            `Opened ${f.name} (${totalLoadedAnnots} interactive annotation${
+            `Opened ${openedName} (${totalLoadedAnnots} interactive annotation${
               totalLoadedAnnots === 1 ? '' : 's'
             } loaded${repairNote})`
           );
         } else {
-          showToast(`Opened ${f.name}${repairNote}`);
+          showToast(`Opened ${openedName}${repairNote}`);
         }
       } else {
         showToast(
@@ -5646,6 +5872,88 @@ export default function App() {
         }
       })();
     }
+  };
+
+  // Open one or multiple PDF / .hez-embedded PDF files into workspace tabs
+  const handleOpenFiles = async (fileList: File[] | FileList) => {
+    const validFiles = Array.from(fileList).filter((f) => {
+      const lower = f.name.toLowerCase();
+      return lower.endsWith('.pdf') || lower.endsWith('.hez') || f.type === 'application/pdf';
+    });
+    if (validFiles.length === 0) {
+      showToast('Please select valid PDF file(s).');
+      return;
+    }
+
+    const sources: Array<{ name: string; bytes: Uint8Array; filePath?: string | null }> = [];
+    for (const file of validFiles) {
+      const buf = await file.arrayBuffer();
+      sources.push({
+        name: file.name,
+        bytes: new Uint8Array(buf),
+        filePath: null,
+      });
+    }
+    await openIncomingPdfSources(sources);
+  };
+
+  // Open files supplied by the native desktop bridge (file dialog, double-click association, or CLI args)
+  const handleOpenDesktopFiles = async (files: DesktopOpenedFile[]) => {
+    const validSources = files
+      .filter((f) => {
+        const lower = (f.name || f.path || '').toLowerCase();
+        return lower.endsWith('.pdf') || lower.endsWith('.hez');
+      })
+      .map((f) => ({
+        name: f.name || f.path.split(/[\\/]/).pop() || 'Document.pdf',
+        bytes: f.bytes,
+        filePath: f.path,
+      }));
+    if (validSources.length === 0) {
+      return;
+    }
+    await openIncomingPdfSources(validSources);
+  };
+
+  const handleOpenDesktopFilesRef = useRef(handleOpenDesktopFiles);
+  handleOpenDesktopFilesRef.current = handleOpenDesktopFiles;
+
+  // Subscribe to OS file-open / single-instance events on desktop (no-op in browser mode)
+  useEffect(() => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.onOpenFileRequest) return;
+    const unsubscribe = desktop.onOpenFileRequest((files) => {
+      if (files && files.length > 0) {
+        void handleOpenDesktopFilesRef.current(files);
+      }
+    });
+    return () => {
+      if (typeof unsubscribe === 'function') {
+        unsubscribe();
+      }
+    };
+  }, []);
+
+  // Open File trigger: uses native desktop dialog when available, else hidden <input type="file">
+  const handleTriggerOpenFile = async () => {
+    const desktop = getDesktopBridge();
+    if (desktop?.openFileDialog) {
+      const activeTab = docTabsRef.current.find((t) => t.id === activeDocTabIdRef.current);
+      try {
+        const picked = await desktop.openFileDialog({
+          multiple: true,
+          defaultDir: dirnameFromPath(activeTab?.filePath),
+        });
+        if (picked && picked.length > 0) {
+          await handleOpenDesktopFiles(picked);
+        }
+      } catch (err) {
+        console.error('Desktop openFileDialog failed:', err);
+        showToast('Failed to open file dialog.');
+      }
+      return;
+    }
+    openFileInputRef.current?.click();
   };
 
   // Download helper
@@ -5849,7 +6157,7 @@ export default function App() {
     }
   };
 
-  // Save As PDF (uses File System Access API when available, falling back cleanly to download)
+  // Save As PDF (uses native desktop dialog when available, else File System Access API / download)
   const handleSaveAsPdf = async () => {
     if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) return;
     const suggestedName = resolveOutputPdfFilename(
@@ -5858,6 +6166,71 @@ export default function App() {
       '{name}'
     );
     const tabId = activeDocTabId;
+    const desktop = getDesktopBridge();
+
+    // Native desktop Save As path (progressive enhancement)
+    if (desktop?.saveFileAsDialog) {
+      setIsBusy(true);
+      const stepLogs: string[] = [];
+      try {
+        const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+        if (!freshBytes) return;
+        const { outBytes, sanitizationSummary } = await buildExportPdfBytes(
+          suggestedName,
+          stepLogs,
+          freshBytes
+        );
+        const activeTab = docTabsRef.current.find((t) => t.id === tabId);
+        stepLogs.push(`[${new Date().toISOString()}] Opening native Save As dialog (${suggestedName})`);
+        const savedResult = await desktop.saveFileAsDialog({
+          defaultName: suggestedName,
+          defaultDir: dirnameFromPath(activeTab?.filePath),
+          bytes: outBytes,
+        });
+        if (!savedResult) {
+          return;
+        }
+        const nextName = savedResult.name || suggestedName;
+        const now = Date.now();
+        if (activeDocTabIdRef.current === tabId) {
+          fileNameRef.current = nextName;
+          setFileName(nextName);
+        }
+        persistTabFilePath(tabId, savedResult.path);
+        setDocTabs((prevTabs) => {
+          const nextTabs = prevTabs.map((t) => {
+            if (t.id !== tabId) return t;
+            const updated: PdfDocumentTab = {
+              ...t,
+              fileName: nextName,
+              filePath: savedResult.path,
+              updatedAt: now,
+            };
+            void savePersistedTabState(extractTabStateForStorage(updated));
+            return updated;
+          });
+          docTabsRef.current = nextTabs;
+          return nextTabs;
+        });
+        markTabClean(tabId);
+        notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary);
+      } catch (err) {
+        console.error(err);
+        setExportDiagnostic(
+          buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+            fileName: fileName || 'document.pdf',
+            pageCount: numPages,
+            pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+            annotations,
+          })
+        );
+        showToast('Failed to save PDF — opened diagnostic report.');
+      } finally {
+        setIsBusy(false);
+      }
+      return;
+    }
+
     let pickedHandle: BrowserFileSystemFileHandle | null = null;
 
     // PORTABILITY-AUDIT [Linux, macOS]: window.showSaveFilePicker is Chromium-specific and may be blocked inside iframes; AbortError cancels silently and SecurityError/NotAllowedError falls back to download.
@@ -5908,6 +6281,7 @@ export default function App() {
         stepLogs.push(`[${new Date().toISOString()}] Triggering browser download (${outName})`);
         triggerDownload(outBytes, outName);
       }
+      markTabClean(tabId);
       notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
     } catch (err) {
       console.error(err);
@@ -5925,10 +6299,57 @@ export default function App() {
     }
   };
 
-  // Save PDF (overwrites cached handle silently if previously saved, otherwise opens Save As)
+  // Save PDF (overwrites native filePath or cached browser handle silently, otherwise opens Save As)
   const handleSavePdf = async () => {
     if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) return;
     const tabId = activeDocTabId;
+    const desktop = getDesktopBridge();
+    const activeTab = docTabsRef.current.find((t) => t.id === tabId);
+
+    // Native desktop in-place overwrite when the tab has a known filePath
+    if (desktop?.saveFileInPlace && activeTab?.filePath) {
+      setIsBusy(true);
+      const stepLogs: string[] = [];
+      try {
+        const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+        if (!freshBytes) return;
+        const outName =
+          activeTab.fileName ||
+          resolveOutputPdfFilename(generalSettings.saveAsFilenameTemplate, fileName, '{name}');
+        const { outBytes, sanitizationSummary } = await buildExportPdfBytes(
+          outName,
+          stepLogs,
+          freshBytes
+        );
+        stepLogs.push(
+          `[${new Date().toISOString()}] Saving in-place via desktop bridge (${activeTab.filePath})`
+        );
+        await desktop.saveFileInPlace(activeTab.filePath, outBytes);
+        markTabClean(tabId);
+        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+      } catch (err) {
+        console.error(err);
+        setExportDiagnostic(
+          buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+            fileName: fileName || 'document.pdf',
+            pageCount: numPages,
+            pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+            annotations,
+          })
+        );
+        showToast('Failed to save PDF — opened diagnostic report.');
+      } finally {
+        setIsBusy(false);
+      }
+      return;
+    }
+
+    // On desktop without a filePath yet (e.g. extracted/untitled tab), route straight to Save As
+    if (desktop?.saveFileAsDialog && !activeTab?.filePath) {
+      await handleSaveAsPdf();
+      return;
+    }
+
     const existingHandle = savedFileHandleByTabRef.current[tabId];
     if (!existingHandle) {
       await handleSaveAsPdf();
@@ -5964,6 +6385,7 @@ export default function App() {
           throw writeErr;
         }
       }
+      markTabClean(tabId);
       notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
     } catch (err) {
       console.error(err);
@@ -6109,10 +6531,876 @@ export default function App() {
     const renderedPages: RenderedPrintPageItem[] = [];
     let handedOffToIframe = false;
 
+    const recordPrintHistoryEntry = (firstPaperWIn: number, firstPaperHIn: number) => {
+      const printedAt = Date.now();
+      const tabIdAtPrint = activeDocTabId;
+      const paperSpec = getPaperSpecById(settings.paperSizeId, customPaperSizes);
+      let sourceLabel = 'Print';
+      if (settings.scope === 'queue') {
+        const matchedQ = pageQueues.find((q) => q.id === settings.selectedQueueId);
+        if (matchedQ) {
+          const savedSorted = normalizeQueuePages(matchedQ.pages, pageCount);
+          const sameAsSaved =
+            savedSorted.length === validPages.length &&
+            savedSorted.every((p, idx) => p === validPages[idx]);
+          sourceLabel = sameAsSaved
+            ? `Page Queue: "${matchedQ.name}"`
+            : `Page Queue: "${matchedQ.name}" (modified)`;
+        } else {
+          sourceLabel = 'Page Queue';
+        }
+      } else if (settings.scope === 'region') {
+        if (regionPageScope === 'queue') {
+          const rq = pageQueues.find(
+            (q) => q.id === (settings.regionQueueId || settings.selectedQueueId)
+          );
+          sourceLabel = rq ? `Print region · Queue "${rq.name}"` : 'Print region';
+        } else {
+          sourceLabel = 'Print region';
+        }
+      } else if (settings.scope === 'current') {
+        sourceLabel = 'Current page';
+      } else if (settings.scope === 'all') {
+        sourceLabel = 'All pages';
+      } else {
+        sourceLabel = 'Custom pages';
+      }
+
+      let sheetNumbers: string[] | undefined;
+      if (viewModeRef.current === 'blueprint') {
+        const metaMap = getCachedBlueprintSheetMeta(tabIdAtPrint, pdfDocRevisionRef.current);
+        const collected: string[] = [];
+        for (const p of targetPages) {
+          const sn = metaMap.get(p)?.sheetNumber;
+          if (sn && sn.trim()) collected.push(sn.trim());
+        }
+        if (collected.length > 0) {
+          sheetNumbers = collected;
+        }
+      }
+
+      const historyEntry: PrintHistoryEntry = {
+        id: `ph-${printedAt}-${Math.random().toString(36).slice(2, 7)}`,
+        printedAt,
+        pages: [...targetPages],
+        pageRangeLabel: formatPageRange(targetPages) || targetPages.join(', '),
+        ...(sheetNumbers ? { sheetNumbers } : {}),
+        sourceLabel,
+        paperLabel: paperSpec.shortLabel || paperSpec.label,
+        paperWidthIn: Number(firstPaperWIn.toFixed(3)),
+        paperHeightIn: Number(firstPaperHIn.toFixed(3)),
+        effectiveScalePct,
+        settings: {
+          ...settings,
+          printRegion: settings.printRegion ? { ...settings.printRegion } : settings.printRegion,
+        },
+      };
+
+      const nextHistory = [historyEntry, ...printHistoryRef.current].slice(0, 100);
+      printHistoryRef.current = nextHistory;
+      if (activeDocTabIdRef.current === tabIdAtPrint) {
+        setPrintHistory(nextHistory);
+      }
+      setDocTabs((prevTabs) =>
+        prevTabs.map((t) => {
+          if (t.id !== tabIdAtPrint) return t;
+          const updatedTab: PdfDocumentTab = {
+            ...t,
+            printHistory: nextHistory,
+            updatedAt: printedAt,
+          };
+          void savePersistedTabState(extractTabStateForStorage(updatedTab));
+          return updatedTab;
+        })
+      );
+    };
+
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'printing');
       if (!freshBytes || signal.aborted) {
         revokeAllBlobUrls();
+        return;
+      }
+
+      // Desktop Direct Native Print path (true vector PDF by default; raster PDF when printAsImage/B&W/Grayscale)
+      const desktop = getDesktopBridge();
+      if (desktop?.printPdfNative && settings.printerName) {
+        const resolvedNumericDpi =
+          settings.printAsImageDpi === 'auto'
+            ? targetPages.length <= 10
+              ? 300
+              : targetPages.length <= 30
+              ? 240
+              : 150
+            : settings.printAsImageDpi;
+        const useRasterPipeline = Boolean(
+          settings.printAsImage || settings.blackAndWhite || settings.grayscale
+        );
+
+        const drawCornerMarksOnPdfPage = (
+          pdfPage: ReturnType<PDFDocument['addPage']>,
+          paperWIn: number,
+          paperHIn: number,
+          drawXPt: number,
+          drawYPt: number,
+          drawWPt: number,
+          drawHPt: number,
+          isTile: boolean
+        ) => {
+          const markLen = 0.18 * 72;
+          const paperWPt = paperWIn * 72;
+          const paperHPt = paperHIn * 72;
+          const color = isTile ? rgb(0.2, 0.255, 0.333) : rgb(0, 0, 0);
+          const thickness = isTile ? 0.6 : 0.75;
+          const x0 = isTile
+            ? marginIn * 72
+            : Math.max(0.15 * 72, Math.min(paperWPt - markLen, drawXPt));
+          const x1 = isTile
+            ? Math.min(paperWPt - marginIn * 72, drawXPt + drawWPt)
+            : Math.min(paperWPt - 0.15 * 72, Math.max(markLen, drawXPt + drawWPt));
+          const y0 = isTile
+            ? Math.max(marginIn * 72, drawYPt)
+            : Math.max(0.15 * 72, Math.min(paperHPt - markLen, drawYPt));
+          const y1 = isTile
+            ? paperHPt - marginIn * 72
+            : Math.min(paperHPt - 0.15 * 72, Math.max(markLen, drawYPt + drawHPt));
+
+          // Top-left
+          pdfPage.drawLine({ start: { x: x0, y: y1 }, end: { x: x0 + markLen, y: y1 }, thickness, color });
+          pdfPage.drawLine({ start: { x: x0, y: y1 }, end: { x: x0, y: y1 - markLen }, thickness, color });
+          // Top-right
+          pdfPage.drawLine({ start: { x: x1, y: y1 }, end: { x: x1 - markLen, y: y1 }, thickness, color });
+          pdfPage.drawLine({ start: { x: x1, y: y1 }, end: { x: x1, y: y1 - markLen }, thickness, color });
+          // Bottom-left
+          pdfPage.drawLine({ start: { x: x0, y: y0 }, end: { x: x0 + markLen, y: y0 }, thickness, color });
+          pdfPage.drawLine({ start: { x: x0, y: y0 }, end: { x: x0, y: y0 + markLen }, thickness, color });
+          // Bottom-right
+          pdfPage.drawLine({ start: { x: x1, y: y0 }, end: { x: x1 - markLen, y: y0 }, thickness, color });
+          pdfPage.drawLine({ start: { x: x1, y: y0 }, end: { x: x1, y: y0 + markLen }, thickness, color });
+        };
+
+        const detectNormCropForPage = async (
+          page: PDFPageProxy,
+          baseVp: { width: number; height: number },
+          fullDocWIn: number,
+          fullDocHIn: number,
+          shouldRenderPdfPage: boolean,
+          filteredAnnotations: PdfAnnotation[]
+        ): Promise<NormRect> => {
+          if (isRegionMode && settings.printRegion) {
+            return {
+              x: settings.printRegion.x,
+              y: settings.printRegion.y,
+              width: settings.printRegion.width,
+              height: settings.printRegion.height,
+            };
+          }
+          if (!settings.fitToContent) {
+            return { x: 0, y: 0, width: 1, height: 1 };
+          }
+          const detectCanvas = document.createElement('canvas');
+          try {
+            const detectScale = Math.min(1.5, 900 / Math.max(1, baseVp.width, baseVp.height));
+            const detectVp = page.getViewport({ scale: detectScale });
+            detectCanvas.width = Math.max(1, Math.round(detectVp.width));
+            detectCanvas.height = Math.max(1, Math.round(detectVp.height));
+            const dCtx = detectCanvas.getContext('2d', { willReadFrequently: true });
+            if (dCtx) {
+              dCtx.fillStyle = '#ffffff';
+              dCtx.fillRect(0, 0, detectCanvas.width, detectCanvas.height);
+              if (shouldRenderPdfPage) {
+                const dTask = page.render({
+                  canvas: detectCanvas,
+                  canvasContext: dCtx,
+                  viewport: detectVp,
+                });
+                await dTask.promise;
+              }
+              if (!signal.aborted && filteredAnnotations.length > 0) {
+                await drawAnnotationsOnThumbnailCanvas({
+                  ctx: dCtx,
+                  pageAnnotations: filteredAnnotations,
+                  canvasWidth: detectCanvas.width,
+                  canvasHeight: detectCanvas.height,
+                  baseWidthPt: baseVp.width,
+                  baseHeightPt: baseVp.height,
+                  measureSettings,
+                  distanceScale,
+                });
+              }
+              if (!signal.aborted) {
+                const detected = detectInkBoundingBoxNorm(detectCanvas, fullDocWIn, fullDocHIn);
+                if (detected) {
+                  return detected;
+                }
+              }
+            }
+          } finally {
+            detectCanvas.width = 0;
+            detectCanvas.height = 0;
+          }
+          return { x: 0, y: 0, width: 1, height: 1 };
+        };
+
+        let nativePdfBytes: Uint8Array;
+        let firstPaperWIn = 8.5;
+        let firstPaperHIn = 11;
+        let producedSheetCount = 0;
+
+        if (!useRasterPipeline) {
+          // TRUE VECTOR PIPELINE: compose crisp vector PDF pages with flattened vector annotations
+          const baseSrcPdf = await PDFDocument.load(freshBytes, { ignoreEncryption: true });
+          const subsetPdf = await PDFDocument.create();
+          const remappedAnnots: PdfAnnotation[] = [];
+
+          for (let idx = 0; idx < targetPages.length; idx++) {
+            if (signal.aborted) break;
+            const pageNum = targetPages[idx];
+            const pageAnnots = annotations.filter((a) => a.pageNumber === pageNum);
+            const { shouldRenderPdfPage, filteredAnnotations } = filterAnnotationsForPrintWhat(
+              pageAnnots,
+              settings.printWhat
+            );
+            if (shouldRenderPdfPage) {
+              const [copiedPage] = await subsetPdf.copyPages(baseSrcPdf, [pageNum - 1]);
+              subsetPdf.addPage(copiedPage);
+            } else {
+              const srcP = baseSrcPdf.getPage(pageNum - 1);
+              const { width: rawW, height: rawH } = srcP.getSize();
+              const rot = ((srcP.getRotation().angle % 360) + 360) % 360;
+              const visW = rot === 90 || rot === 270 ? rawH : rawW;
+              const visH = rot === 90 || rot === 270 ? rawW : rawH;
+              subsetPdf.addPage([Math.max(1, visW), Math.max(1, visH)]);
+            }
+            for (const ann of filteredAnnotations) {
+              remappedAnnots.push({ ...ann, pageNumber: idx + 1 });
+            }
+          }
+
+          if (signal.aborted) return;
+
+          let vectorSourceBytes = await subsetPdf.save();
+          if (remappedAnnots.length > 0) {
+            vectorSourceBytes = await flattenAnnotationsToPdf(
+              vectorSourceBytes,
+              remappedAnnots,
+              measureSettings
+            );
+          }
+
+          if (signal.aborted) return;
+
+          const isDirectPassThrough =
+            !isRegionMode &&
+            !settings.fitToContent &&
+            settings.paperSizeId === 'match-pdf' &&
+            Math.abs(effectiveScalePct - 100) < 0.0005 &&
+            !settings.tileLargePages &&
+            !settings.bleedMarks &&
+            settings.orientation === 'auto';
+
+          if (isDirectPassThrough) {
+            const firstPageObj = subsetPdf.getPage(0);
+            const { width: rawW, height: rawH } = firstPageObj.getSize();
+            const rot = ((firstPageObj.getRotation().angle % 360) + 360) % 360;
+            const visW = rot === 90 || rot === 270 ? rawH : rawW;
+            const visH = rot === 90 || rot === 270 ? rawW : rawH;
+            firstPaperWIn = Math.max(0.1, visW / 72);
+            firstPaperHIn = Math.max(0.1, visH / 72);
+            producedSheetCount = targetPages.length;
+            nativePdfBytes = vectorSourceBytes;
+          } else {
+            const readySrcPdf = await PDFDocument.load(vectorSourceBytes, {
+              ignoreEncryption: true,
+            });
+            const outPdf = await PDFDocument.create();
+
+            for (let idx = 0; idx < targetPages.length; idx++) {
+              if (signal.aborted) break;
+              const pageNum = targetPages[idx];
+              setPrintProgress({ current: idx + 1, total: targetPages.length });
+
+              const srcPage = readySrcPdf.getPage(idx);
+              const { width: rawW, height: rawH } = srcPage.getSize();
+              const rot = ((srcPage.getRotation().angle % 360) + 360) % 360;
+              const visW = Math.max(1, rot === 90 || rot === 270 ? rawH : rawW);
+              const visH = Math.max(1, rot === 90 || rot === 270 ? rawW : rawH);
+              const fullDocWIn = visW / 72;
+              const fullDocHIn = visH / 72;
+
+              let normCrop: NormRect = { x: 0, y: 0, width: 1, height: 1 };
+              if (isRegionMode && settings.printRegion) {
+                normCrop = {
+                  x: settings.printRegion.x,
+                  y: settings.printRegion.y,
+                  width: settings.printRegion.width,
+                  height: settings.printRegion.height,
+                };
+              } else if (settings.fitToContent) {
+                let pageProxy: PDFPageProxy | null = null;
+                try {
+                  pageProxy = await pdfDoc.getPage(pageNum);
+                  const baseVp = pageProxy.getViewport({ scale: 1 });
+                  const pageAnnots = annotations.filter((a) => a.pageNumber === pageNum);
+                  const { shouldRenderPdfPage, filteredAnnotations } = filterAnnotationsForPrintWhat(
+                    pageAnnots,
+                    settings.printWhat
+                  );
+                  normCrop = await detectNormCropForPage(
+                    pageProxy,
+                    baseVp,
+                    fullDocWIn,
+                    fullDocHIn,
+                    shouldRenderPdfPage,
+                    filteredAnnotations
+                  );
+                } finally {
+                  if (pageProxy) {
+                    const win = virtualWindowRef.current;
+                    if (pageNum < win.start || pageNum > win.end) {
+                      try {
+                        pageProxy.cleanup();
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }
+                }
+              }
+
+              if (signal.aborted) break;
+
+              const isCropped =
+                normCrop.x > 0.001 ||
+                normCrop.y > 0.001 ||
+                normCrop.width < 0.999 ||
+                normCrop.height < 0.999;
+
+              const cropWIn = Math.max(0.05, fullDocWIn * normCrop.width);
+              const cropHIn = Math.max(0.05, fullDocHIn * normCrop.height);
+              const { paperWIn, paperHIn } = resolvePrintPaperDimensionsIn(
+                cropWIn,
+                cropHIn,
+                settings.paperSizeId,
+                customPaperSizes,
+                settings.orientation,
+                settings.autoRotate
+              );
+
+              if (producedSheetCount === 0) {
+                firstPaperWIn = paperWIn;
+                firstPaperHIn = paperHIn;
+              }
+
+              // Normalize rotated source pages onto an upright intermediate page so clip boxes & visual axes align
+              let uprightSourcePage = srcPage;
+              if (rot !== 0) {
+                const normDoc = await PDFDocument.create();
+                const normPage = normDoc.addPage([visW, visH]);
+                const embeddedRaw = await normDoc.embedPage(srcPage);
+                if (rot === 90) {
+                  normPage.drawPage(embeddedRaw, {
+                    x: 0,
+                    y: visH,
+                    width: rawW,
+                    height: rawH,
+                    rotate: degrees(-90),
+                  });
+                } else if (rot === 180) {
+                  normPage.drawPage(embeddedRaw, {
+                    x: visW,
+                    y: visH,
+                    width: rawW,
+                    height: rawH,
+                    rotate: degrees(180),
+                  });
+                } else if (rot === 270) {
+                  normPage.drawPage(embeddedRaw, {
+                    x: visW,
+                    y: 0,
+                    width: rawW,
+                    height: rawH,
+                    rotate: degrees(90),
+                  });
+                }
+                const normBytes = await normDoc.save();
+                const reloadedNorm = await PDFDocument.load(normBytes, { ignoreEncryption: true });
+                uprightSourcePage = reloadedNorm.getPage(0);
+              }
+
+              const scaledDocWIn = cropWIn * (effectiveScalePct / 100);
+              const scaledDocHIn = cropHIn * (effectiveScalePct / 100);
+              const tileGrid = settings.tileLargePages
+                ? computeTileGrid(
+                    scaledDocWIn,
+                    scaledDocHIn,
+                    paperWIn,
+                    paperHIn,
+                    settings.tileOverlapIn,
+                    marginIn
+                  )
+                : null;
+
+              const paperWPt = paperWIn * 72;
+              const paperHPt = paperHIn * 72;
+
+              if (tileGrid && tileGrid.totalTiles > 1) {
+                const cropLeftPt = normCrop.x * visW;
+                const cropTopYNorm = normCrop.y;
+                const cropSpanWPt = normCrop.width * visW;
+                const cropSpanHPt = normCrop.height * visH;
+                for (let r = 0; r < tileGrid.rows; r++) {
+                  if (signal.aborted) break;
+                  for (let c = 0; c < tileGrid.cols; c++) {
+                    if (signal.aborted) break;
+                    const tileOriginXIn = c * tileGrid.stepW;
+                    const tileOriginYIn = r * tileGrid.stepH;
+                    const tileSliceWIn = Math.min(
+                      tileGrid.printableW,
+                      Math.max(0.01, scaledDocWIn - tileOriginXIn)
+                    );
+                    const tileSliceHIn = Math.min(
+                      tileGrid.printableH,
+                      Math.max(0.01, scaledDocHIn - tileOriginYIn)
+                    );
+
+                    const fracX0 = tileOriginXIn / Math.max(0.0001, scaledDocWIn);
+                    const fracX1 = (tileOriginXIn + tileSliceWIn) / Math.max(0.0001, scaledDocWIn);
+                    const fracY0 = tileOriginYIn / Math.max(0.0001, scaledDocHIn);
+                    const fracY1 = (tileOriginYIn + tileSliceHIn) / Math.max(0.0001, scaledDocHIn);
+
+                    const clipLeft = cropLeftPt + fracX0 * cropSpanWPt;
+                    const clipRight = cropLeftPt + fracX1 * cropSpanWPt;
+                    const topDistFromTop = cropTopYNorm * visH + fracY0 * cropSpanHPt;
+                    const bottomDistFromTop = cropTopYNorm * visH + fracY1 * cropSpanHPt;
+                    const clipTop = Math.max(0, visH - topDistFromTop);
+                    const clipBottom = Math.max(0, visH - bottomDistFromTop);
+
+                    const embeddedTile = await outPdf.embedPage(uprightSourcePage, {
+                      left: clipLeft,
+                      right: Math.max(clipLeft + 0.5, clipRight),
+                      bottom: clipBottom,
+                      top: Math.max(clipBottom + 0.5, clipTop),
+                    });
+
+                    const sheet = outPdf.addPage([paperWPt, paperHPt]);
+                    const drawWPt = tileSliceWIn * 72;
+                    const drawHPt = tileSliceHIn * 72;
+                    const drawXPt = marginIn * 72;
+                    const drawYPt = paperHPt - marginIn * 72 - drawHPt;
+                    sheet.drawPage(embeddedTile, {
+                      x: drawXPt,
+                      y: drawYPt,
+                      width: drawWPt,
+                      height: drawHPt,
+                    });
+                    drawCornerMarksOnPdfPage(
+                      sheet,
+                      paperWIn,
+                      paperHIn,
+                      drawXPt,
+                      drawYPt,
+                      drawWPt,
+                      drawHPt,
+                      true
+                    );
+                    producedSheetCount += 1;
+                  }
+                }
+              } else {
+                const embeddedPage = isCropped
+                  ? await outPdf.embedPage(uprightSourcePage, {
+                      left: normCrop.x * visW,
+                      right: Math.max(normCrop.x * visW + 0.5, (normCrop.x + normCrop.width) * visW),
+                      bottom: Math.max(0, (1 - (normCrop.y + normCrop.height)) * visH),
+                      top: Math.max(0.5, (1 - normCrop.y) * visH),
+                    })
+                  : await outPdf.embedPage(uprightSourcePage);
+
+                const sheet = outPdf.addPage([paperWPt, paperHPt]);
+                const drawWPt = scaledDocWIn * 72;
+                const drawHPt = scaledDocHIn * 72;
+                const drawXPt = settings.autoCenter ? (paperWPt - drawWPt) / 2 : 0;
+                const drawYPt = settings.autoCenter
+                  ? (paperHPt - drawHPt) / 2
+                  : paperHPt - drawHPt;
+                sheet.drawPage(embeddedPage, {
+                  x: drawXPt,
+                  y: drawYPt,
+                  width: drawWPt,
+                  height: drawHPt,
+                });
+                if (settings.bleedMarks) {
+                  drawCornerMarksOnPdfPage(
+                    sheet,
+                    paperWIn,
+                    paperHIn,
+                    drawXPt,
+                    drawYPt,
+                    drawWPt,
+                    drawHPt,
+                    false
+                  );
+                }
+                producedSheetCount += 1;
+              }
+              await new Promise<void>((r) => window.setTimeout(r, 0));
+            }
+
+            if (signal.aborted) return;
+            nativePdfBytes = await outPdf.save();
+          }
+        } else {
+          // RASTER NATIVE PRINT PIPELINE (Print as Image, Black & White, or Grayscale)
+          const rasterDesiredScale = resolvedNumericDpi / 72;
+          const outPdf = await PDFDocument.create();
+
+          for (let i = 0; i < targetPages.length; i++) {
+            if (signal.aborted) break;
+            const pageNum = targetPages[i];
+            setPrintProgress({ current: i + 1, total: targetPages.length });
+
+            let page: PDFPageProxy | null = null;
+            const canvas = document.createElement('canvas');
+            try {
+              page = await pdfDoc.getPage(pageNum);
+              if (signal.aborted) break;
+
+              const baseVp = page.getViewport({ scale: 1 });
+              const fullDocWIn = Math.max(0.1, baseVp.width / 72);
+              const fullDocHIn = Math.max(0.1, baseVp.height / 72);
+
+              const pageAnnots = annotations.filter((a) => a.pageNumber === pageNum);
+              const { shouldRenderPdfPage, filteredAnnotations } = filterAnnotationsForPrintWhat(
+                pageAnnots,
+                settings.printWhat
+              );
+
+              const normCrop = await detectNormCropForPage(
+                page,
+                baseVp,
+                fullDocWIn,
+                fullDocHIn,
+                shouldRenderPdfPage,
+                filteredAnnotations
+              );
+              if (signal.aborted) break;
+
+              const isCropped =
+                normCrop.x > 0.001 ||
+                normCrop.y > 0.001 ||
+                normCrop.width < 0.999 ||
+                normCrop.height < 0.999;
+
+              const cropWIn = Math.max(0.05, fullDocWIn * normCrop.width);
+              const cropHIn = Math.max(0.05, fullDocHIn * normCrop.height);
+              const cropWidthPt = Math.max(1, baseVp.width * normCrop.width);
+              const cropHeightPt = Math.max(1, baseVp.height * normCrop.height);
+
+              const { paperWIn, paperHIn } = resolvePrintPaperDimensionsIn(
+                cropWIn,
+                cropHIn,
+                settings.paperSizeId,
+                customPaperSizes,
+                settings.orientation,
+                settings.autoRotate
+              );
+
+              if (producedSheetCount === 0) {
+                firstPaperWIn = paperWIn;
+                firstPaperHIn = paperHIn;
+              }
+
+              const maxCropSidePt = Math.max(1, cropWidthPt, cropHeightPt);
+              const cropAreaPt = Math.max(1, cropWidthPt * cropHeightPt);
+              const renderScale = Math.min(
+                rasterDesiredScale,
+                MAX_SIDE_PX / maxCropSidePt,
+                Math.sqrt(MAX_CANVAS_PIXELS / cropAreaPt)
+              );
+
+              const fullScaledW = baseVp.width * renderScale;
+              const fullScaledH = baseVp.height * renderScale;
+              const originXPx = isCropped ? normCrop.x * fullScaledW : 0;
+              const originYPx = isCropped ? normCrop.y * fullScaledH : 0;
+
+              const vp = isCropped
+                ? page.getViewport({
+                    scale: renderScale,
+                    offsetX: -originXPx,
+                    offsetY: -originYPx,
+                  })
+                : page.getViewport({ scale: renderScale });
+
+              canvas.width = Math.max(
+                1,
+                Math.round(isCropped ? cropWidthPt * renderScale : vp.width)
+              );
+              canvas.height = Math.max(
+                1,
+                Math.round(isCropped ? cropHeightPt * renderScale : vp.height)
+              );
+              const ctx = canvas.getContext('2d', { willReadFrequently: settings.blackAndWhite });
+              if (!ctx) continue;
+
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+              if (shouldRenderPdfPage) {
+                const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
+                const onAbortRender = () => {
+                  try {
+                    renderTask.cancel();
+                  } catch {
+                    // ignore
+                  }
+                };
+                signal.addEventListener('abort', onAbortRender, { once: true });
+                try {
+                  await renderTask.promise;
+                } catch (renderErr: unknown) {
+                  if (
+                    signal.aborted ||
+                    (renderErr instanceof Error && renderErr.name === 'RenderingCancelledException')
+                  ) {
+                    break;
+                  }
+                  throw renderErr;
+                } finally {
+                  signal.removeEventListener('abort', onAbortRender);
+                }
+              }
+
+              if (signal.aborted) break;
+
+              if (filteredAnnotations.length > 0) {
+                if (isCropped) {
+                  ctx.save();
+                  ctx.translate(-originXPx, -originYPx);
+                  await drawAnnotationsOnThumbnailCanvas({
+                    ctx,
+                    pageAnnotations: filteredAnnotations,
+                    canvasWidth: fullScaledW,
+                    canvasHeight: fullScaledH,
+                    baseWidthPt: baseVp.width,
+                    baseHeightPt: baseVp.height,
+                    measureSettings,
+                    distanceScale,
+                  });
+                  ctx.restore();
+                } else {
+                  await drawAnnotationsOnThumbnailCanvas({
+                    ctx,
+                    pageAnnotations: filteredAnnotations,
+                    canvasWidth: canvas.width,
+                    canvasHeight: canvas.height,
+                    baseWidthPt: baseVp.width,
+                    baseHeightPt: baseVp.height,
+                    measureSettings,
+                    distanceScale,
+                  });
+                }
+              }
+
+              if (signal.aborted) break;
+
+              if (settings.blackAndWhite) {
+                applyHighContrastBlackAndWhitePass(canvas, 228);
+              } else if (settings.grayscale) {
+                ctx.save();
+                ctx.globalCompositeOperation = 'saturation';
+                ctx.fillStyle = '#808080';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.restore();
+              }
+
+              const scaledDocWIn = cropWIn * (effectiveScalePct / 100);
+              const scaledDocHIn = cropHIn * (effectiveScalePct / 100);
+              const tileGrid = settings.tileLargePages
+                ? computeTileGrid(
+                    scaledDocWIn,
+                    scaledDocHIn,
+                    paperWIn,
+                    paperHIn,
+                    settings.tileOverlapIn,
+                    marginIn
+                  )
+                : null;
+              const paperWPt = paperWIn * 72;
+              const paperHPt = paperHIn * 72;
+
+              if (tileGrid && tileGrid.totalTiles > 1) {
+                for (let r = 0; r < tileGrid.rows; r++) {
+                  if (signal.aborted) break;
+                  for (let c = 0; c < tileGrid.cols; c++) {
+                    if (signal.aborted) break;
+                    const tileOriginXIn = c * tileGrid.stepW;
+                    const tileOriginYIn = r * tileGrid.stepH;
+                    const tileSliceWIn = Math.min(
+                      tileGrid.printableW,
+                      Math.max(0.01, scaledDocWIn - tileOriginXIn)
+                    );
+                    const tileSliceHIn = Math.min(
+                      tileGrid.printableH,
+                      Math.max(0.01, scaledDocHIn - tileOriginYIn)
+                    );
+                    const sx = Math.max(
+                      0,
+                      Math.min(
+                        canvas.width - 1,
+                        Math.round((tileOriginXIn / scaledDocWIn) * canvas.width)
+                      )
+                    );
+                    const sy = Math.max(
+                      0,
+                      Math.min(
+                        canvas.height - 1,
+                        Math.round((tileOriginYIn / scaledDocHIn) * canvas.height)
+                      )
+                    );
+                    const sw = Math.max(
+                      1,
+                      Math.min(
+                        canvas.width - sx,
+                        Math.round((tileSliceWIn / scaledDocWIn) * canvas.width)
+                      )
+                    );
+                    const sh = Math.max(
+                      1,
+                      Math.min(
+                        canvas.height - sy,
+                        Math.round((tileSliceHIn / scaledDocHIn) * canvas.height)
+                      )
+                    );
+
+                    const tileCanvas = document.createElement('canvas');
+                    try {
+                      tileCanvas.width = sw;
+                      tileCanvas.height = sh;
+                      const tCtx = tileCanvas.getContext('2d');
+                      if (!tCtx) continue;
+                      tCtx.fillStyle = '#ffffff';
+                      tCtx.fillRect(0, 0, sw, sh);
+                      tCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+                      const tileBlob = await new Promise<Blob | null>((res) =>
+                        tileCanvas.toBlob(res, 'image/png')
+                      );
+                      if (signal.aborted || !tileBlob) break;
+                      const pngBytes = new Uint8Array(await tileBlob.arrayBuffer());
+                      const embeddedPng = await outPdf.embedPng(pngBytes);
+                      const sheet = outPdf.addPage([paperWPt, paperHPt]);
+                      const drawWPt = tileSliceWIn * 72;
+                      const drawHPt = tileSliceHIn * 72;
+                      const drawXPt = marginIn * 72;
+                      const drawYPt = paperHPt - marginIn * 72 - drawHPt;
+                      sheet.drawImage(embeddedPng, {
+                        x: drawXPt,
+                        y: drawYPt,
+                        width: drawWPt,
+                        height: drawHPt,
+                      });
+                      drawCornerMarksOnPdfPage(
+                        sheet,
+                        paperWIn,
+                        paperHIn,
+                        drawXPt,
+                        drawYPt,
+                        drawWPt,
+                        drawHPt,
+                        true
+                      );
+                      producedSheetCount += 1;
+                    } finally {
+                      tileCanvas.width = 0;
+                      tileCanvas.height = 0;
+                    }
+                  }
+                }
+              } else {
+                const blob = await new Promise<Blob | null>((res) =>
+                  canvas.toBlob(res, 'image/png')
+                );
+                if (signal.aborted || !blob) break;
+                const pngBytes = new Uint8Array(await blob.arrayBuffer());
+                const embeddedPng = await outPdf.embedPng(pngBytes);
+                const sheet = outPdf.addPage([paperWPt, paperHPt]);
+                const drawWPt = scaledDocWIn * 72;
+                const drawHPt = scaledDocHIn * 72;
+                const drawXPt = settings.autoCenter ? (paperWPt - drawWPt) / 2 : 0;
+                const drawYPt = settings.autoCenter
+                  ? (paperHPt - drawHPt) / 2
+                  : paperHPt - drawHPt;
+                sheet.drawImage(embeddedPng, {
+                  x: drawXPt,
+                  y: drawYPt,
+                  width: drawWPt,
+                  height: drawHPt,
+                });
+                if (settings.bleedMarks) {
+                  drawCornerMarksOnPdfPage(
+                    sheet,
+                    paperWIn,
+                    paperHIn,
+                    drawXPt,
+                    drawYPt,
+                    drawWPt,
+                    drawHPt,
+                    false
+                  );
+                }
+                producedSheetCount += 1;
+              }
+            } finally {
+              canvas.width = 0;
+              canvas.height = 0;
+              if (page) {
+                const win = virtualWindowRef.current;
+                if (pageNum < win.start || pageNum > win.end) {
+                  try {
+                    page.cleanup();
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+            }
+            if (signal.aborted) break;
+            await new Promise<void>((r) => window.setTimeout(r, 0));
+          }
+
+          if (signal.aborted) return;
+          nativePdfBytes = await outPdf.save();
+        }
+
+        if (signal.aborted) return;
+        if (producedSheetCount === 0) {
+          showToast('No pages were available to print.');
+          return;
+        }
+
+        const printResult = await desktop.printPdfNative({
+          pdfBytes: nativePdfBytes,
+          jobName: fileName || 'Document.pdf',
+          printerName: settings.printerName,
+          copies: Math.max(1, Math.min(999, Math.round(settings.copies ?? 1))),
+          collate: settings.collate ?? true,
+          duplex: settings.duplex ?? 'none',
+          ...(settings.paperTray ? { paperTray: settings.paperTray } : {}),
+          paperWidthIn: Number(firstPaperWIn.toFixed(4)),
+          paperHeightIn: Number(firstPaperHIn.toFixed(4)),
+          landscape: firstPaperWIn > firstPaperHIn,
+          printAsImage: Boolean(settings.printAsImage || settings.blackAndWhite),
+          printAsImageDpi: resolvedNumericDpi,
+        });
+
+        if (printResult?.dispatched === true) {
+          recordPrintHistoryEntry(firstPaperWIn, firstPaperHIn);
+          setPrintModalOpen(false);
+          showToast(`Sent to ${settings.printerName}`);
+        } else if (printResult?.error) {
+          showToast(`Print failed: ${printResult.error}`);
+        }
         return;
       }
 
@@ -6686,87 +7974,7 @@ export default function App() {
       }
 
       // Record this print job into per-tab Print History (newest first, capped at 100, saved to IndexedDB & .hez)
-      const printedAt = Date.now();
-      const tabIdAtPrint = activeDocTabId;
-      const paperSpec = getPaperSpecById(settings.paperSizeId, customPaperSizes);
-      let sourceLabel = 'Print';
-      if (settings.scope === 'queue') {
-        const matchedQ = pageQueues.find((q) => q.id === settings.selectedQueueId);
-        if (matchedQ) {
-          const savedSorted = normalizeQueuePages(matchedQ.pages, pageCount);
-          const sameAsSaved =
-            savedSorted.length === validPages.length &&
-            savedSorted.every((p, idx) => p === validPages[idx]);
-          sourceLabel = sameAsSaved
-            ? `Page Queue: "${matchedQ.name}"`
-            : `Page Queue: "${matchedQ.name}" (modified)`;
-        } else {
-          sourceLabel = 'Page Queue';
-        }
-      } else if (settings.scope === 'region') {
-        if (regionPageScope === 'queue') {
-          const rq = pageQueues.find(
-            (q) => q.id === (settings.regionQueueId || settings.selectedQueueId)
-          );
-          sourceLabel = rq ? `Print region · Queue "${rq.name}"` : 'Print region';
-        } else {
-          sourceLabel = 'Print region';
-        }
-      } else if (settings.scope === 'current') {
-        sourceLabel = 'Current page';
-      } else if (settings.scope === 'all') {
-        sourceLabel = 'All pages';
-      } else {
-        sourceLabel = 'Custom pages';
-      }
-
-      let sheetNumbers: string[] | undefined;
-      if (viewModeRef.current === 'blueprint') {
-        const metaMap = getCachedBlueprintSheetMeta(tabIdAtPrint, pdfDocRevisionRef.current);
-        const collected: string[] = [];
-        for (const p of targetPages) {
-          const sn = metaMap.get(p)?.sheetNumber;
-          if (sn && sn.trim()) collected.push(sn.trim());
-        }
-        if (collected.length > 0) {
-          sheetNumbers = collected;
-        }
-      }
-
-      const historyEntry: PrintHistoryEntry = {
-        id: `ph-${printedAt}-${Math.random().toString(36).slice(2, 7)}`,
-        printedAt,
-        pages: [...targetPages],
-        pageRangeLabel: formatPageRange(targetPages) || targetPages.join(', '),
-        ...(sheetNumbers ? { sheetNumbers } : {}),
-        sourceLabel,
-        paperLabel: paperSpec.shortLabel || paperSpec.label,
-        paperWidthIn: Number(firstPage.paperWIn.toFixed(3)),
-        paperHeightIn: Number(firstPage.paperHIn.toFixed(3)),
-        effectiveScalePct,
-        settings: {
-          ...settings,
-          printRegion: settings.printRegion ? { ...settings.printRegion } : settings.printRegion,
-        },
-      };
-
-      const nextHistory = [historyEntry, ...printHistoryRef.current].slice(0, 100);
-      printHistoryRef.current = nextHistory;
-      if (activeDocTabIdRef.current === tabIdAtPrint) {
-        setPrintHistory(nextHistory);
-      }
-      setDocTabs((prevTabs) =>
-        prevTabs.map((t) => {
-          if (t.id !== tabIdAtPrint) return t;
-          const updatedTab: PdfDocumentTab = {
-            ...t,
-            printHistory: nextHistory,
-            updatedAt: printedAt,
-          };
-          void savePersistedTabState(extractTabStateForStorage(updatedTab));
-          return updatedTab;
-        })
-      );
+      recordPrintHistoryEntry(firstPage.paperWIn, firstPage.paperHIn);
 
       setPrintModalOpen(false);
 
@@ -6812,11 +8020,13 @@ export default function App() {
     handleSavePdf,
     handleSaveAsPdf,
     handlePrintPdf,
+    handleTriggerOpenFile,
   });
   quickActionsRef.current = {
     handleSavePdf,
     handleSaveAsPdf,
     handlePrintPdf,
+    handleTriggerOpenFile,
   };
 
   // Shared page rotation handler (used by ribbon quick rotate, modal rotate, and page-group rotate)
@@ -9979,10 +11189,222 @@ export default function App() {
         return { cancelled: true, exportedCount: 0, mode: 'none' };
       }
 
+      const activeTab = docTabsRef.current.find((t) => t.id === activeDocTabId);
+      const desktop = getDesktopBridge();
+
+      // Native desktop folder picker + batch file writer (progressive enhancement)
+      if (desktop?.pickFolderDialog && desktop?.writeFilesToFolder) {
+        const folderPath = await desktop.pickFolderDialog({
+          defaultDir: dirnameFromPath(activeTab?.filePath),
+          title: 'Select Export Folder',
+        });
+        if (!folderPath) {
+          return { cancelled: true, exportedCount: 0, mode: 'tauri' };
+        }
+
+        const workingDoc = await PDFDocument.load(freshBytes, { ignoreEncryption: true });
+        let rawDoc: PDFDocument | null = null;
+        if (originalRawPdfBytes && originalRawPdfBytes !== freshBytes) {
+          try {
+            rawDoc = await PDFDocument.load(originalRawPdfBytes, { ignoreEncryption: true });
+          } catch {
+            rawDoc = null;
+          }
+        }
+        const rawPageCountMatches = Boolean(
+          rawDoc && rawDoc.getPageCount() === workingDoc.getPageCount()
+        );
+
+        const annotationsByPageMap = new Map<number, PdfAnnotation[]>();
+        for (const ann of annotations) {
+          const list = annotationsByPageMap.get(ann.pageNumber);
+          if (list) list.push(ann);
+          else annotationsByPageMap.set(ann.pageNumber, [ann]);
+        }
+        const ocrBlocksByPageMap = new Map<number, OcrResultBlock[]>();
+        for (const blk of ocrBlocks) {
+          const list = ocrBlocksByPageMap.get(blk.pageNumber);
+          if (list) list.push(blk);
+          else ocrBlocksByPageMap.set(blk.pageNumber, [blk]);
+        }
+
+        const extractPagesFromLoadedDoc = async (
+          srcDoc: PDFDocument,
+          fallbackBytes: Uint8Array,
+          pages: number[]
+        ): Promise<Uint8Array> => {
+          const maxP = srcDoc.getPageCount();
+          const validZeroIdx = pages.filter((p) => p >= 1 && p <= maxP).map((p) => p - 1);
+          if (validZeroIdx.length === 0) {
+            return extractPdfPages(fallbackBytes, pages);
+          }
+          const outDoc = await PDFDocument.create();
+          const copied = await outDoc.copyPages(srcDoc, validZeroIdx);
+          for (const p of copied) outDoc.addPage(p);
+          return outDoc.save();
+        };
+
+        const filesToWrite: Array<{ name: string; bytes: Uint8Array }> = [];
+        for (let idx = 0; idx < params.entries.length; idx++) {
+          if (params.signal.aborted) {
+            return { cancelled: true, exportedCount: 0, mode: 'tauri' };
+          }
+          const entry = params.entries[idx];
+          const entryPages =
+            entry.pages && entry.pages.length > 0 ? entry.pages : [entry.pageNumber];
+
+          params.onProgress({
+            current: idx + 1,
+            total: params.entries.length,
+            fileName: entry.fileName,
+            pageNumber: entryPages[0],
+          });
+
+          const canUseRaw = Boolean(
+            rawDoc &&
+              rawPageCountMatches &&
+              entryPages.every((p) => p >= 1 && p <= rawDoc.getPageCount())
+          );
+
+          let outBytes: Uint8Array;
+          if (!params.includeMarkups) {
+            outBytes =
+              canUseRaw && rawDoc
+                ? await extractPagesFromLoadedDoc(
+                    rawDoc,
+                    originalRawPdfBytes || freshBytes,
+                    entryPages
+                  )
+                : await extractPagesFromLoadedDoc(workingDoc, freshBytes, entryPages);
+          } else {
+            const groupWorkingBytes = await extractPagesFromLoadedDoc(
+              workingDoc,
+              freshBytes,
+              entryPages
+            );
+            const remappedAnnots: PdfAnnotation[] = [];
+            const remappedOcrBlocks: OcrResultBlock[] = [];
+            const remappedOcrMeta: Record<number, OcrPageState> = {};
+            const remappedDetectedLines: Record<number, VectorLineSnapTarget[]> = {};
+            const remappedDims: Record<number, PageDimension> = {};
+            const seenAnnotIds = new Set<string>();
+            const seenOcrIds = new Set<string>();
+            let hasOcrMeta = false;
+            let hasDetectedLines = false;
+
+            entryPages.forEach((origP, pageIdx) => {
+              const newPage = pageIdx + 1;
+              const pageAnnots = annotationsByPageMap.get(origP);
+              if (pageAnnots) {
+                for (const ann of pageAnnots) {
+                  const nextId = seenAnnotIds.has(ann.id) ? `${ann.id}__p${newPage}` : ann.id;
+                  seenAnnotIds.add(nextId);
+                  remappedAnnots.push({ ...ann, id: nextId, pageNumber: newPage });
+                }
+              }
+              const pageOcr = ocrBlocksByPageMap.get(origP);
+              if (pageOcr) {
+                for (const blk of pageOcr) {
+                  const nextId = seenOcrIds.has(blk.id) ? `${blk.id}__p${newPage}` : blk.id;
+                  seenOcrIds.add(nextId);
+                  remappedOcrBlocks.push({ ...blk, id: nextId, pageNumber: newPage });
+                }
+              }
+              const pageOcrState = ocrPageMeta?.[origP];
+              if (pageOcrState) {
+                remappedOcrMeta[newPage] = { ...pageOcrState };
+                hasOcrMeta = true;
+              }
+              const pageLines = detectedLinesByPage?.[origP];
+              if (pageLines && pageLines.length > 0) {
+                remappedDetectedLines[newPage] = pageLines;
+                hasDetectedLines = true;
+              }
+              const dim = pageDimensions[origP];
+              if (dim) {
+                remappedDims[newPage] = { ...dim };
+              }
+            });
+
+            const hasGroupMetadata =
+              remappedAnnots.length > 0 ||
+              remappedOcrBlocks.length > 0 ||
+              hasOcrMeta ||
+              hasDetectedLines;
+
+            if (!hasGroupMetadata) {
+              outBytes = groupWorkingBytes;
+            } else {
+              const groupRawBytes =
+                canUseRaw && rawDoc
+                  ? await extractPagesFromLoadedDoc(
+                      rawDoc,
+                      originalRawPdfBytes || freshBytes,
+                      entryPages
+                    )
+                  : groupWorkingBytes;
+              outBytes = await exportPdfWithHezProject({
+                originalRawPdfBytes: groupRawBytes,
+                workingPdfBytes: groupWorkingBytes,
+                fileName: entry.fileName,
+                annotations: remappedAnnots,
+                ocrBlocks: remappedOcrBlocks,
+                ocrPageMeta: hasOcrMeta ? remappedOcrMeta : undefined,
+                detectedLinesByPage: hasDetectedLines ? remappedDetectedLines : undefined,
+                userModifications: {
+                  currentPage: 1,
+                  scale: 1,
+                  fitMode: 'fit-page',
+                  zoomMode: 'fit-page',
+                  scrollLeft: 0,
+                  scrollTop: 0,
+                  pageDimensions: remappedDims,
+                  distanceScale: { ...distanceScale },
+                  measureSettings: { ...measureSettings },
+                  modifiedAt: Date.now(),
+                },
+              });
+            }
+          }
+
+          if (params.signal.aborted) {
+            return { cancelled: true, exportedCount: 0, mode: 'tauri' };
+          }
+          filesToWrite.push({ name: entry.fileName, bytes: outBytes });
+          await new Promise<void>((r) => window.setTimeout(r, 0));
+        }
+
+        if (params.signal.aborted) {
+          return { cancelled: true, exportedCount: 0, mode: 'tauri' };
+        }
+
+        await desktop.writeFilesToFolder(folderPath, filesToWrite);
+        const folderLabel =
+          folderPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || folderPath;
+        const pdfLabel = `${filesToWrite.length} PDF${filesToWrite.length === 1 ? '' : 's'}`;
+        showToast(
+          `Exported ${pdfLabel} to "${folderLabel}".`,
+          desktop.revealInExplorer
+            ? {
+                label: 'Open Folder',
+                onClick: () => {
+                  void desktop.revealInExplorer?.(folderPath);
+                },
+              }
+            : null
+        );
+        return {
+          cancelled: false,
+          exportedCount: filesToWrite.length,
+          mode: 'tauri',
+          folderName: folderLabel,
+        };
+      }
+
       const result = await exportIndividualPdfs({
         workingPdfBytes: freshBytes,
         originalRawPdfBytes,
-        sourceFilePath: undefined,
+        sourceFilePath: activeTab?.filePath ?? undefined,
         sourceFileName: fileName || 'Document.pdf',
         entries: params.entries,
         includeMarkups: params.includeMarkups,
@@ -13460,6 +14882,14 @@ export default function App() {
         return;
       }
 
+      if (isMod && lowerKey === 'o' && !e.shiftKey) {
+        if (getDesktopBridge()?.openFileDialog && !hasBlockingModal && !isBusy) {
+          e.preventDefault();
+          void quickActionsRef.current.handleTriggerOpenFile();
+          return;
+        }
+      }
+
       if (isMod && lowerKey === 's') {
         if (hasBlockingModal || !pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
           return;
@@ -14902,7 +16332,27 @@ export default function App() {
                     role="tab"
                     aria-selected={isActive}
                     data-active-tab-mode-trigger={isActive ? 'true' : undefined}
+                    onContextMenu={(e) => {
+                      const desktop = getDesktopBridge();
+                      if (!desktop?.revealInExplorer || !tab.filePath) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setTabModeMenu(null);
+                      const menuWidth = 192;
+                      const left = Math.max(
+                        8,
+                        Math.min(e.clientX, window.innerWidth - menuWidth - 8)
+                      );
+                      const top = Math.max(8, Math.min(e.clientY, window.innerHeight - 56));
+                      setTabContextMenu({
+                        tabId: tab.id,
+                        filePath: tab.filePath,
+                        left,
+                        top,
+                      });
+                    }}
                     onClick={(e) => {
+                      setTabContextMenu(null);
                       if (isActive) {
                         const rect = e.currentTarget.getBoundingClientRect();
                         const menuWidth = 256;
@@ -14958,6 +16408,7 @@ export default function App() {
                       onClick={(e) => {
                         e.stopPropagation();
                         setTabModeMenu(null);
+                        setTabContextMenu(null);
                         handleCloseDocTab(tab.id);
                       }}
                       className={`p-0.5 rounded transition-colors shrink-0 ${
@@ -14975,67 +16426,121 @@ export default function App() {
               })}
               <OverlayPortal id="active-tab-mode-menu" open={Boolean(tabModeMenu)}>
                 {({ zIndex }) =>
-                  tabModeMenu ? (
+                  tabModeMenu ? (() => {
+                    const desktopReveal = getDesktopBridge()?.revealInExplorer;
+                    const menuTab = docTabs.find((t) => t.id === tabModeMenu.tabId);
+                    const revealPath = menuTab?.filePath;
+                    return (
+                      <div
+                        ref={tabModeMenuRef}
+                        role="menu"
+                        aria-label="Document View Mode"
+                        style={{
+                          position: 'fixed',
+                          left: tabModeMenu.left,
+                          top: tabModeMenu.top,
+                          zIndex,
+                        }}
+                        className="w-64 bg-white border border-slate-200 rounded-lg shadow-xl py-1 text-left select-none"
+                      >
+                        <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                          Tab View Mode
+                        </div>
+                        <button
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={viewMode === 'default'}
+                          onClick={() => handleSelectTabViewMode('default')}
+                          className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
+                            viewMode === 'default'
+                              ? 'bg-slate-100 text-slate-900'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-blue-600">
+                            {viewMode === 'default' && <Check className="w-3.5 h-3.5" />}
+                          </span>
+                          <span className="min-w-0">
+                            <span className="block text-xs font-semibold text-slate-900">
+                              Default Mode
+                            </span>
+                            <span className="block text-[11px] text-slate-500 leading-snug">
+                              Standard documents, forms &amp; scans
+                            </span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={viewMode === 'blueprint'}
+                          onClick={() => handleSelectTabViewMode('blueprint')}
+                          className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
+                            viewMode === 'blueprint'
+                              ? 'bg-sky-50 text-slate-900'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-sky-700">
+                            {viewMode === 'blueprint' && <Check className="w-3.5 h-3.5" />}
+                          </span>
+                          <span className="min-w-0">
+                            <span className="block text-xs font-semibold text-slate-900">
+                              Blueprint Mode
+                            </span>
+                            <span className="block text-[11px] text-slate-500 leading-snug">
+                              Large-format CAD drawings &amp; takeoff layout
+                            </span>
+                          </span>
+                        </button>
+                        {desktopReveal && revealPath && (
+                          <>
+                            <div className="my-1 border-t border-slate-100" />
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setTabModeMenu(null);
+                                void desktopReveal(revealPath);
+                              }}
+                              className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors"
+                            >
+                              <FolderOpen className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              <span>Reveal in Folder</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })() : null
+                }
+              </OverlayPortal>
+              <OverlayPortal id="tab-desktop-context-menu" open={Boolean(tabContextMenu)}>
+                {({ zIndex }) =>
+                  tabContextMenu ? (
                     <div
-                      ref={tabModeMenuRef}
+                      ref={tabContextMenuRef}
                       role="menu"
-                      aria-label="Document View Mode"
+                      aria-label="Tab File Actions"
                       style={{
                         position: 'fixed',
-                        left: tabModeMenu.left,
-                        top: tabModeMenu.top,
+                        left: tabContextMenu.left,
+                        top: tabContextMenu.top,
                         zIndex,
                       }}
-                      className="w-64 bg-white border border-slate-200 rounded-lg shadow-xl py-1 text-left select-none"
+                      className="w-48 bg-white border border-slate-200 rounded-lg shadow-xl py-1 text-left select-none"
                     >
-                      <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                        Tab View Mode
-                      </div>
                       <button
                         type="button"
-                        role="menuitemradio"
-                        aria-checked={viewMode === 'default'}
-                        onClick={() => handleSelectTabViewMode('default')}
-                        className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
-                          viewMode === 'default'
-                            ? 'bg-slate-100 text-slate-900'
-                            : 'text-slate-700 hover:bg-slate-50'
-                        }`}
+                        role="menuitem"
+                        onClick={() => {
+                          const targetPath = tabContextMenu.filePath;
+                          setTabContextMenu(null);
+                          void getDesktopBridge()?.revealInExplorer?.(targetPath);
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors"
                       >
-                        <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-blue-600">
-                          {viewMode === 'default' && <Check className="w-3.5 h-3.5" />}
-                        </span>
-                        <span className="min-w-0">
-                          <span className="block text-xs font-semibold text-slate-900">
-                            Default Mode
-                          </span>
-                          <span className="block text-[11px] text-slate-500 leading-snug">
-                            Standard documents, forms &amp; scans
-                          </span>
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={viewMode === 'blueprint'}
-                        onClick={() => handleSelectTabViewMode('blueprint')}
-                        className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
-                          viewMode === 'blueprint'
-                            ? 'bg-sky-50 text-slate-900'
-                            : 'text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-sky-700">
-                          {viewMode === 'blueprint' && <Check className="w-3.5 h-3.5" />}
-                        </span>
-                        <span className="min-w-0">
-                          <span className="block text-xs font-semibold text-slate-900">
-                            Blueprint Mode
-                          </span>
-                          <span className="block text-[11px] text-slate-500 leading-snug">
-                            Large-format CAD drawings &amp; takeoff layout
-                          </span>
-                        </span>
+                        <FolderOpen className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        <span>Reveal in Folder</span>
                       </button>
                     </div>
                   ) : null
@@ -15399,7 +16904,7 @@ export default function App() {
                   </p>
                   <button
                     type="button"
-                    onClick={() => openFileInputRef.current?.click()}
+                    onClick={() => void handleTriggerOpenFile()}
                     disabled={isBusy}
                     className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white rounded-md shadow-sm transition-colors disabled:opacity-50 whitespace-nowrap"
                   >
@@ -15790,13 +17295,29 @@ export default function App() {
               {() => (
                 <div
                   style={{ zIndex: OVERLAY_TIER_Z.TOAST }}
-                  className={`pointer-events-none fixed left-1/2 -translate-x-1/2 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-md shadow-lg ${
+                  className={`${
+                    toastAction ? 'pointer-events-auto flex items-center gap-2.5' : 'pointer-events-none'
+                  } fixed left-1/2 -translate-x-1/2 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-md shadow-lg ${
                     activeDocTabId && straightenInspectionByTab[activeDocTabId]
                       ? 'bottom-44 lg:bottom-4'
                       : 'bottom-4'
                   }`}
                 >
-                  {toast}
+                  <span>{toast}</span>
+                  {toastAction && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const action = toastAction;
+                        setToast(null);
+                        setToastAction(null);
+                        action.onClick();
+                      }}
+                      className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold transition-colors whitespace-nowrap"
+                    >
+                      {toastAction.label}
+                    </button>
+                  )}
                 </div>
               )}
             </OverlayPortal>
