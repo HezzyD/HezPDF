@@ -934,17 +934,28 @@ export async function flattenAnnotationsToPdf(
     const isBold = fontWeight === 'bold';
     const isItalic = fontStyle === 'italic';
 
-    if (fam.includes('times') || fam.includes('georgia') || fam.includes('serif')) {
-      if (isBold && isItalic) return timesBoldItalic;
-      if (isBold) return timesBold;
-      if (isItalic) return timesItalic;
-      return times;
-    }
     if (fam.includes('courier') || fam.includes('mono') || fam.includes('jetbrains')) {
       if (isBold && isItalic) return courierBoldOblique;
       if (isBold) return courierBold;
       if (isItalic) return courierOblique;
       return courier;
+    }
+    if (
+      fam.includes('sans-serif') ||
+      fam.includes('helvetica') ||
+      fam.includes('arial') ||
+      fam.includes('inter')
+    ) {
+      if (isBold && isItalic) return helveticaBoldOblique;
+      if (isBold) return helveticaBold;
+      if (isItalic) return helveticaOblique;
+      return helvetica;
+    }
+    if (fam.includes('times') || fam.includes('georgia') || fam.includes('serif')) {
+      if (isBold && isItalic) return timesBoldItalic;
+      if (isBold) return timesBold;
+      if (isItalic) return timesItalic;
+      return times;
     }
     if (isBold && isItalic) return helveticaBoldOblique;
     if (isBold) return helveticaBold;
