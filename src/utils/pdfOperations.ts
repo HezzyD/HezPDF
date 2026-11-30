@@ -2,12 +2,17 @@ import {
   BlendMode,
   LineCapStyle as PdfLineCapStyle,
   LineJoinStyle as PdfLineJoinStyle,
+  PDFArray,
+  PDFBool,
   PDFDocument,
   PDFFont,
+  PDFName,
   PDFNumber,
   PDFOperator,
   PDFOperatorNames,
   PDFPage,
+  PDFRef,
+  PDFStream,
   StandardFonts,
   degrees,
   popGraphicsState,
@@ -892,7 +897,8 @@ export async function flattenAnnotationsToPdf(
   annotations: PdfAnnotation[],
   defaultMeasureSettings?: MeasureSettings,
   stepLogs?: string[],
-  exportSanitizationOut?: ExportSanitizationSummary
+  exportSanitizationOut?: ExportSanitizationSummary,
+  options?: { tagAsHezOverlay?: boolean }
 ): Promise<Uint8Array> {
   const log = (msg: string) => {
     if (stepLogs) stepLogs.push(`[${new Date().toISOString()}] ${msg}`);
@@ -900,6 +906,7 @@ export async function flattenAnnotationsToPdf(
 
   log(`Loading working PDF (${pdfBytes.byteLength} bytes) for flattening ${annotations.length} annotation(s)`);
   const pdfDoc = await loadNormalizedPdfDocument(pdfBytes);
+  const tagAsHezOverlay = Boolean(options?.tagAsHezOverlay);
 
   const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
@@ -947,6 +954,81 @@ export async function flattenAnnotationsToPdf(
 
   const pages = pdfDoc.getPages();
   log(`PDF loaded successfully (${pages.length} page(s))`);
+
+  const origContentRefsByPage = new Map<number, Set<string>>();
+  if (tagAsHezOverlay) {
+    const resolveObj = (v: unknown): unknown => {
+      let curr = v;
+      let guard = 0;
+      while (curr instanceof PDFRef && guard < 8) {
+        curr = pdfDoc.context.lookup(curr);
+        guard++;
+      }
+      return curr;
+    };
+    const isHezOverlayObj = (v: unknown): boolean => {
+      const resolved = resolveObj(v);
+      if (!(resolved instanceof PDFStream)) return false;
+      const flag = resolveObj(resolved.dict.get(PDFName.of('HezOverlay')));
+      return flag === PDFBool.True || (flag instanceof PDFBool && flag.asBoolean());
+    };
+
+    // 1. Strip any previously written /HezOverlay streams across all pages so re-saving never stacks markups
+    for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
+      const page = pages[pageIdx];
+      const rawContents = page.node.get(PDFName.of('Contents'));
+      if (!rawContents) continue;
+      const resolvedContents = resolveObj(rawContents);
+      if (resolvedContents instanceof PDFArray) {
+        const kept: Array<ReturnType<PDFArray['get']>> = [];
+        let strippedAny = false;
+        for (let i = 0; i < resolvedContents.size(); i++) {
+          const item = resolvedContents.get(i);
+          if (isHezOverlayObj(item)) {
+            strippedAny = true;
+            continue;
+          }
+          kept.push(item);
+        }
+        if (strippedAny) {
+          if (kept.length === 0) {
+            page.node.delete(PDFName.of('Contents'));
+          } else {
+            page.node.set(PDFName.of('Contents'), pdfDoc.context.obj(kept));
+          }
+        }
+      } else if (isHezOverlayObj(rawContents)) {
+        page.node.delete(PDFName.of('Contents'));
+      }
+    }
+
+    // 2. Normalize targeted pages' /Contents to a PDFArray of PDFRefs and record pre-existing refs
+    const targetedPageIndices = new Set<number>();
+    for (const a of annotations) {
+      const idx = a.pageNumber - 1;
+      if (idx >= 0 && idx < pages.length) targetedPageIndices.add(idx);
+    }
+    for (const pageIdx of targetedPageIndices) {
+      const page = pages[pageIdx];
+      const rawContents = page.node.get(PDFName.of('Contents'));
+      if (rawContents instanceof PDFStream) {
+        const registered = pdfDoc.context.register(rawContents);
+        page.node.set(PDFName.of('Contents'), pdfDoc.context.obj([registered]));
+      }
+      page.node.normalize();
+      const origRefs = new Set<string>();
+      const normalizedContents = page.node.Contents();
+      if (normalizedContents instanceof PDFArray) {
+        for (let i = 0; i < normalizedContents.size(); i++) {
+          const item = normalizedContents.get(i);
+          if (item instanceof PDFRef) {
+            origRefs.add(item.toString());
+          }
+        }
+      }
+      origContentRefsByPage.set(pageIdx, origRefs);
+    }
+  }
 
   for (let annotIdx = 0; annotIdx < annotations.length; annotIdx++) {
     const rawAnnot = annotations[annotIdx];
@@ -3013,6 +3095,26 @@ export async function flattenAnnotationsToPdf(
           stepLogs,
         }
       );
+    }
+  }
+
+  if (tagAsHezOverlay && origContentRefsByPage.size > 0) {
+    for (const [pageIdx, origRefs] of origContentRefsByPage.entries()) {
+      const page = pages[pageIdx];
+      if (!page) continue;
+      const contents = page.node.Contents();
+      if (contents instanceof PDFArray) {
+        for (let i = 0; i < contents.size(); i++) {
+          const item = contents.get(i);
+          if (item instanceof PDFRef && origRefs.has(item.toString())) continue;
+          const streamObj = item instanceof PDFRef ? pdfDoc.context.lookup(item) : item;
+          if (streamObj instanceof PDFStream) {
+            streamObj.dict.set(PDFName.of('HezOverlay'), PDFBool.True);
+          }
+        }
+      } else if (contents instanceof PDFStream) {
+        contents.dict.set(PDFName.of('HezOverlay'), PDFBool.True);
+      }
     }
   }
 

@@ -1704,9 +1704,24 @@ class PageRenderCacheManager {
     }
 
     if (op.kind === 'rotate' || op.kind === 'deskew') {
-      const opfsToDelete = this.invalidatePagesInternal(docCacheKey, op.pages, true);
+      const affectedSet = new Set(
+        op.pages.filter((p) => Number.isInteger(p) && p >= 1)
+      );
+      if (affectedSet.size === 0) return;
+
+      // Re-key untouched pages to the next revision (zero redraw / zero disk rewrites)
+      // while completely evicting L1, L2, L3 OPFS, and warm zoom tiles for affected pages
+      // and incrementing tabRevisionById so PageDataHub, thumbnails, and mounted canvases refresh.
+      const opfsToDelete = this.rekeyTabCache(
+        docCacheKey,
+        (oldPage) => (affectedSet.has(oldPage) ? null : oldPage),
+        { deferOpfsDelete: true }
+      );
       if (opfsToDelete.length > 0) {
         await this.deleteOpfsFiles(opfsToDelete);
+      }
+      if (this.prerenderConfig?.tabId === docCacheKey && !this.prerenderConfig.paused) {
+        this.schedulePrerenderLoop(50);
       }
     }
   }

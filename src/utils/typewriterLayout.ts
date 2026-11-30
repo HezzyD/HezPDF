@@ -94,6 +94,17 @@ export function getTypewriterBorderPt(style: AnnotationStyle): number {
   return hasBorder ? Math.max(1, style.strokeWidth ?? 1.5) : 0;
 }
 
+/**
+ * Returns true when Typewriter text is empty or a lone phantom newline (`"\n"`) left behind
+ * by contentEditable deletion. Intentional multi-line content (`"abc\n"`, `"\n\n"`, etc.)
+ * returns false so multi-line Enter behavior is preserved.
+ */
+export function isTypewriterEmptyOrPhantomNewline(text?: string): boolean {
+  if (!text) return true;
+  const cleaned = text.replace(/[\u200B\uFEFF]/g, '');
+  return cleaned.length === 0 || cleaned === '\n';
+}
+
 export function computeTypewriterInitialHeightPt(
   style: AnnotationStyle,
   text?: string
@@ -101,7 +112,9 @@ export function computeTypewriterInitialHeightPt(
   const fontSizePt = Math.max(4, style.fontSize || 12);
   const lh = Math.max(0.8, style.lineHeight ?? 1);
   const borderPt = getTypewriterBorderPt(style);
-  const lineCount = Math.max(1, (text || '').split('\n').length);
+  const lineCount = isTypewriterEmptyOrPhantomNewline(text)
+    ? 1
+    : Math.max(1, (text || '').split('\n').length);
   return Math.max(
     6,
     lineCount * (fontSizePt * lh + (style.spaceBefore ?? 0) + (style.spaceAfter ?? 0)) +
@@ -260,6 +273,11 @@ export function measureTypewriterContentAtScale1Pt(annot: PdfAnnotation): {
   const spaceBeforePt = style.spaceBefore ?? 0;
   const spaceAfterPt = style.spaceAfter ?? 0;
 
+  if (isTypewriterEmptyOrPhantomNewline(annot.text)) {
+    const singleLineH = Math.max(4, effBaseFontPt * lh + spaceBeforePt + spaceAfterPt);
+    return { contentW: indentPt, contentH: singleLineH, lineCount: 1 };
+  }
+
   const runs = getAnnotationRuns(annot);
   const runLines = splitRunsIntoLines(runs);
   const lineCount = Math.max(1, runLines.length);
@@ -280,10 +298,6 @@ export function measureTypewriterContentAtScale1Pt(annot: PdfAnnotation): {
     totalLinesH += maxLineFontPt * lh;
   }
   const contentH = Math.max(4, totalLinesH + lineCount * (spaceBeforePt + spaceAfterPt));
-
-  if (!(annot.text || '').length) {
-    return { contentW: indentPt, contentH, lineCount };
-  }
 
   const domW = measureContentWidthDomPt(annot);
   const canvasW = measureContentWidthCanvasPt(annot);

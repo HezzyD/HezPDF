@@ -1,6 +1,6 @@
 import {
-  AFRelationship,
   PDFArray,
+  PDFBool,
   PDFDict,
   PDFDocument,
   PDFHexString,
@@ -13,6 +13,7 @@ import {
 } from 'pdf-lib';
 import {
   DistanceScale,
+  DocumentViewMode,
   ExportSanitizationSummary,
   FitMode,
   ImportedPageGroup,
@@ -45,8 +46,11 @@ import { sanitizeAnnotationContent } from './richText';
 
 export const HEZ_PROJECT_FILENAME = 'hezpdf-project.hez';
 export const HEZ_ORIGINALS_PDF_FILENAME = 'hezpdf-originals.pdf';
+export const HEZ_CATALOG_KEY = 'HezProject';
+export const HEZ_OVERLAY_KEY = 'HezOverlay';
 const HEZ_MAGIC = 'HEZPDF_PROJECT';
 const HEZ_VERSION = 1;
+const HEZ_SCHEMA_VERSION = 2;
 
 export interface HezOriginalPagesDelta {
   attachmentName: string | null;
@@ -67,12 +71,16 @@ export interface HezUserModifications {
   pageQueues?: PageQueue[];
   activePageQueueId?: string | null;
   printHistory?: PrintHistoryEntry[];
+  viewMode?: DocumentViewMode;
+  viewModeUserOverridden?: boolean;
   modifiedAt: number;
 }
 
 export interface HezProjectPayload {
   magic: typeof HEZ_MAGIC;
   version: typeof HEZ_VERSION;
+  schemaVersion?: number;
+  storageFormat?: 'catalog-hez-overlay' | 'embedded-delta' | 'legacy-base64';
   exportedAt: number;
   fileName: string;
   originalPagesDelta?: HezOriginalPagesDelta;
@@ -99,7 +107,16 @@ export interface HezProjectPayload {
 }
 
 export interface ExtractedHezProject {
+  /** True when a valid .hez project payload was restored from /HezProject or legacy embedded files */
+  hasHezProject: boolean;
+  /** Alias for hasHezProject kept for backward compatibility */
   isHezProject: boolean;
+  /** Clean base PDF bytes with any /HezOverlay streams stripped (or raw/cleaned PDF if non-.hez) */
+  cleanPdfBytes: Uint8Array;
+  /** Parsed .hez project payload when hasHezProject is true, otherwise null */
+  project: HezProjectPayload | null;
+  /** Number of /HezOverlay visual streams stripped during load */
+  strippedOverlayCount?: number;
   originalRawPdfBytes: Uint8Array;
   workingPdfBytes: Uint8Array;
   pageCount: number;
@@ -203,6 +220,16 @@ export function areBytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+function resolvePdfObj(doc: PDFDocument, value: unknown): unknown {
+  let curr = value;
+  let guard = 0;
+  while (curr instanceof PDFRef && guard < 8) {
+    curr = doc.context.lookup(curr);
+    guard++;
+  }
+  return curr;
+}
+
 function decodePdfStringObj(obj: unknown): string {
   if (obj instanceof PDFString || obj instanceof PDFHexString) {
     return obj.decodeText();
@@ -226,42 +253,98 @@ function isHezManagedAttachmentName(name: string): boolean {
   return isHezFileName(name) || isHezOriginalsFileName(name);
 }
 
-function getFileSpecName(
-  doc: PDFDocument,
-  fileSpec: PDFDict
-): string {
-  const resolve = (v: unknown) => (v instanceof PDFRef ? doc.context.lookup(v) : v);
-  const uf = decodePdfStringObj(resolve(fileSpec.get(PDFName.of('UF'))));
+function getFileSpecName(doc: PDFDocument, fileSpec: PDFDict): string {
+  const uf = decodePdfStringObj(resolvePdfObj(doc, fileSpec.get(PDFName.of('UF'))));
   if (uf) return uf;
-  const f = decodePdfStringObj(resolve(fileSpec.get(PDFName.of('F'))));
-  return f;
+  return decodePdfStringObj(resolvePdfObj(doc, fileSpec.get(PDFName.of('F'))));
+}
+
+function isHezOverlayStreamObj(doc: PDFDocument, obj: unknown): boolean {
+  const resolved = resolvePdfObj(doc, obj);
+  if (!(resolved instanceof PDFStream)) return false;
+  const flag = resolvePdfObj(doc, resolved.dict.get(PDFName.of(HEZ_OVERLAY_KEY)));
+  return flag === PDFBool.True || (flag instanceof PDFBool && flag.asBoolean());
+}
+
+/**
+ * Inspects every page's `/Contents` array (and direct stream entry) and removes
+ * any stream whose dictionary has `/HezOverlay true`, returning both whether
+ * anything was stripped and the exact stream count removed.
+ */
+function stripHezOverlayStreamsWithCount(pdfDoc: PDFDocument): {
+  stripped: boolean;
+  count: number;
+} {
+  let count = 0;
+  const pages = pdfDoc.getPages();
+  for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
+    const page = pages[pageIdx];
+    const rawContents = page.node.get(PDFName.of('Contents'));
+    if (!rawContents) continue;
+
+    const resolved = resolvePdfObj(pdfDoc, rawContents);
+    if (resolved instanceof PDFArray) {
+      const kept: Array<ReturnType<PDFArray['get']>> = [];
+      let pageStripped = 0;
+      for (let i = 0; i < resolved.size(); i++) {
+        const entry = resolved.get(i);
+        if (isHezOverlayStreamObj(pdfDoc, entry)) {
+          pageStripped++;
+          continue;
+        }
+        kept.push(entry);
+      }
+      if (pageStripped > 0) {
+        count += pageStripped;
+        if (kept.length === 0) {
+          page.node.delete(PDFName.of('Contents'));
+        } else {
+          page.node.set(PDFName.of('Contents'), pdfDoc.context.obj(kept));
+        }
+      }
+    } else if (isHezOverlayStreamObj(pdfDoc, rawContents)) {
+      count++;
+      page.node.delete(PDFName.of('Contents'));
+    }
+  }
+  return { stripped: count > 0, count };
+}
+
+/**
+ * Inspects every page's `/Contents` array, removes any stream whose dictionary
+ * has `/HezOverlay === true`, and returns whether anything was stripped.
+ */
+export function stripHezOverlayStreams(pdfDoc: PDFDocument): boolean {
+  return stripHezOverlayStreamsWithCount(pdfDoc).stripped;
+}
+
+function decodePdfStreamToBytes(streamObj: unknown): Uint8Array | null {
+  if (!(streamObj instanceof PDFStream)) return null;
+  if (streamObj instanceof PDFRawStream) {
+    try {
+      return decodePDFRawStream(streamObj).decode();
+    } catch {
+      return streamObj.getContents();
+    }
+  }
+  return streamObj.getContents();
 }
 
 function stripExistingHezAttachments(doc: PDFDocument): void {
-  const resolve = (v: unknown): unknown => {
-    let curr = v;
-    let guard = 0;
-    while (curr instanceof PDFRef && guard < 8) {
-      curr = doc.context.lookup(curr);
-      guard++;
-    }
-    return curr;
-  };
-
   const removedRefs = new Set<string>();
 
   const pruneNameTreeNode = (nodeObj: unknown) => {
-    const node = resolve(nodeObj);
+    const node = resolvePdfObj(doc, nodeObj);
     if (!(node instanceof PDFDict)) return;
 
-    const namesArr = resolve(node.get(PDFName.of('Names')));
+    const namesArr = resolvePdfObj(doc, node.get(PDFName.of('Names')));
     if (namesArr instanceof PDFArray) {
       const kept: Array<ReturnType<PDFArray['get']>> = [];
       for (let i = 0; i + 1 < namesArr.size(); i += 2) {
         const keyObj = namesArr.get(i);
         const valObj = namesArr.get(i + 1);
-        const keyStr = decodePdfStringObj(resolve(keyObj));
-        const valDict = resolve(valObj);
+        const keyStr = decodePdfStringObj(resolvePdfObj(doc, keyObj));
+        const valDict = resolvePdfObj(doc, valObj);
         const specName = valDict instanceof PDFDict ? getFileSpecName(doc, valDict) : '';
         if (isHezManagedAttachmentName(keyStr) || isHezManagedAttachmentName(specName)) {
           if (valObj instanceof PDFRef) {
@@ -276,7 +359,7 @@ function stripExistingHezAttachments(doc: PDFDocument): void {
       }
     }
 
-    const kidsArr = resolve(node.get(PDFName.of('Kids')));
+    const kidsArr = resolvePdfObj(doc, node.get(PDFName.of('Kids')));
     if (kidsArr instanceof PDFArray) {
       for (let i = 0; i < kidsArr.size(); i++) {
         pruneNameTreeNode(kidsArr.get(i));
@@ -284,15 +367,15 @@ function stripExistingHezAttachments(doc: PDFDocument): void {
     }
   };
 
-  const namesDict = resolve(doc.catalog.get(PDFName.of('Names')));
+  const namesDict = resolvePdfObj(doc, doc.catalog.get(PDFName.of('Names')));
   if (namesDict instanceof PDFDict) {
-    const embeddedFiles = resolve(namesDict.get(PDFName.of('EmbeddedFiles')));
+    const embeddedFiles = resolvePdfObj(doc, namesDict.get(PDFName.of('EmbeddedFiles')));
     if (embeddedFiles) {
       pruneNameTreeNode(embeddedFiles);
     }
   }
 
-  const afArr = resolve(doc.catalog.get(PDFName.of('AF')));
+  const afArr = resolvePdfObj(doc, doc.catalog.get(PDFName.of('AF')));
   if (afArr instanceof PDFArray) {
     const keptAf: Array<ReturnType<PDFArray['get']>> = [];
     for (let i = 0; i < afArr.size(); i++) {
@@ -300,7 +383,7 @@ function stripExistingHezAttachments(doc: PDFDocument): void {
       if (item instanceof PDFRef && removedRefs.has(item.toString())) {
         continue;
       }
-      const resolvedItem = resolve(item);
+      const resolvedItem = resolvePdfObj(doc, item);
       if (
         resolvedItem instanceof PDFDict &&
         isHezManagedAttachmentName(getFileSpecName(doc, resolvedItem))
@@ -337,6 +420,8 @@ async function reconstructCleanPdfFromDelta(
     });
   }
 
+  stripHezOverlayStreams(outerDoc);
+  outerDoc.catalog.delete(PDFName.of(HEZ_CATALOG_KEY));
   stripExistingHezAttachments(outerDoc);
 
   if (pageNumbers.length > 0 && deltaPdfBytes && deltaPdfBytes.byteLength > 0) {
@@ -370,6 +455,342 @@ async function reconstructCleanPdfFromDelta(
   }
 
   return outerDoc.save({ useObjectStreams: false });
+}
+
+function isValidParsedHezPayload(parsed: unknown): parsed is Partial<HezProjectPayload> {
+  if (!parsed || typeof parsed !== 'object') return false;
+  const rec = parsed as Partial<HezProjectPayload>;
+  if (rec.magic === HEZ_MAGIC) return true;
+  if (
+    typeof rec.schemaVersion === 'number' &&
+    Array.isArray(rec.annotations)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hydrateExtractedFieldsFromPayload(
+  parsed: Partial<HezProjectPayload>,
+  resolvedPageCount: number
+) {
+  const annotations = Array.isArray(parsed.annotations)
+    ? (parsed.annotations as PdfAnnotation[])
+    : [];
+  const ocrBlocks = Array.isArray(parsed.ocrBlocks)
+    ? (parsed.ocrBlocks as OcrResultBlock[])
+    : [];
+  const ocrPageMeta =
+    parsed.ocrPageMeta && typeof parsed.ocrPageMeta === 'object'
+      ? (parsed.ocrPageMeta as Record<number, OcrPageState>)
+      : {};
+  const detectedLinesByPage =
+    parsed.detectedLinesByPage && typeof parsed.detectedLinesByPage === 'object'
+      ? (parsed.detectedLinesByPage as Record<number, VectorLineSnapTarget[]>)
+      : {};
+  const rawImportedGroups = Array.isArray(parsed.importedPageGroups)
+    ? (parsed.importedPageGroups as ImportedPageGroup[])
+    : Array.isArray(parsed.userModifications?.importedPageGroups)
+    ? (parsed.userModifications?.importedPageGroups as ImportedPageGroup[])
+    : undefined;
+  const importedPageGroups = normalizeImportedPageGroups(
+    rawImportedGroups,
+    resolvedPageCount,
+    parsed.fileName || 'Document.pdf'
+  );
+  const rawQueues = Array.isArray(parsed.pageQueues)
+    ? parsed.pageQueues
+    : Array.isArray(parsed.userModifications?.pageQueues)
+    ? parsed.userModifications.pageQueues
+    : [];
+  const pageQueues = sanitizePageQueues(rawQueues, resolvedPageCount);
+  const rawActiveQId =
+    typeof parsed.activePageQueueId === 'string'
+      ? parsed.activePageQueueId
+      : typeof parsed.userModifications?.activePageQueueId === 'string'
+      ? parsed.userModifications.activePageQueueId
+      : null;
+  const activePageQueueId =
+    rawActiveQId && pageQueues.some((q) => q.id === rawActiveQId)
+      ? rawActiveQId
+      : pageQueues[0]?.id ?? null;
+  const rawPrintHistory = Array.isArray(parsed.printHistory)
+    ? parsed.printHistory
+    : Array.isArray(parsed.userModifications?.printHistory)
+    ? parsed.userModifications.printHistory
+    : [];
+  const printHistory = sanitizePrintHistory(rawPrintHistory);
+
+  return {
+    annotations,
+    ocrBlocks,
+    ocrPageMeta,
+    detectedLinesByPage,
+    importedPageGroups,
+    pageQueues,
+    activePageQueueId,
+    printHistory,
+    userModifications: parsed.userModifications,
+  };
+}
+
+/**
+ * Inspects EVERY opened PDF (or .hez) bytes directly via pdf-lib without skipping
+ * based on file extension:
+ * 1. Checks `pdfDoc.catalog.get(PDFName.of('HezProject'))` first (FlateDecode stream).
+ * 2. Falls back to legacy Catalog -> Names -> EmbeddedFiles (Names arrays + Kids nodes,
+ *    matching both F and UF keys) and Catalog -> AF.
+ * When a valid .hez payload is found, strips all `/HezOverlay true` streams so
+ * HezPDF renders only the clean base PDF without ghost ink.
+ */
+async function inspectAndRestoreHezProject(
+  incomingBytes: Uint8Array,
+  passwordPrompt?: PdfPasswordPromptFn
+): Promise<ExtractedHezProject | null> {
+  let pdfDoc: PDFDocument;
+  try {
+    pdfDoc = await PDFDocument.load(incomingBytes, {
+      ignoreEncryption: true,
+      throwOnInvalidObject: false,
+      updateMetadata: false,
+    });
+  } catch {
+    return null;
+  }
+
+  // 1. Primary path: Direct PDF Catalog `/HezProject` compressed JSON stream
+  try {
+    const catalogHezEntry = resolvePdfObj(pdfDoc, pdfDoc.catalog.get(PDFName.of(HEZ_CATALOG_KEY)));
+    const catalogHezBytes = decodePdfStreamToBytes(catalogHezEntry);
+    if (catalogHezBytes && catalogHezBytes.byteLength > 0) {
+      const jsonText = new TextDecoder('utf-8').decode(catalogHezBytes);
+      const parsed = JSON.parse(jsonText) as unknown;
+      if (isValidParsedHezPayload(parsed)) {
+        const { count: strippedOverlayCount } = stripHezOverlayStreamsWithCount(pdfDoc);
+        pdfDoc.catalog.delete(PDFName.of(HEZ_CATALOG_KEY));
+        stripExistingHezAttachments(pdfDoc);
+        const cleanBaseBytes = await pdfDoc.save({ useObjectStreams: false });
+        const resolvedPageCount = Math.max(1, pdfDoc.getPageCount());
+        const hydrated = hydrateExtractedFieldsFromPayload(parsed, resolvedPageCount);
+
+        console.debug(
+          `[HezPDF] Restored .hez project (${hydrated.annotations.length} annotations), stripped ${strippedOverlayCount} overlay stream${
+            strippedOverlayCount === 1 ? '' : 's'
+          }`
+        );
+
+        return {
+          hasHezProject: true,
+          isHezProject: true,
+          cleanPdfBytes: cleanBaseBytes,
+          project: parsed as HezProjectPayload,
+          strippedOverlayCount,
+          originalRawPdfBytes: cleanBaseBytes,
+          workingPdfBytes: cleanBaseBytes,
+          pageCount: resolvedPageCount,
+          ...hydrated,
+          needsBackgroundSanitization: false,
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('[HezPDF] Failed reading /HezProject catalog stream; checking legacy embedded files:', err);
+  }
+
+  // 2. Legacy fallback: Catalog -> Names -> EmbeddedFiles (Names + Kids, matching F and UF) + Catalog -> AF
+  const candidateSpecs: Array<{ name: string; spec: PDFDict }> = [];
+
+  const collectFromNameTree = (nodeObj: unknown) => {
+    const node = resolvePdfObj(pdfDoc, nodeObj);
+    if (!(node instanceof PDFDict)) return;
+
+    const namesArr = resolvePdfObj(pdfDoc, node.get(PDFName.of('Names')));
+    if (namesArr instanceof PDFArray) {
+      for (let i = 0; i + 1 < namesArr.size(); i += 2) {
+        const nameKey = decodePdfStringObj(resolvePdfObj(pdfDoc, namesArr.get(i)));
+        const spec = resolvePdfObj(pdfDoc, namesArr.get(i + 1));
+        if (spec instanceof PDFDict) {
+          candidateSpecs.push({
+            name: nameKey || getFileSpecName(pdfDoc, spec),
+            spec,
+          });
+        }
+      }
+    }
+
+    const kidsArr = resolvePdfObj(pdfDoc, node.get(PDFName.of('Kids')));
+    if (kidsArr instanceof PDFArray) {
+      for (let i = 0; i < kidsArr.size(); i++) {
+        collectFromNameTree(kidsArr.get(i));
+      }
+    }
+  };
+
+  const namesDict = resolvePdfObj(pdfDoc, pdfDoc.catalog.get(PDFName.of('Names')));
+  if (namesDict instanceof PDFDict) {
+    const embeddedFiles = resolvePdfObj(pdfDoc, namesDict.get(PDFName.of('EmbeddedFiles')));
+    if (embeddedFiles) {
+      collectFromNameTree(embeddedFiles);
+    }
+  }
+
+  const afArr = resolvePdfObj(pdfDoc, pdfDoc.catalog.get(PDFName.of('AF')));
+  if (afArr instanceof PDFArray) {
+    for (let i = 0; i < afArr.size(); i++) {
+      const spec = resolvePdfObj(pdfDoc, afArr.get(i));
+      if (spec instanceof PDFDict) {
+        candidateSpecs.push({
+          name: getFileSpecName(pdfDoc, spec),
+          spec,
+        });
+      }
+    }
+  }
+
+  const readSpecBytes = (spec: PDFDict): Uint8Array | null => {
+    const efDict = resolvePdfObj(pdfDoc, spec.get(PDFName.of('EF')));
+    if (!(efDict instanceof PDFDict)) return null;
+    const streamObj =
+      resolvePdfObj(pdfDoc, efDict.get(PDFName.of('UF'))) ||
+      resolvePdfObj(pdfDoc, efDict.get(PDFName.of('F')));
+    return decodePdfStreamToBytes(streamObj);
+  };
+
+  const findCandidateBytesByName = (targetName: string): Uint8Array | null => {
+    const want = targetName.trim().toLowerCase();
+    for (const c of candidateSpecs) {
+      const nm = (c.name || getFileSpecName(pdfDoc, c.spec)).trim().toLowerCase();
+      if (nm === want) {
+        const bytes = readSpecBytes(c.spec);
+        if (bytes) return bytes;
+      }
+    }
+    return null;
+  };
+
+  for (const candidate of candidateSpecs) {
+    const specName = candidate.name || getFileSpecName(pdfDoc, candidate.spec);
+    if (!isHezFileName(specName)) continue;
+
+    const rawBytes = readSpecBytes(candidate.spec);
+    if (!rawBytes) continue;
+
+    let parsed: unknown;
+    try {
+      const jsonText = new TextDecoder('utf-8').decode(rawBytes);
+      parsed = JSON.parse(jsonText);
+    } catch {
+      continue;
+    }
+
+    if (!isValidParsedHezPayload(parsed)) continue;
+
+    const legacyBase64 =
+      typeof parsed.rawPdfBase64 === 'string' && parsed.rawPdfBase64.length > 0
+        ? parsed.rawPdfBase64
+        : typeof parsed.originalPdfBase64 === 'string' && parsed.originalPdfBase64.length > 0
+        ? parsed.originalPdfBase64
+        : null;
+    const hasDelta =
+      Boolean(parsed.originalPagesDelta) && Array.isArray(parsed.originalPagesDelta?.pageNumbers);
+
+    let originalRawPdfBytes: Uint8Array;
+    let workingPdfBytes: Uint8Array;
+    let strippedOverlayCount = 0;
+    let sanitization: SanitizedPdfResult | undefined;
+
+    if (hasDelta && parsed.originalPagesDelta) {
+      const deltaPageNumbers = parsed.originalPagesDelta.pageNumbers.filter(
+        (p): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1
+      );
+      if (deltaPageNumbers.length === 0) {
+        const res = stripHezOverlayStreamsWithCount(pdfDoc);
+        strippedOverlayCount = res.count;
+        pdfDoc.catalog.delete(PDFName.of(HEZ_CATALOG_KEY));
+        stripExistingHezAttachments(pdfDoc);
+        const cleanBytes = await pdfDoc.save({ useObjectStreams: false });
+        originalRawPdfBytes = cleanBytes;
+        workingPdfBytes = cleanBytes;
+      } else {
+        const deltaAttName =
+          parsed.originalPagesDelta.attachmentName || HEZ_ORIGINALS_PDF_FILENAME;
+        const deltaBytes = findCandidateBytesByName(deltaAttName);
+        const cleanBytes = await reconstructCleanPdfFromDelta(
+          incomingBytes,
+          deltaBytes,
+          deltaPageNumbers,
+          passwordPrompt
+        );
+        originalRawPdfBytes = cleanBytes;
+        workingPdfBytes = cleanBytes;
+      }
+    } else if (legacyBase64) {
+      originalRawPdfBytes = base64ToUint8(legacyBase64);
+      workingPdfBytes =
+        typeof parsed.workingPdfBase64 === 'string' && parsed.workingPdfBase64.length > 0
+          ? base64ToUint8(parsed.workingPdfBase64)
+          : originalRawPdfBytes;
+
+      const rawWorkingSameAsOriginal = areBytesEqual(workingPdfBytes, originalRawPdfBytes);
+      try {
+        sanitization = await sanitizeAndNormalizePdf(workingPdfBytes, passwordPrompt);
+        workingPdfBytes = sanitization.cleanPdfBytes;
+        if (rawWorkingSameAsOriginal) {
+          originalRawPdfBytes = sanitization.cleanPdfBytes;
+        }
+      } catch (sanErr) {
+        if (sanErr instanceof PdfPasswordCancelledError) {
+          throw sanErr;
+        }
+        console.warn('Could not normalize legacy .hez working PDF; using stored bytes.', sanErr);
+      }
+    } else {
+      const res = stripHezOverlayStreamsWithCount(pdfDoc);
+      strippedOverlayCount = res.count;
+      pdfDoc.catalog.delete(PDFName.of(HEZ_CATALOG_KEY));
+      stripExistingHezAttachments(pdfDoc);
+      const cleanBytes = await pdfDoc.save({ useObjectStreams: false });
+      originalRawPdfBytes = cleanBytes;
+      workingPdfBytes = cleanBytes;
+    }
+
+    let resolvedPageCount = Math.max(1, pdfDoc.getPageCount());
+    try {
+      const workingDoc = await PDFDocument.load(workingPdfBytes, {
+        ignoreEncryption: true,
+        throwOnInvalidObject: false,
+        updateMetadata: false,
+      });
+      if (workingDoc.getPageCount() > 0) {
+        resolvedPageCount = workingDoc.getPageCount();
+      }
+    } catch {
+      // keep outer pdfDoc count
+    }
+
+    const hydrated = hydrateExtractedFieldsFromPayload(parsed, resolvedPageCount);
+    console.debug(
+      `[HezPDF] Restored .hez project (${hydrated.annotations.length} annotations), stripped ${strippedOverlayCount} overlay stream${
+        strippedOverlayCount === 1 ? '' : 's'
+      } [legacy attachment]`
+    );
+
+    return {
+      hasHezProject: true,
+      isHezProject: true,
+      cleanPdfBytes: workingPdfBytes,
+      project: parsed as HezProjectPayload,
+      strippedOverlayCount,
+      originalRawPdfBytes,
+      workingPdfBytes,
+      pageCount: resolvedPageCount,
+      ...hydrated,
+      sanitization,
+      needsBackgroundSanitization: false,
+    };
+  }
+
+  return null;
 }
 
 export async function exportPdfWithHezProject(params: {
@@ -409,43 +830,51 @@ export async function exportPdfWithHezProject(params: {
     if (stepLogs) stepLogs.push(`[${new Date().toISOString()}] ${msg}`);
   };
 
-  log(`Starting HezPDF export for "${fileName}"`);
-  const flattenedVisualBytes =
+  log(`Starting HezPDF export for "${fileName}" (${annotations.length} annotation(s))`);
+
+  // Ensure workingPdfBytes is normalized BEFORE drawing reversible /HezOverlay streams
+  let cleanWorkingBytes = workingPdfBytes;
+  try {
+    const probe = await PDFDocument.load(cleanWorkingBytes, {
+      ignoreEncryption: false,
+      throwOnInvalidObject: false,
+      updateMetadata: false,
+    });
+    if (probe.isEncrypted || probe.getPageCount() === 0) {
+      throw new Error('Working PDF is encrypted or invalid during export.');
+    }
+  } catch {
+    log('Normalizing working PDF via 3-tier sanitization funnel before drawing overlay streams');
+    const sanitized = await sanitizeAndNormalizePdf(cleanWorkingBytes);
+    cleanWorkingBytes = sanitized.cleanPdfBytes;
+  }
+
+  // Draw reversible visual appearances into newly appended `/HezOverlay true` content streams
+  const visualOverlayBytes =
     annotations.length > 0
       ? await flattenAnnotationsToPdf(
-          workingPdfBytes,
+          cleanWorkingBytes,
           annotations,
           userModifications.measureSettings,
           stepLogs,
-          exportSanitizationOut
+          exportSanitizationOut,
+          { tagAsHezOverlay: true }
         )
-      : workingPdfBytes;
+      : cleanWorkingBytes;
 
-  log(`Loading flattened PDF (${flattenedVisualBytes.byteLength} bytes) to attach .hez payload`);
-  let cleanExportBytes = flattenedVisualBytes;
-  let outDoc: PDFDocument;
-  try {
-    const candidate = await PDFDocument.load(cleanExportBytes, {
-      ignoreEncryption: false,
-      throwOnInvalidObject: false,
-      updateMetadata: false,
-    });
-    if (candidate.isEncrypted || candidate.getPageCount() === 0) {
-      throw new Error('Working PDF is encrypted or invalid during export.');
-    }
-    outDoc = candidate;
-  } catch {
-    log('Normalizing working PDF via 3-tier sanitization funnel before export');
-    const sanitized = await sanitizeAndNormalizePdf(cleanExportBytes);
-    cleanExportBytes = sanitized.cleanPdfBytes;
-    outDoc = await PDFDocument.load(cleanExportBytes, {
-      ignoreEncryption: false,
-      throwOnInvalidObject: false,
-      updateMetadata: false,
-    });
+  log(`Loading PDF (${visualOverlayBytes.byteLength} bytes) to write /HezProject catalog stream`);
+  const outDoc = await PDFDocument.load(visualOverlayBytes, {
+    ignoreEncryption: false,
+    throwOnInvalidObject: false,
+    updateMetadata: false,
+  });
+
+  if (annotations.length === 0) {
+    // Defensively strip any stale /HezOverlay streams when saving with zero annotations
+    stripHezOverlayStreams(outDoc);
   }
 
-  // Replace any prior embedded .hez / delta-originals payload cleanly rather than duplicating streams
+  // Cleanly remove any legacy embedded .hez / delta-originals attachments on re-save
   stripExistingHezAttachments(outDoc);
   void originalRawPdfBytes;
 
@@ -468,65 +897,6 @@ export async function exportPdfWithHezProject(params: {
     }));
 
   const origPageCount = outDoc.getPageCount();
-  const annotatedPages = Array.from(new Set(sanitizedAnnotations.map((a) => a.pageNumber)))
-    .filter((p) => Number.isInteger(p) && p >= 1 && p <= origPageCount)
-    .sort((a, b) => a - b);
-
-  let originalPagesDelta: HezOriginalPagesDelta = {
-    attachmentName: null,
-    pageNumbers: [],
-  };
-
-  if (annotatedPages.length > 0) {
-    // Always copy clean unflattened annotated pages from workingPdfBytes (matches exported page order & dims)
-    let cleanBaseDoc: PDFDocument;
-    try {
-      cleanBaseDoc = await PDFDocument.load(workingPdfBytes, {
-        ignoreEncryption: true,
-        throwOnInvalidObject: false,
-        updateMetadata: false,
-      });
-    } catch {
-      const sanitizedWorking = await sanitizeAndNormalizePdf(workingPdfBytes);
-      cleanBaseDoc = await PDFDocument.load(sanitizedWorking.cleanPdfBytes, {
-        ignoreEncryption: true,
-        throwOnInvalidObject: false,
-        updateMetadata: false,
-      });
-    }
-
-    const basePageCount = cleanBaseDoc.getPageCount();
-    const validAnnotatedPages = annotatedPages.filter((p) => p >= 1 && p <= basePageCount);
-
-    if (validAnnotatedPages.length > 0) {
-      log(
-        `Building Delta-Page Binary attachment (${validAnnotatedPages.length} of ${origPageCount} pages)`
-      );
-      const deltaDoc = await PDFDocument.create();
-      const copiedPages = await deltaDoc.copyPages(
-        cleanBaseDoc,
-        validAnnotatedPages.map((p) => p - 1)
-      );
-      for (const copiedPage of copiedPages) {
-        deltaDoc.addPage(copiedPage);
-      }
-      const deltaBytes = await deltaDoc.save({ useObjectStreams: false });
-      await outDoc.attach(deltaBytes, HEZ_ORIGINALS_PDF_FILENAME, {
-        mimeType: 'application/pdf',
-        description: 'HezPDF Clean Unflattened Annotated Pages Delta',
-        creationDate: new Date(),
-        modificationDate: new Date(),
-        afRelationship: AFRelationship.Source,
-      });
-      originalPagesDelta = {
-        attachmentName: HEZ_ORIGINALS_PDF_FILENAME,
-        pageNumbers: validAnnotatedPages,
-      };
-    }
-  } else {
-    log('No annotations present; skipping duplicate binary attachment (zero-delta .hez)');
-  }
-
   const resolvedPageQueues = sanitizePageQueues(
     pageQueues ?? userModifications.pageQueues ?? [],
     origPageCount
@@ -546,9 +916,10 @@ export async function exportPdfWithHezProject(params: {
   const payload: HezProjectPayload = {
     magic: HEZ_MAGIC,
     version: HEZ_VERSION,
+    schemaVersion: HEZ_SCHEMA_VERSION,
+    storageFormat: 'catalog-hez-overlay',
     exportedAt: Date.now(),
     fileName,
-    originalPagesDelta,
     annotations: sanitizedAnnotations,
     vectorLines,
     textLayers,
@@ -567,16 +938,14 @@ export async function exportPdfWithHezProject(params: {
     },
   };
 
-  const payloadBytes = new TextEncoder().encode(JSON.stringify(payload));
-  await outDoc.attach(payloadBytes, HEZ_PROJECT_FILENAME, {
-    mimeType: 'application/json',
-    description: 'HezPDF Editable Project State (.hez)',
-    creationDate: new Date(),
-    modificationDate: new Date(),
-    afRelationship: AFRelationship.Source,
-  });
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
+  const hezStream = outDoc.context.flateStream(jsonBytes);
+  const hezStreamRef = outDoc.context.register(hezStream);
+  outDoc.catalog.set(PDFName.of(HEZ_CATALOG_KEY), hezStreamRef);
 
-  return outDoc.save({ useObjectStreams: false });
+  const finalBytes = await outDoc.save({ useObjectStreams: false });
+  console.debug(`[HezPDF] Saved .hez project (${sanitizedAnnotations.length} annotations)`);
+  return finalBytes;
 }
 
 export async function loadPdfOrHezProject(
@@ -585,6 +954,13 @@ export async function loadPdfOrHezProject(
 ): Promise<ExtractedHezProject> {
   let effectivePasswordPrompt: PdfPasswordPromptFn | undefined = options?.onPasswordPrompt;
 
+  // ALWAYS inspect opened PDF/HEZ bytes directly with pdf-lib first (never skip based on extension or deferSanitization)
+  const restoredHez = await inspectAndRestoreHezProject(incomingBytes, effectivePasswordPrompt);
+  if (restoredHez) {
+    return restoredHez;
+  }
+
+  // Non-.hez PDF fast-open path: probe with PDF.js and defer sanitization + native /Annots ingestion to background
   if (options?.deferSanitization) {
     let capturedPassword: string | null = null;
     let promptedForPassword = false;
@@ -605,7 +981,7 @@ export async function loadPdfOrHezProject(
     try {
       try {
         probeDoc = await loadingTask.promise;
-      } catch (probeErr) {
+      } catch {
         if (wasPdfJsPasswordCancelled(loadingTask)) {
           throw new PdfPasswordCancelledError();
         }
@@ -616,8 +992,6 @@ export async function loadPdfOrHezProject(
         if (probeDoc.isPureXfa || probeDoc.numPages <= 0) {
           fallBackToSync = true;
         } else if (promptedForPassword) {
-          // User-password-encrypted PDF: unlock synchronously once using the already-entered password
-          // so subsequent PDF.js rendering and editing operate on unlocked bytes without re-prompting.
           if (capturedPassword !== null && options?.onPasswordPrompt) {
             let usedCaptured = false;
             const origPrompt = options.onPasswordPrompt;
@@ -632,166 +1006,25 @@ export async function loadPdfOrHezProject(
           }
           fallBackToSync = true;
         } else {
-          const pageCount = probeDoc.numPages;
-          let isHezProject = false;
-          let originalRawPdfBytes = incomingBytes;
-          let workingPdfBytes = incomingBytes;
-          let annotations: PdfAnnotation[] = [];
-          let ocrBlocks: OcrResultBlock[] = [];
-          let ocrPageMeta: Record<number, OcrPageState> = {};
-          let detectedLinesByPage: Record<number, VectorLineSnapTarget[]> = {};
-          let importedPageGroups: ImportedPageGroup[] | undefined;
-          let pageQueues: PageQueue[] = [];
-          let activePageQueueId: string | null = null;
-          let printHistory: PrintHistoryEntry[] = [];
-          let userModifications: Partial<HezUserModifications> | undefined;
-
-          let needsBackgroundSanitization = true;
-
-          try {
-            const attachments = (await probeDoc.getAttachments()) as Record<
-              string,
-              { filename?: string; content?: Uint8Array }
-            > | null;
-            if (attachments && typeof attachments === 'object') {
-              const findAttachmentBytesByName = (targetName: string): Uint8Array | null => {
-                const want = targetName.trim().toLowerCase();
-                for (const [k, a] of Object.entries(attachments)) {
-                  const nm = ((a && typeof a.filename === 'string' && a.filename) || k)
-                    .trim()
-                    .toLowerCase();
-                  if (nm === want && a?.content instanceof Uint8Array) {
-                    return a.content;
-                  }
-                }
-                return null;
-              };
-
-              for (const [key, att] of Object.entries(attachments)) {
-                const candidateName =
-                  (att && typeof att.filename === 'string' && att.filename) || key;
-                if (!isHezFileName(candidateName) || !(att?.content instanceof Uint8Array)) {
-                  continue;
-                }
-                const jsonText = new TextDecoder('utf-8').decode(att.content);
-                const parsed = JSON.parse(jsonText) as Partial<HezProjectPayload>;
-                const legacyBase64 =
-                  typeof parsed?.rawPdfBase64 === 'string' && parsed.rawPdfBase64.length > 0
-                    ? parsed.rawPdfBase64
-                    : typeof parsed?.originalPdfBase64 === 'string' &&
-                      parsed.originalPdfBase64.length > 0
-                    ? parsed.originalPdfBase64
-                    : null;
-                const hasDelta =
-                  parsed &&
-                  parsed.originalPagesDelta &&
-                  Array.isArray(parsed.originalPagesDelta.pageNumbers);
-
-                if (parsed && parsed.magic === HEZ_MAGIC && (hasDelta || legacyBase64)) {
-                  isHezProject = true;
-
-                  if (hasDelta && parsed.originalPagesDelta) {
-                    const deltaPageNumbers = parsed.originalPagesDelta.pageNumbers.filter(
-                      (p): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1
-                    );
-                    if (deltaPageNumbers.length === 0) {
-                      originalRawPdfBytes = incomingBytes;
-                      workingPdfBytes = incomingBytes;
-                      needsBackgroundSanitization = false;
-                    } else {
-                      const deltaAttName =
-                        parsed.originalPagesDelta.attachmentName || HEZ_ORIGINALS_PDF_FILENAME;
-                      const deltaBytes = findAttachmentBytesByName(deltaAttName);
-                      const cleanBytes = await reconstructCleanPdfFromDelta(
-                        incomingBytes,
-                        deltaBytes,
-                        deltaPageNumbers,
-                        effectivePasswordPrompt
-                      );
-                      originalRawPdfBytes = cleanBytes;
-                      workingPdfBytes = cleanBytes;
-                      needsBackgroundSanitization = false;
-                    }
-                  } else if (legacyBase64) {
-                    originalRawPdfBytes = base64ToUint8(legacyBase64);
-                    workingPdfBytes =
-                      typeof parsed.workingPdfBase64 === 'string' &&
-                      parsed.workingPdfBase64.length > 0
-                        ? base64ToUint8(parsed.workingPdfBase64)
-                        : originalRawPdfBytes;
-                  }
-
-                  annotations = Array.isArray(parsed.annotations)
-                    ? (parsed.annotations as PdfAnnotation[])
-                    : [];
-                  ocrBlocks = Array.isArray(parsed.ocrBlocks)
-                    ? (parsed.ocrBlocks as OcrResultBlock[])
-                    : [];
-                  ocrPageMeta =
-                    parsed.ocrPageMeta && typeof parsed.ocrPageMeta === 'object'
-                      ? (parsed.ocrPageMeta as Record<number, OcrPageState>)
-                      : {};
-                  detectedLinesByPage =
-                    parsed.detectedLinesByPage && typeof parsed.detectedLinesByPage === 'object'
-                      ? (parsed.detectedLinesByPage as Record<number, VectorLineSnapTarget[]>)
-                      : {};
-                  const rawImportedGroups = Array.isArray(parsed.importedPageGroups)
-                    ? (parsed.importedPageGroups as ImportedPageGroup[])
-                    : Array.isArray(parsed.userModifications?.importedPageGroups)
-                    ? (parsed.userModifications?.importedPageGroups as ImportedPageGroup[])
-                    : undefined;
-                  importedPageGroups = normalizeImportedPageGroups(
-                    rawImportedGroups,
-                    pageCount,
-                    parsed.fileName || 'Document.pdf'
-                  );
-                  const rawQueues = Array.isArray(parsed.pageQueues)
-                    ? parsed.pageQueues
-                    : Array.isArray(parsed.userModifications?.pageQueues)
-                    ? parsed.userModifications.pageQueues
-                    : [];
-                  pageQueues = sanitizePageQueues(rawQueues, pageCount);
-                  const rawActiveQId =
-                    typeof parsed.activePageQueueId === 'string'
-                      ? parsed.activePageQueueId
-                      : typeof parsed.userModifications?.activePageQueueId === 'string'
-                      ? parsed.userModifications.activePageQueueId
-                      : null;
-                  activePageQueueId =
-                    rawActiveQId && pageQueues.some((q) => q.id === rawActiveQId)
-                      ? rawActiveQId
-                      : pageQueues[0]?.id ?? null;
-                  const rawPrintHistory = Array.isArray(parsed.printHistory)
-                    ? parsed.printHistory
-                    : Array.isArray(parsed.userModifications?.printHistory)
-                    ? parsed.userModifications.printHistory
-                    : [];
-                  printHistory = sanitizePrintHistory(rawPrintHistory);
-                  userModifications = parsed.userModifications;
-                  break;
-                }
-              }
-            }
-          } catch (attErr) {
-            console.warn('Could not inspect PDF.js attachments for .hez payload:', attErr);
-          }
-
           return {
-            isHezProject,
-            originalRawPdfBytes,
-            workingPdfBytes,
-            pageCount,
-            annotations,
-            ocrBlocks,
-            ocrPageMeta,
-            detectedLinesByPage,
-            importedPageGroups,
-            pageQueues,
-            activePageQueueId,
-            printHistory,
-            userModifications,
+            hasHezProject: false,
+            isHezProject: false,
+            cleanPdfBytes: incomingBytes,
+            project: null,
+            originalRawPdfBytes: incomingBytes,
+            workingPdfBytes: incomingBytes,
+            pageCount: probeDoc.numPages,
+            annotations: [],
+            ocrBlocks: [],
+            ocrPageMeta: {},
+            detectedLinesByPage: {},
+            importedPageGroups: undefined,
+            pageQueues: [],
+            activePageQueueId: null,
+            printHistory: [],
+            userModifications: undefined,
             sanitization: undefined,
-            needsBackgroundSanitization,
+            needsBackgroundSanitization: true,
           };
         }
       }
@@ -809,262 +1042,7 @@ export async function loadPdfOrHezProject(
     }
   }
 
-  try {
-    const pdfDoc = await PDFDocument.load(incomingBytes, {
-      ignoreEncryption: true,
-      throwOnInvalidObject: false,
-      updateMetadata: false,
-    });
-
-    const resolve = (v: unknown): unknown => {
-      let curr = v;
-      let guard = 0;
-      while (curr instanceof PDFRef && guard < 8) {
-        curr = pdfDoc.context.lookup(curr);
-        guard++;
-      }
-      return curr;
-    };
-
-    const candidateSpecs: Array<{ name: string; spec: PDFDict }> = [];
-
-    const collectFromNameTree = (nodeObj: unknown) => {
-      const node = resolve(nodeObj);
-      if (!(node instanceof PDFDict)) return;
-
-      const namesArr = resolve(node.get(PDFName.of('Names')));
-      if (namesArr instanceof PDFArray) {
-        for (let i = 0; i + 1 < namesArr.size(); i += 2) {
-          const nameKey = decodePdfStringObj(resolve(namesArr.get(i)));
-          const spec = resolve(namesArr.get(i + 1));
-          if (spec instanceof PDFDict) {
-            candidateSpecs.push({
-              name: nameKey || getFileSpecName(pdfDoc, spec),
-              spec,
-            });
-          }
-        }
-      }
-
-      const kidsArr = resolve(node.get(PDFName.of('Kids')));
-      if (kidsArr instanceof PDFArray) {
-        for (let i = 0; i < kidsArr.size(); i++) {
-          collectFromNameTree(kidsArr.get(i));
-        }
-      }
-    };
-
-    const namesDict = resolve(pdfDoc.catalog.get(PDFName.of('Names')));
-    if (namesDict instanceof PDFDict) {
-      const embeddedFiles = resolve(namesDict.get(PDFName.of('EmbeddedFiles')));
-      if (embeddedFiles) {
-        collectFromNameTree(embeddedFiles);
-      }
-    }
-
-    const afArr = resolve(pdfDoc.catalog.get(PDFName.of('AF')));
-    if (afArr instanceof PDFArray) {
-      for (let i = 0; i < afArr.size(); i++) {
-        const spec = resolve(afArr.get(i));
-        if (spec instanceof PDFDict) {
-          candidateSpecs.push({
-            name: getFileSpecName(pdfDoc, spec),
-            spec,
-          });
-        }
-      }
-    }
-
-    const readSpecBytes = (spec: PDFDict): Uint8Array | null => {
-      const efDict = resolve(spec.get(PDFName.of('EF')));
-      if (!(efDict instanceof PDFDict)) return null;
-      const streamObj =
-        resolve(efDict.get(PDFName.of('UF'))) || resolve(efDict.get(PDFName.of('F')));
-      if (!(streamObj instanceof PDFStream)) return null;
-      return streamObj instanceof PDFRawStream
-        ? decodePDFRawStream(streamObj).decode()
-        : streamObj.getContents();
-    };
-
-    const findCandidateBytesByName = (targetName: string): Uint8Array | null => {
-      const want = targetName.trim().toLowerCase();
-      for (const c of candidateSpecs) {
-        const nm = (c.name || getFileSpecName(pdfDoc, c.spec)).trim().toLowerCase();
-        if (nm === want) {
-          const bytes = readSpecBytes(c.spec);
-          if (bytes) return bytes;
-        }
-      }
-      return null;
-    };
-
-    for (const candidate of candidateSpecs) {
-      const specName = candidate.name || getFileSpecName(pdfDoc, candidate.spec);
-      if (!isHezFileName(specName)) continue;
-
-      const rawBytes = readSpecBytes(candidate.spec);
-      if (!rawBytes) continue;
-
-      const jsonText = new TextDecoder('utf-8').decode(rawBytes);
-      const parsed = JSON.parse(jsonText) as Partial<HezProjectPayload>;
-      const legacyBase64 =
-        typeof parsed?.rawPdfBase64 === 'string' && parsed.rawPdfBase64.length > 0
-          ? parsed.rawPdfBase64
-          : typeof parsed?.originalPdfBase64 === 'string' && parsed.originalPdfBase64.length > 0
-          ? parsed.originalPdfBase64
-          : null;
-      const hasDelta =
-        parsed &&
-        parsed.originalPagesDelta &&
-        Array.isArray(parsed.originalPagesDelta.pageNumbers);
-
-      if (parsed && parsed.magic === HEZ_MAGIC && (hasDelta || legacyBase64)) {
-        let originalRawPdfBytes: Uint8Array;
-        let workingPdfBytes: Uint8Array;
-
-        if (hasDelta && parsed.originalPagesDelta) {
-          const deltaPageNumbers = parsed.originalPagesDelta.pageNumbers.filter(
-            (p): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1
-          );
-          if (deltaPageNumbers.length === 0) {
-            originalRawPdfBytes = incomingBytes;
-            workingPdfBytes = incomingBytes;
-          } else {
-            const deltaAttName =
-              parsed.originalPagesDelta.attachmentName || HEZ_ORIGINALS_PDF_FILENAME;
-            const deltaBytes = findCandidateBytesByName(deltaAttName);
-            const cleanBytes = await reconstructCleanPdfFromDelta(
-              incomingBytes,
-              deltaBytes,
-              deltaPageNumbers,
-              effectivePasswordPrompt
-            );
-            originalRawPdfBytes = cleanBytes;
-            workingPdfBytes = cleanBytes;
-          }
-        } else {
-          originalRawPdfBytes = base64ToUint8(legacyBase64!);
-          workingPdfBytes =
-            typeof parsed.workingPdfBase64 === 'string' && parsed.workingPdfBase64.length > 0
-              ? base64ToUint8(parsed.workingPdfBase64)
-              : originalRawPdfBytes;
-        }
-
-        const annotations = Array.isArray(parsed.annotations)
-          ? (parsed.annotations as PdfAnnotation[])
-          : [];
-        const ocrBlocks = Array.isArray(parsed.ocrBlocks)
-          ? (parsed.ocrBlocks as OcrResultBlock[])
-          : [];
-        const ocrPageMeta =
-          parsed.ocrPageMeta && typeof parsed.ocrPageMeta === 'object'
-            ? (parsed.ocrPageMeta as Record<number, OcrPageState>)
-            : undefined;
-        const detectedLinesByPage =
-          parsed.detectedLinesByPage && typeof parsed.detectedLinesByPage === 'object'
-            ? (parsed.detectedLinesByPage as Record<number, VectorLineSnapTarget[]>)
-            : undefined;
-        const rawImportedGroups = Array.isArray(parsed.importedPageGroups)
-          ? (parsed.importedPageGroups as ImportedPageGroup[])
-          : Array.isArray(parsed.userModifications?.importedPageGroups)
-          ? (parsed.userModifications?.importedPageGroups as ImportedPageGroup[])
-          : undefined;
-
-        const rawWorkingSameAsOriginal = areBytesEqual(workingPdfBytes, originalRawPdfBytes);
-        let normalizedOriginal = originalRawPdfBytes;
-        let normalizedWorking = workingPdfBytes;
-        let sanitization: SanitizedPdfResult | undefined;
-
-        if (!hasDelta) {
-          try {
-            sanitization = await sanitizeAndNormalizePdf(
-              workingPdfBytes,
-              effectivePasswordPrompt
-            );
-            normalizedWorking = sanitization.cleanPdfBytes;
-            if (rawWorkingSameAsOriginal) {
-              normalizedOriginal = sanitization.cleanPdfBytes;
-            }
-          } catch (sanErr) {
-            if (sanErr instanceof PdfPasswordCancelledError) {
-              throw sanErr;
-            }
-            console.warn(
-              'Could not normalize restored .hez working PDF; using stored bytes.',
-              sanErr
-            );
-          }
-        }
-
-        let resolvedPageCount = pdfDoc.getPageCount();
-        try {
-          const workingDoc = await PDFDocument.load(normalizedWorking, {
-            ignoreEncryption: true,
-            throwOnInvalidObject: false,
-            updateMetadata: false,
-          });
-          if (workingDoc.getPageCount() > 0) {
-            resolvedPageCount = workingDoc.getPageCount();
-          }
-        } catch {
-          // keep outer pdfDoc count
-        }
-
-        const importedPageGroups = normalizeImportedPageGroups(
-          rawImportedGroups,
-          resolvedPageCount,
-          parsed.fileName || 'Document.pdf'
-        );
-        const rawQueues = Array.isArray(parsed.pageQueues)
-          ? parsed.pageQueues
-          : Array.isArray(parsed.userModifications?.pageQueues)
-          ? parsed.userModifications.pageQueues
-          : [];
-        const pageQueues = sanitizePageQueues(rawQueues, resolvedPageCount);
-        const rawActiveQId =
-          typeof parsed.activePageQueueId === 'string'
-            ? parsed.activePageQueueId
-            : typeof parsed.userModifications?.activePageQueueId === 'string'
-            ? parsed.userModifications.activePageQueueId
-            : null;
-        const activePageQueueId =
-          rawActiveQId && pageQueues.some((q) => q.id === rawActiveQId)
-            ? rawActiveQId
-            : pageQueues[0]?.id ?? null;
-        const rawPrintHistory = Array.isArray(parsed.printHistory)
-          ? parsed.printHistory
-          : Array.isArray(parsed.userModifications?.printHistory)
-          ? parsed.userModifications.printHistory
-          : [];
-        const printHistory = sanitizePrintHistory(rawPrintHistory);
-
-        return {
-          isHezProject: true,
-          originalRawPdfBytes: normalizedOriginal,
-          workingPdfBytes: normalizedWorking,
-          pageCount: resolvedPageCount,
-          annotations,
-          ocrBlocks,
-          ocrPageMeta,
-          detectedLinesByPage,
-          importedPageGroups,
-          pageQueues,
-          activePageQueueId,
-          printHistory,
-          userModifications: parsed.userModifications,
-          sanitization,
-          needsBackgroundSanitization: false,
-        };
-      }
-    }
-  } catch (err) {
-    if (err instanceof PdfPasswordCancelledError) {
-      throw err;
-    }
-    console.warn('No valid .hez payload found; falling back to standard PDF sanitization.', err);
-  }
-
-  // Standard flat PDF: run 3-Tier Sanitization & Normalization Funnel first, then extract native /Annots
+  // Standard flat PDF (synchronous path): run 3-Tier Sanitization & Normalization Funnel first, then extract native /Annots
   const sanitized = await sanitizeAndNormalizePdf(incomingBytes, effectivePasswordPrompt);
   const { cleanedBytes, ingestedAnnotations } = await ingestPdfAnnotations(sanitized.cleanPdfBytes);
   let pageCount = 1;
@@ -1079,7 +1057,10 @@ export async function loadPdfOrHezProject(
     pageCount = 1;
   }
   return {
+    hasHezProject: false,
     isHezProject: false,
+    cleanPdfBytes: cleanedBytes,
+    project: null,
     originalRawPdfBytes: sanitized.cleanPdfBytes,
     workingPdfBytes: cleanedBytes,
     pageCount,

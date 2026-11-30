@@ -67,7 +67,7 @@ import { getStrokeDashArray } from '../utils/styleCapabilities';
 import {
   getAnnotationRuns,
   getEditableSelectionOffsets,
-  readPlainTextFromEditable,
+  normalizeContentEditableEmptyState,
   sanitizeTextForWinAnsiDetailed,
   formatSanitizationToast,
   setEditableSelectionOffsets,
@@ -94,6 +94,7 @@ import {
   computeTypewriterInitialHeightPt,
   computeTypewriterResizePatch,
   computeTypewriterTypingPatch,
+  isTypewriterEmptyOrPhantomNewline,
   normalizeTypewriterRotationDeg,
   resolveTypewriterLocalSizePt,
 } from '../utils/typewriterLayout';
@@ -617,7 +618,9 @@ const RichTextInlineDisplay: React.FC<{
   fitScale?: number;
 }> = ({ annot, scale, fitScale = 1 }) => {
   const runs = getAnnotationRuns(annot);
-  const runLines = splitRunsIntoLines(runs);
+  const isEmptyTypewriter =
+    annot.type === 'typewriter' && isTypewriterEmptyOrPhantomNewline(annot.text);
+  const runLines = isEmptyTypewriter ? [[]] : splitRunsIntoLines(runs);
   const noWrapLine = resolveTextboxNoWrap(annot);
   const baseAlign = annot.style.textAlign || annot.textAlign || 'left';
   const vAlign = annot.style.verticalAlign || 'top';
@@ -675,6 +678,7 @@ const RichTextInlineDisplay: React.FC<{
           key={lIdx}
           style={{
             boxSizing: 'content-box',
+            margin: 0,
             minHeight: `${effFontPx * lh}px`,
             paddingTop: spaceBeforePx > 0 ? `${spaceBeforePx}px` : undefined,
             paddingBottom: spaceAfterPx > 0 ? `${spaceAfterPx}px` : undefined,
@@ -888,13 +892,16 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
       : baseFontPx;
 
     const runs = getAnnotationRuns(annot);
-    const runLines = splitRunsIntoLines(runs);
+    const isEmptyTypewriter =
+      annot.type === 'typewriter' && isTypewriterEmptyOrPhantomNewline(annot.text);
+    const runLines = isEmptyTypewriter ? [[]] : splitRunsIntoLines(runs);
     const frag = document.createDocumentFragment();
 
     runLines.forEach((line, lIdx) => {
       const lineDiv = document.createElement('div');
       lineDiv.dataset.lineIdx = String(lIdx);
       lineDiv.style.boxSizing = 'content-box';
+      lineDiv.style.margin = '0';
       lineDiv.style.minHeight = `${effFontPx * lh}px`;
       if (spaceBeforePx > 0) {
         lineDiv.style.paddingTop = `${spaceBeforePx}px`;
@@ -1027,7 +1034,39 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
   const commitEditableDom = useCallback(() => {
     const el = editorRef.current;
     if (!el) return;
-    const rawVal = readPlainTextFromEditable(el);
+    const normalizedEmpty = normalizeContentEditableEmptyState({ root: el });
+    if (normalizedEmpty.isVisuallyEmpty) {
+      const zeroSel = { start: 0, end: 0 };
+      lastSelectionRef.current = zeroSel;
+      pendingRestoreSelRef.current = zeroSel;
+      // If React state was already empty, ensure Chromium's untagged phantom <br> is immediately
+      // replaced with a single sentinel line block so the editor stays locked at 1 row.
+      if (!(annot.text || '').length && !el.querySelector('br[data-sentinel="true"]')) {
+        suppressSelectionReportRef.current = true;
+        const lineDiv = document.createElement('div');
+        lineDiv.dataset.lineIdx = '0';
+        lineDiv.style.boxSizing = 'content-box';
+        lineDiv.style.margin = '0';
+        const sentinel = document.createElement('br');
+        sentinel.dataset.sentinel = 'true';
+        lineDiv.appendChild(sentinel);
+        el.replaceChildren(lineDiv);
+        if (document.activeElement === el) {
+          setEditableSelectionOffsets(el, 0, 0);
+        }
+        suppressSelectionReportRef.current = false;
+      }
+      onSelectionChange({
+        annotId: annot.id,
+        start: 0,
+        end: 0,
+      });
+      onManualEdit();
+      onCommit('', undefined);
+      return;
+    }
+
+    const rawVal = normalizedEmpty.text;
     const rawSel = getEditableSelectionOffsets(el) || lastSelectionRef.current;
     const san = sanitizeTextForWinAnsiDetailed(rawVal, { preserveTabs: true });
     if (san.changed) {
@@ -1111,7 +1150,9 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
   const spaceBeforePx = (annot.style.spaceBefore ?? 0) * effScale * scale;
   const spaceAfterPx = (annot.style.spaceAfter ?? 0) * effScale * scale;
   const noWrapLine = resolveTextboxNoWrap(annot, forceWrap);
-  const showPlaceholder = !(annot.text || '').length;
+  const showPlaceholder =
+    !(annot.text || '').length ||
+    (annot.type === 'typewriter' && isTypewriterEmptyOrPhantomNewline(annot.text));
   const placeholderText = annot.type === 'typewriter' ? 'Type' : 'Enter text...';
 
   const editableEl = (
@@ -1123,6 +1164,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
       role="textbox"
       aria-multiline="true"
       data-rich-text-editor="true"
+      className="[&_div]:m-0 [&_p]:m-0"
       onInput={() => {
         if (isComposingRef.current) return;
         commitEditableDom();
@@ -1158,6 +1200,12 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         if (stayedInRibbon) {
           return;
         }
+        if (editorRef.current) {
+          const emptyCheck = normalizeContentEditableEmptyState({ root: editorRef.current });
+          if (emptyCheck.isVisuallyEmpty && (annot.text || '').length > 0) {
+            onCommit('', undefined);
+          }
+        }
         onSelectionChange(null);
         onExit();
       }}
@@ -1172,6 +1220,47 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
             const cur = (el ? getEditableSelectionOffsets(el) : null) || lastSelectionRef.current;
             pendingRestoreSelRef.current = cur;
             onShortcut(key === 'b' ? 'bold' : key === 'i' ? 'italic' : 'underline', cur);
+            return;
+          }
+        }
+        if (
+          (e.key === 'Backspace' || e.key === 'Delete') &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey
+        ) {
+          const curText = annot.text || '';
+          const alreadyEmpty =
+            curText.length === 0 ||
+            (annot.type === 'typewriter' && isTypewriterEmptyOrPhantomNewline(curText));
+          if (alreadyEmpty) {
+            e.preventDefault();
+            if (curText.length > 0) {
+              lastSelectionRef.current = { start: 0, end: 0 };
+              pendingRestoreSelRef.current = { start: 0, end: 0 };
+              onSelectionChange({ annotId: annot.id, start: 0, end: 0 });
+              onManualEdit();
+              onCommit('', undefined);
+            }
+            return;
+          }
+          const curSel = (el ? getEditableSelectionOffsets(el) : null) || lastSelectionRef.current;
+          const lo = Math.max(0, Math.min(curText.length, Math.min(curSel.start, curSel.end)));
+          const hi = Math.max(0, Math.min(curText.length, Math.max(curSel.start, curSel.end)));
+          const clearsAllByRange = lo === 0 && hi === curText.length;
+          const clearsAllByBackspace =
+            e.key === 'Backspace' && lo === hi && curText.length === 1 && lo === 1;
+          const clearsAllByDelete =
+            e.key === 'Delete' && lo === hi && curText.length === 1 && lo === 0;
+          if (clearsAllByRange || clearsAllByBackspace || clearsAllByDelete) {
+            // Prevent Chromium from injecting a phantom <br> / "\n" when deleting the last char
+            e.preventDefault();
+            const zeroSel = { start: 0, end: 0 };
+            lastSelectionRef.current = zeroSel;
+            pendingRestoreSelRef.current = zeroSel;
+            onSelectionChange({ annotId: annot.id, start: 0, end: 0 });
+            onManualEdit();
+            onCommit('', undefined);
             return;
           }
         }
@@ -1556,6 +1645,24 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   });
   const baseSizeRef = useRef(baseSize);
   baseSizeRef.current = baseSize;
+
+  // Keep DOM wrapper dimensions synchronized immediately when parent updates pageDimensions
+  // (e.g. after Deskew, Rotate, or Structural Undo/Redo changes a page's aspect ratio).
+  useLayoutEffect(() => {
+    if (
+      typeof initialWidthPt === 'number' &&
+      initialWidthPt > 0 &&
+      typeof initialHeightPt === 'number' &&
+      initialHeightPt > 0
+    ) {
+      setBaseSize((prev) =>
+        Math.abs(prev.width - initialWidthPt) > 0.25 ||
+        Math.abs(prev.height - initialHeightPt) > 0.25
+          ? { width: initialWidthPt, height: initialHeightPt }
+          : prev
+      );
+    }
+  }, [initialWidthPt, initialHeightPt]);
   const tileRectPctRef = useRef<{
     leftPct: number;
     topPct: number;
@@ -1953,8 +2060,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const page = await pdfDoc.getPage(pageNumber);
         if (cancelled) return;
 
+        const liveVp = page.getViewport({ scale: 1 });
+        const liveRot = page.rotate || 0;
         let hubData = getPageUniversalData(docKey, docRevision, pageNumber);
-        if (!hubData) {
+        if (
+          !hubData ||
+          Math.abs(hubData.width - liveVp.width) > 0.5 ||
+          Math.abs(hubData.height - liveVp.height) > 0.5 ||
+          (hubData.rotation || 0) !== liveRot
+        ) {
           hubData = await buildPageUniversalData(page, pageNumber, docKey, docRevision);
           if (cancelled) return;
         }
@@ -2365,6 +2479,32 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         if (cancelSignal.cancelled) return;
 
         const baseVp = page.getViewport({ scale: 1 });
+        if (
+          Math.abs(baseVp.width - baseSizeRef.current.width) > 0.5 ||
+          Math.abs(baseVp.height - baseSizeRef.current.height) > 0.5
+        ) {
+          baseSizeRef.current = { width: baseVp.width, height: baseVp.height };
+          setBaseSize({ width: baseVp.width, height: baseVp.height });
+          onPageDimensions(pageNumber, baseVp.width, baseVp.height, page.rotate || 0);
+        }
+
+        const vpAspect = baseVp.width / Math.max(1, baseVp.height);
+        // Never leave a pre-deskew/pre-rotate bitmap stretched inside a changed aspect ratio
+        if (!isPaintedForCurrentDoc() && canvas.width > 0 && canvas.height > 0) {
+          const curAspect = canvas.width / Math.max(1, canvas.height);
+          if (Math.abs(curAspect - vpAspect) / Math.max(0.01, vpAspect) > 0.02) {
+            canvas.width = 0;
+            canvas.height = 0;
+            const tileCanvas = tileCanvasRef.current;
+            if (tileCanvas) {
+              tileCanvas.style.display = 'none';
+              tileCanvas.width = 0;
+              tileCanvas.height = 0;
+            }
+            reportLiveDisplayCanvasGpuBytes();
+          }
+        }
+
         const dpr = Math.min(
           maxTileDpr,
           typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
@@ -2396,7 +2536,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
         // 1. Instant L1 ImageBitmap hit (<1ms atomic paint onto standard alpha display canvas)
         const cachedL1 = pageRenderCache.getL1Bitmap(docKey, docRevision, pageNumber, safeRenderScale);
-        if (cachedL1) {
+        const cachedL1AspectOk =
+          cachedL1 !== null &&
+          Math.abs(cachedL1.width / Math.max(1, cachedL1.height) - vpAspect) /
+            Math.max(0.01, vpAspect) <=
+            0.02;
+        if (cachedL1 && cachedL1AspectOk) {
           const displayCtx = canvas.getContext('2d');
           if (displayCtx) {
             canvas.width = cachedL1.width;
