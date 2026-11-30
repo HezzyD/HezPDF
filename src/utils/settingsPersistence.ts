@@ -1,12 +1,23 @@
 import {
+  AnnotationStyle,
   DistanceScale,
+  DocumentViewMode,
   FormatPreset,
   GeneralAppSettings,
   LineCapAlign,
   LineCapStyle,
   LineCapLinkSettings,
   MeasureSettings,
+  NamedPrintPreset,
   PredefinedStamp,
+  PrintCustomPaperSize,
+  PrintOrientationMode,
+  PrintRegionNorm,
+  PrintScaleMode,
+  PrintScopeMode,
+  PrintSettings,
+  PrintSubsetMode,
+  PrintWhatMode,
   QuickTagSettings,
   SavedTextEntry,
   ToolActivePresetMap,
@@ -55,6 +66,9 @@ const KEYS = {
   calNudgeStep: 'hezpdf.calNudgeStepPx.v1',
   distanceScale: 'hezpdf.distanceScale.v1',
   measureSettings: 'hezpdf.measureSettings.v1',
+  blueprintDistanceScale: 'hezpdf.blueprintDistanceScale.v1',
+  blueprintMeasureSettings: 'hezpdf.blueprintMeasureSettings.v1',
+  blueprintDistanceToolStyle: 'hezpdf.blueprintDistanceToolStyle.v1',
   capLinkSettings: 'hezpdf.capLinkSettings.v1',
   toolCapLinkSettings: 'hezpdf.toolCapLinkSettings.v1',
   toolLineCapLists: 'hezpdf.toolLineCapLists.v1',
@@ -68,6 +82,7 @@ const KEYS = {
   pagesPanel: 'hezpdf.pagesPanel.v1',
   quickTagSettings: 'hezpdf.quickTagSettings.v1',
   generalSettings: 'hezpdf.generalSettings.v1',
+  pageQueueHotkeys: 'hezpdf.pageQueueHotkeys.v1',
   stamps: 'hezpdf.stamps.v1',
   defaultsV2Applied: 'hezpdf.defaultsMigration.v2',
   defaultsV3Applied: 'hezpdf.defaultsMigration.v3',
@@ -491,9 +506,16 @@ export function saveCalNudgeStepPx(stepPx: number): void {
   }
 }
 
-export function loadDistanceScale(fallback: DistanceScale): DistanceScale {
-  const saved = safeReadJson<Partial<DistanceScale>>(KEYS.distanceScale);
-  if (!saved || typeof saved !== 'object') return fallback;
+export const DEFAULT_BLUEPRINT_DISTANCE_SCALE: DistanceScale = {
+  paperValue: 0.25,
+  paperUnit: 'in',
+  realValue: 1,
+  realUnit: 'ft',
+};
+
+function loadDistanceScaleFromKey(key: string, fallback: DistanceScale): DistanceScale {
+  const saved = safeReadJson<Partial<DistanceScale>>(key);
+  if (!saved || typeof saved !== 'object') return { ...fallback };
   if (
     typeof saved.paperValue === 'number' &&
     saved.paperValue > 0 &&
@@ -504,15 +526,32 @@ export function loadDistanceScale(fallback: DistanceScale): DistanceScale {
   ) {
     return saved as DistanceScale;
   }
-  return fallback;
+  return { ...fallback };
+}
+
+export function loadDistanceScale(fallback: DistanceScale): DistanceScale {
+  return loadDistanceScaleFromKey(KEYS.distanceScale, fallback);
 }
 
 export function saveDistanceScale(scale: DistanceScale): void {
   safeWriteJson(KEYS.distanceScale, scale);
 }
 
-export function loadMeasureSettings(fallback: MeasureSettings = DEFAULT_MEASURE_SETTINGS): MeasureSettings {
-  const saved = safeReadJson<Partial<MeasureSettings>>(KEYS.measureSettings);
+export function loadBlueprintDistanceScale(
+  fallback: DistanceScale = DEFAULT_BLUEPRINT_DISTANCE_SCALE
+): DistanceScale {
+  return loadDistanceScaleFromKey(KEYS.blueprintDistanceScale, fallback);
+}
+
+export function saveBlueprintDistanceScale(scale: DistanceScale): void {
+  safeWriteJson(KEYS.blueprintDistanceScale, scale);
+}
+
+function loadMeasureSettingsFromKey(
+  key: string,
+  fallback: MeasureSettings = DEFAULT_MEASURE_SETTINGS
+): MeasureSettings {
+  const saved = safeReadJson<Partial<MeasureSettings>>(key);
   if (!saved || typeof saved !== 'object') return { ...fallback };
   const validPrecisions = new Set(['none', '64', '32', '16', '8', '4', '2', '1']);
   const validFont = (v: unknown, fb: number) =>
@@ -546,8 +585,37 @@ export function loadMeasureSettings(fallback: MeasureSettings = DEFAULT_MEASURE_
   };
 }
 
+export function loadMeasureSettings(fallback: MeasureSettings = DEFAULT_MEASURE_SETTINGS): MeasureSettings {
+  return loadMeasureSettingsFromKey(KEYS.measureSettings, fallback);
+}
+
 export function saveMeasureSettings(settings: MeasureSettings): void {
   safeWriteJson(KEYS.measureSettings, settings);
+}
+
+export function loadBlueprintMeasureSettings(
+  fallback: MeasureSettings = DEFAULT_MEASURE_SETTINGS
+): MeasureSettings {
+  return loadMeasureSettingsFromKey(KEYS.blueprintMeasureSettings, fallback);
+}
+
+export function saveBlueprintMeasureSettings(settings: MeasureSettings): void {
+  safeWriteJson(KEYS.blueprintMeasureSettings, settings);
+}
+
+export function loadBlueprintDistanceToolStyle(fallback: AnnotationStyle): AnnotationStyle {
+  const saved = safeReadJson<Partial<AnnotationStyle>>(KEYS.blueprintDistanceToolStyle);
+  if (!saved || typeof saved !== 'object') return { ...fallback };
+  const combined: AnnotationStyle = { ...fallback, ...saved };
+  if (combined.fontFamily) {
+    combined.fontFamily = normalizeToStandardPdfFontFamily(combined.fontFamily);
+  }
+  delete combined.baselinePaddingPct;
+  return combined;
+}
+
+export function saveBlueprintDistanceToolStyle(style: AnnotationStyle): void {
+  safeWriteJson(KEYS.blueprintDistanceToolStyle, style);
 }
 
 export function sanitizeToolSnapPatch(
@@ -1012,9 +1080,18 @@ export function saveStamps(stamps: PredefinedStamp[]): void {
   safeWriteJson(KEYS.stamps, stamps);
 }
 
+export const DEFAULT_PAGES_PANEL_WIDTH = 312;
+export const DEFAULT_PAGES_PANEL_HEIGHT = 460;
+export const MIN_PAGES_PANEL_WIDTH = 260;
+export const MAX_PAGES_PANEL_WIDTH = 680;
+export const MIN_PAGES_PANEL_HEIGHT = 220;
+export const MAX_PAGES_PANEL_HEIGHT = 1200;
+
 export interface PagesPanelState {
   x: number;
   y: number;
+  width?: number;
+  height?: number;
   isDetached: boolean;
   isPinned: boolean;
   isCollapsed: boolean;
@@ -1023,6 +1100,8 @@ export interface PagesPanelState {
 export const DEFAULT_PAGES_PANEL_STATE: PagesPanelState = {
   x: 24,
   y: 148,
+  width: DEFAULT_PAGES_PANEL_WIDTH,
+  height: DEFAULT_PAGES_PANEL_HEIGHT,
   isDetached: false,
   isPinned: false,
   isCollapsed: false,
@@ -1035,11 +1114,21 @@ export function loadPagesPanelState(): PagesPanelState {
   }
   const winW = typeof window !== 'undefined' ? window.innerWidth : 1280;
   const winH = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const width =
+    typeof saved.width === 'number' && Number.isFinite(saved.width)
+      ? Math.round(Math.max(MIN_PAGES_PANEL_WIDTH, Math.min(MAX_PAGES_PANEL_WIDTH, saved.width)))
+      : DEFAULT_PAGES_PANEL_WIDTH;
+  const height =
+    typeof saved.height === 'number' && Number.isFinite(saved.height)
+      ? Math.round(Math.max(MIN_PAGES_PANEL_HEIGHT, Math.min(MAX_PAGES_PANEL_HEIGHT, saved.height)))
+      : DEFAULT_PAGES_PANEL_HEIGHT;
   const rawX = typeof saved.x === 'number' && Number.isFinite(saved.x) ? saved.x : DEFAULT_PAGES_PANEL_STATE.x;
   const rawY = typeof saved.y === 'number' && Number.isFinite(saved.y) ? saved.y : DEFAULT_PAGES_PANEL_STATE.y;
   return {
-    x: Math.max(8, Math.min(Math.max(8, winW - 316), rawX)),
+    x: Math.max(8, Math.min(Math.max(8, winW - width - 8), rawX)),
     y: Math.max(8, Math.min(Math.max(8, winH - 64), rawY)),
+    width,
+    height,
     isDetached:
       typeof saved.isDetached === 'boolean'
         ? saved.isDetached
@@ -1174,4 +1263,436 @@ export function resolveOutputPdfFilename(
     `${base}.pdf`
   );
 }
+
+export const DEFAULT_PAGE_QUEUE_HOTKEYS: string[] = ['Enter', 'q', 'p'];
+
+export function normalizePageQueueHotkey(rawKey: string): string | null {
+  if (typeof rawKey !== 'string') return null;
+  if (rawKey === ' ') return 'Space';
+  const trimmed = rawKey.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'shift' ||
+    lower === 'control' ||
+    lower === 'alt' ||
+    lower === 'meta' ||
+    lower === 'escape' ||
+    lower === 'dead' ||
+    lower === 'unidentified'
+  ) {
+    return null;
+  }
+  if (lower === 'enter') return 'Enter';
+  if (lower === 'space' || lower === 'spacebar') return 'Space';
+  if (trimmed.length === 1) return lower;
+  return trimmed;
+}
+
+export function loadPageQueueHotkeys(): string[] {
+  const saved = safeReadJson<unknown>(KEYS.pageQueueHotkeys);
+  if (!Array.isArray(saved)) {
+    return [...DEFAULT_PAGE_QUEUE_HOTKEYS];
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (let i = 0; i < saved.length; i++) {
+    const k = normalizePageQueueHotkey(String(saved[i] ?? ''));
+    if (!k) continue;
+    const dedupeKey = k.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    normalized.push(k);
+  }
+  return normalized;
+}
+
+export function savePageQueueHotkeys(keys: string[]): void {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const k = normalizePageQueueHotkey(keys[i]);
+    if (!k) continue;
+    const dedupeKey = k.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    normalized.push(k);
+  }
+  safeWriteJson(KEYS.pageQueueHotkeys, normalized);
+}
+
+// =============================================================================
+// Print Studio Persistence (Mode-Isolated Defaults, Presets & Custom Paper Sizes)
+// =============================================================================
+
+const PRINT_STORAGE_KEYS = {
+  defaultModeDefaults: 'hezpdf_print_defaults_default_v1',
+  blueprintModeDefaults: 'hezpdf_print_defaults_blueprint_v1',
+  namedPresets: 'hezpdf_print_presets_v1',
+  customPapers: 'hezpdf_print_custom_papers_v1',
+} as const;
+
+export interface BuiltinPrintPaperSize {
+  id: 'match-pdf' | 'letter' | 'arch-d';
+  label: string;
+  shortLabel: string;
+  widthIn: number | null;
+  heightIn: number | null;
+}
+
+export const BUILTIN_PRINT_PAPER_SIZES: readonly BuiltinPrintPaperSize[] = [
+  {
+    id: 'match-pdf',
+    label: 'Match PDF',
+    shortLabel: 'Match PDF',
+    widthIn: null,
+    heightIn: null,
+  },
+  {
+    id: 'letter',
+    label: 'Letter (8.5 × 11")',
+    shortLabel: '8.5 × 11"',
+    widthIn: 8.5,
+    heightIn: 11,
+  },
+  {
+    id: 'arch-d',
+    label: 'Arch D (24 × 36")',
+    shortLabel: '24 × 36"',
+    widthIn: 24,
+    heightIn: 36,
+  },
+] as const;
+
+export function getDefaultPrintSettingsForMode(mode: DocumentViewMode): PrintSettings {
+  if (mode === 'blueprint') {
+    return {
+      scope: 'current',
+      selectedQueueId: '',
+      customRange: '1',
+      paperSizeId: 'match-pdf',
+      scaleMode: 'original',
+      customScalePct: 100,
+      printWhat: 'document-and-markups',
+      subset: 'all',
+      reversePages: false,
+      grayscale: false,
+      blackAndWhite: false,
+      fitToContent: false,
+      tileLargePages: false,
+      tileOverlapIn: 0.25,
+      printerMarginIn: 0.18,
+      printRegion: null,
+      regionPageScope: 'current',
+      regionCustomRange: '',
+      regionQueueId: '',
+      autoRotate: true,
+      autoCenter: true,
+      orientation: 'auto',
+      bleedMarks: false,
+      printAsImageDpi: 'auto',
+    };
+  }
+  return {
+    scope: 'all',
+    selectedQueueId: '',
+    customRange: '1',
+    paperSizeId: 'letter',
+    scaleMode: 'original',
+    customScalePct: 100,
+    printWhat: 'document-and-markups',
+    subset: 'all',
+    reversePages: false,
+    grayscale: false,
+    blackAndWhite: false,
+    fitToContent: false,
+    tileLargePages: false,
+    tileOverlapIn: 0.25,
+    printerMarginIn: 0.18,
+    printRegion: null,
+    regionPageScope: 'current',
+    regionCustomRange: '',
+    regionQueueId: '',
+    autoRotate: true,
+    autoCenter: true,
+    orientation: 'auto',
+    bleedMarks: false,
+    printAsImageDpi: 'auto',
+  };
+}
+
+const VALID_PRINT_SCOPES = new Set<PrintScopeMode>([
+  'current',
+  'all',
+  'queue',
+  'custom',
+  'region',
+]);
+const VALID_PRINT_SCALE_MODES = new Set<PrintScaleMode>(['original', 'custom']);
+const VALID_PRINT_WHAT = new Set<PrintWhatMode>([
+  'document-and-markups',
+  'annotations-only',
+  'document-only',
+  'document-and-stamps',
+  'form-fields-only',
+]);
+const VALID_PRINT_SUBSETS = new Set<PrintSubsetMode>(['all', 'odd', 'even']);
+const VALID_PRINT_ORIENTATIONS = new Set<PrintOrientationMode>(['auto', 'portrait', 'landscape']);
+const VALID_REGION_PAGE_SCOPES = new Set<'current' | 'queue' | 'custom'>([
+  'current',
+  'queue',
+  'custom',
+]);
+
+function sanitizePrintRegion(raw: unknown): PrintRegionNorm | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Partial<PrintRegionNorm>;
+  if (
+    typeof r.pageNumber !== 'number' ||
+    !Number.isInteger(r.pageNumber) ||
+    r.pageNumber < 1 ||
+    typeof r.x !== 'number' ||
+    !Number.isFinite(r.x) ||
+    typeof r.y !== 'number' ||
+    !Number.isFinite(r.y) ||
+    typeof r.width !== 'number' ||
+    !Number.isFinite(r.width) ||
+    typeof r.height !== 'number' ||
+    !Number.isFinite(r.height)
+  ) {
+    return null;
+  }
+  const x = Math.max(0, Math.min(0.99, r.x));
+  const y = Math.max(0, Math.min(0.99, r.y));
+  const width = Math.max(0.01, Math.min(1 - x, r.width));
+  const height = Math.max(0.01, Math.min(1 - y, r.height));
+  return { pageNumber: r.pageNumber, x, y, width, height };
+}
+
+function sanitizePrintSettings(
+  raw: Partial<PrintSettings> | null | undefined,
+  fallback: PrintSettings
+): PrintSettings {
+  if (!raw || typeof raw !== 'object') {
+    return { ...fallback };
+  }
+  const dpi =
+    raw.printAsImageDpi === 'auto' ||
+    raw.printAsImageDpi === 150 ||
+    raw.printAsImageDpi === 240 ||
+    raw.printAsImageDpi === 300
+      ? raw.printAsImageDpi
+      : fallback.printAsImageDpi;
+  const customScalePct =
+    typeof raw.customScalePct === 'number' &&
+    Number.isFinite(raw.customScalePct) &&
+    raw.customScalePct >= 1 &&
+    raw.customScalePct <= 1000
+      ? Math.round(raw.customScalePct * 1000) / 1000
+      : fallback.customScalePct;
+  const blackAndWhite =
+    typeof raw.blackAndWhite === 'boolean' ? raw.blackAndWhite : fallback.blackAndWhite;
+  const grayscale = blackAndWhite
+    ? false
+    : typeof raw.grayscale === 'boolean'
+    ? raw.grayscale
+    : fallback.grayscale;
+  const tileOverlapIn =
+    typeof raw.tileOverlapIn === 'number' &&
+    Number.isFinite(raw.tileOverlapIn) &&
+    raw.tileOverlapIn >= 0 &&
+    raw.tileOverlapIn <= 4
+      ? Math.round(raw.tileOverlapIn * 1000) / 1000
+      : fallback.tileOverlapIn;
+  const printerMarginIn =
+    typeof raw.printerMarginIn === 'number' &&
+    Number.isFinite(raw.printerMarginIn) &&
+    raw.printerMarginIn >= 0 &&
+    raw.printerMarginIn <= 2
+      ? Math.round(raw.printerMarginIn * 1000) / 1000
+      : fallback.printerMarginIn;
+  const regionPageScope =
+    typeof raw.regionPageScope === 'string' &&
+    VALID_REGION_PAGE_SCOPES.has(raw.regionPageScope as 'current' | 'queue' | 'custom')
+      ? (raw.regionPageScope as 'current' | 'queue' | 'custom')
+      : fallback.regionPageScope ?? 'current';
+  return {
+    scope:
+      typeof raw.scope === 'string' && VALID_PRINT_SCOPES.has(raw.scope as PrintScopeMode)
+        ? (raw.scope as PrintScopeMode)
+        : fallback.scope,
+    selectedQueueId:
+      typeof raw.selectedQueueId === 'string' ? raw.selectedQueueId : fallback.selectedQueueId,
+    customRange: typeof raw.customRange === 'string' ? raw.customRange : fallback.customRange,
+    paperSizeId:
+      typeof raw.paperSizeId === 'string' && raw.paperSizeId.trim()
+        ? raw.paperSizeId.trim()
+        : fallback.paperSizeId,
+    scaleMode:
+      typeof raw.scaleMode === 'string' &&
+      VALID_PRINT_SCALE_MODES.has(raw.scaleMode as PrintScaleMode)
+        ? (raw.scaleMode as PrintScaleMode)
+        : fallback.scaleMode,
+    customScalePct,
+    printWhat:
+      typeof raw.printWhat === 'string' && VALID_PRINT_WHAT.has(raw.printWhat as PrintWhatMode)
+        ? (raw.printWhat as PrintWhatMode)
+        : fallback.printWhat,
+    subset:
+      typeof raw.subset === 'string' && VALID_PRINT_SUBSETS.has(raw.subset as PrintSubsetMode)
+        ? (raw.subset as PrintSubsetMode)
+        : fallback.subset,
+    reversePages:
+      typeof raw.reversePages === 'boolean' ? raw.reversePages : fallback.reversePages,
+    grayscale,
+    blackAndWhite,
+    fitToContent:
+      typeof raw.fitToContent === 'boolean' ? raw.fitToContent : fallback.fitToContent,
+    tileLargePages:
+      typeof raw.tileLargePages === 'boolean' ? raw.tileLargePages : fallback.tileLargePages,
+    tileOverlapIn,
+    printerMarginIn,
+    printRegion: sanitizePrintRegion(raw.printRegion),
+    regionPageScope,
+    regionCustomRange:
+      typeof raw.regionCustomRange === 'string'
+        ? raw.regionCustomRange
+        : fallback.regionCustomRange ?? '',
+    regionQueueId:
+      typeof raw.regionQueueId === 'string' ? raw.regionQueueId : fallback.regionQueueId ?? '',
+    autoRotate: typeof raw.autoRotate === 'boolean' ? raw.autoRotate : fallback.autoRotate,
+    autoCenter: typeof raw.autoCenter === 'boolean' ? raw.autoCenter : fallback.autoCenter,
+    orientation:
+      typeof raw.orientation === 'string' &&
+      VALID_PRINT_ORIENTATIONS.has(raw.orientation as PrintOrientationMode)
+        ? (raw.orientation as PrintOrientationMode)
+        : fallback.orientation,
+    bleedMarks: typeof raw.bleedMarks === 'boolean' ? raw.bleedMarks : fallback.bleedMarks,
+    printAsImageDpi: dpi,
+  };
+}
+
+function getPrintDefaultsKeyForMode(mode: DocumentViewMode): string {
+  return mode === 'blueprint'
+    ? PRINT_STORAGE_KEYS.blueprintModeDefaults
+    : PRINT_STORAGE_KEYS.defaultModeDefaults;
+}
+
+export function hasSavedPrintDefaults(mode: DocumentViewMode): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    return window.localStorage.getItem(getPrintDefaultsKeyForMode(mode)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+export function loadPrintDefaults(mode: DocumentViewMode): PrintSettings {
+  const fallback = getDefaultPrintSettingsForMode(mode);
+  const saved = safeReadJson<Partial<PrintSettings>>(getPrintDefaultsKeyForMode(mode));
+  return sanitizePrintSettings(saved, fallback);
+}
+
+export function savePrintDefaults(mode: DocumentViewMode, settings: PrintSettings): void {
+  const fallback = getDefaultPrintSettingsForMode(mode);
+  safeWriteJson(getPrintDefaultsKeyForMode(mode), sanitizePrintSettings(settings, fallback));
+}
+
+export function loadNamedPrintPresets(): NamedPrintPreset[] {
+  const saved = safeReadJson<unknown>(PRINT_STORAGE_KEYS.namedPresets);
+  if (!Array.isArray(saved)) return [];
+  const baseline = getDefaultPrintSettingsForMode('default');
+  const results: NamedPrintPreset[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < saved.length; i++) {
+    const item = saved[i] as Partial<NamedPrintPreset> | null;
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : '';
+    if (!id || !name || seenIds.has(id)) continue;
+    seenIds.add(id);
+    results.push({
+      id,
+      name,
+      settings: sanitizePrintSettings(item.settings, baseline),
+    });
+  }
+  return results;
+}
+
+export function saveNamedPrintPresets(presets: NamedPrintPreset[]): void {
+  const baseline = getDefaultPrintSettingsForMode('default');
+  const cleaned: NamedPrintPreset[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < presets.length; i++) {
+    const p = presets[i];
+    if (!p || !p.id?.trim() || !p.name?.trim() || seenIds.has(p.id.trim())) continue;
+    seenIds.add(p.id.trim());
+    cleaned.push({
+      id: p.id.trim(),
+      name: p.name.trim(),
+      settings: sanitizePrintSettings(p.settings, baseline),
+    });
+  }
+  safeWriteJson(PRINT_STORAGE_KEYS.namedPresets, cleaned);
+}
+
+export function loadCustomPrintPaperSizes(): PrintCustomPaperSize[] {
+  const saved = safeReadJson<unknown>(PRINT_STORAGE_KEYS.customPapers);
+  if (!Array.isArray(saved)) return [];
+  const results: PrintCustomPaperSize[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < saved.length; i++) {
+    const item = saved[i] as Partial<PrintCustomPaperSize> | null;
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
+    const widthIn =
+      typeof item.widthIn === 'number' && Number.isFinite(item.widthIn) && item.widthIn > 0
+        ? Math.round(item.widthIn * 1000) / 1000
+        : 0;
+    const heightIn =
+      typeof item.heightIn === 'number' && Number.isFinite(item.heightIn) && item.heightIn > 0
+        ? Math.round(item.heightIn * 1000) / 1000
+        : 0;
+    if (!id || widthIn <= 0 || heightIn <= 0 || seenIds.has(id)) continue;
+    seenIds.add(id);
+    const label =
+      typeof item.label === 'string' && item.label.trim()
+        ? item.label.trim()
+        : `${widthIn} × ${heightIn}"`;
+    results.push({ id, label, widthIn, heightIn });
+  }
+  return results;
+}
+
+export function saveCustomPrintPaperSizes(sizes: PrintCustomPaperSize[]): void {
+  const cleaned: PrintCustomPaperSize[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < sizes.length; i++) {
+    const s = sizes[i];
+    if (
+      !s ||
+      !s.id?.trim() ||
+      seenIds.has(s.id.trim()) ||
+      !Number.isFinite(s.widthIn) ||
+      s.widthIn <= 0 ||
+      !Number.isFinite(s.heightIn) ||
+      s.heightIn <= 0
+    ) {
+      continue;
+    }
+    seenIds.add(s.id.trim());
+    const w = Math.round(s.widthIn * 1000) / 1000;
+    const h = Math.round(s.heightIn * 1000) / 1000;
+    cleaned.push({
+      id: s.id.trim(),
+      label: s.label?.trim() || `${w} × ${h}"`,
+      widthIn: w,
+      heightIn: h,
+    });
+  }
+  safeWriteJson(PRINT_STORAGE_KEYS.customPapers, cleaned);
+}
+
+
 

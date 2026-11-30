@@ -1,5 +1,7 @@
 export type RibbonTab = 'home' | 'format' | 'align';
 
+export type DocumentViewMode = 'default' | 'blueprint';
+
 export type LineStyle = 'solid' | 'dashed' | 'dotted';
 
 export type LineCapStyle =
@@ -829,19 +831,65 @@ export interface ImportedPageGroup {
   isBaseDocument?: boolean;
 }
 
+export interface PageQueue {
+  id: string;
+  name: string;
+  pages: number[]; // sorted unique 1-based page numbers
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type StructuralCacheOp =
+  | { kind: 'delete'; deletedPages: number[] }
+  | { kind: 'insert'; insertAtPage: number; insertedCount: number }
+  | { kind: 'reorder'; newOrderFromOld: number[] }
+  | { kind: 'rotate'; pages: number[] }
+  | { kind: 'deskew'; pages: number[] };
+
+export interface StructuralUndoPayload {
+  kind: 'structural';
+  label: string;
+  blobKey: string;
+  cacheOp: StructuralCacheOp;
+  annotations: PdfAnnotation[];
+  pageQueues: PageQueue[];
+  activePageQueueId: string | null;
+  focusPage: number;
+  pageDimensions?: Record<number, PageDimension>;
+  importedPageGroups?: ImportedPageGroup[];
+  ocrBlocks?: OcrResultBlock[];
+  ocrPageMeta?: Record<number, OcrPageState>;
+  detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+}
+
+export type UndoHistoryEntry = PdfAnnotation[] | StructuralUndoPayload;
+
+export function isStructuralUndoPayload(
+  entry: UndoHistoryEntry | null | undefined
+): entry is StructuralUndoPayload {
+  return (
+    Boolean(entry) &&
+    !Array.isArray(entry) &&
+    (entry as StructuralUndoPayload).kind === 'structural'
+  );
+}
+
 export interface PdfDocumentTab {
   id: string;
   fileName: string;
   originalRawPdfBytes: Uint8Array | null;
   pdfBytes: Uint8Array | null;
   annotations: PdfAnnotation[];
-  undoStack?: PdfAnnotation[][];
-  redoStack?: PdfAnnotation[][];
+  undoStack?: UndoHistoryEntry[];
+  redoStack?: UndoHistoryEntry[];
   ocrBlocks: OcrResultBlock[];
   ocrPageMeta?: Record<number, OcrPageState>;
   detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
   pageDimensions: Record<number, PageDimension>;
   importedPageGroups?: ImportedPageGroup[];
+  pageQueues?: PageQueue[];
+  activePageQueueId?: string | null;
+  printHistory?: PrintHistoryEntry[];
   currentPage: number;
   scale: number;
   fitMode: FitMode;
@@ -851,6 +899,9 @@ export interface PdfDocumentTab {
   distanceScale: DistanceScale;
   measureSettings: MeasureSettings;
   hasEmbeddedHez?: boolean;
+  hasHezDistanceScale?: boolean;
+  viewMode?: DocumentViewMode;
+  viewModeUserOverridden?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -901,6 +952,126 @@ export interface BackgroundPageCacheProgress {
   stage: 'idle' | 'l2-previews' | 'l1-preload';
   isRunning: boolean;
 }
+
+export interface MemoryBreakdownSnapshot {
+  targetTotalRamBytes: number;
+  estimatedTotalRamBytes: number;
+  overBudgetWarning: boolean;
+  buckets: {
+    documentsAndEngineBytes: number;
+    l2PreviewsBytes: number;
+    l2SpilledCount: number;
+    warmZoomTilesBytes: number;
+    warmZoomTilesCount: number;
+    warmZoomTilesSpilledCount: number;
+    textAndSnapBytes: number;
+    snapCachedPages: number;
+    snapSpilledPages: number;
+  };
+  gpu: {
+    mode: 'browser-cap' | 'tauri-auto';
+    capBytes: number;
+    baseCapBytes: number;
+    usedBytes: number;
+    displayAndScratchBytes: number;
+    activeZoomTilesBytes: number;
+    l1BitmapsBytes: number;
+    crashCutActive: boolean;
+    crashCutCount: number;
+    l2MaxDimensionPx: number;
+  };
+}
+
+export interface RuntimeMemoryLimitsOverride {
+  mode?: 'browser-cap' | 'tauri-auto';
+  vramCapBytes?: number;
+  l2MaxDimensionPx?: number;
+}
+
+export type PrintScopeMode = 'current' | 'all' | 'queue' | 'custom' | 'region';
+export type PrintScaleMode = 'original' | 'custom';
+export type PrintWhatMode =
+  | 'document-and-markups'
+  | 'annotations-only'
+  | 'document-only'
+  | 'document-and-stamps'
+  | 'form-fields-only';
+export type PrintSubsetMode = 'all' | 'odd' | 'even';
+export type PrintOrientationMode = 'auto' | 'portrait' | 'landscape';
+
+export interface PrintRegionNorm {
+  pageNumber: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface PrintCustomPaperSize {
+  id: string;
+  label: string;
+  widthIn: number;
+  heightIn: number;
+}
+
+export interface PrintSettings {
+  scope: PrintScopeMode;
+  selectedQueueId: string;
+  customRange: string;
+  paperSizeId: string;
+  scaleMode: PrintScaleMode;
+  customScalePct: number;
+  printWhat: PrintWhatMode;
+  subset: PrintSubsetMode;
+  reversePages: boolean;
+  grayscale: boolean;
+  blackAndWhite: boolean;
+  fitToContent: boolean;
+  tileLargePages: boolean;
+  tileOverlapIn: number;
+  printerMarginIn: number;
+  printRegion?: PrintRegionNorm | null;
+  regionPageScope?: 'current' | 'queue' | 'custom';
+  regionCustomRange?: string;
+  regionQueueId?: string;
+  autoRotate: boolean;
+  autoCenter: boolean;
+  orientation: PrintOrientationMode;
+  bleedMarks: boolean;
+  printAsImageDpi: 'auto' | 150 | 240 | 300;
+}
+
+export interface NamedPrintPreset {
+  id: string;
+  name: string;
+  settings: PrintSettings;
+}
+
+export interface PrintHistoryEntry {
+  id: string;
+  printedAt: number;
+  pages: number[];
+  pageRangeLabel: string;
+  sheetNumbers?: string[];
+  sourceLabel: string;
+  paperLabel: string;
+  paperWidthIn: number;
+  paperHeightIn: number;
+  effectiveScalePct: number;
+  settings: PrintSettings;
+}
+
+export interface ViewHistoryEntry {
+  id: string;
+  pageNumber: number;
+  scale: number;
+  centerXNorm: number; // 0..1 relative to page width
+  centerYNorm: number; // 0..1 relative to page height
+  label?: string; // optional context e.g. "Search", "Discipline A", "Page 14"
+  sheetNumber?: string | null;
+  timestamp: number;
+}
+
 
 
 

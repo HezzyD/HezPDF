@@ -8,6 +8,7 @@ import {
   ArrowDownToLine,
   ArrowUp,
   ArrowUpToLine,
+  Check,
   Copy,
   Download,
   FileText,
@@ -24,13 +25,16 @@ import {
   AlignOperation,
   AnnotationStyle,
   AnnotationType,
+  BackgroundPageCacheProgress,
   BackgroundSanitizeProgress,
+  BackgroundSnapIndexProgress,
   ClipboardPayload,
   DebugHighlightSelection,
   DeskewBatchSummary,
   DeskewJobState,
   DeskewRunDiagnostics,
   DistanceScale,
+  DocumentViewMode,
   ExportDiagnosticReport,
   ExportSanitizationSummary,
   FitMode,
@@ -43,12 +47,14 @@ import {
   LineCapListConfig,
   LineCapStyle,
   MeasureSettings,
+  MemoryBreakdownSnapshot,
   OcrJobState,
   OcrPageState,
   OcrResultBlock,
   OcrRunDiagnostics,
   OcrSpeedMode,
   PageDimension,
+  PageQueue,
   PageTriageInfo,
   PdfAnnotation,
   PdfDocumentTab,
@@ -56,6 +62,9 @@ import {
   PredefinedStamp,
   QuickTagSettings,
   RibbonTab,
+  PrintCustomPaperSize,
+  PrintHistoryEntry,
+  PrintSettings,
   RichTextSelectionRange,
   SavedTextEntry,
   SearchMatch,
@@ -63,6 +72,8 @@ import {
   SnapProximitySettings,
   StraightenInspectionItem,
   StraightenInspectionState,
+  StructuralCacheOp,
+  StructuralUndoPayload,
   StyleOverrideKey,
   TextCaseMode,
   TextListType,
@@ -74,8 +85,11 @@ import {
   ToolSnapSettings,
   ToolSnapSettingsMap,
   ToolStyleMap,
+  UndoHistoryEntry,
   VectorLineSnapTarget,
+  ViewHistoryEntry,
   ZoomMode,
+  isStructuralUndoPayload,
 } from './types/pdf';
 import { getOcrGeometryEngine } from './utils/ocrEngine';
 import {
@@ -110,16 +124,24 @@ import {
   extractPageDebugData,
 } from './utils/snapEngine';
 import {
+  DEFAULT_BLUEPRINT_DISTANCE_SCALE,
   DEFAULT_GENERAL_APP_SETTINGS,
   DEFAULT_QUICK_TAG_SETTINGS,
   PagesPanelState,
   SavedTextPinSettings,
+  getDefaultPrintSettingsForMode,
+  hasSavedPrintDefaults,
+  loadBlueprintDistanceScale,
+  loadBlueprintDistanceToolStyle,
+  loadBlueprintMeasureSettings,
   loadDistanceScale,
   loadGeneralAppSettings,
   loadGlobalSnapEnabled,
   loadMeasureSettings,
   loadNudgeStepPt,
+  loadPageQueueHotkeys,
   loadPagesPanelState,
+  loadPrintDefaults,
   loadQuickTagSettings,
   loadSavedTextEntries,
   loadSavedTextPins,
@@ -133,12 +155,17 @@ import {
   loadToolPresets,
   loadToolSnapSettings,
   loadToolStyles,
+  normalizePageQueueHotkey,
   resolveOutputPdfFilename,
+  saveBlueprintDistanceScale,
+  saveBlueprintDistanceToolStyle,
+  saveBlueprintMeasureSettings,
   saveDistanceScale,
   saveGeneralAppSettings,
   saveGlobalSnapEnabled,
   saveMeasureSettings,
   saveNudgeStepPt,
+  savePageQueueHotkeys,
   savePagesPanelState,
   saveQuickTagSettings,
   saveSavedTextEntries,
@@ -177,12 +204,33 @@ import {
   getTypewriterScaledOuterHeightPt,
   measureTypewriterNaturalOuterWidthPt,
 } from './utils/typewriterLayout';
-import { exportPdfWithHezProject, loadPdfOrHezProject } from './utils/hezProject';
+import {
+  exportPdfWithHezProject,
+  loadPdfOrHezProject,
+  sanitizePrintHistory,
+} from './utils/hezProject';
 import { ingestPdfAnnotations } from './utils/pdfIngestion';
 import { createPdfJsLoadingTask } from './utils/pdfJsConfig';
 import { PdfPasswordCancelledError, sanitizeAndNormalizePdf } from './utils/pdfSanitizer';
-import { cancelDocSnapTasks, invalidateDocSnapTargets } from './utils/snapTargetQueue';
+import {
+  cancelDocSnapTasks,
+  evictSnapTargetsForBudget,
+  getSnapCacheMemoryStats,
+  getSnapIndexProgress,
+  invalidateDocSnapTargets,
+  setSnapTargetRamPageCap,
+  subscribeSnapIndexProgress,
+} from './utils/snapTargetQueue';
 import { pageRenderCache } from './utils/pageRenderCache';
+import {
+  deleteUndoBlob,
+  deleteUndoBlobs,
+  deleteUndoBlobsForTab,
+  getUndoBlob,
+  makeUndoBlobKey,
+  putUndoBlob,
+  sweepStaleUndoBlobs,
+} from './utils/undoBlobStore';
 import {
   deletePersistedTab,
   extractTabStateForStorage,
@@ -232,8 +280,57 @@ import { RibbonToolbar, isCreationToolId } from './components/RibbonToolbar';
 import { UndoRedoControls } from './components/UndoRedoControls';
 import { PdfPageCanvas } from './components/PdfPageCanvas';
 import { CachedGroupThumbnail, PagesFloatingPanel } from './components/PagesFloatingPanel';
+import { PageQueueWidget } from './components/PageQueueWidget';
+import {
+  formatPageRange,
+  normalizeQueuePages,
+  remapPageQueuesOnExtract,
+  remapPageQueuesOnReorder,
+  sanitizePageQueues,
+  shiftPageQueuesOnDelete,
+  shiftPageQueuesOnInsert,
+} from './utils/pageQueues';
+import {
+  clearBlueprintSheetMetaCache,
+  extractBlueprintSheetMetaFromHub,
+  getCachedBlueprintSheetMeta,
+  hydrateBlueprintSheetMeta,
+  loadBlueprintOutlineAndSampleSidebar,
+  runNeighborGuidedTitleBlockOcr,
+  subscribeBlueprintSheetMeta,
+} from './utils/blueprintSheetIndex';
+import {
+  type SplitExportEntry,
+  type SplitExportProgress,
+  type SplitExportResult,
+  exportIndividualPdfs,
+} from './utils/splitPdfExport';
+import {
+  buildPageUniversalData,
+  clearPageDataHubRevision,
+  clearPageDataHubTab,
+  evictInactivePageDataHubTabs,
+  getPageDataHubMemoryBytes,
+  getPageUniversalData,
+  startUniversalIndexPass,
+} from './utils/pageDataHub';
 import { FormatPresetModal } from './components/FormatPresetModal';
 import { SignatureStampsModal } from './components/SignatureStampsModal';
+import { BackgroundActivityPill } from './components/BackgroundActivityPill';
+import { ExportIndividualPdfsModal } from './components/ExportIndividualPdfsModal';
+import {
+  PrintStudioModal,
+  applyHighContrastBlackAndWhitePass,
+  applyPrintSubsetAndReverse,
+  computeEffectiveScalePct,
+  computeTileGrid,
+  detectInkBoundingBoxNorm,
+  filterAnnotationsForPrintWhat,
+  getPaperSpecById,
+  getSafePrinterMarginIn,
+  resolvePrintPaperDimensionsIn,
+  type NormRect,
+} from './components/PrintStudioModal';
 import { loadImageElement } from './utils/signatureCleanup';
 import { drawAnnotationsOnThumbnailCanvas } from './utils/thumbnailAnnotations';
 import {
@@ -250,7 +347,6 @@ import {
   OcrProgressCard,
   PageActionModal,
   PdfPasswordModal,
-  PrintSanitizationModal,
   RotatePagesModal,
   SavedTextFloatingWidget,
   SavedTextListModal,
@@ -285,6 +381,135 @@ interface WindowWithFileSavePicker extends Window {
   }) => Promise<BrowserFileSystemFileHandle>;
 }
 
+function isBlueprintPageDimension(
+  dim: { width: number; height: number } | undefined | null
+): boolean {
+  if (!dim) return false;
+  return Math.min(dim.width, dim.height) > 648 || Math.max(dim.width, dim.height) > 1044;
+}
+
+function hasBlueprintPageDimensions(
+  dims: Record<number, PageDimension> | undefined | null
+): boolean {
+  if (!dims) return false;
+  for (const dim of Object.values(dims)) {
+    if (isBlueprintPageDimension(dim)) return true;
+  }
+  return false;
+}
+
+const RAM_TARGET_STORAGE_KEY = 'hezpdf_ram_target_mb_v1';
+const DEFAULT_RAM_TARGET_MB = 1024;
+const MIN_RAM_TARGET_MB = 256;
+const MAX_RAM_TARGET_MB = 3072;
+
+function clampRamTargetMb(mb: number): number {
+  if (!Number.isFinite(mb)) return DEFAULT_RAM_TARGET_MB;
+  return Math.max(MIN_RAM_TARGET_MB, Math.min(MAX_RAM_TARGET_MB, Math.round(mb)));
+}
+
+function loadInitialGeneralAppSettings(): GeneralAppSettings {
+  const base = loadGeneralAppSettings();
+  try {
+    const savedRaw = localStorage.getItem(RAM_TARGET_STORAGE_KEY);
+    if (savedRaw !== null) {
+      const parsed = Number(savedRaw);
+      if (Number.isFinite(parsed) && parsed >= MIN_RAM_TARGET_MB) {
+        return { ...base, pageCacheBudgetMb: clampRamTargetMb(parsed) };
+      }
+    }
+  } catch {
+    // ignore storage read errors
+  }
+  if (base.pageCacheBudgetMb !== 512) {
+    return { ...base, pageCacheBudgetMb: clampRamTargetMb(base.pageCacheBudgetMb) };
+  }
+  return { ...base, pageCacheBudgetMb: DEFAULT_RAM_TARGET_MB };
+}
+
+interface PdfPageErrorBoundaryProps {
+  resetKey: string;
+  pageNumber: number;
+  widthPx: number;
+  heightPx: number;
+  children: React.ReactNode;
+}
+
+interface PdfPageErrorBoundaryState {
+  hasError: boolean;
+  retryNonce: number;
+  lastResetKey: string;
+}
+
+class PdfPageErrorBoundary extends React.Component<
+  PdfPageErrorBoundaryProps,
+  PdfPageErrorBoundaryState
+> {
+  constructor(props: PdfPageErrorBoundaryProps) {
+    super(props);
+    this.state = {
+      hasError: false,
+      retryNonce: 0,
+      lastResetKey: props.resetKey,
+    };
+  }
+
+  static getDerivedStateFromError(): Partial<PdfPageErrorBoundaryState> {
+    return { hasError: true };
+  }
+
+  static getDerivedStateFromProps(
+    nextProps: PdfPageErrorBoundaryProps,
+    prevState: PdfPageErrorBoundaryState
+  ): Partial<PdfPageErrorBoundaryState> | null {
+    if (nextProps.resetKey !== prevState.lastResetKey) {
+      return {
+        hasError: false,
+        lastResetKey: nextProps.resetKey,
+      };
+    }
+    return null;
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    console.error(`Page ${this.props.pageNumber} render boundary caught error:`, error, info);
+  }
+
+  private handleRetry = (): void => {
+    this.setState((prev) => ({
+      hasError: false,
+      retryNonce: prev.retryNonce + 1,
+    }));
+  };
+
+  render(): React.ReactNode {
+    if (this.state.hasError) {
+      return (
+        <div
+          style={{ width: this.props.widthPx, height: this.props.heightPx }}
+          className="bg-white border border-slate-200 shadow-sm flex flex-col items-center justify-center gap-2.5 p-4 text-center select-none"
+        >
+          <p className="text-sm font-medium text-slate-700">
+            Page {this.props.pageNumber} failed to render
+          </p>
+          <button
+            type="button"
+            onClick={this.handleRetry}
+            className="px-3 py-1.5 text-xs font-medium rounded bg-blue-600 text-white hover:bg-blue-700 transition-colors cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
+    return (
+      <React.Fragment key={this.state.retryNonce}>
+        {this.props.children}
+      </React.Fragment>
+    );
+  }
+}
+
 interface VirtualizedPagePlaceholderProps {
   tabId: string;
   revision: number;
@@ -297,14 +522,22 @@ const VirtualizedPagePlaceholder = React.memo<VirtualizedPagePlaceholderProps>(
   ({ tabId, revision, pageNumber, widthPx, heightPx }) => {
     const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
+    // Revoke previous blob URL only after React commits a new src or unmounts the <img>
+    useEffect(() => {
+      if (!previewUrl) return;
+      return () => {
+        URL.revokeObjectURL(previewUrl);
+      };
+    }, [previewUrl]);
+
     useEffect(() => {
       let cancelled = false;
-      let activeUrl: string | null = null;
+      let applied = false;
 
       const applyBlob = (blob: Blob | null): boolean => {
-        if (cancelled || !blob) return false;
+        if (cancelled || applied || !blob || blob.size === 0) return false;
+        applied = true;
         const url = URL.createObjectURL(blob);
-        activeUrl = url;
         setPreviewUrl(url);
         return true;
       };
@@ -318,7 +551,7 @@ const VirtualizedPagePlaceholder = React.memo<VirtualizedPagePlaceholderProps>(
       }
 
       const unsubscribe = pageRenderCache.subscribeCacheProgress((prog) => {
-        if (cancelled || activeUrl || prog.tabId !== tabId) return;
+        if (cancelled || applied || prog.tabId !== tabId) return;
         const readyBlob = pageRenderCache.getCachedPreviewBlobSync(tabId, revision, pageNumber);
         if (readyBlob) {
           applyBlob(readyBlob);
@@ -328,10 +561,6 @@ const VirtualizedPagePlaceholder = React.memo<VirtualizedPagePlaceholderProps>(
       return () => {
         cancelled = true;
         unsubscribe();
-        if (activeUrl) {
-          URL.revokeObjectURL(activeUrl);
-          activeUrl = null;
-        }
       };
     }, [tabId, revision, pageNumber]);
 
@@ -345,7 +574,9 @@ const VirtualizedPagePlaceholder = React.memo<VirtualizedPagePlaceholderProps>(
           <img
             src={previewUrl}
             alt={`Page ${pageNumber}`}
+            decoding="async"
             draggable={false}
+            onError={() => setPreviewUrl(null)}
             className="w-full h-full block object-contain pointer-events-none select-none"
           />
         ) : (
@@ -355,6 +586,220 @@ const VirtualizedPagePlaceholder = React.memo<VirtualizedPagePlaceholderProps>(
     );
   }
 );
+
+const MAX_RAM_UNDO_ENTRIES = 50;
+const MAX_STRUCTURAL_UNDO_ENTRIES = 10;
+
+function collectStructuralBlobKeys(entries: UndoHistoryEntry[]): string[] {
+  const keys: string[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (isStructuralUndoPayload(entry) && entry.blobKey) {
+      keys.push(entry.blobKey);
+    }
+  }
+  return keys;
+}
+
+function trimUndoRedoStack(
+  stack: UndoHistoryEntry[],
+  evictFrom: 'oldest' | 'newest'
+): { nextStack: UndoHistoryEntry[]; evictedBlobKeys: string[] } {
+  let structuralCount = 0;
+  let ramCount = 0;
+  const keepIndices = new Set<number>();
+  const evictedBlobKeys: string[] = [];
+
+  if (evictFrom === 'oldest') {
+    for (let i = stack.length - 1; i >= 0; i--) {
+      const entry = stack[i];
+      if (isStructuralUndoPayload(entry)) {
+        if (structuralCount < MAX_STRUCTURAL_UNDO_ENTRIES) {
+          structuralCount += 1;
+          keepIndices.add(i);
+        } else if (entry.blobKey) {
+          evictedBlobKeys.push(entry.blobKey);
+        }
+      } else if (ramCount < MAX_RAM_UNDO_ENTRIES) {
+        ramCount += 1;
+        keepIndices.add(i);
+      }
+    }
+  } else {
+    for (let i = 0; i < stack.length; i++) {
+      const entry = stack[i];
+      if (isStructuralUndoPayload(entry)) {
+        if (structuralCount < MAX_STRUCTURAL_UNDO_ENTRIES) {
+          structuralCount += 1;
+          keepIndices.add(i);
+        } else if (entry.blobKey) {
+          evictedBlobKeys.push(entry.blobKey);
+        }
+      } else if (ramCount < MAX_RAM_UNDO_ENTRIES) {
+        ramCount += 1;
+        keepIndices.add(i);
+      }
+    }
+  }
+
+  const nextStack = stack.filter((_, idx) => keepIndices.has(idx));
+  return { nextStack, evictedBlobKeys };
+}
+
+function clonePageQueuesSnapshot(queues: PageQueue[]): PageQueue[] {
+  return queues.map((q) => ({
+    ...q,
+    pages: [...q.pages],
+  }));
+}
+
+function cloneImportedPageGroupsSnapshot(groups: ImportedPageGroup[]): ImportedPageGroup[] {
+  return groups.map((g) => ({
+    ...g,
+    pageNumbers: [...g.pageNumbers],
+    pageIds: [...g.pageIds],
+  }));
+}
+
+function findAffectedAnnotationPage(
+  before: PdfAnnotation[],
+  after: PdfAnnotation[]
+): number | null {
+  const beforeMap = new Map<string, PdfAnnotation>();
+  for (let i = 0; i < before.length; i++) {
+    beforeMap.set(before[i].id, before[i]);
+  }
+  const afterMap = new Map<string, PdfAnnotation>();
+  for (let i = 0; i < after.length; i++) {
+    afterMap.set(after[i].id, after[i]);
+  }
+  for (let i = 0; i < after.length; i++) {
+    const a = after[i];
+    const b = beforeMap.get(a.id);
+    if (!b || JSON.stringify(b) !== JSON.stringify(a)) {
+      return a.pageNumber;
+    }
+  }
+  for (let i = 0; i < before.length; i++) {
+    const b = before[i];
+    if (!afterMap.has(b.id)) {
+      return b.pageNumber;
+    }
+  }
+  return null;
+}
+
+interface BackgroundActivityPillHostProps {
+  activeTabId: string | null;
+  hasDocument: boolean;
+  sanitizeProgress: BackgroundSanitizeProgress | null;
+  structuralUndoStatus?: string | null;
+  isCachePaused?: boolean;
+  onToggleCachePaused?: () => void;
+  getMemoryBreakdown?: () => MemoryBreakdownSnapshot;
+  onResetGpuCrashCap?: () => void;
+  manualOpen?: boolean;
+  onDismissManual?: () => void;
+}
+
+const BackgroundActivityPillHost: React.FC<BackgroundActivityPillHostProps> = React.memo(
+  ({
+    activeTabId,
+    hasDocument,
+    sanitizeProgress,
+    structuralUndoStatus = null,
+    isCachePaused,
+    onToggleCachePaused,
+    getMemoryBreakdown,
+    onResetGpuCrashCap,
+    manualOpen = false,
+    onDismissManual,
+  }) => {
+    const tabKey = activeTabId || 'default';
+    const [cacheProgress, setCacheProgress] = useState<BackgroundPageCacheProgress | null>(() =>
+      hasDocument ? pageRenderCache.getProgress(tabKey) : null
+    );
+    const [snapProgress, setSnapProgress] = useState<BackgroundSnapIndexProgress | null>(() =>
+      hasDocument ? getSnapIndexProgress(tabKey) : null
+    );
+    const [memoryBreakdown, setMemoryBreakdown] = useState<MemoryBreakdownSnapshot | null>(() =>
+      hasDocument && getMemoryBreakdown ? getMemoryBreakdown() : null
+    );
+
+    useEffect(() => {
+      if (!hasDocument) {
+        setCacheProgress(null);
+        setSnapProgress(null);
+        setMemoryBreakdown(null);
+        return;
+      }
+      setCacheProgress(pageRenderCache.getProgress(tabKey));
+      setSnapProgress(getSnapIndexProgress(tabKey));
+      const refreshBreakdown = () => {
+        if (getMemoryBreakdown) {
+          setMemoryBreakdown(getMemoryBreakdown());
+        }
+      };
+      refreshBreakdown();
+
+      const unsubCache = pageRenderCache.subscribeCacheProgress((prog) => {
+        if (prog.tabId === tabKey) {
+          setCacheProgress(prog);
+          refreshBreakdown();
+        }
+      });
+      const unsubSnap = subscribeSnapIndexProgress((byDoc) => {
+        setSnapProgress(byDoc[tabKey] ?? getSnapIndexProgress(tabKey));
+        refreshBreakdown();
+      });
+      const pollId = window.setInterval(refreshBreakdown, 1200);
+      return () => {
+        unsubCache();
+        unsubSnap();
+        window.clearInterval(pollId);
+      };
+    }, [tabKey, hasDocument, getMemoryBreakdown]);
+
+    const handleResetGpuCap = useCallback(() => {
+      onResetGpuCrashCap?.();
+      if (getMemoryBreakdown) {
+        setMemoryBreakdown(getMemoryBreakdown());
+      }
+    }, [onResetGpuCrashCap, getMemoryBreakdown]);
+
+    return (
+      <div className="flex flex-col items-end gap-1.5">
+        {structuralUndoStatus && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-auto flex items-center gap-2 px-3 py-1.5 bg-white border border-blue-300 shadow-lg rounded-lg text-[11px] font-semibold text-slate-800 whitespace-nowrap select-none"
+          >
+            <span
+              aria-hidden="true"
+              className="w-2.5 h-2.5 rounded-full border-2 border-blue-600 border-t-transparent animate-spin shrink-0"
+            />
+            <span>{structuralUndoStatus}</span>
+          </div>
+        )}
+        <BackgroundActivityPill
+          sanitizeProgress={sanitizeProgress}
+          cacheProgress={cacheProgress}
+          snapProgress={snapProgress}
+          memoryBreakdown={memoryBreakdown}
+          onResetGpuCrashCap={onResetGpuCrashCap ? handleResetGpuCap : undefined}
+          hasDocument={hasDocument}
+          isCachePaused={isCachePaused}
+          onToggleCachePaused={onToggleCachePaused}
+          manualOpen={manualOpen}
+          onDismissManual={onDismissManual}
+        />
+      </div>
+    );
+  }
+);
+
+BackgroundActivityPillHost.displayName = 'BackgroundActivityPillHost';
 
 function toolKeyForAnnotation(annot: PdfAnnotation): ToolId {
   if (annot.type === 'signature') return 'signature';
@@ -548,6 +993,8 @@ export default function App() {
   const pdfDocRef = useRef<PDFDocumentProxy | null>(pdfDoc);
   pdfDocRef.current = pdfDoc;
   const [pdfDocRevision, setPdfDocRevision] = useState<number>(0);
+  const pdfDocRevisionRef = useRef<number>(pdfDocRevision);
+  pdfDocRevisionRef.current = pdfDocRevision;
   const pdfDocForBytesRef = useRef<Uint8Array | null>(null);
   const silentSanitizedBytesRef = useRef<Uint8Array | null>(null);
   const [bgSanitizeProgressByTab, setBgSanitizeProgressByTab] = useState<
@@ -562,6 +1009,8 @@ export default function App() {
   const fileNameRef = useRef<string>('');
   fileNameRef.current = fileName;
   const [numPages, setNumPages] = useState<number>(0);
+  const numPagesRef = useRef<number>(numPages);
+  numPagesRef.current = numPages;
   const [currentPage, setCurrentPage] = useState<number>(1);
   const currentPageRef = useRef<number>(currentPage);
   currentPageRef.current = currentPage;
@@ -569,10 +1018,54 @@ export default function App() {
     start: 1,
     end: 3,
   });
+  const virtualWindowRef = useRef<{ start: number; end: number }>(virtualWindow);
+  virtualWindowRef.current = virtualWindow;
+  const jumpExpandTimer1Ref = useRef<number | null>(null);
+  const jumpExpandTimer2Ref = useRef<number | null>(null);
+  const pendingJumpTargetRef = useRef<number | null>(null);
+  const jumpProgrammaticScrollTopRef = useRef<number | null>(null);
+  const [viewMode, setViewMode] = useState<DocumentViewMode>('default');
+  const viewModeRef = useRef<DocumentViewMode>(viewMode);
+  viewModeRef.current = viewMode;
+  const [viewModeUserOverridden, setViewModeUserOverridden] = useState<boolean>(false);
+  const [tabModeMenu, setTabModeMenu] = useState<{
+    tabId: string;
+    left: number;
+    top: number;
+  } | null>(null);
+  const tabModeMenuRef = useRef<HTMLDivElement | null>(null);
   const [pageDimensions, setPageDimensions] = useState<Record<number, PageDimension>>({});
   const pageDimensionsRef = useRef<Record<number, PageDimension>>(pageDimensions);
   pageDimensionsRef.current = pageDimensions;
   const [importedPageGroups, setImportedPageGroups] = useState<ImportedPageGroup[]>([]);
+  const importedPageGroupsRef = useRef<ImportedPageGroup[]>(importedPageGroups);
+  importedPageGroupsRef.current = importedPageGroups;
+  const [pageQueues, setPageQueues] = useState<PageQueue[]>([]);
+  const pageQueuesRef = useRef<PageQueue[]>(pageQueues);
+  pageQueuesRef.current = pageQueues;
+  const [activePageQueueId, setActivePageQueueId] = useState<string | null>(null);
+  const activePageQueueIdRef = useRef<string | null>(activePageQueueId);
+  activePageQueueIdRef.current = activePageQueueId;
+  const [printHistory, setPrintHistory] = useState<PrintHistoryEntry[]>([]);
+  const printHistoryRef = useRef<PrintHistoryEntry[]>(printHistory);
+  printHistoryRef.current = printHistory;
+  const [pageQueueModeByTab, setPageQueueModeByTab] = useState<Record<string, boolean>>({});
+  const [pageQueueHotkeys, setPageQueueHotkeys] = useState<string[]>(() => loadPageQueueHotkeys());
+  const [autoAddOnScroll, setAutoAddOnScroll] = useState<boolean>(false);
+  const [autoAddAnchorPage, setAutoAddAnchorPage] = useState<number | null>(null);
+  const [lastAutoAddSkippedPage, setLastAutoAddSkippedPage] = useState<number | null>(null);
+  const [lastQueuedPage, setLastQueuedPage] = useState<number | null>(null);
+  const autoAddSessionRef = useRef<{
+    basePages: number[];
+    anchorPage: number;
+    excludedPages: Set<number>;
+  } | null>(null);
+  const resetAutoAddSession = useCallback(() => {
+    setAutoAddOnScroll(false);
+    autoAddSessionRef.current = null;
+    setAutoAddAnchorPage(null);
+    setLastAutoAddSkippedPage(null);
+  }, []);
   const [isBusy, setIsBusy] = useState<boolean>(false);
 
   // Ribbon & tool state (per-tool independent settings memory + double-click sticky lock + persistence)
@@ -585,17 +1078,79 @@ export default function App() {
   const [toolStyles, setToolStyles] = useState<ToolStyleMap>(() =>
     loadToolStyles(INITIAL_TOOL_STYLES)
   );
+  const defaultDistanceStyleRef = useRef<AnnotationStyle>(
+    toolStyles.distance || INITIAL_TOOL_STYLES.distance || DEFAULT_STYLE
+  );
   const [distanceScale, setDistanceScale] = useState<DistanceScale>(() =>
     loadDistanceScale(DEFAULT_DISTANCE_SCALE)
   );
   const [measureSettings, setMeasureSettings] = useState<MeasureSettings>(() =>
     loadMeasureSettings(DEFAULT_MEASURE_SETTINGS)
   );
+
+  // Mode-isolated Measure persistence helpers (Blueprint Mode vs Default Mode never overwrite each other)
+  const persistToolStylesForMode = useCallback(
+    (styles: ToolStyleMap, mode: DocumentViewMode = viewModeRef.current) => {
+      if (mode === 'blueprint') {
+        if (styles.distance) {
+          saveBlueprintDistanceToolStyle(styles.distance);
+        }
+        saveToolStyles({
+          ...styles,
+          distance: defaultDistanceStyleRef.current,
+        });
+      } else {
+        if (styles.distance) {
+          defaultDistanceStyleRef.current = styles.distance;
+        }
+        saveToolStyles(styles);
+      }
+    },
+    []
+  );
+
+  const persistDistanceScaleForMode = useCallback(
+    (nextScale: DistanceScale, mode: DocumentViewMode = viewModeRef.current) => {
+      if (mode === 'blueprint') {
+        saveBlueprintDistanceScale(nextScale);
+      } else {
+        saveDistanceScale(nextScale);
+      }
+    },
+    []
+  );
+
+  const persistMeasureSettingsForMode = useCallback(
+    (nextSettings: MeasureSettings, mode: DocumentViewMode = viewModeRef.current) => {
+      if (mode === 'blueprint') {
+        saveBlueprintMeasureSettings(nextSettings);
+      } else {
+        saveMeasureSettings(nextSettings);
+      }
+    },
+    []
+  );
+
+  const loadMeasureBundleForMode = useCallback((mode: DocumentViewMode) => {
+    if (mode === 'blueprint') {
+      return {
+        distanceScale: loadBlueprintDistanceScale(DEFAULT_BLUEPRINT_DISTANCE_SCALE),
+        measureSettings: loadBlueprintMeasureSettings(DEFAULT_MEASURE_SETTINGS),
+        distanceStyle: loadBlueprintDistanceToolStyle(defaultDistanceStyleRef.current),
+      };
+    }
+    return {
+      distanceScale: loadDistanceScale(DEFAULT_DISTANCE_SCALE),
+      measureSettings: loadMeasureSettings(DEFAULT_MEASURE_SETTINGS),
+      distanceStyle: { ...defaultDistanceStyleRef.current },
+    };
+  }, []);
   const [fitMode, setFitMode] = useState<FitMode>('fit-width');
   const [zoomMode, setZoomMode] = useState<ZoomMode>('fit-width');
   const [scale, setScale] = useState<number>(1.15);
   const [renderScale, setRenderScale] = useState<number>(1.15);
   const [neighborRenderScale, setNeighborRenderScale] = useState<number>(1.15);
+  const isWheelZoomRef = useRef<boolean>(false);
   const neighborPromoteTimerRef = useRef<number | null>(null);
   const neighborFallbackTimerRef = useRef<number | null>(null);
   const scrollRafRef = useRef<number | null>(null);
@@ -612,6 +1167,25 @@ export default function App() {
   const [snapOffsetSettings, setSnapOffsetSettings] = useState<SnapOffsetSettings>(() =>
     loadSnapOffsetSettings()
   );
+  const [showUnsnappedCrosshairs, setShowUnsnappedCrosshairs] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('hezpdf_show_unsnapped_crosshairs');
+      return saved === null ? true : saved !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const handleToggleUnsnappedCrosshairs = useCallback(() => {
+    setShowUnsnappedCrosshairs((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('hezpdf_show_unsnapped_crosshairs', String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
   const [ctrlPressed, setCtrlPressed] = useState<boolean>(false);
   const [shiftPressed, setShiftPressed] = useState<boolean>(false);
   const [contextMenu, setContextMenu] = useState<{
@@ -704,7 +1278,7 @@ export default function App() {
     loadQuickTagSettings()
   );
   const [generalSettings, setGeneralSettings] = useState<GeneralAppSettings>(() =>
-    loadGeneralAppSettings()
+    loadInitialGeneralAppSettings()
   );
   const [pagesPanelAnchor, setPagesPanelAnchor] = useState<{ x: number; y: number }>({
     x: 320,
@@ -723,23 +1297,95 @@ export default function App() {
   }, [quickTagSettings]);
 
   const handleUpdateGeneralSettings = useCallback((next: GeneralAppSettings) => {
-    setGeneralSettings(next);
-    saveGeneralAppSettings(next);
+    const normalized: GeneralAppSettings = {
+      ...next,
+      pageCacheBudgetMb: clampRamTargetMb(next.pageCacheBudgetMb),
+    };
+    setGeneralSettings(normalized);
+    saveGeneralAppSettings(normalized);
+    try {
+      localStorage.setItem(RAM_TARGET_STORAGE_KEY, String(normalized.pageCacheBudgetMb));
+    } catch {
+      // ignore storage write errors
+    }
   }, []);
 
   useEffect(() => {
-    pageRenderCache.setBudgetMb(generalSettings.pageCacheBudgetMb);
+    pageRenderCache.registerExternalRamHooks({
+      getStats: () => {
+        const snapStats = getSnapCacheMemoryStats();
+        return {
+          textHubBytes: getPageDataHubMemoryBytes(),
+          snapBytes: snapStats.bytes,
+          snapCachedPages: snapStats.cachedPages,
+          snapSpilledPages: snapStats.spilledPages,
+        };
+      },
+      evictInactive: (activeTabIdForEvict) => {
+        evictInactivePageDataHubTabs(activeTabIdForEvict);
+        evictSnapTargetsForBudget(activeTabIdForEvict);
+      },
+    });
+  }, []);
+
+  useEffect(() => {
+    const mb = clampRamTargetMb(generalSettings.pageCacheBudgetMb);
+    pageRenderCache.setBudgetMb(mb);
+    setSnapTargetRamPageCap(mb <= 512 ? 6 : mb <= 1024 ? 12 : 24);
   }, [generalSettings.pageCacheBudgetMb]);
 
-  // Keep docked Pages panel aligned with the Pages ribbon trigger across window resizes
+  useEffect(() => {
+    const tabBytesMap: Record<string, number> = {};
+    for (let i = 0; i < docTabs.length; i++) {
+      const tab = docTabs[i];
+      const isActive = tab.id === activeDocTabId;
+      const working = isActive ? pdfBytes ?? tab.pdfBytes : tab.pdfBytes;
+      const raw = isActive
+        ? originalRawPdfBytes ?? tab.originalRawPdfBytes
+        : tab.originalRawPdfBytes;
+      let bytes = working ? working.byteLength : 0;
+      if (raw && raw !== working) {
+        bytes += raw.byteLength;
+      }
+      if (bytes > 0) {
+        tabBytesMap[tab.id] = bytes;
+      }
+    }
+    if (activeDocTabId && !(activeDocTabId in tabBytesMap)) {
+      let bytes = pdfBytes ? pdfBytes.byteLength : 0;
+      if (originalRawPdfBytes && originalRawPdfBytes !== pdfBytes) {
+        bytes += originalRawPdfBytes.byteLength;
+      }
+      if (bytes > 0) {
+        tabBytesMap[activeDocTabId] = bytes;
+      }
+    }
+    pageRenderCache.reportTabDocumentBytes(tabBytesMap, activeDocTabId);
+  }, [docTabs, activeDocTabId, pdfBytes, originalRawPdfBytes]);
+
+  const getLiveMemoryBreakdown = useCallback((): MemoryBreakdownSnapshot => {
+    const snapStats = getSnapCacheMemoryStats();
+    return pageRenderCache.getMemoryBreakdown({
+      textHubBytes: getPageDataHubMemoryBytes(),
+      snapBytes: snapStats.bytes,
+      snapCachedPages: snapStats.cachedPages,
+      snapSpilledPages: snapStats.spilledPages,
+    });
+  }, []);
+
+  const handleResetGpuCrashCap = useCallback(() => {
+    pageRenderCache.resetGpuCrashCap();
+  }, []);
+
+  // Keep docked Pages panel aligned with the Pages ribbon trigger across window & panel resizes
   useEffect(() => {
     if (!pagesPanelOpen || pagesPanelState.isDetached) return;
     const syncToTrigger = () => {
+      const panelWidth = pagesPanelState.width ?? 312;
       const btn = document.querySelector<HTMLElement>('[data-pages-panel-trigger="true"]');
       if (btn) {
         const rect = btn.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
-          const panelWidth = 312;
           const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
           const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
           setPagesPanelAnchor({ x: left, y: top });
@@ -747,40 +1393,52 @@ export default function App() {
         }
       }
       setPagesPanelAnchor((prev) => ({
-        x: Math.max(8, Math.min(Math.max(8, window.innerWidth - 320), prev.x)),
+        x: Math.max(8, Math.min(Math.max(8, window.innerWidth - panelWidth - 8), prev.x)),
         y: Math.max(8, Math.min(Math.max(8, window.innerHeight - 64), prev.y)),
       }));
     };
+    syncToTrigger();
     window.addEventListener('resize', syncToTrigger);
     return () => window.removeEventListener('resize', syncToTrigger);
-  }, [pagesPanelOpen, pagesPanelState.isDetached]);
+  }, [pagesPanelOpen, pagesPanelState.isDetached, pagesPanelState.width]);
 
   const handleTogglePagesPanel = useCallback(
     (anchorRect: { left: number; top: number }) => {
       if (!pdfBytes || numPages === 0) return;
-      setPagesPanelAnchor({ x: anchorRect.left, y: anchorRect.top });
+      const panelWidth = pagesPanelState.width ?? 312;
+      const clampedLeft = Math.max(
+        8,
+        Math.min(anchorRect.left, window.innerWidth - panelWidth - 8)
+      );
+      setPagesPanelAnchor({ x: clampedLeft, y: anchorRect.top });
       setPagesPanelOpen((prev) => !prev);
     },
-    [pdfBytes, numPages]
+    [pdfBytes, numPages, pagesPanelState.width]
   );
 
   const handleDockPagesPanel = useCallback(() => {
+    const panelWidth = pagesPanelState.width ?? 312;
     const btn = document.querySelector<HTMLElement>('[data-pages-panel-trigger="true"]');
     if (btn) {
       const rect = btn.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
-        const panelWidth = 312;
         const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
         const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
         setPagesPanelAnchor({ x: left, y: top });
       }
     }
     setPagesPanelState((prev) => ({ ...prev, isDetached: false }));
-  }, []);
+  }, [pagesPanelState.width]);
 
   // Modals (no side panels)
   const [rotateModalOpen, setRotateModalOpen] = useState<boolean>(false);
   const [pageModalMode, setPageModalMode] = useState<'insert' | 'delete' | 'extract' | null>(null);
+  const [exportIndividualModalState, setExportIndividualModalState] = useState<{
+    open: boolean;
+    initialCustomRange?: string;
+  }>({ open: false });
+  const [exportSheetMetaVersion, setExportSheetMetaVersion] = useState<number>(0);
+  const universalIndexCompletedKeyRef = useRef<string | null>(null);
   const [signatureStampsModalScope, setSignatureStampsModalScope] = useState<
     'signature' | 'stamp' | null
   >(null);
@@ -789,8 +1447,15 @@ export default function App() {
   const [clipboardModalOpen, setClipboardModalOpen] = useState<boolean>(false);
   const [snapSettingsOpen, setSnapSettingsOpen] = useState<boolean>(false);
   const [snapModalTab, setSnapModalTab] = useState<
-    'proximity' | 'groups' | 'inspector' | 'ocr' | 'general'
+    'proximity' | 'groups' | 'inspector' | 'ocr' | 'performance' | 'general'
   >('proximity');
+  const [activityMonitorManualOpen, setActivityMonitorManualOpen] = useState<boolean>(false);
+  const handleToggleActivityMonitor = useCallback(() => {
+    setActivityMonitorManualOpen((prev) => !prev);
+  }, []);
+  const handleDismissActivityMonitor = useCallback(() => {
+    setActivityMonitorManualOpen(false);
+  }, []);
   const [adjustSnapModalState, setAdjustSnapModalState] = useState<{
     open: boolean;
     initialTool: 'typewriter' | 'signature';
@@ -813,11 +1478,21 @@ export default function App() {
   const [exportDiagnostic, setExportDiagnostic] = useState<ExportDiagnosticReport | null>(null);
   const [exportSanitizationNotice, setExportSanitizationNotice] =
     useState<ExportSanitizationSummary | null>(null);
-  const [printSanitizationPrompt, setPrintSanitizationPrompt] = useState<{
-    summary: ExportSanitizationSummary;
-    fastPdfBytes: Uint8Array;
-  } | null>(null);
+  const [printModalOpen, setPrintModalOpen] = useState<boolean>(false);
+  const [printProgress, setPrintProgress] = useState<{ current: number; total: number } | null>(
+    null
+  );
   const [isRenderingExactPrint, setIsRenderingExactPrint] = useState<boolean>(false);
+  const printAbortControllerRef = useRef<AbortController | null>(null);
+  const printSettingsByTabRef = useRef<Record<string, PrintSettings>>({});
+  const [activePrintSettings, setActivePrintSettings] = useState<PrintSettings>(() =>
+    getDefaultPrintSettingsForMode('default')
+  );
+  useEffect(() => {
+    return () => {
+      printAbortControllerRef.current?.abort();
+    };
+  }, []);
   const [passwordPromptState, setPasswordPromptState] = useState<{
     fileName: string;
     isRetry: boolean;
@@ -839,14 +1514,27 @@ export default function App() {
 
   // Annotations & multi-selection + rich text inline selection
   const [annotations, setAnnotationsState] = useState<PdfAnnotation[]>([]);
-  const [undoStack, setUndoStackState] = useState<PdfAnnotation[][]>([]);
-  const [redoStack, setRedoStackState] = useState<PdfAnnotation[][]>([]);
+  const [undoStack, setUndoStackState] = useState<UndoHistoryEntry[]>([]);
+  const [redoStack, setRedoStackState] = useState<UndoHistoryEntry[]>([]);
+  const [structuralUndoStatus, setStructuralUndoStatus] = useState<string | null>(null);
   const [selectedAnnotationIds, setSelectedAnnotationIdsState] = useState<string[]>([]);
   const [richTextSelection, setRichTextSelection] = useState<RichTextSelectionRange | null>(null);
 
   const annotationsRef = useRef<PdfAnnotation[]>(annotations);
-  const undoStackRef = useRef<PdfAnnotation[][]>(undoStack);
-  const redoStackRef = useRef<PdfAnnotation[][]>(redoStack);
+  const undoStackRef = useRef<UndoHistoryEntry[]>(undoStack);
+  const redoStackRef = useRef<UndoHistoryEntry[]>(redoStack);
+  const isApplyingStructuralUndoRef = useRef<boolean>(false);
+  const pendingUndoRedoQueueRef = useRef<Array<{ dir: 'undo' | 'redo'; steps: number }>>([]);
+  const jumpToPageRef = useRef<
+    (
+      pageNum: number,
+      options?: {
+        skipHistory?: boolean;
+        historyLabel?: string;
+        totalPagesOverride?: number;
+      }
+    ) => void
+  >(() => {});
   const selectedAnnotationIdsRef = useRef<string[]>(selectedAnnotationIds);
 
   const setAnnotations = useCallback(
@@ -859,7 +1547,7 @@ export default function App() {
   );
 
   const setUndoStack = useCallback(
-    (updater: PdfAnnotation[][] | ((prev: PdfAnnotation[][]) => PdfAnnotation[][])) => {
+    (updater: UndoHistoryEntry[] | ((prev: UndoHistoryEntry[]) => UndoHistoryEntry[])) => {
       const next = typeof updater === 'function' ? updater(undoStackRef.current) : updater;
       undoStackRef.current = next;
       setUndoStackState(next);
@@ -868,7 +1556,7 @@ export default function App() {
   );
 
   const setRedoStack = useCallback(
-    (updater: PdfAnnotation[][] | ((prev: PdfAnnotation[][]) => PdfAnnotation[][])) => {
+    (updater: UndoHistoryEntry[] | ((prev: UndoHistoryEntry[]) => UndoHistoryEntry[])) => {
       const next = typeof updater === 'function' ? updater(redoStackRef.current) : updater;
       redoStackRef.current = next;
       setRedoStackState(next);
@@ -890,14 +1578,21 @@ export default function App() {
     const current = annotationsRef.current;
     const prevUndo = undoStackRef.current;
     const last = prevUndo[prevUndo.length - 1];
-    if (last && JSON.stringify(last) === JSON.stringify(current)) {
+    if (last && !isStructuralUndoPayload(last) && JSON.stringify(last) === JSON.stringify(current)) {
       return;
     }
+    const discardedRedoKeys = collectStructuralBlobKeys(redoStackRef.current);
+    if (discardedRedoKeys.length > 0) {
+      void deleteUndoBlobs(discardedRedoKeys);
+    }
     const snapshot = current.map(cloneAnnotationDeep);
-    const nextUndo = [...prevUndo.slice(-49), snapshot];
-    undoStackRef.current = nextUndo;
+    const { nextStack, evictedBlobKeys } = trimUndoRedoStack([...prevUndo, snapshot], 'oldest');
+    if (evictedBlobKeys.length > 0) {
+      void deleteUndoBlobs(evictedBlobKeys);
+    }
+    undoStackRef.current = nextStack;
     redoStackRef.current = [];
-    setUndoStackState(nextUndo);
+    setUndoStackState(nextStack);
     setRedoStackState([]);
   }, []);
 
@@ -921,7 +1616,7 @@ export default function App() {
     setAnnotationsState(next);
     const prevUndo = undoStackRef.current;
     const last = prevUndo[prevUndo.length - 1];
-    if (last && JSON.stringify(last) === JSON.stringify(next)) {
+    if (last && !isStructuralUndoPayload(last) && JSON.stringify(last) === JSON.stringify(next)) {
       const popped = prevUndo.slice(0, -1);
       undoStackRef.current = popped;
       setUndoStackState(popped);
@@ -991,6 +1686,10 @@ export default function App() {
   const [activeMatchIdx, setActiveMatchIdx] = useState<number>(0);
   const [searchFocusNonce, setSearchFocusNonce] = useState<number>(0);
   const [searchHasUnocrdScannedPage, setSearchHasUnocrdScannedPage] = useState<boolean>(false);
+  const [userCachePaused, setUserCachePaused] = useState<boolean>(false);
+  const handleToggleCachePaused = useCallback(() => {
+    setUserCachePaused((p) => !p);
+  }, []);
   const [straightenInspectionByTab, setStraightenInspectionByTab] = useState<
     Record<string, StraightenInspectionState | null>
   >({});
@@ -1023,6 +1722,8 @@ export default function App() {
   >({});
   const [pageTransformRevision, setPageTransformRevision] = useState<number>(0);
   const [ocrBlocks, setOcrBlocks] = useState<OcrResultBlock[]>([]);
+  const ocrBlocksRef = useRef<OcrResultBlock[]>(ocrBlocks);
+  ocrBlocksRef.current = ocrBlocks;
   const [ocrPageMeta, setOcrPageMeta] = useState<Record<number, OcrPageState>>({});
   const [detectedLinesByPage, setDetectedLinesByPage] = useState<
     Record<number, VectorLineSnapTarget[]>
@@ -1084,6 +1785,9 @@ export default function App() {
     scrollLeft: number;
     scrollTop: number;
   } | null>(null);
+  const panPendingPosRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const panRafRef = useRef<number | null>(null);
+  const lastScrollActivityNotifyRef = useRef<number>(-Infinity);
 
   const typewriterFromSavedTextRef = useRef<boolean>(false);
   const savedTextPopulatedAnnotIdRef = useRef<string | null>(null);
@@ -1096,6 +1800,88 @@ export default function App() {
   const handleRestoreRichTextFocus = useCallback(() => {
     setRestoreRichTextFocusNonce((n) => n + 1);
   }, []);
+
+  // Hybrid RAM + Disk undo/redo helpers are defined right after showToast below so all refs/toast are initialized.
+
+  const tabScrollMapRef = useRef<Record<string, { left: number; top: number }>>({});
+  const pendingScrollRestoreRef = useRef<{
+    tabId: string;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
+  const isHydratingTabRef = useRef<boolean>(false);
+  const docTabsRef = useRef<PdfDocumentTab[]>(docTabs);
+  docTabsRef.current = docTabs;
+  const activeDocTabIdRef = useRef<string | null>(activeDocTabId);
+  activeDocTabIdRef.current = activeDocTabId;
+
+  // Per-tab View History (Previous View / Next View)
+  const MAX_VIEW_HISTORY_ENTRIES = 60;
+  const viewHistoryByTabRef = useRef<
+    Record<string, { entries: ViewHistoryEntry[]; index: number }>
+  >({});
+  const [viewHistory, setViewHistory] = useState<ViewHistoryEntry[]>([]);
+  const [viewHistoryIndex, setViewHistoryIndex] = useState<number>(-1);
+  const isRestoringViewRef = useRef<boolean>(false);
+  const viewHistoryRestoreNonceRef = useRef<number>(0);
+  const viewHistoryRestoreTimerRef = useRef<number | null>(null);
+  const viewHistoryScrollDebounceRef = useRef<number | null>(null);
+  const viewHistoryDiscreteTimerRef = useRef<number | null>(null);
+  const mouseNavHandledRef = useRef<{ button: number; ts: number } | null>(null);
+
+  const clearViewHistoryTimers = useCallback(() => {
+    if (viewHistoryScrollDebounceRef.current !== null) {
+      window.clearTimeout(viewHistoryScrollDebounceRef.current);
+      viewHistoryScrollDebounceRef.current = null;
+    }
+    if (viewHistoryDiscreteTimerRef.current !== null) {
+      window.clearTimeout(viewHistoryDiscreteTimerRef.current);
+      viewHistoryDiscreteTimerRef.current = null;
+    }
+    if (viewHistoryRestoreTimerRef.current !== null) {
+      window.clearTimeout(viewHistoryRestoreTimerRef.current);
+      viewHistoryRestoreTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearViewHistoryTimers(), [clearViewHistoryTimers]);
+
+  const syncActiveTabViewHistoryState = useCallback((tabId: string | null) => {
+    if (!tabId) {
+      setViewHistory([]);
+      setViewHistoryIndex(-1);
+      return;
+    }
+    const bucket = viewHistoryByTabRef.current[tabId];
+    if (bucket) {
+      setViewHistory(bucket.entries);
+      setViewHistoryIndex(bucket.index);
+    } else {
+      setViewHistory([]);
+      setViewHistoryIndex(-1);
+    }
+  }, []);
+
+  const setTabViewHistory = useCallback(
+    (tabId: string, entries: ViewHistoryEntry[], index: number) => {
+      viewHistoryByTabRef.current[tabId] = { entries, index };
+      if (activeDocTabIdRef.current === tabId) {
+        setViewHistory(entries);
+        setViewHistoryIndex(index);
+      }
+    },
+    []
+  );
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3200);
+    return () => clearTimeout(t);
+  }, [toast]);
 
   const applyRestoredAnnotationsState = useCallback((restored: PdfAnnotation[]) => {
     const cloned = restored.map(cloneAnnotationDeep);
@@ -1128,76 +1914,506 @@ export default function App() {
     }
   }, []);
 
-  const handleUndoSteps = useCallback(
-    (steps = 1) => {
-      const prevUndo = undoStackRef.current;
-      if (prevUndo.length === 0 || steps <= 0) return;
-      const count = Math.min(steps, prevUndo.length);
-      const targetState = prevUndo[prevUndo.length - count];
-      const nextUndo = prevUndo.slice(0, prevUndo.length - count);
-      const currentSnapshot = annotationsRef.current.map(cloneAnnotationDeep);
-      const skippedSnapshots = prevUndo
-        .slice(prevUndo.length - count + 1)
-        .map((snap) => snap.map(cloneAnnotationDeep));
-      const nextRedo = [...skippedSnapshots, currentSnapshot, ...redoStackRef.current].slice(0, 50);
+  const isPageVisibleInViewport = useCallback((pageNum: number): boolean => {
+    const vp = viewportRef.current;
+    const el = pageRefs.current[pageNum];
+    if (!vp || !el) return false;
+    const vpRect = vp.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    const overlapTop = Math.max(vpRect.top, elRect.top);
+    const overlapBottom = Math.min(vpRect.bottom, elRect.bottom);
+    const visibleHeight = overlapBottom - overlapTop;
+    const minThreshold = Math.min(40, Math.max(12, elRect.height * 0.15));
+    return visibleHeight >= minThreshold;
+  }, []);
 
-      undoStackRef.current = nextUndo;
-      redoStackRef.current = nextRedo;
-      setUndoStackState(nextUndo);
-      setRedoStackState(nextRedo);
+  const pushStructuralUndoPoint = useCallback(
+    async (params: {
+      tabId: string;
+      label: string;
+      preBytes: Uint8Array;
+      cacheOp: StructuralCacheOp;
+      preAnnotations: PdfAnnotation[];
+      prePageQueues: PageQueue[];
+      preActiveQueueId: string | null;
+      focusPage: number;
+      prePageDimensions?: Record<number, PageDimension>;
+      preImportedPageGroups?: ImportedPageGroup[];
+      preOcrBlocks?: OcrResultBlock[];
+      preOcrPageMeta?: Record<number, OcrPageState>;
+      preDetectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+    }): Promise<StructuralUndoPayload | null> => {
+      const {
+        tabId,
+        label,
+        preBytes,
+        cacheOp,
+        preAnnotations,
+        prePageQueues,
+        preActiveQueueId,
+        focusPage,
+        prePageDimensions,
+        preImportedPageGroups,
+        preOcrBlocks,
+        preOcrPageMeta,
+        preDetectedLinesByPage,
+      } = params;
+      if (!tabId || !preBytes || preBytes.byteLength === 0) return null;
 
-      applyRestoredAnnotationsState(targetState);
+      const blobKey = makeUndoBlobKey(tabId);
+      let persistFailed = false;
+      await putUndoBlob(blobKey, preBytes, () => {
+        persistFailed = true;
+      });
+      if (persistFailed) {
+        showToast('Could not save undo snapshot (storage quota exceeded).');
+        return null;
+      }
+
+      const payload: StructuralUndoPayload = {
+        kind: 'structural',
+        label,
+        blobKey,
+        cacheOp,
+        annotations: preAnnotations.map(cloneAnnotationDeep),
+        pageQueues: clonePageQueuesSnapshot(prePageQueues),
+        activePageQueueId: preActiveQueueId,
+        focusPage: Math.max(1, Math.round(focusPage || 1)),
+        pageDimensions: prePageDimensions ? { ...prePageDimensions } : undefined,
+        importedPageGroups: preImportedPageGroups
+          ? cloneImportedPageGroupsSnapshot(preImportedPageGroups)
+          : undefined,
+        ocrBlocks: preOcrBlocks ? [...preOcrBlocks] : undefined,
+        ocrPageMeta: preOcrPageMeta ? { ...preOcrPageMeta } : undefined,
+        detectedLinesByPage: preDetectedLinesByPage ? { ...preDetectedLinesByPage } : undefined,
+      };
+
+      if (activeDocTabIdRef.current === tabId) {
+        const discardedRedoKeys = collectStructuralBlobKeys(redoStackRef.current);
+        if (discardedRedoKeys.length > 0) {
+          void deleteUndoBlobs(discardedRedoKeys);
+        }
+        const { nextStack, evictedBlobKeys } = trimUndoRedoStack(
+          [...undoStackRef.current, payload],
+          'oldest'
+        );
+        if (evictedBlobKeys.length > 0) {
+          void deleteUndoBlobs(evictedBlobKeys);
+        }
+        undoStackRef.current = nextStack;
+        redoStackRef.current = [];
+        setUndoStackState(nextStack);
+        setRedoStackState([]);
+      } else {
+        setDocTabs((prevTabs) =>
+          prevTabs.map((t) => {
+            if (t.id !== tabId) return t;
+            const discardedRedoKeys = collectStructuralBlobKeys(t.redoStack || []);
+            if (discardedRedoKeys.length > 0) {
+              void deleteUndoBlobs(discardedRedoKeys);
+            }
+            const { nextStack, evictedBlobKeys } = trimUndoRedoStack(
+              [...(t.undoStack || []), payload],
+              'oldest'
+            );
+            if (evictedBlobKeys.length > 0) {
+              void deleteUndoBlobs(evictedBlobKeys);
+            }
+            return {
+              ...t,
+              undoStack: nextStack,
+              redoStack: [],
+            };
+          })
+        );
+      }
+
+      return payload;
     },
-    [applyRestoredAnnotationsState]
+    [showToast]
+  );
+
+  const rollbackStructuralUndoPoint = useCallback((tabId: string | null, blobKey: string | null) => {
+    if (!tabId || !blobKey) return;
+    if (activeDocTabIdRef.current === tabId) {
+      const filtered = undoStackRef.current.filter(
+        (entry) => !(isStructuralUndoPayload(entry) && entry.blobKey === blobKey)
+      );
+      undoStackRef.current = filtered;
+      setUndoStackState(filtered);
+    } else {
+      setDocTabs((prevTabs) =>
+        prevTabs.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                undoStack: (t.undoStack || []).filter(
+                  (entry) => !(isStructuralUndoPayload(entry) && entry.blobKey === blobKey)
+                ),
+              }
+            : t
+        )
+      );
+    }
+    void deleteUndoBlob(blobKey);
+  }, []);
+
+  const applySingleRamStep = useCallback(
+    (direction: 'undo' | 'redo'): boolean => {
+      if (direction === 'undo') {
+        const prevUndo = undoStackRef.current;
+        if (prevUndo.length === 0) return false;
+        const entry = prevUndo[prevUndo.length - 1];
+        if (isStructuralUndoPayload(entry)) return false;
+
+        const prevAnnots = annotationsRef.current;
+        const currentSnapshot = prevAnnots.map(cloneAnnotationDeep);
+        const nextUndo = prevUndo.slice(0, -1);
+        const { nextStack: nextRedo, evictedBlobKeys } = trimUndoRedoStack(
+          [currentSnapshot, ...redoStackRef.current],
+          'newest'
+        );
+        if (evictedBlobKeys.length > 0) {
+          void deleteUndoBlobs(evictedBlobKeys);
+        }
+
+        undoStackRef.current = nextUndo;
+        redoStackRef.current = nextRedo;
+        setUndoStackState(nextUndo);
+        setRedoStackState(nextRedo);
+
+        applyRestoredAnnotationsState(entry);
+        const affectedPage = findAffectedAnnotationPage(prevAnnots, entry);
+        if (affectedPage !== null && !isPageVisibleInViewport(affectedPage)) {
+          jumpToPageRef.current(affectedPage, { skipHistory: true });
+        }
+        return true;
+      } else {
+        const prevRedo = redoStackRef.current;
+        if (prevRedo.length === 0) return false;
+        const entry = prevRedo[0];
+        if (isStructuralUndoPayload(entry)) return false;
+
+        const prevAnnots = annotationsRef.current;
+        const currentSnapshot = prevAnnots.map(cloneAnnotationDeep);
+        const nextRedo = prevRedo.slice(1);
+        const { nextStack: nextUndo, evictedBlobKeys } = trimUndoRedoStack(
+          [...undoStackRef.current, currentSnapshot],
+          'oldest'
+        );
+        if (evictedBlobKeys.length > 0) {
+          void deleteUndoBlobs(evictedBlobKeys);
+        }
+
+        undoStackRef.current = nextUndo;
+        redoStackRef.current = nextRedo;
+        setUndoStackState(nextUndo);
+        setRedoStackState(nextRedo);
+
+        applyRestoredAnnotationsState(entry);
+        const affectedPage = findAffectedAnnotationPage(prevAnnots, entry);
+        if (affectedPage !== null && !isPageVisibleInViewport(affectedPage)) {
+          jumpToPageRef.current(affectedPage, { skipHistory: true });
+        }
+        return true;
+      }
+    },
+    [applyRestoredAnnotationsState, isPageVisibleInViewport]
+  );
+
+  const applySingleStructuralStep = useCallback(
+    async (direction: 'undo' | 'redo'): Promise<boolean> => {
+      const tabId = activeDocTabIdRef.current;
+      const currentBytes = pdfBytesRef.current;
+      if (!tabId || !currentBytes) return false;
+
+      const isUndo = direction === 'undo';
+      const sourceStack = isUndo ? undoStackRef.current : redoStackRef.current;
+      if (sourceStack.length === 0) return false;
+      const entry = isUndo ? sourceStack[sourceStack.length - 1] : sourceStack[0];
+      if (!isStructuralUndoPayload(entry)) return false;
+
+      setStructuralUndoStatus(isUndo ? `Undoing ${entry.label}...` : `Redoing ${entry.label}...`);
+
+      const targetBytes = await getUndoBlob(entry.blobKey);
+      if (!targetBytes || targetBytes.byteLength === 0) {
+        showToast(
+          `Could not ${isUndo ? 'undo' : 'redo'} "${entry.label}" — snapshot is no longer available.`
+        );
+        return false;
+      }
+      if (activeDocTabIdRef.current !== tabId) return false;
+
+      const oppositeBlobKey = makeUndoBlobKey(tabId);
+      let persistFailed = false;
+      await putUndoBlob(oppositeBlobKey, currentBytes, () => {
+        persistFailed = true;
+      });
+      if (persistFailed) {
+        showToast('Could not save undo snapshot (storage quota exceeded).');
+        return false;
+      }
+      if (activeDocTabIdRef.current !== tabId) {
+        void deleteUndoBlob(oppositeBlobKey);
+        return false;
+      }
+
+      let nextDoc: PDFDocumentProxy;
+      try {
+        nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, targetBytes);
+      } catch (err) {
+        console.error('Failed to reload PDF during structural undo/redo:', err);
+        void deleteUndoBlob(oppositeBlobKey);
+        showToast(`Could not ${isUndo ? 'undo' : 'redo'} "${entry.label}".`);
+        return false;
+      }
+
+      if (activeDocTabIdRef.current !== tabId) {
+        void deleteUndoBlob(oppositeBlobKey);
+        return false;
+      }
+
+      // Apply reversible L1/L2/L3 page render cache transform (zero rebuild for untouched pages)
+      await pageRenderCache.applyStructuralCacheTransform(
+        tabId,
+        entry.cacheOp,
+        isUndo ? 'reverse' : 'forward'
+      );
+      const nextRev = pageRenderCache.getTabRevision(tabId);
+      clearPageDataHubRevision(tabId, nextRev);
+      invalidateDocSnapTargets(tabId);
+      if (
+        entry.cacheOp.kind === 'delete' ||
+        entry.cacheOp.kind === 'insert' ||
+        entry.cacheOp.kind === 'reorder' ||
+        entry.cacheOp.kind === 'rotate' ||
+        viewModeRef.current === 'blueprint'
+      ) {
+        clearBlueprintSheetMetaCache(tabId);
+      }
+      getOcrGeometryEngine().clearDocCache(tabId);
+
+      const oppositePayload: StructuralUndoPayload = {
+        kind: 'structural',
+        label: entry.label,
+        blobKey: oppositeBlobKey,
+        cacheOp: entry.cacheOp,
+        annotations: annotationsRef.current.map(cloneAnnotationDeep),
+        pageQueues: clonePageQueuesSnapshot(pageQueuesRef.current),
+        activePageQueueId: activePageQueueIdRef.current,
+        focusPage: currentPageRef.current,
+        pageDimensions: { ...pageDimensionsRef.current },
+        importedPageGroups: cloneImportedPageGroupsSnapshot(importedPageGroupsRef.current),
+        ocrBlocks: [...ocrBlocksRef.current],
+        ocrPageMeta: { ...ocrPageMetaRef.current },
+        detectedLinesByPage: { ...detectedLinesByPageRef.current },
+      };
+
+      if (isUndo) {
+        const nextUndo = undoStackRef.current.slice(0, -1);
+        const { nextStack: nextRedo, evictedBlobKeys } = trimUndoRedoStack(
+          [oppositePayload, ...redoStackRef.current],
+          'newest'
+        );
+        if (evictedBlobKeys.length > 0) {
+          void deleteUndoBlobs(evictedBlobKeys);
+        }
+        undoStackRef.current = nextUndo;
+        redoStackRef.current = nextRedo;
+        setUndoStackState(nextUndo);
+        setRedoStackState(nextRedo);
+      } else {
+        const nextRedo = redoStackRef.current.slice(1);
+        const { nextStack: nextUndo, evictedBlobKeys } = trimUndoRedoStack(
+          [...undoStackRef.current, oppositePayload],
+          'oldest'
+        );
+        if (evictedBlobKeys.length > 0) {
+          void deleteUndoBlobs(evictedBlobKeys);
+        }
+        undoStackRef.current = nextUndo;
+        redoStackRef.current = nextRedo;
+        setUndoStackState(nextUndo);
+        setRedoStackState(nextRedo);
+      }
+
+      // Commit reloaded document and restored state atomically
+      const totalPages = nextDoc.numPages;
+      const clampedFocusPage = Math.max(
+        1,
+        Math.min(totalPages, entry.focusPage || currentPageRef.current || 1)
+      );
+      const needsJump =
+        currentPageRef.current > totalPages || !isPageVisibleInViewport(clampedFocusPage);
+
+      pdfDocForBytesRef.current = targetBytes;
+      pdfBytesRef.current = targetBytes;
+      numPagesRef.current = totalPages;
+      setPdfDoc(nextDoc);
+      setPdfDocRevision(nextRev);
+      setNumPages(totalPages);
+      setPdfBytes(targetBytes);
+
+      const shouldSyncOriginalRaw =
+        (entry.cacheOp.kind === 'delete' ||
+          entry.cacheOp.kind === 'insert' ||
+          entry.cacheOp.kind === 'reorder') &&
+        (!originalRawPdfBytesRef.current || originalRawPdfBytesRef.current === currentBytes);
+      const nextOrigBytes = shouldSyncOriginalRaw
+        ? targetBytes
+        : originalRawPdfBytesRef.current || targetBytes;
+      if (shouldSyncOriginalRaw) {
+        setOriginalRawPdfBytes(targetBytes);
+      }
+
+      applyRestoredAnnotationsState(entry.annotations);
+
+      const restoredQueues = sanitizePageQueues(entry.pageQueues || []);
+      setPageQueues(restoredQueues);
+      const validActiveQueue =
+        entry.activePageQueueId && restoredQueues.some((q) => q.id === entry.activePageQueueId)
+          ? entry.activePageQueueId
+          : restoredQueues[0]?.id ?? null;
+      setActivePageQueueId(validActiveQueue);
+
+      if (entry.pageDimensions) {
+        setPageDimensions({ ...entry.pageDimensions });
+      } else {
+        setPageDimensions({});
+      }
+      if (entry.importedPageGroups) {
+        setImportedPageGroups(
+          normalizeImportedPageGroups(
+            entry.importedPageGroups,
+            totalPages,
+            fileNameRef.current || 'Document.pdf'
+          )
+        );
+      } else {
+        setImportedPageGroups((prev) =>
+          normalizeImportedPageGroups(prev, totalPages, fileNameRef.current || 'Document.pdf')
+        );
+      }
+      if (entry.ocrBlocks) {
+        setOcrBlocks([...entry.ocrBlocks]);
+      }
+      if (entry.ocrPageMeta) {
+        setOcrPageMeta({ ...entry.ocrPageMeta });
+      }
+      if (entry.detectedLinesByPage) {
+        setDetectedLinesByPage({ ...entry.detectedLinesByPage });
+      }
+      setSearchMatches([]);
+      setStraightenInspectionByTab((prev) =>
+        prev[tabId] ? { ...prev, [tabId]: null } : prev
+      );
+
+      if (needsJump) {
+        setCurrentPage(clampedFocusPage);
+        setVirtualWindow({
+          start: Math.max(1, clampedFocusPage - 2),
+          end: Math.min(totalPages, clampedFocusPage + 2),
+        });
+        window.requestAnimationFrame(() => {
+          if (activeDocTabIdRef.current === tabId) {
+            jumpToPageRef.current(clampedFocusPage, {
+              skipHistory: true,
+              totalPagesOverride: totalPages,
+            });
+          }
+        });
+      } else {
+        setVirtualWindow((prev) => ({
+          start: Math.max(1, Math.min(prev.start, totalPages)),
+          end: Math.max(1, Math.min(prev.end, totalPages)),
+        }));
+      }
+
+      void savePersistedTabBinary(tabId, nextOrigBytes, targetBytes);
+      // Delete consumed disk snapshot once replaced so zero orphaned files accumulate
+      void deleteUndoBlob(entry.blobKey);
+      return true;
+    },
+    [applyRestoredAnnotationsState, isPageVisibleInViewport, showToast]
+  );
+
+  const runUndoRedoSteps = useCallback(
+    (direction: 'undo' | 'redo', steps = 1) => {
+      if (steps <= 0) return;
+
+      // Fast synchronous RAM path (<1ms) for single lightweight markup undo/redo
+      if (!isApplyingStructuralUndoRef.current && steps === 1) {
+        const stack = direction === 'undo' ? undoStackRef.current : redoStackRef.current;
+        if (stack.length === 0) return;
+        const top = direction === 'undo' ? stack[stack.length - 1] : stack[0];
+        if (!isStructuralUndoPayload(top)) {
+          applySingleRamStep(direction);
+          return;
+        }
+      }
+
+      // Queue rapid presses cleanly while an async structural reload is in flight
+      if (isApplyingStructuralUndoRef.current) {
+        if (pendingUndoRedoQueueRef.current.length < 10) {
+          pendingUndoRedoQueueRef.current.push({ dir: direction, steps });
+        }
+        return;
+      }
+
+      isApplyingStructuralUndoRef.current = true;
+      void (async () => {
+        try {
+          const queue: Array<{ dir: 'undo' | 'redo'; steps: number }> = [
+            { dir: direction, steps },
+          ];
+          while (queue.length > 0) {
+            const job = queue.shift()!;
+            for (let i = 0; i < job.steps; i++) {
+              const stack = job.dir === 'undo' ? undoStackRef.current : redoStackRef.current;
+              if (stack.length === 0) break;
+              const top = job.dir === 'undo' ? stack[stack.length - 1] : stack[0];
+              if (!isStructuralUndoPayload(top)) {
+                applySingleRamStep(job.dir);
+              } else {
+                const ok = await applySingleStructuralStep(job.dir);
+                if (!ok) break;
+              }
+            }
+            if (pendingUndoRedoQueueRef.current.length > 0) {
+              queue.push(...pendingUndoRedoQueueRef.current.splice(0));
+            }
+          }
+        } finally {
+          pendingUndoRedoQueueRef.current = [];
+          setStructuralUndoStatus(null);
+          isApplyingStructuralUndoRef.current = false;
+        }
+      })();
+    },
+    [applySingleRamStep, applySingleStructuralStep]
+  );
+
+  const handleUndoSteps = useCallback(
+    (steps = 1) => runUndoRedoSteps('undo', steps),
+    [runUndoRedoSteps]
   );
 
   const handleRedoSteps = useCallback(
-    (steps = 1) => {
-      const prevRedo = redoStackRef.current;
-      if (prevRedo.length === 0 || steps <= 0) return;
-      const count = Math.min(steps, prevRedo.length);
-      const targetState = prevRedo[count - 1];
-      const nextRedo = prevRedo.slice(count);
-      const currentSnapshot = annotationsRef.current.map(cloneAnnotationDeep);
-      const skippedSnapshots = prevRedo
-        .slice(0, count - 1)
-        .map((snap) => snap.map(cloneAnnotationDeep));
-      const nextUndo = [...undoStackRef.current, currentSnapshot, ...skippedSnapshots].slice(-50);
-
-      undoStackRef.current = nextUndo;
-      redoStackRef.current = nextRedo;
-      setUndoStackState(nextUndo);
-      setRedoStackState(nextRedo);
-
-      applyRestoredAnnotationsState(targetState);
-    },
-    [applyRestoredAnnotationsState]
+    (steps = 1) => runUndoRedoSteps('redo', steps),
+    [runUndoRedoSteps]
   );
 
   const handleUndo = useCallback(() => handleUndoSteps(1), [handleUndoSteps]);
   const handleRedo = useCallback(() => handleRedoSteps(1), [handleRedoSteps]);
 
-  const tabScrollMapRef = useRef<Record<string, { left: number; top: number }>>({});
-  const pendingScrollRestoreRef = useRef<{
-    tabId: string;
-    scrollLeft: number;
-    scrollTop: number;
-  } | null>(null);
-  const isHydratingTabRef = useRef<boolean>(false);
-  const docTabsRef = useRef<PdfDocumentTab[]>(docTabs);
-  docTabsRef.current = docTabs;
-  const activeDocTabIdRef = useRef<string | null>(activeDocTabId);
-  activeDocTabIdRef.current = activeDocTabId;
-
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-  }, []);
-
-  useEffect(() => {
-    if (!toast) return;
-    const t = setTimeout(() => setToast(null), 3200);
-    return () => clearTimeout(t);
-  }, [toast]);
+  const undoStackForControls = useMemo<PdfAnnotation[][]>(
+    () => undoStack.map((entry) => (isStructuralUndoPayload(entry) ? entry.annotations : entry)),
+    [undoStack]
+  );
+  const redoStackForControls = useMemo<PdfAnnotation[][]>(
+    () => redoStack.map((entry) => (isStructuralUndoPayload(entry) ? entry.annotations : entry)),
+    [redoStack]
+  );
 
   // Pin OFF (docked or floating): closes menu upon any outside click or Escape.
   // Docked + Pin ON & Floating + Pin ON: do not close on outside click or Escape.
@@ -1230,7 +2446,10 @@ export default function App() {
       if (!target) return;
       if (
         target.closest('[data-pages-floating-panel="true"]') ||
-        target.closest('[data-pages-panel-trigger="true"]')
+        target.closest('[data-pages-panel-trigger="true"]') ||
+        target.closest('[data-pages-panel-search-trigger="true"]') ||
+        target.closest('[data-page-queue-widget="true"]') ||
+        target.closest('[data-page-queue-trigger="true"]')
       ) {
         return;
       }
@@ -1248,18 +2467,8 @@ export default function App() {
   }, [pdfBytes, docTabs.length]);
 
   // Persist user preferences and snapping settings across reloads
-  useEffect(() => {
-    saveToolStyles(toolStyles);
-  }, [toolStyles]);
-
-  useEffect(() => {
-    saveDistanceScale(distanceScale);
-  }, [distanceScale]);
-
-  useEffect(() => {
-    saveMeasureSettings(measureSettings);
-  }, [measureSettings]);
-
+  // (toolStyles, distanceScale, and measureSettings are persisted mode-safely inside their edit handlers
+  // so tab switches and Blueprint/Default mode toggles never overwrite the other mode's saved defaults)
   useEffect(() => {
     saveNudgeStepPt(nudgeStepPt);
   }, [nudgeStepPt]);
@@ -1288,74 +2497,154 @@ export default function App() {
     saveToolActivePresets(toolActivePresets);
   }, [toolActivePresets]);
 
-  const hydrateTabToWorkspace = useCallback((tab: PdfDocumentTab) => {
-    isHydratingTabRef.current = true;
-    const savedScroll = tabScrollMapRef.current[tab.id] || {
-      left: tab.scrollLeft || 0,
-      top: tab.scrollTop || 0,
-    };
-    pendingScrollRestoreRef.current = {
-      tabId: tab.id,
-      scrollLeft: savedScroll.left,
-      scrollTop: savedScroll.top,
-    };
+  const clearJumpExpandTimers = useCallback(() => {
+    if (jumpExpandTimer1Ref.current !== null) {
+      window.clearTimeout(jumpExpandTimer1Ref.current);
+      jumpExpandTimer1Ref.current = null;
+    }
+    if (jumpExpandTimer2Ref.current !== null) {
+      window.clearTimeout(jumpExpandTimer2Ref.current);
+      jumpExpandTimer2Ref.current = null;
+    }
+    pendingJumpTargetRef.current = null;
+    jumpProgrammaticScrollTopRef.current = null;
+  }, []);
 
-    const cachedDoc = tab.pdfBytes
-      ? pageRenderCache.getCachedTabPdfDoc(tab.id, tab.pdfBytes)
-      : null;
-    if (cachedDoc) {
-      const targetPage = Math.max(1, Math.min(cachedDoc.numPages, tab.currentPage || 1));
-      pdfDocForBytesRef.current = tab.pdfBytes;
-      setPdfDoc(cachedDoc);
-      setPdfDocRevision(pageRenderCache.getTabRevision(tab.id));
-      setNumPages(cachedDoc.numPages);
-      setVirtualWindow({
-        start: Math.max(1, targetPage - 2),
-        end: Math.min(cachedDoc.numPages, targetPage + 2),
-      });
-    } else {
-      setPdfDoc(null);
-      setNumPages(0);
-      setVirtualWindow({ start: 1, end: 3 });
+  const runJumpExpandStep1 = useCallback((clamped: number, totalPages: number) => {
+    if (jumpExpandTimer1Ref.current !== null) {
+      window.clearTimeout(jumpExpandTimer1Ref.current);
+      jumpExpandTimer1Ref.current = null;
     }
-    setActiveDocTabId(tab.id);
-    setFileName(tab.fileName);
-    setOriginalRawPdfBytes(tab.originalRawPdfBytes);
-    setPdfBytes(tab.pdfBytes);
-    setAnnotations(tab.annotations || []);
-    setUndoStack(tab.undoStack || []);
-    setRedoStack(tab.redoStack || []);
-    setOcrBlocks(tab.ocrBlocks || []);
-    setOcrPageMeta(tab.ocrPageMeta || {});
-    setDetectedLinesByPage(tab.detectedLinesByPage || {});
-    setPageTriageByPage({});
-    setPageDimensions(tab.pageDimensions || {});
-    setImportedPageGroups(tab.importedPageGroups || []);
-    setCurrentPage(tab.currentPage || 1);
-    const nextTabScale = tab.scale || 1.15;
-    scaleRef.current = nextTabScale;
-    setScale(nextTabScale);
-    setRenderScale(nextTabScale);
-    setFitMode(tab.fitMode || 'fit-width');
-    setZoomMode(tab.zoomMode || 'fit-width');
-    setDistanceScale(tab.distanceScale || loadDistanceScale(DEFAULT_DISTANCE_SCALE));
-    setMeasureSettings(tab.measureSettings || loadMeasureSettings(DEFAULT_MEASURE_SETTINGS));
-    setSelectedAnnotationIds([]);
-    setRichTextSelection(null);
-    setSearchMatches([]);
-    setSearchHasUnocrdScannedPage(false);
-    setActiveDebugHighlight(null);
-    setContextMenu(null);
-    setPendingCursorPaste(null);
-    setPendingTypewriterText(null);
-    setSelectedSavedChunk(null);
-    if (!tab.pdfBytes && lockedToolRef.current === null) {
-      setActiveTab((prev) => (prev === 'format' || prev === 'align' ? 'home' : prev));
-    }
-    queueMicrotask(() => {
-      isHydratingTabRef.current = false;
+    if (pendingJumpTargetRef.current !== clamped) return;
+    pendingJumpTargetRef.current = null;
+    const safeTotal = Math.max(1, totalPages);
+    setVirtualWindow({
+      start: Math.max(1, clamped - 1),
+      end: Math.min(safeTotal, clamped + 1),
     });
-  }, [setAnnotations, setUndoStack, setRedoStack, setSelectedAnnotationIds]);
+    if (jumpExpandTimer2Ref.current !== null) {
+      window.clearTimeout(jumpExpandTimer2Ref.current);
+    }
+    jumpExpandTimer2Ref.current = window.setTimeout(() => {
+      jumpExpandTimer2Ref.current = null;
+      setVirtualWindow({
+        start: Math.max(1, clamped - 2),
+        end: Math.min(safeTotal, clamped + 2),
+      });
+    }, 180);
+  }, []);
+
+  const hydrateTabToWorkspace = useCallback(
+    (tab: PdfDocumentTab) => {
+      isHydratingTabRef.current = true;
+      pendingUndoRedoQueueRef.current = [];
+      clearJumpExpandTimers();
+      clearViewHistoryTimers();
+      viewHistoryRestoreNonceRef.current += 1;
+      isRestoringViewRef.current = false;
+      syncActiveTabViewHistoryState(tab.id);
+      setTabModeMenu(null);
+      const savedScroll = tabScrollMapRef.current[tab.id] || {
+        left: tab.scrollLeft || 0,
+        top: tab.scrollTop || 0,
+      };
+      pendingScrollRestoreRef.current = {
+        tabId: tab.id,
+        scrollLeft: savedScroll.left,
+        scrollTop: savedScroll.top,
+      };
+
+      const cachedDoc = tab.pdfBytes
+        ? pageRenderCache.getCachedTabPdfDoc(tab.id, tab.pdfBytes)
+        : null;
+      if (cachedDoc) {
+        const targetPage = Math.max(1, Math.min(cachedDoc.numPages, tab.currentPage || 1));
+        pdfDocForBytesRef.current = tab.pdfBytes;
+        setPdfDoc(cachedDoc);
+        setPdfDocRevision(pageRenderCache.getTabRevision(tab.id));
+        setNumPages(cachedDoc.numPages);
+        setVirtualWindow({
+          start: Math.max(1, targetPage - 2),
+          end: Math.min(cachedDoc.numPages, targetPage + 2),
+        });
+      } else {
+        setPdfDoc(null);
+        setNumPages(0);
+        setVirtualWindow({ start: 1, end: 3 });
+      }
+      setActiveDocTabId(tab.id);
+      setFileName(tab.fileName);
+      setOriginalRawPdfBytes(tab.originalRawPdfBytes);
+      setPdfBytes(tab.pdfBytes);
+      setAnnotations(tab.annotations || []);
+      setUndoStack(tab.undoStack || []);
+      setRedoStack(tab.redoStack || []);
+      setOcrBlocks(tab.ocrBlocks || []);
+      setOcrPageMeta(tab.ocrPageMeta || {});
+      setDetectedLinesByPage(tab.detectedLinesByPage || {});
+      setPageTriageByPage({});
+      setPageDimensions(tab.pageDimensions || {});
+      setImportedPageGroups(tab.importedPageGroups || []);
+      const restoredQueues = sanitizePageQueues(tab.pageQueues || []);
+      setPageQueues(restoredQueues);
+      const validActiveQueueId =
+        tab.activePageQueueId && restoredQueues.some((q) => q.id === tab.activePageQueueId)
+          ? tab.activePageQueueId
+          : restoredQueues[0]?.id ?? null;
+      setActivePageQueueId(validActiveQueueId);
+      setPrintHistory(sanitizePrintHistory(tab.printHistory || []));
+      resetAutoAddSession();
+      setLastQueuedPage(null);
+      setCurrentPage(tab.currentPage || 1);
+      const resolvedUserOverridden = Boolean(tab.viewModeUserOverridden);
+      const resolvedViewMode: DocumentViewMode = resolvedUserOverridden
+        ? tab.viewMode || 'default'
+        : tab.viewMode === 'blueprint' || hasBlueprintPageDimensions(tab.pageDimensions)
+        ? 'blueprint'
+        : 'default';
+      viewModeRef.current = resolvedViewMode;
+      setViewMode(resolvedViewMode);
+      setViewModeUserOverridden(resolvedUserOverridden);
+      const modeMeasureBundle = loadMeasureBundleForMode(resolvedViewMode);
+      setToolStyles((prev) => ({
+        ...prev,
+        distance: modeMeasureBundle.distanceStyle,
+      }));
+      const nextTabScale = tab.scale || 1.15;
+      scaleRef.current = nextTabScale;
+      setScale(nextTabScale);
+      setRenderScale(nextTabScale);
+      setFitMode(tab.fitMode || 'fit-width');
+      setZoomMode(tab.zoomMode || 'fit-width');
+      setDistanceScale(tab.distanceScale || modeMeasureBundle.distanceScale);
+      setMeasureSettings(tab.measureSettings || modeMeasureBundle.measureSettings);
+      setSelectedAnnotationIds([]);
+      setRichTextSelection(null);
+      setSearchMatches([]);
+      setSearchHasUnocrdScannedPage(false);
+      setActiveDebugHighlight(null);
+      setContextMenu(null);
+      setPendingCursorPaste(null);
+      setPendingTypewriterText(null);
+      setSelectedSavedChunk(null);
+      if (!tab.pdfBytes && lockedToolRef.current === null) {
+        setActiveTab((prev) => (prev === 'format' || prev === 'align' ? 'home' : prev));
+      }
+      queueMicrotask(() => {
+        isHydratingTabRef.current = false;
+      });
+    },
+    [
+      clearJumpExpandTimers,
+      clearViewHistoryTimers,
+      syncActiveTabViewHistoryState,
+      loadMeasureBundleForMode,
+      setAnnotations,
+      setUndoStack,
+      setRedoStack,
+      setSelectedAnnotationIds,
+    ]
+  );
 
   const buildActiveTabSnapshot = useCallback(
     (tabsList: PdfDocumentTab[]): PdfDocumentTab[] => {
@@ -1383,6 +2672,9 @@ export default function App() {
               detectedLinesByPage,
               pageDimensions,
               importedPageGroups,
+              pageQueues,
+              activePageQueueId,
+              printHistory,
               currentPage,
               scale,
               fitMode,
@@ -1391,6 +2683,8 @@ export default function App() {
               scrollTop: liveScroll.top,
               distanceScale,
               measureSettings,
+              viewMode,
+              viewModeUserOverridden,
               updatedAt: Date.now(),
             }
           : tab
@@ -1408,12 +2702,17 @@ export default function App() {
       detectedLinesByPage,
       pageDimensions,
       importedPageGroups,
+      pageQueues,
+      activePageQueueId,
+      printHistory,
       currentPage,
       scale,
       fitMode,
       zoomMode,
       distanceScale,
       measureSettings,
+      viewMode,
+      viewModeUserOverridden,
     ]
   );
 
@@ -1425,19 +2724,30 @@ export default function App() {
         const snapshot = await loadPersistedWorkspace();
         if (cancelled) return;
         if (snapshot.tabs.length > 0) {
-          snapshot.tabs.forEach((t) => {
+          const restoredBlueprintMeta = snapshot.blueprintSheetMetaByTab || {};
+          const normalizedTabs = snapshot.tabs.map((t) => {
             tabScrollMapRef.current[t.id] = {
               left: t.scrollLeft || 0,
               top: t.scrollTop || 0,
             };
+            const savedSheetMeta = restoredBlueprintMeta[t.id];
+            if (savedSheetMeta && savedSheetMeta.length > 0) {
+              hydrateBlueprintSheetMeta(t.id, pageRenderCache.getTabRevision(t.id), savedSheetMeta);
+            }
+            if (!t.viewModeUserOverridden && hasBlueprintPageDimensions(t.pageDimensions)) {
+              return { ...t, viewMode: 'blueprint' as DocumentViewMode };
+            }
+            return t;
           });
-          setDocTabs(snapshot.tabs);
+          setDocTabs(normalizedTabs);
           const initialActive =
-            snapshot.tabs.find((t) => t.id === snapshot.activeTabId) || snapshot.tabs[0];
+            normalizedTabs.find((t) => t.id === snapshot.activeTabId) || normalizedTabs[0];
           if (initialActive) {
             hydrateTabToWorkspace(initialActive);
           }
         }
+        // Sweep orphaned structural undo blobs left behind by prior crashes or closed tabs
+        void sweepStaleUndoBlobs(snapshot.tabs.map((t) => t.id));
       } finally {
         if (!cancelled) {
           setIsRestoringWorkspace(false);
@@ -1454,6 +2764,7 @@ export default function App() {
     if (isRestoringWorkspace || isHydratingTabRef.current || !activeDocTabId || !pdfBytes) {
       return;
     }
+    const existingTab = docTabsRef.current.find((t) => t.id === activeDocTabId);
     const scrollEntry = tabScrollMapRef.current[activeDocTabId] || { left: 0, top: 0 };
     const updatedTab: PdfDocumentTab = {
       id: activeDocTabId,
@@ -1468,6 +2779,9 @@ export default function App() {
       detectedLinesByPage,
       pageDimensions,
       importedPageGroups,
+      pageQueues,
+      activePageQueueId,
+      printHistory,
       currentPage,
       scale,
       fitMode,
@@ -1476,18 +2790,43 @@ export default function App() {
       scrollTop: scrollEntry.top,
       distanceScale,
       measureSettings,
-      hasEmbeddedHez: docTabsRef.current.find((t) => t.id === activeDocTabId)?.hasEmbeddedHez,
-      createdAt:
-        docTabsRef.current.find((t) => t.id === activeDocTabId)?.createdAt || Date.now(),
+      hasEmbeddedHez: existingTab?.hasEmbeddedHez,
+      hasHezDistanceScale: existingTab?.hasHezDistanceScale,
+      viewMode,
+      viewModeUserOverridden,
+      createdAt: existingTab?.createdAt || Date.now(),
       updatedAt: Date.now(),
     };
 
-    setDocTabs((prev) =>
-      prev.map((t) => (t.id === activeDocTabId ? updatedTab : t))
-    );
+    const tabHeaderOrBytesChanged =
+      !existingTab ||
+      existingTab.fileName !== fileName ||
+      existingTab.pdfBytes !== pdfBytes ||
+      existingTab.viewMode !== viewMode ||
+      Boolean(existingTab.viewModeUserOverridden) !== viewModeUserOverridden;
+
+    if (tabHeaderOrBytesChanged) {
+      setDocTabs((prev) =>
+        prev.map((t) => (t.id === activeDocTabId ? updatedTab : t))
+      );
+    }
 
     const timer = window.setTimeout(() => {
-      savePersistedTabState(extractTabStateForStorage(updatedTab));
+      if (!tabHeaderOrBytesChanged) {
+        const latestScroll = tabScrollMapRef.current[activeDocTabId] || scrollEntry;
+        const finalTab: PdfDocumentTab = {
+          ...updatedTab,
+          scrollLeft: latestScroll.left,
+          scrollTop: latestScroll.top,
+          updatedAt: Date.now(),
+        };
+        setDocTabs((prev) =>
+          prev.map((t) => (t.id === activeDocTabId ? finalTab : t))
+        );
+        savePersistedTabState(extractTabStateForStorage(finalTab));
+      } else {
+        savePersistedTabState(extractTabStateForStorage(updatedTab));
+      }
     }, 220);
     return () => window.clearTimeout(timer);
   }, [
@@ -1504,13 +2843,133 @@ export default function App() {
     detectedLinesByPage,
     pageDimensions,
     importedPageGroups,
+    pageQueues,
+    activePageQueueId,
+    printHistory,
     currentPage,
     scale,
     fitMode,
     zoomMode,
     distanceScale,
     measureSettings,
+    viewMode,
+    viewModeUserOverridden,
   ]);
+
+  // Auto-detect Blueprint Mode for large-format sheets (> 9" x 14.5" / 648pt x 1044pt) unless user overrode mode
+  useEffect(() => {
+    if (!activeDocTabId || isHydratingTabRef.current || viewModeUserOverridden) return;
+    if (viewMode === 'blueprint') return;
+    if (hasBlueprintPageDimensions(pageDimensions)) {
+      const existingTab = docTabsRef.current.find((t) => t.id === activeDocTabId);
+      const bpBundle = loadMeasureBundleForMode('blueprint');
+      const nextDistScale =
+        existingTab?.hasHezDistanceScale && existingTab.distanceScale
+          ? existingTab.distanceScale
+          : bpBundle.distanceScale;
+      const nextMeasure = bpBundle.measureSettings;
+
+      viewModeRef.current = 'blueprint';
+      setViewMode('blueprint');
+      setDistanceScale(nextDistScale);
+      setMeasureSettings(nextMeasure);
+      setToolStyles((prev) => ({
+        ...prev,
+        distance: bpBundle.distanceStyle,
+      }));
+      setDocTabs((prev) =>
+        prev.map((t) =>
+          t.id === activeDocTabId && !t.viewModeUserOverridden
+            ? {
+                ...t,
+                viewMode: 'blueprint',
+                distanceScale: nextDistScale,
+                measureSettings: nextMeasure,
+              }
+            : t
+        )
+      );
+    }
+  }, [activeDocTabId, pageDimensions, viewMode, viewModeUserOverridden, loadMeasureBundleForMode]);
+
+  // Close active-tab view mode switcher dropdown on outside click or Escape
+  useEffect(() => {
+    if (!tabModeMenu) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (tabModeMenuRef.current?.contains(target)) return;
+      if (target.closest('[data-active-tab-mode-trigger="true"]')) return;
+      setTabModeMenu(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTabModeMenu(null);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [tabModeMenu]);
+
+  const handleSelectTabViewMode = useCallback(
+    (nextMode: DocumentViewMode) => {
+      const targetTabId = activeDocTabIdRef.current;
+      setTabModeMenu(null);
+      if (!targetTabId) return;
+      const modeChanged = nextMode !== viewModeRef.current;
+      viewModeRef.current = nextMode;
+      setViewMode(nextMode);
+      setViewModeUserOverridden(true);
+
+      if (modeChanged) {
+        const existingTab = docTabsRef.current.find((t) => t.id === targetTabId);
+        const modeBundle = loadMeasureBundleForMode(nextMode);
+        const nextDistScale =
+          nextMode === 'blueprint' && existingTab?.hasHezDistanceScale && existingTab.distanceScale
+            ? existingTab.distanceScale
+            : modeBundle.distanceScale;
+        const nextMeasure = modeBundle.measureSettings;
+
+        setDistanceScale(nextDistScale);
+        setMeasureSettings(nextMeasure);
+        setToolStyles((prev) => ({
+          ...prev,
+          distance: modeBundle.distanceStyle,
+        }));
+        setDocTabs((prev) =>
+          prev.map((t) =>
+            t.id === targetTabId
+              ? {
+                  ...t,
+                  viewMode: nextMode,
+                  viewModeUserOverridden: true,
+                  distanceScale: nextDistScale,
+                  measureSettings: nextMeasure,
+                }
+              : t
+          )
+        );
+      } else {
+        setDocTabs((prev) =>
+          prev.map((t) =>
+            t.id === targetTabId
+              ? { ...t, viewMode: nextMode, viewModeUserOverridden: true }
+              : t
+          )
+        );
+      }
+      showToast(
+        nextMode === 'blueprint'
+          ? 'Switched to Blueprint Mode'
+          : 'Switched to Default Mode'
+      );
+    },
+    [loadMeasureBundleForMode, showToast]
+  );
 
   // Flush active tab scroll/state before browser unload or refresh
   useEffect(() => {
@@ -1628,15 +3087,193 @@ export default function App() {
     };
   }, [pdfBytes, activeDocTabId, showToast]);
 
-  // Fast page dimensions initialization: probe Page 1 immediately, then lazily batch remaining
-  // pages in chunks of 20 so multi-size/large blueprints have accurate scrollbar heights immediately.
+  // Ephemeral Worker 2 Universal Page Data Hub pass: indexes text & viewports for all pages
+  // in parallel with Worker 1 (never pausing L2 WebP snapshots) and destroys Worker 2 on completion.
+  useEffect(() => {
+    if (!pdfDoc || !pdfBytes || !activeDocTabId) return;
+    if (pdfDocForBytesRef.current !== pdfBytes) return;
+    const totalPages = pdfDoc.numPages;
+    if (totalPages <= 0) return;
+
+    const tabId = activeDocTabId;
+    const revision = pdfDocRevision;
+    clearPageDataHubRevision(tabId, revision);
+
+    let disposed = false;
+    const syncPageDimensionsFromHub = (pageNumbers: number[]) => {
+      if (disposed || pageNumbers.length === 0) return;
+      const updates: Record<number, PageDimension> = {};
+      let hasUpdates = false;
+      for (let i = 0; i < pageNumbers.length; i++) {
+        const p = pageNumbers[i];
+        const data = getPageUniversalData(tabId, revision, p);
+        if (!data || data.width <= 0 || data.height <= 0) continue;
+        updates[p] = {
+          pageNumber: p,
+          width: data.width,
+          height: data.height,
+          rotation: data.rotation || 0,
+        };
+        hasUpdates = true;
+      }
+      if (!hasUpdates) return;
+      setPageDimensions((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [kStr, dim] of Object.entries(updates)) {
+          const p = Number(kStr);
+          const cur = prev[p];
+          if (
+            !cur ||
+            cur.width !== dim.width ||
+            cur.height !== dim.height ||
+            cur.rotation !== dim.rotation
+          ) {
+            next[p] = dim;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    };
+
+    const fallbackAbortController = new AbortController();
+    const isPageProtected = (pageNum: number) => {
+      const win = virtualWindowRef.current;
+      return win ? pageNum >= win.start && pageNum <= win.end : pageNum === currentPageRef.current;
+    };
+
+    const stopIndexPass = startUniversalIndexPass({
+      tabId,
+      revision,
+      pdfBytes,
+      numPages: totalPages,
+      onBatchReady: (batchPageNumbers) => {
+        syncPageDimensionsFromHub(batchPageNumbers);
+        if (viewModeRef.current === 'blueprint') {
+          extractBlueprintSheetMetaFromHub(tabId, revision, batchPageNumbers);
+        }
+      },
+      onComplete: () => {
+        if (disposed || fallbackAbortController.signal.aborted) return;
+        universalIndexCompletedKeyRef.current = `${tabId}:${revision}`;
+        const allPages: number[] = [];
+        for (let p = 1; p <= totalPages; p++) {
+          allPages.push(p);
+        }
+        syncPageDimensionsFromHub(allPages);
+        if (viewModeRef.current === 'blueprint') {
+          extractBlueprintSheetMetaFromHub(tabId, revision, undefined, { forceRefine: true });
+          void runNeighborGuidedTitleBlockOcr({
+            pdfDoc,
+            tabId,
+            revision,
+            numPages: totalPages,
+            signal: fallbackAbortController.signal,
+            isPageProtected,
+          });
+        }
+      },
+    });
+
+    return () => {
+      disposed = true;
+      fallbackAbortController.abort();
+      stopIndexPass();
+    };
+  }, [pdfDoc, pdfBytes, activeDocTabId, pdfDocRevision]);
+
+  // Blueprint Mode: immediate outline + page labels + 1-2 sample-page sidebar detection & debounced IndexedDB persistence
+  useEffect(() => {
+    if (viewMode !== 'blueprint' || !pdfDoc || !activeDocTabId) return;
+    const totalPages = pdfDoc.numPages;
+    if (totalPages <= 0) return;
+
+    const tabId = activeDocTabId;
+    const revision = pdfDocRevision;
+    const controller = new AbortController();
+    const isPageProtected = (pageNum: number) => {
+      const win = virtualWindowRef.current;
+      return win ? pageNum >= win.start && pageNum <= win.end : pageNum === currentPageRef.current;
+    };
+
+    // Immediately extract from any pages already indexed in the hub (e.g. if user switched into Blueprint Mode)
+    extractBlueprintSheetMetaFromHub(tabId, revision, undefined, { forceRefine: true });
+
+    void loadBlueprintOutlineAndSampleSidebar({
+      pdfDoc,
+      tabId,
+      revision,
+      numPages: totalPages,
+      signal: controller.signal,
+      isPageProtected,
+    }).then((updated) => {
+      if (controller.signal.aborted) return;
+      if (updated) {
+        extractBlueprintSheetMetaFromHub(tabId, revision, undefined, { forceRefine: false });
+      }
+      // If Worker 2 already completed before user entered Blueprint Mode, run Tier 2/3 fallback now
+      if (universalIndexCompletedKeyRef.current === `${tabId}:${revision}`) {
+        extractBlueprintSheetMetaFromHub(tabId, revision, undefined, { forceRefine: true });
+        void runNeighborGuidedTitleBlockOcr({
+          pdfDoc,
+          tabId,
+          revision,
+          numPages: totalPages,
+          signal: controller.signal,
+          isPageProtected,
+        });
+      }
+    });
+
+    let persistTimer: number | null = null;
+    const unsubMeta = subscribeBlueprintSheetMeta(tabId, revision, () => {
+      if (persistTimer !== null) {
+        window.clearTimeout(persistTimer);
+      }
+      persistTimer = window.setTimeout(() => {
+        persistTimer = null;
+        if (controller.signal.aborted) return;
+        const targetTab = docTabsRef.current.find((t) => t.id === tabId);
+        if (targetTab && targetTab.pdfBytes) {
+          void savePersistedTabState(extractTabStateForStorage(targetTab));
+        }
+      }, 450);
+    });
+
+    return () => {
+      controller.abort();
+      unsubMeta();
+      if (persistTimer !== null) {
+        window.clearTimeout(persistTimer);
+      }
+    };
+  }, [viewMode, pdfDoc, activeDocTabId, pdfDocRevision]);
+
+  // Keep floating Export Individual PDFs widget synced live if background OCR finishes while it is open
+  useEffect(() => {
+    if (!exportIndividualModalState.open || !activeDocTabId) return;
+    return subscribeBlueprintSheetMeta(activeDocTabId, pdfDocRevision, () => {
+      setExportSheetMetaVersion((v) => v + 1);
+    });
+  }, [exportIndividualModalState.open, activeDocTabId, pdfDocRevision]);
+
+  const exportIndividualSheetMetaMap = useMemo(() => {
+    void exportSheetMetaVersion;
+    if (!exportIndividualModalState.open) return null;
+    return new Map(getCachedBlueprintSheetMeta(activeDocTabId || 'default', pdfDocRevision));
+  }, [exportIndividualModalState.open, activeDocTabId, pdfDocRevision, exportSheetMetaVersion]);
+
+  // Fast Page 1 dimension probe (only if pageDimensions[1] is missing) so initial Fit Width
+  // computes immediately without flooding Worker 1; remaining page dimensions stream from Worker 2's pageDataHub.
   useEffect(() => {
     if (!pdfDoc || !activeDocTabId) return;
-    let cancelled = false;
-    const total = pdfDoc.numPages;
-    if (total <= 0) return;
+    if (pdfDoc.numPages <= 0) return;
+    const existingP1 = pageDimensionsRef.current[1];
+    if (existingP1 && existingP1.width > 0 && existingP1.height > 0) return;
 
-    async function probePageDimensions() {
+    let cancelled = false;
+    async function probePageOneDimension() {
       try {
         const p1 = await pdfDoc!.getPage(1);
         if (cancelled) return;
@@ -1659,63 +3296,16 @@ export default function App() {
           }
           return { ...prev, 1: dim1 };
         });
-
-        const CHUNK_SIZE = 20;
-        for (let start = 2; start <= total; start += CHUNK_SIZE) {
-          if (cancelled) return;
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 16));
-          if (cancelled) return;
-
-          const end = Math.min(total, start + CHUNK_SIZE - 1);
-          const chunkUpdates: Record<number, PageDimension> = {};
-          for (let p = start; p <= end; p++) {
-            if (cancelled) return;
-            try {
-              const page = await pdfDoc!.getPage(p);
-              if (cancelled) return;
-              const vp = page.getViewport({ scale: 1 });
-              chunkUpdates[p] = {
-                pageNumber: p,
-                width: vp.width,
-                height: vp.height,
-                rotation: page.rotate || 0,
-              };
-            } catch {
-              // ignore transient page probe error
-            }
-          }
-
-          if (!cancelled && Object.keys(chunkUpdates).length > 0) {
-            setPageDimensions((prev) => {
-              let changed = false;
-              const next = { ...prev };
-              for (const [kStr, dim] of Object.entries(chunkUpdates)) {
-                const p = Number(kStr);
-                const cur = prev[p];
-                if (
-                  !cur ||
-                  cur.width !== dim.width ||
-                  cur.height !== dim.height ||
-                  cur.rotation !== dim.rotation
-                ) {
-                  next[p] = dim;
-                  changed = true;
-                }
-              }
-              return changed ? next : prev;
-            });
-          }
-        }
       } catch {
         // ignore probe cancellation
       }
     }
 
-    void probePageDimensions();
+    void probePageOneDimension();
     return () => {
       cancelled = true;
     };
-  }, [pdfDoc, activeDocTabId]);
+  }, [pdfDoc, activeDocTabId, pdfDocRevision]);
 
   const scheduleNeighborScalePromotion = useCallback((targetScale: number, delayMs: number) => {
     if (neighborPromoteTimerRef.current !== null) {
@@ -1733,6 +3323,9 @@ export default function App() {
 
   const handlePrimaryPageRenderComplete = useCallback(
     (pageNumber: number, completedScale: number) => {
+      if (pendingJumpTargetRef.current === pageNumber) {
+        runJumpExpandStep1(pageNumber, numPagesRef.current);
+      }
       if (pageNumber !== currentPageRef.current) return;
       if (Math.abs(completedScale - scaleRef.current) > 0.005) return;
       if (neighborFallbackTimerRef.current !== null) {
@@ -1741,10 +3334,10 @@ export default function App() {
       }
       scheduleNeighborScalePromotion(completedScale, completedScale > 1.5 ? 420 : 120);
     },
-    [scheduleNeighborScalePromotion]
+    [runJumpExpandStep1, scheduleNeighborScalePromotion]
   );
 
-  // Debounce rasterization scale by 85ms so sharpening starts immediately once the wheel stops
+  // Separate wheel zoom (35ms debounce) from discrete zoom buttons/presets (0ms immediate sharpening)
   useEffect(() => {
     if (neighborPromoteTimerRef.current !== null) {
       window.clearTimeout(neighborPromoteTimerRef.current);
@@ -1754,9 +3347,15 @@ export default function App() {
       window.clearTimeout(neighborFallbackTimerRef.current);
       neighborFallbackTimerRef.current = null;
     }
+    const fromWheel = isWheelZoomRef.current;
+    isWheelZoomRef.current = false;
+    if (!fromWheel) {
+      setRenderScale(scale);
+      return;
+    }
     const timer = window.setTimeout(() => {
       setRenderScale(scale);
-    }, 85);
+    }, 35);
     return () => window.clearTimeout(timer);
   }, [scale]);
 
@@ -1793,8 +3392,13 @@ export default function App() {
       if (scrollRafRef.current !== null) {
         cancelAnimationFrame(scrollRafRef.current);
       }
+      if (panRafRef.current !== null) {
+        cancelAnimationFrame(panRafRef.current);
+        panRafRef.current = null;
+      }
+      clearJumpExpandTimers();
     };
-  }, []);
+  }, [clearJumpExpandTimers]);
 
   // Pre-group per-page slices so PdfPageCanvas props stay referentially stable across scroll/pan
   const emptyAnnotationsRef = useRef<PdfAnnotation[]>([]);
@@ -1869,7 +3473,8 @@ export default function App() {
       return;
     }
     const paused = Boolean(
-      deskewJobsByTab[activeDocTabId] ||
+      userCachePaused ||
+        deskewJobsByTab[activeDocTabId] ||
         ocrJobsByTab[activeDocTabId] ||
         autoScanRunningByTab[activeDocTabId]
     );
@@ -1898,6 +3503,7 @@ export default function App() {
     renderScale,
     virtualWindow.start,
     virtualWindow.end,
+    userCachePaused,
     deskewJobsByTab,
     ocrJobsByTab,
     autoScanRunningByTab,
@@ -1992,6 +3598,59 @@ export default function App() {
     pageRenderCache.notifyUserActivity();
   }, []);
 
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+
+  // Dynamic minimum manual zoom = min(Fit Width, Fit Page) for current page & viewport (fallback 0.5)
+  const getMinManualScale = useCallback((): number => {
+    const vpEl = viewportRef.current;
+    if (!vpEl || vpEl.clientWidth <= 0 || vpEl.clientHeight <= 0) {
+      return 0.5;
+    }
+    const dims = pageDimensionsRef.current;
+    const dim = dims[currentPageRef.current] || dims[1] || { width: 612, height: 792 };
+    const safeW = Math.max(1, dim.width);
+    const safeH = Math.max(1, dim.height);
+    const fitWidthScale = Math.max(0.05, Math.min(32.0, Math.max(240, vpEl.clientWidth - 20) / safeW));
+    const fitPageScale = Math.max(
+      0.05,
+      Math.min(
+        32.0,
+        Math.min(
+          Math.max(240, vpEl.clientWidth - 96) / safeW,
+          Math.max(240, vpEl.clientHeight - 96) / safeH
+        )
+      )
+    );
+    return Number(Math.max(0.05, Math.min(fitWidthScale, fitPageScale)).toFixed(3));
+  }, []);
+
+  const minScale = useMemo(() => {
+    if (viewportSize.width <= 0 || viewportSize.height <= 0) {
+      return getMinManualScale();
+    }
+    const dim = pageDimensions[currentPage] || pageDimensions[1] || { width: 612, height: 792 };
+    const safeW = Math.max(1, dim.width);
+    const safeH = Math.max(1, dim.height);
+    const fitWidthScale = Math.max(
+      0.05,
+      Math.min(32.0, Math.max(240, viewportSize.width - 20) / safeW)
+    );
+    const fitPageScale = Math.max(
+      0.05,
+      Math.min(
+        32.0,
+        Math.min(
+          Math.max(240, viewportSize.width - 96) / safeW,
+          Math.max(240, viewportSize.height - 96) / safeH
+        )
+      )
+    );
+    return Number(Math.max(0.05, Math.min(fitWidthScale, fitPageScale)).toFixed(3));
+  }, [viewportSize, pageDimensions, currentPage, getMinManualScale]);
+
   // Compute scale for dynamic fit modes ('fit-width' | 'fit-page')
   const recalculateFitScale = useCallback(
     (mode: FitMode, forceAnchor = false) => {
@@ -2006,10 +3665,10 @@ export default function App() {
 
       let next: number | null = null;
       if (mode === 'fit-width') {
-        next = Number(Math.max(0.25, Math.min(32.0, availW / dim.width)).toFixed(2));
+        next = Number(Math.max(0.05, Math.min(32.0, availW / dim.width)).toFixed(3));
       } else if (mode === 'fit-page') {
         const s = Math.min(availW / dim.width, availH / dim.height);
-        next = Number(Math.max(0.25, Math.min(32.0, s)).toFixed(2));
+        next = Number(Math.max(0.05, Math.min(32.0, s)).toFixed(3));
       }
 
       if (next !== null) {
@@ -2018,8 +3677,10 @@ export default function App() {
           captureViewportCenterZoomAnchor(next, forceAnchor);
         }
         if (changed) {
+          isWheelZoomRef.current = false;
           scaleRef.current = next;
           setScale(next);
+          setRenderScale(next);
         }
       }
     },
@@ -2032,9 +3693,11 @@ export default function App() {
       setZoomMode(mode);
       if (mode === 'actual') {
         captureViewportCenterZoomAnchor(1.0);
+        isWheelZoomRef.current = false;
         scaleRef.current = 1.0;
         setFitMode('custom');
         setScale(1.0);
+        setRenderScale(1.0);
         return;
       }
       if (mode === 'fit-width') {
@@ -2055,10 +3718,12 @@ export default function App() {
         const dim = pageDimensions[currentPage] || pageDimensions[1] || { width: 612, height: 792 };
         if (!vpEl) return;
         const availW = Math.max(240, vpEl.clientWidth - 96);
-        const next = Number(Math.max(0.25, Math.min(32.0, (availW * 0.94) / dim.width)).toFixed(2));
+        const next = Number(Math.max(0.05, Math.min(32.0, (availW * 0.94) / dim.width)).toFixed(3));
         captureViewportCenterZoomAnchor(next);
+        isWheelZoomRef.current = false;
         scaleRef.current = next;
         setScale(next);
+        setRenderScale(next);
         return;
       }
       setFitMode('custom');
@@ -2066,11 +3731,19 @@ export default function App() {
     [currentPage, pageDimensions, fitMode, recalculateFitScale, captureViewportCenterZoomAnchor]
   );
 
-  // ResizeObserver for responsive Fit Width / Fit Page recalculation
+  // ResizeObserver for responsive Fit Width / Fit Page recalculation and dynamic minScale tracking
   useEffect(() => {
     const vpEl = viewportRef.current;
-    if (!vpEl || typeof ResizeObserver === 'undefined') return;
+    if (!vpEl) return;
+    const syncVpSize = () => {
+      const w = vpEl.clientWidth;
+      const h = vpEl.clientHeight;
+      setViewportSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+    };
+    syncVpSize();
+    if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
+      syncVpSize();
       if (fitMode === 'fit-width' || fitMode === 'fit-page') {
         recalculateFitScale(fitMode);
       }
@@ -2098,7 +3771,8 @@ export default function App() {
       const oldScale = scaleRef.current;
       const rawFactor = Math.exp(-e.deltaY * 0.0022);
       const factor = Math.max(0.75, Math.min(1.35, rawFactor));
-      const nextScale = Number(Math.max(0.5, Math.min(32.0, oldScale * factor)).toFixed(3));
+      const minManual = getMinManualScale();
+      const nextScale = Number(Math.max(minManual, Math.min(32.0, oldScale * factor)).toFixed(3));
       if (Math.abs(nextScale - oldScale) < 0.0005) return;
 
       const rect = vp.getBoundingClientRect();
@@ -2151,6 +3825,7 @@ export default function App() {
       }
 
       pageRenderCache.notifyUserActivity();
+      isWheelZoomRef.current = true;
       scaleRef.current = nextScale;
       setFitMode('custom');
       setZoomMode('custom');
@@ -2159,7 +3834,7 @@ export default function App() {
 
     vp.addEventListener('wheel', handleWheel, { passive: false });
     return () => vp.removeEventListener('wheel', handleWheel);
-  }, [pdfDoc]);
+  }, [pdfDoc, getMinManualScale]);
 
   // Synchronize scroll offset right after zoom layout commits OR restore cached tab scroll position
   useLayoutEffect(() => {
@@ -2211,6 +3886,7 @@ export default function App() {
 
   // Compute visible page window with ±2 buffer for viewport virtualization
   const recomputeVirtualWindow = useCallback(() => {
+    if (pendingJumpTargetRef.current !== null || jumpExpandTimer2Ref.current !== null) return;
     const vp = viewportRef.current;
     if (!vp || !pdfDoc || numPages <= 0) return;
 
@@ -2261,27 +3937,421 @@ export default function App() {
     };
   }, [pdfDoc, numPages, scale, pageDimensions, activeDocTabId, recomputeVirtualWindow]);
 
-  // Jump to page instantly (avoid smooth-scrolling across dozens of intermediate virtualized pages)
+  const getMainViewportSnapshot = useCallback(
+    (
+      overridePageNumber?: number
+    ): {
+      pageNumber: number;
+      scale: number;
+      centerXNorm: number;
+      centerYNorm: number;
+    } | null => {
+      const livePdfDoc = pdfDocRef.current;
+      const liveNumPages = numPagesRef.current;
+      if (!livePdfDoc || liveNumPages < 1) return null;
+      const requestedPage = overridePageNumber ?? currentPageRef.current;
+      const targetPage = Math.min(Math.max(1, requestedPage), liveNumPages);
+      const currentScale = scaleRef.current || 1;
+      const vp = viewportRef.current;
+      if (!vp) {
+        return {
+          pageNumber: targetPage,
+          scale: currentScale,
+          centerXNorm: 0.5,
+          centerYNorm: 0.5,
+        };
+      }
+      const vpRect = vp.getBoundingClientRect();
+      const pageEl =
+        (vp.querySelector(`[data-page-number="${targetPage}"]`) as HTMLElement | null) ||
+        pageRefs.current[targetPage] ||
+        null;
+      if (!pageEl) {
+        return {
+          pageNumber: targetPage,
+          scale: currentScale,
+          centerXNorm: 0.5,
+          centerYNorm: 0.5,
+        };
+      }
+      const pageRect = pageEl.getBoundingClientRect();
+      if (pageRect.width <= 0 || pageRect.height <= 0) {
+        return {
+          pageNumber: targetPage,
+          scale: currentScale,
+          centerXNorm: 0.5,
+          centerYNorm: 0.5,
+        };
+      }
+      const vpCenterX = vpRect.left + vpRect.width / 2;
+      const vpCenterY = vpRect.top + vpRect.height / 2;
+      const centerXNorm = Math.max(0, Math.min(1, (vpCenterX - pageRect.left) / pageRect.width));
+      const centerYNorm = Math.max(0, Math.min(1, (vpCenterY - pageRect.top) / pageRect.height));
+      return {
+        pageNumber: targetPage,
+        scale: currentScale,
+        centerXNorm,
+        centerYNorm,
+      };
+    },
+    []
+  );
+
+  const buildViewHistoryEntry = useCallback(
+    (label?: string, overridePageNumber?: number): ViewHistoryEntry | null => {
+      const snap = getMainViewportSnapshot(overridePageNumber);
+      if (!snap) return null;
+      let sheetNumber: string | null = null;
+      const tabId = activeDocTabIdRef.current;
+      if (viewModeRef.current === 'blueprint' && tabId) {
+        const metaMap = getCachedBlueprintSheetMeta(tabId, pdfDocRevisionRef.current);
+        sheetNumber = metaMap.get(snap.pageNumber)?.sheetNumber ?? null;
+      }
+      return {
+        id: `vh-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        pageNumber: snap.pageNumber,
+        scale: snap.scale,
+        centerXNorm: snap.centerXNorm,
+        centerYNorm: snap.centerYNorm,
+        ...(label ? { label } : {}),
+        sheetNumber,
+        timestamp: Date.now(),
+      };
+    },
+    [getMainViewportSnapshot]
+  );
+
+  const recordViewHistorySnapshot = useCallback(
+    (
+      mode: 'debounced' | 'flush-departure' | 'discrete-destination',
+      label?: string,
+      overridePageNumber?: number
+    ) => {
+      if (isRestoringViewRef.current || isHydratingTabRef.current) return;
+      if (mode === 'debounced' && pendingScrollRestoreRef.current !== null) return;
+      const tabId = activeDocTabIdRef.current;
+      if (!tabId || !pdfDocRef.current || numPagesRef.current < 1) return;
+
+      const snapshot = buildViewHistoryEntry(label, overridePageNumber);
+      if (!snapshot) return;
+
+      const bucket = viewHistoryByTabRef.current[tabId];
+      if (!bucket || bucket.entries.length === 0 || bucket.index < 0) {
+        setTabViewHistory(tabId, [snapshot], 0);
+        return;
+      }
+
+      const curIndex = Math.max(0, Math.min(bucket.entries.length - 1, bucket.index));
+      const cur = bucket.entries[curIndex];
+      const pageChanged = snapshot.pageNumber !== cur.pageNumber;
+      const zoomDeltaRatio = Math.abs(snapshot.scale - cur.scale) / Math.max(0.1, cur.scale);
+      const vp = viewportRef.current;
+      const vpW = Math.max(1, vp?.clientWidth || 1);
+      const vpH = Math.max(1, vp?.clientHeight || 1);
+      const dim =
+        pageDimensionsRef.current[snapshot.pageNumber] ||
+        pageDimensionsRef.current[1] || { width: 612, height: 792 };
+      const significantPan =
+        Math.abs(snapshot.centerXNorm - cur.centerXNorm) * dim.width * snapshot.scale >=
+          vpW * 0.25 ||
+        Math.abs(snapshot.centerYNorm - cur.centerYNorm) * dim.height * snapshot.scale >=
+          vpH * 0.25;
+
+      if (pageChanged || zoomDeltaRatio >= 0.15 || significantPan) {
+        const enrichedSnapshot: ViewHistoryEntry =
+          !snapshot.label && mode === 'debounced' && !pageChanged && zoomDeltaRatio >= 0.15
+            ? { ...snapshot, label: 'Zoom' }
+            : snapshot;
+        const nextEntries = [...bucket.entries.slice(0, curIndex + 1), enrichedSnapshot];
+        if (nextEntries.length > MAX_VIEW_HISTORY_ENTRIES) {
+          nextEntries.splice(0, nextEntries.length - MAX_VIEW_HISTORY_ENTRIES);
+        }
+        setTabViewHistory(tabId, nextEntries, nextEntries.length - 1);
+      } else {
+        const nextEntries = bucket.entries.slice();
+        nextEntries[curIndex] = {
+          ...cur,
+          centerXNorm: snapshot.centerXNorm,
+          centerYNorm: snapshot.centerYNorm,
+          scale: snapshot.scale,
+          sheetNumber: snapshot.sheetNumber ?? cur.sheetNumber,
+        };
+        setTabViewHistory(tabId, nextEntries, curIndex);
+      }
+    },
+    [buildViewHistoryEntry, setTabViewHistory]
+  );
+
+  const scheduleDebouncedViewHistoryCapture = useCallback(() => {
+    if (
+      isRestoringViewRef.current ||
+      isHydratingTabRef.current ||
+      pendingScrollRestoreRef.current !== null ||
+      !activeDocTabIdRef.current ||
+      !pdfDocRef.current
+    ) {
+      return;
+    }
+    if (viewHistoryScrollDebounceRef.current !== null) {
+      window.clearTimeout(viewHistoryScrollDebounceRef.current);
+    }
+    viewHistoryScrollDebounceRef.current = window.setTimeout(() => {
+      viewHistoryScrollDebounceRef.current = null;
+      recordViewHistorySnapshot('debounced');
+    }, 700);
+  }, [recordViewHistorySnapshot]);
+
+  const scheduleDiscreteDestinationCapture = useCallback(
+    (targetPage: number, label?: string, delayMs = 90) => {
+      if (viewHistoryScrollDebounceRef.current !== null) {
+        window.clearTimeout(viewHistoryScrollDebounceRef.current);
+        viewHistoryScrollDebounceRef.current = null;
+      }
+      if (viewHistoryDiscreteTimerRef.current !== null) {
+        window.clearTimeout(viewHistoryDiscreteTimerRef.current);
+      }
+      viewHistoryDiscreteTimerRef.current = window.setTimeout(() => {
+        viewHistoryDiscreteTimerRef.current = null;
+        if (viewHistoryScrollDebounceRef.current !== null) {
+          window.clearTimeout(viewHistoryScrollDebounceRef.current);
+          viewHistoryScrollDebounceRef.current = null;
+        }
+        if (isRestoringViewRef.current) return;
+        recordViewHistorySnapshot('discrete-destination', label, targetPage);
+      }, delayMs);
+    },
+    [recordViewHistorySnapshot]
+  );
+
+  // Jump to page instantly with staggered ±2 mounting when jumping outside the current virtual window
   const jumpToPage = useCallback(
-    (pageNum: number) => {
-      const clamped = Math.max(1, Math.min(numPages || 1, pageNum));
+    (
+      pageNum: number,
+      options?: {
+        skipHistory?: boolean;
+        historyLabel?: string;
+        totalPagesOverride?: number;
+      }
+    ) => {
+      if (!options?.skipHistory && !isRestoringViewRef.current) {
+        if (viewHistoryScrollDebounceRef.current !== null) {
+          window.clearTimeout(viewHistoryScrollDebounceRef.current);
+          viewHistoryScrollDebounceRef.current = null;
+        }
+        if (viewHistoryDiscreteTimerRef.current !== null) {
+          window.clearTimeout(viewHistoryDiscreteTimerRef.current);
+          viewHistoryDiscreteTimerRef.current = null;
+        }
+        recordViewHistorySnapshot('flush-departure');
+      }
+
+      clearJumpExpandTimers();
+      const prevPageNum = currentPageRef.current;
+      const effectiveTotalPages = options?.totalPagesOverride ?? numPagesRef.current ?? numPages;
+      const clamped = Math.max(1, Math.min(effectiveTotalPages || 1, pageNum));
       setCurrentPage(clamped);
-      if (numPages > 0) {
+
+      const curWin = virtualWindowRef.current;
+      const isOutsideWindow =
+        effectiveTotalPages > 0 && (clamped < curWin.start || clamped > curWin.end);
+
+      if (isOutsideWindow) {
+        // Mount destination page alone first so it gets 100% GPU/CPU headroom, then stagger ±1 -> ±2
+        setVirtualWindow({ start: clamped, end: clamped });
+        pendingJumpTargetRef.current = clamped;
+        jumpExpandTimer1Ref.current = window.setTimeout(() => {
+          runJumpExpandStep1(clamped, effectiveTotalPages);
+        }, 160);
+      } else if (effectiveTotalPages > 0) {
         const nextStart = Math.max(1, clamped - 2);
-        const nextEnd = Math.min(numPages, clamped + 2);
+        const nextEnd = Math.min(effectiveTotalPages, clamped + 2);
         setVirtualWindow((prev) =>
           prev.start === nextStart && prev.end === nextEnd
             ? prev
             : { start: nextStart, end: nextEnd }
         );
       }
-      const el = pageRefs.current[clamped];
-      if (el) {
-        el.scrollIntoView({ behavior: 'auto', block: 'start' });
+
+      const destEl = pageRefs.current[clamped];
+      if (destEl) {
+        const vp = viewportRef.current;
+        if (viewModeRef.current === 'blueprint') {
+          const curEl = pageRefs.current[prevPageNum];
+          if (vp && curEl && curEl.offsetWidth > 0 && curEl.offsetHeight > 0) {
+            const curLeft =
+              curEl.offsetParent === vp ? curEl.offsetLeft : curEl.offsetLeft - vp.offsetLeft;
+            const curTop =
+              curEl.offsetParent === vp ? curEl.offsetTop : curEl.offsetTop - vp.offsetTop;
+            const relX = Math.max(
+              0,
+              Math.min(
+                1,
+                (vp.scrollLeft + vp.clientWidth * 0.5 - curLeft) / Math.max(1, curEl.offsetWidth)
+              )
+            );
+            const relY = Math.max(
+              0,
+              Math.min(
+                1,
+                (vp.scrollTop + vp.clientHeight * 0.5 - curTop) / Math.max(1, curEl.offsetHeight)
+              )
+            );
+            const destLeft =
+              destEl.offsetParent === vp ? destEl.offsetLeft : destEl.offsetLeft - vp.offsetLeft;
+            const destTop =
+              destEl.offsetParent === vp ? destEl.offsetTop : destEl.offsetTop - vp.offsetTop;
+            const targetScrollLeft = Math.max(
+              0,
+              Math.min(
+                Math.max(0, vp.scrollWidth - vp.clientWidth),
+                destLeft + relX * destEl.offsetWidth - vp.clientWidth * 0.5
+              )
+            );
+            const targetScrollTop = Math.max(
+              0,
+              Math.min(
+                Math.max(0, vp.scrollHeight - vp.clientHeight),
+                destTop + relY * destEl.offsetHeight - vp.clientHeight * 0.5
+              )
+            );
+            vp.scrollLeft = targetScrollLeft;
+            vp.scrollTop = targetScrollTop;
+          } else {
+            destEl.scrollIntoView({ behavior: 'auto', block: 'center' });
+          }
+        } else {
+          destEl.scrollIntoView({ behavior: 'auto', block: 'start' });
+        }
+        if (isOutsideWindow && vp) {
+          jumpProgrammaticScrollTopRef.current = vp.scrollTop;
+        }
+      }
+
+      if (!options?.skipHistory && !isRestoringViewRef.current) {
+        scheduleDiscreteDestinationCapture(clamped, options?.historyLabel || 'Page Jump', 90);
       }
     },
-    [numPages]
+    [
+      clearJumpExpandTimers,
+      numPages,
+      recordViewHistorySnapshot,
+      runJumpExpandStep1,
+      scheduleDiscreteDestinationCapture,
+    ]
   );
+  jumpToPageRef.current = jumpToPage;
+
+  // Restore a saved ViewHistoryEntry by index without recording duplicate history entries
+  const restoreViewHistoryIndex = useCallback(
+    (targetIndex: number) => {
+      const tabId = activeDocTabIdRef.current;
+      if (!tabId || !pdfDocRef.current) return;
+      const bucket = viewHistoryByTabRef.current[tabId];
+      if (!bucket || targetIndex < 0 || targetIndex >= bucket.entries.length) return;
+      const entry = bucket.entries[targetIndex];
+      if (!entry) return;
+
+      clearViewHistoryTimers();
+      isRestoringViewRef.current = true;
+      const restoreNonce = ++viewHistoryRestoreNonceRef.current;
+      setTabViewHistory(tabId, bucket.entries, targetIndex);
+
+      const safeNumPages = Math.max(1, numPagesRef.current || pdfDocRef.current.numPages || 1);
+      const targetPage = Math.max(1, Math.min(safeNumPages, entry.pageNumber));
+      const restoredScale = Number(Math.max(0.05, Math.min(32.0, entry.scale)).toFixed(3));
+
+      pendingZoomAnchorRef.current = null;
+      isWheelZoomRef.current = false;
+      scaleRef.current = restoredScale;
+      setFitMode('custom');
+      setZoomMode('custom');
+      setScale(restoredScale);
+      setRenderScale(restoredScale);
+
+      jumpToPage(targetPage, { skipHistory: true });
+
+      const applyRestoredCenter = () => {
+        const vp = viewportRef.current;
+        if (!vp) return;
+        const pageEl =
+          (vp.querySelector(`[data-page-number="${targetPage}"]`) as HTMLElement | null) ||
+          pageRefs.current[targetPage] ||
+          null;
+        if (!pageEl) return;
+        const vpRect = vp.getBoundingClientRect();
+        const pageRect = pageEl.getBoundingClientRect();
+        if (pageRect.width <= 0 || pageRect.height <= 0) return;
+
+        const targetClientX = pageRect.left + entry.centerXNorm * pageRect.width;
+        const targetClientY = pageRect.top + entry.centerYNorm * pageRect.height;
+        const vpCenterX = vpRect.left + vpRect.width / 2;
+        const vpCenterY = vpRect.top + vpRect.height / 2;
+
+        const maxScrollLeft = Math.max(0, vp.scrollWidth - vp.clientWidth);
+        const maxScrollTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+        vp.scrollLeft = Math.max(
+          0,
+          Math.min(maxScrollLeft, vp.scrollLeft + (targetClientX - vpCenterX))
+        );
+        vp.scrollTop = Math.max(
+          0,
+          Math.min(maxScrollTop, vp.scrollTop + (targetClientY - vpCenterY))
+        );
+        if (pendingJumpTargetRef.current === targetPage) {
+          jumpProgrammaticScrollTopRef.current = vp.scrollTop;
+        }
+        if (activeDocTabIdRef.current) {
+          tabScrollMapRef.current[activeDocTabIdRef.current] = {
+            left: vp.scrollLeft,
+            top: vp.scrollTop,
+          };
+        }
+      };
+
+      requestAnimationFrame(() => {
+        if (viewHistoryRestoreNonceRef.current !== restoreNonce) return;
+        requestAnimationFrame(() => {
+          if (viewHistoryRestoreNonceRef.current !== restoreNonce) return;
+          applyRestoredCenter();
+          viewHistoryRestoreTimerRef.current = window.setTimeout(() => {
+            viewHistoryRestoreTimerRef.current = null;
+            if (viewHistoryRestoreNonceRef.current === restoreNonce) {
+              isRestoringViewRef.current = false;
+            }
+          }, 250);
+        });
+      });
+    },
+    [clearViewHistoryTimers, jumpToPage, setTabViewHistory]
+  );
+
+  const handlePreviousView = useCallback(() => {
+    const tabId = activeDocTabIdRef.current;
+    if (!tabId) return;
+    if (viewHistoryScrollDebounceRef.current !== null && !isRestoringViewRef.current) {
+      window.clearTimeout(viewHistoryScrollDebounceRef.current);
+      viewHistoryScrollDebounceRef.current = null;
+      recordViewHistorySnapshot('flush-departure');
+    }
+    const bucket = viewHistoryByTabRef.current[tabId];
+    if (!bucket || bucket.index <= 0) return;
+    restoreViewHistoryIndex(bucket.index - 1);
+  }, [recordViewHistorySnapshot, restoreViewHistoryIndex]);
+
+  const handleNextView = useCallback(() => {
+    const tabId = activeDocTabIdRef.current;
+    if (!tabId) return;
+    const bucket = viewHistoryByTabRef.current[tabId];
+    if (!bucket || bucket.index < 0 || bucket.index >= bucket.entries.length - 1) return;
+    restoreViewHistoryIndex(bucket.index + 1);
+  }, [restoreViewHistoryIndex]);
+
+  // Debounced view-history recording on scale changes and initial document settle
+  useEffect(() => {
+    if (!pdfDoc || numPages < 1 || !activeDocTabId) return;
+    if (isRestoringViewRef.current || isHydratingTabRef.current) return;
+    scheduleDebouncedViewHistoryCapture();
+  }, [scale, pdfDoc, numPages, activeDocTabId, scheduleDebouncedViewHistoryCapture]);
 
   // Two-way Debug Inspector: click an element on the PDF canvas -> select & scroll to its row
   const handleDebugCanvasPick = useCallback(
@@ -2460,7 +4530,25 @@ export default function App() {
     if (!vp || numPages === 0 || !pdfDoc || !activeDocTabId || pendingScrollRestoreRef.current) {
       return;
     }
-    pageRenderCache.notifyUserActivity(1200);
+    if (jumpProgrammaticScrollTopRef.current !== null) {
+      const expectedTop = jumpProgrammaticScrollTopRef.current;
+      jumpProgrammaticScrollTopRef.current = null;
+      if (Math.abs(vp.scrollTop - expectedTop) <= 2) {
+        tabScrollMapRef.current[activeDocTabId] = {
+          left: vp.scrollLeft,
+          top: vp.scrollTop,
+        };
+        return;
+      }
+    }
+    if (pendingJumpTargetRef.current !== null || jumpExpandTimer2Ref.current !== null) {
+      clearJumpExpandTimers();
+    }
+    const nowMs = performance.now();
+    if (nowMs - lastScrollActivityNotifyRef.current >= 200) {
+      lastScrollActivityNotifyRef.current = nowMs;
+      pageRenderCache.notifyUserActivity(1200);
+    }
     if (scaleRef.current > 1.5 && neighborPromoteTimerRef.current !== null) {
       scheduleNeighborScalePromotion(scaleRef.current, 420);
     }
@@ -2468,6 +4556,9 @@ export default function App() {
       left: vp.scrollLeft,
       top: vp.scrollTop,
     };
+    if (!isRestoringViewRef.current && !isHydratingTabRef.current) {
+      scheduleDebouncedViewHistoryCapture();
+    }
 
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = requestAnimationFrame(() => {
@@ -2581,14 +4672,27 @@ export default function App() {
 
   const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const pan = panStateRef.current;
-    const vp = viewportRef.current;
-    if (!pan?.active || !vp) return;
-    vp.scrollLeft = pan.scrollLeft - (e.clientX - pan.startX);
-    vp.scrollTop = pan.scrollTop - (e.clientY - pan.startY);
+    if (!pan?.active) return;
+    panPendingPosRef.current = { clientX: e.clientX, clientY: e.clientY };
+    if (panRafRef.current !== null) return;
+    panRafRef.current = window.requestAnimationFrame(() => {
+      panRafRef.current = null;
+      const activePan = panStateRef.current;
+      const pending = panPendingPosRef.current;
+      const vp = viewportRef.current;
+      if (!activePan?.active || !pending || !vp) return;
+      vp.scrollLeft = activePan.scrollLeft - (pending.clientX - activePan.startX);
+      vp.scrollTop = activePan.scrollTop - (pending.clientY - activePan.startY);
+    });
   };
 
   const handleViewportPointerUp = () => {
     panStateRef.current = null;
+    panPendingPosRef.current = null;
+    if (panRafRef.current !== null) {
+      window.cancelAnimationFrame(panRafRef.current);
+      panRafRef.current = null;
+    }
   };
 
   // Switch between open PDF document tabs while preserving per-tab state & scroll
@@ -2635,6 +4739,9 @@ export default function App() {
       detectedLinesByPage: {},
       pageDimensions: {},
       importedPageGroups: [],
+      pageQueues: [],
+      activePageQueueId: null,
+      printHistory: [],
       currentPage: 1,
       scale: 1.15,
       fitMode: 'fit-width',
@@ -2700,6 +4807,9 @@ export default function App() {
       invalidateDocSnapTargets(tabId);
       pageRenderCache.destroyTabPdfDoc(tabId);
       pageRenderCache.invalidateTab(tabId);
+      void deleteUndoBlobsForTab(tabId);
+      clearBlueprintSheetMetaCache(tabId);
+      clearPageDataHubTab(tabId);
       getOcrGeometryEngine().clearDocCache(tabId);
       delete bgSanitizePromisesRef.current[tabId];
       setBgSanitizeProgressByTab((prev) => {
@@ -2747,10 +4857,18 @@ export default function App() {
 
       const remaining = currentList.filter((t) => t.id !== tabId);
       delete tabScrollMapRef.current[tabId];
+      delete viewHistoryByTabRef.current[tabId];
       delete pageTransformHistoryByTabRef.current[tabId];
       delete savedFileHandleByTabRef.current[tabId];
+      delete printSettingsByTabRef.current[tabId];
       autoScanTriggeredTabsRef.current.delete(tabId);
       setAutoScanRunningByTab((prev) => {
+        if (!(tabId in prev)) return prev;
+        const next = { ...prev };
+        delete next[tabId];
+        return next;
+      });
+      setPageQueueModeByTab((prev) => {
         if (!(tabId in prev)) return prev;
         const next = { ...prev };
         delete next[tabId];
@@ -2769,6 +4887,10 @@ export default function App() {
           );
           hydrateTabToWorkspace(nextTab);
         } else {
+          clearViewHistoryTimers();
+          viewHistoryRestoreNonceRef.current += 1;
+          isRestoringViewRef.current = false;
+          syncActiveTabViewHistoryState(null);
           pendingScrollRestoreRef.current = null;
           setActiveDocTabId(null);
           setOriginalRawPdfBytes(null);
@@ -2778,6 +4900,10 @@ export default function App() {
           setFileName('');
           setPageDimensions({});
           setImportedPageGroups([]);
+          setPageQueues([]);
+          setActivePageQueueId(null);
+          resetAutoAddSession();
+          setLastQueuedPage(null);
           setAnnotations([]);
           setUndoStack([]);
           setRedoStack([]);
@@ -2809,7 +4935,9 @@ export default function App() {
     [
       buildActiveTabSnapshot,
       cancelOcrJobForTab,
+      clearViewHistoryTimers,
       hydrateTabToWorkspace,
+      syncActiveTabViewHistoryState,
       setAnnotations,
       setUndoStack,
       setRedoStack,
@@ -2927,6 +5055,8 @@ export default function App() {
 
           if (!isSilentTier1) {
             pageRenderCache.invalidateTab(tabId);
+            clearBlueprintSheetMetaCache(tabId);
+            clearPageDataHubRevision(tabId, pageRenderCache.getTabRevision(tabId));
             invalidateDocSnapTargets(tabId);
           } else {
             pageRenderCache.updateTabBytesRefSilently(tabId, workingBytes);
@@ -3303,6 +5433,7 @@ export default function App() {
                 }),
               ];
 
+        const isInitialBlueprint = hasBlueprintPageDimensions(uMod?.pageDimensions || {});
         const tab: PdfDocumentTab = {
           id: tabId,
           fileName: file.name,
@@ -3314,15 +5445,27 @@ export default function App() {
           detectedLinesByPage: loaded.detectedLinesByPage || {},
           pageDimensions: uMod?.pageDimensions || {},
           importedPageGroups: initialGroups,
+          pageQueues: loaded.pageQueues || [],
+          activePageQueueId: loaded.activePageQueueId ?? null,
+          printHistory: sanitizePrintHistory(loaded.printHistory || []),
           currentPage: uMod?.currentPage || 1,
           scale: uMod?.scale || 1.15,
           fitMode: uMod?.fitMode || 'fit-width',
           zoomMode: uMod?.zoomMode || 'fit-width',
           scrollLeft: uMod?.scrollLeft || 0,
           scrollTop: uMod?.scrollTop || 0,
-          distanceScale: uMod?.distanceScale || { ...defaultDistScale },
-          measureSettings: uMod?.measureSettings || { ...defaultMeasureCfg },
+          distanceScale:
+            uMod?.distanceScale ||
+            (isInitialBlueprint
+              ? loadBlueprintDistanceScale(DEFAULT_BLUEPRINT_DISTANCE_SCALE)
+              : { ...defaultDistScale }),
+          measureSettings:
+            uMod?.measureSettings ||
+            (isInitialBlueprint
+              ? loadBlueprintMeasureSettings(DEFAULT_MEASURE_SETTINGS)
+              : { ...defaultMeasureCfg }),
           hasEmbeddedHez: loaded.isHezProject,
+          hasHezDistanceScale: Boolean(loaded.isHezProject && uMod?.distanceScale),
           createdAt: now,
           updatedAt: now,
         };
@@ -3557,6 +5700,9 @@ export default function App() {
       ocrPageMeta,
       detectedLinesByPage,
       importedPageGroups: exportGroups,
+      pageQueues,
+      activePageQueueId,
+      printHistory: printHistoryRef.current,
       userModifications: {
         currentPage,
         scale,
@@ -3568,6 +5714,9 @@ export default function App() {
         distanceScale,
         measureSettings,
         importedPageGroups: exportGroups,
+        pageQueues,
+        activePageQueueId,
+        printHistory: printHistoryRef.current,
         modifiedAt: Date.now(),
       },
       stepLogs,
@@ -3769,181 +5918,485 @@ export default function App() {
     }
   };
 
-  // Print helper for flattened PDF bytes via hidden iframe Blob URL (with new-tab anchor fallback)
-  const printPdfBlobBytes = (bytes: Uint8Array) => {
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    const blob = new Blob([copy.buffer], { type: 'application/pdf' });
-    const url = URL.createObjectURL(blob);
-
-    const openInNewTabFallback = () => {
-      const link = document.createElement('a');
-      link.href = url;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.setTimeout(() => URL.revokeObjectURL(url), 120000);
+  const resolveInitialPrintSettingsForTab = (tabId: string): PrintSettings => {
+    const existing = printSettingsByTabRef.current[tabId];
+    if (existing) {
+      return { ...existing };
+    }
+    const mode = viewModeRef.current;
+    const loaded = loadPrintDefaults(mode);
+    const hasSavedDefault = hasSavedPrintDefaults(mode);
+    const nonEmptyQueues = pageQueues.filter((q) => q.pages.length > 0);
+    const preferredQueueId =
+      activePageQueueId && nonEmptyQueues.some((q) => q.id === activePageQueueId)
+        ? activePageQueueId
+        : nonEmptyQueues[0]?.id ?? '';
+    const clampedCurrent = Math.min(Math.max(1, currentPage), Math.max(1, numPages));
+    return {
+      ...loaded,
+      scope: !hasSavedDefault && numPages > 10 ? 'current' : loaded.scope,
+      selectedQueueId:
+        loaded.selectedQueueId && nonEmptyQueues.some((q) => q.id === loaded.selectedQueueId)
+          ? loaded.selectedQueueId
+          : preferredQueueId,
+      customRange: loaded.customRange?.trim() ? loaded.customRange : String(clampedCurrent),
     };
-
-    // PORTABILITY-AUDIT [Linux, macOS]: Hidden-iframe contentWindow.print() for Blob PDF printing; falls back to opening Blob URL in a new tab if blocked.
-    const iframe = document.createElement('iframe');
-    iframe.style.position = 'fixed';
-    iframe.style.right = '0';
-    iframe.style.bottom = '0';
-    iframe.style.width = '0';
-    iframe.style.height = '0';
-    iframe.style.border = '0';
-    iframe.setAttribute('aria-hidden', 'true');
-
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      window.removeEventListener('afterprint', cleanup);
-      if (iframe.parentNode) {
-        iframe.parentNode.removeChild(iframe);
-      }
-      URL.revokeObjectURL(url);
-    };
-    const fallbackCleanupTimer = window.setTimeout(cleanup, 120000);
-
-    iframe.onload = () => {
-      window.setTimeout(() => {
-        try {
-          const win = iframe.contentWindow;
-          if (!win || typeof win.print !== 'function') {
-            window.clearTimeout(fallbackCleanupTimer);
-            if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-            openInNewTabFallback();
-            return;
-          }
-          win.addEventListener(
-            'afterprint',
-            () => {
-              window.clearTimeout(fallbackCleanupTimer);
-              cleanup();
-            },
-            { once: true }
-          );
-          win.focus();
-          win.print();
-        } catch {
-          window.clearTimeout(fallbackCleanupTimer);
-          if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-          openInNewTabFallback();
-        }
-      }, 150);
-    };
-
-    iframe.onerror = () => {
-      window.clearTimeout(fallbackCleanupTimer);
-      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-      openInNewTabFallback();
-    };
-
-    iframe.src = url;
-    document.body.appendChild(iframe);
   };
 
-  // Dual-mode Print pipeline: fast vector PDF print when clean, or plain-English choice modal if special characters were sanitized
-  const handlePrintPdf = async () => {
-    if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) return;
-    setIsBusy(true);
+  const handleChangePrintSettings = useCallback(
+    (next: PrintSettings) => {
+      setActivePrintSettings(next);
+      if (activeDocTabId) {
+        printSettingsByTabRef.current[activeDocTabId] = next;
+      }
+    },
+    [activeDocTabId]
+  );
+
+  // Open Print Studio modal (routes both top-bar Print button and Ctrl+P through HTML-iframe canvas print)
+  const handlePrintPdf = () => {
+    if (
+      !pdfDoc ||
+      !pdfBytes ||
+      !activeDocTabId ||
+      isBusy ||
+      isRenderingExactPrint ||
+      Boolean(deskewJobsByTab[activeDocTabId])
+    ) {
+      return;
+    }
+    const initial = resolveInitialPrintSettingsForTab(activeDocTabId);
+    printSettingsByTabRef.current[activeDocTabId] = initial;
+    setActivePrintSettings(initial);
+    setPrintModalOpen(true);
+  };
+
+  const handleCancelHtmlPrint = useCallback(() => {
+    printAbortControllerRef.current?.abort();
+  }, []);
+
+  // Universal memory-safe HTML-iframe canvas print pipeline (always opens native OS Print dialog, even when browser is set to "Download PDFs")
+  const handleExecuteHtmlPrint = async ({
+    pages,
+    settings,
+    customPaperSizes,
+  }: {
+    pages: number[];
+    settings: PrintSettings;
+    customPaperSizes: PrintCustomPaperSize[];
+  }) => {
+    if (!pdfDoc || !pdfBytes || !activeDocTabId || isRenderingExactPrint) return;
+    const pageCount = pdfDoc.numPages || numPages;
+    const isRegionMode = Boolean(settings.scope === 'region' && settings.printRegion);
+    const regionPageScope = settings.regionPageScope ?? 'current';
+    const validPages = Array.from(
+      new Set(pages.filter((p) => Number.isInteger(p) && p >= 1 && p <= pageCount))
+    ).sort((a, b) => a - b);
+    const targetPages =
+      isRegionMode && settings.printRegion && regionPageScope === 'current'
+        ? [Math.min(Math.max(1, settings.printRegion.pageNumber), pageCount)]
+        : applyPrintSubsetAndReverse(validPages, settings.subset, settings.reversePages);
+    if (targetPages.length === 0) return;
+
+    printAbortControllerRef.current?.abort();
+    const controller = new AbortController();
+    printAbortControllerRef.current = controller;
+    const { signal } = controller;
+
+    setIsRenderingExactPrint(true);
+    setPrintProgress({ current: 0, total: targetPages.length });
+
+    const createdBlobUrls: string[] = [];
+    const revokeAllBlobUrls = () => {
+      while (createdBlobUrls.length > 0) {
+        const url = createdBlobUrls.pop();
+        if (url) {
+          try {
+            URL.revokeObjectURL(url);
+          } catch {
+            // ignore revoke errors
+          }
+        }
+      }
+    };
+
+    const targetDpi =
+      settings.printAsImageDpi === 'auto'
+        ? targetPages.length <= 10
+          ? 240
+          : targetPages.length <= 30
+          ? 180
+          : 140
+        : settings.printAsImageDpi;
+    const desiredScale = targetDpi / 72;
+    const MAX_SIDE_PX = 4096;
+    const MAX_CANVAS_PIXELS = 200_000_000; // safely under Chromium's 268M pixel canvas limit
+    const effectiveScalePct = computeEffectiveScalePct(settings);
+    const marginIn = getSafePrinterMarginIn(settings.printerMarginIn);
+
+    interface RenderedPrintPageItem {
+      blobUrl: string;
+      paperWIn: number;
+      paperHIn: number;
+      scaledDocWIn: number;
+      scaledDocHIn: number;
+      isTile?: boolean;
+      tileLabel?: string;
+    }
+    const renderedPages: RenderedPrintPageItem[] = [];
+    let handedOffToIframe = false;
+
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'printing');
-      if (!freshBytes) return;
-      const printSanitizationSummary: ExportSanitizationSummary = {
-        operation: 'flatten-pdf',
-        fileName: fileName || 'document.pdf',
-        totalAffectedAnnotations: 0,
-        allStrippedOutliers: [],
-        allDiacriticFallbacks: [],
-        totalStrippedControls: 0,
-        totalTypographicNormalized: 0,
-        entries: [],
-        layoutWarnings: [],
-      };
-      const flattenedBytes = await flattenAnnotationsToPdf(
-        freshBytes,
-        annotations,
-        measureSettings,
-        undefined,
-        printSanitizationSummary
-      );
-      const hasSanitizedChars =
-        printSanitizationSummary.allStrippedOutliers.length > 0 ||
-        printSanitizationSummary.allDiacriticFallbacks.length > 0 ||
-        printSanitizationSummary.totalStrippedControls > 0;
-
-      if (!hasSanitizedChars) {
-        printPdfBlobBytes(flattenedBytes);
-      } else {
-        setPrintSanitizationPrompt({
-          summary: printSanitizationSummary,
-          fastPdfBytes: flattenedBytes,
-        });
+      if (!freshBytes || signal.aborted) {
+        revokeAllBlobUrls();
+        return;
       }
-    } catch (err) {
-      console.error(err);
-      showToast('Failed to prepare document for printing.');
-    } finally {
-      setIsBusy(false);
-    }
-  };
 
-  const handlePrintFastFromPrompt = () => {
-    if (!printSanitizationPrompt) return;
-    const { fastPdfBytes } = printSanitizationPrompt;
-    setPrintSanitizationPrompt(null);
-    printPdfBlobBytes(fastPdfBytes);
-  };
+      for (let i = 0; i < targetPages.length; i++) {
+        if (signal.aborted) break;
 
-  const handlePrintExactFromPrompt = async () => {
-    if (!pdfDoc || isRenderingExactPrint) return;
-    setIsRenderingExactPrint(true);
-    try {
-      const pageCount = pdfDoc.numPages || numPages;
-      const pageDataUrls: string[] = [];
-      const maxSidePx = 2600;
+        const pageNum = targetPages[i];
+        setPrintProgress({ current: i + 1, total: targetPages.length });
 
-      for (let pageNum = 1; pageNum <= pageCount; pageNum += 1) {
-        const page = await pdfDoc.getPage(pageNum);
-        const baseVp = page.getViewport({ scale: 1 });
-        const maxBaseSide = Math.max(1, Math.max(baseVp.width, baseVp.height));
-        const renderScale = Math.min(2.5, maxSidePx / maxBaseSide);
-        const vp = page.getViewport({ scale: renderScale });
-
+        let page: PDFPageProxy | null = null;
         const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(vp.width));
-        canvas.height = Math.max(1, Math.round(vp.height));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) continue;
 
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        try {
+          page = await pdfDoc.getPage(pageNum);
+          if (signal.aborted) break;
 
-        await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+          const baseVp = page.getViewport({ scale: 1 });
+          const fullDocWIn = Math.max(0.1, baseVp.width / 72);
+          const fullDocHIn = Math.max(0.1, baseVp.height / 72);
 
-        const pageAnnots = annotations.filter((a) => a.pageNumber === pageNum);
-        if (pageAnnots.length > 0) {
-          await drawAnnotationsOnThumbnailCanvas({
-            ctx,
-            pageAnnotations: pageAnnots,
-            canvasWidth: canvas.width,
-            canvasHeight: canvas.height,
-            baseWidthPt: baseVp.width,
-            baseHeightPt: baseVp.height,
-            measureSettings,
-            distanceScale,
-          });
+          const pageAnnots = annotations.filter((a) => a.pageNumber === pageNum);
+          const { shouldRenderPdfPage, filteredAnnotations } = filterAnnotationsForPrintWhat(
+            pageAnnots,
+            settings.printWhat
+          );
+
+          // Determine sub-region crop (Print Region OR Fit-to-Content ink trim OR full page)
+          let normCrop: NormRect = { x: 0, y: 0, width: 1, height: 1 };
+          if (isRegionMode && settings.printRegion) {
+            normCrop = {
+              x: settings.printRegion.x,
+              y: settings.printRegion.y,
+              width: settings.printRegion.width,
+              height: settings.printRegion.height,
+            };
+          } else if (settings.fitToContent) {
+            const detectCanvas = document.createElement('canvas');
+            try {
+              const detectScale = Math.min(
+                1.5,
+                900 / Math.max(1, baseVp.width, baseVp.height)
+              );
+              const detectVp = page.getViewport({ scale: detectScale });
+              detectCanvas.width = Math.max(1, Math.round(detectVp.width));
+              detectCanvas.height = Math.max(1, Math.round(detectVp.height));
+              const dCtx = detectCanvas.getContext('2d', { willReadFrequently: true });
+              if (dCtx) {
+                dCtx.fillStyle = '#ffffff';
+                dCtx.fillRect(0, 0, detectCanvas.width, detectCanvas.height);
+                if (shouldRenderPdfPage) {
+                  const dTask = page.render({
+                    canvas: detectCanvas,
+                    canvasContext: dCtx,
+                    viewport: detectVp,
+                  });
+                  await dTask.promise;
+                }
+                if (!signal.aborted && filteredAnnotations.length > 0) {
+                  await drawAnnotationsOnThumbnailCanvas({
+                    ctx: dCtx,
+                    pageAnnotations: filteredAnnotations,
+                    canvasWidth: detectCanvas.width,
+                    canvasHeight: detectCanvas.height,
+                    baseWidthPt: baseVp.width,
+                    baseHeightPt: baseVp.height,
+                    measureSettings,
+                    distanceScale,
+                  });
+                }
+                if (!signal.aborted) {
+                  const detected = detectInkBoundingBoxNorm(detectCanvas, fullDocWIn, fullDocHIn);
+                  if (detected) {
+                    normCrop = detected;
+                  }
+                }
+              }
+            } finally {
+              detectCanvas.width = 0;
+              detectCanvas.height = 0;
+            }
+          }
+
+          if (signal.aborted) break;
+
+          const isCropped =
+            normCrop.x > 0.001 ||
+            normCrop.y > 0.001 ||
+            normCrop.width < 0.999 ||
+            normCrop.height < 0.999;
+
+          const cropWIn = Math.max(0.05, fullDocWIn * normCrop.width);
+          const cropHIn = Math.max(0.05, fullDocHIn * normCrop.height);
+          const cropWidthPt = Math.max(1, baseVp.width * normCrop.width);
+          const cropHeightPt = Math.max(1, baseVp.height * normCrop.height);
+
+          const { paperWIn, paperHIn } = resolvePrintPaperDimensionsIn(
+            cropWIn,
+            cropHIn,
+            settings.paperSizeId,
+            customPaperSizes,
+            settings.orientation,
+            settings.autoRotate
+          );
+
+          // Scale based on the cropped region so detail boxes on huge blueprints print at full 240-300 DPI
+          const maxCropSidePt = Math.max(1, cropWidthPt, cropHeightPt);
+          const cropAreaPt = Math.max(1, cropWidthPt * cropHeightPt);
+          const renderScale = Math.min(
+            desiredScale,
+            MAX_SIDE_PX / maxCropSidePt,
+            Math.sqrt(MAX_CANVAS_PIXELS / cropAreaPt)
+          );
+
+          const fullScaledW = baseVp.width * renderScale;
+          const fullScaledH = baseVp.height * renderScale;
+          const originXPx = isCropped ? normCrop.x * fullScaledW : 0;
+          const originYPx = isCropped ? normCrop.y * fullScaledH : 0;
+
+          const vp = isCropped
+            ? page.getViewport({
+                scale: renderScale,
+                offsetX: -originXPx,
+                offsetY: -originYPx,
+              })
+            : page.getViewport({ scale: renderScale });
+
+          canvas.width = Math.max(
+            1,
+            Math.round(isCropped ? cropWidthPt * renderScale : vp.width)
+          );
+          canvas.height = Math.max(
+            1,
+            Math.round(isCropped ? cropHeightPt * renderScale : vp.height)
+          );
+          const ctx = canvas.getContext('2d', { willReadFrequently: settings.blackAndWhite });
+          if (!ctx) continue;
+
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+          if (shouldRenderPdfPage) {
+            const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
+            const onAbortRender = () => {
+              try {
+                renderTask.cancel();
+              } catch {
+                // ignore cancel errors
+              }
+            };
+            signal.addEventListener('abort', onAbortRender, { once: true });
+            try {
+              await renderTask.promise;
+            } catch (renderErr: unknown) {
+              if (
+                signal.aborted ||
+                (renderErr instanceof Error && renderErr.name === 'RenderingCancelledException')
+              ) {
+                break;
+              }
+              throw renderErr;
+            } finally {
+              signal.removeEventListener('abort', onAbortRender);
+            }
+          }
+
+          if (signal.aborted) break;
+
+          if (filteredAnnotations.length > 0) {
+            if (isCropped) {
+              ctx.save();
+              ctx.translate(-originXPx, -originYPx);
+              await drawAnnotationsOnThumbnailCanvas({
+                ctx,
+                pageAnnotations: filteredAnnotations,
+                canvasWidth: fullScaledW,
+                canvasHeight: fullScaledH,
+                baseWidthPt: baseVp.width,
+                baseHeightPt: baseVp.height,
+                measureSettings,
+                distanceScale,
+              });
+              ctx.restore();
+            } else {
+              await drawAnnotationsOnThumbnailCanvas({
+                ctx,
+                pageAnnotations: filteredAnnotations,
+                canvasWidth: canvas.width,
+                canvasHeight: canvas.height,
+                baseWidthPt: baseVp.width,
+                baseHeightPt: baseVp.height,
+                measureSettings,
+                distanceScale,
+              });
+            }
+          }
+
+          if (signal.aborted) break;
+
+          // Monochrome / Grayscale post-processing
+          if (settings.blackAndWhite) {
+            applyHighContrastBlackAndWhitePass(canvas, 228);
+          } else if (settings.grayscale) {
+            ctx.save();
+            ctx.globalCompositeOperation = 'saturation';
+            ctx.fillStyle = '#808080';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.restore();
+          }
+
+          const scaledDocWIn = cropWIn * (effectiveScalePct / 100);
+          const scaledDocHIn = cropHIn * (effectiveScalePct / 100);
+          const tileGrid = settings.tileLargePages
+            ? computeTileGrid(
+                scaledDocWIn,
+                scaledDocHIn,
+                paperWIn,
+                paperHIn,
+                settings.tileOverlapIn,
+                marginIn
+              )
+            : null;
+
+          if (tileGrid && tileGrid.totalTiles > 1) {
+            // Slice rendered canvas into cols x rows tiles with configured overlap
+            for (let r = 0; r < tileGrid.rows; r++) {
+              if (signal.aborted) break;
+              for (let c = 0; c < tileGrid.cols; c++) {
+                if (signal.aborted) break;
+                const tileOriginXIn = c * tileGrid.stepW;
+                const tileOriginYIn = r * tileGrid.stepH;
+                const tileSliceWIn = Math.min(
+                  tileGrid.printableW,
+                  Math.max(0.01, scaledDocWIn - tileOriginXIn)
+                );
+                const tileSliceHIn = Math.min(
+                  tileGrid.printableH,
+                  Math.max(0.01, scaledDocHIn - tileOriginYIn)
+                );
+
+                const sx = Math.max(
+                  0,
+                  Math.min(canvas.width - 1, Math.round((tileOriginXIn / scaledDocWIn) * canvas.width))
+                );
+                const sy = Math.max(
+                  0,
+                  Math.min(
+                    canvas.height - 1,
+                    Math.round((tileOriginYIn / scaledDocHIn) * canvas.height)
+                  )
+                );
+                const sw = Math.max(
+                  1,
+                  Math.min(
+                    canvas.width - sx,
+                    Math.round((tileSliceWIn / scaledDocWIn) * canvas.width)
+                  )
+                );
+                const sh = Math.max(
+                  1,
+                  Math.min(
+                    canvas.height - sy,
+                    Math.round((tileSliceHIn / scaledDocHIn) * canvas.height)
+                  )
+                );
+
+                const tileCanvas = document.createElement('canvas');
+                try {
+                  tileCanvas.width = sw;
+                  tileCanvas.height = sh;
+                  const tCtx = tileCanvas.getContext('2d');
+                  if (!tCtx) continue;
+                  tCtx.fillStyle = '#ffffff';
+                  tCtx.fillRect(0, 0, sw, sh);
+                  tCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+                  const tileBlob = await new Promise<Blob | null>((res) =>
+                    tileCanvas.toBlob(res, 'image/png')
+                  );
+                  if (signal.aborted) break;
+                  if (tileBlob) {
+                    const blobUrl = URL.createObjectURL(tileBlob);
+                    createdBlobUrls.push(blobUrl);
+                    const tileIndex = r * tileGrid.cols + c + 1;
+                    renderedPages.push({
+                      blobUrl,
+                      paperWIn,
+                      paperHIn,
+                      scaledDocWIn: tileSliceWIn,
+                      scaledDocHIn: tileSliceHIn,
+                      isTile: true,
+                      tileLabel: `Page ${pageNum} · Tile ${tileIndex}/${tileGrid.totalTiles} (R${
+                        r + 1
+                      }·C${c + 1})`,
+                    });
+                  }
+                } finally {
+                  tileCanvas.width = 0;
+                  tileCanvas.height = 0;
+                }
+              }
+            }
+          } else {
+            const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
+            if (signal.aborted) break;
+
+            if (blob) {
+              const blobUrl = URL.createObjectURL(blob);
+              createdBlobUrls.push(blobUrl);
+              renderedPages.push({
+                blobUrl,
+                paperWIn,
+                paperHIn,
+                scaledDocWIn,
+                scaledDocHIn,
+              });
+            }
+          }
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+          if (page) {
+            const win = virtualWindowRef.current;
+            if (pageNum < win.start || pageNum > win.end) {
+              try {
+                page.cleanup();
+              } catch {
+                // ignore cleanup errors
+              }
+            }
+          }
         }
 
-        pageDataUrls.push(canvas.toDataURL('image/png'));
+        if (signal.aborted) break;
+        await new Promise<void>((r) => window.setTimeout(r, 0));
       }
 
-      // PORTABILITY-AUDIT [Linux, macOS]: Hidden-iframe contentWindow.print() for rasterized exact-appearance page printing.
+      if (signal.aborted) {
+        revokeAllBlobUrls();
+        return;
+      }
+
+      if (renderedPages.length === 0) {
+        showToast('No pages were available to print.');
+        return;
+      }
+
+      // PORTABILITY-AUDIT [Linux, macOS]: Hidden text/html iframe contentWindow.print() with Blob URL PNG <img> elements.
       const iframe = document.createElement('iframe');
       iframe.style.position = 'fixed';
       iframe.style.right = '0';
@@ -3958,28 +6411,44 @@ export default function App() {
       const printWin = iframe.contentWindow;
       if (!printDoc || !printWin) {
         if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-        showToast('Could not open exact print frame.');
+        revokeAllBlobUrls();
+        showToast('Could not open print frame.');
         return;
       }
 
       printDoc.open();
-      printDoc.write('<!DOCTYPE html><html><head><title>Print Document</title></head><body></body></html>');
+      printDoc.write(
+        '<!DOCTYPE html><html><head><title>Print Document</title></head><body></body></html>'
+      );
       printDoc.close();
+
+      const firstPage = renderedPages[0];
+      const namedPageRules = renderedPages
+        .map(
+          (item, idx) =>
+            `@page hez-p-${idx} { size: ${item.paperWIn.toFixed(4)}in ${item.paperHIn.toFixed(
+              4
+            )}in; margin: 0; }`
+        )
+        .join('\n');
 
       const styleEl = printDoc.createElement('style');
       styleEl.textContent = `
-        @page { margin: 0; }
+        @page {
+          size: ${firstPage.paperWIn.toFixed(4)}in ${firstPage.paperHIn.toFixed(4)}in;
+          margin: 0;
+        }
+        ${namedPageRules}
         html, body {
           margin: 0;
           padding: 0;
           background: #ffffff;
         }
         .hez-print-page {
-          width: 100vw;
-          height: 100vh;
-          display: flex;
-          align-items: center;
-          justify-content: center;
+          position: relative;
+          margin: 0;
+          padding: 0;
+          background: #ffffff;
           page-break-after: always;
           break-after: page;
           overflow: hidden;
@@ -3989,23 +6458,147 @@ export default function App() {
           break-after: auto;
         }
         .hez-print-page img {
+          position: absolute;
           display: block;
-          max-width: 100%;
-          max-height: 100%;
-          width: auto;
-          height: auto;
-          object-fit: contain;
+          max-width: none;
+          max-height: none;
+          ${settings.grayscale && !settings.blackAndWhite ? 'filter: grayscale(1);' : ''}
+        }
+        .hez-crop-mark {
+          position: absolute;
+          width: 0.18in;
+          height: 0.18in;
+          pointer-events: none;
+          box-sizing: border-box;
+        }
+        .hez-tile-label {
+          position: absolute;
+          top: 0.06in;
+          left: ${Math.max(0.12, marginIn).toFixed(4)}in;
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          font-size: 7pt;
+          color: #64748b;
+          pointer-events: none;
         }
       `;
       printDoc.head.appendChild(styleEl);
 
       const loadPromises: Promise<void>[] = [];
-      for (const dataUrl of pageDataUrls) {
+      renderedPages.forEach((item, idx) => {
         const wrapper = printDoc.createElement('div');
         wrapper.className = 'hez-print-page';
+        wrapper.style.setProperty('page', `hez-p-${idx}`);
+        wrapper.style.width = `${item.paperWIn.toFixed(4)}in`;
+        wrapper.style.height = `${item.paperHIn.toFixed(4)}in`;
+
         const img = printDoc.createElement('img');
-        img.src = dataUrl;
+        img.src = item.blobUrl;
+        img.style.width = `${item.scaledDocWIn.toFixed(4)}in`;
+        img.style.height = `${item.scaledDocHIn.toFixed(4)}in`;
+        if (item.isTile) {
+          img.style.left = `${marginIn.toFixed(4)}in`;
+          img.style.top = `${marginIn.toFixed(4)}in`;
+        } else if (settings.autoCenter) {
+          img.style.left = '50%';
+          img.style.top = '50%';
+          img.style.transform = 'translate(-50%, -50%)';
+        } else {
+          img.style.left = '0';
+          img.style.top = '0';
+        }
         wrapper.appendChild(img);
+
+        if (item.isTile) {
+          // Subtle corner alignment / cut marks around the tile printable region
+          const m = marginIn;
+          const tileRight = Math.max(m, item.paperWIn - (m + item.scaledDocWIn));
+          const tileBottom = Math.max(m, item.paperHIn - (m + item.scaledDocHIn));
+          const tileCorners: Array<Record<string, string>> = [
+            {
+              left: `${m.toFixed(4)}in`,
+              top: `${m.toFixed(4)}in`,
+              borderTop: '0.6pt solid #334155',
+              borderLeft: '0.6pt solid #334155',
+            },
+            {
+              right: `${tileRight.toFixed(4)}in`,
+              top: `${m.toFixed(4)}in`,
+              borderTop: '0.6pt solid #334155',
+              borderRight: '0.6pt solid #334155',
+            },
+            {
+              left: `${m.toFixed(4)}in`,
+              bottom: `${tileBottom.toFixed(4)}in`,
+              borderBottom: '0.6pt solid #334155',
+              borderLeft: '0.6pt solid #334155',
+            },
+            {
+              right: `${tileRight.toFixed(4)}in`,
+              bottom: `${tileBottom.toFixed(4)}in`,
+              borderBottom: '0.6pt solid #334155',
+              borderRight: '0.6pt solid #334155',
+            },
+          ];
+          for (const styles of tileCorners) {
+            const mark = printDoc.createElement('div');
+            mark.className = 'hez-crop-mark';
+            Object.assign(mark.style, styles);
+            wrapper.appendChild(mark);
+          }
+          if (item.tileLabel) {
+            const lbl = printDoc.createElement('div');
+            lbl.className = 'hez-tile-label';
+            lbl.textContent = item.tileLabel;
+            wrapper.appendChild(lbl);
+          }
+        } else if (settings.bleedMarks) {
+          const insetX = settings.autoCenter
+            ? Math.max(0.15, (item.paperWIn - item.scaledDocWIn) / 2)
+            : 0.15;
+          const insetRight = settings.autoCenter
+            ? Math.max(0.15, (item.paperWIn - item.scaledDocWIn) / 2)
+            : Math.max(0.15, item.paperWIn - item.scaledDocWIn);
+          const insetY = settings.autoCenter
+            ? Math.max(0.15, (item.paperHIn - item.scaledDocHIn) / 2)
+            : 0.15;
+          const insetBottom = settings.autoCenter
+            ? Math.max(0.15, (item.paperHIn - item.scaledDocHIn) / 2)
+            : Math.max(0.15, item.paperHIn - item.scaledDocHIn);
+
+          const corners: Array<Record<string, string>> = [
+            {
+              left: `${insetX.toFixed(4)}in`,
+              top: `${insetY.toFixed(4)}in`,
+              borderTop: '0.75pt solid #000',
+              borderLeft: '0.75pt solid #000',
+            },
+            {
+              right: `${insetRight.toFixed(4)}in`,
+              top: `${insetY.toFixed(4)}in`,
+              borderTop: '0.75pt solid #000',
+              borderRight: '0.75pt solid #000',
+            },
+            {
+              left: `${insetX.toFixed(4)}in`,
+              bottom: `${insetBottom.toFixed(4)}in`,
+              borderBottom: '0.75pt solid #000',
+              borderLeft: '0.75pt solid #000',
+            },
+            {
+              right: `${insetRight.toFixed(4)}in`,
+              bottom: `${insetBottom.toFixed(4)}in`,
+              borderBottom: '0.75pt solid #000',
+              borderRight: '0.75pt solid #000',
+            },
+          ];
+          for (const styles of corners) {
+            const mark = printDoc.createElement('div');
+            mark.className = 'hez-crop-mark';
+            Object.assign(mark.style, styles);
+            wrapper.appendChild(mark);
+          }
+        }
+
         printDoc.body.appendChild(wrapper);
         loadPromises.push(
           typeof img.decode === 'function'
@@ -4019,10 +6612,100 @@ export default function App() {
                 }
               })
         );
-      }
+      });
 
       await Promise.all(loadPromises);
-      setPrintSanitizationPrompt(null);
+
+      if (signal.aborted) {
+        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+        revokeAllBlobUrls();
+        return;
+      }
+
+      // Record this print job into per-tab Print History (newest first, capped at 100, saved to IndexedDB & .hez)
+      const printedAt = Date.now();
+      const tabIdAtPrint = activeDocTabId;
+      const paperSpec = getPaperSpecById(settings.paperSizeId, customPaperSizes);
+      let sourceLabel = 'Print';
+      if (settings.scope === 'queue') {
+        const matchedQ = pageQueues.find((q) => q.id === settings.selectedQueueId);
+        if (matchedQ) {
+          const savedSorted = normalizeQueuePages(matchedQ.pages, pageCount);
+          const sameAsSaved =
+            savedSorted.length === validPages.length &&
+            savedSorted.every((p, idx) => p === validPages[idx]);
+          sourceLabel = sameAsSaved
+            ? `Page Queue: "${matchedQ.name}"`
+            : `Page Queue: "${matchedQ.name}" (modified)`;
+        } else {
+          sourceLabel = 'Page Queue';
+        }
+      } else if (settings.scope === 'region') {
+        if (regionPageScope === 'queue') {
+          const rq = pageQueues.find(
+            (q) => q.id === (settings.regionQueueId || settings.selectedQueueId)
+          );
+          sourceLabel = rq ? `Print region · Queue "${rq.name}"` : 'Print region';
+        } else {
+          sourceLabel = 'Print region';
+        }
+      } else if (settings.scope === 'current') {
+        sourceLabel = 'Current page';
+      } else if (settings.scope === 'all') {
+        sourceLabel = 'All pages';
+      } else {
+        sourceLabel = 'Custom pages';
+      }
+
+      let sheetNumbers: string[] | undefined;
+      if (viewModeRef.current === 'blueprint') {
+        const metaMap = getCachedBlueprintSheetMeta(tabIdAtPrint, pdfDocRevisionRef.current);
+        const collected: string[] = [];
+        for (const p of targetPages) {
+          const sn = metaMap.get(p)?.sheetNumber;
+          if (sn && sn.trim()) collected.push(sn.trim());
+        }
+        if (collected.length > 0) {
+          sheetNumbers = collected;
+        }
+      }
+
+      const historyEntry: PrintHistoryEntry = {
+        id: `ph-${printedAt}-${Math.random().toString(36).slice(2, 7)}`,
+        printedAt,
+        pages: [...targetPages],
+        pageRangeLabel: formatPageRange(targetPages) || targetPages.join(', '),
+        ...(sheetNumbers ? { sheetNumbers } : {}),
+        sourceLabel,
+        paperLabel: paperSpec.shortLabel || paperSpec.label,
+        paperWidthIn: Number(firstPage.paperWIn.toFixed(3)),
+        paperHeightIn: Number(firstPage.paperHIn.toFixed(3)),
+        effectiveScalePct,
+        settings: {
+          ...settings,
+          printRegion: settings.printRegion ? { ...settings.printRegion } : settings.printRegion,
+        },
+      };
+
+      const nextHistory = [historyEntry, ...printHistoryRef.current].slice(0, 100);
+      printHistoryRef.current = nextHistory;
+      if (activeDocTabIdRef.current === tabIdAtPrint) {
+        setPrintHistory(nextHistory);
+      }
+      setDocTabs((prevTabs) =>
+        prevTabs.map((t) => {
+          if (t.id !== tabIdAtPrint) return t;
+          const updatedTab: PdfDocumentTab = {
+            ...t,
+            printHistory: nextHistory,
+            updatedAt: printedAt,
+          };
+          void savePersistedTabState(extractTabStateForStorage(updatedTab));
+          return updatedTab;
+        })
+      );
+
+      setPrintModalOpen(false);
 
       let cleaned = false;
       const cleanup = () => {
@@ -4031,6 +6714,7 @@ export default function App() {
         if (iframe.parentNode) {
           iframe.parentNode.removeChild(iframe);
         }
+        revokeAllBlobUrls();
       };
       const fallbackTimer = window.setTimeout(cleanup, 120000);
       printWin.addEventListener(
@@ -4041,13 +6725,23 @@ export default function App() {
         },
         { once: true }
       );
+      handedOffToIframe = true;
       printWin.focus();
       printWin.print();
     } catch (err) {
-      console.error(err);
-      showToast('Failed to prepare exact print pages.');
+      if (!signal.aborted) {
+        console.error('Failed to prepare pages for printing:', err);
+        showToast('Failed to prepare document for printing.');
+      }
+      if (!handedOffToIframe) {
+        revokeAllBlobUrls();
+      }
     } finally {
+      if (printAbortControllerRef.current === controller) {
+        printAbortControllerRef.current = null;
+      }
       setIsRenderingExactPrint(false);
+      setPrintProgress(null);
     }
   };
 
@@ -4078,9 +6772,27 @@ export default function App() {
     if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
     const targetSet = new Set(targetPages);
     setIsBusy(true);
+    let pushedUndo: StructuralUndoPayload | null = null;
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'rotating pages');
       if (!freshBytes) return false;
+      if (activeDocTabId) {
+        pushedUndo = await pushStructuralUndoPoint({
+          tabId: activeDocTabId,
+          label: targetPages.length === 1 ? 'Rotate Page' : `Rotate ${targetPages.length} Pages`,
+          preBytes: freshBytes,
+          cacheOp: { kind: 'rotate', pages: [...targetPages] },
+          preAnnotations: annotationsRef.current,
+          prePageQueues: pageQueuesRef.current,
+          preActiveQueueId: activePageQueueIdRef.current,
+          focusPage: targetPages[0] ?? currentPageRef.current,
+          prePageDimensions: pageDimensionsRef.current,
+          preImportedPageGroups: importedPageGroupsRef.current,
+          preOcrBlocks: ocrBlocksRef.current,
+          preOcrPageMeta: ocrPageMetaRef.current,
+          preDetectedLinesByPage: detectedLinesByPageRef.current,
+        });
+      }
       const next = await rotatePdfPages(freshBytes, targetPages, delta);
       setAnnotations((prev) =>
         rotateAnnotationsForPages(prev, targetPages, delta, {
@@ -4089,8 +6801,6 @@ export default function App() {
           pageDimensions,
         })
       );
-      setUndoStack([]);
-      setRedoStack([]);
       setOcrBlocks((prev) => prev.filter((b) => !targetSet.has(b.pageNumber)));
       setOcrPageMeta((prev) => {
         const copy = { ...prev };
@@ -4120,7 +6830,11 @@ export default function App() {
         return nextDims;
       });
       if (activeDocTabId) {
-        pageRenderCache.invalidatePages(activeDocTabId, targetPages);
+        await pageRenderCache.applyStructuralCacheTransform(
+          activeDocTabId,
+          { kind: 'rotate', pages: targetPages },
+          'forward'
+        );
         invalidateDocSnapTargets(activeDocTabId);
       }
       setPdfBytes(next);
@@ -4151,6 +6865,7 @@ export default function App() {
       }
       return true;
     } catch (err) {
+      rollbackStructuralUndoPoint(activeDocTabId, pushedUndo?.blobKey ?? null);
       console.error('Rotate pages failed:', err);
       showToast('Could not rotate selected page(s).');
       return false;
@@ -4249,6 +6964,44 @@ export default function App() {
       (options.explicitContext
         ? options.explicitContext.initialOriginalRawBytes
         : originalRawPdfBytes) || batchPreBytes;
+    const tabForSnapshot = docTabsRef.current.find((t) => t.id === tabId);
+    const batchPrePageQueues =
+      activeDocTabIdRef.current === tabId
+        ? clonePageQueuesSnapshot(pageQueuesRef.current)
+        : clonePageQueuesSnapshot(tabForSnapshot?.pageQueues || []);
+    const batchPreActiveQueueId =
+      activeDocTabIdRef.current === tabId
+        ? activePageQueueIdRef.current
+        : tabForSnapshot?.activePageQueueId ?? null;
+    const batchPreImportedGroups =
+      activeDocTabIdRef.current === tabId
+        ? cloneImportedPageGroupsSnapshot(importedPageGroupsRef.current)
+        : cloneImportedPageGroupsSnapshot(tabForSnapshot?.importedPageGroups || []);
+    let deskewUndoEntry: StructuralUndoPayload | null = null;
+    const deskewMutatedPages = new Set<number>();
+    const ensureDeskewUndoPoint = async (mutatedPageNum: number) => {
+      deskewMutatedPages.add(mutatedPageNum);
+      const sortedMutated = Array.from(deskewMutatedPages).sort((a, b) => a - b);
+      if (!deskewUndoEntry) {
+        deskewUndoEntry = await pushStructuralUndoPoint({
+          tabId,
+          label: options.detectCoarseFirst ? 'Fix Scan / Deskew' : 'Deskew Pages',
+          preBytes: batchPreBytes,
+          cacheOp: { kind: 'deskew', pages: sortedMutated },
+          preAnnotations: batchPreAnnots,
+          prePageQueues: batchPrePageQueues,
+          preActiveQueueId: batchPreActiveQueueId,
+          focusPage: mutatedPageNum,
+          prePageDimensions: batchPreDimensions,
+          preImportedPageGroups: batchPreImportedGroups,
+          preOcrBlocks: batchPreOcrBlocks,
+          preOcrPageMeta: batchPreOcrMeta,
+          preDetectedLinesByPage: batchPreDetectedLines,
+        });
+      } else if (deskewUndoEntry.cacheOp.kind === 'deskew') {
+        deskewUndoEntry.cacheOp.pages = sortedMutated;
+      }
+    };
 
     let workingBytes = batchPreBytes;
     let workingAnnotations = batchPreAnnots;
@@ -4620,12 +7373,17 @@ export default function App() {
               await runWithDeskewPdfLock(tabId, async () => {
                 if (abortCtrl.signal.aborted) return;
                 if (coarseDelta !== 0) {
+                  await ensureDeskewUndoPoint(pNum);
                   const doc = await ensureWorkingPdfDoc();
                   await syncMidBatchRevertsIntoWorkingDoc(doc, pNum);
                   const commitBytes = await doc.save({ useObjectStreams: false });
                   workingBytes = commitBytes;
                   pendingBinaryPersistBytes = commitBytes;
-                  pageRenderCache.invalidatePages(tabId, [pNum]);
+                  await pageRenderCache.applyStructuralCacheTransform(
+                    tabId,
+                    { kind: 'deskew', pages: [pNum] },
+                    'forward'
+                  );
                   invalidateDocSnapTargets(tabId);
                   if (activeDocTabIdRef.current === tabId) {
                     pdfBytesRef.current = commitBytes;
@@ -4998,6 +7756,7 @@ export default function App() {
               await runWithDeskewPdfLock(tabId, async () => {
                 if (abortCtrl.signal.aborted) return;
 
+                await ensureDeskewUndoPoint(pNum);
                 let commitBytes = workingBytes;
                 const hadNewReverts = await syncMidBatchRevertsIntoWorkingDoc(
                   docForStraighten,
@@ -5008,7 +7767,11 @@ export default function App() {
                 }
                 workingBytes = commitBytes;
                 pendingBinaryPersistBytes = commitBytes;
-                pageRenderCache.invalidatePages(tabId, [pNum]);
+                await pageRenderCache.applyStructuralCacheTransform(
+                  tabId,
+                  { kind: 'deskew', pages: [pNum] },
+                  'forward'
+                );
                 invalidateDocSnapTargets(tabId);
 
                 if (activeDocTabIdRef.current === tabId) {
@@ -5036,8 +7799,6 @@ export default function App() {
                     return next;
                   });
                   setSearchMatches([]);
-                  setUndoStack([]);
-                  setRedoStack([]);
                   setPdfBytes(commitBytes);
                 }
                 setDocTabs((prevTabs) =>
@@ -5065,8 +7826,6 @@ export default function App() {
                       ocrBlocks: t.ocrBlocks.filter((b) => b.pageNumber !== pNum),
                       ocrPageMeta: nextOcrMeta,
                       detectedLinesByPage: nextLines,
-                      undoStack: [],
-                      redoStack: [],
                       updatedAt: Date.now(),
                     };
                     void savePersistedTabState(extractTabStateForStorage(updatedTab));
@@ -5437,6 +8196,7 @@ export default function App() {
     getOcrGeometryEngine().clearDocCache(tabId);
     setIsRevertingStraighten(true);
 
+    const pushedUndoHolder: { blobKey: string | null } = { blobKey: null };
     try {
       await runWithDeskewPdfLock(tabId, async () => {
         const curLiveBytes = pdfBytesRef.current;
@@ -5444,6 +8204,25 @@ export default function App() {
         const hasKeptPages = (deskewKeptPagesByTabRef.current[tabId]?.size ?? 0) > 0;
         const canFastSwapFullDoc =
           !isBatchActive && !hasKeptPages && inspection.items.length === 1;
+
+        if (curLiveBytes) {
+          const pushed = await pushStructuralUndoPoint({
+            tabId,
+            label: 'Revert Straighten',
+            preBytes: curLiveBytes,
+            cacheOp: { kind: 'deskew', pages: [pNum] },
+            preAnnotations: annotationsRef.current,
+            prePageQueues: pageQueuesRef.current,
+            preActiveQueueId: activePageQueueIdRef.current,
+            focusPage: pNum,
+            prePageDimensions: pageDimensionsRef.current,
+            preImportedPageGroups: importedPageGroupsRef.current,
+            preOcrBlocks: ocrBlocksRef.current,
+            preOcrPageMeta: ocrPageMetaRef.current,
+            preDetectedLinesByPage: detectedLinesByPageRef.current,
+          });
+          pushedUndoHolder.blobKey = pushed?.blobKey ?? null;
+        }
 
         let nextBytes = inspection.previousPdfBytes;
         if (!canFastSwapFullDoc && curLiveBytes) {
@@ -5487,10 +8266,12 @@ export default function App() {
           }));
         }
 
-        setUndoStack([]);
-        setRedoStack([]);
         setSearchMatches([]);
-        pageRenderCache.invalidatePages(tabId, [pNum]);
+        await pageRenderCache.applyStructuralCacheTransform(
+          tabId,
+          { kind: 'deskew', pages: [pNum] },
+          'forward'
+        );
         invalidateDocSnapTargets(tabId);
         pdfBytesRef.current = nextBytes;
         setPdfBytes(nextBytes);
@@ -5574,6 +8355,7 @@ export default function App() {
       }
       showToast(`Reverted straightening on Page ${pNum}.`);
     } catch (err) {
+      rollbackStructuralUndoPoint(tabId, pushedUndoHolder.blobKey);
       console.error('Revert straightening failed:', err);
       showToast(`Could not revert straightening on Page ${pNum}.`);
     } finally {
@@ -5586,10 +8368,10 @@ export default function App() {
     isRevertingStraighten,
     jumpToPage,
     originalRawPdfBytes,
+    pushStructuralUndoPoint,
+    rollbackStructuralUndoPoint,
     runWithDeskewPdfLock,
     setAnnotations,
-    setRedoStack,
-    setUndoStack,
     showToast,
     straightenInspectionByTab,
   ]);
@@ -5608,10 +8390,30 @@ export default function App() {
     getOcrGeometryEngine().clearDocCache(tabId);
     setIsRevertingStraighten(true);
 
+    const sortedRevertedPages = Array.from(new Set(revertedPages)).sort((a, b) => a - b);
+    const pushedUndoHolder: { blobKey: string | null } = { blobKey: null };
     try {
       await runWithDeskewPdfLock(tabId, async () => {
         const curLiveBytes = pdfBytesRef.current;
         const hasKeptPages = (deskewKeptPagesByTabRef.current[tabId]?.size ?? 0) > 0;
+        if (curLiveBytes) {
+          const pushed = await pushStructuralUndoPoint({
+            tabId,
+            label: 'Revert Deskew',
+            preBytes: curLiveBytes,
+            cacheOp: { kind: 'deskew', pages: sortedRevertedPages },
+            preAnnotations: annotationsRef.current,
+            prePageQueues: pageQueuesRef.current,
+            preActiveQueueId: activePageQueueIdRef.current,
+            focusPage: sortedRevertedPages[0] ?? currentPageRef.current,
+            prePageDimensions: pageDimensionsRef.current,
+            preImportedPageGroups: importedPageGroupsRef.current,
+            preOcrBlocks: ocrBlocksRef.current,
+            preOcrPageMeta: ocrPageMetaRef.current,
+            preDetectedLinesByPage: detectedLinesByPageRef.current,
+          });
+          pushedUndoHolder.blobKey = pushed?.blobKey ?? null;
+        }
         let nextBytes = inspection.previousPdfBytes;
         if (hasKeptPages && curLiveBytes) {
           nextBytes = await restorePdfPagesFromSnapshot(
@@ -5661,10 +8463,14 @@ export default function App() {
           });
         }
 
-        setUndoStack([]);
-        setRedoStack([]);
         setSearchMatches([]);
-        pageRenderCache.invalidateTab(tabId);
+        await pageRenderCache.applyStructuralCacheTransform(
+          tabId,
+          { kind: 'deskew', pages: sortedRevertedPages },
+          'forward'
+        );
+        clearBlueprintSheetMetaCache(tabId);
+        clearPageDataHubRevision(tabId, pageRenderCache.getTabRevision(tabId));
         invalidateDocSnapTargets(tabId);
         pdfBytesRef.current = nextBytes;
         setPdfBytes(nextBytes);
@@ -5727,6 +8533,7 @@ export default function App() {
       setStraightenInspectionByTab((prev) => ({ ...prev, [tabId]: null }));
       showToast(`Reverted straightening on all ${revertedPages.length} page(s).`);
     } catch (err) {
+      rollbackStructuralUndoPoint(tabId, pushedUndoHolder.blobKey);
       console.error('Revert all straightening failed:', err);
       showToast('Could not revert straightening.');
     } finally {
@@ -5737,10 +8544,10 @@ export default function App() {
     cancelOcrJobForTab,
     isRevertingStraighten,
     originalRawPdfBytes,
+    pushStructuralUndoPoint,
+    rollbackStructuralUndoPoint,
     runWithDeskewPdfLock,
     setAnnotations,
-    setRedoStack,
-    setUndoStack,
     showToast,
     straightenInspectionByTab,
   ]);
@@ -5905,9 +8712,10 @@ export default function App() {
     setIsBusy(true);
 
     const targetSet = new Set(targetPages);
+    const preBytesForUndo = pdfBytesRef.current ?? pdfBytes;
     try {
       let geometryChanged = false;
-      let nextBytes = pdfBytesRef.current ?? pdfBytes;
+      let nextBytes = preBytesForUndo;
       const rotationDeltaByPage: Record<number, number> = {};
 
       if (geometryRevertRequested && origBytes) {
@@ -5997,6 +8805,23 @@ export default function App() {
       }
 
       if (geometryChanged) {
+        if (preBytesForUndo) {
+          await pushStructuralUndoPoint({
+            tabId: targetTabId,
+            label: 'Revert Scan Fix',
+            preBytes: preBytesForUndo,
+            cacheOp: { kind: 'deskew', pages: [...targetPages] },
+            preAnnotations: annotationsRef.current,
+            prePageQueues: pageQueuesRef.current,
+            preActiveQueueId: activePageQueueIdRef.current,
+            focusPage: targetPages[0] ?? currentPageRef.current,
+            prePageDimensions: pageDimensionsRef.current,
+            preImportedPageGroups: importedPageGroupsRef.current,
+            preOcrBlocks: ocrBlocksRef.current,
+            preOcrPageMeta: ocrPageMetaRef.current,
+            preDetectedLinesByPage: detectedLinesByPageRef.current,
+          });
+        }
         let nextAnnots = annotationsRef.current;
         for (const [pStr, revAngle] of Object.entries(rotationDeltaByPage)) {
           const p = Number(pStr);
@@ -6009,8 +8834,6 @@ export default function App() {
           }
         }
         setAnnotations(nextAnnots);
-        setUndoStack([]);
-        setRedoStack([]);
         setPageDimensions((prev) => {
           const nextDims = { ...prev };
           for (const [pStr, revAngle] of Object.entries(rotationDeltaByPage)) {
@@ -6033,7 +8856,13 @@ export default function App() {
           return copy;
         });
         setSearchMatches([]);
-        pageRenderCache.invalidatePages(targetTabId, targetPages);
+        await pageRenderCache.applyStructuralCacheTransform(
+          targetTabId,
+          { kind: 'deskew', pages: [...targetPages] },
+          'forward'
+        );
+        clearBlueprintSheetMetaCache(targetTabId);
+        clearPageDataHubTab(targetTabId);
         invalidateDocSnapTargets(targetTabId);
         pdfBytesRef.current = nextBytes;
         setPdfBytes(nextBytes);
@@ -6365,11 +9194,30 @@ export default function App() {
     cancelOcrJobForTab(activeDocTabId);
     if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
     setIsBusy(true);
+    let pushedUndo: StructuralUndoPayload | null = null;
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'inserting pages');
       if (!freshBytes) return;
       const prevTotal = Math.max(1, numPages);
       const dim = pageDimensions[currentPage] || { width: 612, height: 792 };
+      const shiftFrom = position === 'before' ? currentPage : currentPage + 1;
+      if (activeDocTabId) {
+        pushedUndo = await pushStructuralUndoPoint({
+          tabId: activeDocTabId,
+          label: 'Insert Blank Page',
+          preBytes: freshBytes,
+          cacheOp: { kind: 'insert', insertAtPage: shiftFrom, insertedCount: 1 },
+          preAnnotations: annotationsRef.current,
+          prePageQueues: pageQueuesRef.current,
+          preActiveQueueId: activePageQueueIdRef.current,
+          focusPage: shiftFrom,
+          prePageDimensions: pageDimensionsRef.current,
+          preImportedPageGroups: importedPageGroupsRef.current,
+          preOcrBlocks: ocrBlocksRef.current,
+          preOcrPageMeta: ocrPageMetaRef.current,
+          preDetectedLinesByPage: detectedLinesByPageRef.current,
+        });
+      }
       const next = await insertBlankPdfPage(
         freshBytes,
         currentPage,
@@ -6393,7 +9241,6 @@ export default function App() {
         }
       }
 
-      const shiftFrom = position === 'before' ? currentPage : currentPage + 1;
       setAnnotations((prev) =>
         prev.map((a) =>
           a.pageNumber >= shiftFrom ? { ...a, pageNumber: a.pageNumber + 1 } : a
@@ -6408,8 +9255,6 @@ export default function App() {
         shiftRecordOnInsert(prev, shiftFrom, 1, (m, nextNum) => ({ ...m, pageNumber: nextNum }))
       );
       setDetectedLinesByPage((prev) => shiftRecordOnInsert(prev, shiftFrom, 1));
-      setUndoStack([]);
-      setRedoStack([]);
       setPageDimensions((prev) => ({
         ...shiftRecordOnInsert(prev, shiftFrom, 1, (d, nextNum) => ({
           ...d,
@@ -6431,10 +9276,17 @@ export default function App() {
           prevTotal
         )
       );
+      setPageQueues((prev) => shiftPageQueuesOnInsert(prev, shiftFrom, 1));
       shiftAuxiliaryMetadataOnInsert(activeDocTabId, shiftFrom, 1);
 
       if (activeDocTabId) {
-        pageRenderCache.invalidateTab(activeDocTabId);
+        await pageRenderCache.applyStructuralCacheTransform(
+          activeDocTabId,
+          { kind: 'insert', insertAtPage: shiftFrom, insertedCount: 1 },
+          'forward'
+        );
+        clearBlueprintSheetMetaCache(activeDocTabId);
+        clearPageDataHubRevision(activeDocTabId, pageRenderCache.getTabRevision(activeDocTabId));
         invalidateDocSnapTargets(activeDocTabId);
       }
       setOriginalRawPdfBytes(nextOriginal);
@@ -6445,6 +9297,7 @@ export default function App() {
       setPageModalMode(null);
       showToast(`Inserted blank page ${position} Page ${currentPage}`);
     } catch (err) {
+      rollbackStructuralUndoPoint(activeDocTabId, pushedUndo?.blobKey ?? null);
       console.error('Insert blank page failed:', err);
       showToast('Could not insert blank page.');
     } finally {
@@ -6461,6 +9314,7 @@ export default function App() {
     cancelOcrJobForTab(activeDocTabId);
     if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
     setIsBusy(true);
+    let pushedUndo: StructuralUndoPayload | null = null;
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'merging PDF');
       if (!freshBytes) return;
@@ -6469,13 +9323,33 @@ export default function App() {
       const loaded = await loadPdfOrHezProject(rawExtBytes, {
         onPasswordPrompt: requestPdfPassword(file.name),
       });
+      const shiftFrom = position === 'before' ? currentPage : currentPage + 1;
+      if (activeDocTabId) {
+        pushedUndo = await pushStructuralUndoPoint({
+          tabId: activeDocTabId,
+          label: loaded.pageCount === 1 ? 'Insert Page' : 'Insert Pages',
+          preBytes: freshBytes,
+          cacheOp: { kind: 'insert', insertAtPage: shiftFrom, insertedCount: loaded.pageCount },
+          preAnnotations: annotationsRef.current,
+          prePageQueues: pageQueuesRef.current,
+          preActiveQueueId: activePageQueueIdRef.current,
+          focusPage: shiftFrom,
+          prePageDimensions: pageDimensionsRef.current,
+          preImportedPageGroups: importedPageGroupsRef.current,
+          preOcrBlocks: ocrBlocksRef.current,
+          preOcrPageMeta: ocrPageMetaRef.current,
+          preDetectedLinesByPage: detectedLinesByPageRef.current,
+        });
+      }
       const { bytes, insertedCount } = await mergeExternalPdf(
         freshBytes,
         loaded.workingPdfBytes,
         currentPage,
         position
       );
-      const shiftFrom = position === 'before' ? currentPage : currentPage + 1;
+      if (pushedUndo && pushedUndo.cacheOp.kind === 'insert') {
+        pushedUndo.cacheOp.insertedCount = insertedCount;
+      }
 
       let nextOriginal = bytes;
       const curOrigBytes = originalRawPdfBytesRef.current;
@@ -6537,8 +9411,6 @@ export default function App() {
         }
         return shifted;
       });
-      setUndoStack([]);
-      setRedoStack([]);
       setPageDimensions((prev) => {
         const shifted = shiftRecordOnInsert(prev, shiftFrom, insertedCount, (d, nextNum) => ({
           ...d,
@@ -6562,10 +9434,17 @@ export default function App() {
           prevTotal
         )
       );
+      setPageQueues((prev) => shiftPageQueuesOnInsert(prev, shiftFrom, insertedCount));
       shiftAuxiliaryMetadataOnInsert(activeDocTabId, shiftFrom, insertedCount);
 
       if (activeDocTabId) {
-        pageRenderCache.invalidateTab(activeDocTabId);
+        await pageRenderCache.applyStructuralCacheTransform(
+          activeDocTabId,
+          { kind: 'insert', insertAtPage: shiftFrom, insertedCount },
+          'forward'
+        );
+        clearBlueprintSheetMetaCache(activeDocTabId);
+        clearPageDataHubRevision(activeDocTabId, pageRenderCache.getTabRevision(activeDocTabId));
         invalidateDocSnapTargets(activeDocTabId);
       }
       setOriginalRawPdfBytes(nextOriginal);
@@ -6582,6 +9461,7 @@ export default function App() {
           : '';
       showToast(`Inserted ${insertedCount} page(s) from ${file.name}${repairNote}`);
     } catch (err) {
+      rollbackStructuralUndoPoint(activeDocTabId, pushedUndo?.blobKey ?? null);
       if (err instanceof PdfPasswordCancelledError) {
         showToast(`Merge cancelled — password required for ${file.name}.`);
       } else {
@@ -6613,6 +9493,7 @@ export default function App() {
     cancelOcrJobForTab(activeDocTabId);
     if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
     setIsBusy(true);
+    let pushedUndo: StructuralUndoPayload | null = null;
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'inserting pages');
       if (!freshBytes) return;
@@ -6658,11 +9539,33 @@ export default function App() {
         return;
       }
 
+      const expectedInserted = loadedEntries.reduce((sum, entry) => sum + entry.loaded.pageCount, 0);
+      if (activeDocTabId) {
+        pushedUndo = await pushStructuralUndoPoint({
+          tabId: activeDocTabId,
+          label: expectedInserted === 1 ? 'Insert Page' : 'Insert Pages',
+          preBytes: freshBytes,
+          cacheOp: { kind: 'insert', insertAtPage, insertedCount: expectedInserted },
+          preAnnotations: annotationsRef.current,
+          prePageQueues: pageQueuesRef.current,
+          preActiveQueueId: activePageQueueIdRef.current,
+          focusPage: insertAtPage,
+          prePageDimensions: pageDimensionsRef.current,
+          preImportedPageGroups: importedPageGroupsRef.current,
+          preOcrBlocks: ocrBlocksRef.current,
+          preOcrPageMeta: ocrPageMetaRef.current,
+          preDetectedLinesByPage: detectedLinesByPageRef.current,
+        });
+      }
+
       const mergeResult = await mergeExternalPdfsAtPosition(
         freshBytes,
         loadedEntries.map((entry) => entry.loaded.workingPdfBytes),
         insertAtPage
       );
+      if (pushedUndo && pushedUndo.cacheOp.kind === 'insert') {
+        pushedUndo.cacheOp.insertedCount = mergeResult.totalInserted;
+      }
 
       let nextOriginal = mergeResult.bytes;
       const curOrigBytes = originalRawPdfBytesRef.current;
@@ -6778,12 +9681,17 @@ export default function App() {
           prevTotal
         )
       );
+      setPageQueues((prev) => shiftPageQueuesOnInsert(prev, insertAtPage, totalInserted));
       shiftAuxiliaryMetadataOnInsert(activeDocTabId, insertAtPage, totalInserted);
 
-      setUndoStack([]);
-      setRedoStack([]);
       if (activeDocTabId) {
-        pageRenderCache.invalidateTab(activeDocTabId);
+        await pageRenderCache.applyStructuralCacheTransform(
+          activeDocTabId,
+          { kind: 'insert', insertAtPage, insertedCount: totalInserted },
+          'forward'
+        );
+        clearBlueprintSheetMetaCache(activeDocTabId);
+        clearPageDataHubRevision(activeDocTabId, pageRenderCache.getTabRevision(activeDocTabId));
         invalidateDocSnapTargets(activeDocTabId);
       }
       setOriginalRawPdfBytes(nextOriginal);
@@ -6809,6 +9717,7 @@ export default function App() {
         }.`
       );
     } catch (err) {
+      rollbackStructuralUndoPoint(activeDocTabId, pushedUndo?.blobKey ?? null);
       console.error('Insertion mode merge failed:', err);
       showToast('Could not insert selected PDF file(s).');
     } finally {
@@ -6834,27 +9743,46 @@ export default function App() {
     cancelOcrJobForTab(activeDocTabId);
     if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
     setIsBusy(true);
+    const sortedTargets = Array.from(new Set(targets)).sort((a, b) => a - b);
+    let pushedUndo: StructuralUndoPayload | null = null;
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'deleting pages');
       if (!freshBytes) return;
       const prevTotal = Math.max(1, numPages);
-      const next = await deletePdfPages(freshBytes, targets);
+      if (activeDocTabId) {
+        pushedUndo = await pushStructuralUndoPoint({
+          tabId: activeDocTabId,
+          label: sortedTargets.length === 1 ? 'Delete Page' : 'Delete Pages',
+          preBytes: freshBytes,
+          cacheOp: { kind: 'delete', deletedPages: sortedTargets },
+          preAnnotations: annotationsRef.current,
+          prePageQueues: pageQueuesRef.current,
+          preActiveQueueId: activePageQueueIdRef.current,
+          focusPage: sortedTargets[0] ?? currentPageRef.current,
+          prePageDimensions: pageDimensionsRef.current,
+          preImportedPageGroups: importedPageGroupsRef.current,
+          preOcrBlocks: ocrBlocksRef.current,
+          preOcrPageMeta: ocrPageMetaRef.current,
+          preDetectedLinesByPage: detectedLinesByPageRef.current,
+        });
+      }
+      const next = await deletePdfPages(freshBytes, sortedTargets);
       let nextOriginal = next;
       const curOrigBytes = originalRawPdfBytesRef.current;
       if (curOrigBytes) {
         try {
-          nextOriginal = await deletePdfPages(curOrigBytes, targets);
+          nextOriginal = await deletePdfPages(curOrigBytes, sortedTargets);
         } catch {
           nextOriginal = curOrigBytes;
         }
       }
 
-      const targetSet = new Set(targets);
+      const targetSet = new Set(sortedTargets);
       setAnnotations((prev) =>
         prev
           .filter((a) => !targetSet.has(a.pageNumber))
           .map((a) => {
-            const deletedBefore = targets.filter((t) => t < a.pageNumber).length;
+            const deletedBefore = sortedTargets.filter((t) => t < a.pageNumber).length;
             return deletedBefore > 0 ? { ...a, pageNumber: a.pageNumber - deletedBefore } : a;
           })
       );
@@ -6862,27 +9790,32 @@ export default function App() {
         prev
           .filter((b) => !targetSet.has(b.pageNumber))
           .map((b) => {
-            const deletedBefore = targets.filter((t) => t < b.pageNumber).length;
+            const deletedBefore = sortedTargets.filter((t) => t < b.pageNumber).length;
             return deletedBefore > 0 ? { ...b, pageNumber: b.pageNumber - deletedBefore } : b;
           })
       );
       setOcrPageMeta((prev) =>
-        shiftRecordOnDelete(prev, targets, (m, nextNum) => ({ ...m, pageNumber: nextNum }))
+        shiftRecordOnDelete(prev, sortedTargets, (m, nextNum) => ({ ...m, pageNumber: nextNum }))
       );
-      setDetectedLinesByPage((prev) => shiftRecordOnDelete(prev, targets));
-      setUndoStack([]);
-      setRedoStack([]);
+      setDetectedLinesByPage((prev) => shiftRecordOnDelete(prev, sortedTargets));
       setSelectedAnnotationIds([]);
       setPageDimensions((prev) =>
-        shiftRecordOnDelete(prev, targets, (d, nextNum) => ({ ...d, pageNumber: nextNum }))
+        shiftRecordOnDelete(prev, sortedTargets, (d, nextNum) => ({ ...d, pageNumber: nextNum }))
       );
       setImportedPageGroups((prev) =>
-        shiftPageGroupsOnDelete(prev, targets, fileName || 'Document.pdf', prevTotal)
+        shiftPageGroupsOnDelete(prev, sortedTargets, fileName || 'Document.pdf', prevTotal)
       );
-      shiftAuxiliaryMetadataOnDelete(activeDocTabId, targets);
+      setPageQueues((prev) => shiftPageQueuesOnDelete(prev, sortedTargets));
+      shiftAuxiliaryMetadataOnDelete(activeDocTabId, sortedTargets);
 
       if (activeDocTabId) {
-        pageRenderCache.invalidateTab(activeDocTabId);
+        await pageRenderCache.applyStructuralCacheTransform(
+          activeDocTabId,
+          { kind: 'delete', deletedPages: sortedTargets },
+          'forward'
+        );
+        clearBlueprintSheetMetaCache(activeDocTabId);
+        clearPageDataHubRevision(activeDocTabId, pageRenderCache.getTabRevision(activeDocTabId));
         invalidateDocSnapTargets(activeDocTabId);
       }
       setOriginalRawPdfBytes(nextOriginal);
@@ -6891,13 +9824,91 @@ export default function App() {
         void savePersistedTabBinary(activeDocTabId, nextOriginal, next);
       }
       setPageModalMode(null);
-      showToast(`Deleted ${targets.length} page(s).`);
+      showToast(`Deleted ${sortedTargets.length} page(s).`);
     } catch (err) {
+      rollbackStructuralUndoPoint(activeDocTabId, pushedUndo?.blobKey ?? null);
       showToast((err as Error).message || 'Delete failed.');
     } finally {
       setIsBusy(false);
     }
   };
+
+  const handleRunExportIndividualPdfs = useCallback(
+    async (params: {
+      entries: SplitExportEntry[];
+      includeMarkups: boolean;
+      signal: AbortSignal;
+      onProgress: (progress: SplitExportProgress) => void;
+    }): Promise<SplitExportResult> => {
+      const freshBytes = await awaitTabSanitizationIfPending(
+        activeDocTabId,
+        'exporting individual PDFs'
+      );
+      if (!freshBytes) {
+        return { cancelled: true, exportedCount: 0, mode: 'none' };
+      }
+
+      const result = await exportIndividualPdfs({
+        workingPdfBytes: freshBytes,
+        originalRawPdfBytes,
+        sourceFilePath: undefined,
+        sourceFileName: fileName || 'Document.pdf',
+        entries: params.entries,
+        includeMarkups: params.includeMarkups,
+        annotations,
+        ocrBlocks,
+        ocrPageMeta,
+        detectedLinesByPage,
+        pageDimensions,
+        distanceScale,
+        measureSettings,
+        signal: params.signal,
+        onProgress: params.onProgress,
+      });
+
+      if (result.cancelled) {
+        if (result.exportedCount > 0) {
+          showToast(
+            `Export cancelled after ${result.exportedCount} PDF${
+              result.exportedCount === 1 ? '' : 's'
+            }.`
+          );
+        }
+        return result;
+      }
+
+      if (result.exportedCount > 0) {
+        const pdfLabel = `${result.exportedCount} PDF${result.exportedCount === 1 ? '' : 's'}`;
+        if (result.mode === 'zip' && result.zipFileName) {
+          const fallbackNote =
+            result.usedZipFallback && result.zipFallbackReason === 'iframe-blocked'
+              ? ' (ZIP fallback used inside embedded preview)'
+              : '';
+          showToast(`Exported ${pdfLabel} in "${result.zipFileName}"${fallbackNote}.`);
+        } else {
+          showToast(
+            `Exported ${pdfLabel}${result.folderName ? ` to "${result.folderName}"` : ''}.`
+          );
+        }
+      }
+
+      return result;
+    },
+    [
+      activeDocTabId,
+      annotations,
+      awaitTabSanitizationIfPending,
+      detectedLinesByPage,
+      distanceScale,
+      fileName,
+      measureSettings,
+      ocrBlocks,
+      ocrPageMeta,
+      originalRawPdfBytes,
+      pageDimensions,
+      showToast,
+    ]
+  );
 
   const handleExtractPages = async (
     rangeStr: string,
@@ -6950,6 +9961,11 @@ export default function App() {
       outName,
       Math.max(1, numPages)
     );
+    const remappedQueues = remapPageQueuesOnExtract(pageQueues, pageMap);
+    const remappedActiveQueueId =
+      activePageQueueId && remappedQueues.some((q) => q.id === activePageQueueId)
+        ? activePageQueueId
+        : remappedQueues[0]?.id ?? null;
 
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'extracting pages');
@@ -6979,6 +9995,9 @@ export default function App() {
           detectedLinesByPage: remappedDetectedLines,
           pageDimensions: remappedPageDimensions,
           importedPageGroups: remappedGroups,
+          pageQueues: remappedQueues,
+          activePageQueueId: remappedActiveQueueId,
+          printHistory: [],
           currentPage: 1,
           scale,
           fitMode,
@@ -7034,6 +10053,8 @@ export default function App() {
         ocrPageMeta: remappedOcrPageMeta,
         detectedLinesByPage: remappedDetectedLines,
         importedPageGroups: remappedGroups,
+        pageQueues: remappedQueues,
+        activePageQueueId: remappedActiveQueueId,
         userModifications: {
           currentPage: 1,
           scale,
@@ -7045,6 +10066,8 @@ export default function App() {
           distanceScale,
           measureSettings,
           importedPageGroups: remappedGroups,
+          pageQueues: remappedQueues,
+          activePageQueueId: remappedActiveQueueId,
           modifiedAt: Date.now(),
         },
         stepLogs,
@@ -7177,9 +10200,27 @@ export default function App() {
     cancelOcrJobForTab(activeDocTabId);
     if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
     setIsBusy(true);
+    let pushedUndo: StructuralUndoPayload | null = null;
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'reordering pages');
       if (!freshBytes) return;
+      if (activeDocTabId) {
+        pushedUndo = await pushStructuralUndoPoint({
+          tabId: activeDocTabId,
+          label: 'Reorder Pages',
+          preBytes: freshBytes,
+          cacheOp: { kind: 'reorder', newOrderFromOld: [...newOrderOldPages] },
+          preAnnotations: annotationsRef.current,
+          prePageQueues: pageQueuesRef.current,
+          preActiveQueueId: activePageQueueIdRef.current,
+          focusPage: currentPageRef.current,
+          prePageDimensions: pageDimensionsRef.current,
+          preImportedPageGroups: currentGroups,
+          preOcrBlocks: ocrBlocksRef.current,
+          preOcrPageMeta: ocrPageMetaRef.current,
+          preDetectedLinesByPage: detectedLinesByPageRef.current,
+        });
+      }
       const nextBytes = await reorderPdfPages(freshBytes, newOrderOldPages);
       let nextOriginal = nextBytes;
       const curOrigBytes = originalRawPdfBytesRef.current;
@@ -7223,15 +10264,20 @@ export default function App() {
         prevTotal
       );
       setImportedPageGroups(nextGroups);
+      setPageQueues((prev) => remapPageQueuesOnReorder(prev, pageMap));
       remapAuxiliaryMetadataOnReorder(activeDocTabId, pageMap);
-      setUndoStack([]);
-      setRedoStack([]);
       setSelectedAnnotationIds([]);
 
       const nextCurrentPage = pageMap.get(currentPage) ?? 1;
       setCurrentPage(nextCurrentPage);
       if (activeDocTabId) {
-        pageRenderCache.invalidateTab(activeDocTabId);
+        await pageRenderCache.applyStructuralCacheTransform(
+          activeDocTabId,
+          { kind: 'reorder', newOrderFromOld: newOrderOldPages },
+          'forward'
+        );
+        clearBlueprintSheetMetaCache(activeDocTabId);
+        clearPageDataHubRevision(activeDocTabId, pageRenderCache.getTabRevision(activeDocTabId));
         invalidateDocSnapTargets(activeDocTabId);
       }
       setOriginalRawPdfBytes(nextOriginal);
@@ -7248,6 +10294,7 @@ export default function App() {
         }) to Page ${movedStart}.`
       );
     } catch (err) {
+      rollbackStructuralUndoPoint(activeDocTabId, pushedUndo?.blobKey ?? null);
       console.error('Reorder page groups failed:', err);
       showToast('Could not reorder page groups.');
     } finally {
@@ -7282,6 +10329,8 @@ export default function App() {
       );
       if (activeDocTabId) {
         pageRenderCache.invalidateTab(activeDocTabId);
+        clearBlueprintSheetMetaCache(activeDocTabId);
+        clearPageDataHubRevision(activeDocTabId, pageRenderCache.getTabRevision(activeDocTabId));
         invalidateDocSnapTargets(activeDocTabId);
       }
       setPdfBytes(flattened);
@@ -7291,6 +10340,13 @@ export default function App() {
           originalRawPdfBytesRef.current || flattened,
           flattened
         );
+      }
+      const flattenedUndoKeys = [
+        ...collectStructuralBlobKeys(undoStackRef.current),
+        ...collectStructuralBlobKeys(redoStackRef.current),
+      ];
+      if (flattenedUndoKeys.length > 0) {
+        void deleteUndoBlobs(flattenedUndoKeys);
       }
       setAnnotations([]);
       setUndoStack([]);
@@ -7337,24 +10393,63 @@ export default function App() {
     };
   }, [activeDocTabId, postOcrHeadsUpByTab]);
 
-  // Smoothly jump to page and scroll exact search match element into view
+  const searchScrollNonceRef = useRef<number>(0);
+
+  // Smoothly scroll exact search match element into view without snapping to page top when already mounted
   const scrollToSearchMatch = useCallback(
     (match: SearchMatch) => {
-      jumpToPage(match.pageNumber);
-      const attemptScroll = () => {
-        const matchEl = document.querySelector<HTMLElement>(
-          `[data-search-match-id="${CSS.escape(match.id)}"]`
-        );
+      if (!isRestoringViewRef.current) {
+        if (viewHistoryScrollDebounceRef.current !== null) {
+          window.clearTimeout(viewHistoryScrollDebounceRef.current);
+          viewHistoryScrollDebounceRef.current = null;
+        }
+        recordViewHistorySnapshot('flush-departure');
+      }
+
+      const nonce = ++searchScrollNonceRef.current;
+      const win = virtualWindowRef.current;
+      const isPageMounted = match.pageNumber >= win.start && match.pageNumber <= win.end;
+      const selector = `[data-search-match-id="${CSS.escape(match.id)}"]`;
+
+      const attemptScroll = (): boolean => {
+        if (searchScrollNonceRef.current !== nonce) return true;
+        const matchEl = document.querySelector<HTMLElement>(selector);
         if (matchEl) {
           matchEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+          return true;
         }
+        return false;
       };
-      requestAnimationFrame(() => {
-        attemptScroll();
-        window.setTimeout(attemptScroll, 90);
-      });
+
+      if (isPageMounted) {
+        if (match.pageNumber !== currentPageRef.current) {
+          setCurrentPage(match.pageNumber);
+        }
+        if (!attemptScroll()) {
+          requestAnimationFrame(() => {
+            if (!attemptScroll()) {
+              window.setTimeout(attemptScroll, 90);
+            }
+          });
+        }
+      } else {
+        jumpToPage(match.pageNumber, { skipHistory: true });
+        requestAnimationFrame(() => {
+          if (!attemptScroll()) {
+            window.setTimeout(() => {
+              if (!attemptScroll()) {
+                window.setTimeout(attemptScroll, 110);
+              }
+            }, 90);
+          }
+        });
+      }
+
+      if (!isRestoringViewRef.current) {
+        scheduleDiscreteDestinationCapture(match.pageNumber, 'Search', 450);
+      }
     },
-    [jumpToPage]
+    [jumpToPage, recordViewHistorySnapshot, scheduleDiscreteDestinationCapture]
   );
 
   // Page triage & raster line callbacks from PdfPageCanvas
@@ -7790,33 +10885,51 @@ export default function App() {
       const hits: SearchMatch[] = [];
       let foundUnocrdScanned = false;
 
-      for (let p = 1; p <= pdfDoc!.numPages; p++) {
-        const page = await pdfDoc!.getPage(p);
-        if (cancelled) return;
-        const vp = page.getViewport({ scale: 1 });
-        const content = await page.getTextContent();
-        let nativeCharCount = 0;
+      const docTabKey = activeDocTabId || 'default';
 
-        content.items.forEach((item, idx) => {
-          if (!('str' in item) || !item.str) return;
-          nativeCharCount += item.str.replace(/\s+/g, '').length;
-          if (item.str.toLowerCase().includes(q)) {
-            const tx = pdfjsLib.Util.transform(vp.transform, item.transform);
-            const h = Math.max(9, Math.hypot(tx[2], tx[3]));
-            const xNorm = Math.max(0, Math.min(1, tx[4] / vp.width));
-            const yNorm = Math.max(0, Math.min(1, (tx[5] - h) / vp.height));
+      for (let p = 1; p <= pdfDoc!.numPages; p++) {
+        if (cancelled) return;
+        let pageData = getPageUniversalData(docTabKey, pdfDocRevision, p);
+        if (!pageData) {
+          const page = await pdfDoc!.getPage(p);
+          if (cancelled) return;
+          pageData = await buildPageUniversalData(page, p, docTabKey, pdfDocRevision);
+
+          const win = virtualWindowRef.current;
+          if (p < win.start || p > win.end) {
+            try {
+              page.cleanup();
+            } catch {
+              // ignore
+            }
+          }
+          if (cancelled) return;
+        }
+
+        const nativeCharCount = pageData.nativeCharCount;
+        const pageW = Math.max(1, pageData.width);
+        const pageH = Math.max(1, pageData.height);
+        const textItems = pageData.textItems;
+
+        for (let i = 0; i < textItems.length; i++) {
+          const it = textItems[i];
+          if (it.strLower.includes(q)) {
+            const h = Math.max(9, it.fontSizePt);
+            const xNorm = Math.max(0, Math.min(1, it.x / pageW));
+            const yNorm = Math.max(0, Math.min(1, (it.y - h) / pageH));
+            const itemW = it.rawWidth > 0 ? it.rawWidth : it.width;
             hits.push({
-              id: `match-nat-${p}-${idx}`,
+              id: `match-nat-${p}-${i}`,
               pageNumber: p,
-              text: item.str,
+              text: it.str,
               source: 'native',
               x: xNorm,
               y: yNorm,
-              width: Math.min(1 - xNorm, Math.max(0.02, item.width / vp.width)),
-              height: Math.min(1 - yNorm, (h * 1.2) / vp.height),
+              width: Math.min(1 - xNorm, Math.max(0.02, itemW / pageW)),
+              height: Math.min(1 - yNorm, (h * 1.2) / pageH),
             });
           }
-        });
+        }
 
         // Search recognized OCR blocks on this page (with multi-hit sub-rects & same-line phrase support)
         const qNorm = q.replace(/\s+/g, ' ').trim();
@@ -7954,9 +11067,14 @@ export default function App() {
       if (!cancelled) {
         setSearchHasUnocrdScannedPage(foundUnocrdScanned);
         setSearchMatches(hits);
-        setActiveMatchIdx(0);
         if (hits.length > 0) {
-          scrollToSearchMatch(hits[0]);
+          const curPage = currentPageRef.current;
+          const firstFromCurrent = hits.findIndex((m) => m.pageNumber >= curPage);
+          const startIdx = firstFromCurrent >= 0 ? firstFromCurrent : 0;
+          setActiveMatchIdx(startIdx);
+          scrollToSearchMatch(hits[startIdx]);
+        } else {
+          setActiveMatchIdx(0);
         }
       }
     }
@@ -7966,7 +11084,16 @@ export default function App() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [searchOpen, searchQuery, pdfDoc, ocrBlocks, ocrPageMeta, scrollToSearchMatch]);
+  }, [
+    searchOpen,
+    searchQuery,
+    pdfDoc,
+    activeDocTabId,
+    pdfDocRevision,
+    ocrBlocks,
+    ocrPageMeta,
+    scrollToSearchMatch,
+  ]);
 
   const handleConvertMatchesToHighlights = () => {
     if (searchMatches.length === 0) return;
@@ -8130,7 +11257,7 @@ export default function App() {
               lineEndCapAlign: undefined,
             },
           };
-          saveToolStyles(next);
+          persistToolStylesForMode(next);
           return next;
         });
       }
@@ -8322,7 +11449,7 @@ export default function App() {
                 lineEndCapAlign: undefined,
               },
             };
-            saveToolStyles(next);
+            persistToolStylesForMode(next);
             return next;
           });
         }
@@ -8664,7 +11791,7 @@ export default function App() {
                 next[key] = { ...base, ...patch };
               }
             });
-            saveToolStyles(next);
+            persistToolStylesForMode(next);
             return next;
           });
         }
@@ -8694,12 +11821,12 @@ export default function App() {
           }
           if (Object.keys(patch).length === 0) return prev;
           const next = { ...prev, [activeTool]: { ...base, ...patch } };
-          saveToolStyles(next);
+          persistToolStylesForMode(next);
           return next;
         });
       }
     },
-    [selectedAnnotationIds, annotations, activeTool, toolCapLinkSettings]
+    [selectedAnnotationIds, annotations, activeTool, toolCapLinkSettings, persistToolStylesForMode]
   );
 
   const handleUpdateStyle = useCallback(
@@ -8859,7 +11986,7 @@ export default function App() {
               if (Object.keys(validPatch).length === 0) return;
               next[key] = { ...base, ...validPatch };
             });
-            saveToolStyles(next);
+            persistToolStylesForMode(next);
             return next;
           });
         }
@@ -8874,7 +12001,7 @@ export default function App() {
           }
           if (Object.keys(validPatch).length === 0) return prev;
           const next = { ...prev, [activeTool]: { ...base, ...validPatch } };
-          saveToolStyles(next);
+          persistToolStylesForMode(next);
           return next;
         });
       }
@@ -9241,8 +12368,23 @@ export default function App() {
         if (JSON.stringify(before) !== JSON.stringify(annotationsRef.current)) {
           const prevUndo = undoStackRef.current;
           const last = prevUndo[prevUndo.length - 1];
-          if (!last || JSON.stringify(last) !== JSON.stringify(before)) {
-            setUndoStack([...prevUndo.slice(-49), before.map(cloneAnnotationDeep)]);
+          if (
+            !last ||
+            isStructuralUndoPayload(last) ||
+            JSON.stringify(last) !== JSON.stringify(before)
+          ) {
+            const discardedRedoKeys = collectStructuralBlobKeys(redoStackRef.current);
+            if (discardedRedoKeys.length > 0) {
+              void deleteUndoBlobs(discardedRedoKeys);
+            }
+            const { nextStack, evictedBlobKeys } = trimUndoRedoStack(
+              [...prevUndo, before.map(cloneAnnotationDeep)],
+              'oldest'
+            );
+            if (evictedBlobKeys.length > 0) {
+              void deleteUndoBlobs(evictedBlobKeys);
+            }
+            setUndoStack(nextStack);
             setRedoStack([]);
           }
         }
@@ -9322,7 +12464,7 @@ export default function App() {
 
   const handleDistanceScaleChange = (nextScale: DistanceScale) => {
     setDistanceScale(nextScale);
-    saveDistanceScale(nextScale);
+    persistDistanceScaleForMode(nextScale);
     if (selectedAnnotationIds.length > 0) {
       const idSet = new Set(selectedAnnotationIds);
       commitAnnotationsEdit((prev) =>
@@ -9339,7 +12481,7 @@ export default function App() {
     (patch: Partial<MeasureSettings>) => {
       const nextGlobal = applyMeasureSettingsPatch(measureSettings, patch);
       setMeasureSettings(nextGlobal);
-      saveMeasureSettings(nextGlobal);
+      persistMeasureSettingsForMode(nextGlobal);
 
       setToolStyles((prev) => {
         const base = prev.distance || DEFAULT_STYLE;
@@ -9350,7 +12492,7 @@ export default function App() {
             fontSize: nextGlobal.fontSize,
           },
         };
-        saveToolStyles(nextStyles);
+        persistToolStylesForMode(nextStyles);
         return nextStyles;
       });
 
@@ -10092,9 +13234,11 @@ export default function App() {
           setOcrOptionsModalOpen(false);
           return;
         }
-        if (printSanitizationPrompt) {
-          if (!isRenderingExactPrint) {
-            setPrintSanitizationPrompt(null);
+        if (printModalOpen) {
+          if (isRenderingExactPrint) {
+            printAbortControllerRef.current?.abort();
+          } else {
+            setPrintModalOpen(false);
           }
           return;
         }
@@ -10169,11 +13313,15 @@ export default function App() {
         Boolean(passwordPromptState) ||
         Boolean(exportDiagnostic) ||
         Boolean(exportSanitizationNotice) ||
-        Boolean(printSanitizationPrompt) ||
+        printModalOpen ||
         insertionModalOpen;
 
       if (isMod && lowerKey === 'p' && !e.shiftKey) {
-        if (hasBlockingModal || !pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
+        if (printModalOpen) {
+          e.preventDefault();
+          return;
+        }
+        if (hasBlockingModal || !pdfDoc || !pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
           return;
         }
         e.preventDefault();
@@ -10208,7 +13356,12 @@ export default function App() {
         if (isTextEditableElement(targetEl) || isTextEditableElement(activeEl)) {
           return;
         }
-        if (isBusy || hasBlockingModal || !pdfBytes) {
+        if (
+          isBusy ||
+          hasBlockingModal ||
+          !pdfBytes ||
+          Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId])
+        ) {
           return;
         }
         e.preventDefault();
@@ -10216,6 +13369,35 @@ export default function App() {
           handleRedo();
         } else {
           handleUndo();
+        }
+        return;
+      }
+
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+      ) {
+        const isEditableNavFocus = (el: HTMLElement | null): boolean => {
+          if (!el) return false;
+          if (el.isContentEditable) return true;
+          if (el.closest('[contenteditable="true"]')) return true;
+          const t = el.tagName;
+          return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT';
+        };
+        if (isEditableNavFocus(targetEl) || isEditableNavFocus(activeEl)) {
+          return;
+        }
+        if (hasBlockingModal || !pdfDocRef.current) {
+          return;
+        }
+        e.preventDefault();
+        if (e.key === 'ArrowLeft') {
+          handlePreviousView();
+        } else {
+          handleNextView();
         }
         return;
       }
@@ -10367,7 +13549,7 @@ export default function App() {
     passwordPromptState,
     exportDiagnostic,
     exportSanitizationNotice,
-    printSanitizationPrompt,
+    printModalOpen,
     isRenderingExactPrint,
     insertionModalOpen,
     isBusy,
@@ -10377,9 +13559,810 @@ export default function App() {
     pdfDoc,
     handleUndo,
     handleRedo,
+    handlePreviousView,
+    handleNextView,
     commitAnnotationsEdit,
     setAnnotations,
   ]);
+
+  // Mouse Back (button 3) & Forward (button 4) side-button shortcuts for Previous/Next View
+  useEffect(() => {
+    const hasBlockingModalNow =
+      rotateModalOpen ||
+      pageModalMode !== null ||
+      signatureStampsModalScope !== null ||
+      clipboardModalOpen ||
+      fixScanModalOpen ||
+      ocrOptionsModalOpen ||
+      snapSettingsOpen ||
+      adjustSnapModalState.open ||
+      presetModalOpen ||
+      capListModalTool !== null ||
+      savedTextModalOpen ||
+      Boolean(formFieldPropsAnnotId) ||
+      Boolean(passwordPromptState) ||
+      Boolean(exportDiagnostic) ||
+      Boolean(exportSanitizationNotice) ||
+      printModalOpen ||
+      insertionModalOpen;
+
+    const canHandleMouseNav = (button: number): boolean => {
+      if (hasBlockingModalNow || !pdfDocRef.current) return false;
+      const tabId = activeDocTabIdRef.current;
+      if (!tabId) return false;
+      const bucket = viewHistoryByTabRef.current[tabId];
+      if (!bucket) return false;
+      if (button === 3) return bucket.index > 0;
+      if (button === 4) return bucket.index >= 0 && bucket.index < bucket.entries.length - 1;
+      return false;
+    };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      if (!canHandleMouseNav(e.button)) return;
+      e.preventDefault();
+      mouseNavHandledRef.current = { button: e.button, ts: Date.now() };
+      if (e.button === 3) {
+        handlePreviousView();
+      } else {
+        handleNextView();
+      }
+    };
+
+    const handleMouseUp = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      const prev = mouseNavHandledRef.current;
+      if (prev && prev.button === e.button && Date.now() - prev.ts < 1500) {
+        e.preventDefault();
+        mouseNavHandledRef.current = null;
+        return;
+      }
+      if (!canHandleMouseNav(e.button)) return;
+      e.preventDefault();
+      if (e.button === 3) {
+        handlePreviousView();
+      } else {
+        handleNextView();
+      }
+    };
+
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [
+    rotateModalOpen,
+    pageModalMode,
+    signatureStampsModalScope,
+    clipboardModalOpen,
+    fixScanModalOpen,
+    ocrOptionsModalOpen,
+    snapSettingsOpen,
+    adjustSnapModalState.open,
+    presetModalOpen,
+    capListModalTool,
+    savedTextModalOpen,
+    formFieldPropsAnnotId,
+    passwordPromptState,
+    exportDiagnostic,
+    exportSanitizationNotice,
+    printModalOpen,
+    insertionModalOpen,
+    handlePreviousView,
+    handleNextView,
+  ]);
+
+  // --- Page Queue Mode: derived state, gap-free auto-add, hotkeys, and batch operations ---
+  const pageQueueModeActive = Boolean(activeDocTabId && pdfBytes && pageQueueModeByTab[activeDocTabId]);
+
+  const activePageQueue = useMemo(() => {
+    if (pageQueues.length === 0) return null;
+    if (activePageQueueId) {
+      const found = pageQueues.find((q) => q.id === activePageQueueId);
+      if (found) return found;
+    }
+    return pageQueues[0];
+  }, [pageQueues, activePageQueueId]);
+
+  const activeQueuePageSet = useMemo(
+    () => new Set(activePageQueue?.pages || []),
+    [activePageQueue]
+  );
+
+  const otherQueueNamesByPage = useMemo(() => {
+    const map = new Map<number, string[]>();
+    if (!pageQueueModeActive || pageQueues.length <= 1) return map;
+    for (const q of pageQueues) {
+      if (activePageQueue && q.id === activePageQueue.id) continue;
+      for (const p of q.pages) {
+        const list = map.get(p);
+        if (list) list.push(q.name);
+        else map.set(p, [q.name]);
+      }
+    }
+    return map;
+  }, [pageQueueModeActive, pageQueues, activePageQueue]);
+
+  const searchMatchingPages = useMemo(() => {
+    if (!searchOpen || searchMatches.length === 0) return [];
+    return normalizeQueuePages(
+      searchMatches.map((m) => m.pageNumber),
+      numPages > 0 ? numPages : undefined
+    );
+  }, [searchOpen, searchMatches, numPages]);
+
+  const lastQueueShiftAnchorRef = useRef<number | null>(null);
+
+  const computeAutoAddPages = useCallback(
+    (
+      session: { basePages: number[]; anchorPage: number; excludedPages: Set<number> },
+      targetPage: number,
+      maxPages: number
+    ): number[] => {
+      const safeMax = Math.max(1, Math.floor(maxPages));
+      const anchor = Math.max(1, Math.min(safeMax, Math.floor(session.anchorPage)));
+      const target = Math.max(1, Math.min(safeMax, Math.floor(targetPage)));
+      const minP = Math.min(anchor, target);
+      const maxP = Math.max(anchor, target);
+      const combined: number[] = [...session.basePages];
+      for (let p = minP; p <= maxP; p++) {
+        combined.push(p);
+      }
+      const filtered =
+        session.excludedPages.size > 0
+          ? combined.filter((p) => !session.excludedPages.has(p))
+          : combined;
+      return normalizeQueuePages(filtered, safeMax);
+    },
+    []
+  );
+
+  const arePageListsEqual = (a: number[], b: number[]): boolean => {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  };
+
+  const handleTogglePageQueueMode = useCallback(() => {
+    if (!activeDocTabId || !pdfBytes || numPages === 0) return;
+    const nextVal = !Boolean(pageQueueModeByTab[activeDocTabId]);
+    if (!nextVal) {
+      resetAutoAddSession();
+    } else if (!activePageQueueId && pageQueues.length > 0) {
+      setActivePageQueueId(pageQueues[0].id);
+    }
+    setPageQueueModeByTab((prev) => ({ ...prev, [activeDocTabId]: nextVal }));
+  }, [
+    activeDocTabId,
+    pdfBytes,
+    numPages,
+    pageQueueModeByTab,
+    activePageQueueId,
+    pageQueues,
+    resetAutoAddSession,
+  ]);
+
+  const handleClosePageQueueMode = useCallback(() => {
+    if (!activeDocTabId) return;
+    resetAutoAddSession();
+    setPageQueueModeByTab((prev) => {
+      if (!prev[activeDocTabId]) return prev;
+      return { ...prev, [activeDocTabId]: false };
+    });
+  }, [activeDocTabId, resetAutoAddSession]);
+
+  const handleSelectPageQueue = useCallback(
+    (queueId: string) => {
+      setActivePageQueueId(queueId);
+      resetAutoAddSession();
+      setLastQueuedPage(null);
+      lastQueueShiftAnchorRef.current = null;
+    },
+    [resetAutoAddSession]
+  );
+
+  const handleCreatePageQueue = useCallback(
+    (rawName: string) => {
+      const trimmed = rawName.trim();
+      if (!trimmed) return;
+      const now = Date.now();
+      const nextQueue: PageQueue = {
+        id: `pq-${now}-${Math.random().toString(36).slice(2, 7)}`,
+        name: trimmed,
+        pages: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      setPageQueues((prev) => [...prev, nextQueue]);
+      setActivePageQueueId(nextQueue.id);
+      resetAutoAddSession();
+      setLastQueuedPage(null);
+      lastQueueShiftAnchorRef.current = null;
+    },
+    [resetAutoAddSession]
+  );
+
+  const handleCreateQueueWithPages = useCallback(
+    (rawName: string, pages: number[]): string | null => {
+      const trimmed = rawName.trim();
+      if (!trimmed) return null;
+      const cleanPages = normalizeQueuePages(pages, numPages > 0 ? numPages : undefined);
+      const now = Date.now();
+      const nextQueue: PageQueue = {
+        id: `pq-${now}-${Math.random().toString(36).slice(2, 7)}`,
+        name: trimmed,
+        pages: cleanPages,
+        createdAt: now,
+        updatedAt: now,
+      };
+      setPageQueues((prev) => [...prev, nextQueue]);
+      setActivePageQueueId(nextQueue.id);
+      resetAutoAddSession();
+      setLastQueuedPage(cleanPages.length > 0 ? cleanPages[cleanPages.length - 1] : null);
+      lastQueueShiftAnchorRef.current =
+        cleanPages.length > 0 ? cleanPages[cleanPages.length - 1] : null;
+      return nextQueue.id;
+    },
+    [numPages, resetAutoAddSession]
+  );
+
+  const handleSetQueuePages = useCallback(
+    (queueId: string, pages: number[]) => {
+      const cleanPages = normalizeQueuePages(pages, numPages > 0 ? numPages : undefined);
+      const now = Date.now();
+      if (activePageQueue?.id === queueId && autoAddOnScroll) {
+        resetAutoAddSession();
+      }
+      setPageQueues((prev) =>
+        prev.map((q) => {
+          if (q.id !== queueId) return q;
+          if (arePageListsEqual(q.pages, cleanPages)) return q;
+          return { ...q, pages: cleanPages, updatedAt: now };
+        })
+      );
+      if (activePageQueue?.id === queueId) {
+        const lastP = cleanPages.length > 0 ? cleanPages[cleanPages.length - 1] : null;
+        setLastQueuedPage(lastP);
+        lastQueueShiftAnchorRef.current = lastP;
+      }
+    },
+    [numPages, activePageQueue?.id, autoAddOnScroll, resetAutoAddSession]
+  );
+
+  const handleDeletePrintHistoryEntry = useCallback((entryId: string) => {
+    setPrintHistory((prev) => {
+      const next = prev.filter((item) => item.id !== entryId);
+      printHistoryRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleClearPrintHistory = useCallback(() => {
+    printHistoryRef.current = [];
+    setPrintHistory([]);
+  }, []);
+
+  const handleRenamePageQueue = useCallback((queueId: string, nextName: string) => {
+    const trimmed = nextName.trim();
+    if (!trimmed) return;
+    const now = Date.now();
+    setPageQueues((prev) =>
+      prev.map((q) => (q.id === queueId ? { ...q, name: trimmed, updatedAt: now } : q))
+    );
+  }, []);
+
+  const handleDeletePageQueue = useCallback(
+    (queueId: string) => {
+      const target = pageQueues.find((q) => q.id === queueId);
+      if (!target) return;
+      const remaining = pageQueues.filter((q) => q.id !== queueId);
+      setPageQueues(remaining);
+      if (activePageQueue?.id === queueId) {
+        setActivePageQueueId(remaining[0]?.id ?? null);
+        resetAutoAddSession();
+        setLastQueuedPage(null);
+        lastQueueShiftAnchorRef.current = null;
+      }
+      showToast(`Deleted queue "${target.name}".`);
+    },
+    [pageQueues, activePageQueue, showToast, resetAutoAddSession]
+  );
+
+  const handleAddQueuePages = useCallback(
+    (pagesToAdd: number[]) => {
+      if (!activePageQueue || pagesToAdd.length === 0) return;
+      const maxP = numPages > 0 ? numPages : undefined;
+      const cleanAdd = normalizeQueuePages(pagesToAdd, maxP);
+      if (cleanAdd.length === 0) return;
+      const targetId = activePageQueue.id;
+      const now = Date.now();
+
+      const session = autoAddOnScroll ? autoAddSessionRef.current : null;
+      if (session && numPages > 0) {
+        for (const p of cleanAdd) {
+          session.excludedPages.delete(p);
+        }
+        session.basePages = normalizeQueuePages([...session.basePages, ...cleanAdd], numPages);
+        const nextPages = computeAutoAddPages(session, currentPageRef.current, numPages);
+        setPageQueues((prev) =>
+          prev.map((q) => {
+            if (q.id !== targetId) return q;
+            if (arePageListsEqual(q.pages, nextPages)) return q;
+            return { ...q, pages: nextPages, updatedAt: now };
+          })
+        );
+        const addSet = new Set(cleanAdd);
+        setLastAutoAddSkippedPage((prev) => (prev !== null && addSet.has(prev) ? null : prev));
+      } else {
+        setPageQueues((prev) =>
+          prev.map((q) => {
+            if (q.id !== targetId) return q;
+            const merged = normalizeQueuePages([...q.pages, ...cleanAdd], maxP);
+            if (arePageListsEqual(q.pages, merged)) return q;
+            return { ...q, pages: merged, updatedAt: now };
+          })
+        );
+      }
+
+      const lastAdded = cleanAdd[cleanAdd.length - 1];
+      setLastQueuedPage(lastAdded);
+      lastQueueShiftAnchorRef.current = lastAdded;
+    },
+    [activePageQueue, numPages, autoAddOnScroll, computeAutoAddPages]
+  );
+
+  const handleToggleQueuePage = useCallback(
+    (pageNum: number, shiftKey = false) => {
+      if (!activePageQueue || numPages <= 0) return;
+      const clamped = Math.max(1, Math.min(numPages, Math.floor(pageNum)));
+      const targetId = activePageQueue.id;
+      const now = Date.now();
+      const session = autoAddOnScroll ? autoAddSessionRef.current : null;
+
+      if (shiftKey && lastQueueShiftAnchorRef.current !== null) {
+        const anchor = Math.max(1, Math.min(numPages, lastQueueShiftAnchorRef.current));
+        const minP = Math.min(anchor, clamped);
+        const maxP = Math.max(anchor, clamped);
+        const rangePages: number[] = [];
+        for (let p = minP; p <= maxP; p++) rangePages.push(p);
+        const rangeSet = new Set(rangePages);
+        const clickedAlreadyIn = activePageQueue.pages.includes(clamped);
+
+        if (session) {
+          const cur = Math.max(1, Math.min(numPages, currentPageRef.current));
+          const activeMin = Math.min(session.anchorPage, cur);
+          const activeMax = Math.max(session.anchorPage, cur);
+          if (clickedAlreadyIn) {
+            for (const p of rangePages) {
+              session.excludedPages.add(p);
+            }
+            setLastAutoAddSkippedPage(clamped);
+          } else {
+            const extraBase: number[] = [];
+            for (const p of rangePages) {
+              session.excludedPages.delete(p);
+              if (p < activeMin || p > activeMax) {
+                extraBase.push(p);
+              }
+            }
+            if (extraBase.length > 0) {
+              session.basePages = normalizeQueuePages([...session.basePages, ...extraBase], numPages);
+            }
+            setLastAutoAddSkippedPage((prev) =>
+              prev !== null && rangeSet.has(prev) ? null : prev
+            );
+          }
+          const nextPages = computeAutoAddPages(session, cur, numPages);
+          setPageQueues((prev) =>
+            prev.map((q) => {
+              if (q.id !== targetId) return q;
+              if (arePageListsEqual(q.pages, nextPages)) return q;
+              return { ...q, pages: nextPages, updatedAt: now };
+            })
+          );
+        } else {
+          setPageQueues((prev) =>
+            prev.map((q) => {
+              if (q.id !== targetId) return q;
+              const nextPages = clickedAlreadyIn
+                ? q.pages.filter((p) => !rangeSet.has(p))
+                : normalizeQueuePages([...q.pages, ...rangePages], numPages);
+              return { ...q, pages: nextPages, updatedAt: now };
+            })
+          );
+        }
+        lastQueueShiftAnchorRef.current = clamped;
+        if (!clickedAlreadyIn) {
+          setLastQueuedPage(clamped);
+        }
+        return;
+      }
+
+      const alreadyIn = activePageQueue.pages.includes(clamped);
+      if (session) {
+        const cur = Math.max(1, Math.min(numPages, currentPageRef.current));
+        const activeMin = Math.min(session.anchorPage, cur);
+        const activeMax = Math.max(session.anchorPage, cur);
+        if (alreadyIn) {
+          session.excludedPages.add(clamped);
+          setLastAutoAddSkippedPage(clamped);
+        } else {
+          session.excludedPages.delete(clamped);
+          if (clamped < activeMin || clamped > activeMax) {
+            session.basePages = normalizeQueuePages([...session.basePages, clamped], numPages);
+          }
+          setLastAutoAddSkippedPage((prev) => (prev === clamped ? null : prev));
+        }
+        const nextPages = computeAutoAddPages(session, cur, numPages);
+        setPageQueues((prev) =>
+          prev.map((q) => {
+            if (q.id !== targetId) return q;
+            if (arePageListsEqual(q.pages, nextPages)) return q;
+            return { ...q, pages: nextPages, updatedAt: now };
+          })
+        );
+      } else {
+        setPageQueues((prev) =>
+          prev.map((q) => {
+            if (q.id !== targetId) return q;
+            const nextPages = alreadyIn
+              ? q.pages.filter((p) => p !== clamped)
+              : normalizeQueuePages([...q.pages, clamped], numPages);
+            return { ...q, pages: nextPages, updatedAt: now };
+          })
+        );
+      }
+      lastQueueShiftAnchorRef.current = clamped;
+      if (!alreadyIn) {
+        setLastQueuedPage(clamped);
+      }
+    },
+    [activePageQueue, numPages, autoAddOnScroll, computeAutoAddPages]
+  );
+
+  const handleTogglePageInQueue = useCallback(
+    (pageNum: number, queueId?: string) => {
+      if (numPages <= 0) return;
+      const clamped = Math.max(1, Math.min(numPages, Math.floor(pageNum)));
+      const now = Date.now();
+
+      if (pageQueues.length === 0) {
+        const nextQueue: PageQueue = {
+          id: `pq-${now}-${Math.random().toString(36).slice(2, 7)}`,
+          name: 'Print Queue',
+          pages: [clamped],
+          createdAt: now,
+          updatedAt: now,
+        };
+        setPageQueues([nextQueue]);
+        setActivePageQueueId(nextQueue.id);
+        setLastQueuedPage(clamped);
+        lastQueueShiftAnchorRef.current = clamped;
+        showToast(`Added Page ${clamped} to "${nextQueue.name}".`);
+        return;
+      }
+
+      const targetQueue = queueId
+        ? pageQueues.find((q) => q.id === queueId)
+        : activePageQueue ?? pageQueues[0];
+      if (!targetQueue) return;
+
+      if (activePageQueue && targetQueue.id === activePageQueue.id && autoAddOnScroll) {
+        handleToggleQueuePage(clamped, false);
+        return;
+      }
+
+      const alreadyIn = targetQueue.pages.includes(clamped);
+      setPageQueues((prev) =>
+        prev.map((q) => {
+          if (q.id !== targetQueue.id) return q;
+          const nextPages = alreadyIn
+            ? q.pages.filter((p) => p !== clamped)
+            : normalizeQueuePages([...q.pages, clamped], numPages);
+          return { ...q, pages: nextPages, updatedAt: now };
+        })
+      );
+      if (activePageQueue?.id === targetQueue.id) {
+        lastQueueShiftAnchorRef.current = clamped;
+        if (!alreadyIn) setLastQueuedPage(clamped);
+      }
+      showToast(
+        alreadyIn
+          ? `Removed Page ${clamped} from "${targetQueue.name}".`
+          : `Added Page ${clamped} to "${targetQueue.name}".`
+      );
+    },
+    [numPages, pageQueues, activePageQueue, autoAddOnScroll, handleToggleQueuePage, showToast]
+  );
+
+  const handleToggleQueuePagesGroup = useCallback(
+    (groupPages: number[]) => {
+      if (!activePageQueue || groupPages.length === 0 || numPages <= 0) return;
+      const cleanGroup = normalizeQueuePages(groupPages, numPages);
+      if (cleanGroup.length === 0) return;
+      const targetId = activePageQueue.id;
+      const groupSet = new Set(cleanGroup);
+      const allQueued = cleanGroup.every((p) => activePageQueue.pages.includes(p));
+      const now = Date.now();
+      const session = autoAddOnScroll ? autoAddSessionRef.current : null;
+
+      if (session) {
+        const cur = Math.max(1, Math.min(numPages, currentPageRef.current));
+        const activeMin = Math.min(session.anchorPage, cur);
+        const activeMax = Math.max(session.anchorPage, cur);
+        if (allQueued) {
+          for (const p of cleanGroup) {
+            session.excludedPages.add(p);
+          }
+          setLastAutoAddSkippedPage(cleanGroup[0]);
+        } else {
+          const extraBase: number[] = [];
+          for (const p of cleanGroup) {
+            session.excludedPages.delete(p);
+            if (p < activeMin || p > activeMax) {
+              extraBase.push(p);
+            }
+          }
+          if (extraBase.length > 0) {
+            session.basePages = normalizeQueuePages([...session.basePages, ...extraBase], numPages);
+          }
+          setLastAutoAddSkippedPage((prev) =>
+            prev !== null && groupSet.has(prev) ? null : prev
+          );
+        }
+        const nextPages = computeAutoAddPages(session, cur, numPages);
+        setPageQueues((prev) =>
+          prev.map((q) => {
+            if (q.id !== targetId) return q;
+            if (arePageListsEqual(q.pages, nextPages)) return q;
+            return { ...q, pages: nextPages, updatedAt: now };
+          })
+        );
+      } else {
+        setPageQueues((prev) =>
+          prev.map((q) => {
+            if (q.id !== targetId) return q;
+            const nextPages = allQueued
+              ? q.pages.filter((p) => !groupSet.has(p))
+              : normalizeQueuePages([...q.pages, ...cleanGroup], numPages);
+            return { ...q, pages: nextPages, updatedAt: now };
+          })
+        );
+      }
+
+      if (!allQueued) {
+        const lastP = cleanGroup[cleanGroup.length - 1];
+        setLastQueuedPage(lastP);
+        lastQueueShiftAnchorRef.current = lastP;
+      }
+    },
+    [activePageQueue, numPages, autoAddOnScroll, computeAutoAddPages]
+  );
+
+  const handleClearActiveQueue = useCallback(() => {
+    if (!activePageQueue || (activePageQueue.pages.length === 0 && !autoAddOnScroll)) return;
+    const targetId = activePageQueue.id;
+    const now = Date.now();
+    resetAutoAddSession();
+    setPageQueues((prev) =>
+      prev.map((q) => (q.id === targetId ? { ...q, pages: [], updatedAt: now } : q))
+    );
+    setLastQueuedPage(null);
+    lastQueueShiftAnchorRef.current = null;
+  }, [activePageQueue, autoAddOnScroll, resetAutoAddSession]);
+
+  const handleToggleAutoAddOnScroll = useCallback(() => {
+    if (!activePageQueue || numPages <= 0) return;
+    if (autoAddOnScroll) {
+      resetAutoAddSession();
+      return;
+    }
+    const cur = Math.max(1, Math.min(numPages, currentPageRef.current));
+    const session = {
+      basePages: [...activePageQueue.pages],
+      anchorPage: cur,
+      excludedPages: new Set<number>(),
+    };
+    autoAddSessionRef.current = session;
+    setAutoAddAnchorPage(cur);
+    setLastAutoAddSkippedPage(null);
+    setAutoAddOnScroll(true);
+
+    const nextPages = computeAutoAddPages(session, cur, numPages);
+    const targetId = activePageQueue.id;
+    const now = Date.now();
+    setPageQueues((list) =>
+      list.map((q) => {
+        if (q.id !== targetId) return q;
+        if (arePageListsEqual(q.pages, nextPages)) return q;
+        return { ...q, pages: nextPages, updatedAt: now };
+      })
+    );
+    setLastQueuedPage(cur);
+    lastQueueShiftAnchorRef.current = cur;
+  }, [activePageQueue, numPages, autoAddOnScroll, resetAutoAddSession, computeAutoAddPages]);
+
+  const handleUpdatePageQueueHotkeys = useCallback((nextKeys: string[]) => {
+    savePageQueueHotkeys(nextKeys);
+    setPageQueueHotkeys(loadPageQueueHotkeys());
+  }, []);
+
+  // Rubber-band Auto-Add on Scroll: recomputes inclusive [anchorPage .. currentPage] union basePages minus excludedPages
+  useEffect(() => {
+    if (!pageQueueModeActive || !autoAddOnScroll || !activePageQueue || numPages <= 0) return;
+    const session = autoAddSessionRef.current;
+    if (!session) return;
+    const nextPages = computeAutoAddPages(session, currentPage, numPages);
+    const targetId = activePageQueue.id;
+    const now = Date.now();
+    setPageQueues((prev) =>
+      prev.map((q) => {
+        if (q.id !== targetId) return q;
+        if (arePageListsEqual(q.pages, nextPages)) return q;
+        return { ...q, pages: nextPages, updatedAt: now };
+      })
+    );
+    if (nextPages.includes(currentPage)) {
+      setLastQueuedPage(currentPage);
+      lastQueueShiftAnchorRef.current = currentPage;
+    }
+  }, [
+    currentPage,
+    pageQueueModeActive,
+    autoAddOnScroll,
+    activePageQueue?.id,
+    numPages,
+    computeAutoAddPages,
+  ]);
+
+  // Customizable Page Queue toggle hotkeys (Enter, Q, P by default)
+  useEffect(() => {
+    if (!pageQueueModeActive || !activePageQueue || pageQueueHotkeys.length === 0) return;
+    const onQueueHotkey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const hasBlockingModal =
+        rotateModalOpen ||
+        pageModalMode !== null ||
+        signatureStampsModalScope !== null ||
+        clipboardModalOpen ||
+        fixScanModalOpen ||
+        ocrOptionsModalOpen ||
+        snapSettingsOpen ||
+        adjustSnapModalState.open ||
+        presetModalOpen ||
+        capListModalTool !== null ||
+        savedTextModalOpen ||
+        Boolean(formFieldPropsAnnotId) ||
+        Boolean(passwordPromptState) ||
+        Boolean(exportDiagnostic) ||
+        Boolean(exportSanitizationNotice) ||
+        printModalOpen ||
+        insertionModalOpen;
+      if (hasBlockingModal) return;
+
+      const targetEl = e.target as HTMLElement | null;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isEditable = (el: HTMLElement | null): boolean => {
+        if (!el) return false;
+        if (el.isContentEditable) return true;
+        const tag = el.tagName;
+        return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+      };
+      if (isEditable(targetEl) || isEditable(activeEl)) return;
+
+      if (
+        e.key === 'Enter' &&
+        (activeEl?.tagName === 'BUTTON' ||
+          activeEl?.tagName === 'A' ||
+          Boolean(targetEl?.closest('button, a')))
+      ) {
+        return;
+      }
+
+      const pressed = normalizePageQueueHotkey(e.key);
+      if (!pressed) return;
+      const matched = pageQueueHotkeys.some((k) => k.toLowerCase() === pressed.toLowerCase());
+      if (!matched) return;
+
+      e.preventDefault();
+      handleToggleQueuePage(currentPageRef.current, false);
+    };
+
+    window.addEventListener('keydown', onQueueHotkey);
+    return () => window.removeEventListener('keydown', onQueueHotkey);
+  }, [
+    pageQueueModeActive,
+    activePageQueue,
+    pageQueueHotkeys,
+    handleToggleQueuePage,
+    rotateModalOpen,
+    pageModalMode,
+    signatureStampsModalScope,
+    clipboardModalOpen,
+    fixScanModalOpen,
+    ocrOptionsModalOpen,
+    snapSettingsOpen,
+    adjustSnapModalState.open,
+    presetModalOpen,
+    capListModalTool,
+    savedTextModalOpen,
+    formFieldPropsAnnotId,
+    passwordPromptState,
+    exportDiagnostic,
+    exportSanitizationNotice,
+    printModalOpen,
+    insertionModalOpen,
+  ]);
+
+  // Open Print Studio immediately with the active/selected Page Queue preselected (never auto-executes printing)
+  const handlePrintQueuedPages = (pages: number[], queueName: string) => {
+    if (
+      !pdfDoc ||
+      !pdfBytes ||
+      !activeDocTabId ||
+      isBusy ||
+      isRenderingExactPrint ||
+      Boolean(deskewJobsByTab[activeDocTabId])
+    ) {
+      return;
+    }
+    const sortedPages = normalizeQueuePages(pages, numPages > 0 ? numPages : undefined);
+    if (sortedPages.length === 0) return;
+
+    const baseSettings = resolveInitialPrintSettingsForTab(activeDocTabId);
+    const matchedQueueId =
+      activePageQueueId ||
+      pageQueues.find((q) => q.name === queueName)?.id ||
+      baseSettings.selectedQueueId;
+    const queuePrintSettings: PrintSettings = {
+      ...baseSettings,
+      scope: 'queue',
+      selectedQueueId: matchedQueueId,
+    };
+    printSettingsByTabRef.current[activeDocTabId] = queuePrintSettings;
+    setActivePrintSettings(queuePrintSettings);
+    setPrintModalOpen(true);
+  };
+
+  const handleExtractQueuedPages = async (
+    pages: number[],
+    destination: 'new-tab' | 'export'
+  ) => {
+    const rangeStr = formatPageRange(pages);
+    if (!rangeStr) return;
+    await handleExtractPages(rangeStr, destination);
+  };
+
+  const handleRotateQueuedPages = async (pages: number[], deltaDeg: number) => {
+    const sortedPages = normalizeQueuePages(pages, numPages > 0 ? numPages : undefined);
+    if (sortedPages.length === 0) return;
+    await rotatePagesInternal(
+      sortedPages,
+      deltaDeg,
+      `Rotated ${sortedPages.length} queued page(s) by ${deltaDeg > 0 ? `+${deltaDeg}` : deltaDeg}°`
+    );
+  };
+
+  const handleDeleteQueuedPages = async (pages: number[], queueName: string) => {
+    const sortedPages = normalizeQueuePages(pages, numPages > 0 ? numPages : undefined);
+    if (sortedPages.length === 0) return;
+    if (sortedPages.length >= numPages) {
+      showToast('Cannot delete all pages from the document.');
+      return;
+    }
+    const rangeStr = formatPageRange(sortedPages);
+    const confirmed = window.confirm(
+      `Delete ${sortedPages.length} queued page${sortedPages.length === 1 ? '' : 's'} (${rangeStr}) from "${queueName}" in ${fileName || 'this document'}?`
+    );
+    if (!confirmed) return;
+    await handleDeletePages(rangeStr);
+  };
 
   useEffect(() => {
     const onDocumentCopy = (e: ClipboardEvent) => {
@@ -10731,10 +14714,10 @@ export default function App() {
             </svg>
           </button>
           <UndoRedoControls
-            undoStack={undoStack}
-            redoStack={redoStack}
+            undoStack={undoStackForControls}
+            redoStack={redoStackForControls}
             currentAnnotations={annotations}
-            disabled={isBusy}
+            disabled={isBusy || Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId])}
             onUndoSteps={handleUndoSteps}
             onRedoSteps={handleRedoSteps}
           />
@@ -10742,7 +14725,9 @@ export default function App() {
             type="button"
             disabled={
               isBusy ||
+              isRenderingExactPrint ||
               Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId]) ||
+              !pdfDoc ||
               !pdfBytes ||
               !activeDocTabId
             }
@@ -10775,35 +14760,80 @@ export default function App() {
             >
               {docTabs.map((tab) => {
                 const isActive = tab.id === activeDocTabId;
+                const tabViewMode: DocumentViewMode = isActive
+                  ? viewMode
+                  : tab.viewMode ||
+                    (hasBlueprintPageDimensions(tab.pageDimensions) ? 'blueprint' : 'default');
+                const isBlueprintTab = tabViewMode === 'blueprint';
                 return (
                   <div
                     key={tab.id}
                     role="tab"
                     aria-selected={isActive}
-                    onClick={() => handleSwitchDocTab(tab.id)}
-                    title={tab.fileName}
-                    className={`group flex items-center gap-1.5 h-[32px] pl-2.5 pr-1.5 text-xs rounded-t-md cursor-pointer select-none transition-colors shrink-0 max-w-[210px] ${
+                    data-active-tab-mode-trigger={isActive ? 'true' : undefined}
+                    onClick={(e) => {
+                      if (isActive) {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const menuWidth = 256;
+                        const left = Math.max(
+                          8,
+                          Math.min(rect.left, window.innerWidth - menuWidth - 8)
+                        );
+                        const top = rect.bottom + 4;
+                        setTabModeMenu((prev) =>
+                          prev && prev.tabId === tab.id ? null : { tabId: tab.id, left, top }
+                        );
+                      } else {
+                        setTabModeMenu(null);
+                        handleSwitchDocTab(tab.id);
+                      }
+                    }}
+                    title={
                       isActive
-                        ? 'bg-slate-50 text-slate-900 font-semibold border-t border-x border-slate-300/40'
+                        ? `${tab.fileName} — Click to switch view mode (${
+                            isBlueprintTab ? 'Blueprint Mode' : 'Default Mode'
+                          })`
+                        : tab.fileName
+                    }
+                    className={`group flex items-center gap-1.5 h-[32px] pl-2.5 pr-1.5 text-xs rounded-t-md cursor-pointer select-none transition-colors shrink-0 max-w-[220px] ${
+                      isActive
+                        ? isBlueprintTab
+                          ? 'bg-sky-100 text-slate-900 font-semibold border-t border-x border-sky-300'
+                          : 'bg-slate-50 text-slate-900 font-semibold border-t border-x border-slate-300/40'
                         : 'bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white border-t border-x border-slate-700/80'
                     }`}
                   >
                     <FileText
                       className={`w-3.5 h-3.5 shrink-0 ${
-                        isActive ? 'text-blue-600' : 'text-slate-400 group-hover:text-slate-300'
+                        isActive
+                          ? isBlueprintTab
+                            ? 'text-sky-700'
+                            : 'text-blue-600'
+                          : 'text-slate-400 group-hover:text-slate-300'
                       }`}
                     />
                     <span className="truncate">{tab.fileName}</span>
+                    {isActive && isBlueprintTab && (
+                      <span
+                        title="Blueprint Mode active"
+                        className="px-1 py-0 rounded bg-sky-200/90 text-sky-800 text-[9px] font-bold tracking-wide leading-[14px] shrink-0"
+                      >
+                        BP
+                      </span>
+                    )}
                     <button
                       type="button"
                       aria-label={`Close ${tab.fileName}`}
                       onClick={(e) => {
                         e.stopPropagation();
+                        setTabModeMenu(null);
                         handleCloseDocTab(tab.id);
                       }}
                       className={`p-0.5 rounded transition-colors shrink-0 ${
                         isActive
-                          ? 'text-slate-400 hover:text-slate-800 hover:bg-slate-200/80'
+                          ? isBlueprintTab
+                            ? 'text-slate-500 hover:text-slate-900 hover:bg-sky-200/80'
+                            : 'text-slate-400 hover:text-slate-800 hover:bg-slate-200/80'
                           : 'text-slate-400 hover:text-white hover:bg-slate-600'
                       }`}
                     >
@@ -10812,6 +14842,74 @@ export default function App() {
                   </div>
                 );
               })}
+              <OverlayPortal id="active-tab-mode-menu" open={Boolean(tabModeMenu)}>
+                {({ zIndex }) =>
+                  tabModeMenu ? (
+                    <div
+                      ref={tabModeMenuRef}
+                      role="menu"
+                      aria-label="Document View Mode"
+                      style={{
+                        position: 'fixed',
+                        left: tabModeMenu.left,
+                        top: tabModeMenu.top,
+                        zIndex,
+                      }}
+                      className="w-64 bg-white border border-slate-200 rounded-lg shadow-xl py-1 text-left select-none"
+                    >
+                      <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        Tab View Mode
+                      </div>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={viewMode === 'default'}
+                        onClick={() => handleSelectTabViewMode('default')}
+                        className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
+                          viewMode === 'default'
+                            ? 'bg-slate-100 text-slate-900'
+                            : 'text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-blue-600">
+                          {viewMode === 'default' && <Check className="w-3.5 h-3.5" />}
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-xs font-semibold text-slate-900">
+                            Default Mode
+                          </span>
+                          <span className="block text-[11px] text-slate-500 leading-snug">
+                            Standard documents, forms &amp; scans
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={viewMode === 'blueprint'}
+                        onClick={() => handleSelectTabViewMode('blueprint')}
+                        className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
+                          viewMode === 'blueprint'
+                            ? 'bg-sky-50 text-slate-900'
+                            : 'text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-sky-700">
+                          {viewMode === 'blueprint' && <Check className="w-3.5 h-3.5" />}
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-xs font-semibold text-slate-900">
+                            Blueprint Mode
+                          </span>
+                          <span className="block text-[11px] text-slate-500 leading-snug">
+                            Large-format CAD drawings &amp; takeoff layout
+                          </span>
+                        </span>
+                      </button>
+                    </div>
+                  ) : null
+                }
+              </OverlayPortal>
               <button
                 type="button"
                 onClick={handleCreateEmptyTab}
@@ -10882,12 +14980,15 @@ export default function App() {
         zoomMode={zoomMode}
         onZoomAction={applyZoomMode}
         onSetZoomScale={(nextScale) => {
-          const clamped = Number(Math.max(0.5, Math.min(32.0, nextScale)).toFixed(2));
+          const minManual = getMinManualScale();
+          const clamped = Number(Math.max(minManual, Math.min(32.0, nextScale)).toFixed(3));
           captureViewportCenterZoomAnchor(clamped);
+          isWheelZoomRef.current = false;
           scaleRef.current = clamped;
           setFitMode('custom');
           setZoomMode('custom');
           setScale(clamped);
+          setRenderScale(clamped);
         }}
         onRotateCurrent={handleRotateCurrent}
         onOpenRotateModal={() => {
@@ -10993,8 +15094,14 @@ export default function App() {
         onReorderSelected={handleReorderSelected}
         currentPage={currentPage}
         numPages={numPages}
-        onJumpToPage={jumpToPage}
+        onJumpToPage={(pageNum) => jumpToPage(pageNum, { historyLabel: 'Page Jump' })}
+        viewHistory={viewHistory}
+        viewHistoryIndex={viewHistoryIndex}
+        onPreviousView={handlePreviousView}
+        onNextView={handleNextView}
+        onJumpToViewHistoryIndex={restoreViewHistoryIndex}
         scale={scale}
+        minScale={minScale}
         onZoomStep={(delta) => {
           const s = scaleRef.current;
           const step =
@@ -11007,14 +15114,33 @@ export default function App() {
                 ? 1
                 : s >= 2
                 ? 0.5
-                : 0.25
-              : -(s > 16 ? 4 : s > 8 ? 2 : s > 4 ? 1 : s > 2 ? 0.5 : 0.25);
-          const next = Number(Math.max(0.5, Math.min(32.0, s + step)).toFixed(2));
+                : s >= 1
+                ? 0.25
+                : s >= 0.5
+                ? 0.1
+                : 0.05
+              : -(s > 16
+                  ? 4
+                  : s > 8
+                  ? 2
+                  : s > 4
+                  ? 1
+                  : s > 2
+                  ? 0.5
+                  : s > 1
+                  ? 0.25
+                  : s > 0.5
+                  ? 0.1
+                  : 0.05);
+          const minManual = getMinManualScale();
+          const next = Number(Math.max(minManual, Math.min(32.0, s + step)).toFixed(3));
           captureViewportCenterZoomAnchor(next);
+          isWheelZoomRef.current = false;
           scaleRef.current = next;
           setFitMode('custom');
           setZoomMode('custom');
           setScale(next);
+          setRenderScale(next);
         }}
         nudgeStepPt={nudgeStepPt}
         onNudgeStepChange={handleNudgeStepChange}
@@ -11039,6 +15165,7 @@ export default function App() {
         onSelectStamp={handleSelectStamp}
         openSignatureDropdownNonce={openSignatureDropdownNonce}
         openStampDropdownNonce={openStampDropdownNonce}
+        isBlueprintMode={viewMode === 'blueprint'}
         onOpenAdjustSnapModal={handleOpenAdjustSnapModal}
         insertionMode={insertionMode}
         onOpenInsertionModeModal={() => setInsertionModalOpen(true)}
@@ -11047,6 +15174,9 @@ export default function App() {
         onRestoreRichTextFocus={handleRestoreRichTextFocus}
         pagesPanelOpen={pagesPanelOpen}
         onTogglePagesPanel={handleTogglePagesPanel}
+        pageQueueModeActive={pageQueueModeActive}
+        pageQueueCount={pageQueues.length}
+        onTogglePageQueueMode={handleTogglePageQueueMode}
         quickTagSettings={quickTagSettings}
         onUpdateQuickTagSettings={handleUpdateQuickTagSettings}
         onResetQuickTagSettings={handleResetQuickTagSettings}
@@ -11078,6 +15208,8 @@ export default function App() {
               onQueryChange={setSearchQuery}
               matchCount={searchMatches.length}
               activeMatchIndex={activeMatchIdx}
+              matches={searchMatches}
+              activeIndex={activeMatchIdx}
               focusNonce={searchFocusNonce}
               showScannedOcrPrompt={searchHasUnocrdScannedPage}
               ocrRunningForSearch={Boolean(activeDocTabId && ocrJobsByTab[activeDocTabId])}
@@ -11096,6 +15228,16 @@ export default function App() {
                 setActiveMatchIdx(nextIdx);
                 scrollToSearchMatch(searchMatches[nextIdx]);
               }}
+              onJumpToMatchIndex={(index) => {
+                if (index < 0 || index >= searchMatches.length) return;
+                setActiveMatchIdx(index);
+                scrollToSearchMatch(searchMatches[index]);
+              }}
+              onTogglePagesPanel={handleTogglePagesPanel}
+              isPagesPanelOpen={pagesPanelOpen}
+              isBlueprintMode={viewMode === 'blueprint'}
+              activeTabId={activeDocTabId}
+              docRevision={pdfDocRevision}
               onConvertMatchesToHighlights={handleConvertMatchesToHighlights}
               onClose={() => setSearchOpen(false)}
             />
@@ -11178,86 +15320,137 @@ export default function App() {
                       const isInVirtualWindow =
                         pageNum >= virtualWindow.start && pageNum <= virtualWindow.end;
                       const dim = pageDimensions[pageNum] || defaultDim;
+                      const isInActiveQueue =
+                        pageQueueModeActive && activeQueuePageSet.has(pageNum);
+                      const otherQueueNames = pageQueueModeActive
+                        ? otherQueueNamesByPage.get(pageNum)
+                        : undefined;
+                      const pageWrapperStyle: React.CSSProperties = pageQueueModeActive
+                        ? isInActiveQueue
+                          ? {
+                              transformOrigin: 'top left',
+                              contain: 'layout style',
+                              outline: '3px solid #10B981',
+                              boxShadow: '0 0 0 6px rgba(16, 185, 129, 0.28)',
+                            }
+                          : {
+                              transformOrigin: 'top left',
+                              contain: 'layout style',
+                              outline: '3px solid #F43F5E',
+                              boxShadow: '0 0 0 6px rgba(244, 63, 94, 0.22)',
+                            }
+                        : { transformOrigin: 'top left', contain: 'layout style' };
                       return (
                         <div
                           key={`${activeDocTabId}-${pageNum}`}
                           ref={(el) => {
                             pageRefs.current[pageNum] = el;
                           }}
-                          style={{ transformOrigin: 'top left' }}
-                          className="shrink-0 mx-auto"
+                          style={pageWrapperStyle}
+                          className="relative shrink-0 mx-auto"
                         >
+                          {pageQueueModeActive && (
+                            <div className="pointer-events-none select-none absolute top-2.5 right-2.5 z-30 flex flex-col items-end gap-1">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold shadow-sm border ${
+                                  isInActiveQueue && activePageQueue
+                                    ? 'bg-emerald-600/95 text-white border-emerald-400/80'
+                                    : 'bg-rose-600/92 text-white border-rose-400/80'
+                                }`}
+                              >
+                                {isInActiveQueue && activePageQueue
+                                  ? `✓ ${activePageQueue.name}`
+                                  : activePageQueue
+                                  ? `Not in ${activePageQueue.name}`
+                                  : 'Not in Queue'}
+                              </span>
+                              {otherQueueNames && otherQueueNames.length > 0 && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-800/85 text-slate-100 border border-slate-600/75 shadow-sm">
+                                  Also in: {otherQueueNames.join(', ')}
+                                </span>
+                              )}
+                            </div>
+                          )}
                           {isInVirtualWindow ? (
-                            <PdfPageCanvas
-                              pdfDoc={pdfDoc}
+                            <PdfPageErrorBoundary
+                              resetKey={`${activeTabKey}:${pdfDocRevision}:${pageNum}`}
                               pageNumber={pageNum}
-                              initialWidthPt={pageDimensions[pageNum]?.width ?? defaultDim.width}
-                              initialHeightPt={pageDimensions[pageNum]?.height ?? defaultDim.height}
-                              scale={scale}
-                              renderScale={pageNum === currentPage ? renderScale : neighborRenderScale}
-                              isPrimaryPage={pageNum === currentPage}
-                              onPrimaryRenderComplete={handlePrimaryPageRenderComplete}
-                              activeTool={activeTool}
-                              activeStyle={activeStyle}
-                              distanceScale={distanceScale}
-                              measureSettings={measureSettings}
-                              activeStamp={activeTool === 'signature' ? activeSignature : activeStamp}
-                              pendingTypewriterText={pendingTypewriterText}
-                              onConsumePendingTypewriterText={handleConsumePendingTypewriterText}
-                              focusTextareaRequest={focusTextareaRequest}
-                              restoreRichTextFocusNonce={restoreRichTextFocusNonce}
-                              onManualTextEdit={handleCanvasManualTextEdit}
-                              onCommitStampSize={handleCommitStampSize}
-                              pendingCursorPaste={pendingCursorPaste}
-                              onPlaceCursorPaste={handlePlaceCursorPaste}
-                              annotations={annotationsByPage[pageNum] ?? emptyAnnotationsRef.current}
-                              selectedAnnotationIds={selectedAnnotationIds}
-                              searchMatches={searchMatchesByPage[pageNum] ?? emptySearchMatchesRef.current}
-                              activeSearchMatchId={searchMatches[activeMatchIdx]?.id ?? null}
-                              ocrBlocks={ocrBlocksByPage[pageNum] ?? emptyOcrBlocksRef.current}
-                              showOcrOverlay={false}
-                              docKey={activeTabKey}
-                              docRevision={pdfDocRevision}
-                              showPostOcrHeadsUp={Boolean(
-                                activeDocTabId && postOcrHeadsUpByTab[activeDocTabId]
-                              )}
-                              detectedRasterLines={detectedLinesByPage[pageNum]}
-                              skipAutoLineDetect={Boolean(
-                                activeDocTabId &&
-                                  (deskewJobsByTab[activeDocTabId] ||
-                                    autoScanRunningByTab[activeDocTabId])
-                              )}
-                              showRasterLineDebugOverlay={showRasterLineDebugOverlay}
-                              onPageTriage={handlePageTriage}
-                              onDetectedRasterLines={handleDetectedRasterLines}
-                              globalSnapEnabled={globalSnapEnabled}
-                              toolSnapSettings={toolSnapSettings}
-                              snapProximity={snapProximity}
-                              snapOffsetSettings={snapOffsetSettings}
-                              ctrlPressed={ctrlPressed}
-                              shiftPressed={shiftPressed}
-                              inspectorPickActive={snapSettingsOpen && snapModalTab === 'inspector'}
-                              activeDebugHighlight={
-                                snapSettingsOpen && snapModalTab === 'inspector'
-                                  ? activeDebugHighlight
-                                  : null
-                              }
-                              onDebugCanvasPick={handleDebugCanvasPick}
-                              onSelectAnnotations={handleSelectAnnotations}
-                              onAddAnnotation={handleAddAnnotation}
-                              onUpdateAnnotation={handleUpdateAnnotation}
-                              onBatchUpdateAnnotations={handleBatchUpdateAnnotations}
-                              onBeginAnnotationEdit={recordHistory}
-                              onDeleteAnnotation={handleCanvasDeleteAnnotation}
-                              onPageDimensions={handlePageDimensions}
-                              onAnnotationContextMenu={handleCanvasAnnotationContextMenu}
-                              onSnapshotCaptured={handleCanvasSnapshotCaptured}
-                              onTextCopied={handleCanvasTextCopied}
-                              onRichTextSelectionChange={setRichTextSelection}
-                              onRichTextShortcut={handleRichTextShortcut}
-                              onSanitizationNotice={showToast}
-                              onRenderError={handleCanvasRenderError}
-                            />
+                              widthPx={Math.max(1, dim.width * scale)}
+                              heightPx={Math.max(1, dim.height * scale)}
+                            >
+                              <PdfPageCanvas
+                                pdfDoc={pdfDoc}
+                                pageNumber={pageNum}
+                                initialWidthPt={pageDimensions[pageNum]?.width ?? defaultDim.width}
+                                initialHeightPt={pageDimensions[pageNum]?.height ?? defaultDim.height}
+                                scale={scale}
+                                renderScale={pageNum === currentPage ? renderScale : neighborRenderScale}
+                                isPrimaryPage={pageNum === currentPage}
+                                isBlueprintMode={viewMode === 'blueprint'}
+                                onPrimaryRenderComplete={handlePrimaryPageRenderComplete}
+                                activeTool={activeTool}
+                                activeStyle={activeStyle}
+                                distanceScale={distanceScale}
+                                measureSettings={measureSettings}
+                                activeStamp={activeTool === 'signature' ? activeSignature : activeStamp}
+                                pendingTypewriterText={pendingTypewriterText}
+                                onConsumePendingTypewriterText={handleConsumePendingTypewriterText}
+                                focusTextareaRequest={focusTextareaRequest}
+                                restoreRichTextFocusNonce={restoreRichTextFocusNonce}
+                                onManualTextEdit={handleCanvasManualTextEdit}
+                                onCommitStampSize={handleCommitStampSize}
+                                pendingCursorPaste={pendingCursorPaste}
+                                onPlaceCursorPaste={handlePlaceCursorPaste}
+                                annotations={annotationsByPage[pageNum] ?? emptyAnnotationsRef.current}
+                                selectedAnnotationIds={selectedAnnotationIds}
+                                searchMatches={searchMatchesByPage[pageNum] ?? emptySearchMatchesRef.current}
+                                activeSearchMatchId={searchMatches[activeMatchIdx]?.id ?? null}
+                                ocrBlocks={ocrBlocksByPage[pageNum] ?? emptyOcrBlocksRef.current}
+                                showOcrOverlay={false}
+                                docKey={activeTabKey}
+                                docRevision={pdfDocRevision}
+                                showPostOcrHeadsUp={Boolean(
+                                  activeDocTabId && postOcrHeadsUpByTab[activeDocTabId]
+                                )}
+                                detectedRasterLines={detectedLinesByPage[pageNum]}
+                                skipAutoLineDetect={Boolean(
+                                  activeDocTabId &&
+                                    (deskewJobsByTab[activeDocTabId] ||
+                                      autoScanRunningByTab[activeDocTabId])
+                                )}
+                                showRasterLineDebugOverlay={showRasterLineDebugOverlay}
+                                onPageTriage={handlePageTriage}
+                                onDetectedRasterLines={handleDetectedRasterLines}
+                                globalSnapEnabled={globalSnapEnabled}
+                                toolSnapSettings={toolSnapSettings}
+                                snapProximity={snapProximity}
+                                snapOffsetSettings={snapOffsetSettings}
+                                showUnsnappedCrosshairs={showUnsnappedCrosshairs}
+                                ctrlPressed={ctrlPressed}
+                                shiftPressed={shiftPressed}
+                                inspectorPickActive={snapSettingsOpen && snapModalTab === 'inspector'}
+                                activeDebugHighlight={
+                                  snapSettingsOpen && snapModalTab === 'inspector'
+                                    ? activeDebugHighlight
+                                    : null
+                                }
+                                onDebugCanvasPick={handleDebugCanvasPick}
+                                onSelectAnnotations={handleSelectAnnotations}
+                                onAddAnnotation={handleAddAnnotation}
+                                onUpdateAnnotation={handleUpdateAnnotation}
+                                onBatchUpdateAnnotations={handleBatchUpdateAnnotations}
+                                onBeginAnnotationEdit={recordHistory}
+                                onDeleteAnnotation={handleCanvasDeleteAnnotation}
+                                onPageDimensions={handlePageDimensions}
+                                onAnnotationContextMenu={handleCanvasAnnotationContextMenu}
+                                onSnapshotCaptured={handleCanvasSnapshotCaptured}
+                                onTextCopied={handleCanvasTextCopied}
+                                onRichTextSelectionChange={setRichTextSelection}
+                                onRichTextShortcut={handleRichTextShortcut}
+                                onSanitizationNotice={showToast}
+                                onRenderError={handleCanvasRenderError}
+                              />
+                            </PdfPageErrorBoundary>
                           ) : (
                             <VirtualizedPagePlaceholder
                               tabId={activeTabKey}
@@ -11391,24 +15584,49 @@ export default function App() {
             </div>
           )}
 
-          {/* Non-blocking Background OCR Progress Card */}
-          {activeDocTabId && ocrJobsByTab[activeDocTabId] && (
-            <OcrProgressCard
-              job={ocrJobsByTab[activeDocTabId]}
-              dragResetKey={`${activeDocTabId}:${floatingWindowResetNonce}`}
-              onCancel={() => cancelOcrJobForTab(activeDocTabId)}
-            />
-          )}
+          {/* Unified Bottom-Right Non-Blocking Progress Stack (OCR, Deskew, Background Activity Pill) */}
+          <div
+            style={{ zIndex: BASE_TIER_Z.SEARCH_BAR }}
+            className={`pointer-events-none fixed right-5 flex flex-col items-end gap-2 ${
+              activeDocTabId && straightenInspectionByTab[activeDocTabId]
+                ? 'bottom-44 lg:bottom-4'
+                : 'bottom-4'
+            }`}
+          >
+            {activeDocTabId && ocrJobsByTab[activeDocTabId] && (
+              <OcrProgressCard
+                stacked={true}
+                job={ocrJobsByTab[activeDocTabId]}
+                dragResetKey={`${activeDocTabId}:${floatingWindowResetNonce}`}
+                onCancel={() => cancelOcrJobForTab(activeDocTabId)}
+              />
+            )}
 
-          {/* Non-blocking Deskew Progress Card */}
-          {activeDocTabId && deskewJobsByTab[activeDocTabId] && (
-            <DeskewProgressCard
-              job={deskewJobsByTab[activeDocTabId]}
-              hasInspectionBar={Boolean(straightenInspectionByTab[activeDocTabId])}
-              dragResetKey={`${activeDocTabId}:${floatingWindowResetNonce}`}
-              onCancel={() => cancelDeskewJobForTab(activeDocTabId)}
+            {activeDocTabId && deskewJobsByTab[activeDocTabId] && (
+              <DeskewProgressCard
+                stacked={true}
+                job={deskewJobsByTab[activeDocTabId]}
+                hasInspectionBar={Boolean(straightenInspectionByTab[activeDocTabId])}
+                dragResetKey={`${activeDocTabId}:${floatingWindowResetNonce}`}
+                onCancel={() => cancelDeskewJobForTab(activeDocTabId)}
+              />
+            )}
+
+            <BackgroundActivityPillHost
+              activeTabId={activeDocTabId}
+              hasDocument={Boolean(pdfDoc)}
+              sanitizeProgress={
+                activeDocTabId ? bgSanitizeProgressByTab[activeDocTabId] ?? null : null
+              }
+              structuralUndoStatus={structuralUndoStatus}
+              isCachePaused={userCachePaused}
+              onToggleCachePaused={handleToggleCachePaused}
+              getMemoryBreakdown={getLiveMemoryBreakdown}
+              onResetGpuCrashCap={handleResetGpuCrashCap}
+              manualOpen={activityMonitorManualOpen}
+              onDismissManual={handleDismissActivityMonitor}
             />
-          )}
+          </div>
 
           {/* Non-blocking Scan Straightening Inspection Bar (Cycle / Keep / Revert / Keep All When Done / Keep All / Revert All / Run OCR) */}
           {activeDocTabId && straightenInspectionByTab[activeDocTabId] && (() => {
@@ -11584,6 +15802,29 @@ export default function App() {
           }}
           onDeletePages={handleDeletePages}
           onExtractPages={handleExtractPages}
+          onExtractPerPage={(rangeStr) => {
+            setPageModalMode(null);
+            setExportIndividualModalState({ open: true, initialCustomRange: rangeStr });
+          }}
+        />
+      )}
+
+      {exportIndividualModalState.open && pdfBytes && numPages > 0 && (
+        <ExportIndividualPdfsModal
+          open={exportIndividualModalState.open}
+          numPages={numPages}
+          isBlueprintMode={viewMode === 'blueprint'}
+          sourceFileName={fileName || 'Document.pdf'}
+          ocrBlocks={ocrBlocks}
+          sheetMetaByPage={exportIndividualSheetMetaMap}
+          sheetMetaTabId={activeDocTabId || 'default'}
+          sheetMetaRevision={pdfDocRevision}
+          pageQueues={pageQueues}
+          activePageQueueId={activePageQueueId}
+          initialCustomRange={exportIndividualModalState.initialCustomRange}
+          onJumpToPage={jumpToPage}
+          onClose={() => setExportIndividualModalState({ open: false })}
+          onExport={handleRunExportIndividualPdfs}
         />
       )}
 
@@ -11624,19 +15865,39 @@ export default function App() {
         />
       )}
 
-      {printSanitizationPrompt && (
-        <PrintSanitizationModal
-          summary={printSanitizationPrompt.summary}
-          isRenderingExact={isRenderingExactPrint}
-          onPrintFast={handlePrintFastFromPrompt}
-          onPrintExact={() => void handlePrintExactFromPrompt()}
-          onCancel={() => {
-            if (!isRenderingExactPrint) {
-              setPrintSanitizationPrompt(null);
-            }
-          }}
-        />
-      )}
+      <PrintStudioModal
+        open={printModalOpen && Boolean(pdfDoc) && numPages > 0}
+        pdfDoc={pdfDoc}
+        tabId={activeDocTabId || 'default'}
+        docRevision={pdfDocRevision}
+        currentPage={currentPage}
+        numPages={numPages}
+        isBlueprintMode={viewMode === 'blueprint'}
+        virtualWindow={virtualWindow}
+        pageDimensions={pageDimensions}
+        annotations={annotations}
+        measureSettings={measureSettings}
+        distanceScale={distanceScale}
+        pageQueues={pageQueues}
+        activePageQueueId={activePageQueueId}
+        printHistory={printHistory}
+        onDeletePrintHistoryEntry={handleDeletePrintHistoryEntry}
+        onClearPrintHistory={handleClearPrintHistory}
+        onSetQueuePages={handleSetQueuePages}
+        onCreateQueueWithPages={handleCreateQueueWithPages}
+        settings={activePrintSettings}
+        onChangeSettings={handleChangePrintSettings}
+        isPreparing={isRenderingExactPrint}
+        progress={printProgress}
+        onCancelPrepare={handleCancelHtmlPrint}
+        getMainViewportSnapshot={getMainViewportSnapshot}
+        onPrint={(params) => void handleExecuteHtmlPrint(params)}
+        onClose={() => {
+          if (!isRenderingExactPrint) {
+            setPrintModalOpen(false);
+          }
+        }}
+      />
 
       {signatureStampsModalScope && (
         <SignatureStampsModal
@@ -11720,6 +15981,10 @@ export default function App() {
           proximity={snapProximity}
           onChange={handleUpdateSnapProximity}
           onResetDefaults={() => handleUpdateSnapProximity({ ...DEFAULT_SNAP_PROXIMITY })}
+          currentScale={scale}
+          distanceScale={distanceScale}
+          showUnsnappedCrosshairs={showUnsnappedCrosshairs}
+          onToggleUnsnappedCrosshairs={handleToggleUnsnappedCrosshairs}
           onClose={() => {
             setSnapSettingsOpen(false);
             setActiveDebugHighlight(null);
@@ -11737,9 +16002,16 @@ export default function App() {
           generalSettings={generalSettings}
           onChangeGeneralSettings={handleUpdateGeneralSettings}
           onResetGeneralSettings={() =>
-            handleUpdateGeneralSettings({ ...DEFAULT_GENERAL_APP_SETTINGS })
+            handleUpdateGeneralSettings({
+              ...DEFAULT_GENERAL_APP_SETTINGS,
+              pageCacheBudgetMb: DEFAULT_RAM_TARGET_MB,
+            })
           }
           sampleFileName={fileName || 'Document.pdf'}
+          getMemoryBreakdown={getLiveMemoryBreakdown}
+          onResetGpuCrashCap={handleResetGpuCrashCap}
+          activityMonitorManualOpen={activityMonitorManualOpen}
+          onToggleActivityMonitor={handleToggleActivityMonitor}
           importedPageGroups={importedPageGroups}
           onJumpToPage={(pageNum) => jumpToPage(pageNum)}
           onTogglePinPageGroup={handleTogglePinPageGroup}
@@ -11977,12 +16249,22 @@ export default function App() {
               ? { x: pagesPanelState.x, y: pagesPanelState.y }
               : pagesPanelAnchor
           }
+          width={pagesPanelState.width}
+          height={pagesPanelState.height}
           isDetached={pagesPanelState.isDetached}
           isPinned={pagesPanelState.isPinned}
           isCollapsed={pagesPanelState.isCollapsed}
           thumbnailCache={pageGroupThumbnailCacheRef.current}
           onDragMove={(x, y) =>
             setPagesPanelState((prev) => ({ ...prev, isDetached: true, x, y }))
+          }
+          onResize={(next) =>
+            setPagesPanelState((prev) => ({
+              ...prev,
+              width: next.width,
+              height: next.height,
+              ...(typeof next.x === 'number' ? { x: next.x } : {}),
+            }))
           }
           onDockBack={handleDockPagesPanel}
           onTogglePin={() =>
@@ -11992,8 +16274,71 @@ export default function App() {
             setPagesPanelState((prev) => ({ ...prev, isCollapsed: !prev.isCollapsed }))
           }
           onClose={() => setPagesPanelOpen(false)}
-          onJumpToPage={(pageNum) => jumpToPage(pageNum)}
+          onJumpToPage={(pageNum) => {
+            const activeBtn = document.activeElement as HTMLElement | null;
+            const disciplineBar = activeBtn?.closest('[data-blueprint-discipline-bar="true"]');
+            const prefix = disciplineBar ? activeBtn?.textContent?.trim() : '';
+            const historyLabel = disciplineBar
+              ? prefix
+                ? `Discipline ${prefix}`
+                : 'Discipline'
+              : 'Pages Panel';
+            jumpToPage(pageNum, { historyLabel });
+          }}
           onReorderGroups={(fromIdx, toIdx) => void handleReorderPageGroups(fromIdx, toIdx)}
+          isBlueprintMode={viewMode === 'blueprint'}
+          numPages={numPages}
+          virtualWindow={virtualWindow}
+          searchMatches={searchMatches}
+          isSearchOpen={searchOpen}
+          pageQueueModeActive={pageQueueModeActive}
+          activePageQueue={activePageQueue}
+          allPageQueues={pageQueues}
+          pageQueues={pageQueues}
+          activePageQueueId={activePageQueueId}
+          onToggleQueuePage={handleToggleQueuePage}
+          onTogglePageInQueue={handleTogglePageInQueue}
+          onToggleQueuePagesGroup={handleToggleQueuePagesGroup}
+          printHistory={printHistory}
+          onRotatePage={(pageNum, deltaDeg) => void rotatePagesInternal([pageNum], deltaDeg)}
+          onExtractPage={(pageNum) => void handleExtractPages(String(pageNum), 'new-tab')}
+          onDeletePage={(pageNum) => void handleDeletePages(String(pageNum))}
+          onOpenExportIndividualPdfs={() => setExportIndividualModalState({ open: true })}
+        />
+      )}
+
+      {pageQueueModeActive && pdfBytes && docTabs.length > 0 && (
+        <PageQueueWidget
+          open={pageQueueModeActive}
+          queues={pageQueues}
+          activeQueue={activePageQueue}
+          currentPage={currentPage}
+          numPages={numPages}
+          isBusy={isBusy || Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId])}
+          autoAddOnScroll={autoAddOnScroll}
+          autoAddAnchorPage={autoAddAnchorPage}
+          lastAutoAddSkippedPage={lastAutoAddSkippedPage}
+          lastQueuedPage={lastQueuedPage}
+          hotkeys={pageQueueHotkeys}
+          isSearchOpen={searchOpen}
+          searchMatchingPages={searchMatchingPages}
+          onClose={handleClosePageQueueMode}
+          onSelectQueue={handleSelectPageQueue}
+          onCreateQueue={handleCreatePageQueue}
+          onRenameQueue={handleRenamePageQueue}
+          onDeleteQueue={handleDeletePageQueue}
+          onToggleCurrentPage={() => handleToggleQueuePage(currentPage, false)}
+          onAddPages={handleAddQueuePages}
+          onSetQueuePages={handleSetQueuePages}
+          onClearActiveQueue={handleClearActiveQueue}
+          onToggleAutoAddOnScroll={handleToggleAutoAddOnScroll}
+          onDismissAutoAddSkipHint={() => setLastAutoAddSkippedPage(null)}
+          onUpdateHotkeys={handleUpdatePageQueueHotkeys}
+          onPrintQueuedPages={(pages, queueName) => handlePrintQueuedPages(pages, queueName)}
+          onExtractQueuedPages={(pages, dest) => void handleExtractQueuedPages(pages, dest)}
+          onRotateQueuedPages={(pages, delta) => void handleRotateQueuedPages(pages, delta)}
+          onDeleteQueuedPages={(pages, queueName) => void handleDeleteQueuedPages(pages, queueName)}
+          onToast={showToast}
         />
       )}
 

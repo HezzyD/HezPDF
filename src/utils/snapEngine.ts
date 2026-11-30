@@ -45,6 +45,42 @@ export const DEFAULT_SNAP_PROXIMITY: SnapProximitySettings = {
   lineExtensionReachPt: 22,
 };
 
+export const MAX_LINE_SNAP_PAPER_PT = 18; // 0.25 in
+export const MAX_TEXT_LINE_SNAP_PAPER_PT = 18; // 0.25 in
+export const MAX_TEXT_EDGE_SNAP_PAPER_PT = 12; // ~0.17 in
+
+export interface VisibleBoundsPt {
+  xMinPt: number;
+  yMinPt: number;
+  xMaxPt: number;
+  yMaxPt: number;
+}
+
+export function resolveEffectiveSnapThresholdPt(
+  radiusPx: number,
+  scale: number,
+  maxPaperPt: number
+): number {
+  return Math.min(radiusPx / Math.max(0.1, scale), maxPaperPt);
+}
+
+export function isTargetWithinVisibleBounds(
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+  bounds?: VisibleBoundsPt,
+  marginPt = 24
+): boolean {
+  if (!bounds) return true;
+  return (
+    maxX >= bounds.xMinPt - marginPt &&
+    minX <= bounds.xMaxPt + marginPt &&
+    maxY >= bounds.yMinPt - marginPt &&
+    minY <= bounds.yMaxPt + marginPt
+  );
+}
+
 export const DEFAULT_TOOL_SNAP: ToolSnapSettings = {
   snapBaseline: false,
   snapBelowText: true,
@@ -1741,6 +1777,212 @@ export function deduplicateVectorLineSnapTargets(
 }
 
 /**
+ * Filters dense, repetitive parallel CAD hatch fill bands (runs of >= 5 closely & uniformly
+ * spaced parallel overlapping lines) while preserving real walls, title-block borders,
+ * dimension lines, and isolated short lines. Intended for Blueprint Mode only.
+ */
+export function filterCadHatchLines(
+  lines: VectorLineSnapTarget[]
+): VectorLineSnapTarget[] {
+  if (lines.length < 5) return lines;
+
+  interface IndexedLine {
+    origIdx: number;
+    line: VectorLineSnapTarget;
+    len: number;
+  }
+
+  interface ActiveRun {
+    members: IndexedLine[];
+    gaps: number[];
+    refGap: number;
+    allMicroDense: boolean;
+    lastPosPt: number;
+    lastStartPt: number;
+    lastEndPt: number;
+    lastLen: number;
+  }
+
+  const excluded = new Uint8Array(lines.length);
+
+  const computeMedian = (values: number[]): number => {
+    const n = values.length;
+    if (n === 0) return 0;
+    const sorted = values.slice().sort((a, b) => a - b);
+    const mid = n >> 1;
+    return n % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
+  };
+
+  const finalizeRun = (run: ActiveRun) => {
+    if (run.members.length < 5) return;
+
+    const lengths = run.members.map((m) => m.len);
+    const medianLen = computeMedian(lengths);
+    const maxHatchLen = medianLen > 0 ? medianLen * 2.2 : Infinity;
+
+    const thicknesses: number[] = [];
+    for (let i = 0; i < run.members.length; i++) {
+      const t = run.members[i].line.thicknessPt;
+      if (typeof t === 'number' && Number.isFinite(t) && t > 0) {
+        thicknesses.push(t);
+      }
+    }
+    const medianThick = thicknesses.length > 0 ? computeMedian(thicknesses) : 0;
+
+    for (let i = 0; i < run.members.length; i++) {
+      const m = run.members[i];
+      // Preserve structural walls, borders, line-equivalent underlines, or much thicker/longer lines
+      if (m.line.origin === 'line-equiv-text') continue;
+      if (m.len > maxHatchLen) continue;
+      if (
+        medianThick > 0 &&
+        typeof m.line.thicknessPt === 'number' &&
+        m.line.thicknessPt >= medianThick * 1.8 &&
+        m.line.thicknessPt >= 0.9
+      ) {
+        continue;
+      }
+      excluded[m.origIdx] = 1;
+    }
+  };
+
+  const processGroup = (group: IndexedLine[]) => {
+    if (group.length < 5) return;
+    group.sort((a, b) => a.line.posPt - b.line.posPt || a.line.startPt - b.line.startPt);
+
+    const activeRuns: ActiveRun[] = [];
+    const MAX_ACTIVE_RUNS = 256;
+
+    for (let i = 0; i < group.length; i++) {
+      const cur = group[i];
+      const curPos = cur.line.posPt;
+      const curStart = cur.line.startPt;
+      const curEnd = cur.line.endPt;
+      const curLen = cur.len;
+
+      // Retire runs that are > 10 pt behind curPos (can never match future lines)
+      let writeIdx = 0;
+      for (let r = 0; r < activeRuns.length; r++) {
+        const run = activeRuns[r];
+        if (curPos - run.lastPosPt > 10) {
+          finalizeRun(run);
+        } else {
+          activeRuns[writeIdx++] = run;
+        }
+      }
+      activeRuns.length = writeIdx;
+
+      // Find best matching active run
+      let bestRunIdx = -1;
+      let bestScore = Infinity;
+
+      for (let r = 0; r < activeRuns.length; r++) {
+        const run = activeRuns[r];
+        const gap = curPos - run.lastPosPt;
+        if (gap <= 0.1 || gap > 10) continue;
+
+        // Span overlap >= 50% of shorter line
+        const overlap = Math.min(run.lastEndPt, curEnd) - Math.max(run.lastStartPt, curStart);
+        const shorterLen = Math.min(run.lastLen, curLen);
+        if (shorterLen <= 0 || overlap < shorterLen * 0.5) continue;
+
+        // Avoid pulling dramatically longer structural walls/borders into a short hatch band
+        const longerLen = Math.max(run.lastLen, curLen);
+        if (longerLen > shorterLen * 2.2) continue;
+
+        // Spacing consistency check
+        let score: number;
+        if (run.members.length === 1) {
+          score = gap;
+        } else {
+          const gapDiff = Math.abs(gap - run.refGap);
+          const fitsUniform = gapDiff <= 1.6;
+          const fitsMicro = run.allMicroDense && gap <= 4.5;
+          if (!fitsUniform && !fitsMicro) continue;
+          // Prefer established runs with tighter gap consistency
+          score = gapDiff - (run.members.length >= 2 ? 0.5 : 0);
+        }
+
+        if (score < bestScore) {
+          bestScore = score;
+          bestRunIdx = r;
+        }
+      }
+
+      if (bestRunIdx !== -1) {
+        const run = activeRuns[bestRunIdx];
+        const gap = curPos - run.lastPosPt;
+        run.members.push(cur);
+        run.gaps.push(gap);
+        if (gap > 4.5) {
+          run.allMicroDense = false;
+        }
+        if (run.gaps.length === 1) {
+          run.refGap = gap;
+        } else if (run.gaps.length <= 15 || run.gaps.length % 8 === 0) {
+          run.refGap = computeMedian(run.gaps);
+        }
+        run.lastPosPt = curPos;
+        run.lastStartPt = curStart;
+        run.lastEndPt = curEnd;
+        run.lastLen = curLen;
+      } else {
+        if (activeRuns.length >= MAX_ACTIVE_RUNS) {
+          finalizeRun(activeRuns.shift()!);
+        }
+        activeRuns.push({
+          members: [cur],
+          gaps: [],
+          refGap: 0,
+          allMicroDense: true,
+          lastPosPt: curPos,
+          lastStartPt: curStart,
+          lastEndPt: curEnd,
+          lastLen: curLen,
+        });
+      }
+    }
+
+    for (let r = 0; r < activeRuns.length; r++) {
+      finalizeRun(activeRuns[r]);
+    }
+  };
+
+  const horiz: IndexedLine[] = [];
+  const vert: IndexedLine[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const len = Math.max(0, line.endPt - line.startPt);
+    const entry: IndexedLine = { origIdx: i, line, len };
+    if (line.orientation === 'h') {
+      horiz.push(entry);
+    } else {
+      vert.push(entry);
+    }
+  }
+
+  processGroup(horiz);
+  processGroup(vert);
+
+  let anyExcluded = false;
+  for (let i = 0; i < excluded.length; i++) {
+    if (excluded[i]) {
+      anyExcluded = true;
+      break;
+    }
+  }
+  if (!anyExcluded) return lines;
+
+  const filtered: VectorLineSnapTarget[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!excluded[i]) {
+      filtered.push(lines[i]);
+    }
+  }
+  return filtered;
+}
+
+/**
  * Collects raw PDF.js text items (with classification) and extracted vector/line-equivalent targets
  * on a single page for the Debug Inspector tool.
  */
@@ -1877,6 +2119,7 @@ function findBestHorizontalTarget(params: {
   useUnderscoreLines?: boolean;
   thicknessOffsetPt: number;
   baselineExtraRatio?: number;
+  visibleBoundsPt?: VisibleBoundsPt;
 }): AxisSnapCandidate | null {
   const {
     candidateYPt,
@@ -1894,9 +2137,11 @@ function findBestHorizontalTarget(params: {
     useUnderscoreLines = true,
     thicknessOffsetPt,
     baselineExtraRatio = 0.02,
+    visibleBoundsPt,
   } = params;
 
   let best: AxisSnapCandidate | null = null;
+  const maxPerpReachPt = Math.max(lineExtensionReachPt * 4, 144);
 
   if (useLineSnap || useUnderscoreLines) {
     for (const vl of targets.vectorLines) {
@@ -1905,6 +2150,12 @@ function findBestHorizontalTarget(params: {
         if (!useUnderscoreLines) continue;
       } else {
         if (!useLineSnap) continue;
+      }
+      if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
+        continue;
+      }
+      if (refXMaxPt < vl.startPt - maxPerpReachPt || refXMinPt > vl.endPt + maxPerpReachPt) {
+        continue;
       }
       // Snapping to an existing vector/table line centers directly on the line (offset = 0)
       const dist = Math.abs(candidateYPt - vl.posPt);
@@ -1927,6 +2178,17 @@ function findBestHorizontalTarget(params: {
 
   if (useBaseline || useBelowText || useTopOfText) {
     for (const tl of targets.textLines) {
+      if (
+        !isTargetWithinVisibleBounds(
+          tl.xMinPt,
+          tl.ascenderYPt,
+          tl.xMaxPt,
+          tl.descenderYPt,
+          visibleBoundsPt
+        )
+      ) {
+        continue;
+      }
       // Only snap to text lines whose horizontal region is within configured band reach
       const overlaps =
         refXMaxPt >= tl.xMinPt - textBandReachPt && refXMinPt <= tl.xMaxPt + textBandReachPt;
@@ -1995,6 +2257,7 @@ function findBestVerticalTarget(params: {
   useUnderscoreLines?: boolean;
   useTextEdges: boolean;
   thicknessOffsetPt: number;
+  visibleBoundsPt?: VisibleBoundsPt;
 }): AxisSnapCandidate | null {
   const {
     candidateXPt,
@@ -2008,9 +2271,11 @@ function findBestVerticalTarget(params: {
     useUnderscoreLines = true,
     useTextEdges,
     thicknessOffsetPt,
+    visibleBoundsPt,
   } = params;
 
   let best: AxisSnapCandidate | null = null;
+  const maxPerpReachPt = Math.max(lineExtensionReachPt * 4, 144);
   if (useLineSnap || useUnderscoreLines) {
     for (const vl of targets.vectorLines) {
       if (vl.origin === 'line-equiv-text') {
@@ -2019,6 +2284,12 @@ function findBestVerticalTarget(params: {
         if (!useLineSnap) continue;
       }
       if (vl.orientation === 'v') {
+        if (!isTargetWithinVisibleBounds(vl.posPt, vl.startPt, vl.posPt, vl.endPt, visibleBoundsPt)) {
+          continue;
+        }
+        if (refYMaxPt < vl.startPt - maxPerpReachPt || refYMinPt > vl.endPt + maxPerpReachPt) {
+          continue;
+        }
         // Snapping to an existing form/table vertical line centers directly on the line (offset = 0)
         const dist = Math.abs(candidateXPt - vl.posPt);
         if (dist > lineThresholdPt) continue;
@@ -2040,6 +2311,9 @@ function findBestVerticalTarget(params: {
         refYMaxPt >= vl.posPt - lineExtensionReachPt &&
         refYMinPt <= vl.posPt + lineExtensionReachPt
       ) {
+        if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
+          continue;
+        }
         // Also align X to endpoints of horizontal lines (e.g. underscore blanks or form rules)
         for (const endX of [vl.startPt, vl.endPt]) {
           const dist = Math.abs(candidateXPt - endX);
@@ -2060,6 +2334,17 @@ function findBestVerticalTarget(params: {
 
   if (useTextEdges && targets.textChunks && targets.textChunks.length > 0) {
     for (const chunk of targets.textChunks) {
+      if (
+        !isTargetWithinVisibleBounds(
+          chunk.xMinPt,
+          chunk.topYPt,
+          chunk.xMaxPt,
+          chunk.bottomYPt,
+          visibleBoundsPt
+        )
+      ) {
+        continue;
+      }
       if (refYMaxPt < chunk.topYPt - 80 || refYMinPt > chunk.bottomYPt + 80) continue;
       const sameBand = refYMaxPt >= chunk.topYPt - 18 && refYMinPt <= chunk.bottomYPt + 18;
       const bandPenalty = sameBand ? 0.1 : 1.1;
@@ -2116,7 +2401,15 @@ export function solvePointSnap(params: {
   snapX?: boolean;
   snapY?: boolean;
   emitPointGuide?: boolean;
-}): { xPt: number; yPt: number; guides: SnapGuideLine[]; snapped: boolean } {
+  visibleBoundsPt?: VisibleBoundsPt;
+}): {
+  xPt: number;
+  yPt: number;
+  guides: SnapGuideLine[];
+  snapped: boolean;
+  snappedX: boolean;
+  snappedY: boolean;
+} {
   const {
     rawXPt,
     rawYPt,
@@ -2134,12 +2427,24 @@ export function solvePointSnap(params: {
     snapX = true,
     snapY = true,
     emitPointGuide = false,
+    visibleBoundsPt,
   } = params;
 
-  const invScale = 1 / Math.max(0.1, scale);
-  const textThresholdPt = proximity.textLineRadiusPx * invScale;
-  const lineThresholdPt = proximity.lineSnapRadiusPx * invScale;
-  const textEdgeThresholdPt = proximity.textEdgeRadiusPx * invScale;
+  const textThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.textLineRadiusPx,
+    scale,
+    MAX_TEXT_LINE_SNAP_PAPER_PT
+  );
+  const lineThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.lineSnapRadiusPx,
+    scale,
+    MAX_LINE_SNAP_PAPER_PT
+  );
+  const textEdgeThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.textEdgeRadiusPx,
+    scale,
+    MAX_TEXT_EDGE_SNAP_PAPER_PT
+  );
   const useTextEdges = useBaseline || useBelowText || useTopOfText;
   const guides: SnapGuideLine[] = [];
 
@@ -2156,6 +2461,7 @@ export function solvePointSnap(params: {
         useUnderscoreLines,
         useTextEdges,
         thicknessOffsetPt,
+        visibleBoundsPt,
       })
     : null;
 
@@ -2175,6 +2481,7 @@ export function solvePointSnap(params: {
         useLineSnap,
         useUnderscoreLines,
         thicknessOffsetPt,
+        visibleBoundsPt,
       })
     : null;
 
@@ -2200,7 +2507,9 @@ export function solvePointSnap(params: {
     });
   }
 
-  const snapped = Boolean(vMatch || hMatch);
+  const snappedX = Boolean(vMatch);
+  const snappedY = Boolean(hMatch);
+  const snapped = snappedX || snappedY;
   if (emitPointGuide && snapped) {
     guides.push({
       kind: 'point',
@@ -2211,7 +2520,7 @@ export function solvePointSnap(params: {
     });
   }
 
-  return { xPt, yPt, guides, snapped };
+  return { xPt, yPt, guides, snapped, snappedX, snappedY };
 }
 
 /**
@@ -2237,6 +2546,7 @@ export function solveLineEndpointSnap(params: {
   angleStep: AngleSnapStep;
   thicknessOffsetPt: number;
   proximity?: SnapProximitySettings;
+  visibleBoundsPt?: VisibleBoundsPt;
 }): { xPt: number; yPt: number; guides: SnapGuideLine[] } {
   const {
     anchorXPt,
@@ -2256,12 +2566,24 @@ export function solveLineEndpointSnap(params: {
     angleStep,
     thicknessOffsetPt,
     proximity = DEFAULT_SNAP_PROXIMITY,
+    visibleBoundsPt,
   } = params;
 
-  const invScale = 1 / Math.max(0.1, scale);
-  const textThresholdPt = proximity.textLineRadiusPx * invScale;
-  const lineThresholdPt = proximity.lineSnapRadiusPx * invScale;
-  const textEdgeThresholdPt = proximity.textEdgeRadiusPx * invScale;
+  const textThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.textLineRadiusPx,
+    scale,
+    MAX_TEXT_LINE_SNAP_PAPER_PT
+  );
+  const lineThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.lineSnapRadiusPx,
+    scale,
+    MAX_LINE_SNAP_PAPER_PT
+  );
+  const textEdgeThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.textEdgeRadiusPx,
+    scale,
+    MAX_TEXT_EDGE_SNAP_PAPER_PT
+  );
   const dx = rawXPt - anchorXPt;
   const dy = rawYPt - anchorYPt;
   const dist = Math.hypot(dx, dy);
@@ -2286,6 +2608,7 @@ export function solveLineEndpointSnap(params: {
       useUnderscoreLines,
       thicknessOffsetPt: effectiveThicknessOffsetPt,
       proximity,
+      visibleBoundsPt,
     });
   }
 
@@ -2319,6 +2642,7 @@ export function solveLineEndpointSnap(params: {
       useUnderscoreLines,
       useTextEdges,
       thicknessOffsetPt: effectiveThicknessOffsetPt,
+      visibleBoundsPt,
     });
     if (vMatch) {
       x2 = vMatch.snappedPt;
@@ -2346,6 +2670,7 @@ export function solveLineEndpointSnap(params: {
       useLineSnap,
       useUnderscoreLines,
       thicknessOffsetPt: effectiveThicknessOffsetPt,
+      visibleBoundsPt,
     });
     if (hMatch) {
       y2 = hMatch.snappedPt;
@@ -2371,6 +2696,7 @@ export function solveLineEndpointSnap(params: {
       useUnderscoreLines,
       useTextEdges,
       thicknessOffsetPt: effectiveThicknessOffsetPt,
+      visibleBoundsPt,
     });
     const hMatch = findBestHorizontalTarget({
       candidateYPt: y2,
@@ -2387,6 +2713,7 @@ export function solveLineEndpointSnap(params: {
       useLineSnap,
       useUnderscoreLines,
       thicknessOffsetPt: effectiveThicknessOffsetPt,
+      visibleBoundsPt,
     });
 
     if (vMatch && (!hMatch || vMatch.priority <= hMatch.priority)) {
@@ -2457,6 +2784,7 @@ export function solveBoxMoveSnap(params: {
   thicknessOffsetPt: number;
   borderInsetPt?: number;
   proximity?: SnapProximitySettings;
+  visibleBoundsPt?: VisibleBoundsPt;
 }): { xPt: number; yPt: number; guides: SnapGuideLine[] } {
   const {
     xPt,
@@ -2475,12 +2803,24 @@ export function solveBoxMoveSnap(params: {
     thicknessOffsetPt,
     borderInsetPt = 0,
     proximity = DEFAULT_SNAP_PROXIMITY,
+    visibleBoundsPt,
   } = params;
 
-  const invScale = 1 / Math.max(0.1, scale);
-  const textThresholdPt = proximity.textLineRadiusPx * invScale;
-  const lineThresholdPt = proximity.lineSnapRadiusPx * invScale;
-  const textEdgeThresholdPt = proximity.textEdgeRadiusPx * invScale;
+  const textThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.textLineRadiusPx,
+    scale,
+    MAX_TEXT_LINE_SNAP_PAPER_PT
+  );
+  const lineThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.lineSnapRadiusPx,
+    scale,
+    MAX_LINE_SNAP_PAPER_PT
+  );
+  const textEdgeThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.textEdgeRadiusPx,
+    scale,
+    MAX_TEXT_EDGE_SNAP_PAPER_PT
+  );
   const useTextEdges = useBaseline || useBelowText || useTopOfText;
   const guides: SnapGuideLine[] = [];
 
@@ -2500,6 +2840,7 @@ export function solveBoxMoveSnap(params: {
     useUnderscoreLines,
     useTextEdges,
     thicknessOffsetPt,
+    visibleBoundsPt,
   });
   const rightV = findBestVerticalTarget({
     candidateXPt: xPt + wPt - safeInsetX,
@@ -2513,6 +2854,7 @@ export function solveBoxMoveSnap(params: {
     useUnderscoreLines,
     useTextEdges,
     thicknessOffsetPt,
+    visibleBoundsPt,
   });
 
   let nextX = xPt;
@@ -2552,6 +2894,7 @@ export function solveBoxMoveSnap(params: {
     useLineSnap,
     useUnderscoreLines,
     thicknessOffsetPt,
+    visibleBoundsPt,
   });
   const bottomH = findBestHorizontalTarget({
     candidateYPt: yPt + hPt - safeInsetY,
@@ -2568,6 +2911,7 @@ export function solveBoxMoveSnap(params: {
     useLineSnap,
     useUnderscoreLines,
     thicknessOffsetPt,
+    visibleBoundsPt,
   });
 
   let nextY = yPt;
@@ -2649,6 +2993,7 @@ export function solveTextAnnotationMoveSnap(params: {
   thicknessOffsetPt: number;
   proximity?: SnapProximitySettings;
   snapOffsetSettings?: SnapOffsetSettings;
+  visibleBoundsPt?: VisibleBoundsPt;
 }): { xPt: number; yPt: number; guides: SnapGuideLine[] } {
   const {
     xPt,
@@ -2675,12 +3020,24 @@ export function solveTextAnnotationMoveSnap(params: {
     thicknessOffsetPt,
     proximity = DEFAULT_SNAP_PROXIMITY,
     snapOffsetSettings = DEFAULT_SNAP_OFFSET_SETTINGS,
+    visibleBoundsPt,
   } = params;
 
-  const invScale = 1 / Math.max(0.1, scale);
-  const textThresholdPt = proximity.textLineRadiusPx * invScale;
-  const lineThresholdPt = proximity.lineSnapRadiusPx * invScale;
-  const textEdgeThresholdPt = proximity.textEdgeRadiusPx * invScale;
+  const textThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.textLineRadiusPx,
+    scale,
+    MAX_TEXT_LINE_SNAP_PAPER_PT
+  );
+  const lineThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.lineSnapRadiusPx,
+    scale,
+    MAX_LINE_SNAP_PAPER_PT
+  );
+  const textEdgeThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.textEdgeRadiusPx,
+    scale,
+    MAX_TEXT_EDGE_SNAP_PAPER_PT
+  );
   const lineExtensionReachPt = proximity.lineExtensionReachPt;
   const useTextEdges = useBaseline || useBelowText || useTopOfText;
   const baselineOffsetPt = getTypewriterBaselineOffsetPt(fontSizePt, lineHeight) + spaceBefore;
@@ -2724,6 +3081,9 @@ export function solveTextAnnotationMoveSnap(params: {
     let bestScore = Infinity;
     for (const vl of targets.vectorLines) {
       if (vl.orientation !== 'h') continue;
+      if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
+        continue;
+      }
       if (
         xPt + wPt < vl.startPt - lineExtensionReachPt ||
         xPt > vl.endPt + lineExtensionReachPt
@@ -2861,6 +3221,7 @@ export function solveTextAnnotationMoveSnap(params: {
       useUnderscoreLines: useLineSnap,
       useTextEdges,
       thicknessOffsetPt,
+      visibleBoundsPt,
     });
     const centerV =
       textAlign === 'center'
@@ -2876,6 +3237,7 @@ export function solveTextAnnotationMoveSnap(params: {
             useUnderscoreLines: useLineSnap,
             useTextEdges,
             thicknessOffsetPt,
+            visibleBoundsPt,
           })
         : null;
     const rightV = findBestVerticalTarget({
@@ -2890,6 +3252,7 @@ export function solveTextAnnotationMoveSnap(params: {
       useUnderscoreLines: useLineSnap,
       useTextEdges,
       thicknessOffsetPt,
+      visibleBoundsPt,
     });
 
     const vCandidates = [
@@ -2930,6 +3293,7 @@ export function solveTextAnnotationMoveSnap(params: {
       useUnderscoreLines: false,
       thicknessOffsetPt,
       baselineExtraRatio: 0,
+      visibleBoundsPt,
     });
 
     if (hMatch) {
@@ -3065,6 +3429,7 @@ export function solveSmartTypewriterSnap(params: {
   smartAlign: boolean;
   proximity?: SnapProximitySettings;
   snapOffsetSettings?: SnapOffsetSettings;
+  visibleBoundsPt?: VisibleBoundsPt;
 }): SmartTypewriterSnapResult {
   const {
     rawXPt,
@@ -3094,10 +3459,14 @@ export function solveSmartTypewriterSnap(params: {
     smartAlign,
     proximity = DEFAULT_SNAP_PROXIMITY,
     snapOffsetSettings = DEFAULT_SNAP_OFFSET_SETTINGS,
+    visibleBoundsPt,
   } = params;
 
-  const invScale = 1 / Math.max(0.1, scale);
-  const lineThresholdPt = proximity.lineSnapRadiusPx * invScale;
+  const lineThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.lineSnapRadiusPx,
+    scale,
+    MAX_LINE_SNAP_PAPER_PT
+  );
   const lineExtensionReachPt = proximity.lineExtensionReachPt;
   const baselineOffsetPt = getTypewriterBaselineOffsetPt(fontSizePt, lineHeight) + spaceBefore;
   const singleLineHeightPt = Math.max(4, fontSizePt) * Math.max(0.8, lineHeight || 1);
@@ -3236,6 +3605,9 @@ export function solveSmartTypewriterSnap(params: {
     let bestScore = Infinity;
     for (const vl of targets.vectorLines) {
       if (vl.orientation !== 'h') continue;
+      if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
+        continue;
+      }
       if (
         rawXPt < vl.startPt - lineExtensionReachPt ||
         rawXPt > vl.endPt + lineExtensionReachPt
@@ -3420,6 +3792,7 @@ export function solveSmartTypewriterSnap(params: {
         proximity,
         snapX: true,
         snapY: false,
+        visibleBoundsPt,
       });
       anchorXPt = vRes.xPt;
       placeholderText = resolvedPlaceholder(Math.max(4, lineEndPt - anchorXPt));
@@ -3434,8 +3807,16 @@ export function solveSmartTypewriterSnap(params: {
     }
   } else {
     // 2. Default normal snapping: Prose text (Writing Line / Below / Top) & Vertical Lines
-    const textEdgeThresholdPt = proximity.textEdgeRadiusPx * invScale;
-    const textThresholdPt = proximity.textLineRadiusPx * invScale;
+    const textEdgeThresholdPt = resolveEffectiveSnapThresholdPt(
+      proximity.textEdgeRadiusPx,
+      scale,
+      MAX_TEXT_EDGE_SNAP_PAPER_PT
+    );
+    const textThresholdPt = resolveEffectiveSnapThresholdPt(
+      proximity.textLineRadiusPx,
+      scale,
+      MAX_TEXT_LINE_SNAP_PAPER_PT
+    );
     const useTextEdges = useBaseline || useBelowText || useTopOfText;
 
     const vMatch = findBestVerticalTarget({
@@ -3450,6 +3831,7 @@ export function solveSmartTypewriterSnap(params: {
       useUnderscoreLines: useLineSnap,
       useTextEdges,
       thicknessOffsetPt: 0,
+      visibleBoundsPt,
     });
 
     const hMatch = findBestHorizontalTarget({
@@ -3468,6 +3850,7 @@ export function solveSmartTypewriterSnap(params: {
       useUnderscoreLines: false,
       thicknessOffsetPt,
       baselineExtraRatio: 0,
+      visibleBoundsPt,
     });
 
     if (vMatch) {
@@ -3887,6 +4270,7 @@ export function solveSmartStampSnap(params: {
   smartAlign: boolean;
   proximity?: SnapProximitySettings;
   snapOffsetSettings?: SnapOffsetSettings;
+  visibleBoundsPt?: VisibleBoundsPt;
 }): SmartStampSnapResult {
   const {
     rawXPt,
@@ -3918,6 +4302,7 @@ export function solveSmartStampSnap(params: {
     smartAlign,
     proximity = DEFAULT_SNAP_PROXIMITY,
     snapOffsetSettings = DEFAULT_SNAP_OFFSET_SETTINGS,
+    visibleBoundsPt,
   } = params;
 
   const w0 = Math.max(8, baseWidthPt);
@@ -3925,8 +4310,11 @@ export function solveSmartStampSnap(params: {
   const wy = Math.max(0.05, Math.min(1.2, writingLineOffsetY));
   const cx = Math.max(0.05, Math.min(0.95, centerOffsetX));
 
-  const invScale = 1 / Math.max(0.1, scale);
-  const lineThresholdPt = proximity.lineSnapRadiusPx * invScale;
+  const lineThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.lineSnapRadiusPx,
+    scale,
+    MAX_LINE_SNAP_PAPER_PT
+  );
   const lineExtensionReachPt = proximity.lineExtensionReachPt;
   const sigOffsets = snapOffsetSettings.signature || DEFAULT_SNAP_OFFSET_SETTINGS.signature;
 
@@ -4051,8 +4439,16 @@ export function solveSmartStampSnap(params: {
     const unsnappedTop = rawYPt - autoTextWy * h0;
     const unsnappedBottom = unsnappedTop + h0;
 
-    const textThresholdPt = proximity.textLineRadiusPx * invScale;
-    const textEdgeThresholdPt = proximity.textEdgeRadiusPx * invScale;
+    const textThresholdPt = resolveEffectiveSnapThresholdPt(
+      proximity.textLineRadiusPx,
+      scale,
+      MAX_TEXT_LINE_SNAP_PAPER_PT
+    );
+    const textEdgeThresholdPt = resolveEffectiveSnapThresholdPt(
+      proximity.textEdgeRadiusPx,
+      scale,
+      MAX_TEXT_EDGE_SNAP_PAPER_PT
+    );
     const textBandReachPt = proximity.textBandReachPt;
 
     interface TextStampYCandidate {
@@ -4078,6 +4474,9 @@ export function solveSmartStampSnap(params: {
     if (aimWritingLine && useBaseline) {
       for (const vl of targets.vectorLines) {
         if (vl.orientation !== 'h') continue;
+        if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
+          continue;
+        }
         if (
           rawXPt < vl.startPt - lineExtensionReachPt ||
           rawXPt > vl.endPt + lineExtensionReachPt
@@ -4104,6 +4503,17 @@ export function solveSmartStampSnap(params: {
         }
       }
       for (const tl of targets.textLines) {
+        if (
+          !isTargetWithinVisibleBounds(
+            tl.xMinPt,
+            tl.ascenderYPt,
+            tl.xMaxPt,
+            tl.descenderYPt,
+            visibleBoundsPt
+          )
+        ) {
+          continue;
+        }
         const overlaps =
           unsnappedRight >= tl.xMinPt - textBandReachPt &&
           unsnappedLeft <= tl.xMaxPt + textBandReachPt;
@@ -4128,6 +4538,11 @@ export function solveSmartStampSnap(params: {
       if (useHorizontalLines) {
         for (const vl of targets.vectorLines) {
           if (vl.orientation !== 'h') continue;
+          if (
+            !isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)
+          ) {
+            continue;
+          }
           if (
             unsnappedRight < vl.startPt - lineExtensionReachPt ||
             unsnappedLeft > vl.endPt + lineExtensionReachPt
@@ -4206,6 +4621,17 @@ export function solveSmartStampSnap(params: {
 
       if (useBelowText || useTopOfText) {
         for (const tl of targets.textLines) {
+          if (
+            !isTargetWithinVisibleBounds(
+              tl.xMinPt,
+              tl.ascenderYPt,
+              tl.xMaxPt,
+              tl.descenderYPt,
+              visibleBoundsPt
+            )
+          ) {
+            continue;
+          }
           const overlaps =
             unsnappedRight >= tl.xMinPt - textBandReachPt &&
             unsnappedLeft <= tl.xMaxPt + textBandReachPt;
@@ -4341,8 +4767,17 @@ export function solveSmartStampSnap(params: {
       const useTextEdges = useBaseline || useBelowText || useTopOfText;
 
       if (useLineSnap) {
+        const maxPerpReachPt = Math.max(lineExtensionReachPt * 4, 144);
         for (const vl of targets.vectorLines) {
           if (vl.orientation === 'v') {
+            if (
+              !isTargetWithinVisibleBounds(vl.posPt, vl.startPt, vl.posPt, vl.endPt, visibleBoundsPt)
+            ) {
+              continue;
+            }
+            if (refYMax < vl.startPt - maxPerpReachPt || refYMin > vl.endPt + maxPerpReachPt) {
+              continue;
+            }
             const overlapsV =
               refYMax >= vl.startPt - lineExtensionReachPt &&
               refYMin <= vl.endPt + lineExtensionReachPt;
@@ -4398,6 +4833,11 @@ export function solveSmartStampSnap(params: {
             refYMax >= vl.posPt - lineExtensionReachPt &&
             refYMin <= vl.posPt + lineExtensionReachPt
           ) {
+            if (
+              !isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)
+            ) {
+              continue;
+            }
             for (const endX of [vl.startPt, vl.endPt]) {
               if (aimBorders) {
                 const distLeft = Math.abs(unsnappedLeft + borderInset - endX);
@@ -4446,6 +4886,17 @@ export function solveSmartStampSnap(params: {
 
       if (useTextEdges && targets.textChunks && targets.textChunks.length > 0) {
         for (const chunk of targets.textChunks) {
+          if (
+            !isTargetWithinVisibleBounds(
+              chunk.xMinPt,
+              chunk.topYPt,
+              chunk.xMaxPt,
+              chunk.bottomYPt,
+              visibleBoundsPt
+            )
+          ) {
+            continue;
+          }
           if (refYMax < chunk.topYPt - 80 || refYMin > chunk.bottomYPt + 80) continue;
           const sameBand = refYMax >= chunk.topYPt - 18 && refYMin <= chunk.bottomYPt + 18;
           const bandPenalty = sameBand ? 0.1 : 1.1;
@@ -4710,6 +5161,9 @@ export function solveSmartStampSnap(params: {
     let bestScore = Infinity;
     for (const vl of targets.vectorLines) {
       if (vl.orientation !== 'h') continue;
+      if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
+        continue;
+      }
       if (
         rawXPt < vl.startPt - lineExtensionReachPt ||
         rawXPt > vl.endPt + lineExtensionReachPt
@@ -4840,6 +5294,7 @@ export function solveSmartStampSnap(params: {
         proximity,
         snapX: true,
         snapY: false,
+        visibleBoundsPt,
       });
       anchorXPt = vRes.xPt;
       if (vRes.snapped) {
@@ -4850,8 +5305,16 @@ export function solveSmartStampSnap(params: {
     }
   } else {
     // 2. Text / Edge snapping when not over a horizontal rule line
-    const textEdgeThresholdPt = proximity.textEdgeRadiusPx * invScale;
-    const textThresholdPt = proximity.textLineRadiusPx * invScale;
+    const textEdgeThresholdPt = resolveEffectiveSnapThresholdPt(
+      proximity.textEdgeRadiusPx,
+      scale,
+      MAX_TEXT_EDGE_SNAP_PAPER_PT
+    );
+    const textThresholdPt = resolveEffectiveSnapThresholdPt(
+      proximity.textLineRadiusPx,
+      scale,
+      MAX_TEXT_LINE_SNAP_PAPER_PT
+    );
     const useTextEdges = useBaseline || useBelowText || useTopOfText;
 
     const vMatch = findBestVerticalTarget({
@@ -4866,6 +5329,7 @@ export function solveSmartStampSnap(params: {
       useUnderscoreLines: useLineSnap,
       useTextEdges,
       thicknessOffsetPt: 0,
+      visibleBoundsPt,
     });
 
     const hMatch = findBestHorizontalTarget({
@@ -4884,6 +5348,7 @@ export function solveSmartStampSnap(params: {
       useUnderscoreLines: false,
       thicknessOffsetPt: 0,
       baselineExtraRatio: 0,
+      visibleBoundsPt,
     });
 
     if (vMatch) {
@@ -5051,6 +5516,7 @@ export function solveStampMoveSnap(params: {
   useCellCenter?: boolean;
   proximity?: SnapProximitySettings;
   snapOffsetSettings?: SnapOffsetSettings;
+  visibleBoundsPt?: VisibleBoundsPt;
 }): {
   xPt: number;
   yPt: number;
@@ -5076,14 +5542,26 @@ export function solveStampMoveSnap(params: {
     useHorizontalLines = false,
     proximity = DEFAULT_SNAP_PROXIMITY,
     snapOffsetSettings = DEFAULT_SNAP_OFFSET_SETTINGS,
+    visibleBoundsPt,
   } = params;
 
   const wy = Math.max(0.05, Math.min(1.2, writingLineOffsetY));
   const cx = Math.max(0.05, Math.min(0.95, centerOffsetX));
-  const invScale = 1 / Math.max(0.1, scale);
-  const textThresholdPt = proximity.textLineRadiusPx * invScale;
-  const lineThresholdPt = proximity.lineSnapRadiusPx * invScale;
-  const textEdgeThresholdPt = proximity.textEdgeRadiusPx * invScale;
+  const textThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.textLineRadiusPx,
+    scale,
+    MAX_TEXT_LINE_SNAP_PAPER_PT
+  );
+  const lineThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.lineSnapRadiusPx,
+    scale,
+    MAX_LINE_SNAP_PAPER_PT
+  );
+  const textEdgeThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.textEdgeRadiusPx,
+    scale,
+    MAX_TEXT_EDGE_SNAP_PAPER_PT
+  );
   const lineExtensionReachPt = proximity.lineExtensionReachPt;
   const useTextEdges = useBaseline || useBelowText || useTopOfText;
   const sigOffsets = snapOffsetSettings.signature || DEFAULT_SNAP_OFFSET_SETTINGS.signature;
@@ -5116,6 +5594,7 @@ export function solveStampMoveSnap(params: {
     useUnderscoreLines: useLineSnap,
     useTextEdges,
     thicknessOffsetPt: 0,
+    visibleBoundsPt,
   });
   const centerV = findBestVerticalTarget({
     candidateXPt: xPt + cx * wPt,
@@ -5129,6 +5608,7 @@ export function solveStampMoveSnap(params: {
     useUnderscoreLines: useLineSnap,
     useTextEdges,
     thicknessOffsetPt: 0,
+    visibleBoundsPt,
   });
   const rightV = findBestVerticalTarget({
     candidateXPt: xPt + wPt,
@@ -5142,6 +5622,7 @@ export function solveStampMoveSnap(params: {
     useUnderscoreLines: useLineSnap,
     useTextEdges,
     thicknessOffsetPt: 0,
+    visibleBoundsPt,
   });
 
   let nextX = xPt;
@@ -5179,6 +5660,9 @@ export function solveStampMoveSnap(params: {
     let bestScore = Infinity;
     for (const vl of targets.vectorLines) {
       if (vl.orientation !== 'h') continue;
+      if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
+        continue;
+      }
       if (
         nextX + wPt < vl.startPt - lineExtensionReachPt ||
         nextX > vl.endPt + lineExtensionReachPt
@@ -5284,6 +5768,7 @@ export function solveStampMoveSnap(params: {
       useUnderscoreLines: false,
       thicknessOffsetPt: 0,
       baselineExtraRatio: 0,
+      visibleBoundsPt,
     });
     if (hMatch) {
       nextY = hMatch.snappedPt - wy * hPt;

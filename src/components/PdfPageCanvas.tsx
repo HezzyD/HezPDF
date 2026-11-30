@@ -45,6 +45,7 @@ import {
   DEFAULT_TYPEWRITER_BASELINE_PAD_PCT,
   augmentSnapTargetsWithAnnotations,
   deduplicateVectorLineSnapTargets,
+  filterCadHatchLines,
   getBorderBoxCenterInsetPt,
   getToolBorderOffsetPt,
   getTypewriterBaselineOffsetPt,
@@ -57,9 +58,11 @@ import {
   solveSmartTypewriterSnap,
   solveStampMoveSnap,
   solveTextAnnotationMoveSnap,
+  type VisibleBoundsPt,
 } from '../utils/snapEngine';
 import { getCachedSnapTargets, requestSnapTargets } from '../utils/snapTargetQueue';
 import { pageRenderCache } from '../utils/pageRenderCache';
+import { buildPageUniversalData, getPageUniversalData } from '../utils/pageDataHub';
 import { getStrokeDashArray } from '../utils/styleCapabilities';
 import {
   getAnnotationRuns,
@@ -105,6 +108,68 @@ import {
 } from '../utils/hoverGlow';
 import { StampSymbolSvg } from './StampSymbolSvg';
 
+interface ZoomTileCacheEntry {
+  key: string;
+  gx: number;
+  gy: number;
+  bitmap: ImageBitmap;
+  xPt: number;
+  yPt: number;
+  wPt: number;
+  hPt: number;
+  tileScale: number;
+  byteSize: number;
+  lastUsedAt: number;
+}
+
+let activeZoomTilesOwnerId: symbol | null = null;
+
+interface LocalForegroundScratchCanvas {
+  canvas: HTMLCanvasElement;
+  dispose: () => void;
+}
+
+function isPdfDocDestroyed(doc: PDFDocumentProxy | null | undefined): boolean {
+  if (!doc) return true;
+  return Boolean((doc as PDFDocumentProxy & { destroyed?: boolean }).destroyed);
+}
+
+function resetCanvasContext2D(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
+): void {
+  const resettable = ctx as (CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D) & {
+    reset?: () => void;
+  };
+  if (typeof resettable.reset === 'function') {
+    resettable.reset();
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+function createLocalForegroundScratchCanvas(
+  width: number,
+  height: number
+): LocalForegroundScratchCanvas | null {
+  if (typeof document === 'undefined') return null;
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  pageRenderCache.reportExternalGpuBytes('scratch-canvas', w * h * 4);
+  let disposed = false;
+  return {
+    canvas,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      canvas.width = 0;
+      canvas.height = 0;
+      pageRenderCache.reportExternalGpuBytes('scratch-canvas', 0);
+    },
+  };
+}
+
 let sharedMeasureCanvasCtx: CanvasRenderingContext2D | null = null;
 function getSharedMeasureCanvasCtx(): CanvasRenderingContext2D | null {
   if (sharedMeasureCanvasCtx) return sharedMeasureCanvasCtx;
@@ -125,6 +190,7 @@ export interface PdfPageCanvasProps {
   scale: number;
   renderScale?: number;
   isPrimaryPage?: boolean;
+  isBlueprintMode?: boolean;
   onPrimaryRenderComplete?: (pageNumber: number, renderedScale: number) => void;
   activeTool: ToolId;
   activeStyle: AnnotationStyle;
@@ -157,6 +223,7 @@ export interface PdfPageCanvasProps {
   toolSnapSettings: ToolSnapSettingsMap;
   snapProximity: SnapProximitySettings;
   snapOffsetSettings: SnapOffsetSettings;
+  showUnsnappedCrosshairs?: boolean;
   ctrlPressed: boolean;
   shiftPressed: boolean;
   inspectorPickActive: boolean;
@@ -224,6 +291,29 @@ const BOX_CREATION_TOOLS = new Set<ToolId>([
 ]);
 
 const LINE_CREATION_TOOLS = new Set<ToolId>(['line', 'arrow', 'distance']);
+
+const FIRST_POINT_SNAP_HOVER_TOOLS = new Set<ToolId>([
+  'area-highlight',
+  'rect',
+  'oval',
+  'cloud',
+  'textbox',
+  'callout',
+  'form-textfield',
+  'line',
+  'arrow',
+  'distance',
+  'checkmark',
+]);
+
+function isHoverSnapTool(tool: ToolId): boolean {
+  return (
+    tool === 'typewriter' ||
+    tool === 'stamp' ||
+    tool === 'signature' ||
+    FIRST_POINT_SNAP_HOVER_TOOLS.has(tool)
+  );
+}
 
 function buildCloudPath(x: number, y: number, w: number, h: number): string {
   const safeW = Math.max(12, w);
@@ -1361,6 +1451,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   scale,
   renderScale,
   isPrimaryPage = true,
+  isBlueprintMode = false,
   onPrimaryRenderComplete,
   activeTool,
   activeStyle,
@@ -1393,6 +1484,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   toolSnapSettings,
   snapProximity,
   snapOffsetSettings,
+  showUnsnappedCrosshairs = true,
   ctrlPressed,
   shiftPressed,
   inspectorPickActive,
@@ -1439,6 +1531,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const pageTriageRef = useRef<PageTriageInfo | null>(null);
   const checkedBlankWhiteDocRef = useRef<PDFDocumentProxy | null>(null);
   const hasPaintedPageKeyRef = useRef<string | null>(null);
+  const hasPaintedDocRef = useRef<PDFDocumentProxy | null>(null);
   const lastBaseRenderedScaleRef = useRef<number>(0);
   const isPrimaryPageRef = useRef<boolean>(isPrimaryPage);
   isPrimaryPageRef.current = isPrimaryPage;
@@ -1478,6 +1571,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     bottomPt: number;
   } | null>(null);
   const triggerTileRenderRef = useRef<(() => void) | null>(null);
+  const tryCompositeCachedTilesRef = useRef<(() => 'full' | 'partial' | 'none') | null>(null);
+  const zoomTileCacheRef = useRef<Map<string, ZoomTileCacheEntry>>(new Map());
+  const fallbackMipmapTilesRef = useRef<ZoomTileCacheEntry[]>([]);
+  const zoomTileCacheScopeRef = useRef<string>('');
+  const zoomTileCachePageKeyRef = useRef<string>('');
+  const zoomTileCacheDocRef = useRef<PDFDocumentProxy | null>(null);
+  const instanceIdRef = useRef<symbol>(Symbol('pdf-page-canvas'));
+  const displayCanvasBucketKeyRef = useRef<string>('');
+  const pdfDocRef = useRef<PDFDocumentProxy>(pdfDoc);
+  pdfDocRef.current = pdfDoc;
+  const pageNumberRef = useRef<number>(pageNumber);
+  pageNumberRef.current = pageNumber;
+  const [contextRecoveryNonce, setContextRecoveryNonce] = useState<number>(0);
   const [textSpans, setTextSpans] = useState<TextSpanItem[]>([]);
   const textSpansRef = useRef<TextSpanItem[]>(textSpans);
   textSpansRef.current = textSpans;
@@ -1493,6 +1599,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
   const [snapGuides, setSnapGuides] = useState<SnapGuideLine[]>([]);
   const [cursorPt, setCursorPt] = useState<{ xPt: number; yPt: number } | null>(null);
+  const cursorMoveRafRef = useRef<number | null>(null);
+  const pendingCursorClientRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (cursorMoveRafRef.current !== null) {
+        cancelAnimationFrame(cursorMoveRafRef.current);
+        cursorMoveRafRef.current = null;
+      }
+      pendingCursorClientRef.current = null;
+    };
+  }, []);
 
   const [drawDraft, setDrawDraft] = useState<
     | {
@@ -1679,15 +1797,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const hoverGlowFilterId = `hez-hover-glow-${rawHoverGlowReactId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   const targetsWithRaster = useMemo(() => {
-    if (!detectedRasterLines || detectedRasterLines.length === 0) return baseSnapTargets;
+    const hasRaster = Boolean(detectedRasterLines && detectedRasterLines.length > 0);
+    if (!hasRaster && !isBlueprintMode) return baseSnapTargets;
+    const dedupedLines = hasRaster
+      ? deduplicateVectorLineSnapTargets([
+          ...baseSnapTargets.vectorLines,
+          ...(detectedRasterLines || []),
+        ])
+      : baseSnapTargets.vectorLines;
+    const vectorLines =
+      isBlueprintMode && dedupedLines.length >= 5
+        ? filterCadHatchLines(dedupedLines)
+        : dedupedLines;
+    if (!hasRaster && vectorLines === baseSnapTargets.vectorLines) {
+      return baseSnapTargets;
+    }
     return {
       ...baseSnapTargets,
-      vectorLines: deduplicateVectorLineSnapTargets([
-        ...baseSnapTargets.vectorLines,
-        ...detectedRasterLines,
-      ]),
+      vectorLines,
     };
-  }, [baseSnapTargets, detectedRasterLines]);
+  }, [baseSnapTargets, detectedRasterLines, isBlueprintMode]);
 
   const effectiveTargets = useMemo(() => {
     return augmentSnapTargetsWithAnnotations(
@@ -1813,27 +1942,38 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           if (cancelled) return;
         }
 
+        if (
+          cancelled ||
+          isPdfDocDestroyed(pdfDoc) ||
+          pageNumber < 1 ||
+          pageNumber > (pdfDoc.numPages || 0)
+        ) {
+          return;
+        }
         const page = await pdfDoc.getPage(pageNumber);
         if (cancelled) return;
 
-        const baseVp = page.getViewport({ scale: 1 });
-        setBaseSize({ width: baseVp.width, height: baseVp.height });
-        onPageDimensions(pageNumber, baseVp.width, baseVp.height, page.rotate || 0);
+        let hubData = getPageUniversalData(docKey, docRevision, pageNumber);
+        if (!hubData) {
+          hubData = await buildPageUniversalData(page, pageNumber, docKey, docRevision);
+          if (cancelled) return;
+        }
 
-        const textContent = await page.getTextContent();
-        if (cancelled) return;
+        const pageW = Math.max(1, hubData.width);
+        const pageH = Math.max(1, hubData.height);
+        setBaseSize({ width: hubData.width, height: hubData.height });
+        onPageDimensions(pageNumber, hubData.width, hubData.height, hubData.rotation);
 
         const measureCtx = getSharedMeasureCanvasCtx();
         let lastMeasureFont = '';
         const nextSpans: TextSpanItem[] = [];
 
-        textContent.items.forEach((item, idx) => {
-          if (!('str' in item) || !item.str) return;
-          const tx = pdfjsLib.Util.transform(baseVp.transform, item.transform);
-          const fontHeight = Math.max(4, Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]));
-          const angleDeg = (Math.atan2(tx[1], tx[0]) * 180) / Math.PI;
-          const leftPt = tx[4];
-          const topPt = tx[5] - fontHeight * 0.85;
+        for (let idx = 0; idx < hubData.textItems.length; idx++) {
+          const item = hubData.textItems[idx];
+          if (!item.str) continue;
+          const fontHeight = Math.max(4, item.height);
+          const leftPt = item.x;
+          const topPt = item.y - fontHeight * 0.85;
 
           let scaleX = 1;
           let measuredWidth = 0;
@@ -1843,18 +1983,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               measureCtx.font = fontSpec;
               lastMeasureFont = fontSpec;
             }
-            if (item.width > 0) {
+            if (item.rawWidth > 0) {
               measuredWidth = measureCtx.measureText(item.str).width;
               if (measuredWidth > 0.5) {
-                scaleX = item.width / measuredWidth;
+                scaleX = item.rawWidth / measuredWidth;
               }
             }
           }
 
           const clampedScaleX = Math.max(0.2, Math.min(12, scaleX));
           const renderedWidthPt =
-            item.width > 0
-              ? item.width
+            item.rawWidth > 0
+              ? item.rawWidth
               : measureCtx
               ? (measuredWidth || measureCtx.measureText(item.str).width) * clampedScaleX
               : item.str.length * fontHeight * 0.52;
@@ -1862,21 +2002,21 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           nextSpans.push({
             key: `span-${pageNumber}-${idx}`,
             str: item.str,
-            leftPct: (leftPt / Math.max(1, baseVp.width)) * 100,
-            topPct: (topPt / Math.max(1, baseVp.height)) * 100,
+            leftPct: (leftPt / pageW) * 100,
+            topPct: (topPt / pageH) * 100,
             fontSizePt: fontHeight,
             scaleX: clampedScaleX,
-            angleDeg: Number.isFinite(angleDeg) ? angleDeg : 0,
-            widthPct: (renderedWidthPt / Math.max(1, baseVp.width)) * 100,
-            hasEOL: Boolean('hasEOL' in item && item.hasEOL),
+            angleDeg: Number.isFinite(item.angleDeg) ? item.angleDeg : 0,
+            widthPct: (renderedWidthPt / pageW) * 100,
+            hasEOL: item.hasEOL,
           });
-        });
+        }
 
         setTextSpans(nextSpans);
 
         // Triage & size-gated background raster line detection (auto-run only <= 9" x 14.5")
         const engine = getOcrGeometryEngine();
-        const triage = await engine.triagePage(page);
+        const triage = await engine.triagePage(page, { tabId: docKey, revision: docRevision });
         if (cancelled) return;
         pageTriageRef.current = triage;
         onPageTriageRef.current?.(triage);
@@ -1939,18 +2079,31 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       return;
     }
 
+    if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+      return;
+    }
+
     let cancelled = false;
     void requestSnapTargets({
       docKey,
       revision: docRevision,
       pageNumber,
-      getPage: () => pdfDoc.getPage(pageNumber),
+      getPage: () => {
+        if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+          return Promise.reject(new Error('PDF document destroyed or page out of bounds'));
+        }
+        return pdfDoc.getPage(pageNumber);
+      },
       priority: wantsHighNow ? 'high' : 'low',
-    }).then((targets) => {
-      if (!cancelled) {
-        setBaseSnapTargets(targets);
-      }
-    });
+    })
+      .then((targets) => {
+        if (!cancelled) {
+          setBaseSnapTargets(targets);
+        }
+      })
+      .catch(() => {
+        // ignore if document was destroyed during queue execution
+      });
 
     return () => {
       cancelled = true;
@@ -1970,18 +2123,31 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       return;
     }
 
+    if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+      return;
+    }
+
     let cancelled = false;
     void requestSnapTargets({
       docKey,
       revision: docRevision,
       pageNumber,
-      getPage: () => pdfDoc.getPage(pageNumber),
+      getPage: () => {
+        if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+          return Promise.reject(new Error('PDF document destroyed or page out of bounds'));
+        }
+        return pdfDoc.getPage(pageNumber);
+      },
       priority: 'high',
-    }).then((targets) => {
-      if (!cancelled) {
-        setBaseSnapTargets(targets);
-      }
-    });
+    })
+      .then((targets) => {
+        if (!cancelled) {
+          setBaseSnapTargets(targets);
+        }
+      })
+      .catch(() => {
+        // ignore if document was destroyed during queue execution
+      });
 
     return () => {
       cancelled = true;
@@ -2048,16 +2214,64 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     return { xPt, yPt, wPt, hPt, rightPt, bottomPt, sliceCssW, sliceCssH };
   }, []);
 
-  // Compute whether viewport-tiled Hi-DPI zoom mode is needed (exceeds 4800px full-page canvas cap)
+  const getVisibleBoundsPt = useCallback((): VisibleBoundsPt | undefined => {
+    const slice = computeVisiblePageSlicePt(24);
+    if (!slice) return undefined;
+    return {
+      xMinPt: slice.xPt,
+      yMinPt: slice.yPt,
+      xMaxPt: slice.rightPt,
+      yMaxPt: slice.bottomPt,
+    };
+  }, [computeVisiblePageSlicePt]);
+
+  const reportLiveDisplayCanvasGpuBytes = useCallback(() => {
+    const nextBucket = `page-canvas:${docKey}:${pageNumber}`;
+    if (displayCanvasBucketKeyRef.current && displayCanvasBucketKeyRef.current !== nextBucket) {
+      pageRenderCache.reportExternalGpuBytes(displayCanvasBucketKeyRef.current, 0);
+    }
+    displayCanvasBucketKeyRef.current = nextBucket;
+    const baseC = canvasRef.current;
+    const tileC = tileCanvasRef.current;
+    const baseBytes = baseC ? Math.max(0, baseC.width) * Math.max(0, baseC.height) * 4 : 0;
+    const tileBytes = tileC ? Math.max(0, tileC.width) * Math.max(0, tileC.height) * 4 : 0;
+    pageRenderCache.reportExternalGpuBytes(nextBucket, baseBytes + tileBytes);
+  }, [docKey, pageNumber]);
+
+  const getZoomTileTotalBytes = useCallback(() => {
+    let total = 0;
+    for (const entry of zoomTileCacheRef.current.values()) {
+      total += entry.byteSize;
+    }
+    for (let i = 0; i < fallbackMipmapTilesRef.current.length; i++) {
+      total += fallbackMipmapTilesRef.current[i].byteSize;
+    }
+    return total;
+  }, []);
+
+  const reportZoomTilesGpuBytes = useCallback(() => {
+    const total = getZoomTileTotalBytes();
+    if (total > 0) {
+      activeZoomTilesOwnerId = instanceIdRef.current;
+      pageRenderCache.reportExternalGpuBytes('zoom-tiles', total);
+    } else if (activeZoomTilesOwnerId === instanceIdRef.current) {
+      activeZoomTilesOwnerId = null;
+      pageRenderCache.reportExternalGpuBytes('zoom-tiles', 0);
+    }
+  }, [getZoomTileTotalBytes]);
+
+  // Compute whether viewport-tiled Hi-DPI zoom mode is needed (exceeds base canvas cap: 2048px Blueprint / 2400px Default)
+  const baseMaxDimPx = isBlueprintMode ? 2048 : 2400;
+  const maxTileDpr = isBlueprintMode ? 2.0 : 2.5;
   const dprForTile = Math.min(
-    2.5,
+    maxTileDpr,
     typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
   );
   const rawTileRenderScale = effectiveRenderScale * dprForTile;
   const maxBaseDimPtForTile = Math.max(1, baseSize.width, baseSize.height);
   const baseSafeTileScale =
-    maxBaseDimPtForTile * rawTileRenderScale > 4800
-      ? 4800 / maxBaseDimPtForTile
+    maxBaseDimPtForTile * rawTileRenderScale > baseMaxDimPx
+      ? baseMaxDimPx / maxBaseDimPtForTile
       : rawTileRenderScale;
   const isPureScanForTile = Boolean(
     pageTriageRef.current &&
@@ -2069,9 +2283,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const tileModeActive = rawTileRenderScale > baseSafeTileScale * 1.05 && !isPureScanForTile;
   const isZoomSettled = Math.abs(scale - effectiveRenderScale) <= 0.002;
 
-  // Render PDF canvas at debounced zoom + DPR using offscreen double-buffering (zero black flash)
+  // Render PDF canvas at debounced zoom + DPR using pooled foreground scratch canvas (zero black flash)
   useEffect(() => {
-    let cancelled = false;
+    const cancelSignal = { cancelled: false };
     let renderTask: pdfjsLib.RenderTask | null = null;
     let cleanupWaitListeners: (() => void) | null = null;
     const pageKey = `${docKey}:${docRevision}:${pageNumber}`;
@@ -2095,16 +2309,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     async function renderPageCanvas() {
       const canvas = canvasRef.current;
       if (!canvas) return;
+      if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+        return;
+      }
 
-      // Fast-path: if this page is already painted AND tile mode is active, skip re-rendering
-      // the full 4800px base canvas so the Hi-DPI viewport tile gets 100% exclusive PDF.js worker access!
+      if (hasPaintedDocRef.current !== pdfDoc) {
+        lastBaseRenderedScaleRef.current = 0;
+      }
+      const isPaintedForCurrentDoc = () =>
+        hasPaintedPageKeyRef.current === pageKey && hasPaintedDocRef.current === pdfDoc;
+
+      // Fast-path: if this page is already painted for the current pdfDoc AND tile mode is active,
+      // skip re-rendering the full base canvas so the Hi-DPI viewport tile gets exclusive worker access!
       const dprEst = Math.min(
-        2.5,
+        maxTileDpr,
         typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
       );
       const rawScaleEst = effectiveRenderScale * dprEst;
       const maxDimEst = Math.max(1, baseSizeRef.current.width, baseSizeRef.current.height);
-      const baseSafeEst = maxDimEst * rawScaleEst > 4800 ? 4800 / maxDimEst : rawScaleEst;
+      const baseSafeEst =
+        maxDimEst * rawScaleEst > baseMaxDimPx ? baseMaxDimPx / maxDimEst : rawScaleEst;
       const triageEst = pageTriageRef.current;
       const isPureScanEst = Boolean(
         triageEst &&
@@ -2114,7 +2338,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           baseSnapTargetsRef.current.vectorLines.length === 0
       );
       if (
-        hasPaintedPageKeyRef.current === pageKey &&
+        isPaintedForCurrentDoc() &&
         rawScaleEst > baseSafeEst * 1.05 &&
         !isPureScanEst
       ) {
@@ -2122,30 +2346,39 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         return;
       }
 
-      // Skip if base canvas already rendered at this exact scale for this pageKey
+      // Skip if base canvas already rendered at this exact scale for this pageKey & pdfDoc
       if (
-        hasPaintedPageKeyRef.current === pageKey &&
+        isPaintedForCurrentDoc() &&
         Math.abs(lastBaseRenderedScaleRef.current - baseSafeEst) < 0.005
       ) {
         markPrimaryComplete();
         return;
       }
 
-      let offCanvas: HTMLCanvasElement | null = null;
+      let localScratch: LocalForegroundScratchCanvas | null = null;
+      let releaseForegroundSlot: (() => void) | null = null;
       try {
+        if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+          return;
+        }
         const page = await pdfDoc.getPage(pageNumber);
-        if (cancelled) return;
+        if (cancelSignal.cancelled) return;
 
         const baseVp = page.getViewport({ scale: 1 });
-        const dpr = Math.min(2.5, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+        const dpr = Math.min(
+          maxTileDpr,
+          typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+        );
         const rawRenderScale = effectiveRenderScale * dpr;
         const maxDim = Math.max(baseVp.width, baseVp.height);
         const baseSafeScale =
-          maxDim * rawRenderScale > 4800 ? 4800 / Math.max(1, maxDim) : rawRenderScale;
+          maxDim * rawRenderScale > baseMaxDimPx
+            ? baseMaxDimPx / Math.max(1, maxDim)
+            : rawRenderScale;
         let safeRenderScale = baseSafeScale;
 
         // Scan-only native-DPI cap: pure raster scans do not gain detail above ~2.5x while
-        // native text / CAD vector PDFs keep full sharp rendering up to the 4800px cap (and Hi-DPI tile above it).
+        // native text / CAD vector PDFs keep full sharp rendering up to the base cap (and Hi-DPI tile above it).
         const triage = pageTriageRef.current;
         const hasLoadedSnapTargets = baseSnapTargetsRef.current !== EMPTY_TARGETS;
         const isPureScan = Boolean(
@@ -2169,8 +2402,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             canvas.width = cachedL1.width;
             canvas.height = cachedL1.height;
             displayCtx.drawImage(cachedL1, 0, 0);
+            reportLiveDisplayCanvasGpuBytes();
           }
           hasPaintedPageKeyRef.current = pageKey;
+          hasPaintedDocRef.current = pdfDoc;
           lastBaseRenderedScaleRef.current = safeRenderScale;
           setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
           if (!isTileModeForScale) {
@@ -2179,9 +2414,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           return;
         }
 
-        // 2. Instant L2/L3 preview ONLY if this page has not been painted yet; if already
-        // painted from a prior zoom level, leave display canvas untouched for smooth CSS scaling.
-        if (hasPaintedPageKeyRef.current !== pageKey) {
+        // 2. Instant L2/L3 preview ONLY if this page has not been painted yet for the current pdfDoc;
+        // if already painted from a prior zoom level, leave display canvas untouched for smooth CSS scaling.
+        if (!isPaintedForCurrentDoc()) {
           const syncPreview = pageRenderCache.getCachedPreviewBlobSync(
             docKey,
             docRevision,
@@ -2189,19 +2424,51 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           );
           const previewBlob =
             syncPreview ?? (await pageRenderCache.getPreviewBlob(docKey, docRevision, pageNumber));
-          if (cancelled) return;
+          if (cancelSignal.cancelled) return;
 
           if (previewBlob && typeof createImageBitmap === 'function') {
             let previewBitmap: ImageBitmap | null = null;
             try {
-              previewBitmap = await createImageBitmap(previewBlob);
-              if (!cancelled && hasPaintedPageKeyRef.current !== pageKey) {
+              const knownL2Dims = pageRenderCache.getL2PreviewDimensions(
+                docKey,
+                docRevision,
+                pageNumber
+              );
+              if (knownL2Dims && Math.max(knownL2Dims.width, knownL2Dims.height) > baseMaxDimPx) {
+                const ratio = baseMaxDimPx / Math.max(1, knownL2Dims.width, knownL2Dims.height);
+                previewBitmap = await createImageBitmap(previewBlob, {
+                  resizeWidth: Math.max(1, Math.round(knownL2Dims.width * ratio)),
+                  resizeHeight: Math.max(1, Math.round(knownL2Dims.height * ratio)),
+                  resizeQuality: 'high',
+                });
+              } else {
+                previewBitmap = await createImageBitmap(previewBlob);
+                const maxBmpDim = Math.max(previewBitmap.width, previewBitmap.height);
+                if (maxBmpDim > baseMaxDimPx) {
+                  const ratio = baseMaxDimPx / maxBmpDim;
+                  const targetW = Math.max(1, Math.round(previewBitmap.width * ratio));
+                  const targetH = Math.max(1, Math.round(previewBitmap.height * ratio));
+                  try {
+                    previewBitmap.close();
+                  } catch {
+                    // ignore
+                  }
+                  previewBitmap = await createImageBitmap(previewBlob, {
+                    resizeWidth: targetW,
+                    resizeHeight: targetH,
+                    resizeQuality: 'high',
+                  });
+                }
+              }
+              if (!cancelSignal.cancelled && !isPaintedForCurrentDoc()) {
                 const displayCtx = canvas.getContext('2d');
                 if (displayCtx) {
                   canvas.width = previewBitmap.width;
                   canvas.height = previewBitmap.height;
                   displayCtx.drawImage(previewBitmap, 0, 0);
+                  reportLiveDisplayCanvasGpuBytes();
                   hasPaintedPageKeyRef.current = pageKey;
+                  hasPaintedDocRef.current = pdfDoc;
                 }
               }
             } catch {
@@ -2216,19 +2483,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           }
         }
 
-        // If the page now has a painted backdrop (from a prior zoom or L2 preview) AND tile mode
-        // is active, skip the 4800px full-page render so the Hi-DPI tile sharpens immediately!
-        if (hasPaintedPageKeyRef.current === pageKey && isTileModeForScale) {
+        // If the page now has a painted backdrop for the current pdfDoc AND tile mode
+        // is active, skip the full-page render so the Hi-DPI tile sharpens immediately!
+        if (isPaintedForCurrentDoc() && isTileModeForScale) {
           setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
           return;
         }
 
         // 3. Prevent ±2 neighbor pages from fighting the active page in PDF.js worker
         if (!isPrimaryPageRef.current) {
-          // If zoomed in (>1.5x), already painted, and off-screen (>240px outside viewport),
+          // If zoomed in (>1.5x), already painted for this pdfDoc, and off-screen (>240px outside viewport),
           // skip heavy zoomed full-page re-renders until scrolled near view or made primary.
           if (
-            hasPaintedPageKeyRef.current === pageKey &&
+            isPaintedForCurrentDoc() &&
             effectiveRenderScale > 1.5 &&
             computeVisiblePageSlicePt(240) === null
           ) {
@@ -2262,47 +2529,58 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             }
             cleanupWaitListeners = () => finish(true);
           });
-          if (cancelled || abortedDuringWait) return;
+          if (cancelSignal.cancelled || abortedDuringWait) return;
         }
 
-        // 4. Offscreen double-buffered render: never resize/clear display canvas until frame is ready
+        // 4. Serialized foreground render lock (1 visible page at a time; primary page jumps queue)
+        releaseForegroundSlot = await pageRenderCache.acquireForegroundRenderSlot(
+          isPrimaryPageRef.current,
+          cancelSignal
+        );
+        if (cancelSignal.cancelled) return;
+
+        // Offscreen double-buffered CPU-safe render onto fresh per-render local scratch canvas
         const renderVp = page.getViewport({ scale: safeRenderScale });
         const targetW = Math.max(1, Math.round(renderVp.width));
         const targetH = Math.max(1, Math.round(renderVp.height));
 
-        offCanvas = document.createElement('canvas');
-        offCanvas.width = targetW;
-        offCanvas.height = targetH;
-        const offCtx = offCanvas.getContext('2d', { alpha: false });
+        localScratch = createLocalForegroundScratchCanvas(targetW, targetH);
+        if (!localScratch) return;
+        const scratchCanvas = localScratch.canvas;
+        const offCtx = scratchCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
         if (!offCtx) return;
+        resetCanvasContext2D(offCtx);
         offCtx.fillStyle = '#FFFFFF';
         offCtx.fillRect(0, 0, targetW, targetH);
 
         renderTask = page.render({
-          canvas: offCanvas,
+          canvas: scratchCanvas,
           canvasContext: offCtx,
           viewport: renderVp,
         });
         await renderTask.promise;
-        if (cancelled) return;
+        if (cancelSignal.cancelled) return;
 
         const displayCtx = canvas.getContext('2d');
         if (!displayCtx) return;
-        canvas.width = offCanvas.width;
-        canvas.height = offCanvas.height;
-        displayCtx.drawImage(offCanvas, 0, 0);
+        canvas.width = scratchCanvas.width;
+        canvas.height = scratchCanvas.height;
+        displayCtx.drawImage(scratchCanvas, 0, 0);
+        reportLiveDisplayCanvasGpuBytes();
         hasPaintedPageKeyRef.current = pageKey;
+        hasPaintedDocRef.current = pdfDoc;
         lastBaseRenderedScaleRef.current = safeRenderScale;
 
         setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
         if (!isTileModeForScale) {
           markPrimaryComplete();
         }
+        // Snapshot L1 from display canvas so local scratch canvas can be disposed immediately
         void pageRenderCache.putL1FromCanvas(
           docKey,
           docRevision,
           pageNumber,
-          offCanvas,
+          canvas,
           safeRenderScale
         );
 
@@ -2325,16 +2603,20 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (!cancelled && !/cancelled/i.test(msg)) {
+        if (!cancelSignal.cancelled && !/cancelled/i.test(msg)) {
           console.error(`PDF canvas render failed on page ${pageNumber}:`, err);
           notifyRenderProblem(`Page ${pageNumber} failed to render: ${msg}`);
         }
       } finally {
-        if (offCanvas) {
-          offCanvas.width = 0;
-          offCanvas.height = 0;
+        if (localScratch) {
+          localScratch.dispose();
+          localScratch = null;
         }
-        if (!cancelled) {
+        if (releaseForegroundSlot) {
+          releaseForegroundSlot();
+          releaseForegroundSlot = null;
+        }
+        if (!cancelSignal.cancelled) {
           setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
         }
       }
@@ -2342,7 +2624,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
     void renderPageCanvas();
     return () => {
-      cancelled = true;
+      cancelSignal.cancelled = true;
       cleanupWaitListeners?.();
       try {
         renderTask?.cancel();
@@ -2354,32 +2636,270 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     pdfDoc,
     pageNumber,
     effectiveRenderScale,
-    isPrimaryPage,
+    baseMaxDimPx,
+    maxTileDpr,
     docKey,
     docRevision,
     computeVisiblePageSlicePt,
+    reportLiveDisplayCanvasGpuBytes,
+    contextRecoveryNonce,
   ]);
 
-  // Render Hi-DPI viewport tile offscreen and atomically blit + position tileCanvasRef (zero React re-renders)
+  // Recover automatically if Chromium ever resets/drops the 2D canvas GPU context
   useEffect(() => {
+    const baseCanvas = canvasRef.current;
+    const tileCanvas = tileCanvasRef.current;
+    if (!baseCanvas && !tileCanvas) return;
+
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+      pageRenderCache.notifyGpuContextLost();
+    };
+
+    const handleContextRestored = () => {
+      hasPaintedPageKeyRef.current = null;
+      hasPaintedDocRef.current = null;
+      lastBaseRenderedScaleRef.current = 0;
+      renderedTileMetaRef.current = null;
+      tileRectPctRef.current = null;
+      for (const entry of zoomTileCacheRef.current.values()) {
+        try {
+          entry.bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+      zoomTileCacheRef.current.clear();
+      for (let i = 0; i < fallbackMipmapTilesRef.current.length; i++) {
+        try {
+          fallbackMipmapTilesRef.current[i].bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+      fallbackMipmapTilesRef.current = [];
+      zoomTileCacheScopeRef.current = '';
+      zoomTileCachePageKeyRef.current = '';
+      zoomTileCacheDocRef.current = null;
+      reportZoomTilesGpuBytes();
+      reportLiveDisplayCanvasGpuBytes();
+      pageRenderCache.invalidatePageL1(docKey, docRevision, pageNumber);
+      setContextRecoveryNonce((n) => n + 1);
+    };
+
+    baseCanvas?.addEventListener('contextlost', handleContextLost);
+    baseCanvas?.addEventListener('contextrestored', handleContextRestored);
+    tileCanvas?.addEventListener('contextlost', handleContextLost);
+    tileCanvas?.addEventListener('contextrestored', handleContextRestored);
+    return () => {
+      baseCanvas?.removeEventListener('contextlost', handleContextLost);
+      baseCanvas?.removeEventListener('contextrestored', handleContextRestored);
+      tileCanvas?.removeEventListener('contextlost', handleContextLost);
+      tileCanvas?.removeEventListener('contextrestored', handleContextRestored);
+    };
+  }, [docKey, docRevision, pageNumber, reportZoomTilesGpuBytes, reportLiveDisplayCanvasGpuBytes]);
+
+  // Aggressive GPU & Worker 1 teardown on unmount
+  useEffect(() => {
+    return () => {
+      for (const entry of zoomTileCacheRef.current.values()) {
+        try {
+          entry.bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+      zoomTileCacheRef.current.clear();
+      for (let i = 0; i < fallbackMipmapTilesRef.current.length; i++) {
+        try {
+          fallbackMipmapTilesRef.current[i].bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+      fallbackMipmapTilesRef.current = [];
+      zoomTileCacheScopeRef.current = '';
+      zoomTileCachePageKeyRef.current = '';
+      zoomTileCacheDocRef.current = null;
+      if (activeZoomTilesOwnerId === instanceIdRef.current) {
+        activeZoomTilesOwnerId = null;
+        pageRenderCache.reportExternalGpuBytes('zoom-tiles', 0);
+      }
+      if (canvasRef.current) {
+        canvasRef.current.width = 0;
+        canvasRef.current.height = 0;
+      }
+      if (tileCanvasRef.current) {
+        tileCanvasRef.current.width = 0;
+        tileCanvasRef.current.height = 0;
+      }
+      if (displayCanvasBucketKeyRef.current) {
+        pageRenderCache.reportExternalGpuBytes(displayCanvasBucketKeyRef.current, 0);
+        displayCanvasBucketKeyRef.current = '';
+      }
+      const docToClean = pdfDocRef.current;
+      const pageToClean = pageNumberRef.current;
+      if (
+        docToClean &&
+        !isPdfDocDestroyed(docToClean) &&
+        pageToClean > 0 &&
+        pageToClean <= (docToClean.numPages || 0)
+      ) {
+        try {
+          docToClean
+            .getPage(pageToClean)
+            .then((p) => {
+              try {
+                p.cleanup();
+              } catch {
+                // ignore
+              }
+            })
+            .catch(() => {
+              // ignore
+            });
+        } catch {
+          // ignore if PDF.js document/transport was destroyed during unmount
+        }
+      }
+    };
+  }, []);
+
+  // Render Hi-DPI viewport tiles using pooled scratch canvas, Mipmap fallback across zoom changes,
+  // Center-Out uniform 2x2 chunking, and dynamic unified-GPU-pool LRU eviction (max 48 tiles).
+  useEffect(() => {
+    const TILE_CELL_CSS_PX = 512;
+    const TILE_PAN_MARGIN_CSS_PX = 220;
+    const MAX_TILE_CANVAS_DIM_PX = 2048;
+    const MAX_ZOOM_TILES = 48;
+
     const pageKey = `${docKey}:${docRevision}:${pageNumber}`;
+    const cacheScope = `${pageKey}:${effectiveRenderScale.toFixed(4)}`;
+    let lastCompositeSig = '';
+
+    const clearFallbackMipmaps = () => {
+      if (fallbackMipmapTilesRef.current.length === 0) return;
+      for (let i = 0; i < fallbackMipmapTilesRef.current.length; i++) {
+        try {
+          fallbackMipmapTilesRef.current[i].bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+      fallbackMipmapTilesRef.current = [];
+    };
+
+    const clearZoomTileCache = (alsoClearFallbacks = true) => {
+      for (const entry of zoomTileCacheRef.current.values()) {
+        try {
+          entry.bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+      zoomTileCacheRef.current.clear();
+      if (alsoClearFallbacks) {
+        clearFallbackMipmaps();
+      }
+      reportZoomTilesGpuBytes();
+    };
+
     const hideTileImperatively = () => {
+      lastCompositeSig = '';
       renderedTileMetaRef.current = null;
       tileRectPctRef.current = null;
       const tileCanvas = tileCanvasRef.current;
       if (tileCanvas) {
-        tileCanvas.style.display = 'none';
+        if (tileCanvas.style.display !== 'none') {
+          tileCanvas.style.display = 'none';
+        }
         if (tileCanvas.width > 0 || tileCanvas.height > 0) {
           tileCanvas.width = 0;
           tileCanvas.height = 0;
+          reportLiveDisplayCanvasGpuBytes();
         }
       }
     };
 
     if (!tileModeActive) {
       triggerTileRenderRef.current = null;
+      tryCompositeCachedTilesRef.current = null;
+      clearZoomTileCache(true);
+      zoomTileCacheScopeRef.current = '';
+      zoomTileCachePageKeyRef.current = '';
+      zoomTileCacheDocRef.current = null;
       hideTileImperatively();
       return;
+    }
+
+    // Off-screen ±2 buffer pages must hold ZERO zoom or mipmap tiles in GPU memory
+    if (!isPrimaryPage) {
+      clearZoomTileCache(true);
+      zoomTileCacheScopeRef.current = '';
+      zoomTileCachePageKeyRef.current = '';
+      zoomTileCacheDocRef.current = null;
+    } else if (
+      zoomTileCacheScopeRef.current !== cacheScope ||
+      zoomTileCacheDocRef.current !== pdfDoc
+    ) {
+      const isSamePageZoomTransition =
+        zoomTileCachePageKeyRef.current === pageKey &&
+        zoomTileCacheDocRef.current === pdfDoc &&
+        (zoomTileCacheRef.current.size > 0 || fallbackMipmapTilesRef.current.length > 0);
+
+      if (isSamePageZoomTransition) {
+        const visibleNow = computeVisiblePageSlicePt(0);
+        const candidates: ZoomTileCacheEntry[] =
+          zoomTileCacheRef.current.size > 0
+            ? Array.from(zoomTileCacheRef.current.values())
+            : fallbackMipmapTilesRef.current.slice();
+
+        if (zoomTileCacheRef.current.size > 0) {
+          clearFallbackMipmaps();
+          zoomTileCacheRef.current.clear();
+        } else {
+          fallbackMipmapTilesRef.current = [];
+        }
+
+        const retained: ZoomTileCacheEntry[] = [];
+        for (let i = 0; i < candidates.length; i++) {
+          const c = candidates[i];
+          const intersects =
+            Boolean(visibleNow) &&
+            c.bitmap.width > 0 &&
+            c.bitmap.height > 0 &&
+            c.xPt < visibleNow!.rightPt &&
+            c.xPt + c.wPt > visibleNow!.xPt &&
+            c.yPt < visibleNow!.bottomPt &&
+            c.yPt + c.hPt > visibleNow!.yPt;
+          if (intersects) {
+            retained.push(c);
+          } else {
+            try {
+              c.bitmap.close();
+            } catch {
+              // ignore
+            }
+          }
+        }
+        fallbackMipmapTilesRef.current = retained;
+        renderedTileMetaRef.current = null;
+        zoomTileCacheScopeRef.current = cacheScope;
+        zoomTileCachePageKeyRef.current = pageKey;
+        zoomTileCacheDocRef.current = pdfDoc;
+        reportZoomTilesGpuBytes();
+      } else {
+        const docChanged = zoomTileCacheDocRef.current !== null && zoomTileCacheDocRef.current !== pdfDoc;
+        clearZoomTileCache(true);
+        if (docChanged) {
+          hideTileImperatively();
+        } else {
+          renderedTileMetaRef.current = null;
+        }
+        zoomTileCacheScopeRef.current = cacheScope;
+        zoomTileCachePageKeyRef.current = pageKey;
+        zoomTileCacheDocRef.current = pdfDoc;
+      }
     }
 
     let effectDisposed = false;
@@ -2398,8 +2918,299 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
     };
 
+    const makeWarmTileKey = (gx: number, gy: number) =>
+      `${docKey}::${docRevision}::${pageNumber}::${effectiveRenderScale.toFixed(4)}::${gx}:${gy}`;
+
+    const putCachedTile = (entry: ZoomTileCacheEntry) => {
+      if (
+        effectDisposed ||
+        !isPrimaryPageRef.current ||
+        zoomTileCacheScopeRef.current !== cacheScope ||
+        zoomTileCacheDocRef.current !== pdfDoc
+      ) {
+        try {
+          entry.bitmap.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      const cache = zoomTileCacheRef.current;
+      const existing = cache.get(entry.key);
+      if (existing) {
+        try {
+          existing.bitmap.close();
+        } catch {
+          // ignore
+        }
+        cache.delete(entry.key);
+      }
+      cache.set(entry.key, entry);
+
+      const maxTileBytes = pageRenderCache.getAvailableZoomTileBudgetBytes();
+      let totalBytes = getZoomTileTotalBytes();
+      while (cache.size > MAX_ZOOM_TILES || (totalBytes > maxTileBytes && cache.size > 1)) {
+        let oldestKey: string | null = null;
+        let oldestTs = Infinity;
+        for (const [k, v] of cache.entries()) {
+          if (k === entry.key) continue;
+          if (v.lastUsedAt < oldestTs) {
+            oldestTs = v.lastUsedAt;
+            oldestKey = k;
+          }
+        }
+        if (!oldestKey) break;
+        const victim = cache.get(oldestKey);
+        cache.delete(oldestKey);
+        if (victim) {
+          totalBytes = Math.max(0, totalBytes - victim.byteSize);
+          if (victim.bitmap.width > 0 && victim.bitmap.height > 0) {
+            // Handoff ownership of victim.bitmap to warm CPU WebP / OPFS cache (which always closes it in finally)
+            void pageRenderCache.putWarmZoomTileFromBitmap(
+              makeWarmTileKey(victim.gx, victim.gy),
+              docKey,
+              docRevision,
+              pageNumber,
+              victim.bitmap
+            );
+          } else {
+            try {
+              victim.bitmap.close();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+      reportZoomTilesGpuBytes();
+    };
+
+    const getCellBoundsPt = (
+      gx: number,
+      gy: number,
+      cellPt: number,
+      safeBaseW: number,
+      safeBaseH: number
+    ) => {
+      const xPt = gx * cellPt;
+      const yPt = gy * cellPt;
+      const rightPt = Math.min(safeBaseW, (gx + 1) * cellPt);
+      const bottomPt = Math.min(safeBaseH, (gy + 1) * cellPt);
+      return {
+        xPt,
+        yPt,
+        rightPt,
+        bottomPt,
+        wPt: Math.max(0, rightPt - xPt),
+        hPt: Math.max(0, bottomPt - yPt),
+      };
+    };
+
+    // Synchronous 0ms fast-path (primary page only): composite mipmap fallbacks + cached 512px cells
+    const tryCompositeCachedTiles = (): 'full' | 'partial' | 'none' => {
+      if (effectDisposed || !isPrimaryPageRef.current) return 'none';
+      if (Math.abs(scaleRef.current - effectiveRenderScaleRef.current) > 0.002) {
+        return 'none';
+      }
+      const tileCanvas = tileCanvasRef.current;
+      if (!tileCanvas) return 'none';
+
+      const visibleNow = computeVisiblePageSlicePt(0);
+      if (!visibleNow) {
+        hideTileImperatively();
+        onPrimaryRenderCompleteRef.current?.(pageNumber, effectiveRenderScale);
+        return 'full';
+      }
+
+      const prevMeta = renderedTileMetaRef.current;
+      const eps = 1;
+      if (
+        prevMeta &&
+        prevMeta.pageKey === pageKey &&
+        Math.abs(prevMeta.renderScale - effectiveRenderScale) < 0.001 &&
+        visibleNow.xPt >= prevMeta.xPt - eps &&
+        visibleNow.yPt >= prevMeta.yPt - eps &&
+        visibleNow.rightPt <= prevMeta.rightPt + eps &&
+        visibleNow.bottomPt <= prevMeta.bottomPt + eps
+      ) {
+        return 'full';
+      }
+
+      const dpr = Math.min(
+        maxTileDpr,
+        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+      );
+      const rawScale = effectiveRenderScale * dpr;
+      const safeBaseW = Math.max(1, baseSizeRef.current.width);
+      const safeBaseH = Math.max(1, baseSizeRef.current.height);
+      const cellPt = TILE_CELL_CSS_PX / Math.max(0.01, effectiveRenderScale);
+      const maxGx = Math.max(0, Math.ceil(safeBaseW / cellPt) - 1);
+      const maxGy = Math.max(0, Math.ceil(safeBaseH / cellPt) - 1);
+
+      const visMinGx = Math.max(0, Math.min(maxGx, Math.floor(visibleNow.xPt / cellPt)));
+      const visMaxGx = Math.max(
+        visMinGx,
+        Math.min(maxGx, Math.floor(Math.max(0, visibleNow.rightPt - 0.5) / cellPt))
+      );
+      const visMinGy = Math.max(0, Math.min(maxGy, Math.floor(visibleNow.yPt / cellPt)));
+      const visMaxGy = Math.max(
+        visMinGy,
+        Math.min(maxGy, Math.floor(Math.max(0, visibleNow.bottomPt - 0.5) / cellPt))
+      );
+
+      const totalVisibleCells = (visMaxGx - visMinGx + 1) * (visMaxGy - visMinGy + 1);
+      const cache = zoomTileCacheRef.current;
+      const hitEntries: ZoomTileCacheEntry[] = [];
+      let hitKeySig = '';
+      for (let gy = visMinGy; gy <= visMaxGy; gy++) {
+        for (let gx = visMinGx; gx <= visMaxGx; gx++) {
+          const entry = cache.get(`${gx}:${gy}`);
+          if (entry && entry.bitmap.width > 0 && entry.bitmap.height > 0) {
+            hitEntries.push(entry);
+            hitKeySig += `${entry.key},`;
+          }
+        }
+      }
+
+      const allVisibleCached = hitEntries.length === totalVisibleCells;
+      if (allVisibleCached && fallbackMipmapTilesRef.current.length > 0) {
+        clearFallbackMipmaps();
+        reportZoomTilesGpuBytes();
+      }
+
+      const unionXPt = visMinGx * cellPt;
+      const unionYPt = visMinGy * cellPt;
+      const unionRightPt = Math.min(safeBaseW, (visMaxGx + 1) * cellPt);
+      const unionBottomPt = Math.min(safeBaseH, (visMaxGy + 1) * cellPt);
+      const unionWPt = Math.max(1, unionRightPt - unionXPt);
+      const unionHPt = Math.max(1, unionBottomPt - unionYPt);
+
+      const visibleFallbacks: ZoomTileCacheEntry[] = [];
+      let fallbackSig = '';
+      if (!allVisibleCached && fallbackMipmapTilesRef.current.length > 0) {
+        for (let i = 0; i < fallbackMipmapTilesRef.current.length; i++) {
+          const fb = fallbackMipmapTilesRef.current[i];
+          if (
+            fb.bitmap.width > 0 &&
+            fb.bitmap.height > 0 &&
+            fb.xPt < unionRightPt &&
+            fb.xPt + fb.wPt > unionXPt &&
+            fb.yPt < unionBottomPt &&
+            fb.yPt + fb.hPt > unionYPt
+          ) {
+            visibleFallbacks.push(fb);
+            fallbackSig += `${fb.key}@${fb.tileScale.toFixed(2)},`;
+          }
+        }
+      }
+
+      if (hitEntries.length === 0 && visibleFallbacks.length === 0) return 'none';
+
+      const compositeSig = `${visMinGx}:${visMaxGx}:${visMinGy}:${visMaxGy}|${hitKeySig}|fb:${fallbackSig}`;
+      if (lastCompositeSig === compositeSig && tileCanvas.style.display === 'block') {
+        const nowTs = performance.now();
+        for (let i = 0; i < hitEntries.length; i++) {
+          hitEntries[i].lastUsedAt = nowTs;
+        }
+        if (allVisibleCached) {
+          renderedTileMetaRef.current = {
+            pageKey,
+            renderScale: effectiveRenderScale,
+            xPt: unionXPt,
+            yPt: unionYPt,
+            rightPt: unionRightPt,
+            bottomPt: unionBottomPt,
+          };
+          onPrimaryRenderCompleteRef.current?.(pageNumber, effectiveRenderScale);
+          return 'full';
+        }
+        renderedTileMetaRef.current = null;
+        return 'partial';
+      }
+
+      const maxUnionDimPt = Math.max(1, unionWPt, unionHPt);
+      const compScale =
+        maxUnionDimPt * rawScale > MAX_TILE_CANVAS_DIM_PX
+          ? MAX_TILE_CANVAS_DIM_PX / maxUnionDimPt
+          : rawScale;
+      const compW = Math.max(1, Math.round(unionWPt * compScale));
+      const compH = Math.max(1, Math.round(unionHPt * compScale));
+
+      const displayCtx = tileCanvas.getContext('2d');
+      if (!displayCtx) return 'none';
+
+      if (allVisibleCached) {
+        cancelActiveTileJob();
+      }
+      const nowTs = performance.now();
+      tileCanvas.width = compW;
+      tileCanvas.height = compH;
+      // Clear to transparent so uncached cells reveal base canvas seamlessly underneath
+      displayCtx.clearRect(0, 0, compW, compH);
+
+      // 1. Draw matching previous-zoom mipmap fallback tiles first (scaled into page-point rects)
+      for (let i = 0; i < visibleFallbacks.length; i++) {
+        const fb = visibleFallbacks[i];
+        const dx = Math.round((fb.xPt - unionXPt) * compScale);
+        const dy = Math.round((fb.yPt - unionYPt) * compScale);
+        const dw = Math.max(1, Math.round(fb.wPt * compScale));
+        const dh = Math.max(1, Math.round(fb.hPt * compScale));
+        displayCtx.drawImage(fb.bitmap, dx, dy, dw, dh);
+      }
+
+      // 2. Draw freshly rendered current-zoom tiles on top
+      for (let i = 0; i < hitEntries.length; i++) {
+        const entry = hitEntries[i];
+        entry.lastUsedAt = nowTs;
+        const dx = Math.round((entry.xPt - unionXPt) * compScale);
+        const dy = Math.round((entry.yPt - unionYPt) * compScale);
+        const dw = Math.max(1, Math.round(entry.wPt * compScale));
+        const dh = Math.max(1, Math.round(entry.hPt * compScale));
+        displayCtx.drawImage(entry.bitmap, dx, dy, dw, dh);
+      }
+
+      const nextRect = {
+        leftPct: (unionXPt / safeBaseW) * 100,
+        topPct: (unionYPt / safeBaseH) * 100,
+        widthPct: (unionWPt / safeBaseW) * 100,
+        heightPct: (unionHPt / safeBaseH) * 100,
+      };
+      tileCanvas.style.left = `${nextRect.leftPct}%`;
+      tileCanvas.style.top = `${nextRect.topPct}%`;
+      tileCanvas.style.width = `${nextRect.widthPct}%`;
+      tileCanvas.style.height = `${nextRect.heightPct}%`;
+      tileCanvas.style.display = 'block';
+      reportLiveDisplayCanvasGpuBytes();
+
+      tileRectPctRef.current = nextRect;
+      lastCompositeSig = compositeSig;
+
+      if (allVisibleCached) {
+        renderedTileMetaRef.current = {
+          pageKey,
+          renderScale: effectiveRenderScale,
+          xPt: unionXPt,
+          yPt: unionYPt,
+          rightPt: unionRightPt,
+          bottomPt: unionBottomPt,
+        };
+        onPrimaryRenderCompleteRef.current?.(pageNumber, effectiveRenderScale);
+        return 'full';
+      }
+
+      renderedTileMetaRef.current = null;
+      return 'partial';
+    };
+
     const runTileRender = async () => {
-      if (effectDisposed) return;
+      if (
+        effectDisposed ||
+        isPdfDocDestroyed(pdfDoc) ||
+        pageNumber < 1 ||
+        pageNumber > (pdfDoc.numPages || 0)
+      ) {
+        return;
+      }
       // Do not start stale intermediate tile renders while live zoom is still moving
       if (Math.abs(scaleRef.current - effectiveRenderScaleRef.current) > 0.002) {
         return;
@@ -2416,6 +3227,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
         return;
       }
+
+      const dpr = Math.min(
+        maxTileDpr,
+        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+      );
+      const rawScale = effectiveRenderScale * dpr;
+      const cellPt = TILE_CELL_CSS_PX / Math.max(0.01, effectiveRenderScale);
 
       const prevMeta = renderedTileMetaRef.current;
       const eps = 1;
@@ -2434,6 +3252,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         return;
       }
 
+      // Fast path (0ms, primary page only): composite mipmap fallbacks & cached cells immediately; bail out if 100% cached
+      if (isPrimaryPageRef.current && tryCompositeCachedTiles() === 'full') {
+        return;
+      }
+
       cancelActiveTileJob();
       const myToken = activeJobToken;
       const isCancelled = () => effectDisposed || myToken !== activeJobToken;
@@ -2444,23 +3267,24 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         if (Math.abs(scaleRef.current - effectiveRenderScaleRef.current) > 0.002) return;
       }
 
-      // Modest 104px CSS pan margin so dense specification pages rasterize minimal pixels at native DPR
-      const slice = computeVisiblePageSlicePt(104);
-      if (!slice) {
-        hideTileImperatively();
-        return;
-      }
-
-      let offCanvas: HTMLCanvasElement | null = null;
+      const tileCancelSignal = {
+        get cancelled() {
+          return isCancelled();
+        },
+      };
       try {
+        if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+          return;
+        }
         const page = await pdfDoc.getPage(pageNumber);
         if (isCancelled()) return;
 
         const baseVp = page.getViewport({ scale: 1 });
-        const dpr = Math.min(2.5, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
-        const rawScale = effectiveRenderScale * dpr;
-        const maxBaseDim = Math.max(1, baseVp.width, baseVp.height);
-        const baseSafe = maxBaseDim * rawScale > 4800 ? 4800 / maxBaseDim : rawScale;
+        const vpBaseW = Math.max(1, baseVp.width);
+        const vpBaseH = Math.max(1, baseVp.height);
+        const maxBaseDim = Math.max(1, vpBaseW, vpBaseH);
+        const baseSafe =
+          maxBaseDim * rawScale > baseMaxDimPx ? baseMaxDimPx / maxBaseDim : rawScale;
 
         const triage = pageTriageRef.current;
         const isPureScan = Boolean(
@@ -2475,89 +3299,453 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           return;
         }
 
-        // Size tile strictly to the visible viewport slice (+ 104px margin) at native DPR,
-        // never allocating an oversized buffer when the viewport is smaller, and capping at 4096px on 4K/5K displays.
-        const maxSliceCssPx = Math.max(1, slice.sliceCssW, slice.sliceCssH);
-        const maxAllowedTilePx = Math.min(4096, Math.max(1600, Math.ceil(maxSliceCssPx * dpr)));
-        const maxTileDimPt = Math.max(1, slice.wPt, slice.hPt);
+        const usePrimaryGridCache =
+          isPrimaryPageRef.current && typeof createImageBitmap === 'function';
+
+        if (usePrimaryGridCache) {
+          const vpMaxGx = Math.max(0, Math.ceil(vpBaseW / cellPt) - 1);
+          const vpMaxGy = Math.max(0, Math.ceil(vpBaseH / cellPt) - 1);
+          const visMinGx = Math.max(0, Math.min(vpMaxGx, Math.floor(visibleNow.xPt / cellPt)));
+          const visMaxGx = Math.max(
+            visMinGx,
+            Math.min(vpMaxGx, Math.floor(Math.max(0, visibleNow.rightPt - 0.5) / cellPt))
+          );
+          const visMinGy = Math.max(0, Math.min(vpMaxGy, Math.floor(visibleNow.yPt / cellPt)));
+          const visMaxGy = Math.max(
+            visMinGy,
+            Math.min(vpMaxGy, Math.floor(Math.max(0, visibleNow.bottomPt - 0.5) / cellPt))
+          );
+
+          const cache = zoomTileCacheRef.current;
+
+          // Recover any missing visible cells from warm CPU WebP / OPFS tile cache before calling PDF.js
+          const missingVisibleCells: Array<{ gx: number; gy: number }> = [];
+          for (let gy = visMinGy; gy <= visMaxGy; gy++) {
+            for (let gx = visMinGx; gx <= visMaxGx; gx++) {
+              const existing = cache.get(`${gx}:${gy}`);
+              if (!existing || existing.bitmap.width <= 0 || existing.bitmap.height <= 0) {
+                missingVisibleCells.push({ gx, gy });
+              }
+            }
+          }
+          if (missingVisibleCells.length > 0) {
+            const recovered = await Promise.all(
+              missingVisibleCells.map(async ({ gx, gy }) => ({
+                gx,
+                gy,
+                bitmap: await pageRenderCache.getWarmZoomTileBitmap(makeWarmTileKey(gx, gy)),
+              }))
+            );
+            let recoveredAny = false;
+            const nowTs = performance.now();
+            for (let ri = 0; ri < recovered.length; ri++) {
+              const item = recovered[ri];
+              if (!item.bitmap) continue;
+              if (
+                isCancelled() ||
+                !isPrimaryPageRef.current ||
+                zoomTileCacheScopeRef.current !== cacheScope ||
+                zoomTileCacheDocRef.current !== pdfDoc
+              ) {
+                try {
+                  item.bitmap.close();
+                } catch {
+                  // ignore
+                }
+                continue;
+              }
+              const cell = getCellBoundsPt(item.gx, item.gy, cellPt, vpBaseW, vpBaseH);
+              if (cell.wPt <= 0.1 || cell.hPt <= 0.1) {
+                try {
+                  item.bitmap.close();
+                } catch {
+                  // ignore
+                }
+                continue;
+              }
+              putCachedTile({
+                key: `${item.gx}:${item.gy}`,
+                gx: item.gx,
+                gy: item.gy,
+                bitmap: item.bitmap,
+                xPt: cell.xPt,
+                yPt: cell.yPt,
+                wPt: cell.wPt,
+                hPt: cell.hPt,
+                tileScale: rawScale,
+                byteSize: item.bitmap.width * item.bitmap.height * 4,
+                lastUsedAt: nowTs,
+              });
+              recoveredAny = true;
+            }
+            if (isCancelled()) return;
+            if (recoveredAny) {
+              lastCompositeSig = '';
+              const status = tryCompositeCachedTiles();
+              if (status === 'full') return;
+            }
+          }
+
+          // Partition still-missing visible cells into <= 2x2 cell chunks sorted center-out by distance to viewport center
+          const vpCenterXPt = visibleNow.xPt + visibleNow.wPt * 0.5;
+          const vpCenterYPt = visibleNow.yPt + visibleNow.hPt * 0.5;
+          const chunks: Array<{
+            gxStart: number;
+            gxEnd: number;
+            gyStart: number;
+            gyEnd: number;
+            distSq: number;
+          }> = [];
+
+          for (let cy = visMinGy; cy <= visMaxGy; cy += 2) {
+            const blockMaxGy = Math.min(visMaxGy, cy + 1);
+            for (let cx = visMinGx; cx <= visMaxGx; cx += 2) {
+              const blockMaxGx = Math.min(visMaxGx, cx + 1);
+              let minGx = Infinity;
+              let maxGx = -Infinity;
+              let minGy = Infinity;
+              let maxGy = -Infinity;
+              for (let gy = cy; gy <= blockMaxGy; gy++) {
+                for (let gx = cx; gx <= blockMaxGx; gx++) {
+                  const existing = cache.get(`${gx}:${gy}`);
+                  if (!existing || existing.bitmap.width <= 0 || existing.bitmap.height <= 0) {
+                    if (gx < minGx) minGx = gx;
+                    if (gx > maxGx) maxGx = gx;
+                    if (gy < minGy) minGy = gy;
+                    if (gy > maxGy) maxGy = gy;
+                  }
+                }
+              }
+              if (minGx > maxGx || minGy > maxGy) continue;
+
+              const chunkXPt = minGx * cellPt;
+              const chunkYPt = minGy * cellPt;
+              const chunkRightPt = Math.min(vpBaseW, (maxGx + 1) * cellPt);
+              const chunkBottomPt = Math.min(vpBaseH, (maxGy + 1) * cellPt);
+              const chunkCenterXPt = (chunkXPt + chunkRightPt) * 0.5;
+              const chunkCenterYPt = (chunkYPt + chunkBottomPt) * 0.5;
+              const dx = chunkCenterXPt - vpCenterXPt;
+              const dy = chunkCenterYPt - vpCenterYPt;
+              chunks.push({
+                gxStart: minGx,
+                gxEnd: maxGx,
+                gyStart: minGy,
+                gyEnd: maxGy,
+                distSq: dx * dx + dy * dy,
+              });
+            }
+          }
+
+          if (chunks.length === 0) {
+            lastCompositeSig = '';
+            tryCompositeCachedTiles();
+            return;
+          }
+
+          chunks.sort((a, b) => a.distSq - b.distSq);
+
+          for (let ci = 0; ci < chunks.length; ci++) {
+            if (isCancelled()) return;
+            const chunk = chunks[ci];
+
+            // Skip chunk if all cells became cached
+            let hasMissing = false;
+            for (let gy = chunk.gyStart; gy <= chunk.gyEnd && !hasMissing; gy++) {
+              for (let gx = chunk.gxStart; gx <= chunk.gxEnd; gx++) {
+                const ex = zoomTileCacheRef.current.get(`${gx}:${gy}`);
+                if (!ex || ex.bitmap.width <= 0 || ex.bitmap.height <= 0) {
+                  hasMissing = true;
+                  break;
+                }
+              }
+            }
+            if (!hasMissing) continue;
+
+            const regionXPt = chunk.gxStart * cellPt;
+            const regionYPt = chunk.gyStart * cellPt;
+            const regionRightPt = Math.min(vpBaseW, (chunk.gxEnd + 1) * cellPt);
+            const regionBottomPt = Math.min(vpBaseH, (chunk.gyEnd + 1) * cellPt);
+            const regionWPt = Math.max(1, regionRightPt - regionXPt);
+            const regionHPt = Math.max(1, regionBottomPt - regionYPt);
+            const maxTileDimPt = Math.max(1, regionWPt, regionHPt);
+            const tileScale =
+              maxTileDimPt * rawScale > MAX_TILE_CANVAS_DIM_PX
+                ? MAX_TILE_CANVAS_DIM_PX / maxTileDimPt
+                : rawScale;
+            if (tileScale <= baseSafe * 1.02) continue;
+
+            const tileW = Math.max(1, Math.round(regionWPt * tileScale));
+            const tileH = Math.max(1, Math.round(regionHPt * tileScale));
+            const tileVp = page.getViewport({
+              scale: tileScale,
+              offsetX: -regionXPt * tileScale,
+              offsetY: -regionYPt * tileScale,
+            });
+
+            let releaseChunkSlot: (() => void) | null = null;
+            let localChunkScratch: LocalForegroundScratchCanvas | null = null;
+            try {
+              releaseChunkSlot = await pageRenderCache.acquireForegroundRenderSlot(
+                isPrimaryPageRef.current,
+                tileCancelSignal
+              );
+              if (isCancelled()) return;
+
+              localChunkScratch = createLocalForegroundScratchCanvas(tileW, tileH);
+              if (!localChunkScratch) return;
+              const scratchCanvas = localChunkScratch.canvas;
+              const scratchCtx = scratchCanvas.getContext('2d', {
+                alpha: false,
+                willReadFrequently: true,
+              });
+              if (!scratchCtx) return;
+              resetCanvasContext2D(scratchCtx);
+              scratchCtx.fillStyle = '#FFFFFF';
+              scratchCtx.fillRect(0, 0, tileW, tileH);
+
+              const task = page.render({
+                canvas: scratchCanvas,
+                canvasContext: scratchCtx,
+                viewport: tileVp,
+              });
+              activeTileTask = task;
+              await task.promise;
+              if (activeTileTask === task) {
+                activeTileTask = null;
+              }
+              if (isCancelled()) return;
+
+              const scopeStillValid =
+                !effectDisposed &&
+                isPrimaryPageRef.current &&
+                zoomTileCacheScopeRef.current === cacheScope &&
+                zoomTileCacheDocRef.current === pdfDoc;
+              if (!scopeStillValid) return;
+
+              const slicePromises: Array<Promise<void>> = [];
+              const containTolPt = 0.75;
+              for (let gy = chunk.gyStart; gy <= chunk.gyEnd; gy++) {
+                for (let gx = chunk.gxStart; gx <= chunk.gxEnd; gx++) {
+                  const cellKey = `${gx}:${gy}`;
+                  const existingCell = zoomTileCacheRef.current.get(cellKey);
+                  if (existingCell && existingCell.bitmap.width > 0 && existingCell.bitmap.height > 0) {
+                    continue;
+                  }
+                  const cell = getCellBoundsPt(gx, gy, cellPt, vpBaseW, vpBaseH);
+                  if (cell.wPt <= 1 || cell.hPt <= 1) continue;
+                  if (
+                    cell.xPt < regionXPt - containTolPt ||
+                    cell.yPt < regionYPt - containTolPt ||
+                    cell.rightPt > regionRightPt + containTolPt ||
+                    cell.bottomPt > regionBottomPt + containTolPt
+                  ) {
+                    continue;
+                  }
+                  const sx = Math.max(
+                    0,
+                    Math.min(tileW - 1, Math.round((cell.xPt - regionXPt) * tileScale))
+                  );
+                  const sy = Math.max(
+                    0,
+                    Math.min(tileH - 1, Math.round((cell.yPt - regionYPt) * tileScale))
+                  );
+                  const sRight = Math.max(
+                    sx + 1,
+                    Math.min(tileW, Math.round((cell.rightPt - regionXPt) * tileScale))
+                  );
+                  const sBottom = Math.max(
+                    sy + 1,
+                    Math.min(tileH, Math.round((cell.bottomPt - regionYPt) * tileScale))
+                  );
+                  const sw = sRight - sx;
+                  const sh = sBottom - sy;
+                  if (sw < 2 || sh < 2 || sx + sw > tileW || sy + sh > tileH) continue;
+
+                  slicePromises.push(
+                    createImageBitmap(scratchCanvas, sx, sy, sw, sh)
+                      .then((bitmap) => {
+                        if (
+                          isCancelled() ||
+                          effectDisposed ||
+                          !isPrimaryPageRef.current ||
+                          zoomTileCacheScopeRef.current !== cacheScope ||
+                          zoomTileCacheDocRef.current !== pdfDoc
+                        ) {
+                          try {
+                            bitmap.close();
+                          } catch {
+                            // ignore
+                          }
+                          return;
+                        }
+                        putCachedTile({
+                          key: cellKey,
+                          gx,
+                          gy,
+                          bitmap,
+                          xPt: cell.xPt,
+                          yPt: cell.yPt,
+                          wPt: cell.wPt,
+                          hPt: cell.hPt,
+                          tileScale,
+                          byteSize: bitmap.width * bitmap.height * 4,
+                          lastUsedAt: performance.now(),
+                        });
+                      })
+                      .catch(() => {
+                        // ignore individual slice failures
+                      })
+                  );
+                }
+              }
+              if (slicePromises.length > 0) {
+                await Promise.allSettled(slicePromises);
+              }
+            } finally {
+              if (localChunkScratch) {
+                localChunkScratch.dispose();
+                localChunkScratch = null;
+              }
+              if (releaseChunkSlot) {
+                releaseChunkSlot();
+                releaseChunkSlot = null;
+              }
+            }
+
+            // Immediately composite after each 2x2 chunk so center tiles sharpen first!
+            if (
+              !effectDisposed &&
+              isPrimaryPageRef.current &&
+              zoomTileCacheScopeRef.current === cacheScope &&
+              zoomTileCacheDocRef.current === pdfDoc
+            ) {
+              lastCompositeSig = '';
+              tryCompositeCachedTiles();
+            }
+          }
+
+          if (
+            !effectDisposed &&
+            !isCancelled() &&
+            isPrimaryPageRef.current &&
+            renderedTileMetaRef.current === null
+          ) {
+            onPrimaryRenderCompleteRef.current?.(pageNumber, effectiveRenderScale);
+          }
+          return;
+        }
+
+        // Non-primary page fallback (or browsers without createImageBitmap)
+        const slice = computeVisiblePageSlicePt(TILE_PAN_MARGIN_CSS_PX);
+        if (!slice) {
+          hideTileImperatively();
+          return;
+        }
+        const regionXPt = slice.xPt;
+        const regionYPt = slice.yPt;
+        const regionRightPt = slice.rightPt;
+        const regionBottomPt = slice.bottomPt;
+        const regionWPt = Math.max(1, regionRightPt - regionXPt);
+        const regionHPt = Math.max(1, regionBottomPt - regionYPt);
+        const maxTileDimPt = Math.max(1, regionWPt, regionHPt);
         const tileScale =
-          maxTileDimPt * rawScale > maxAllowedTilePx ? maxAllowedTilePx / maxTileDimPt : rawScale;
+          maxTileDimPt * rawScale > MAX_TILE_CANVAS_DIM_PX
+            ? MAX_TILE_CANVAS_DIM_PX / maxTileDimPt
+            : rawScale;
         if (tileScale <= baseSafe * 1.02) {
           hideTileImperatively();
           return;
         }
 
-        const tileW = Math.max(1, Math.round(slice.wPt * tileScale));
-        const tileH = Math.max(1, Math.round(slice.hPt * tileScale));
+        const tileW = Math.max(1, Math.round(regionWPt * tileScale));
+        const tileH = Math.max(1, Math.round(regionHPt * tileScale));
         const tileVp = page.getViewport({
           scale: tileScale,
-          offsetX: -slice.xPt * tileScale,
-          offsetY: -slice.yPt * tileScale,
+          offsetX: -regionXPt * tileScale,
+          offsetY: -regionYPt * tileScale,
         });
 
-        offCanvas = document.createElement('canvas');
-        offCanvas.width = tileW;
-        offCanvas.height = tileH;
-        const offCtx = offCanvas.getContext('2d', { alpha: false });
-        if (!offCtx) return;
-        offCtx.fillStyle = '#FFFFFF';
-        offCtx.fillRect(0, 0, tileW, tileH);
+        let releaseFallbackSlot: (() => void) | null = null;
+        let localFallbackScratch: LocalForegroundScratchCanvas | null = null;
+        try {
+          releaseFallbackSlot = await pageRenderCache.acquireForegroundRenderSlot(
+            isPrimaryPageRef.current,
+            tileCancelSignal
+          );
+          if (isCancelled()) return;
 
-        const task = page.render({
-          canvas: offCanvas,
-          canvasContext: offCtx,
-          viewport: tileVp,
-        });
-        activeTileTask = task;
-        await task.promise;
-        if (activeTileTask === task) {
-          activeTileTask = null;
-        }
-        if (isCancelled()) return;
+          localFallbackScratch = createLocalForegroundScratchCanvas(tileW, tileH);
+          if (!localFallbackScratch) return;
+          const scratchCanvas = localFallbackScratch.canvas;
+          const offCtx = scratchCanvas.getContext('2d', {
+            alpha: false,
+            willReadFrequently: true,
+          });
+          if (!offCtx) return;
+          resetCanvasContext2D(offCtx);
+          offCtx.fillStyle = '#FFFFFF';
+          offCtx.fillRect(0, 0, tileW, tileH);
 
-        const displayCtx = tileCanvas.getContext('2d');
-        if (!displayCtx) return;
+          const task = page.render({
+            canvas: scratchCanvas,
+            canvasContext: offCtx,
+            viewport: tileVp,
+          });
+          activeTileTask = task;
+          await task.promise;
+          if (activeTileTask === task) {
+            activeTileTask = null;
+          }
+          if (isCancelled()) return;
 
-        const safeBaseW = Math.max(1, baseVp.width);
-        const safeBaseH = Math.max(1, baseVp.height);
-        const nextRect = {
-          leftPct: (slice.xPt / safeBaseW) * 100,
-          topPct: (slice.yPt / safeBaseH) * 100,
-          widthPct: (slice.wPt / safeBaseW) * 100,
-          heightPct: (slice.hPt / safeBaseH) * 100,
-        };
+          const displayCtx = tileCanvas.getContext('2d');
+          if (!displayCtx) return;
 
-        // Atomic synchronous blit + CSS positioning (zero visual jitter, zero React re-render)
-        tileCanvas.width = tileW;
-        tileCanvas.height = tileH;
-        displayCtx.drawImage(offCanvas, 0, 0);
-        tileCanvas.style.left = `${nextRect.leftPct}%`;
-        tileCanvas.style.top = `${nextRect.topPct}%`;
-        tileCanvas.style.width = `${nextRect.widthPct}%`;
-        tileCanvas.style.height = `${nextRect.heightPct}%`;
-        tileCanvas.style.display = 'block';
+          const nextRect = {
+            leftPct: (regionXPt / vpBaseW) * 100,
+            topPct: (regionYPt / vpBaseH) * 100,
+            widthPct: (regionWPt / vpBaseW) * 100,
+            heightPct: (regionHPt / vpBaseH) * 100,
+          };
 
-        tileRectPctRef.current = nextRect;
-        renderedTileMetaRef.current = {
-          pageKey,
-          renderScale: effectiveRenderScale,
-          xPt: slice.xPt,
-          yPt: slice.yPt,
-          rightPt: slice.rightPt,
-          bottomPt: slice.bottomPt,
-        };
-        if (isPrimaryPageRef.current) {
-          onPrimaryRenderCompleteRef.current?.(pageNumber, effectiveRenderScale);
+          // Atomic synchronous blit + CSS positioning (zero visual jitter, zero black flash)
+          tileCanvas.width = tileW;
+          tileCanvas.height = tileH;
+          displayCtx.drawImage(scratchCanvas, 0, 0);
+          tileCanvas.style.left = `${nextRect.leftPct}%`;
+          tileCanvas.style.top = `${nextRect.topPct}%`;
+          tileCanvas.style.width = `${nextRect.widthPct}%`;
+          tileCanvas.style.height = `${nextRect.heightPct}%`;
+          tileCanvas.style.display = 'block';
+          reportLiveDisplayCanvasGpuBytes();
+
+          lastCompositeSig = '';
+          tileRectPctRef.current = nextRect;
+          renderedTileMetaRef.current = {
+            pageKey,
+            renderScale: effectiveRenderScale,
+            xPt: regionXPt,
+            yPt: regionYPt,
+            rightPt: regionRightPt,
+            bottomPt: regionBottomPt,
+          };
+          if (isPrimaryPageRef.current) {
+            onPrimaryRenderCompleteRef.current?.(pageNumber, effectiveRenderScale);
+          }
+        } finally {
+          if (localFallbackScratch) {
+            localFallbackScratch.dispose();
+            localFallbackScratch = null;
+          }
+          if (releaseFallbackSlot) {
+            releaseFallbackSlot();
+            releaseFallbackSlot = null;
+          }
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (!isCancelled() && !/cancelled/i.test(msg)) {
           console.warn(`Viewport tile render skipped on page ${pageNumber}:`, err);
-        }
-      } finally {
-        if (offCanvas) {
-          offCanvas.width = 0;
-          offCanvas.height = 0;
         }
       }
     };
@@ -2565,6 +3753,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     triggerTileRenderRef.current = () => {
       void runTileRender();
     };
+    tryCompositeCachedTilesRef.current = tryCompositeCachedTiles;
 
     if (isZoomSettled) {
       void runTileRender();
@@ -2575,6 +3764,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       if (triggerTileRenderRef.current) {
         triggerTileRenderRef.current = null;
       }
+      if (tryCompositeCachedTilesRef.current === tryCompositeCachedTiles) {
+        tryCompositeCachedTilesRef.current = null;
+      }
       cancelActiveTileJob();
     };
   }, [
@@ -2583,12 +3775,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     docRevision,
     pageNumber,
     effectiveRenderScale,
+    baseMaxDimPx,
+    maxTileDpr,
     isZoomSettled,
-     isPrimaryPage,
+    isPrimaryPage,
     tileModeActive,
     baseSize.width,
     baseSize.height,
     computeVisiblePageSlicePt,
+    getZoomTileTotalBytes,
+    reportZoomTilesGpuBytes,
+    reportLiveDisplayCanvasGpuBytes,
+    contextRecoveryNonce,
   ]);
 
   // Passive scroll/resize observer for Hi-DPI viewport tile panning (pauses background cache 1200ms)
@@ -2598,6 +3796,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     const vpEl = container?.closest('[data-pdf-viewport="true"]') as HTMLElement | null;
     const pageKey = `${docKey}:${docRevision}:${pageNumber}`;
     let debounceTimer: number | null = null;
+    let rafId: number | null = null;
 
     const checkTileCoverage = () => {
       if (Math.abs(scaleRef.current - effectiveRenderScaleRef.current) > 0.002) {
@@ -2639,7 +3838,21 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       debounceTimer = window.setTimeout(() => {
         debounceTimer = null;
         checkTileCoverage();
-      }, 80);
+      }, 60);
+
+      // 0ms RAF fast-path: composite full OR partial cached 512px cells immediately on next paint frame
+      if (rafId === null && isPrimaryPageRef.current && tryCompositeCachedTilesRef.current) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          const hitStatus = tryCompositeCachedTilesRef.current?.();
+          if (hitStatus === 'full') {
+            if (debounceTimer !== null) {
+              window.clearTimeout(debounceTimer);
+              debounceTimer = null;
+            }
+          }
+        });
+      }
     };
 
     vpEl?.addEventListener('scroll', scheduleCheck, { passive: true });
@@ -2647,6 +3860,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     return () => {
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);
+      }
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
       }
       vpEl?.removeEventListener('scroll', scheduleCheck);
       window.removeEventListener('resize', scheduleCheck);
@@ -2723,6 +3939,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       smartAlign: cfg.smartAlign,
       proximity: snapProximity,
       snapOffsetSettings,
+      visibleBoundsPt: getVisibleBoundsPt(),
     });
   }, [
     activeTool,
@@ -2742,6 +3959,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     effectiveTargets,
     snapProximity,
     snapOffsetSettings,
+    getVisibleBoundsPt,
   ]);
 
   const stampPreview = useMemo(() => {
@@ -2828,6 +4046,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       smartAlign: cfg.smartAlign,
       proximity: snapProximity,
       snapOffsetSettings,
+      visibleBoundsPt: getVisibleBoundsPt(),
     });
   }, [
     activeTool,
@@ -2847,6 +4066,65 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     effectiveTargets,
     snapProximity,
     snapOffsetSettings,
+    getVisibleBoundsPt,
+  ]);
+
+  const firstPointHoverSnap = useMemo(() => {
+    if (
+      !FIRST_POINT_SNAP_HOVER_TOOLS.has(activeTool) ||
+      !cursorPt ||
+      drawDraft ||
+      dragActionRef.current ||
+      pendingCursorPaste ||
+      inspectorPickActive
+    ) {
+      return null;
+    }
+    const cfg = resolveEffectiveSnapConfig({
+      tool: activeTool,
+      settingsMap: toolSnapSettings,
+      globalSnapEnabled,
+      ctrlPressed,
+      shiftPressed,
+    });
+    const thickOff =
+      activeTool === 'checkmark'
+        ? 0
+        : getToolBorderOffsetPt(activeTool, activeStyle.strokeWidth ?? 1, scale);
+    return solvePointSnap({
+      rawXPt: cursorPt.xPt,
+      rawYPt: cursorPt.yPt,
+      pageWidthPt: baseSize.width,
+      pageHeightPt: baseSize.height,
+      scale,
+      targets: effectiveTargets,
+      useBaseline: cfg.snapBaseline,
+      useBelowText: cfg.snapBelowText,
+      useTopOfText: cfg.snapTopOfText,
+      useLineSnap: cfg.lineSnap,
+      useUnderscoreLines: cfg.snapUnderscoreLines,
+      thicknessOffsetPt: thickOff,
+      proximity: snapProximity,
+      emitPointGuide: true,
+      visibleBoundsPt: getVisibleBoundsPt(),
+    });
+  }, [
+    activeTool,
+    cursorPt,
+    drawDraft,
+    pendingCursorPaste,
+    inspectorPickActive,
+    toolSnapSettings,
+    globalSnapEnabled,
+    ctrlPressed,
+    shiftPressed,
+    activeStyle.strokeWidth,
+    baseSize.width,
+    baseSize.height,
+    scale,
+    effectiveTargets,
+    snapProximity,
+    getVisibleBoundsPt,
   ]);
 
   // Helper to commit text selection copy or highlight in text layer
@@ -2972,9 +4250,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     handleTextLayerCopyRef.current(e);
   }, []);
 
-  // Clear hover ghost cursor state when switching away from ghost-preview tools
+  // Clear hover cursor & pending RAF when switching away from snap-hover tools
   useEffect(() => {
-    if (activeTool !== 'typewriter' && activeTool !== 'stamp' && activeTool !== 'signature') {
+    if (!isHoverSnapTool(activeTool)) {
+      if (cursorMoveRafRef.current !== null) {
+        cancelAnimationFrame(cursorMoveRafRef.current);
+        cursorMoveRafRef.current = null;
+      }
+      pendingCursorClientRef.current = null;
       setCursorPt((prev) => (prev === null ? null : null));
     }
   }, [activeTool]);
@@ -3079,6 +4362,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 thicknessOffsetPt: thickOff,
                 proximity: snapProximity,
                 snapOffsetSettings,
+                visibleBoundsPt: getVisibleBoundsPt(),
               });
               snappedXPt = res.xPt;
               snappedYPt = res.yPt;
@@ -3103,6 +4387,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 useCellCenter: cfg.snapCellCenter,
                 proximity: snapProximity,
                 snapOffsetSettings,
+                visibleBoundsPt: getVisibleBoundsPt(),
               });
               snappedXPt = res.xPt;
               snappedYPt = res.yPt;
@@ -3133,6 +4418,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 thicknessOffsetPt: thickOff,
                 borderInsetPt,
                 proximity: snapProximity,
+                visibleBoundsPt: getVisibleBoundsPt(),
               });
               snappedXPt = res.xPt;
               snappedYPt = res.yPt;
@@ -3254,6 +4540,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             angleStep: cfg.angleStep,
             thicknessOffsetPt: thickOff,
             proximity: snapProximity,
+            visibleBoundsPt: getVisibleBoundsPt(),
           });
           setSnapGuides(res.guides);
           const nx = res.xPt / Math.max(1, baseSize.width);
@@ -3297,6 +4584,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             thicknessOffsetPt: 0,
             proximity: snapProximity,
             emitPointGuide: true,
+            visibleBoundsPt: getVisibleBoundsPt(),
           });
           setSnapGuides(ptSnap.guides);
           if (!drag.hasRecordedHistory) {
@@ -3337,6 +4625,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 proximity: snapProximity,
                 snapX: !isQuarter,
                 snapY: isQuarter,
+                visibleBoundsPt: getVisibleBoundsPt(),
               })
             : null;
           setSnapGuides(ptSnap ? ptSnap.guides : []);
@@ -3384,6 +4673,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           proximity: snapProximity,
           snapX: handle.includes('e') || handle.includes('w'),
           snapY: handle.includes('n') || handle.includes('s'),
+          visibleBoundsPt: getVisibleBoundsPt(),
         });
         setSnapGuides(ptSnap.guides);
 
@@ -3638,6 +4928,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           angleStep: cfg.angleStep,
           thicknessOffsetPt: thickOff,
           proximity: snapProximity,
+          visibleBoundsPt: getVisibleBoundsPt(),
         });
         setSnapGuides(res.guides);
         setDrawDraft((prev) =>
@@ -3661,6 +4952,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           useUnderscoreLines: cfg.snapUnderscoreLines,
           thicknessOffsetPt: thickOff,
           proximity: snapProximity,
+          emitPointGuide: drawDraft.tool !== 'snapshot',
+          visibleBoundsPt: getVisibleBoundsPt(),
         });
         setSnapGuides(res.guides);
 
@@ -3900,6 +5193,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     snapOffsetSettings,
     snapProximity,
     toolSnapSettings,
+    getVisibleBoundsPt,
   ]);
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -3995,6 +5289,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         smartAlign: cfg.smartAlign,
         proximity: snapProximity,
         snapOffsetSettings,
+        visibleBoundsPt: getVisibleBoundsPt(),
       });
 
       const id = `tw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -4102,6 +5397,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         smartAlign: cfg.smartAlign,
         proximity: snapProximity,
         snapOffsetSettings,
+        visibleBoundsPt: getVisibleBoundsPt(),
       });
 
       const id = `stamp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -4163,6 +5459,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         useUnderscoreLines: cfg.snapUnderscoreLines,
         thicknessOffsetPt: 0,
         proximity: snapProximity,
+        visibleBoundsPt: getVisibleBoundsPt(),
       });
       const sizePt = 20;
       const cx = Math.max(0, Math.min(baseSize.width - sizePt, pt.xPt - sizePt / 2));
@@ -4208,6 +5505,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         thicknessOffsetPt: thickOff,
         proximity: snapProximity,
         emitPointGuide: true,
+        visibleBoundsPt: getVisibleBoundsPt(),
       });
       setSnapGuides(startSnap.guides);
       setDrawDraft({
@@ -4245,6 +5543,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         useUnderscoreLines: cfg.snapUnderscoreLines,
         thicknessOffsetPt: thickOff,
         proximity: snapProximity,
+        emitPointGuide: activeTool !== 'snapshot',
+        visibleBoundsPt: getVisibleBoundsPt(),
       });
       setSnapGuides(startSnap.guides);
       const tbInsetPt =
@@ -4356,6 +5656,97 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     return raw;
   }, [activeStyle.fillColor]);
 
+  // Primary-only, motion-gated Blueprint text layer (0ms wake for text-select/highlight/search, 700ms idle wake otherwise)
+  const [blueprintViewportMoving, setBlueprintViewportMoving] = useState<boolean>(false);
+  const blueprintViewportMovingRef = useRef<boolean>(false);
+  const [blueprintTextIdleReady, setBlueprintTextIdleReady] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!isBlueprintMode || !isPrimaryPage) {
+      blueprintViewportMovingRef.current = false;
+      setBlueprintViewportMoving(false);
+      return;
+    }
+    const vpEl = containerRef.current?.closest(
+      '[data-pdf-viewport="true"]'
+    ) as HTMLElement | null;
+    if (!vpEl) return;
+
+    let settleTimer: number | null = null;
+    const onScroll = () => {
+      if (!blueprintViewportMovingRef.current) {
+        blueprintViewportMovingRef.current = true;
+        setBlueprintViewportMoving(true);
+      }
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+      }
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        blueprintViewportMovingRef.current = false;
+        setBlueprintViewportMoving(false);
+      }, 120);
+    };
+
+    vpEl.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      vpEl.removeEventListener('scroll', onScroll);
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+      }
+    };
+  }, [isBlueprintMode, isPrimaryPage]);
+
+  const isBlueprintTextFastWake =
+    activeTool === 'text-select' ||
+    activeTool === 'highlight' ||
+    pageSearchMatches.length > 0;
+  const canMountBlueprintTextNow =
+    isBlueprintMode &&
+    isPrimaryPage &&
+    isZoomSettled &&
+    !blueprintViewportMoving &&
+    canvasPaintedNonce > 0;
+
+  useEffect(() => {
+    if (!canMountBlueprintTextNow || isBlueprintTextFastWake || scale < 0.75) {
+      setBlueprintTextIdleReady(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setBlueprintTextIdleReady(true);
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [canMountBlueprintTextNow, isBlueprintTextFastWake, scale]);
+
+  const shouldMountTextLayer = !isBlueprintMode
+    ? true
+    : canMountBlueprintTextNow &&
+      (isBlueprintTextFastWake || (scale >= 0.75 && blueprintTextIdleReady));
+
+  const shouldRenderDraftAndGuideSvg =
+    drawDraft !== null ||
+    snapGuides.length > 0 ||
+    firstPointHoverSnap !== null ||
+    (typewriterPreview?.guides?.length ?? 0) > 0 ||
+    (stampPreview?.guides?.length ?? 0) > 0 ||
+    (showRasterLineDebugOverlay && (detectedRasterLines?.length ?? 0) > 0) ||
+    Boolean(activeDebugHighlight && activeDebugHighlight.pageNumber === pageNumber);
+
+  const hasSelectedLineAnnotation = useMemo(() => {
+    if (selectedSet.size === 0) return false;
+    for (let i = 0; i < pageAnnotations.length; i++) {
+      const annot = pageAnnotations[i];
+      if (
+        selectedSet.has(annot.id) &&
+        (annot.type === 'line' || annot.type === 'arrow' || annot.type === 'distance')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }, [pageAnnotations, selectedSet]);
+
   return (
     <div
       ref={containerRef}
@@ -4368,12 +5759,31 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }}
       onPointerDown={handleCanvasPointerDown}
       onPointerMove={(e) => {
-        if (activeTool === 'typewriter' || activeTool === 'stamp' || activeTool === 'signature') {
-          const pt = clientToPt(e.clientX, e.clientY);
-          setCursorPt(pt);
+        if (
+          isHoverSnapTool(activeTool) &&
+          !drawDraft &&
+          !dragActionRef.current &&
+          !pendingCursorPaste &&
+          !inspectorPickActive
+        ) {
+          pendingCursorClientRef.current = { x: e.clientX, y: e.clientY };
+          if (cursorMoveRafRef.current === null) {
+            cursorMoveRafRef.current = requestAnimationFrame(() => {
+              cursorMoveRafRef.current = null;
+              const pending = pendingCursorClientRef.current;
+              if (!pending) return;
+              pendingCursorClientRef.current = null;
+              setCursorPt(clientToPt(pending.x, pending.y));
+            });
+          }
         }
       }}
       onPointerLeave={() => {
+        if (cursorMoveRafRef.current !== null) {
+          cancelAnimationFrame(cursorMoveRafRef.current);
+          cursorMoveRafRef.current = null;
+        }
+        pendingCursorClientRef.current = null;
         if (cursorPt !== null) {
           setCursorPt(null);
         }
@@ -4457,29 +5867,31 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         />
       ))}
 
-      {/* 3. Selectable Native + OCR Text Layer (Memoized, 1x GPU-transformed) */}
-      <MemoizedPdfTextLayer
-        textLayerRef={textLayerRef}
-        className={textLayerClassNames}
-        hlSelectionBg={hlSelectionBg}
-        visibleNativeSpans={visibleNativeSpans}
-        ocrTextSpans={ocrTextSpans}
-        pageNumber={pageNumber}
-        baseWidth={baseSize.width}
-        baseHeight={baseSize.height}
-        scale={scale}
-        onMouseUp={stableTextLayerMouseUp}
-        onCopy={stableTextLayerCopy}
-      />
+      {/* 3. Selectable Native + OCR Text Layer (primary-only & motion-gated in Blueprint Mode; unchanged in Default Mode) */}
+      {shouldMountTextLayer && (
+        <MemoizedPdfTextLayer
+          textLayerRef={textLayerRef}
+          className={textLayerClassNames}
+          hlSelectionBg={hlSelectionBg}
+          visibleNativeSpans={visibleNativeSpans}
+          ocrTextSpans={ocrTextSpans}
+          pageNumber={pageNumber}
+          baseWidth={baseSize.width}
+          baseHeight={baseSize.height}
+          scale={scale}
+          onMouseUp={stableTextLayerMouseUp}
+          onCopy={stableTextLayerCopy}
+        />
+      )}
 
-      {/* 3b. Shared Hidden SVG Defs for Hover Glow Filter */}
-      <svg
-        width={0}
-        height={0}
-        className="absolute pointer-events-none overflow-hidden"
-        aria-hidden="true"
-      >
-        {hoveredSvgGlow && (
+      {/* 3b. Shared Hidden SVG Defs for Hover Glow Filter (mounted only while hovering an SVG glow annotation) */}
+      {hoveredSvgGlow && (
+        <svg
+          width={0}
+          height={0}
+          className="absolute pointer-events-none overflow-hidden"
+          aria-hidden="true"
+        >
           <defs>
             <filter
               id={hoverGlowFilterId}
@@ -4495,8 +5907,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               />
             </filter>
           </defs>
-        )}
-      </svg>
+        </svg>
+      )}
 
       {/* 4. Unified Placed Annotations Layer (exact pageAnnotations[] z-order across all vector, highlight, callout & HTML types) */}
       {pageAnnotations.map((annot) => {
@@ -5855,14 +7267,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           );
         })()}
 
-      {/* 5. Active Drawing Draft, Live Snap Guides & Debug Highlight SVG Layer (above placed annotations & ghost previews) */}
-      <svg
-        width={widthPx}
-        height={heightPx}
-        viewBox={`0 0 ${widthPx} ${heightPx}`}
-        className="absolute inset-0 pointer-events-none overflow-visible"
-        style={{ zIndex: BASE_TIER_Z.CANVAS.SNAP_AND_DRAFT }}
-      >
+      {/* 5. Active Drawing Draft, Live Snap Guides & Debug Highlight SVG Layer (mounted only when non-empty) */}
+      {shouldRenderDraftAndGuideSvg && (
+        <svg
+          width={widthPx}
+          height={heightPx}
+          viewBox={`0 0 ${widthPx} ${heightPx}`}
+          className="absolute inset-0 pointer-events-none overflow-visible"
+          style={{ zIndex: BASE_TIER_Z.CANVAS.SNAP_AND_DRAFT }}
+        >
         {/* Active Drawing Draft */}
         {drawDraft?.kind === 'box' &&
           (() => {
@@ -6214,9 +7627,88 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           />
         )}
 
-        {/* Snap Guide Lines */}
+        {/* Always-on Unsnapped Alignment Crosshairs (faint dashed gray for any unsnapped axis) */}
+        {showUnsnappedCrosshairs &&
+          (() => {
+            if (firstPointHoverSnap && !drawDraft) {
+              const cx = firstPointHoverSnap.xPt * scale;
+              const cy = firstPointHoverSnap.yPt * scale;
+              return (
+                <g pointerEvents="none">
+                  {!firstPointHoverSnap.snappedX && (
+                    <line
+                      x1={cx}
+                      y1={0}
+                      x2={cx}
+                      y2={heightPx}
+                      stroke="#94A3B8"
+                      strokeWidth={1}
+                      strokeDasharray="4 4"
+                      opacity={0.45}
+                    />
+                  )}
+                  {!firstPointHoverSnap.snappedY && (
+                    <line
+                      x1={0}
+                      y1={cy}
+                      x2={widthPx}
+                      y2={cy}
+                      stroke="#94A3B8"
+                      strokeWidth={1}
+                      strokeDasharray="4 4"
+                      opacity={0.45}
+                    />
+                  )}
+                </g>
+              );
+            }
+            if (
+              drawDraft &&
+              (drawDraft.kind === 'line' ||
+                (drawDraft.kind === 'box' && drawDraft.tool !== 'snapshot'))
+            ) {
+              const cxPt = drawDraft.kind === 'line' ? drawDraft.x2Pt : drawDraft.curXPt;
+              const cyPt = drawDraft.kind === 'line' ? drawDraft.y2Pt : drawDraft.curYPt;
+              const hasSnappedV = snapGuides.some((g) => g.kind === 'v');
+              const hasSnappedH = snapGuides.some((g) => g.kind === 'h');
+              const cx = cxPt * scale;
+              const cy = cyPt * scale;
+              return (
+                <g pointerEvents="none">
+                  {!hasSnappedV && (
+                    <line
+                      x1={cx}
+                      y1={0}
+                      x2={cx}
+                      y2={heightPx}
+                      stroke="#94A3B8"
+                      strokeWidth={1}
+                      strokeDasharray="4 4"
+                      opacity={0.45}
+                    />
+                  )}
+                  {!hasSnappedH && (
+                    <line
+                      x1={0}
+                      y1={cy}
+                      x2={widthPx}
+                      y2={cy}
+                      stroke="#94A3B8"
+                      strokeWidth={1}
+                      strokeDasharray="4 4"
+                      opacity={0.45}
+                    />
+                  )}
+                </g>
+              );
+            }
+            return null;
+          })()}
+
+        {/* Snap Guide Lines (Solid bright blue for snapped h/v locks, cyan target-line, dashed purple angle) */}
         {[
           ...snapGuides,
+          ...(firstPointHoverSnap?.guides || []),
           ...(typewriterPreview?.guides || []),
           ...(stampPreview?.guides || []),
         ].map((g, idx) => {
@@ -6254,12 +7746,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               </g>
             );
           }
-          const color =
-            g.kind === 'target-line'
-              ? '#0EA5E9'
-              : g.kind === 'angle'
-              ? '#7C3AED'
-              : '#2563EB';
+          const isTargetLine = g.kind === 'target-line';
+          const isAngleGuide = g.kind === 'angle';
+          const color = isTargetLine ? '#0EA5E9' : isAngleGuide ? '#7C3AED' : '#2563EB';
           return (
             <g key={`guide-${idx}`}>
               <line
@@ -6268,9 +7757,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 x2={x2}
                 y2={y2}
                 stroke={color}
-                strokeWidth={g.kind === 'target-line' ? 2 : 1}
-                strokeDasharray={g.kind === 'target-line' ? undefined : '4 3'}
-                opacity={0.85}
+                strokeWidth={isTargetLine ? 2 : isAngleGuide ? 1 : 1.5}
+                strokeDasharray={isAngleGuide ? '4 3' : undefined}
+                opacity={isAngleGuide ? 0.85 : 0.9}
               />
               {g.label && (
                 <text
@@ -6287,6 +7776,20 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             </g>
           );
         })}
+
+        {/* Target lock dot on snapped line draft endpoint when axis lock is active */}
+        {drawDraft?.kind === 'line' &&
+          snapGuides.some((g) => g.kind === 'h' || g.kind === 'v') &&
+          !snapGuides.some((g) => g.kind === 'point') && (
+            <circle
+              cx={drawDraft.x2Pt * scale}
+              cy={drawDraft.y2Pt * scale}
+              r={3.5}
+              fill="#2563EB"
+              stroke="#FFFFFF"
+              strokeWidth={1}
+            />
+          )}
 
         {/* Visual Debug Overlay: Detected Raster Lines */}
         {showRasterLineDebugOverlay &&
@@ -6321,7 +7824,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             strokeWidth={2}
           />
         )}
-      </svg>
+        </svg>
+      )}
 
       {/* 6. Live Ghost Previews (Typewriter & Signature / Stamp) */}
       {typewriterPreview && (() => {
@@ -6520,49 +8024,51 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           );
         })()}
 
-      {/* 7. Top Selection Indicators, Resize Handles & Tag Lock Overlay (always visible & clickable above all placed annotations) */}
-      <svg
-        width={widthPx}
-        height={heightPx}
-        viewBox={`0 0 ${widthPx} ${heightPx}`}
-        className="absolute inset-0 pointer-events-none overflow-visible"
-        style={{ zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_SELECTION_LINE }}
-      >
-        {pageAnnotations.map((annot) => {
-          if (
-            !selectedSet.has(annot.id) ||
-            (annot.type !== 'line' && annot.type !== 'arrow' && annot.type !== 'distance')
-          ) {
-            return null;
-          }
-          const x1 = annot.x * widthPx;
-          const y1 = annot.y * heightPx;
-          const x2 = (annot.x2 ?? annot.x + annot.width) * widthPx;
-          const y2 = (annot.y2 ?? annot.y + annot.height) * heightPx;
-          return (
-            <g key={`${annot.id}-sel-line`}>
-              <line
-                x1={x1}
-                y1={y1}
-                x2={x2}
-                y2={y2}
-                stroke="rgba(255, 255, 255, 0.6)"
-                strokeWidth={2.75}
-                strokeLinecap="round"
-              />
-              <line
-                x1={x1}
-                y1={y1}
-                x2={x2}
-                y2={y2}
-                stroke="#2563EB"
-                strokeWidth={1.5}
-                strokeLinecap="round"
-              />
-            </g>
-          );
-        })}
-      </svg>
+      {/* 7. Top Selection Indicators, Resize Handles & Tag Lock Overlay (line SVG mounted only when a line/arrow/distance is selected) */}
+      {hasSelectedLineAnnotation && (
+        <svg
+          width={widthPx}
+          height={heightPx}
+          viewBox={`0 0 ${widthPx} ${heightPx}`}
+          className="absolute inset-0 pointer-events-none overflow-visible"
+          style={{ zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_SELECTION_LINE }}
+        >
+          {pageAnnotations.map((annot) => {
+            if (
+              !selectedSet.has(annot.id) ||
+              (annot.type !== 'line' && annot.type !== 'arrow' && annot.type !== 'distance')
+            ) {
+              return null;
+            }
+            const x1 = annot.x * widthPx;
+            const y1 = annot.y * heightPx;
+            const x2 = (annot.x2 ?? annot.x + annot.width) * widthPx;
+            const y2 = (annot.y2 ?? annot.y + annot.height) * heightPx;
+            return (
+              <g key={`${annot.id}-sel-line`}>
+                <line
+                  x1={x1}
+                  y1={y1}
+                  x2={x2}
+                  y2={y2}
+                  stroke="rgba(255, 255, 255, 0.6)"
+                  strokeWidth={2.75}
+                  strokeLinecap="round"
+                />
+                <line
+                  x1={x1}
+                  y1={y1}
+                  x2={x2}
+                  y2={y2}
+                  stroke="#2563EB"
+                  strokeWidth={1.5}
+                  strokeLinecap="round"
+                />
+              </g>
+            );
+          })}
+        </svg>
+      )}
 
       <div
         className="absolute inset-0 pointer-events-none"

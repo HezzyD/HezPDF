@@ -1,19 +1,57 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
-import { Eye, EyeOff, GripHorizontal, GripVertical, Pin, PinOff, X } from 'lucide-react';
+import {
+  ArrowUpDown,
+  Check,
+  Eye,
+  EyeOff,
+  FileOutput,
+  FolderOutput,
+  GripHorizontal,
+  GripVertical,
+  ListPlus,
+  Pin,
+  PinOff,
+  Printer,
+  RotateCcw,
+  RotateCw,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   DistanceScale,
   ImportedPageGroup,
   MeasureSettings,
   PageDimension,
+  PageQueue,
   PdfAnnotation,
+  PrintHistoryEntry,
+  SearchMatch,
 } from '../types/pdf';
 import { formatPageGroupRanges } from '../utils/pageGroups';
 import {
   computePageAnnotationsSignature,
   drawAnnotationsOnThumbnailCanvas,
 } from '../utils/thumbnailAnnotations';
-import { OverlayPortal } from '../utils/uiStacking';
+import { pageRenderCache } from '../utils/pageRenderCache';
+import {
+  getBlueprintSidebarCropFraction,
+  getCachedBlueprintSheetMeta,
+  subscribeBlueprintSheetMeta,
+} from '../utils/blueprintSheetIndex';
+import {
+  getPageDataHubProgress,
+  subscribePageDataHub,
+} from '../utils/pageDataHub';
+import {
+  DEFAULT_PAGES_PANEL_HEIGHT,
+  DEFAULT_PAGES_PANEL_WIDTH,
+  MAX_PAGES_PANEL_HEIGHT,
+  MAX_PAGES_PANEL_WIDTH,
+  MIN_PAGES_PANEL_HEIGHT,
+  MIN_PAGES_PANEL_WIDTH,
+} from '../utils/settingsPersistence';
+import { OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
 
 export interface CachedGroupThumbnail {
   dataUrl: string;
@@ -36,17 +74,49 @@ interface PagesFloatingPanelProps {
   distanceScale: DistanceScale;
   isBusy: boolean;
   position: { x: number; y: number };
+  width?: number;
+  height?: number;
   isDetached: boolean;
   isPinned: boolean;
   isCollapsed: boolean;
   thumbnailCache: Map<string, CachedGroupThumbnail>;
   onDragMove: (x: number, y: number) => void;
+  onResize?: (next: { width: number; height: number; x?: number }) => void;
   onDockBack: () => void;
   onTogglePin: () => void;
   onToggleCollapse: () => void;
   onClose: () => void;
   onJumpToPage: (pageNumber: number) => void;
   onReorderGroups: (fromIdx: number, toIdx: number) => void;
+  isBlueprintMode?: boolean;
+  numPages?: number;
+  virtualWindow?: { start: number; end: number };
+  searchMatches?: SearchMatch[];
+  isSearchOpen?: boolean;
+  pageQueueModeActive?: boolean;
+  activePageQueue?: PageQueue | null;
+  allPageQueues?: PageQueue[];
+  pageQueues?: PageQueue[];
+  activePageQueueId?: string | null;
+  onToggleQueuePage?: (pageNumber: number, shiftKey: boolean) => void;
+  onTogglePageInQueue?: (pageNumber: number, queueId?: string) => void;
+  onToggleQueuePagesGroup?: (pageNumbers: number[]) => void;
+  printHistory?: PrintHistoryEntry[];
+  onRotatePage?: (pageNumber: number, deltaDeg: number) => void;
+  onExtractPage?: (pageNumber: number) => void;
+  onDeletePage?: (pageNumber: number) => void;
+  onOpenExportIndividualPdfs?: () => void;
+}
+
+function formatPrintedBadgeTooltip(entry: PrintHistoryEntry): string {
+  const dateTime = new Date(entry.printedAt).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+  const regionSuffix = entry.settings?.scope === 'region' ? ' · Region' : '';
+  return `Last printed ${dateTime} · ${entry.paperLabel} @ ${entry.effectiveScalePct}%${regionSuffix}`;
 }
 
 function buildThumbnailCacheKey(params: {
@@ -65,6 +135,84 @@ function buildThumbnailCacheKey(params: {
   return `${tabId || 'doc'}:${pageKeyId}:${pageTransformRevision}:${rot}:${w}x${h}:${annotSig}`;
 }
 
+const DISCIPLINE_SORT_STORAGE_KEY = 'hezpdf_discipline_sort_mode';
+type DisciplineSortMode = 'standard' | 'pdf';
+
+const DISCIPLINE_TRADE_LABELS: Record<string, string> = {
+  T: 'Title',
+  G: 'General',
+  C: 'Civil',
+  D: 'Demolition',
+  A: 'Architectural',
+  S: 'Structural',
+  M: 'Mechanical',
+  E: 'Electrical',
+  P: 'Plumbing',
+  K: 'Kitchen',
+  FS: 'Food Service / Kitchen',
+  L: 'Landscape',
+  FP: 'Fire Protection',
+  FA: 'Fire Alarm',
+  ID: 'Interiors',
+  I: 'Interiors',
+  LS: 'Life Safety',
+  CS: 'Cover Sheet',
+  V: 'Survey',
+  Q: 'Equipment',
+  QF: 'Food Service',
+  F: 'Fire Protection',
+  H: 'Hazardous Materials',
+  B: 'Geotechnical',
+};
+
+function getDisciplineTradeName(prefix: string): string {
+  return DISCIPLINE_TRADE_LABELS[prefix] ?? `Sheet ${prefix}`;
+}
+
+export function extractDisciplinePrefix(
+  sheetNumber: string | null | undefined
+): string | null {
+  if (!sheetNumber) return null;
+  const norm = sheetNumber.trim().toUpperCase();
+  if (!norm) return null;
+
+  // Check known 2-letter prefixes first (only when followed by digit, dash, dot, or space)
+  const twoLetterMatch = norm.match(/^(CS|FP|FA|FS|ID|LS|QF)(?=[-\s.\d])/);
+  if (twoLetterMatch) {
+    return twoLetterMatch[1];
+  }
+
+  // Standard single-letter discipline prefix followed by separator or digit
+  const singleLetterMatch = norm.match(/^([A-Z])(?=[-\s.\d])/);
+  if (singleLetterMatch) {
+    return singleLetterMatch[1];
+  }
+
+  // Fallback for valid multi-letter discipline sheet codes (e.g. AD101, EL101, MP101)
+  const multiLetterCodeMatch = norm.match(/^([A-Z])[A-Z]{1,2}[-.\s]?\d/);
+  if (multiLetterCodeMatch) {
+    return multiLetterCodeMatch[1];
+  }
+
+  return null;
+}
+
+interface DisciplineTradeEntry {
+  firstPage: number;
+  firstSheetNumber: string;
+  count: number;
+}
+
+interface DisciplineButtonItem {
+  prefix: string;
+  tradeName: string;
+  present: boolean;
+  firstPage: number | null;
+  firstSheetNumber: string | null;
+  count: number;
+  isActive: boolean;
+}
+
 export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   open,
   pdfDoc,
@@ -80,21 +228,43 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   distanceScale,
   isBusy,
   position,
+  width,
+  height,
   isDetached,
   isPinned,
   isCollapsed,
   thumbnailCache,
   onDragMove,
+  onResize,
   onDockBack,
   onTogglePin,
   onToggleCollapse,
   onClose,
   onJumpToPage,
   onReorderGroups,
+  isBlueprintMode = false,
+  numPages,
+  virtualWindow,
+  searchMatches = [],
+  isSearchOpen = false,
+  pageQueueModeActive = false,
+  activePageQueue = null,
+  allPageQueues = [],
+  pageQueues,
+  activePageQueueId = null,
+  onToggleQueuePage,
+  onTogglePageInQueue,
+  onToggleQueuePagesGroup,
+  printHistory = [],
+  onRotatePage,
+  onExtractPage,
+  onDeletePage,
+  onOpenExportIndividualPdfs,
 }) => {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const blueprintCardRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const headerDragRef = useRef<{
     startX: number;
     startY: number;
@@ -103,6 +273,185 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   } | null>(null);
 
   const [thumbRenderTick, setThumbRenderTick] = useState(0);
+  const [l2PreviewTick, setL2PreviewTick] = useState(0);
+  const [sheetMetaTick, setSheetMetaTick] = useState(0);
+  const [disciplineSortMode, setDisciplineSortMode] = useState<DisciplineSortMode>(() => {
+    if (typeof window === 'undefined') return 'standard';
+    try {
+      const saved = window.localStorage.getItem(DISCIPLINE_SORT_STORAGE_KEY);
+      return saved === 'pdf' ? 'pdf' : 'standard';
+    } catch {
+      return 'standard';
+    }
+  });
+  const [visibleBlueprintPages, setVisibleBlueprintPages] = useState<number[]>([]);
+  const [panelScrollIdleTick, setPanelScrollIdleTick] = useState(0);
+  const visibleBlueprintPagesRef = useRef<number[]>(visibleBlueprintPages);
+  visibleBlueprintPagesRef.current = visibleBlueprintPages;
+  const currentPageRef = useRef<number>(currentPage);
+  currentPageRef.current = currentPage;
+  const virtualWindowRef = useRef<{ start: number; end: number } | undefined>(virtualWindow);
+  virtualWindowRef.current = virtualWindow;
+  const isPanelScrollingRef = useRef(false);
+  const lastPanelActivityAtRef = useRef<number>(0);
+  const activeStage2TaskRef = useRef<RenderTask | null>(null);
+  const wasPanelVisibleRef = useRef(false);
+  const prevAutoScrollTabRef = useRef<string | null>(activeDocTabId);
+  const pendingTopAlignPageRef = useRef<number | null>(null);
+  const pendingTopAlignClearTimerRef = useRef<number | null>(null);
+  const l2UrlMapRef = useRef<Map<string, string>>(new Map());
+  const cacheTabId = activeDocTabId || 'default';
+
+  useEffect(() => {
+    return () => {
+      if (pendingTopAlignClearTimerRef.current !== null) {
+        window.clearTimeout(pendingTopAlignClearTimerRef.current);
+        pendingTopAlignClearTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Panel resize state (edge & corner dragging)
+  type ResizeDir = 'e' | 's' | 'se' | 'w' | 'sw';
+  const [viewportBounds, setViewportBounds] = useState<{ w: number; h: number }>(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    h: typeof window !== 'undefined' ? window.innerHeight : 800,
+  }));
+  const [isResizing, setIsResizing] = useState(false);
+  const [resizePreview, setResizePreview] = useState<{
+    width: number;
+    height: number;
+    x?: number;
+  } | null>(null);
+  const resizeDragRef = useRef<{
+    dir: ResizeDir;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    origWidth: number;
+    origHeight: number;
+    savedHeight: number;
+  } | null>(null);
+  const latestResizeRef = useRef<{ width: number; height: number; x?: number } | null>(null);
+  const onResizeRef = useRef(onResize);
+  onResizeRef.current = onResize;
+
+  const totalBlueprintPages = Math.max(0, numPages ?? pdfDoc?.numPages ?? 0);
+  const blueprintPageNumbers = useMemo(
+    () =>
+      isBlueprintMode
+        ? Array.from({ length: totalBlueprintPages }, (_, i) => i + 1)
+        : [],
+    [isBlueprintMode, totalBlueprintPages]
+  );
+
+  // Search match counts per page (active only while search is open with matches)
+  const matchCountByPage = useMemo(() => {
+    const map = new Map<number, number>();
+    if (!isSearchOpen || !searchMatches || searchMatches.length === 0) return map;
+    for (let i = 0; i < searchMatches.length; i++) {
+      const p = searchMatches[i].pageNumber;
+      map.set(p, (map.get(p) || 0) + 1);
+    }
+    return map;
+  }, [isSearchOpen, searchMatches]);
+
+  const [showMatchesOnly, setShowMatchesOnly] = useState(false);
+
+  // Auto-reset "Matches only" filter whenever search closes or yields zero matches
+  useEffect(() => {
+    if (matchCountByPage.size === 0 && showMatchesOnly) {
+      setShowMatchesOnly(false);
+    }
+  }, [matchCountByPage.size, showMatchesOnly]);
+
+  const displayedBlueprintPageNumbers = useMemo(() => {
+    if (!showMatchesOnly || matchCountByPage.size === 0) return blueprintPageNumbers;
+    return blueprintPageNumbers.filter((p) => (matchCountByPage.get(p) || 0) > 0);
+  }, [blueprintPageNumbers, showMatchesOnly, matchCountByPage]);
+
+  const effectiveQueues = pageQueues ?? allPageQueues;
+  const effectiveActiveQueue = useMemo(() => {
+    if (activePageQueueId) {
+      const byId = effectiveQueues.find((q) => q.id === activePageQueueId);
+      if (byId) return byId;
+    }
+    return activePageQueue ?? effectiveQueues[0] ?? null;
+  }, [effectiveQueues, activePageQueueId, activePageQueue]);
+
+  const lastPrintedByPage = useMemo(() => {
+    const map = new Map<number, PrintHistoryEntry>();
+    if (!printHistory || printHistory.length === 0) return map;
+    for (const entry of printHistory) {
+      if (!entry || !Array.isArray(entry.pages)) continue;
+      for (const p of entry.pages) {
+        const existing = map.get(p);
+        if (!existing || entry.printedAt > existing.printedAt) {
+          map.set(p, entry);
+        }
+      }
+    }
+    return map;
+  }, [printHistory]);
+
+  const activeQueuePageSet = useMemo(
+    () => new Set(effectiveActiveQueue?.pages || []),
+    [effectiveActiveQueue]
+  );
+
+  const otherQueueCountByPage = useMemo(() => {
+    const map = new Map<number, number>();
+    if (!pageQueueModeActive || !effectiveQueues || effectiveQueues.length === 0) return map;
+    for (const q of effectiveQueues) {
+      if (effectiveActiveQueue && q.id === effectiveActiveQueue.id) continue;
+      for (const p of q.pages) {
+        map.set(p, (map.get(p) || 0) + 1);
+      }
+    }
+    return map;
+  }, [pageQueueModeActive, effectiveQueues, effectiveActiveQueue]);
+
+  // Right-click context menu state for per-page actions (Blueprint & Default modes)
+  const [contextMenu, setContextMenu] = useState<{
+    pageNum: number;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!open || isCollapsed) {
+      setContextMenu(null);
+    }
+  }, [open, isCollapsed, activeDocTabId]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handleOutsideMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-pages-context-menu="true"]')) return;
+      setContextMenu(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setContextMenu(null);
+      }
+    };
+    const scrollEl = listScrollRef.current;
+    const handleScroll = () => setContextMenu(null);
+
+    window.addEventListener('mousedown', handleOutsideMouseDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    scrollEl?.addEventListener('scroll', handleScroll, { passive: true });
+    return () => {
+      window.removeEventListener('mousedown', handleOutsideMouseDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      scrollEl?.removeEventListener('scroll', handleScroll);
+    };
+  }, [contextMenu]);
 
   // Pointer-based drag-and-drop state for reordering group cards
   const [dragState, setDragState] = useState<{
@@ -187,24 +536,36 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     ]
   );
 
-  // Clamp undocked panel position inside viewport bounds when window resizes
+  const displayedCardMetaList = useMemo(() => {
+    if (!showMatchesOnly || matchCountByPage.size === 0) return cardMetaList;
+    return cardMetaList.filter((item) =>
+      item.group.pageNumbers.some((p) => (matchCountByPage.get(p) || 0) > 0)
+    );
+  }, [cardMetaList, showMatchesOnly, matchCountByPage]);
+
+  // Track viewport bounds and clamp undocked panel position when window resizes
   useEffect(() => {
-    if (!open || !isDetached) return;
-    const clampToViewport = () => {
-      const width = panelRef.current?.offsetWidth || 312;
-      const clampedX = Math.max(8, Math.min(Math.max(8, window.innerWidth - width - 8), position.x));
-      const clampedY = Math.max(8, Math.min(Math.max(8, window.innerHeight - 52), position.y));
-      if (clampedX !== position.x || clampedY !== position.y) {
-        onDragMove(clampedX, clampedY);
+    if (!open) return;
+    const handleWindowResize = () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      setViewportBounds({ w, h });
+      if (isDetached) {
+        const panelW = panelRef.current?.offsetWidth || width || DEFAULT_PAGES_PANEL_WIDTH;
+        const clampedX = Math.max(8, Math.min(Math.max(8, w - panelW - 8), position.x));
+        const clampedY = Math.max(8, Math.min(Math.max(8, h - 52), position.y));
+        if (clampedX !== position.x || clampedY !== position.y) {
+          onDragMove(clampedX, clampedY);
+        }
       }
     };
-    window.addEventListener('resize', clampToViewport);
-    return () => window.removeEventListener('resize', clampToViewport);
-  }, [open, isDetached, position.x, position.y, onDragMove]);
+    window.addEventListener('resize', handleWindowResize);
+    return () => window.removeEventListener('resize', handleWindowResize);
+  }, [open, isDetached, position.x, position.y, width, onDragMove]);
 
-  // Render and cache lightweight top-25% thumbnails (PDF page + live annotations)
+  // Render and cache lightweight top-25% thumbnails (PDF page + live annotations) in Default Mode
   useEffect(() => {
-    if (!open || isCollapsed || !pdfDoc || !isPdfDocReady) return;
+    if (!open || isCollapsed || isBlueprintMode || !pdfDoc || !isPdfDocReady) return;
 
     const missing = cardMetaList.filter(
       (item): item is typeof item & { firstPage: number; cacheKey: string } =>
@@ -267,7 +628,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
           if (cancelled) break;
 
           const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-          if (thumbnailCache.size >= 140) {
+          if (thumbnailCache.size >= 240) {
             const oldestKey = thumbnailCache.keys().next().value;
             if (oldestKey) thumbnailCache.delete(oldestKey);
           }
@@ -306,6 +667,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   }, [
     open,
     isCollapsed,
+    isBlueprintMode,
     pdfDoc,
     isPdfDocReady,
     pdfDocRevision,
@@ -313,6 +675,527 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     thumbnailCache,
     measureSettings,
     distanceScale,
+  ]);
+
+  // Center active page/group inside the Pages panel's own scrollable container on currentPage change (both modes)
+  // Fires ONLY on currentPage / panel visibility / mode / tab changes — never fights manual panel scrolling
+  useEffect(() => {
+    const isVisible = open && !isCollapsed;
+    if (!isVisible) {
+      wasPanelVisibleRef.current = false;
+      return;
+    }
+
+    const tabChanged = prevAutoScrollTabRef.current !== activeDocTabId;
+    prevAutoScrollTabRef.current = activeDocTabId;
+    const isInitialOpen = !wasPanelVisibleRef.current || tabChanged;
+    wasPanelVisibleRef.current = true;
+
+    const centerActiveItem = () => {
+      const container = listScrollRef.current;
+      if (!container) return;
+
+      let targetEl: HTMLDivElement | null = null;
+      if (isBlueprintMode) {
+        targetEl = blueprintCardRefs.current[currentPage] ?? null;
+      } else {
+        const activeGroup = groupsRef.current.find((g) => g.pageNumbers.includes(currentPage));
+        if (activeGroup) {
+          targetEl = cardRefs.current[activeGroup.id] ?? null;
+        }
+      }
+      if (!targetEl) return;
+
+      const cRect = container.getBoundingClientRect();
+      const tRect = targetEl.getBoundingClientRect();
+      const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+
+      if (isBlueprintMode && pendingTopAlignPageRef.current === currentPage) {
+        pendingTopAlignPageRef.current = null;
+        if (pendingTopAlignClearTimerRef.current !== null) {
+          window.clearTimeout(pendingTopAlignClearTimerRef.current);
+          pendingTopAlignClearTimerRef.current = null;
+        }
+        const topPadding = 8;
+        const targetTopInScroll = container.scrollTop + (tRect.top - cRect.top) - topPadding;
+        const nextScrollTop = Math.max(0, Math.min(maxScrollTop, targetTopInScroll));
+        container.scrollTo({
+          top: nextScrollTop,
+          behavior: isInitialOpen ? 'auto' : 'smooth',
+        });
+        return;
+      }
+
+      const targetCenterInScroll =
+        container.scrollTop + (tRect.top - cRect.top) + tRect.height / 2;
+      const nextScrollTop = Math.max(
+        0,
+        Math.min(maxScrollTop, targetCenterInScroll - container.clientHeight / 2)
+      );
+
+      container.scrollTo({
+        top: nextScrollTop,
+        behavior: isInitialOpen ? 'auto' : 'smooth',
+      });
+    };
+
+    if (isInitialOpen) {
+      const rafId = window.requestAnimationFrame(centerActiveItem);
+      return () => window.cancelAnimationFrame(rafId);
+    }
+
+    centerActiveItem();
+  }, [currentPage, open, isCollapsed, isBlueprintMode, activeDocTabId]);
+
+  // Blueprint Mode: revoke L2 preview object URLs cleanly by scope prefix (safe across tab/revision swaps)
+  useEffect(() => {
+    const map = l2UrlMapRef.current;
+    const scopePrefix = `${cacheTabId}:${pdfDocRevision}:`;
+    if (!open || !isBlueprintMode) {
+      if (map.size > 0) {
+        for (const url of map.values()) {
+          URL.revokeObjectURL(url);
+        }
+        map.clear();
+      }
+      return;
+    }
+    return () => {
+      for (const [key, url] of map.entries()) {
+        if (key.startsWith(scopePrefix)) {
+          URL.revokeObjectURL(url);
+          map.delete(key);
+        }
+      }
+    };
+  }, [open, isBlueprintMode, cacheTabId, pdfDocRevision]);
+
+  // Revoke any remaining L2 preview object URLs on unmount
+  useEffect(() => {
+    const map = l2UrlMapRef.current;
+    return () => {
+      for (const url of map.values()) {
+        URL.revokeObjectURL(url);
+      }
+      map.clear();
+    };
+  }, []);
+
+  // Blueprint Mode: track active scrolling inside the Pages panel with a 900ms scroll-idle debounce
+  useEffect(() => {
+    if (!open || isCollapsed || !isBlueprintMode) {
+      isPanelScrollingRef.current = false;
+      return;
+    }
+
+    const rootEl = listScrollRef.current;
+    if (!rootEl) return;
+
+    lastPanelActivityAtRef.current = performance.now();
+    let idleTimerId: number | null = window.setTimeout(() => {
+      idleTimerId = null;
+      isPanelScrollingRef.current = false;
+      setPanelScrollIdleTick((n) => n + 1);
+    }, 900);
+
+    const handlePanelScroll = () => {
+      isPanelScrollingRef.current = true;
+      lastPanelActivityAtRef.current = performance.now();
+      if (activeStage2TaskRef.current) {
+        try {
+          activeStage2TaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+        activeStage2TaskRef.current = null;
+      }
+      if (idleTimerId !== null) {
+        window.clearTimeout(idleTimerId);
+      }
+      idleTimerId = window.setTimeout(() => {
+        idleTimerId = null;
+        isPanelScrollingRef.current = false;
+        setPanelScrollIdleTick((n) => n + 1);
+      }, 900);
+    };
+
+    rootEl.addEventListener('scroll', handlePanelScroll, { passive: true });
+    return () => {
+      rootEl.removeEventListener('scroll', handlePanelScroll);
+      if (idleTimerId !== null) {
+        window.clearTimeout(idleTimerId);
+      }
+      isPanelScrollingRef.current = false;
+    };
+  }, [open, isCollapsed, isBlueprintMode, activeDocTabId, pdfDocRevision]);
+
+  // Blueprint Mode: lightweight visibility observer scoped to the panel scroll container
+  // Updates visibleBlueprintPages immediately via rAF for 0ms L2 WebP previews & sheet metadata priority
+  useEffect(() => {
+    if (!open || isCollapsed || !isBlueprintMode || displayedBlueprintPageNumbers.length === 0) {
+      setVisibleBlueprintPages([]);
+      return;
+    }
+    const rootEl = listScrollRef.current;
+    if (!rootEl || typeof IntersectionObserver === 'undefined') {
+      const curP = currentPageRef.current;
+      const seedEnd = Math.min(totalBlueprintPages, Math.max(8, curP + 4));
+      const seedStart = Math.max(1, seedEnd - 11);
+      const fallbackPages: number[] = [];
+      for (let p = seedStart; p <= seedEnd; p++) fallbackPages.push(p);
+      setVisibleBlueprintPages(fallbackPages);
+      return;
+    }
+
+    const visibleSet = new Set<number>();
+    let visibleRafId: number | null = null;
+
+    const flushVisible = () => {
+      visibleRafId = null;
+      const sorted = Array.from(visibleSet).sort((a, b) => a - b);
+      setVisibleBlueprintPages((prev) => {
+        if (prev.length === sorted.length && prev.every((v, idx) => v === sorted[idx])) {
+          return prev;
+        }
+        return sorted;
+      });
+    };
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        let visibleChanged = false;
+        for (const entry of entries) {
+          const raw = (entry.target as HTMLElement).dataset.bpPageNum;
+          const pageNum = raw ? Number(raw) : NaN;
+          if (!Number.isFinite(pageNum) || pageNum < 1) continue;
+          if (entry.isIntersecting) {
+            if (!visibleSet.has(pageNum)) {
+              visibleSet.add(pageNum);
+              visibleChanged = true;
+            }
+          } else if (visibleSet.has(pageNum)) {
+            visibleSet.delete(pageNum);
+            visibleChanged = true;
+          }
+        }
+        if (visibleChanged && visibleRafId === null) {
+          visibleRafId = window.requestAnimationFrame(flushVisible);
+        }
+      },
+      {
+        root: rootEl,
+        rootMargin: '140px 0px',
+        threshold: 0,
+      }
+    );
+
+    for (const pageNum of displayedBlueprintPageNumbers) {
+      const cardEl = blueprintCardRefs.current[pageNum];
+      if (cardEl) {
+        observer.observe(cardEl);
+      }
+    }
+
+    return () => {
+      if (visibleRafId !== null) {
+        window.cancelAnimationFrame(visibleRafId);
+      }
+      observer.disconnect();
+    };
+  }, [open, isCollapsed, isBlueprintMode, displayedBlueprintPageNumbers, totalBlueprintPages]);
+
+  // Blueprint Mode: subscribe directly to Blueprint Sheet Meta + Universal Page Data Hub progress
+  // (populated rapidly in ~1-2s by ephemeral Worker 2, or 0ms on reopen from IndexedDB)
+  useEffect(() => {
+    if (!open || isCollapsed || !isBlueprintMode) return;
+    setSheetMetaTick((n) => n + 1);
+    const unsubMeta = subscribeBlueprintSheetMeta(cacheTabId, pdfDocRevision, () => {
+      setSheetMetaTick((n) => n + 1);
+    });
+    const unsubHub = subscribePageDataHub(cacheTabId, pdfDocRevision, () => {
+      setSheetMetaTick((n) => n + 1);
+    });
+    return () => {
+      unsubMeta();
+      unsubHub();
+    };
+  }, [open, isCollapsed, isBlueprintMode, cacheTabId, pdfDocRevision]);
+
+  // Blueprint Mode Stage 1: hydrate L3 OPFS previews for visible cards & listen lightly to L2 cache progress
+  useEffect(() => {
+    if (!open || isCollapsed || !isBlueprintMode) return;
+    let cancelled = false;
+
+    const ensureL2UrlForPage = (pageNum: number, blob: Blob | null): boolean => {
+      if (cancelled || !blob || blob.size === 0) return false;
+      const l2Key = `${cacheTabId}:${pdfDocRevision}:${pageNum}`;
+      if (l2UrlMapRef.current.has(l2Key)) return false;
+      l2UrlMapRef.current.set(l2Key, URL.createObjectURL(blob));
+      return true;
+    };
+
+    const unsubscribe = pageRenderCache.subscribeCacheProgress((prog) => {
+      if (cancelled || prog.tabId !== cacheTabId) return;
+      let addedAny = false;
+      for (const pageNum of visibleBlueprintPagesRef.current) {
+        const l2Key = `${cacheTabId}:${pdfDocRevision}:${pageNum}`;
+        if (l2UrlMapRef.current.has(l2Key)) continue;
+        const blob = pageRenderCache.getCachedPreviewBlobSync(cacheTabId, pdfDocRevision, pageNum);
+        if (ensureL2UrlForPage(pageNum, blob)) {
+          addedAny = true;
+        }
+      }
+      if (addedAny) {
+        setL2PreviewTick((n) => n + 1);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [open, isCollapsed, isBlueprintMode, cacheTabId, pdfDocRevision]);
+
+  // Derived crop bucket signature so Stage 2 crisp thumbnails re-render only when the detected sidebar boundary tightens
+  const activeSidebarCropSignature = useMemo(() => {
+    void sheetMetaTick;
+    if (!isBlueprintMode) return 'default';
+    const d1 = pageDimensions[1];
+    if (!d1 || d1.width <= 0 || d1.height <= 0) return 'fallback';
+    const frac = getBlueprintSidebarCropFraction(cacheTabId, pdfDocRevision, d1.width, d1.height);
+    return String(Math.round(frac * 1000));
+  }, [isBlueprintMode, pageDimensions, cacheTabId, pdfDocRevision, sheetMetaTick]);
+
+  // Blueprint Mode Stage 1: async L3 OPFS lookup for currently visible pages missing an L2 RAM blob
+  useEffect(() => {
+    if (!open || isCollapsed || !isBlueprintMode || visibleBlueprintPages.length === 0) return;
+    let cancelled = false;
+
+    const missingOpfsPages = visibleBlueprintPages.filter((pageNum) => {
+      const l2Key = `${cacheTabId}:${pdfDocRevision}:${pageNum}`;
+      if (l2UrlMapRef.current.has(l2Key)) return false;
+      const d = pageDimensions[pageNum] || pageDimensions[1];
+      const cropBucket =
+        d && d.width > 0 && d.height > 0
+          ? Math.round(
+              getBlueprintSidebarCropFraction(cacheTabId, pdfDocRevision, d.width, d.height) * 1000
+            )
+          : 111;
+      const bpCacheKey = `${activeDocTabId || 'doc'}:${pdfDocRevision}:bp-tb:${pageNum}:${pageTransformRevision}:c${cropBucket}`;
+      if (thumbnailCache.has(bpCacheKey)) return false;
+      const syncBlob = pageRenderCache.getCachedPreviewBlobSync(cacheTabId, pdfDocRevision, pageNum);
+      if (syncBlob && syncBlob.size > 0) {
+        l2UrlMapRef.current.set(l2Key, URL.createObjectURL(syncBlob));
+        return false;
+      }
+      return true;
+    });
+
+    if (missingOpfsPages.length === 0) return;
+
+    void (async () => {
+      for (const pageNum of missingOpfsPages) {
+        if (cancelled) break;
+        const l2Key = `${cacheTabId}:${pdfDocRevision}:${pageNum}`;
+        if (l2UrlMapRef.current.has(l2Key)) continue;
+        const blob = await pageRenderCache.getPreviewBlob(cacheTabId, pdfDocRevision, pageNum);
+        if (cancelled || !blob || blob.size === 0) continue;
+        if (!l2UrlMapRef.current.has(l2Key)) {
+          l2UrlMapRef.current.set(l2Key, URL.createObjectURL(blob));
+          setL2PreviewTick((n) => n + 1);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    open,
+    isCollapsed,
+    isBlueprintMode,
+    visibleBlueprintPages,
+    cacheTabId,
+    activeDocTabId,
+    pdfDocRevision,
+    pageTransformRevision,
+    thumbnailCache,
+  ]);
+
+  // Blueprint Mode Stage 2: ultra-lazy crisp 200x150 PDF.js bottom-right 4" x 3" upgrade
+  // ONLY runs after the Pages panel has been completely stationary for >= 900ms and yields to main-viewport renders
+  useEffect(() => {
+    if (!open || isCollapsed || !isBlueprintMode || !pdfDoc || !isPdfDocReady) return;
+    if (visibleBlueprintPages.length === 0) return;
+    if (isPanelScrollingRef.current) return;
+
+    const elapsedSinceActivity = performance.now() - lastPanelActivityAtRef.current;
+    if (elapsedSinceActivity < 880) return;
+
+    const getBpCacheKey = (pageNum: number, exactW?: number, exactH?: number) => {
+      const d = pageDimensions[pageNum] || pageDimensions[1];
+      const w = exactW && exactW > 0 ? exactW : d?.width;
+      const h = exactH && exactH > 0 ? exactH : d?.height;
+      const cropBucket =
+        w && w > 0 && h && h > 0
+          ? Math.round(getBlueprintSidebarCropFraction(cacheTabId, pdfDocRevision, w, h) * 1000)
+          : 111;
+      return `${activeDocTabId || 'doc'}:${pdfDocRevision}:bp-tb:${pageNum}:${pageTransformRevision}:c${cropBucket}`;
+    };
+
+    // Prioritize current page first if visible, then visible rows top-to-bottom
+    const orderedPages = [...visibleBlueprintPages].sort((a, b) => {
+      if (a === currentPage) return -1;
+      if (b === currentPage) return 1;
+      return a - b;
+    });
+
+    const missingPages = orderedPages.filter(
+      (pageNum) =>
+        pageNum >= 1 && pageNum <= pdfDoc.numPages && !thumbnailCache.has(getBpCacheKey(pageNum))
+    );
+    if (missingPages.length === 0) return;
+
+    let cancelled = false;
+    const slotSignal = { cancelled: false };
+
+    const run = async () => {
+      for (const pageNum of missingPages) {
+        if (cancelled || isPanelScrollingRef.current) break;
+        if (thumbnailCache.has(getBpCacheKey(pageNum))) continue;
+        if (pageNum < 1 || pageNum > pdfDoc.numPages) continue;
+
+        const releaseSlot = await pageRenderCache.acquireForegroundRenderSlot(false, slotSignal);
+        let canvas: HTMLCanvasElement | null = null;
+        let pageRef: Awaited<ReturnType<PDFDocumentProxy['getPage']>> | null = null;
+        try {
+          if (cancelled || isPanelScrollingRef.current) break;
+
+          const page = await pdfDoc.getPage(pageNum);
+          pageRef = page;
+          if (cancelled || isPanelScrollingRef.current) break;
+
+          const baseVp = page.getViewport({ scale: 1 });
+          const cacheKey = getBpCacheKey(pageNum, baseVp.width, baseVp.height);
+          if (thumbnailCache.has(cacheKey)) continue;
+
+          // Dynamic detected right-edge title-block crop (4:3 aspect ratio matching 100x75 thumbnail)
+          const cropFrac = getBlueprintSidebarCropFraction(
+            cacheTabId,
+            pdfDocRevision,
+            baseVp.width,
+            baseVp.height
+          );
+          const cropW = Math.min(baseVp.width, Math.max(1, baseVp.width * cropFrac));
+          const cropH = Math.min(baseVp.height, Math.max(1, cropW * 0.75));
+          const cropX = Math.max(0, baseVp.width - cropW);
+          const cropY = Math.max(0, baseVp.height - cropH);
+
+          const targetWidth = 200;
+          const thumbScale = targetWidth / Math.max(1, cropW);
+          const canvasW = Math.max(1, Math.round(cropW * thumbScale));
+          const canvasH = Math.max(1, Math.round(cropH * thumbScale));
+
+          const vp = page.getViewport({
+            scale: thumbScale,
+            offsetX: -cropX * thumbScale,
+            offsetY: -cropY * thumbScale,
+          });
+
+          canvas = document.createElement('canvas');
+          canvas.width = canvasW;
+          canvas.height = canvasH;
+          const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+          if (!ctx) continue;
+
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvasW, canvasH);
+
+          const task = page.render({ canvas, canvasContext: ctx, viewport: vp });
+          activeStage2TaskRef.current = task;
+          await task.promise;
+          if (activeStage2TaskRef.current === task) {
+            activeStage2TaskRef.current = null;
+          }
+
+          if (cancelled || isPanelScrollingRef.current) break;
+
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+          if (thumbnailCache.size >= 240) {
+            const oldestKey = thumbnailCache.keys().next().value;
+            if (oldestKey) thumbnailCache.delete(oldestKey);
+          }
+          thumbnailCache.set(cacheKey, {
+            dataUrl,
+            width: canvasW,
+            height: canvasH,
+          });
+          setThumbRenderTick((n) => n + 1);
+        } catch (err) {
+          activeStage2TaskRef.current = null;
+          if (!cancelled) {
+            const name = (err as Error)?.name;
+            if (name !== 'RenderingCancelledException') {
+              // Ignore transient cancellations during rapid doc swaps or panel scrolls
+            }
+          }
+        } finally {
+          if (canvas) {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+          if (pageRef) {
+            const win = virtualWindowRef.current;
+            const inMainViewport = win
+              ? pageNum >= win.start && pageNum <= win.end
+              : pageNum === currentPageRef.current;
+            if (!inMainViewport) {
+              try {
+                pageRef.cleanup();
+              } catch {
+                // ignore
+              }
+            }
+          }
+          releaseSlot();
+        }
+
+        if (cancelled || isPanelScrollingRef.current) break;
+        // Yield briefly between rows so main-thread input & scrolling remain 60 FPS
+        await new Promise((resolve) => window.setTimeout(resolve, 30));
+      }
+    };
+
+    void run();
+
+    return () => {
+      cancelled = true;
+      slotSignal.cancelled = true;
+      if (activeStage2TaskRef.current) {
+        try {
+          activeStage2TaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+        activeStage2TaskRef.current = null;
+      }
+    };
+  }, [
+    open,
+    isCollapsed,
+    isBlueprintMode,
+    pdfDoc,
+    isPdfDocReady,
+    pdfDocRevision,
+    pageTransformRevision,
+    activeDocTabId,
+    cacheTabId,
+    visibleBlueprintPages,
+    panelScrollIdleTick,
+    activeSidebarCropSignature,
+    pageDimensions,
+    currentPage,
+    thumbnailCache,
   ]);
 
   // Clear drag state if panel closes or collapses
@@ -438,6 +1321,134 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     };
   }, [isTrackingPointer, isBusy]);
 
+  // Edge & corner resize pointer tracking
+  useEffect(() => {
+    if (!isResizing) return;
+
+    const handleResizeMove = (e: PointerEvent) => {
+      const d = resizeDragRef.current;
+      if (!d || e.pointerId !== d.pointerId) return;
+
+      const dx = e.clientX - d.startX;
+      const dy = e.clientY - d.startY;
+      const winW = window.innerWidth;
+      const winH = window.innerHeight;
+
+      let nextWidth = d.origWidth;
+      let nextHeight = d.savedHeight;
+      let nextX: number | undefined;
+
+      if (d.dir === 'e' || d.dir === 'se') {
+        const maxRightW = Math.max(
+          MIN_PAGES_PANEL_WIDTH,
+          Math.min(MAX_PAGES_PANEL_WIDTH, winW - d.origX - 8)
+        );
+        nextWidth = Math.round(
+          Math.max(MIN_PAGES_PANEL_WIDTH, Math.min(maxRightW, d.origWidth + dx))
+        );
+      } else if (d.dir === 'w' || d.dir === 'sw') {
+        const rightEdge = d.origX + d.origWidth;
+        const maxLeftW = Math.max(
+          MIN_PAGES_PANEL_WIDTH,
+          Math.min(MAX_PAGES_PANEL_WIDTH, rightEdge - 8)
+        );
+        nextWidth = Math.round(
+          Math.max(MIN_PAGES_PANEL_WIDTH, Math.min(maxLeftW, d.origWidth - dx))
+        );
+        nextX = Math.round(Math.max(8, rightEdge - nextWidth));
+      }
+
+      if (d.dir === 's' || d.dir === 'se' || d.dir === 'sw') {
+        const maxBottomH = Math.max(
+          MIN_PAGES_PANEL_HEIGHT,
+          Math.min(MAX_PAGES_PANEL_HEIGHT, winH - d.origY - 12)
+        );
+        nextHeight = Math.round(
+          Math.max(MIN_PAGES_PANEL_HEIGHT, Math.min(maxBottomH, d.origHeight + dy))
+        );
+      }
+
+      const next = {
+        width: nextWidth,
+        height: nextHeight,
+        ...(nextX !== undefined ? { x: nextX } : {}),
+      };
+      latestResizeRef.current = next;
+      setResizePreview(next);
+    };
+
+    const handleResizeEnd = (e: PointerEvent) => {
+      const d = resizeDragRef.current;
+      if (!d || e.pointerId !== d.pointerId) return;
+      resizeDragRef.current = null;
+      const committed = latestResizeRef.current;
+      latestResizeRef.current = null;
+      setResizePreview(null);
+      setIsResizing(false);
+      if (committed) {
+        onResizeRef.current?.(committed);
+      }
+    };
+
+    window.addEventListener('pointermove', handleResizeMove);
+    window.addEventListener('pointerup', handleResizeEnd);
+    window.addEventListener('pointercancel', handleResizeEnd);
+    return () => {
+      window.removeEventListener('pointermove', handleResizeMove);
+      window.removeEventListener('pointerup', handleResizeEnd);
+      window.removeEventListener('pointercancel', handleResizeEnd);
+    };
+  }, [isResizing]);
+
+  const savedWidth = width ?? DEFAULT_PAGES_PANEL_WIDTH;
+  const savedHeight = height ?? DEFAULT_PAGES_PANEL_HEIGHT;
+  const activeLeft = resizePreview?.x ?? position.x;
+  const maxAllowedW = Math.max(
+    MIN_PAGES_PANEL_WIDTH,
+    Math.min(MAX_PAGES_PANEL_WIDTH, viewportBounds.w - 16)
+  );
+  const maxAllowedH = Math.max(
+    MIN_PAGES_PANEL_HEIGHT,
+    Math.min(MAX_PAGES_PANEL_HEIGHT, viewportBounds.h - position.y - 12)
+  );
+  const effectiveWidth = Math.round(
+    Math.max(MIN_PAGES_PANEL_WIDTH, Math.min(maxAllowedW, resizePreview?.width ?? savedWidth))
+  );
+  const effectiveHeight = Math.round(
+    Math.max(MIN_PAGES_PANEL_HEIGHT, Math.min(maxAllowedH, resizePreview?.height ?? savedHeight))
+  );
+
+  const startResize = (dir: ResizeDir) => (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    resizeDragRef.current = {
+      dir,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: position.x,
+      origY: position.y,
+      origWidth: effectiveWidth,
+      origHeight: isCollapsed ? savedHeight : effectiveHeight,
+      savedHeight,
+    };
+    latestResizeRef.current = {
+      width: effectiveWidth,
+      height: savedHeight,
+    };
+    setIsResizing(true);
+  };
+
+  const handleResetPanelSize = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onResize?.({
+      width: DEFAULT_PAGES_PANEL_WIDTH,
+      height: DEFAULT_PAGES_PANEL_HEIGHT,
+    });
+  };
+
   const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button')) return;
     if (e.button !== 0) return;
@@ -454,12 +1465,12 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
 
   const handleHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!headerDragRef.current) return;
-    const width = panelRef.current?.offsetWidth || 308;
+    const panelW = panelRef.current?.offsetWidth || effectiveWidth;
     const dx = e.clientX - headerDragRef.current.startX;
     const dy = e.clientY - headerDragRef.current.startY;
     const nextX = Math.max(
       8,
-      Math.min(Math.max(8, window.innerWidth - width - 8), headerDragRef.current.origX + dx)
+      Math.min(Math.max(8, window.innerWidth - panelW - 8), headerDragRef.current.origX + dx)
     );
     const nextY = Math.max(
       8,
@@ -487,8 +1498,163 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
       ? dragState.dropGapIdx
       : null;
 
-  // Keep thumbRenderTick referenced so React re-reads cached entries cleanly
+  // Keep render ticks referenced so React re-reads cached entries cleanly
   void thumbRenderTick;
+  void l2PreviewTick;
+  void sheetMetaTick;
+
+  const blueprintSheetMetaMap = useMemo(() => {
+    void sheetMetaTick;
+    if (!isBlueprintMode) return null;
+    return getCachedBlueprintSheetMeta(cacheTabId, pdfDocRevision);
+  }, [isBlueprintMode, cacheTabId, pdfDocRevision, sheetMetaTick]);
+
+  const { tradeMap, activeTradePrefix } = useMemo(() => {
+    void sheetMetaTick;
+    const map = new Map<string, DisciplineTradeEntry>();
+    if (!isBlueprintMode || !blueprintSheetMetaMap || blueprintSheetMetaMap.size === 0) {
+      return { tradeMap: map, activeTradePrefix: null as string | null };
+    }
+
+    const sortedEntries = Array.from(blueprintSheetMetaMap.values()).sort(
+      (a, b) => a.pageNumber - b.pageNumber
+    );
+    for (let i = 0; i < sortedEntries.length; i++) {
+      const meta = sortedEntries[i];
+      if (totalBlueprintPages > 0 && meta.pageNumber > totalBlueprintPages) continue;
+      if (!meta.sheetNumber) continue;
+      const prefix = extractDisciplinePrefix(meta.sheetNumber);
+      if (!prefix) continue;
+      const existing = map.get(prefix);
+      if (!existing) {
+        map.set(prefix, {
+          firstPage: meta.pageNumber,
+          firstSheetNumber: meta.sheetNumber,
+          count: 1,
+        });
+      } else {
+        existing.count += 1;
+      }
+    }
+
+    const currentMeta = blueprintSheetMetaMap.get(currentPage);
+    const activePrefix = extractDisciplinePrefix(currentMeta?.sheetNumber);
+    return { tradeMap: map, activeTradePrefix: activePrefix };
+  }, [isBlueprintMode, blueprintSheetMetaMap, sheetMetaTick, currentPage, totalBlueprintPages]);
+
+  const disciplineButtons = useMemo<DisciplineButtonItem[]>(() => {
+    if (!isBlueprintMode || tradeMap.size === 0) return [];
+
+    const makeItem = (prefix: string): DisciplineButtonItem => {
+      const info = tradeMap.get(prefix);
+      const present = Boolean(info);
+      return {
+        prefix,
+        tradeName: getDisciplineTradeName(prefix),
+        present,
+        firstPage: info ? info.firstPage : null,
+        firstSheetNumber: info ? info.firstSheetNumber : null,
+        count: info ? info.count : 0,
+        isActive: present && activeTradePrefix === prefix,
+      };
+    };
+
+    if (disciplineSortMode === 'pdf') {
+      return Array.from(tradeMap.entries())
+        .sort((a, b) => a[1].firstPage - b[1].firstPage)
+        .map(([prefix]) => makeItem(prefix));
+    }
+
+    // Standard muscle-memory order: 9 core slots (T/G, C, D, A, S, M, E, P, K/FS) + dynamic overflow in PDF page order
+    const slot1 = tradeMap.has('T') ? 'T' : tradeMap.has('G') ? 'G' : 'T';
+    const slot9 = tradeMap.has('K') ? 'K' : tradeMap.has('FS') ? 'FS' : 'K';
+    const coreSlots = [slot1, 'C', 'D', 'A', 'S', 'M', 'E', 'P', slot9];
+    const coreSet = new Set<string>(coreSlots);
+
+    const overflowPrefixes = Array.from(tradeMap.entries())
+      .filter(([prefix]) => !coreSet.has(prefix))
+      .sort((a, b) => a[1].firstPage - b[1].firstPage)
+      .map(([prefix]) => prefix);
+
+    return [...coreSlots, ...overflowPrefixes].map(makeItem);
+  }, [isBlueprintMode, tradeMap, activeTradePrefix, disciplineSortMode]);
+
+  const handleToggleDisciplineSortMode = () => {
+    setDisciplineSortMode((prev) => {
+      const next: DisciplineSortMode = prev === 'standard' ? 'pdf' : 'standard';
+      try {
+        window.localStorage.setItem(DISCIPLINE_SORT_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage quota / private mode errors
+      }
+      return next;
+    });
+  };
+
+  const scrollBlueprintCardNearTop = (pageNum: number) => {
+    const container = listScrollRef.current;
+    const targetEl = blueprintCardRefs.current[pageNum] ?? null;
+    if (!container || !targetEl) return;
+
+    const cRect = container.getBoundingClientRect();
+    const tRect = targetEl.getBoundingClientRect();
+    const topPadding = 8;
+    const targetTopInScroll = container.scrollTop + (tRect.top - cRect.top) - topPadding;
+    const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+    const nextScrollTop = Math.max(0, Math.min(maxScrollTop, targetTopInScroll));
+
+    container.scrollTo({
+      top: nextScrollTop,
+      behavior: 'smooth',
+    });
+  };
+
+  const handleDisciplineJump = (firstPage: number) => {
+    if (pendingTopAlignClearTimerRef.current !== null) {
+      window.clearTimeout(pendingTopAlignClearTimerRef.current);
+      pendingTopAlignClearTimerRef.current = null;
+    }
+    pendingTopAlignPageRef.current = firstPage;
+    pendingTopAlignClearTimerRef.current = window.setTimeout(() => {
+      pendingTopAlignClearTimerRef.current = null;
+      if (pendingTopAlignPageRef.current === firstPage) {
+        pendingTopAlignPageRef.current = null;
+      }
+    }, 600);
+
+    if (showMatchesOnly && !blueprintCardRefs.current[firstPage]) {
+      setShowMatchesOnly(false);
+      window.requestAnimationFrame(() => {
+        scrollBlueprintCardNearTop(firstPage);
+      });
+    } else {
+      scrollBlueprintCardNearTop(firstPage);
+    }
+
+    onJumpToPage(firstPage);
+  };
+
+  const hubIndexProgress = isBlueprintMode
+    ? getPageDataHubProgress(cacheTabId, pdfDocRevision)
+    : null;
+  const showSheetIndexingBadge = Boolean(
+    isBlueprintMode &&
+      hubIndexProgress &&
+      hubIndexProgress.isIndexing &&
+      hubIndexProgress.totalPages > 0 &&
+      (blueprintSheetMetaMap?.size ?? 0) < hubIndexProgress.totalPages
+  );
+
+  const getL2PreviewUrlSync = (pageNum: number): string | null => {
+    const l2Key = `${cacheTabId}:${pdfDocRevision}:${pageNum}`;
+    const existing = l2UrlMapRef.current.get(l2Key);
+    if (existing) return existing;
+    const blob = pageRenderCache.getCachedPreviewBlobSync(cacheTabId, pdfDocRevision, pageNum);
+    if (!blob || blob.size === 0) return null;
+    const url = URL.createObjectURL(blob);
+    l2UrlMapRef.current.set(l2Key, url);
+    return url;
+  };
 
   return (
     <OverlayPortal id="pages-floating-panel" open={open}>
@@ -498,8 +1664,14 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
           data-pages-floating-panel="true"
           data-overlay-floating="true"
           onPointerDownCapture={bringToFront}
-          style={{ top: position.y, left: position.x, zIndex }}
-          className="fixed w-[312px] max-w-[calc(100vw-16px)] select-none pointer-events-auto"
+          style={{
+            top: position.y,
+            left: activeLeft,
+            width: effectiveWidth,
+            ...(isCollapsed ? {} : { height: effectiveHeight }),
+            zIndex,
+          }}
+          className="fixed flex flex-col max-w-[calc(100vw-16px)] select-none pointer-events-auto"
         >
           {/* Top Bar: Left = grab handle + "Pages"; Right (right to left) = Close (X), Dock (when undocked), Pin, Eye */}
           <div
@@ -508,7 +1680,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
             onPointerUp={handleHeaderPointerUp}
             onPointerCancel={handleHeaderPointerUp}
             title="Drag to move Pages panel"
-            className={`flex items-center justify-between px-2.5 py-1.5 bg-slate-100 border border-slate-300 shadow-md cursor-grab active:cursor-grabbing ${
+            className={`shrink-0 flex items-center justify-between px-2.5 py-1.5 bg-slate-100 border border-slate-300 shadow-md cursor-grab active:cursor-grabbing ${
               isCollapsed ? 'rounded-lg' : 'rounded-t-lg'
             }`}
           >
@@ -517,9 +1689,32 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
               <span className="text-xs font-semibold text-slate-800 tracking-tight truncate">
                 Pages
               </span>
+              {isBlueprintMode && totalBlueprintPages > 0 && (
+                <span className="text-[10px] font-medium text-sky-700 bg-sky-100/90 border border-sky-200 px-1.5 py-0.5 rounded tabular-nums shrink-0">
+                  {totalBlueprintPages} {totalBlueprintPages === 1 ? 'sheet' : 'sheets'}
+                </span>
+              )}
+              {showSheetIndexingBadge && hubIndexProgress && (
+                <span className="text-[10px] font-medium text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded tabular-nums shrink-0 truncate">
+                  Indexing sheets {Math.min(hubIndexProgress.indexedCount, hubIndexProgress.totalPages)}/
+                  {hubIndexProgress.totalPages}...
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
+              {onOpenExportIndividualPdfs && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={onOpenExportIndividualPdfs}
+                  title="Export each page as a separate PDF..."
+                  aria-label="Export each page as a separate PDF"
+                  className="p-1 rounded border bg-white text-slate-600 border-slate-300 hover:text-blue-700 hover:border-blue-300 hover:bg-blue-50 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                >
+                  <FolderOutput className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onToggleCollapse}
@@ -580,17 +1775,357 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
 
           {/* Panel Body (hidden when collapsed via Eye button) */}
           {!isCollapsed && (
-            <div className="bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl overflow-hidden">
+            <div className="flex-1 min-h-0 flex flex-col bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl overflow-hidden">
+              {/* Pinned Blueprint Discipline Quick-Jump Strip (Blueprint Mode only, once sheet numbers exist) */}
+              {isBlueprintMode && disciplineButtons.length > 0 && (
+                <div
+                  data-blueprint-discipline-bar="true"
+                  className="shrink-0 flex items-start justify-between gap-1.5 px-2 py-1.5 bg-slate-50/95 border-b border-slate-200"
+                >
+                  <div className="flex flex-wrap items-center gap-1 min-w-0 flex-1">
+                    {disciplineButtons.map((btn) => {
+                      const tooltip = !btn.present
+                        ? `${btn.tradeName} — Not in this set`
+                        : btn.isActive
+                        ? `${btn.tradeName} — First sheet: ${btn.firstSheetNumber} (Page ${btn.firstPage})`
+                        : `${btn.tradeName} — Jump to ${btn.firstSheetNumber} (Page ${btn.firstPage})`;
+                      const stateClass = !btn.present
+                        ? 'bg-transparent text-slate-300 border-dashed border-slate-200 cursor-not-allowed'
+                        : btn.isActive
+                        ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
+                        : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100 hover:border-blue-300';
+
+                      return (
+                        <button
+                          key={btn.prefix}
+                          type="button"
+                          disabled={!btn.present}
+                          onClick={() => {
+                            if (btn.present && btn.firstPage !== null) {
+                              handleDisciplineJump(btn.firstPage);
+                            }
+                          }}
+                          title={tooltip}
+                          aria-label={tooltip}
+                          aria-pressed={btn.isActive}
+                          className={`min-w-[23px] h-[22px] px-1.5 inline-flex items-center justify-center text-[11px] font-semibold leading-none rounded border transition-colors ${stateClass}`}
+                        >
+                          {btn.prefix}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleDisciplineSortMode}
+                    aria-pressed={disciplineSortMode === 'pdf'}
+                    title={
+                      disciplineSortMode === 'standard'
+                        ? 'Order: Standard trades (T C D A S M E P K) — Click to sort by PDF page order'
+                        : 'Order: PDF page order — Click for standard trade order'
+                    }
+                    aria-label={
+                      disciplineSortMode === 'standard'
+                        ? 'Sort discipline buttons by PDF page order'
+                        : 'Sort discipline buttons by standard trade order'
+                    }
+                    className={`shrink-0 w-[22px] h-[22px] inline-flex items-center justify-center rounded border transition-colors ${
+                      disciplineSortMode === 'pdf'
+                        ? 'bg-blue-100 text-blue-700 border-blue-300 hover:bg-blue-200/80'
+                        : 'bg-white text-slate-500 border-slate-200 hover:text-slate-700 hover:bg-slate-100 hover:border-slate-300'
+                    }`}
+                  >
+                    <ArrowUpDown className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+
+              {/* Quick "Matches only" filter pill when search has matches */}
+              {matchCountByPage.size > 0 && (
+                <div className="shrink-0 flex items-center justify-between gap-2 px-2 py-1.5 bg-amber-50/50 border-b border-amber-200/80">
+                  <button
+                    type="button"
+                    onClick={() => setShowMatchesOnly((prev) => !prev)}
+                    aria-pressed={showMatchesOnly}
+                    title={
+                      showMatchesOnly
+                        ? 'Showing matching pages only — click to show all pages'
+                        : 'Filter list to show only pages with search matches'
+                    }
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] transition-colors ${
+                      showMatchesOnly
+                        ? 'bg-amber-500 text-white border-amber-600 font-semibold shadow-xs'
+                        : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100 font-medium'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                        showMatchesOnly ? 'bg-white' : 'bg-amber-500'
+                      }`}
+                    />
+                    <span>Matches only ({matchCountByPage.size})</span>
+                  </button>
+                  {showMatchesOnly && (
+                    <button
+                      type="button"
+                      onClick={() => setShowMatchesOnly(false)}
+                      className="text-[10px] font-medium text-amber-800/80 hover:text-amber-950 hover:underline underline-offset-2"
+                    >
+                      Show all
+                    </button>
+                  )}
+                </div>
+              )}
+
               <div
                 ref={listScrollRef}
-                className="max-h-[min(440px,calc(100vh-140px))] overflow-y-auto p-2 space-y-1.5"
+                className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1.5"
               >
-                {cardMetaList.length === 0 ? (
+                {isBlueprintMode ? (
+                  displayedBlueprintPageNumbers.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-slate-400">
+                      {showMatchesOnly ? 'No matching sheets.' : 'No document pages loaded.'}
+                    </div>
+                  ) : (
+                    displayedBlueprintPageNumbers.map((pageNum) => {
+                      const dim = pageDimensions[pageNum] || pageDimensions[1];
+                      const hasDim = Boolean(dim && dim.width > 0 && dim.height > 0);
+                      const pageW = Math.max(1, dim?.width || 2592);
+                      const pageH = Math.max(1, dim?.height || 1728);
+                      const cropWFrac = hasDim
+                        ? getBlueprintSidebarCropFraction(cacheTabId, pdfDocRevision, pageW, pageH)
+                        : Math.min(0.22, Math.max(0.06, 288 / pageW));
+                      const cropWPt = Math.min(pageW, Math.max(1, pageW * cropWFrac));
+                      const cropHPt = Math.min(pageH, Math.max(1, cropWPt * 0.75));
+                      const cropHFrac = Math.min(1, cropHPt / pageH);
+                      const cropBucket = Math.round(cropWFrac * 1000);
+                      const bpCacheKey = `${activeDocTabId || 'doc'}:${pdfDocRevision}:bp-tb:${pageNum}:${pageTransformRevision}:c${cropBucket}`;
+                      const thumb = thumbnailCache.get(bpCacheKey);
+                      const l2Key = `${cacheTabId}:${pdfDocRevision}:${pageNum}`;
+                      const l2Url =
+                        l2UrlMapRef.current.get(l2Key) ??
+                        (thumb ? null : getL2PreviewUrlSync(pageNum));
+                      const isActivePage = pageNum === currentPage;
+                      const hitCount = matchCountByPage.get(pageNum) || 0;
+                      const sheetMeta = blueprintSheetMetaMap?.get(pageNum);
+                      const sheetNumber = sheetMeta?.sheetNumber ?? null;
+                      const description = sheetMeta?.description ?? null;
+                      const baseTooltip = sheetNumber
+                        ? description
+                          ? `${sheetNumber} — ${description} (Page ${pageNum})`
+                          : `${sheetNumber} (Page ${pageNum})`
+                        : description
+                        ? `Page ${pageNum} — ${description}`
+                        : `Click to jump to Page ${pageNum}`;
+                      const rowTooltip = `${baseTooltip} · Right-click for page actions`;
+
+                      const rowStateClass =
+                        hitCount > 0 && isActivePage
+                          ? 'border-amber-400 ring-2 ring-orange-500 bg-amber-100/90'
+                          : hitCount > 0
+                          ? 'border-amber-400 bg-amber-50/95 hover:bg-amber-100/80'
+                          : isActivePage
+                          ? 'border-blue-500 ring-1 ring-blue-500/75 bg-sky-50/90'
+                          : 'border-slate-200 bg-slate-50/60 hover:border-blue-300 hover:bg-sky-50/40';
+
+                      const isQueuedInActive = pageQueueModeActive && activeQueuePageSet.has(pageNum);
+                      const otherQueueCount = pageQueueModeActive
+                        ? otherQueueCountByPage.get(pageNum) || 0
+                        : 0;
+
+                      const lastPrintedEntry = lastPrintedByPage.get(pageNum);
+
+                      return (
+                        <div
+                          key={pageNum}
+                          ref={(el) => {
+                            blueprintCardRefs.current[pageNum] = el;
+                          }}
+                          data-bp-page-num={pageNum}
+                          data-pages-blueprint-card={pageNum}
+                          onClick={() => onJumpToPage(pageNum)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const menuW = 228;
+                            const extraQueueH =
+                              effectiveQueues.length > 1
+                                ? Math.min(180, 56 + (effectiveQueues.length - 1) * 28)
+                                : 42;
+                            const menuH = 224 + extraQueueH;
+                            const clampedX = Math.max(
+                              8,
+                              Math.min(e.clientX, window.innerWidth - menuW - 8)
+                            );
+                            const clampedY = Math.max(
+                              8,
+                              Math.min(e.clientY, window.innerHeight - menuH - 8)
+                            );
+                            setContextMenu({ pageNum, x: clampedX, y: clampedY });
+                          }}
+                          title={rowTooltip}
+                          className={`group flex items-center gap-2.5 p-1.5 rounded-lg border cursor-pointer transition-colors ${rowStateClass}`}
+                        >
+                          {/* Left: Compact 4:3 thumbnail (100x75) with 0ms L2 WebP bottom-right 4" x 3" crop */}
+                          <div className="w-[100px] h-[75px] shrink-0 overflow-hidden relative bg-white rounded border border-slate-200">
+                            {l2Url && (
+                              <img
+                                src={l2Url}
+                                alt={`Page ${pageNum} title block preview`}
+                                draggable={false}
+                                loading="lazy"
+                                decoding="async"
+                                style={{
+                                  position: 'absolute',
+                                  right: 0,
+                                  bottom: 0,
+                                  width: `${100 / cropWFrac}%`,
+                                  height: `${100 / cropHFrac}%`,
+                                  maxWidth: 'none',
+                                  maxHeight: 'none',
+                                }}
+                                className="pointer-events-none select-none"
+                              />
+                            )}
+                            {thumb ? (
+                              <img
+                                src={thumb.dataUrl}
+                                alt={`Page ${pageNum} title block`}
+                                draggable={false}
+                                className="relative z-10 w-full h-full object-contain block pointer-events-none select-none bg-white"
+                              />
+                            ) : !l2Url ? (
+                              <div className="w-full h-full bg-slate-100/80" />
+                            ) : null}
+                          </div>
+
+                          {/* Right: Sheet Number + Page badge, Queue checkbox, Match count badge, & Description */}
+                          <div className="min-w-0 flex-1 flex flex-col justify-start self-stretch py-0.5">
+                            <div className="flex items-start justify-between gap-1.5 min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                {sheetNumber ? (
+                                  <>
+                                    <span
+                                      className={`text-xs font-bold tracking-tight truncate ${
+                                        hitCount > 0
+                                          ? 'text-amber-950'
+                                          : isActivePage
+                                          ? 'text-blue-700'
+                                          : 'text-slate-800'
+                                      }`}
+                                    >
+                                      {sheetNumber}
+                                    </span>
+                                    <span
+                                      className={`text-[10px] font-medium tabular-nums px-1 py-px rounded shrink-0 ${
+                                        hitCount > 0 && isActivePage
+                                          ? 'bg-orange-500 text-white'
+                                          : hitCount > 0
+                                          ? 'bg-amber-200/90 text-amber-900'
+                                          : isActivePage
+                                          ? 'bg-blue-600 text-white'
+                                          : 'bg-slate-200/80 text-slate-600'
+                                      }`}
+                                    >
+                                      p.{pageNum}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span
+                                    className={`text-xs font-semibold tabular-nums truncate ${
+                                      hitCount > 0
+                                        ? 'text-amber-950'
+                                        : isActivePage
+                                        ? 'text-blue-700'
+                                        : 'text-slate-800'
+                                    }`}
+                                  >
+                                    Page {pageNum}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                {lastPrintedEntry && (
+                                  <span
+                                    title={formatPrintedBadgeTooltip(lastPrintedEntry)}
+                                    aria-label={formatPrintedBadgeTooltip(lastPrintedEntry)}
+                                    className="inline-flex items-center justify-center text-slate-400 hover:text-slate-600 shrink-0"
+                                  >
+                                    <Printer className="w-3 h-3" />
+                                  </span>
+                                )}
+                                {hitCount > 0 && (
+                                  <span
+                                    title={`${hitCount} ${hitCount === 1 ? 'match' : 'matches'} on Page ${pageNum}`}
+                                    className="bg-amber-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums leading-none shrink-0"
+                                  >
+                                    {hitCount}
+                                  </span>
+                                )}
+                                {pageQueueModeActive && (
+                                  <button
+                                    type="button"
+                                    disabled={!activePageQueue}
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onToggleQueuePage?.(pageNum, e.shiftKey);
+                                    }}
+                                    title={
+                                      !activePageQueue
+                                        ? 'Create a Page Queue first'
+                                        : isQueuedInActive
+                                        ? `In "${activePageQueue.name}" — Click to remove (Shift+Click for range)`
+                                        : `Add to "${activePageQueue.name}" (Shift+Click for range)${
+                                            otherQueueCount > 0
+                                              ? ` · Also in ${otherQueueCount} other queue${
+                                                  otherQueueCount === 1 ? '' : 's'
+                                                }`
+                                              : ''
+                                          }`
+                                    }
+                                    aria-label={
+                                      isQueuedInActive
+                                        ? `Remove Page ${pageNum} from queue`
+                                        : `Add Page ${pageNum} to queue`
+                                    }
+                                    aria-pressed={isQueuedInActive}
+                                    className={`w-5 h-5 rounded border flex items-center justify-center transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+                                      isQueuedInActive
+                                        ? 'bg-emerald-500 border-emerald-600 text-white hover:bg-emerald-600 shadow-2xs'
+                                        : 'bg-rose-50/90 border-rose-300 text-rose-500 hover:bg-rose-100 hover:border-rose-400'
+                                    }`}
+                                  >
+                                    {isQueuedInActive ? (
+                                      <Check className="w-3.5 h-3.5 stroke-[2.75]" />
+                                    ) : otherQueueCount > 0 ? (
+                                      <span className="w-1.5 h-1.5 rounded-full bg-slate-500" />
+                                    ) : null}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {description && (
+                              <p
+                                title={description}
+                                className="mt-1 line-clamp-3 text-[11px] text-slate-600 leading-snug break-words"
+                              >
+                                {description}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )
+                ) : displayedCardMetaList.length === 0 ? (
                   <div className="py-6 text-center text-xs text-slate-400">
-                    No document pages loaded.
+                    {showMatchesOnly ? 'No matching page groups.' : 'No document pages loaded.'}
                   </div>
                 ) : (
-                  cardMetaList.map(({ group, firstPage, dim, baseFallbackKey, cacheKey }, idx) => {
+                  displayedCardMetaList.map(({ group, firstPage, dim, baseFallbackKey, cacheKey }, idx) => {
                     const exactThumb = cacheKey ? thumbnailCache.get(cacheKey) : undefined;
                     if (exactThumb) {
                       lastThumbByBaseKeyRef.current[baseFallbackKey] = exactThumb;
@@ -598,7 +2133,12 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                     const thumb = exactThumb ?? lastThumbByBaseKeyRef.current[baseFallbackKey];
                     const hasPages = group.pageNumbers.length > 0 && firstPage !== null;
                     const containsCurrentPage = group.pageNumbers.includes(currentPage);
+                    const groupHitCount = group.pageNumbers.reduce(
+                      (sum, p) => sum + (matchCountByPage.get(p) || 0),
+                      0
+                    );
                     const isDragged = dragState?.groupId === group.id;
+                    const allowDrag = !showMatchesOnly && groups.length > 1 && !isBusy;
 
                     const rangeText = !hasPages
                       ? 'No pages left'
@@ -609,15 +2149,50 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                     const countText =
                       group.pageCount === 1 ? '1 page' : `${group.pageCount} pages`;
 
-                    const showIndicatorBefore = activeDropGap === idx;
+                    const showIndicatorBefore = !showMatchesOnly && activeDropGap === idx;
                     const showIndicatorAfter =
-                      idx === cardMetaList.length - 1 && activeDropGap === cardMetaList.length;
+                      !showMatchesOnly &&
+                      idx === displayedCardMetaList.length - 1 &&
+                      activeDropGap === displayedCardMetaList.length;
 
                     const aspectRatioStr = thumb
                       ? `${thumb.width} / ${Math.max(1, thumb.height * 0.25)}`
                       : dim
                       ? `${dim.width} / ${Math.max(1, dim.height * 0.25)}`
                       : '34 / 11';
+
+                    const groupStateClass = isDragged
+                      ? 'border-blue-400 bg-blue-50/40 opacity-45 ring-1 ring-blue-300'
+                      : groupHitCount > 0 && containsCurrentPage
+                      ? 'border-amber-400 ring-2 ring-orange-500 bg-amber-100/90'
+                      : groupHitCount > 0
+                      ? 'border-amber-400 bg-amber-50/95 hover:bg-amber-100/80'
+                      : containsCurrentPage
+                      ? 'border-blue-400 bg-blue-50/50 hover:bg-blue-50/80'
+                      : 'border-slate-200 bg-slate-50/60 hover:border-slate-300 hover:bg-slate-50';
+
+                    const groupQueuedCount = pageQueueModeActive
+                      ? group.pageNumbers.reduce(
+                          (acc, p) => acc + (activeQueuePageSet.has(p) ? 1 : 0),
+                          0
+                        )
+                      : 0;
+                    const groupAllQueued =
+                      hasPages && groupQueuedCount === group.pageNumbers.length;
+                    const groupPartiallyQueued =
+                      hasPages && groupQueuedCount > 0 && groupQueuedCount < group.pageNumbers.length;
+
+                    let groupLastPrintedEntry: PrintHistoryEntry | undefined;
+                    for (const p of group.pageNumbers) {
+                      const candidate = lastPrintedByPage.get(p);
+                      if (
+                        candidate &&
+                        (!groupLastPrintedEntry ||
+                          candidate.printedAt > groupLastPrintedEntry.printedAt)
+                      ) {
+                        groupLastPrintedEntry = candidate;
+                      }
+                    }
 
                     return (
                       <React.Fragment key={group.id}>
@@ -637,9 +2212,38 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                             cardRefs.current[group.id] = el;
                           }}
                           data-pages-group-card={group.id}
+                          onContextMenu={(e) => {
+                            if (!hasPages || firstPage === null) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const menuW = 228;
+                            const extraQueueH =
+                              effectiveQueues.length > 1
+                                ? Math.min(180, 56 + (effectiveQueues.length - 1) * 28)
+                                : 42;
+                            const menuH = 224 + extraQueueH;
+                            const clampedX = Math.max(
+                              8,
+                              Math.min(e.clientX, window.innerWidth - menuW - 8)
+                            );
+                            const clampedY = Math.max(
+                              8,
+                              Math.min(e.clientY, window.innerHeight - menuH - 8)
+                            );
+                            setContextMenu({ pageNum: firstPage, x: clampedX, y: clampedY });
+                          }}
                           onPointerDown={(e) => {
                             if (e.button !== 0) return;
+                            if ((e.target as HTMLElement).closest('[data-queue-toggle-btn="true"]')) {
+                              return;
+                            }
                             e.preventDefault();
+                            if (!allowDrag) {
+                              if (firstPage !== null && firstPage >= 1) {
+                                onJumpToPageRef.current(firstPage);
+                              }
+                              return;
+                            }
                             pendingPressRef.current = {
                               pointerId: e.pointerId,
                               fromIdx: idx,
@@ -653,38 +2257,93 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                           }}
                           title={
                             hasPages
-                              ? groups.length > 1
-                                ? `Click to jump to Page ${firstPage} · Drag to reorder group`
-                                : `Click to jump to Page ${firstPage}`
+                              ? allowDrag
+                                ? `Click to jump to Page ${firstPage} · Drag to reorder group · Right-click for page actions`
+                                : `Click to jump to Page ${firstPage} · Right-click for page actions`
                               : 'No pages left in this group'
                           }
                           className={`group rounded-md border p-2 transition-colors ${
-                            groups.length > 1 && !isBusy
+                            allowDrag
                               ? 'cursor-pointer active:cursor-grabbing'
                               : hasPages
                               ? 'cursor-pointer'
                               : 'cursor-default opacity-65'
-                          } ${
-                            isDragged
-                              ? 'border-blue-400 bg-blue-50/40 opacity-45 ring-1 ring-blue-300'
-                              : containsCurrentPage
-                              ? 'border-blue-400 bg-blue-50/50 hover:bg-blue-50/80'
-                              : 'border-slate-200 bg-slate-50/60 hover:border-slate-300 hover:bg-slate-50'
-                          }`}
+                          } ${groupStateClass}`}
                         >
                           {/* Header metadata row */}
                           <div className="flex items-start justify-between gap-2 mb-1.5">
                             <div className="flex items-center gap-1.5 min-w-0">
-                              {groups.length > 1 && (
+                              {allowDrag && (
                                 <GripVertical className="w-3.5 h-3.5 text-slate-400 group-hover:text-slate-600 shrink-0" />
                               )}
                               <span className="text-xs font-semibold text-slate-800 truncate">
                                 {group.fileName}
                               </span>
                             </div>
-                            <div className="text-[10px] text-slate-500 text-right tabular-nums whitespace-nowrap shrink-0 leading-tight">
-                              <div className="font-medium text-slate-700">{rangeText}</div>
-                              <div className="text-slate-400">{countText}</div>
+                            <div className="flex items-start gap-1.5 shrink-0">
+                              {groupLastPrintedEntry && (
+                                <span
+                                  title={formatPrintedBadgeTooltip(groupLastPrintedEntry)}
+                                  aria-label={formatPrintedBadgeTooltip(groupLastPrintedEntry)}
+                                  className="inline-flex items-center justify-center mt-0.5 text-slate-400 hover:text-slate-600 shrink-0"
+                                >
+                                  <Printer className="w-3 h-3" />
+                                </span>
+                              )}
+                              <div className="text-[10px] text-slate-500 text-right tabular-nums whitespace-nowrap leading-tight">
+                                <div className="font-medium text-slate-700">{rangeText}</div>
+                                <div className="text-slate-400">{countText}</div>
+                              </div>
+                              {groupHitCount > 0 && (
+                                <span
+                                  title={`${groupHitCount} ${
+                                    groupHitCount === 1 ? 'match' : 'matches'
+                                  } in this group`}
+                                  className="bg-amber-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums leading-none shrink-0"
+                                >
+                                  {groupHitCount}
+                                </span>
+                              )}
+                              {pageQueueModeActive && hasPages && (
+                                <button
+                                  type="button"
+                                  data-queue-toggle-btn="true"
+                                  disabled={!activePageQueue}
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onToggleQueuePagesGroup?.(group.pageNumbers);
+                                  }}
+                                  title={
+                                    !activePageQueue
+                                      ? 'Create a Page Queue first'
+                                      : groupAllQueued
+                                      ? `All ${group.pageNumbers.length} page(s) in "${activePageQueue.name}" — Click to remove group`
+                                      : `Add all ${group.pageNumbers.length} page(s) in this group to "${activePageQueue.name}"`
+                                  }
+                                  aria-label={
+                                    groupAllQueued
+                                      ? `Remove ${group.fileName} pages from queue`
+                                      : `Add ${group.fileName} pages to queue`
+                                  }
+                                  aria-pressed={groupAllQueued}
+                                  className={`h-5 min-w-[20px] px-1 rounded border flex items-center justify-center text-[10px] font-bold tabular-nums transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+                                    groupAllQueued
+                                      ? 'bg-emerald-500 border-emerald-600 text-white hover:bg-emerald-600'
+                                      : groupPartiallyQueued
+                                      ? 'bg-emerald-100 border-emerald-400 text-emerald-800 hover:bg-emerald-200'
+                                      : 'bg-rose-50/90 border-rose-300 text-rose-500 hover:bg-rose-100 hover:border-rose-400'
+                                  }`}
+                                >
+                                  {groupAllQueued ? (
+                                    <Check className="w-3.5 h-3.5 stroke-[2.75]" />
+                                  ) : groupPartiallyQueued ? (
+                                    <span>
+                                      {groupQueuedCount}/{group.pageNumbers.length}
+                                    </span>
+                                  ) : null}
+                                </button>
+                              )}
                             </div>
                           </div>
 
@@ -728,6 +2387,267 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                 )}
               </div>
             </div>
+          )}
+
+          {/* Page Right-Click Context Menu (Portaled above panel so never clipped) */}
+          <OverlayPortal
+            id="pages-panel-context-menu"
+            open={Boolean(open && !isCollapsed && contextMenu)}
+          >
+            {({ zIndex: ctxZIndex }) => {
+              if (!contextMenu) return null;
+              const ctxPage = contextMenu.pageNum;
+              const ctxMeta = isBlueprintMode ? blueprintSheetMetaMap?.get(ctxPage) : undefined;
+              const ctxSheetNumber = ctxMeta?.sheetNumber ?? null;
+              const ctxHeaderLabel = ctxSheetNumber
+                ? `${ctxSheetNumber} (Page ${ctxPage})`
+                : `Page ${ctxPage}`;
+              const totalPagesCount = Math.max(
+                totalBlueprintPages,
+                numPages || 0,
+                groups.reduce((sum, g) => sum + g.pageNumbers.length, 0)
+              );
+              const canDelete = totalPagesCount > 1 && !isBusy && Boolean(onDeletePage);
+              const handleToggleQueueTarget = (queueId?: string) => {
+                setContextMenu(null);
+                if (onTogglePageInQueue) {
+                  onTogglePageInQueue(ctxPage, queueId);
+                } else {
+                  onToggleQueuePage?.(ctxPage, false);
+                }
+              };
+              const primaryQueue = effectiveActiveQueue ?? effectiveQueues[0] ?? null;
+              const otherQueues = primaryQueue
+                ? effectiveQueues.filter((q) => q.id !== primaryQueue.id)
+                : [];
+              const inPrimaryQueue = Boolean(primaryQueue?.pages.includes(ctxPage));
+
+              return (
+                <div
+                  data-pages-floating-panel="true"
+                  data-pages-context-menu="true"
+                  style={{
+                    left: contextMenu.x,
+                    top: contextMenu.y,
+                    zIndex: Math.max(ctxZIndex, OVERLAY_TIER_Z.BASE + 50),
+                  }}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className="fixed w-[228px] bg-white border border-slate-300 rounded-lg shadow-xl py-1 text-xs text-slate-700 select-none pointer-events-auto"
+                >
+                  <div className="px-3 py-1.5 text-[11px] font-semibold text-slate-500 border-b border-slate-100 truncate">
+                    {ctxHeaderLabel}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isBusy || !onRotatePage}
+                    onClick={() => {
+                      setContextMenu(null);
+                      onRotatePage?.(ctxPage, -90);
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-slate-100 hover:text-slate-950 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <span>Rotate Left (-90°)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy || !onRotatePage}
+                    onClick={() => {
+                      setContextMenu(null);
+                      onRotatePage?.(ctxPage, 90);
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-slate-100 hover:text-slate-950 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                  >
+                    <RotateCw className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <span>Rotate Right (+90°)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy || !onExtractPage}
+                    onClick={() => {
+                      setContextMenu(null);
+                      onExtractPage?.(ctxPage);
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-slate-100 hover:text-slate-950 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                  >
+                    <FileOutput className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <span>Extract Page</span>
+                  </button>
+                  {onOpenExportIndividualPdfs && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => {
+                        setContextMenu(null);
+                        onOpenExportIndividualPdfs();
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-slate-100 hover:text-slate-950 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                    >
+                      <FolderOutput className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      <span>Export Each Page as PDF...</span>
+                    </button>
+                  )}
+
+                  {/* Page Queue Section */}
+                  {(onTogglePageInQueue || onToggleQueuePage) && (
+                    <>
+                      <div className="my-1 border-t border-slate-200" />
+                      {effectiveQueues.length === 0 ? (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleToggleQueueTarget(undefined)}
+                          className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-slate-100 hover:text-slate-950 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                        >
+                          <ListPlus className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                          <span>Add to Page Queue</span>
+                        </button>
+                      ) : effectiveQueues.length === 1 && primaryQueue ? (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleToggleQueueTarget(primaryQueue.id)}
+                          className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-slate-100 hover:text-slate-950 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                        >
+                          {inPrimaryQueue ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          ) : (
+                            <ListPlus className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                          )}
+                          <span className="truncate">
+                            {inPrimaryQueue
+                              ? `Remove from Page Queue ("${primaryQueue.name}")`
+                              : `Add to Page Queue ("${primaryQueue.name}")`}
+                          </span>
+                        </button>
+                      ) : primaryQueue ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleToggleQueueTarget(primaryQueue.id)}
+                            className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-slate-100 hover:text-slate-950 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                          >
+                            {inPrimaryQueue ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            ) : (
+                              <ListPlus className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                            )}
+                            <span className="truncate">
+                              {inPrimaryQueue
+                                ? `Remove from "${primaryQueue.name}"`
+                                : `Add to "${primaryQueue.name}"`}
+                            </span>
+                          </button>
+                          {otherQueues.length > 0 && (
+                            <div className="pt-0.5">
+                              <div className="px-3 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                Other Queues
+                              </div>
+                              <div className="max-h-36 overflow-y-auto">
+                                {otherQueues.map((q) => {
+                                  const isInQ = q.pages.includes(ctxPage);
+                                  return (
+                                    <button
+                                      key={q.id}
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => handleToggleQueueTarget(q.id)}
+                                      className="w-full px-3 py-1 flex items-center justify-between gap-2 text-left hover:bg-slate-100 hover:text-slate-950 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                                    >
+                                      <span className="truncate">{q.name}</span>
+                                      <span className="w-3.5 h-3.5 inline-flex items-center justify-center shrink-0">
+                                        {isInQ ? (
+                                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                        ) : null}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      ) : null}
+                    </>
+                  )}
+
+                  <div className="my-1 border-t border-slate-200" />
+                  <button
+                    type="button"
+                    disabled={!canDelete}
+                    onClick={() => {
+                      setContextMenu(null);
+                      onDeletePage?.(ctxPage);
+                    }}
+                    className={`w-full px-3 py-1.5 flex items-center gap-2 text-left transition-colors ${
+                      canDelete
+                        ? 'text-slate-700 hover:bg-red-50 hover:text-red-600'
+                        : 'text-slate-400 opacity-50 cursor-not-allowed'
+                    }`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Delete Page</span>
+                  </button>
+                </div>
+              );
+            }}
+          </OverlayPortal>
+
+          {/* Subtle invisible hit-zone resize handles */}
+          <div
+            aria-hidden="true"
+            onPointerDown={startResize('e')}
+            title="Drag to resize width"
+            className={`absolute top-1.5 ${
+              isCollapsed ? 'bottom-1.5' : 'bottom-3'
+            } -right-1 w-2 cursor-ew-resize z-20`}
+          />
+          {isDetached && (
+            <div
+              aria-hidden="true"
+              onPointerDown={startResize('w')}
+              title="Drag to resize width"
+              className={`absolute top-1.5 ${
+                isCollapsed ? 'bottom-1.5' : 'bottom-3'
+              } -left-1 w-2 cursor-ew-resize z-20`}
+            />
+          )}
+          {!isCollapsed && (
+            <>
+              <div
+                aria-hidden="true"
+                onPointerDown={startResize('s')}
+                title="Drag to resize height"
+                className="absolute left-3 right-3 -bottom-1 h-2 cursor-ns-resize z-20"
+              />
+              {isDetached && (
+                <div
+                  aria-hidden="true"
+                  onPointerDown={startResize('sw')}
+                  title="Drag to resize"
+                  className="absolute -left-1 -bottom-1 w-3.5 h-3.5 cursor-nesw-resize z-30"
+                />
+              )}
+              <div
+                aria-hidden="true"
+                onPointerDown={startResize('se')}
+                onDoubleClick={handleResetPanelSize}
+                title="Drag to resize · Double-click to reset size"
+                className="group/resize absolute right-0 bottom-0 w-4 h-4 cursor-nwse-resize z-30 flex items-end justify-end p-0.5 rounded-br-lg"
+              >
+                <svg
+                  viewBox="0 0 10 10"
+                  className="w-2.5 h-2.5 text-slate-400/80 group-hover/resize:text-blue-500 transition-colors pointer-events-none"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                >
+                  <path d="M9 4.5L4.5 9M9 7.5L7.5 9" />
+                </svg>
+              </div>
+            </>
           )}
 
           {/* Floating drag ghost indicator while dragging a group card */}

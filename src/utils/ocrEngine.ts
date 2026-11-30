@@ -13,6 +13,11 @@ import type {
 import type { WorkerOcrDiagnostics } from '../workers/ocrGeometry.worker';
 import { inspectOcrAssetCache } from './ocrModelConfig';
 import { estimateSkewFromLines, getOcrTierConfig } from './scanDeskew';
+import {
+  getCachedPageHasImages,
+  getPageUniversalData,
+  getSharedOperatorList,
+} from './pageDataHub';
 
 // Orientation-independent 9" x 14.5" size threshold in PDF points (72 pt/in)
 export const AUTO_LINE_DETECT_MAX_SHORT_PT = 9 * 72; // 648 pt
@@ -24,11 +29,66 @@ export function isAutoLineDetectEligibleSize(widthPt: number, heightPt: number):
   return shortSide <= AUTO_LINE_DETECT_MAX_SHORT_PT + 1 && longSide <= AUTO_LINE_DETECT_MAX_LONG_PT + 1;
 }
 
-export async function computePageTriage(page: PDFPageProxy): Promise<PageTriageInfo> {
+export interface PageTriageContext {
+  tabId?: string;
+  revision?: number;
+}
+
+export async function computePageTriage(
+  page: PDFPageProxy,
+  context?: PageTriageContext
+): Promise<PageTriageInfo> {
+  const tabId = context?.tabId;
+  const revision = context?.revision;
+  const hasHubKey = typeof tabId === 'string' && tabId.length > 0 && typeof revision === 'number';
+
+  if (hasHubKey) {
+    const hubData = getPageUniversalData(tabId, revision, page.pageNumber);
+    if (hubData) {
+      // Fast path: native text page already indexed — skip both getTextContent() and getOperatorList()!
+      if (hubData.hasNativeText) {
+        return {
+          pageNumber: page.pageNumber,
+          widthPt: hubData.width,
+          heightPt: hubData.height,
+          hasNativeText: true,
+          nativeTextCharCount: hubData.nativeCharCount,
+          hasImages: getCachedPageHasImages(tabId, revision, page.pageNumber) ?? false,
+          autoLineDetectEligible: isAutoLineDetectEligibleSize(hubData.width, hubData.height),
+        };
+      }
+
+      // Non-native-text page: reuse hub dimensions/charCount and check cached/shared operator list for images
+      let hasImages = getCachedPageHasImages(tabId, revision, page.pageNumber);
+      if (hasImages === undefined) {
+        await getSharedOperatorList(tabId, revision, page.pageNumber, page);
+        hasImages = getCachedPageHasImages(tabId, revision, page.pageNumber) ?? false;
+      }
+
+      return {
+        pageNumber: page.pageNumber,
+        widthPt: hubData.width,
+        heightPt: hubData.height,
+        hasNativeText: hubData.nativeCharCount >= 8,
+        nativeTextCharCount: hubData.nativeCharCount,
+        hasImages,
+        autoLineDetectEligible: isAutoLineDetectEligibleSize(hubData.width, hubData.height),
+      };
+    }
+  }
+
   const vp = page.getViewport({ scale: 1 });
+  const cachedHasImages = hasHubKey
+    ? getCachedPageHasImages(tabId, revision, page.pageNumber)
+    : undefined;
+
   const [textContent, opList] = await Promise.all([
     page.getTextContent().catch(() => ({ items: [] as unknown[] })),
-    page.getOperatorList().catch(() => null),
+    cachedHasImages !== undefined
+      ? Promise.resolve(null)
+      : hasHubKey
+      ? getSharedOperatorList(tabId, revision, page.pageNumber, page)
+      : page.getOperatorList().catch(() => null),
   ]);
 
   let charCount = 0;
@@ -39,16 +99,22 @@ export async function computePageTriage(page: PDFPageProxy): Promise<PageTriageI
     }
   }
 
-  const hasImages = Boolean(
-    opList?.fnArray.some(
-      (fn) =>
-        fn === pdfjsLib.OPS.paintImageXObject ||
-        fn === pdfjsLib.OPS.paintImageXObjectRepeat ||
-        fn === pdfjsLib.OPS.paintImageMaskXObject ||
-        fn === pdfjsLib.OPS.paintImageMaskXObjectGroup ||
-        fn === pdfjsLib.OPS.paintImageMaskXObjectRepeat
-    )
-  );
+  const hasImages =
+    cachedHasImages !== undefined
+      ? cachedHasImages
+      : hasHubKey
+      ? getCachedPageHasImages(tabId, revision, page.pageNumber) ?? false
+      : Boolean(
+          opList?.fnArray.some(
+            (fn) =>
+              fn === pdfjsLib.OPS.paintImageXObject ||
+              fn === pdfjsLib.OPS.paintImageXObjectRepeat ||
+              fn === pdfjsLib.OPS.paintInlineImageXObject ||
+              fn === pdfjsLib.OPS.paintImageMaskXObject ||
+              fn === pdfjsLib.OPS.paintImageMaskXObjectGroup ||
+              fn === pdfjsLib.OPS.paintImageMaskXObjectRepeat
+          )
+        );
 
   return {
     pageNumber: page.pageNumber,
@@ -283,14 +349,26 @@ export interface DetectTextSkewResult {
   workerMs?: number;
 }
 
+export interface RecognizeCanvasCropRequest {
+  canvas: HTMLCanvasElement;
+  signal?: AbortSignal;
+}
+
+export interface RecognizeCanvasCropResult {
+  text: string;
+  lines: Array<{ text: string; confidence: number }>;
+  avgConfidence: number;
+}
+
 export interface OcrGeometryEngine {
   readonly runtimeId: 'browser-onnx' | 'tauri-native';
-  triagePage(page: PDFPageProxy): Promise<PageTriageInfo>;
+  triagePage(page: PDFPageProxy, context?: PageTriageContext): Promise<PageTriageInfo>;
   detectLines(req: DetectLinesPageRequest): Promise<VectorLineSnapTarget[]>;
   detectLinesWithSkew?(req: DetectLinesPageRequest): Promise<DetectLinesWithSkewResult>;
   detectTextSkew?(req: DetectLinesPageRequest): Promise<DetectTextSkewResult>;
   detectPageOrientation?(page: PDFPageProxy, signal?: AbortSignal): Promise<PageOrientationEstimate>;
   recognizePage(req: OcrRecognizePageRequest): Promise<OcrResultBlock[]>;
+  recognizeCanvasCrop(req: RecognizeCanvasCropRequest): Promise<RecognizeCanvasCropResult>;
   redecodePageWithTuning?(
     docKey: string,
     pageNumber: number,
@@ -434,8 +512,11 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
     });
   }
 
-  public async triagePage(page: PDFPageProxy): Promise<PageTriageInfo> {
-    return computePageTriage(page);
+  public async triagePage(
+    page: PDFPageProxy,
+    context?: PageTriageContext
+  ): Promise<PageTriageInfo> {
+    return computePageTriage(page, context);
   }
 
   public async detectLinesWithSkew(req: DetectLinesPageRequest): Promise<DetectLinesWithSkewResult> {
@@ -742,6 +823,156 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
       return blocks;
     } finally {
       req.signal?.removeEventListener('abort', abortHandler);
+    }
+  }
+
+  public async recognizeCanvasCrop(
+    req: RecognizeCanvasCropRequest
+  ): Promise<RecognizeCanvasCropResult> {
+    const empty: RecognizeCanvasCropResult = { text: '', lines: [], avgConfidence: 0 };
+    if (req.signal?.aborted) return empty;
+    const srcCanvas = req.canvas;
+    if (!srcCanvas || srcCanvas.width <= 0 || srcCanvas.height <= 0) return empty;
+
+    let paddedCanvas: HTMLCanvasElement | null = null;
+    const jobId = `crop-${++this.reqCounter}-${Date.now()}`;
+    const abortHandler = () => {
+      this.cancelJob(jobId);
+    };
+    req.signal?.addEventListener('abort', abortHandler, { once: true });
+
+    try {
+      // Add a small clean white border so DBNet has receptive-field margin around edge glyphs
+      const padPx = 20;
+      const maxDimPx = 1280;
+      const rawW = srcCanvas.width + padPx * 2;
+      const rawH = srcCanvas.height + padPx * 2;
+      const maxSide = Math.max(rawW, rawH, 1);
+      const downscale = maxSide > maxDimPx ? maxDimPx / maxSide : 1;
+      const dstW = Math.max(16, Math.round(rawW * downscale));
+      const dstH = Math.max(16, Math.round(rawH * downscale));
+      const drawPad = Math.round(padPx * downscale);
+      const drawW = Math.max(1, dstW - drawPad * 2);
+      const drawH = Math.max(1, dstH - drawPad * 2);
+
+      paddedCanvas = document.createElement('canvas');
+      paddedCanvas.width = dstW;
+      paddedCanvas.height = dstH;
+      const ctx = paddedCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+      if (!ctx) return empty;
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, dstW, dstH);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(srcCanvas, drawPad, drawPad, drawW, drawH);
+
+      if (req.signal?.aborted) return empty;
+
+      const imgData = ctx.getImageData(0, 0, dstW, dstH);
+      const copy = new Uint8ClampedArray(imgData.data.length);
+      copy.set(imgData.data);
+
+      // Release temporary canvas immediately before awaiting ONNX worker
+      paddedCanvas.width = 0;
+      paddedCanvas.height = 0;
+      paddedCanvas = null;
+
+      // Omit docKey so worker never caches temporary crop decode buffers
+      const res = await this.postToWorker(
+        {
+          type: 'recognizePage',
+          jobId,
+          pageNumber: 0,
+          width: dstW,
+          height: dstH,
+          pageWidthPt: dstW,
+          pageHeightPt: dstH,
+          speedMode: 'fast',
+          spaceGapMultiplier: 0.75,
+          rgbaBuffer: copy.buffer,
+        },
+        [copy.buffer]
+      );
+
+      if (res.cancelled || req.signal?.aborted) return empty;
+      const blocks = (res.blocks || [])
+        .map((b) => ({
+          text: typeof b.text === 'string' ? b.text.trim().replace(/\s+/g, ' ') : '',
+          x: Number.isFinite(b.x) ? b.x : 0,
+          y: Number.isFinite(b.y) ? b.y : 0,
+          width: Number.isFinite(b.width) ? b.width : 0,
+          height: Number.isFinite(b.height) ? b.height : 0,
+          confidence: Number.isFinite(b.confidence) ? Math.max(0, Math.min(1, b.confidence)) : 0,
+        }))
+        .filter((b) => b.text.length > 0);
+
+      if (blocks.length === 0) return empty;
+
+      // Sort top-to-bottom, then left-to-right and cluster blocks sitting on the same visual line
+      blocks.sort((a, b) => a.y + a.height * 0.5 - (b.y + b.height * 0.5) || a.x - b.x);
+      const rowClusters: Array<{ centerY: number; maxH: number; members: typeof blocks }> = [];
+      for (const b of blocks) {
+        const cy = b.y + b.height * 0.5;
+        let placed = false;
+        for (let i = rowClusters.length - 1; i >= 0; i--) {
+          const cluster = rowClusters[i];
+          const tol = Math.max(cluster.maxH, b.height) * 0.55;
+          if (Math.abs(cy - cluster.centerY) <= tol) {
+            cluster.members.push(b);
+            if (b.height > cluster.maxH) cluster.maxH = b.height;
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) {
+          rowClusters.push({ centerY: cy, maxH: Math.max(0.01, b.height), members: [b] });
+        }
+      }
+
+      const lines: Array<{ text: string; confidence: number }> = [];
+      let totalWeightedConf = 0;
+      let totalWeight = 0;
+
+      for (const cluster of rowClusters) {
+        cluster.members.sort((a, b) => a.x - b.x);
+        const lineText = cluster.members
+          .map((m) => m.text)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!lineText) continue;
+
+        let lineWeighted = 0;
+        let lineWeight = 0;
+        for (const m of cluster.members) {
+          const w = Math.max(1, m.text.length);
+          lineWeighted += m.confidence * w;
+          lineWeight += w;
+        }
+        const lineConf = lineWeight > 0 ? Math.max(0, Math.min(1, lineWeighted / lineWeight)) : 0;
+        lines.push({ text: lineText, confidence: lineConf });
+        totalWeightedConf += lineWeighted;
+        totalWeight += lineWeight;
+      }
+
+      if (lines.length === 0) return empty;
+
+      const avgConfidence =
+        totalWeight > 0 ? Math.max(0, Math.min(1, totalWeightedConf / totalWeight)) : 0;
+      return {
+        text: lines.map((l) => l.text).join('\n'),
+        lines,
+        avgConfidence,
+      };
+    } catch {
+      return empty;
+    } finally {
+      req.signal?.removeEventListener('abort', abortHandler);
+      if (paddedCanvas) {
+        paddedCanvas.width = 0;
+        paddedCanvas.height = 0;
+      }
     }
   }
 
