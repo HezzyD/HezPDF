@@ -1,8 +1,10 @@
 import type { PDFPageProxy } from 'pdfjs-dist';
 import type { BackgroundSnapIndexProgress, PageSnapTargets } from '../types/pdf';
 import { extractPageSnapTargets } from './snapEngine';
+import { getPageUniversalData, getSharedOperatorList } from './pageDataHub';
 
-const MAX_CACHED_PAGES = 160;
+const DEFAULT_MAX_RAM_PAGES_PER_DOC = 12;
+const SNAP_OPFS_DIR_NAME = 'hezpdf-snap-cache';
 
 const EMPTY_SNAP_TARGETS: PageSnapTargets = {
   textLines: [],
@@ -43,12 +45,36 @@ type SnapIndexProgressListener = (
   progressByDoc: Record<string, BackgroundSnapIndexProgress>
 ) => void;
 
-const cache = new Map<string, PageSnapTargets>();
+interface SnapCacheEntry {
+  key: string;
+  docKey: string;
+  revision: number;
+  pageNumber: number;
+  targets: PageSnapTargets;
+  byteSize: number;
+  lastUsedAt: number;
+}
+
+interface SpilledSnapMeta {
+  docKey: string;
+  revision: number;
+  pageNumber: number;
+  fileName: string;
+}
+
+const cache = new Map<string, SnapCacheEntry>();
+const spilledKeys = new Map<string, SpilledSnapMeta>();
 const inFlightByKey = new Map<string, QueuedSnapTask>();
 const highQueue: QueuedSnapTask[] = [];
 const lowQueue: QueuedSnapTask[] = [];
 const docTrackers = new Map<string, DocProgressTracker>();
 const progressListeners = new Set<SnapIndexProgressListener>();
+
+let maxRamPagesPerDoc = DEFAULT_MAX_RAM_PAGES_PER_DOC;
+let ramBytesTotal = 0;
+let snapInvalidationEpoch = 0;
+let snapOpfsDirPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
+let snapOpfsAvailable = true;
 
 let activeTask: QueuedSnapTask | null = null;
 let lowIdleHandle: number | null = null;
@@ -57,6 +83,121 @@ let highDrainScheduled = false;
 
 function buildCacheKey(docKey: string, revision: number, pageNumber: number): string {
   return `${docKey}:${revision}:${pageNumber}`;
+}
+
+function makeSnapOpfsFileName(docKey: string, revision: number, pageNumber: number): string {
+  const safeDoc = docKey.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `${safeDoc}__r${revision}__p${pageNumber}.json`;
+}
+
+function estimateSnapTargetsBytes(targets: PageSnapTargets): number {
+  return (
+    256 +
+    targets.vectorLines.length * 120 +
+    targets.textLines.length * 140 +
+    targets.textChunks.length * 160
+  );
+}
+
+async function getSnapOpfsDir(): Promise<FileSystemDirectoryHandle | null> {
+  if (!snapOpfsAvailable) return null;
+  if (snapOpfsDirPromise) return snapOpfsDirPromise;
+  snapOpfsDirPromise = (async () => {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) {
+        snapOpfsAvailable = false;
+        return null;
+      }
+      const root = await navigator.storage.getDirectory();
+      return await root.getDirectoryHandle(SNAP_OPFS_DIR_NAME, { create: true });
+    } catch {
+      snapOpfsAvailable = false;
+      return null;
+    }
+  })();
+  return snapOpfsDirPromise;
+}
+
+async function spillSnapToOpfs(entry: SnapCacheEntry): Promise<void> {
+  const epochAtStart = snapInvalidationEpoch;
+  const dir = await getSnapOpfsDir();
+  if (!dir || snapInvalidationEpoch !== epochAtStart) return;
+  const fileName = makeSnapOpfsFileName(entry.docKey, entry.revision, entry.pageNumber);
+  try {
+    const json = JSON.stringify(entry.targets);
+    const fileHandle = await dir.getFileHandle(fileName, { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(json);
+    await writable.close();
+    if (snapInvalidationEpoch === epochAtStart) {
+      spilledKeys.set(entry.key, {
+        docKey: entry.docKey,
+        revision: entry.revision,
+        pageNumber: entry.pageNumber,
+        fileName,
+      });
+    } else {
+      try {
+        await dir.removeEntry(fileName);
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // OPFS unavailable or quota exceeded — degrade silently to RAM-only eviction
+  }
+}
+
+async function readSnapFromOpfs(key: string): Promise<PageSnapTargets | null> {
+  const meta = spilledKeys.get(key);
+  if (!meta) return null;
+  const dir = await getSnapOpfsDir();
+  if (!dir) {
+    spilledKeys.delete(key);
+    return null;
+  }
+  try {
+    const fileHandle = await dir.getFileHandle(meta.fileName);
+    const file = await fileHandle.getFile();
+    const rawText = await file.text();
+    if (!rawText) {
+      spilledKeys.delete(key);
+      return null;
+    }
+    const parsed = JSON.parse(rawText) as Partial<PageSnapTargets>;
+    if (
+      !parsed ||
+      !Array.isArray(parsed.vectorLines) ||
+      !Array.isArray(parsed.textLines) ||
+      !Array.isArray(parsed.textChunks)
+    ) {
+      spilledKeys.delete(key);
+      return null;
+    }
+    return {
+      vectorLines: parsed.vectorLines,
+      textLines: parsed.textLines,
+      textChunks: parsed.textChunks,
+    };
+  } catch {
+    spilledKeys.delete(key);
+    return null;
+  }
+}
+
+async function deleteSnapOpfsFiles(fileNames: string[]): Promise<void> {
+  if (fileNames.length === 0) return;
+  const dir = await getSnapOpfsDir();
+  if (!dir) return;
+  await Promise.all(
+    fileNames.map(async (name) => {
+      try {
+        await dir.removeEntry(name);
+      } catch {
+        // ignore missing file
+      }
+    })
+  );
 }
 
 function getOrResetDocTracker(docKey: string, revision: number): DocProgressTracker {
@@ -103,16 +244,105 @@ function notifyProgressListeners(): void {
   }
 }
 
-function setCacheEntry(key: string, targets: PageSnapTargets): void {
-  if (cache.has(key)) {
+function enforceDocRamCap(docKey?: string): void {
+  const countsByDoc = new Map<string, SnapCacheEntry[]>();
+  for (const entry of cache.values()) {
+    if (docKey && entry.docKey !== docKey) continue;
+    let list = countsByDoc.get(entry.docKey);
+    if (!list) {
+      list = [];
+      countsByDoc.set(entry.docKey, list);
+    }
+    list.push(entry);
+  }
+
+  for (const list of countsByDoc.values()) {
+    if (list.length <= maxRamPagesPerDoc) continue;
+    list.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    const evictCount = list.length - maxRamPagesPerDoc;
+    for (let i = 0; i < evictCount; i++) {
+      const victim = list[i];
+      if (!cache.delete(victim.key)) continue;
+      ramBytesTotal = Math.max(0, ramBytesTotal - victim.byteSize);
+      void spillSnapToOpfs(victim);
+    }
+  }
+}
+
+function setCacheEntry(
+  key: string,
+  docKey: string,
+  revision: number,
+  pageNumber: number,
+  targets: PageSnapTargets
+): void {
+  const prev = cache.get(key);
+  if (prev) {
+    ramBytesTotal = Math.max(0, ramBytesTotal - prev.byteSize);
     cache.delete(key);
   }
-  cache.set(key, targets);
-  while (cache.size > MAX_CACHED_PAGES) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey === undefined) break;
-    cache.delete(oldestKey);
+  const byteSize = estimateSnapTargetsBytes(targets);
+  cache.set(key, {
+    key,
+    docKey,
+    revision,
+    pageNumber,
+    targets,
+    byteSize,
+    lastUsedAt: performance.now(),
+  });
+  ramBytesTotal += byteSize;
+  enforceDocRamCap(docKey);
+}
+
+export function setSnapTargetRamPageCap(maxPages: number): void {
+  const clamped = Math.max(4, Math.min(48, Math.round(maxPages || DEFAULT_MAX_RAM_PAGES_PER_DOC)));
+  if (clamped === maxRamPagesPerDoc) return;
+  maxRamPagesPerDoc = clamped;
+  enforceDocRamCap();
+}
+
+export function evictSnapTargetsForBudget(activeDocKey: string | null): number {
+  let freedBytes = 0;
+  // First spill all cached snap pages from inactive documents to OPFS
+  for (const [key, entry] of Array.from(cache.entries())) {
+    if (activeDocKey && entry.docKey === activeDocKey) continue;
+    cache.delete(key);
+    ramBytesTotal = Math.max(0, ramBytesTotal - entry.byteSize);
+    freedBytes += entry.byteSize;
+    void spillSnapToOpfs(entry);
   }
+  // If still needed, trim active doc down to at most 4 most-recently-used pages
+  if (activeDocKey) {
+    const activeEntries: SnapCacheEntry[] = [];
+    for (const entry of cache.values()) {
+      if (entry.docKey === activeDocKey) activeEntries.push(entry);
+    }
+    if (activeEntries.length > 4) {
+      activeEntries.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+      const excess = activeEntries.length - 4;
+      for (let i = 0; i < excess; i++) {
+        const victim = activeEntries[i];
+        if (!cache.delete(victim.key)) continue;
+        ramBytesTotal = Math.max(0, ramBytesTotal - victim.byteSize);
+        freedBytes += victim.byteSize;
+        void spillSnapToOpfs(victim);
+      }
+    }
+  }
+  return freedBytes;
+}
+
+export function getSnapCacheMemoryStats(): {
+  bytes: number;
+  cachedPages: number;
+  spilledPages: number;
+} {
+  return {
+    bytes: ramBytesTotal,
+    cachedPages: cache.size,
+    spilledPages: spilledKeys.size,
+  };
 }
 
 function cancelLowIdleSchedule(): void {
@@ -190,9 +420,58 @@ async function drainNextTask(): Promise<void> {
 
   let extracted: PageSnapTargets = EMPTY_SNAP_TARGETS;
   try {
-    const page = await next.getPage();
-    if (!next.cancelled) {
-      extracted = await extractPageSnapTargets(page);
+    // Before touching PDF.js / getSharedOperatorList(), check if this page was spilled to OPFS
+    let hydratedFromOpfs = false;
+    if (!next.cancelled && spilledKeys.has(next.key)) {
+      const spilled = await readSnapFromOpfs(next.key);
+      if (spilled && !next.cancelled) {
+        extracted = spilled;
+        hydratedFromOpfs = true;
+      }
+    }
+
+    if (!hydratedFromOpfs && !next.cancelled) {
+      const page = await next.getPage();
+      if (!next.cancelled) {
+        const hubAwarePage = new Proxy(page, {
+          get(target, prop, receiver) {
+            if (prop === 'getTextContent') {
+              return async () => {
+                const hubData = getPageUniversalData(next.docKey, next.revision, next.pageNumber);
+                if (hubData) {
+                  return {
+                    items: hubData.textItems.map((it) => ({
+                      str: it.str,
+                      dir: 'ltr',
+                      transform: it.transform,
+                      width: it.rawWidth,
+                      height: it.height,
+                      fontName: it.fontName,
+                      hasEOL: it.hasEOL,
+                    })),
+                    styles: hubData.textStyles || {},
+                  };
+                }
+                return target.getTextContent();
+              };
+            }
+            if (prop === 'getOperatorList') {
+              return async () => {
+                const opList = await getSharedOperatorList(
+                  next.docKey,
+                  next.revision,
+                  next.pageNumber,
+                  target
+                );
+                return opList ?? { fnArray: [], argsArray: [] };
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+        extracted = await extractPageSnapTargets(hubAwarePage);
+      }
     }
   } catch {
     extracted = EMPTY_SNAP_TARGETS;
@@ -215,7 +494,7 @@ async function drainNextTask(): Promise<void> {
     }
 
     if (!next.cancelled) {
-      setCacheEntry(next.key, extracted);
+      setCacheEntry(next.key, next.docKey, next.revision, next.pageNumber, extracted);
       next.resolve(extracted);
     } else {
       next.resolve(EMPTY_SNAP_TARGETS);
@@ -233,10 +512,10 @@ export function getCachedSnapTargets(
   const key = buildCacheKey(docKey, revision, pageNumber);
   const hit = cache.get(key);
   if (!hit) return null;
-  // Refresh LRU recency
+  hit.lastUsedAt = performance.now();
   cache.delete(key);
   cache.set(key, hit);
-  return hit;
+  return hit.targets;
 }
 
 export function requestSnapTargets(params: SnapTargetRequestParams): Promise<PageSnapTargets> {
@@ -346,27 +625,50 @@ export function cancelDocSnapTasks(docKey: string): void {
 }
 
 export function invalidateDocSnapTargets(docKey: string): void {
+  snapInvalidationEpoch += 1;
   cancelDocSnapTasks(docKey);
   const prefix = `${docKey}:`;
-  for (const key of Array.from(cache.keys())) {
+  for (const [key, entry] of Array.from(cache.entries())) {
     if (key.startsWith(prefix)) {
       cache.delete(key);
+      ramBytesTotal = Math.max(0, ramBytesTotal - entry.byteSize);
     }
+  }
+  const filesToDelete: string[] = [];
+  for (const [key, meta] of Array.from(spilledKeys.entries())) {
+    if (meta.docKey === docKey) {
+      spilledKeys.delete(key);
+      filesToDelete.push(meta.fileName);
+    }
+  }
+  if (filesToDelete.length > 0) {
+    void deleteSnapOpfsFiles(filesToDelete);
   }
 }
 
 export function invalidatePageSnapTargets(docKey: string, pageNumbers: number[]): void {
   if (pageNumbers.length === 0) return;
+  snapInvalidationEpoch += 1;
   const targetPages = new Set(pageNumbers);
   const prefix = `${docKey}:`;
 
-  for (const key of Array.from(cache.keys())) {
+  for (const [key, entry] of Array.from(cache.entries())) {
     if (!key.startsWith(prefix)) continue;
-    const lastColon = key.lastIndexOf(':');
-    const pageNum = Number(key.slice(lastColon + 1));
-    if (targetPages.has(pageNum)) {
+    if (targetPages.has(entry.pageNumber)) {
       cache.delete(key);
+      ramBytesTotal = Math.max(0, ramBytesTotal - entry.byteSize);
     }
+  }
+
+  const filesToDelete: string[] = [];
+  for (const [key, meta] of Array.from(spilledKeys.entries())) {
+    if (meta.docKey === docKey && targetPages.has(meta.pageNumber)) {
+      spilledKeys.delete(key);
+      filesToDelete.push(meta.fileName);
+    }
+  }
+  if (filesToDelete.length > 0) {
+    void deleteSnapOpfsFiles(filesToDelete);
   }
 
   let changed = false;

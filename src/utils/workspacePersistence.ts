@@ -6,11 +6,18 @@ import {
   OcrPageState,
   OcrResultBlock,
   PageDimension,
+  PageQueue,
   PdfAnnotation,
   PdfDocumentTab,
+  PrintHistoryEntry,
   VectorLineSnapTarget,
   ZoomMode,
 } from '../types/pdf';
+import { sanitizePageQueues } from './pageQueues';
+import {
+  getLatestSerializedBlueprintSheetMeta,
+  type BlueprintSheetMeta,
+} from './blueprintSheetIndex';
 
 const DB_NAME = 'hezpdf_local_workspace_v1';
 const DB_VERSION = 1;
@@ -20,8 +27,9 @@ const STORE_SESSION_META = 'sessionMeta';
 
 interface StoredPdfBlob {
   id: string;
-  originalRawPdfBytes: Uint8Array;
+  originalRawPdfBytes?: Uint8Array;
   pdfBytes: Uint8Array;
+  originalSameAsWorking?: boolean;
 }
 
 export interface StoredTabState {
@@ -33,6 +41,10 @@ export interface StoredTabState {
   detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
   pageDimensions: Record<number, PageDimension>;
   importedPageGroups?: ImportedPageGroup[];
+  pageQueues?: PageQueue[];
+  activePageQueueId?: string | null;
+  printHistory?: PrintHistoryEntry[];
+  blueprintSheetMeta?: BlueprintSheetMeta[];
   currentPage: number;
   scale: number;
   fitMode: FitMode;
@@ -55,6 +67,7 @@ interface StoredSessionMeta {
 export interface PersistedWorkspaceSnapshot {
   tabs: PdfDocumentTab[];
   activeTabId: string | null;
+  blueprintSheetMetaByTab?: Record<string, BlueprintSheetMeta[]>;
 }
 
 function openWorkspaceDb(): Promise<IDBDatabase | null> {
@@ -92,7 +105,34 @@ function cloneUint8(raw: unknown): Uint8Array | null {
   return null;
 }
 
-export function extractTabStateForStorage(tab: PdfDocumentTab): StoredTabState {
+function areUint8ArraysIdentical(a: Uint8Array, b: Uint8Array): boolean {
+  if (a === b) return true;
+  if (a.byteLength !== b.byteLength) return false;
+  const len = a.byteLength;
+  let i = 0;
+  if ((a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0) {
+    const len32 = len >>> 2;
+    const a32 = new Uint32Array(a.buffer, a.byteOffset, len32);
+    const b32 = new Uint32Array(b.buffer, b.byteOffset, len32);
+    for (let j = 0; j < len32; j++) {
+      if (a32[j] !== b32[j]) return false;
+    }
+    i = len32 << 2;
+  }
+  for (; i < len; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function extractTabStateForStorage(
+  tab: PdfDocumentTab,
+  blueprintSheetMetaOverride?: BlueprintSheetMeta[]
+): StoredTabState {
+  const sheetMeta =
+    blueprintSheetMetaOverride !== undefined
+      ? blueprintSheetMetaOverride
+      : getLatestSerializedBlueprintSheetMeta(tab.id);
   return {
     id: tab.id,
     fileName: tab.fileName,
@@ -102,6 +142,13 @@ export function extractTabStateForStorage(tab: PdfDocumentTab): StoredTabState {
     detectedLinesByPage: tab.detectedLinesByPage,
     pageDimensions: tab.pageDimensions,
     importedPageGroups: tab.importedPageGroups,
+    pageQueues: tab.pageQueues,
+    activePageQueueId: tab.activePageQueueId ?? null,
+    printHistory:
+      Array.isArray(tab.printHistory) && tab.printHistory.length > 0
+        ? tab.printHistory.slice(0, 100)
+        : undefined,
+    blueprintSheetMeta: sheetMeta.length > 0 ? sheetMeta : undefined,
     currentPage: tab.currentPage,
     scale: tab.scale,
     fitMode: tab.fitMode,
@@ -124,14 +171,22 @@ export async function savePersistedTabBinary(
   const db = await openWorkspaceDb();
   if (!db) return;
   try {
+    const originalSameAsWorking = areUint8ArraysIdentical(originalRawPdfBytes, pdfBytes);
     await new Promise<void>((resolve) => {
       const tx = db.transaction(STORE_PDF_BLOBS, 'readwrite');
       const store = tx.objectStore(STORE_PDF_BLOBS);
-      const record: StoredPdfBlob = {
-        id,
-        originalRawPdfBytes: new Uint8Array(originalRawPdfBytes),
-        pdfBytes: new Uint8Array(pdfBytes),
-      };
+      const record: StoredPdfBlob = originalSameAsWorking
+        ? {
+            id,
+            pdfBytes: new Uint8Array(pdfBytes),
+            originalSameAsWorking: true,
+          }
+        : {
+            id,
+            originalRawPdfBytes: new Uint8Array(originalRawPdfBytes),
+            pdfBytes: new Uint8Array(pdfBytes),
+            originalSameAsWorking: false,
+          };
       store.put(record);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
@@ -232,12 +287,47 @@ export async function loadPersistedWorkspace(): Promise<PersistedWorkspaceSnapsh
         }
 
         const tabMap = new Map<string, PdfDocumentTab>();
+        const blueprintSheetMetaByTab: Record<string, BlueprintSheetMeta[]> = {};
         for (const st of states) {
           const blob = blobMap.get(st.id);
           if (!blob) continue;
-          const origBytes = cloneUint8(blob.originalRawPdfBytes);
           const workBytes = cloneUint8(blob.pdfBytes);
-          if (!origBytes || !workBytes) continue;
+          if (!workBytes) continue;
+          const origBytes =
+            blob.originalSameAsWorking || !blob.originalRawPdfBytes
+              ? workBytes
+              : cloneUint8(blob.originalRawPdfBytes) ?? workBytes;
+
+          if (Array.isArray(st.blueprintSheetMeta) && st.blueprintSheetMeta.length > 0) {
+            const validMeta: BlueprintSheetMeta[] = [];
+            for (const item of st.blueprintSheetMeta) {
+              if (
+                item &&
+                typeof item.pageNumber === 'number' &&
+                Number.isFinite(item.pageNumber) &&
+                item.pageNumber >= 1
+              ) {
+                validMeta.push({
+                  pageNumber: Math.floor(item.pageNumber),
+                  sheetNumber:
+                    typeof item.sheetNumber === 'string' && item.sheetNumber.trim()
+                      ? item.sheetNumber
+                      : null,
+                  description:
+                    typeof item.description === 'string' && item.description.trim()
+                      ? item.description
+                      : null,
+                  source:
+                    item.source === 'outline' || item.source === 'titleblock'
+                      ? item.source
+                      : 'none',
+                });
+              }
+            }
+            if (validMeta.length > 0) {
+              blueprintSheetMetaByTab[st.id] = validMeta;
+            }
+          }
 
           tabMap.set(st.id, {
             id: st.id,
@@ -256,6 +346,10 @@ export async function loadPersistedWorkspace(): Promise<PersistedWorkspaceSnapsh
             importedPageGroups: Array.isArray(st.importedPageGroups)
               ? st.importedPageGroups
               : undefined,
+            pageQueues: Array.isArray(st.pageQueues) ? sanitizePageQueues(st.pageQueues) : [],
+            activePageQueueId:
+              typeof st.activePageQueueId === 'string' ? st.activePageQueueId : null,
+            printHistory: Array.isArray(st.printHistory) ? st.printHistory.slice(0, 100) : [],
             currentPage: st.currentPage || 1,
             scale: typeof st.scale === 'number' && st.scale > 0 ? st.scale : 1.15,
             fitMode: st.fitMode || 'fit-width',
@@ -295,7 +389,7 @@ export async function loadPersistedWorkspace(): Promise<PersistedWorkspaceSnapsh
             ? meta.activeTabId
             : orderedTabs[0]?.id ?? null;
 
-        resolve({ tabs: orderedTabs, activeTabId });
+        resolve({ tabs: orderedTabs, activeTabId, blueprintSheetMetaByTab });
       };
 
       tx.onerror = () => resolve({ tabs: [], activeTabId: null });

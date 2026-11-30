@@ -15,8 +15,11 @@ import {
   Highlighter,
   ChevronLeft,
   ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   ChevronUp,
   ChevronDown,
+  Layers,
   Search,
   PenTool,
   Eraser,
@@ -45,6 +48,9 @@ import {
   Printer,
   Settings,
   Stamp,
+  Gauge,
+  Activity,
+  FolderOutput,
 } from 'lucide-react';
 import {
   AnnotationStyle,
@@ -53,6 +59,7 @@ import {
   DeskewBatchSummary,
   DeskewJobState,
   DeskewRunDiagnostics,
+  DistanceScale,
   ExportDiagnosticReport,
   ExportSanitizationSummary,
   FormFieldConfig,
@@ -60,6 +67,7 @@ import {
   ImportedPageGroup,
   LineCapListConfig,
   LineCapStyle,
+  MemoryBreakdownSnapshot,
   LineStyle,
   OcrJobState,
   OcrModelAssetStatus,
@@ -68,12 +76,14 @@ import {
   OcrRunDiagnostics,
   OcrSpeedMode,
   PageDebugSnapshot,
+  PageQueue,
   PageSnapTargets,
   PdfAnnotation,
   PredefinedStamp,
   SavedTextDateConfig,
   SavedTextDateFormat,
   SavedTextEntry,
+  SearchMatch,
   SnapOffsetSettings,
   SnapProximitySettings,
   StraightenInspectionState,
@@ -87,13 +97,17 @@ import { getOcrGeometryEngine } from '../utils/ocrEngine';
 import { getOcrModelConfig, inspectOcrAssetCache } from '../utils/ocrModelConfig';
 import { buildNormalizedOcrTextLayout } from '../utils/ocrTextLayout';
 import { formatPageGroupRanges } from '../utils/pageGroups';
-import { parsePageRange } from '../utils/pdfOperations';
+import { computeScaledDistanceLabel, parsePageRange } from '../utils/pdfOperations';
 import {
   DEFAULT_SNAP_OFFSET_SETTINGS,
   DEFAULT_SNAP_PROXIMITY,
+  MAX_LINE_SNAP_PAPER_PT,
+  MAX_TEXT_EDGE_SNAP_PAPER_PT,
+  MAX_TEXT_LINE_SNAP_PAPER_PT,
   SIGNATURE_REF_TEXT_HEIGHT_PT,
   extractPageDebugData,
   getFontDescentPt,
+  resolveEffectiveSnapThresholdPt,
   solveSmartStampSnap,
   solveSmartTypewriterSnap,
 } from '../utils/snapEngine';
@@ -101,6 +115,7 @@ import {
   DEFAULT_GENERAL_APP_SETTINGS,
   resolveOutputPdfFilename,
 } from '../utils/settingsPersistence';
+import { getCachedBlueprintSheetMeta } from '../utils/blueprintSheetIndex';
 import { createDefaultLineCapListConfig, getLineCapListConfigForTool } from '../utils/lineCaps';
 import {
   LINE_CAP_OPTIONS,
@@ -291,6 +306,7 @@ export const PageActionModal: React.FC<{
   onStartInsertionMode?: () => void;
   onDeletePages: (range: string) => void;
   onExtractPages: (range: string, destination: 'new-tab' | 'export') => void;
+  onExtractPerPage?: (rangeStr: string) => void;
 }> = ({
   mode,
   currentPage,
@@ -301,6 +317,7 @@ export const PageActionModal: React.FC<{
   onStartInsertionMode,
   onDeletePages,
   onExtractPages,
+  onExtractPerPage,
 }) => {
   const [position, setPosition] = useState<'before' | 'after'>('after');
   const [range, setRange] = useState<string>(`${currentPage}`);
@@ -447,6 +464,16 @@ export const PageActionModal: React.FC<{
                   <span>Export Pages</span>
                 </button>
               </div>
+              {onExtractPerPage && (
+                <button
+                  type="button"
+                  onClick={() => onExtractPerPage(range)}
+                  className="w-full flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold text-slate-800 rounded-md border border-slate-300 bg-white hover:border-blue-400 hover:text-blue-700 hover:bg-blue-50/50 transition-colors cursor-pointer"
+                >
+                  <FolderOutput className="w-3.5 h-3.5 shrink-0" />
+                  <span>Split / Batch Export...</span>
+                </button>
+              )}
               <div className="flex justify-end">
                 <button
                   type="button"
@@ -1335,8 +1362,9 @@ function useDraggableFloatingPosition(resetKey?: string | number) {
 export const OcrProgressCard: React.FC<{
   job: OcrJobState;
   dragResetKey?: string | number;
+  stacked?: boolean;
   onCancel: () => void;
-}> = ({ job, dragResetKey, onCancel }) => {
+}> = ({ job, dragResetKey, stacked = false, onCancel }) => {
   const { containerRef, isDragging, handleDragPointerDown, dragStyle } =
     useDraggableFloatingPosition(dragResetKey);
   const pct =
@@ -1345,7 +1373,9 @@ export const OcrProgressCard: React.FC<{
     <div
       ref={containerRef}
       style={dragStyle}
-      className={`fixed bottom-4 right-5 w-72 bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 ${
+      className={`${
+        stacked ? 'relative pointer-events-auto' : 'fixed bottom-4 right-5'
+      } w-72 bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 ${
         isDragging ? 'select-none ring-1 ring-blue-300' : ''
       }`}
     >
@@ -1402,8 +1432,9 @@ export const DeskewProgressCard: React.FC<{
   job: DeskewJobState;
   hasInspectionBar?: boolean;
   dragResetKey?: string | number;
+  stacked?: boolean;
   onCancel: () => void;
-}> = ({ job, dragResetKey, onCancel }) => {
+}> = ({ job, dragResetKey, stacked = false, onCancel }) => {
   const { containerRef, isDragging, handleDragPointerDown, dragStyle } =
     useDraggableFloatingPosition(dragResetKey);
   const pct =
@@ -1412,7 +1443,9 @@ export const DeskewProgressCard: React.FC<{
     <div
       ref={containerRef}
       style={dragStyle}
-      className={`fixed bottom-4 right-5 w-72 bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 ${
+      className={`${
+        stacked ? 'relative pointer-events-auto' : 'fixed bottom-4 right-5'
+      } w-72 bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 ${
         isDragging ? 'select-none ring-1 ring-blue-300' : ''
       }`}
     >
@@ -1476,8 +1509,16 @@ export const SearchHighlightBar: React.FC<{
   onQueryChange: (q: string) => void;
   matchCount: number;
   activeMatchIndex: number;
+  matches?: SearchMatch[];
+  activeIndex?: number;
   onPrev: () => void;
   onNext: () => void;
+  onJumpToMatchIndex?: (index: number) => void;
+  onTogglePagesPanel?: (anchorRect: { left: number; top: number }) => void;
+  isPagesPanelOpen?: boolean;
+  isBlueprintMode?: boolean;
+  activeTabId?: string | null;
+  docRevision?: number;
   onConvertMatchesToHighlights: () => void;
   onClose: () => void;
   focusNonce?: number;
@@ -1490,8 +1531,16 @@ export const SearchHighlightBar: React.FC<{
   onQueryChange,
   matchCount,
   activeMatchIndex,
+  matches = [],
+  activeIndex,
   onPrev,
   onNext,
+  onJumpToMatchIndex,
+  onTogglePagesPanel,
+  isPagesPanelOpen = false,
+  isBlueprintMode = false,
+  activeTabId = null,
+  docRevision = 0,
   onConvertMatchesToHighlights,
   onClose,
   focusNonce = 0,
@@ -1501,17 +1550,101 @@ export const SearchHighlightBar: React.FC<{
   ocrRunningForSearch = false,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const dropdownWrapRef = useRef<HTMLDivElement | null>(null);
+  const [pagesDropdownOpen, setPagesDropdownOpen] = useState(false);
+
+  const effectiveActiveIndex = activeIndex ?? activeMatchIndex;
+  const effectiveMatchCount = matches.length > 0 ? matches.length : matchCount;
+
   useEffect(() => {
     inputRef.current?.focus();
     inputRef.current?.select();
   }, [focusNonce]);
+
+  const matchingPages = useMemo(() => {
+    if (matches.length === 0) return [];
+    const byPage = new Map<
+      number,
+      { pageNumber: number; count: number; firstMatchIndex: number; lastMatchIndex: number }
+    >();
+    for (let i = 0; i < matches.length; i++) {
+      const p = matches[i].pageNumber;
+      const existing = byPage.get(p);
+      if (existing) {
+        existing.count += 1;
+        existing.lastMatchIndex = i;
+      } else {
+        byPage.set(p, {
+          pageNumber: p,
+          count: 1,
+          firstMatchIndex: i,
+          lastMatchIndex: i,
+        });
+      }
+    }
+    return Array.from(byPage.values()).sort((a, b) => a.pageNumber - b.pageNumber);
+  }, [matches]);
+
+  const activeMatchPage =
+    effectiveActiveIndex >= 0 && effectiveActiveIndex < matches.length
+      ? matches[effectiveActiveIndex].pageNumber
+      : null;
+
+  // Auto-close matching pages dropdown when matches clear
+  useEffect(() => {
+    if (matchingPages.length === 0 && pagesDropdownOpen) {
+      setPagesDropdownOpen(false);
+    }
+  }, [matchingPages.length, pagesDropdownOpen]);
+
+  // Close matching pages dropdown on outside click or Escape
+  useEffect(() => {
+    if (!pagesDropdownOpen) return;
+    const handleOutsideMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (target && dropdownWrapRef.current?.contains(target)) return;
+      setPagesDropdownOpen(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPagesDropdownOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handleOutsideMouseDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('mousedown', handleOutsideMouseDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [pagesDropdownOpen]);
+
+  const handlePrevMatchingPage = () => {
+    if (matchingPages.length <= 1 || !onJumpToMatchIndex) return;
+    const curIdx = matchingPages.findIndex((entry) => entry.pageNumber === activeMatchPage);
+    const prevIdx = curIdx <= 0 ? matchingPages.length - 1 : curIdx - 1;
+    onJumpToMatchIndex(matchingPages[prevIdx].firstMatchIndex);
+  };
+
+  const handleNextMatchingPage = () => {
+    if (matchingPages.length <= 1 || !onJumpToMatchIndex) return;
+    const curIdx = matchingPages.findIndex((entry) => entry.pageNumber === activeMatchPage);
+    const nextIdx = curIdx < 0 || curIdx >= matchingPages.length - 1 ? 0 : curIdx + 1;
+    onJumpToMatchIndex(matchingPages[nextIdx].firstMatchIndex);
+  };
+
+  const sheetMetaMap =
+    pagesDropdownOpen && isBlueprintMode
+      ? getCachedBlueprintSheetMeta(activeTabId || 'default', docRevision)
+      : null;
 
   return (
     <div
       style={{ zIndex: BASE_TIER_Z.SEARCH_BAR }}
       className="absolute top-3 right-5 flex flex-col items-end gap-1"
     >
-      <div className="flex items-center gap-1.5 bg-white border border-slate-300 shadow-lg rounded-md px-2.5 py-1.5">
+      <div className="flex items-center gap-1 bg-white border border-slate-300 shadow-lg rounded-md px-2.5 py-1.5">
         <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
         <input
           ref={inputRef}
@@ -1524,37 +1657,178 @@ export const SearchHighlightBar: React.FC<{
               if (e.shiftKey) onPrev();
               else onNext();
             } else if (e.key === 'Escape') {
-              onClose();
+              if (pagesDropdownOpen) {
+                e.preventDefault();
+                setPagesDropdownOpen(false);
+              } else {
+                onClose();
+              }
             }
           }}
           placeholder="Search document text..."
           className="w-44 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none"
         />
-        <span className="text-[11px] font-mono tabular-nums text-slate-500 min-w-[44px] text-right">
-          {matchCount > 0 ? `${activeMatchIndex + 1}/${matchCount}` : '0/0'}
-        </span>
-        <button
-          type="button"
-          onClick={onPrev}
-          disabled={matchCount === 0}
-          title="Previous match (Shift+Enter)"
-          className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-30"
-        >
-          <ChevronUp className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={onNext}
-          disabled={matchCount === 0}
-          title="Next match (Enter)"
-          className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-30"
-        >
-          <ChevronDown className="w-3.5 h-3.5" />
-        </button>
+
+        {/* « < 3/42 > » match & page-skip controls */}
+        <div className="flex items-center gap-0.5 pl-1 border-l border-slate-200">
+          <button
+            type="button"
+            onClick={handlePrevMatchingPage}
+            disabled={matchingPages.length <= 1}
+            title="Previous page with matches"
+            aria-label="Previous page with matches"
+            className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+          >
+            <ChevronsLeft className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onPrev}
+            disabled={effectiveMatchCount === 0}
+            title="Previous match (Shift+Enter)"
+            aria-label="Previous match"
+            className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+          </button>
+
+          {/* Clickable center counter with matching-pages dropdown */}
+          <div ref={dropdownWrapRef} className="relative">
+            <button
+              type="button"
+              disabled={effectiveMatchCount === 0}
+              onClick={() => setPagesDropdownOpen((prev) => !prev)}
+              title={
+                effectiveMatchCount > 0
+                  ? 'Click to list matching pages'
+                  : 'No matching pages'
+              }
+              aria-expanded={pagesDropdownOpen}
+              className={`px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums min-w-[46px] text-center transition-colors disabled:opacity-50 disabled:cursor-default ${
+                pagesDropdownOpen
+                  ? 'bg-amber-100 text-amber-900 font-semibold ring-1 ring-amber-300'
+                  : effectiveMatchCount > 0
+                  ? 'text-slate-700 hover:bg-slate-100 hover:text-slate-950 cursor-pointer'
+                  : 'text-slate-400'
+              }`}
+            >
+              {effectiveMatchCount > 0
+                ? `${effectiveActiveIndex + 1}/${effectiveMatchCount}`
+                : '0/0'}
+            </button>
+
+            {pagesDropdownOpen && matchingPages.length > 0 && (
+              <div className="absolute right-0 top-full mt-1.5 w-64 max-h-72 overflow-y-auto bg-white border border-slate-300 rounded-lg shadow-xl py-1 z-50">
+                <div className="px-2.5 py-1 border-b border-slate-100 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  <span>Matching Pages</span>
+                  <span className="tabular-nums text-amber-700">
+                    {matchingPages.length}{' '}
+                    {matchingPages.length === 1 ? 'page' : 'pages'}
+                  </span>
+                </div>
+                <div className="py-0.5">
+                  {matchingPages.map((entry) => {
+                    const isActive = entry.pageNumber === activeMatchPage;
+                    const meta = sheetMetaMap?.get(entry.pageNumber);
+                    const sheetNumber = meta?.sheetNumber ?? null;
+                    const description = meta?.description ?? null;
+
+                    return (
+                      <button
+                        key={entry.pageNumber}
+                        type="button"
+                        onClick={() => {
+                          onJumpToMatchIndex?.(entry.firstMatchIndex);
+                          setPagesDropdownOpen(false);
+                        }}
+                        className={`w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left transition-colors ${
+                          isActive
+                            ? 'bg-amber-100/90 text-slate-950'
+                            : 'text-slate-700 hover:bg-amber-50/70'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={`text-xs truncate ${
+                                isActive ? 'font-bold text-amber-950' : 'font-semibold text-slate-800'
+                              }`}
+                            >
+                              {isBlueprintMode && sheetNumber
+                                ? sheetNumber
+                                : `Page ${entry.pageNumber}`}
+                            </span>
+                            {isBlueprintMode && sheetNumber && (
+                              <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+                                p.{entry.pageNumber}
+                              </span>
+                            )}
+                          </div>
+                          {isBlueprintMode && description && (
+                            <div className="text-[10px] text-slate-500 truncate leading-tight mt-0.5">
+                              {description}
+                            </div>
+                          )}
+                        </div>
+                        <span className="bg-amber-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums leading-none shrink-0">
+                          {entry.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={onNext}
+            disabled={effectiveMatchCount === 0}
+            title="Next match (Enter)"
+            aria-label="Next match"
+            className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+          >
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={handleNextMatchingPage}
+            disabled={matchingPages.length <= 1}
+            title="Next page with matches"
+            aria-label="Next page with matches"
+            className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+          >
+            <ChevronsRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {/* Pages preview panel toggle button */}
+        {onTogglePagesPanel && (
+          <button
+            type="button"
+            data-pages-panel-search-trigger="true"
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              onTogglePagesPanel({ left: rect.left, top: rect.bottom + 6 });
+            }}
+            title="Open Pages preview panel"
+            aria-pressed={isPagesPanelOpen}
+            className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
+              isPagesPanelOpen
+                ? 'bg-blue-50 text-blue-700 border-blue-300'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100 hover:text-slate-950'
+            }`}
+          >
+            <Layers className="w-3 h-3" />
+            <span>Pages</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onConvertMatchesToHighlights}
-          disabled={matchCount === 0}
+          disabled={effectiveMatchCount === 0}
           title="Convert all matches into persistent Highlight annotations"
           className="flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-amber-100 hover:bg-amber-200 text-amber-900 rounded disabled:opacity-40 whitespace-nowrap"
         >
@@ -1564,6 +1838,8 @@ export const SearchHighlightBar: React.FC<{
         <button
           type="button"
           onClick={onClose}
+          title="Close search (Esc)"
+          aria-label="Close search"
           className="p-1 rounded text-slate-500 hover:bg-slate-100"
         >
           <X className="w-3.5 h-3.5" />
@@ -1969,8 +2245,10 @@ export const SnapSettingsModal: React.FC<{
   pdfDoc?: PDFDocumentProxy | null;
   currentPage?: number;
   numPages?: number;
-  activeTab: 'proximity' | 'groups' | 'inspector' | 'ocr' | 'general';
-  onTabChange: (tab: 'proximity' | 'groups' | 'inspector' | 'ocr' | 'general') => void;
+  activeTab: 'proximity' | 'groups' | 'inspector' | 'ocr' | 'performance' | 'general';
+  onTabChange: (
+    tab: 'proximity' | 'groups' | 'inspector' | 'ocr' | 'performance' | 'general'
+  ) => void;
   activeDebugHighlight: DebugHighlightSelection | null;
   onSelectDebugHighlight: (sel: DebugHighlightSelection | null) => void;
   detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
@@ -1998,6 +2276,14 @@ export const SnapSettingsModal: React.FC<{
   onChangeGeneralSettings?: (next: GeneralAppSettings) => void;
   onResetGeneralSettings?: () => void;
   sampleFileName?: string;
+  getMemoryBreakdown?: () => MemoryBreakdownSnapshot;
+  onResetGpuCrashCap?: () => void;
+  activityMonitorManualOpen?: boolean;
+  onToggleActivityMonitor?: () => void;
+  currentScale?: number;
+  distanceScale?: DistanceScale;
+  showUnsnappedCrosshairs?: boolean;
+  onToggleUnsnappedCrosshairs?: () => void;
 }> = ({
   proximity,
   onChange,
@@ -2035,6 +2321,14 @@ export const SnapSettingsModal: React.FC<{
   onChangeGeneralSettings,
   onResetGeneralSettings,
   sampleFileName = 'Document.pdf',
+  getMemoryBreakdown,
+  onResetGpuCrashCap,
+  activityMonitorManualOpen = false,
+  onToggleActivityMonitor,
+  currentScale = 1,
+  distanceScale,
+  showUnsnappedCrosshairs = true,
+  onToggleUnsnappedCrosshairs,
 }) => {
   const [debugFilter, setDebugFilter] = useState<DebugFilterMode>('all');
   const [debugSearch, setDebugSearch] = useState<string>('');
@@ -2051,7 +2345,17 @@ export const SnapSettingsModal: React.FC<{
   const [copiedOcrDiagnostics, setCopiedOcrDiagnostics] = useState<boolean>(false);
   const [copiedOcrFullDiagnostics, setCopiedOcrFullDiagnostics] = useState<boolean>(false);
   const [copiedRawDump, setCopiedRawDump] = useState<boolean>(false);
-  const [showAutoCacheNote, setShowAutoCacheNote] = useState<boolean>(false);
+  const [memoryBreakdown, setMemoryBreakdown] = useState<MemoryBreakdownSnapshot | null>(() =>
+    getMemoryBreakdown ? getMemoryBreakdown() : null
+  );
+
+  useEffect(() => {
+    if (activeTab !== 'performance' || !getMemoryBreakdown) return;
+    const refresh = () => setMemoryBreakdown(getMemoryBreakdown());
+    refresh();
+    const id = window.setInterval(refresh, 1200);
+    return () => window.clearInterval(id);
+  }, [activeTab, getMemoryBreakdown, generalSettings.pageCacheBudgetMb]);
 
   // Unified floating window geometry (session-only; resets on full reload)
   const [windowRect, setWindowRect] = useState<SettingsWindowRect>(() =>
@@ -2271,13 +2575,81 @@ export const SnapSettingsModal: React.FC<{
     }
   };
 
+  type InchReachKey = 'textBandReachPt' | 'lineExtensionReachPt';
+  type PxRadiusKey = 'textLineRadiusPx' | 'textEdgeRadiusPx' | 'lineSnapRadiusPx';
+
+  const formatInchesDraft = (pt: number): string =>
+    Number((pt / 72).toFixed(3)).toString();
+  const formatPxDraft = (px: number): string =>
+    Number(px.toFixed(2)).toString();
+
+  const [reachDrafts, setReachDrafts] = useState<Record<InchReachKey, string>>(() => ({
+    textBandReachPt: formatInchesDraft(proximity.textBandReachPt),
+    lineExtensionReachPt: formatInchesDraft(proximity.lineExtensionReachPt),
+  }));
+  const [pxDrafts, setPxDrafts] = useState<Record<PxRadiusKey, string>>(() => ({
+    textLineRadiusPx: formatPxDraft(proximity.textLineRadiusPx),
+    textEdgeRadiusPx: formatPxDraft(proximity.textEdgeRadiusPx),
+    lineSnapRadiusPx: formatPxDraft(proximity.lineSnapRadiusPx),
+  }));
+  const focusedProximityKeyRef = useRef<keyof SnapProximitySettings | null>(null);
+
+  useEffect(() => {
+    setReachDrafts((prev) => {
+      const nextTextBand =
+        focusedProximityKeyRef.current === 'textBandReachPt'
+          ? prev.textBandReachPt
+          : formatInchesDraft(proximity.textBandReachPt);
+      const nextLineExt =
+        focusedProximityKeyRef.current === 'lineExtensionReachPt'
+          ? prev.lineExtensionReachPt
+          : formatInchesDraft(proximity.lineExtensionReachPt);
+      if (nextTextBand === prev.textBandReachPt && nextLineExt === prev.lineExtensionReachPt) {
+        return prev;
+      }
+      return { textBandReachPt: nextTextBand, lineExtensionReachPt: nextLineExt };
+    });
+    setPxDrafts((prev) => {
+      const nextTextLine =
+        focusedProximityKeyRef.current === 'textLineRadiusPx'
+          ? prev.textLineRadiusPx
+          : formatPxDraft(proximity.textLineRadiusPx);
+      const nextTextEdge =
+        focusedProximityKeyRef.current === 'textEdgeRadiusPx'
+          ? prev.textEdgeRadiusPx
+          : formatPxDraft(proximity.textEdgeRadiusPx);
+      const nextLineSnap =
+        focusedProximityKeyRef.current === 'lineSnapRadiusPx'
+          ? prev.lineSnapRadiusPx
+          : formatPxDraft(proximity.lineSnapRadiusPx);
+      if (
+        nextTextLine === prev.textLineRadiusPx &&
+        nextTextEdge === prev.textEdgeRadiusPx &&
+        nextLineSnap === prev.lineSnapRadiusPx
+      ) {
+        return prev;
+      }
+      return {
+        textLineRadiusPx: nextTextLine,
+        textEdgeRadiusPx: nextTextEdge,
+        lineSnapRadiusPx: nextLineSnap,
+      };
+    });
+  }, [
+    proximity.textBandReachPt,
+    proximity.lineExtensionReachPt,
+    proximity.textLineRadiusPx,
+    proximity.textEdgeRadiusPx,
+    proximity.lineSnapRadiusPx,
+  ]);
+
   const fields: Array<{
     key: keyof SnapProximitySettings;
     label: string;
-    unit: 'px' | 'pt';
+    unit: 'px' | 'in';
     min: number;
     max: number;
-    step: number;
+    maxPaperPt?: number;
     description: string;
   }> = [
     {
@@ -2286,8 +2658,9 @@ export const SnapSettingsModal: React.FC<{
       unit: 'px',
       min: 1,
       max: 60,
-      step: 0.5,
-      description: 'Screen-pixel capture distance for Writing Line, Below Text, and Top of Text targets.',
+      maxPaperPt: MAX_TEXT_LINE_SNAP_PAPER_PT,
+      description:
+        'How close your cursor must get to lock onto a text baseline, bottom of text, or top of text.',
     },
     {
       key: 'textEdgeRadiusPx',
@@ -2295,8 +2668,9 @@ export const SnapSettingsModal: React.FC<{
       unit: 'px',
       min: 1,
       max: 60,
-      step: 0.5,
-      description: 'Screen-pixel proximity for left/right edges of text runs and word chunks.',
+      maxPaperPt: MAX_TEXT_EDGE_SNAP_PAPER_PT,
+      description:
+        'How close your cursor must get to line up with the left or right edge of a word or text block.',
     },
     {
       key: 'lineSnapRadiusPx',
@@ -2304,26 +2678,27 @@ export const SnapSettingsModal: React.FC<{
       unit: 'px',
       min: 1,
       max: 60,
-      step: 0.5,
-      description: 'Screen-pixel capture radius for PDF form lines, table borders, and column grids.',
+      maxPaperPt: MAX_LINE_SNAP_PAPER_PT,
+      description:
+        'How close your cursor must get to lock onto walls, blueprint lines, table borders, and form lines.',
     },
     {
       key: 'textBandReachPt',
       label: 'Text Alignment Guide Horizontal Reach',
-      unit: 'pt',
+      unit: 'in',
       min: 0,
-      max: 300,
-      step: 2,
-      description: 'PDF-point horizontal margin beyond text blocks where text-line guides stay active.',
+      max: 4,
+      description:
+        'How far to the left or right of a line of text its horizontal guide stays active on the page.',
     },
     {
       key: 'lineExtensionReachPt',
       label: 'Line Extension Alignment Reach',
-      unit: 'pt',
+      unit: 'in',
       min: 0,
-      max: 300,
-      step: 2,
-      description: 'PDF-point reach past vector line endpoints when projecting alignment guides.',
+      max: 4,
+      description:
+        'How far past the end of a wall or drawn line its alignment guide extends so you can line up nearby markups.',
     },
   ];
 
@@ -2331,13 +2706,75 @@ export const SnapSettingsModal: React.FC<{
     key: keyof SnapProximitySettings,
     rawVal: string,
     min: number,
-    max: number
+    max: number,
+    unit: 'px' | 'in'
   ) => {
+    if (unit === 'in') {
+      const inchKey = key as InchReachKey;
+      setReachDrafts((prev) => ({ ...prev, [inchKey]: rawVal }));
+      const parsed = parseFloat(rawVal);
+      if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+        onChange({ ...proximity, [inchKey]: Math.round(parsed * 72 * 100) / 100 });
+      }
+      return;
+    }
+    const pxKey = key as PxRadiusKey;
+    setPxDrafts((prev) => ({ ...prev, [pxKey]: rawVal }));
     const parsed = parseFloat(rawVal);
-    if (Number.isNaN(parsed)) return;
-    const clamped = Math.max(min, Math.min(max, parsed));
-    onChange({ ...proximity, [key]: clamped });
+    if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+      onChange({ ...proximity, [pxKey]: parsed });
+    }
   };
+
+  const commitFieldDraft = (
+    key: keyof SnapProximitySettings,
+    min: number,
+    max: number,
+    unit: 'px' | 'in'
+  ) => {
+    if (unit === 'in') {
+      const inchKey = key as InchReachKey;
+      const parsed = parseFloat(reachDrafts[inchKey]);
+      if (!Number.isFinite(parsed)) {
+        setReachDrafts((prev) => ({
+          ...prev,
+          [inchKey]: formatInchesDraft(proximity[inchKey]),
+        }));
+        return;
+      }
+      const clamped = Math.max(min, Math.min(max, parsed));
+      const storedPt = Math.round(clamped * 72 * 100) / 100;
+      onChange({ ...proximity, [inchKey]: storedPt });
+      setReachDrafts((prev) => ({
+        ...prev,
+        [inchKey]: formatInchesDraft(storedPt),
+      }));
+      return;
+    }
+    const pxKey = key as PxRadiusKey;
+    const parsed = parseFloat(pxDrafts[pxKey]);
+    if (!Number.isFinite(parsed)) {
+      setPxDrafts((prev) => ({
+        ...prev,
+        [pxKey]: formatPxDraft(proximity[pxKey]),
+      }));
+      return;
+    }
+    const clamped = Math.max(min, Math.min(max, parsed));
+    onChange({ ...proximity, [pxKey]: clamped });
+    setPxDrafts((prev) => ({
+      ...prev,
+      [pxKey]: formatPxDraft(clamped),
+    }));
+  };
+
+  const isScaledBlueprint = Boolean(
+    distanceScale &&
+      !(
+        distanceScale.paperUnit === distanceScale.realUnit &&
+        Math.abs(distanceScale.paperValue - distanceScale.realValue) < 1e-6
+      )
+  );
 
   const debugCounts = useMemo(() => {
     if (!snapshot) {
@@ -2753,10 +3190,12 @@ export const SnapSettingsModal: React.FC<{
       ? `OCR Diagnostics — Page ${currentPage}`
       : activeTab === 'inspector'
       ? `Debug Inspector — Page ${snapshot?.pageNumber ?? inspectPageNumber}`
+      : activeTab === 'performance'
+      ? 'Performance & Memory'
       : 'Document & Snapping Settings';
 
   const tabSwitcher = (
-    <div className="grid grid-cols-5 gap-1 p-1 bg-slate-100 rounded-md">
+    <div className="grid grid-cols-6 gap-1 p-1 bg-slate-100 rounded-md">
       <button
         type="button"
         onClick={() => onTabChange('proximity')}
@@ -2806,6 +3245,18 @@ export const SnapSettingsModal: React.FC<{
       >
         <ScanText className="w-3.5 h-3.5 shrink-0" />
         <span className="truncate">OCR (P{currentPage})</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => onTabChange('performance')}
+        className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+          activeTab === 'performance'
+            ? 'bg-white text-slate-900 shadow-xs'
+            : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        <Gauge className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate">Performance</span>
       </button>
       <button
         type="button"
@@ -2954,73 +3405,348 @@ export const SnapSettingsModal: React.FC<{
             </p>
           </div>
 
-          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-xs font-semibold text-slate-900">Page Memory Cache Budget</div>
-              <span className="text-[11px] font-mono text-slate-500">
-                {generalSettings.pageCacheBudgetMb >= 1024
-                  ? `${generalSettings.pageCacheBudgetMb / 1024} GB`
-                  : `${generalSettings.pageCacheBudgetMb} MB`}
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-500 leading-snug">
-              Limits how much RAM is used to keep rendered pages ready for instant scrolling and tab
-              switching. Older pages spill to local cache automatically.
-            </p>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { mb: 256, label: '256 MB' },
-                  { mb: 512, label: '512 MB' },
-                  { mb: 1024, label: '1 GB' },
-                  { mb: 2048, label: '2 GB' },
-                ] as const
-              ).map((opt) => {
-                const isSelected = generalSettings.pageCacheBudgetMb === opt.mb;
-                return (
-                  <button
-                    key={opt.mb}
-                    type="button"
-                    onClick={() => {
-                      setShowAutoCacheNote(false);
-                      onChangeGeneralSettings?.({
-                        ...generalSettings,
-                        pageCacheBudgetMb: opt.mb,
-                      });
-                    }}
-                    className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-colors ${
-                      isSelected
-                        ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
-                        : 'bg-white text-slate-700 border-slate-300 hover:border-slate-400 hover:bg-slate-50'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                onClick={() => setShowAutoCacheNote(true)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors ${
-                  showAutoCacheNote
-                    ? 'bg-slate-100 text-slate-800 border-slate-400'
-                    : 'bg-white text-slate-600 border-slate-300 hover:border-slate-400 hover:bg-slate-50'
-                }`}
-              >
-                <span>Auto</span>
-                <span className="px-1.5 py-0.5 rounded bg-slate-200/80 text-[10px] font-medium text-slate-600 leading-none">
-                  Desktop app
-                </span>
-              </button>
-            </div>
-            {showAutoCacheNote && (
-              <div className="px-2.5 py-1.5 rounded bg-blue-50/80 border border-blue-200/80 text-[11px] text-blue-800 leading-snug">
-                Auto RAM detection requires the installed HezPDF desktop app. Choose a manual memory
-                limit for now.
-              </div>
-            )}
-          </div>
+        </div>
+      ) : activeTab === 'performance' ? (
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3.5">
+          {(() => {
+            const targetMb = Math.max(
+              256,
+              Math.min(3072, Math.round(generalSettings.pageCacheBudgetMb || 1024))
+            );
+            const formatTargetLabel = (mb: number) =>
+              mb >= 1024
+                ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 1 : 2).replace(/\.00$/, '.0')} GB`
+                : `${mb} MB`;
+            const toMb = (bytes: number) => Math.max(0, Math.round(bytes / (1024 * 1024)));
+            const toMbExact = (bytes: number) => {
+              const mb = Math.max(0, bytes / (1024 * 1024));
+              return mb >= 10 ? `${Math.round(mb)} MB` : mb >= 0.1 ? `${mb.toFixed(1)} MB` : '0 MB';
+            };
 
+            const mb = memoryBreakdown;
+            const totalTargetBytes = mb
+              ? Math.max(1, mb.targetTotalRamBytes)
+              : targetMb * 1024 * 1024;
+            const totalEstBytes = mb ? mb.estimatedTotalRamBytes : 0;
+            const docsBytes = mb ? mb.buckets.documentsAndEngineBytes : 0;
+            const l2Bytes = mb ? mb.buckets.l2PreviewsBytes : 0;
+            const warmBytes = mb ? mb.buckets.warmZoomTilesBytes : 0;
+            const textSnapBytes = mb ? mb.buckets.textAndSnapBytes : 0;
+
+            const denomBytes = Math.max(totalTargetBytes, totalEstBytes, 1);
+            const docsPct = Math.min(100, (docsBytes / denomBytes) * 100);
+            const l2Pct = Math.min(100 - docsPct, (l2Bytes / denomBytes) * 100);
+            const warmPct = Math.min(100 - docsPct - l2Pct, (warmBytes / denomBytes) * 100);
+            const textSnapPct = Math.min(
+              100 - docsPct - l2Pct - warmPct,
+              (textSnapBytes / denomBytes) * 100
+            );
+
+            const gpu = mb?.gpu;
+            const gpuUsedMb = gpu ? toMb(gpu.usedBytes) : 0;
+            const gpuCapMb = gpu ? toMb(gpu.capBytes) : 96;
+            const gpuBarPct =
+              gpu && gpu.capBytes > 0
+                ? Math.min(100, Math.round((gpu.usedBytes / gpu.capBytes) * 100))
+                : 0;
+            const gpuCutPct =
+              gpu && gpu.baseCapBytes > 0 && gpu.capBytes < gpu.baseCapBytes
+                ? Math.round((1 - gpu.capBytes / gpu.baseCapBytes) * 100)
+                : 0;
+
+            return (
+              <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
+                {/* Single User Control: Total Tab RAM Target */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="hez-general-ram-target"
+                      className="text-xs font-semibold text-slate-900"
+                    >
+                      Total Tab RAM Target
+                    </label>
+                    <span className="text-xs font-mono font-semibold tabular-nums text-blue-700">
+                      {formatTargetLabel(targetMb)}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 leading-snug">
+                    HezPDF automatically budgets caches and spills overflow to disk to stay within
+                    your target.
+                  </p>
+                  <div className="pt-1 space-y-1">
+                    <input
+                      id="hez-general-ram-target"
+                      type="range"
+                      min={256}
+                      max={3072}
+                      step={128}
+                      value={targetMb}
+                      onChange={(e) => {
+                        const nextMb = Math.max(
+                          256,
+                          Math.min(3072, Number(e.target.value) || 1024)
+                        );
+                        onChangeGeneralSettings?.({
+                          ...generalSettings,
+                          pageCacheBudgetMb: nextMb,
+                        });
+                      }}
+                      className="w-full h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
+                    />
+                    <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-500">
+                      <span>256 MB</span>
+                      <span>1 GB</span>
+                      <span>2 GB</span>
+                      <span>3 GB</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Read-Only Memory & GPU Breakdown */}
+                {mb && (
+                  <div className="p-2.5 rounded-md border border-slate-200 bg-white space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-800">
+                        Memory &amp; GPU Breakdown
+                      </span>
+                      <span className="text-[10px] text-slate-400">Read-only · Auto-managed</span>
+                    </div>
+
+                    {/* Stacked RAM bar */}
+                    <div className="space-y-1">
+                      <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden flex">
+                        <div
+                          className="h-full bg-slate-500 transition-all duration-200"
+                          style={{ width: `${docsPct}%` }}
+                          title={`Documents & PDF Engine: ${toMbExact(docsBytes)}`}
+                        />
+                        <div
+                          className="h-full bg-blue-500 transition-all duration-200"
+                          style={{ width: `${l2Pct}%` }}
+                          title={`Page Previews (L2): ${toMbExact(l2Bytes)}`}
+                        />
+                        <div
+                          className="h-full bg-indigo-500 transition-all duration-200"
+                          style={{ width: `${warmPct}%` }}
+                          title={`Warm Zoom Tiles: ${toMbExact(warmBytes)}`}
+                        />
+                        <div
+                          className="h-full bg-emerald-500 transition-all duration-200"
+                          style={{ width: `${textSnapPct}%` }}
+                          title={`Text, Search & Snap Data: ${toMbExact(textSnapBytes)}`}
+                        />
+                      </div>
+                      {mb.overBudgetWarning && (
+                        <div className="px-2 py-1 rounded bg-amber-50 border border-amber-200 text-[10px] text-amber-800 leading-snug">
+                          Open PDF files currently exceed your RAM target. Caches are spilling to
+                          disk automatically.
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 5 Read-only RAM rows */}
+                    <div className="space-y-1 text-[11px] tabular-nums">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="w-2 h-2 rounded-xs bg-slate-500 shrink-0" />
+                          <span className="text-slate-600 truncate">Documents &amp; PDF Engine</span>
+                        </div>
+                        <span className="font-mono text-slate-800 shrink-0">
+                          {toMbExact(docsBytes)}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="w-2 h-2 rounded-xs bg-blue-500 shrink-0" />
+                          <span className="text-slate-600 truncate">Page Previews (L2 Cache)</span>
+                        </div>
+                        <span className="font-mono text-slate-800 shrink-0">
+                          {toMbExact(l2Bytes)}
+                          {mb.buckets.l2SpilledCount > 0 && (
+                            <span className="text-slate-400">
+                              {' '}
+                              · {mb.buckets.l2SpilledCount} on disk
+                            </span>
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="w-2 h-2 rounded-xs bg-indigo-500 shrink-0" />
+                          <span className="text-slate-600 truncate">
+                            Warm Zoom Tiles (CPU Cache)
+                          </span>
+                        </div>
+                        <span className="font-mono text-slate-800 shrink-0">
+                          {toMbExact(warmBytes)}
+                          {mb.buckets.warmZoomTilesCount > 0 && (
+                            <span className="text-slate-400">
+                              {' '}
+                              · {mb.buckets.warmZoomTilesCount} tiles
+                            </span>
+                          )}
+                          {mb.buckets.warmZoomTilesSpilledCount > 0 && (
+                            <span className="text-slate-400">
+                              {' '}
+                              · {mb.buckets.warmZoomTilesSpilledCount} on disk
+                            </span>
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="w-2 h-2 rounded-xs bg-emerald-500 shrink-0" />
+                          <span className="text-slate-600 truncate">
+                            Text, Search &amp; Snap Data
+                          </span>
+                        </div>
+                        <span className="font-mono text-slate-800 shrink-0">
+                          {toMbExact(textSnapBytes)}
+                          {mb.buckets.snapSpilledPages > 0 && (
+                            <span className="text-slate-400">
+                              {' '}
+                              · {mb.buckets.snapSpilledPages} on disk
+                            </span>
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-1 mt-1 border-t border-slate-100 font-medium">
+                        <span className="text-slate-800">Total Estimated Tab RAM</span>
+                        <span
+                          className={`font-mono shrink-0 ${
+                            mb.overBudgetWarning ? 'text-amber-700' : 'text-slate-900'
+                          }`}
+                        >
+                          {toMb(totalEstBytes)} MB / {toMb(totalTargetBytes)} MB
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* GPU / VRAM Pool Sub-Section */}
+                    {gpu && (
+                      <div className="pt-2 border-t border-slate-200 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-[11px] font-semibold text-slate-800">
+                              GPU / VRAM Pool
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-medium text-slate-600 shrink-0">
+                              {gpu.mode === 'tauri-auto' ? 'Tauri Auto' : 'Browser Cap'}
+                            </span>
+                          </div>
+                          <span className="text-[10px] font-mono tabular-nums text-slate-500 shrink-0">
+                            L2 Preview: {gpu.l2MaxDimensionPx}px
+                          </span>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                          <div className="flex-1 h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                            <div
+                              className={`h-full transition-all duration-200 ${
+                                gpu.crashCutActive
+                                  ? 'bg-amber-500'
+                                  : gpuBarPct >= 88
+                                  ? 'bg-amber-500'
+                                  : 'bg-sky-500'
+                              }`}
+                              style={{ width: `${gpuBarPct}%` }}
+                            />
+                          </div>
+                          <span className="text-slate-700 shrink-0">
+                            {gpuUsedMb} MB / {gpuCapMb} MB
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-1.5 text-[10px] text-slate-500 tabular-nums">
+                          <div className="truncate">
+                            Display{' '}
+                            <span className="font-mono text-slate-700">
+                              {toMbExact(gpu.displayAndScratchBytes)}
+                            </span>
+                          </div>
+                          <div className="truncate text-center">
+                            Zoom Tiles{' '}
+                            <span className="font-mono text-slate-700">
+                              {toMbExact(gpu.activeZoomTilesBytes)}
+                            </span>
+                          </div>
+                          <div className="truncate text-right">
+                            L1 Bitmaps{' '}
+                            <span className="font-mono text-slate-700">
+                              {toMbExact(gpu.l1BitmapsBytes)}
+                            </span>
+                          </div>
+                        </div>
+
+                        {gpu.crashCutActive && (
+                          <div className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-amber-50 border border-amber-200 text-[10px] text-amber-800">
+                            <span>
+                              Reduced -{gpuCutPct || 25}% after GPU reset ({gpuCapMb} MB cap)
+                            </span>
+                            {onResetGpuCrashCap && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onResetGpuCrashCap();
+                                  if (getMemoryBreakdown) {
+                                    setMemoryBreakdown(getMemoryBreakdown());
+                                  }
+                                }}
+                                className="px-1.5 py-0.5 rounded bg-white border border-amber-300 text-amber-900 font-medium hover:bg-amber-100 transition-colors cursor-pointer shrink-0"
+                              >
+                                Reset Cap
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Activity Monitor Reopen / Hide Control */}
+          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-3">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                <Activity className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <span>Activity Monitor</span>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-snug">
+                Reopen the floating caching and indexing progress monitor after it auto-hides.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={!pdfDoc || !onToggleActivityMonitor}
+              onClick={() => onToggleActivityMonitor?.()}
+              title={
+                !pdfDoc
+                  ? 'Open a PDF document to view the Activity Monitor'
+                  : activityMonitorManualOpen
+                  ? 'Hide the floating Activity Monitor'
+                  : 'Show the floating Activity Monitor'
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border transition-colors shrink-0 ${
+                !pdfDoc || !onToggleActivityMonitor
+                  ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                  : activityMonitorManualOpen
+                  ? 'bg-slate-800 text-white border-slate-800 hover:bg-slate-700 cursor-pointer'
+                  : 'bg-white text-slate-800 border-slate-300 hover:border-blue-400 hover:text-blue-700 hover:bg-blue-50/40 cursor-pointer'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {activityMonitorManualOpen ? 'Hide Activity Monitor' : 'Show Activity Monitor'}
+              </span>
+            </button>
+          </div>
         </div>
       ) : activeTab === 'groups' ? (
         <div className="flex-1 min-h-0 flex flex-col px-4 py-3 gap-3 overflow-hidden">
@@ -3166,36 +3892,142 @@ export const SnapSettingsModal: React.FC<{
           <div className="flex items-start gap-2.5 p-2.5 rounded-md bg-cyan-50/70 border border-cyan-200/80 text-xs text-cyan-950">
             <SlidersHorizontal className="w-4 h-4 text-cyan-700 shrink-0 mt-0.5" />
             <p className="leading-snug">
-              Pixel (<span className="font-mono">px</span>) thresholds scale automatically with zoom;
-              point (<span className="font-mono">pt</span>) values are fixed in PDF document space (72 pt = 1 in). Changes save automatically.
+              Screen (<span className="font-mono">px</span>) snap radii stay comfortable as you zoom
+              and cap automatically on paper when zoomed way out. Reach distances are measured in
+              inches (<span className="font-mono">in</span>) on the PDF page. Changes save automatically.
             </p>
           </div>
 
-          <div className="space-y-2.5">
-            {fields.map((f) => (
-              <div
-                key={f.key}
-                className="flex items-center justify-between gap-4 p-2.5 rounded-md border border-slate-200 bg-slate-50/60"
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-slate-900">{f.label}</div>
-                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">{f.description}</div>
+          {/* Unsnapped Crosshair Toggle + Visual Guide Legend */}
+          <div className="p-2.5 rounded-md border border-slate-200 bg-white space-y-2">
+            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={showUnsnappedCrosshairs}
+                onChange={() => onToggleUnsnappedCrosshairs?.()}
+                className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+              />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900">
+                  Show alignment crosshairs when unsnapped
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <input
-                    type="number"
-                    min={f.min}
-                    max={f.max}
-                    step={f.step}
-                    aria-label={f.label}
-                    value={proximity[f.key]}
-                    onChange={(e) => handleFieldChange(f.key, e.target.value, f.min, f.max)}
-                    className="w-20 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
-                  />
-                  <span className="text-[11px] font-mono text-slate-500 w-5">{f.unit}</span>
+                <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                  Displays faint horizontal and vertical alignment guides through your cursor while
+                  drawing or measuring so you can line up with nearby walls and edges before snapping.
                 </div>
               </div>
-            ))}
+            </label>
+
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 pt-2 border-t border-slate-100 text-[11px] text-slate-600">
+              <div className="flex items-center gap-2">
+                <svg width="28" height="10" className="shrink-0 overflow-visible" aria-hidden="true">
+                  <line
+                    x1="0"
+                    y1="5"
+                    x2="28"
+                    y2="5"
+                    stroke="#94A3B8"
+                    strokeWidth="1.25"
+                    strokeDasharray="4 3"
+                    opacity="0.75"
+                  />
+                </svg>
+                <span>Unsnapped guide</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <svg width="28" height="10" className="shrink-0 overflow-visible" aria-hidden="true">
+                  <line
+                    x1="0"
+                    y1="5"
+                    x2="28"
+                    y2="5"
+                    stroke="#2563EB"
+                    strokeWidth="1.75"
+                    opacity="0.95"
+                  />
+                  <circle
+                    cx="14"
+                    cy="5"
+                    r="3"
+                    fill="#2563EB"
+                    stroke="#FFFFFF"
+                    strokeWidth="1"
+                  />
+                </svg>
+                <span className="font-medium text-blue-700">Snapped lock</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            {fields.map((f) => {
+              const isInch = f.unit === 'in';
+              const displayValue = isInch
+                ? reachDrafts[f.key as InchReachKey]
+                : pxDrafts[f.key as PxRadiusKey];
+              const effectivePt =
+                !isInch && f.maxPaperPt !== undefined
+                  ? resolveEffectiveSnapThresholdPt(proximity[f.key], currentScale, f.maxPaperPt)
+                  : null;
+              const realScaledReadout =
+                effectivePt !== null && isScaledBlueprint && distanceScale
+                  ? computeScaledDistanceLabel(0, 0, effectivePt, 0, distanceScale)
+                  : null;
+
+              return (
+                <div
+                  key={f.key}
+                  className="flex items-center justify-between gap-4 p-2.5 rounded-md border border-slate-200 bg-slate-50/60"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">{f.label}</div>
+                    <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                      {f.description}
+                    </div>
+                    {effectivePt !== null ? (
+                      <div className="text-[11px] text-blue-700/90 font-mono tabular-nums mt-1">
+                        At {Math.round(currentScale * 100)}% zoom:{' '}
+                        {(effectivePt / 72).toFixed(2)}&quot; on paper
+                        {realScaledReadout ? ` · ≈ ${realScaledReadout}` : ''}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-1">
+                        ({Number(proximity[f.key].toFixed(2))} pt on page)
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <input
+                      type="number"
+                      min={f.min}
+                      max={f.max}
+                      step="any"
+                      aria-label={f.label}
+                      value={displayValue}
+                      onFocus={() => {
+                        focusedProximityKeyRef.current = f.key;
+                      }}
+                      onChange={(e) =>
+                        handleFieldChange(f.key, e.target.value, f.min, f.max, f.unit)
+                      }
+                      onBlur={() => {
+                        focusedProximityKeyRef.current = null;
+                        commitFieldDraft(f.key, f.min, f.max, f.unit);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitFieldDraft(f.key, f.min, f.max, f.unit);
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      className="w-20 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                    />
+                    <span className="text-[11px] font-mono text-slate-500 w-5">{f.unit}</span>
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
         </div>
@@ -4175,6 +5007,29 @@ export const SnapSettingsModal: React.FC<{
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Reset Defaults</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shrink-0"
+          >
+            Done
+          </button>
+        </div>
+      ) : activeTab === 'performance' ? (
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              onChangeGeneralSettings?.({
+                ...generalSettings,
+                pageCacheBudgetMb: 1024,
+              })
+            }
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Reset Target (1 GB)</span>
           </button>
           <button
             type="button"
@@ -9291,4 +10146,432 @@ export const PrintSanitizationModal: React.FC<{
     </ModalShell>
   );
 };
+
+// =========================================================================
+// PRINT PAGES MODAL (Universal HTML-Iframe Canvas Print Pipeline)
+// =========================================================================
+export const PrintPagesModal: React.FC<{
+  open: boolean;
+  currentPage: number;
+  numPages: number;
+  pageQueues: PageQueue[];
+  activePageQueueId: string | null;
+  isPreparing: boolean;
+  progress: { current: number; total: number } | null;
+  onCancelPrepare: () => void;
+  onPrint: (params: {
+    pages: number[];
+    includeMarkups: boolean;
+    quality: 'standard' | 'high';
+  }) => void;
+  onClose: () => void;
+}> = ({
+  open,
+  currentPage,
+  numPages,
+  pageQueues,
+  activePageQueueId,
+  isPreparing,
+  progress,
+  onCancelPrepare,
+  onPrint,
+  onClose,
+}) => {
+  const queuesWithPages = useMemo(
+    () => pageQueues.filter((q) => q.pages.length > 0),
+    [pageQueues]
+  );
+
+  const [scope, setScope] = useState<'current' | 'all' | 'queue' | 'custom'>(() =>
+    numPages > 10 ? 'current' : 'all'
+  );
+  const [selectedQueueId, setSelectedQueueId] = useState<string>(() => {
+    if (activePageQueueId && queuesWithPages.some((q) => q.id === activePageQueueId)) {
+      return activePageQueueId;
+    }
+    return queuesWithPages[0]?.id ?? '';
+  });
+  const [customRange, setCustomRange] = useState<string>(`${Math.max(1, currentPage)}`);
+  const [includeMarkups, setIncludeMarkups] = useState<boolean>(true);
+  const [quality, setQuality] = useState<'standard' | 'high'>('standard');
+  const wasOpenRef = useRef<boolean>(false);
+
+  // Smart defaults ONLY when modal transitions false -> true
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
+    setScope(numPages > 10 ? 'current' : 'all');
+    const clampedCurrent = Math.min(Math.max(1, currentPage), Math.max(1, numPages));
+    setCustomRange(`${clampedCurrent}`);
+    setIncludeMarkups(true);
+    setQuality('standard');
+    const preferredQueueId =
+      activePageQueueId && queuesWithPages.some((q) => q.id === activePageQueueId)
+        ? activePageQueueId
+        : queuesWithPages[0]?.id ?? '';
+    setSelectedQueueId(preferredQueueId);
+  }, [open, numPages, currentPage, activePageQueueId, queuesWithPages]);
+
+  // Keep selectedQueueId valid if queues change
+  useEffect(() => {
+    if (queuesWithPages.length === 0) {
+      setSelectedQueueId('');
+      if (scope === 'queue') {
+        setScope(numPages > 10 ? 'current' : 'all');
+      }
+      return;
+    }
+    if (!queuesWithPages.some((q) => q.id === selectedQueueId)) {
+      const preferred =
+        activePageQueueId && queuesWithPages.some((q) => q.id === activePageQueueId)
+          ? activePageQueueId
+          : queuesWithPages[0].id;
+      setSelectedQueueId(preferred);
+    }
+  }, [queuesWithPages, selectedQueueId, activePageQueueId, scope, numPages]);
+
+  const selectedQueue = useMemo(
+    () => queuesWithPages.find((q) => q.id === selectedQueueId) ?? queuesWithPages[0] ?? null,
+    [queuesWithPages, selectedQueueId]
+  );
+
+  const customPages = useMemo(
+    () => (numPages > 0 ? parsePageRange(customRange, numPages) : []),
+    [customRange, numPages]
+  );
+
+  const resolvedPages = useMemo(() => {
+    if (numPages <= 0) return [];
+    if (scope === 'current') {
+      const p = Math.min(Math.max(1, currentPage), numPages);
+      return [p];
+    }
+    if (scope === 'all') {
+      return Array.from({ length: numPages }, (_, i) => i + 1);
+    }
+    if (scope === 'queue') {
+      if (!selectedQueue) return [];
+      return Array.from(
+        new Set(selectedQueue.pages.filter((p) => p >= 1 && p <= numPages))
+      ).sort((a, b) => a - b);
+    }
+    return customPages;
+  }, [scope, currentPage, numPages, selectedQueue, customPages]);
+
+  // Press Enter to print when idle and not focused on a button/select/link
+  useEffect(() => {
+    if (!open || isPreparing) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key !== 'Enter' ||
+        e.defaultPrevented ||
+        e.shiftKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey
+      ) {
+        return;
+      }
+      if (resolvedPages.length === 0) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName;
+      if (tag === 'BUTTON' || tag === 'A' || tag === 'SELECT') {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      onPrint({ pages: resolvedPages, includeMarkups, quality });
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [open, isPreparing, resolvedPages, includeMarkups, quality, onPrint]);
+
+  if (!open) return null;
+
+  const progressCurrent = progress?.current ?? 0;
+  const progressTotal = progress?.total ?? Math.max(1, resolvedPages.length);
+  const progressPct =
+    progressTotal > 0 ? Math.min(100, Math.round((progressCurrent / progressTotal) * 100)) : 0;
+
+  return (
+    <ModalShell
+      title="Print Pages"
+      onClose={isPreparing ? onCancelPrepare : onClose}
+      maxWidth="max-w-md"
+      overlayId="print-pages-modal"
+    >
+      <div className="space-y-4">
+        <div className={isPreparing ? 'space-y-4 opacity-60 pointer-events-none select-none' : 'space-y-4'}>
+          {/* Pages to Print */}
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-slate-700">
+              Pages to Print
+            </label>
+
+            {/* 1. Current page */}
+            <label
+              className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border cursor-pointer transition-colors ${
+                scope === 'current'
+                  ? 'border-blue-500 bg-blue-50/50'
+                  : 'border-slate-200 bg-white hover:bg-slate-50'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <input
+                  type="radio"
+                  name="hez-print-scope"
+                  checked={scope === 'current'}
+                  disabled={isPreparing}
+                  onChange={() => setScope('current')}
+                  className="accent-blue-600"
+                />
+                <span className="text-xs font-medium text-slate-900">Current page</span>
+              </div>
+              <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                Page {currentPage}
+              </span>
+            </label>
+
+            {/* 2. All pages */}
+            <div
+              className={`px-3 py-2 rounded-lg border transition-colors ${
+                scope === 'all'
+                  ? 'border-blue-500 bg-blue-50/50'
+                  : 'border-slate-200 bg-white hover:bg-slate-50'
+              }`}
+            >
+              <label className="flex items-center justify-between gap-2 cursor-pointer">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="radio"
+                    name="hez-print-scope"
+                    checked={scope === 'all'}
+                    disabled={isPreparing}
+                    onChange={() => setScope('all')}
+                    className="accent-blue-600"
+                  />
+                  <span className="text-xs font-medium text-slate-900">All pages</span>
+                </div>
+                <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                  1–{numPages}
+                </span>
+              </label>
+              {numPages > 25 && scope === 'all' && (
+                <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-amber-700 bg-amber-50 border border-amber-200/80 rounded px-2 py-1">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                  <span>Preparing {numPages} pages for print may take a moment.</span>
+                </div>
+              )}
+            </div>
+
+            {/* 3. Page Queue */}
+            <div
+              className={`px-3 py-2 rounded-lg border transition-colors ${
+                queuesWithPages.length === 0
+                  ? 'border-slate-200 bg-slate-50/70 opacity-70'
+                  : scope === 'queue'
+                  ? 'border-blue-500 bg-blue-50/50'
+                  : 'border-slate-200 bg-white hover:bg-slate-50'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  className={`flex items-center gap-2 ${
+                    queuesWithPages.length === 0 ? 'cursor-not-allowed' : 'cursor-pointer'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="hez-print-scope"
+                    checked={scope === 'queue'}
+                    disabled={isPreparing || queuesWithPages.length === 0}
+                    onChange={() => setScope('queue')}
+                    className="accent-blue-600"
+                  />
+                  <span className="text-xs font-medium text-slate-900">Page Queue</span>
+                </label>
+
+                {queuesWithPages.length === 0 ? (
+                  <span className="text-[11px] text-slate-400">No pages queued yet</span>
+                ) : queuesWithPages.length === 1 ? (
+                  <span className="text-[11px] font-mono tabular-nums text-slate-600 truncate max-w-[210px]">
+                    {queuesWithPages[0].name} ({queuesWithPages[0].pages.length}{' '}
+                    {queuesWithPages[0].pages.length === 1 ? 'page' : 'pages'})
+                  </span>
+                ) : (
+                  <select
+                    value={selectedQueue?.id ?? ''}
+                    disabled={isPreparing}
+                    onChange={(e) => {
+                      setSelectedQueueId(e.target.value);
+                      setScope('queue');
+                    }}
+                    aria-label="Select Page Queue to print"
+                    className="max-w-[210px] px-2 py-1 text-[11px] font-medium bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                  >
+                    {queuesWithPages.map((q) => (
+                      <option key={q.id} value={q.id}>
+                        {q.name} ({q.pages.length} {q.pages.length === 1 ? 'page' : 'pages'})
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            </div>
+
+            {/* 4. Custom pages */}
+            <div
+              onClick={() => {
+                if (!isPreparing && scope !== 'custom') {
+                  setScope('custom');
+                }
+              }}
+              className={`px-3 py-2 rounded-lg border transition-colors cursor-pointer space-y-1.5 ${
+                scope === 'custom'
+                  ? 'border-blue-500 bg-blue-50/50'
+                  : 'border-slate-200 bg-white hover:bg-slate-50'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="hez-print-scope"
+                    checked={scope === 'custom'}
+                    disabled={isPreparing}
+                    onChange={() => setScope('custom')}
+                    className="accent-blue-600"
+                  />
+                  <span className="text-xs font-medium text-slate-900">Custom pages</span>
+                </label>
+                {scope === 'custom' && (
+                  <span
+                    className={`text-[11px] font-mono tabular-nums ${
+                      customPages.length > 0 ? 'text-blue-700' : 'text-slate-400'
+                    }`}
+                  >
+                    {customPages.length} {customPages.length === 1 ? 'page' : 'pages'} matched
+                  </span>
+                )}
+              </div>
+              <input
+                type="text"
+                value={customRange}
+                disabled={isPreparing}
+                onFocus={() => setScope('custom')}
+                onChange={(e) => {
+                  setCustomRange(e.target.value);
+                  if (scope !== 'custom') setScope('custom');
+                }}
+                placeholder="e.g. 1-5, 12, 18-20"
+                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+          </div>
+
+          {/* Compact Options */}
+          <div className="space-y-3 pt-2 border-t border-slate-100">
+            <label className="flex items-center gap-2 text-xs text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeMarkups}
+                disabled={isPreparing}
+                onChange={(e) => setIncludeMarkups(e.target.checked)}
+                className="accent-blue-600"
+              />
+              <span className="font-medium">Include annotations &amp; markups</span>
+            </label>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-700">
+                Print Quality
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    { id: 'standard' as const, label: 'Standard (Fast, ~180 DPI)' },
+                    { id: 'high' as const, label: 'High (~250 DPI)' },
+                  ]
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={isPreparing}
+                    onClick={() => setQuality(opt.id)}
+                    className={`px-2.5 py-1.5 rounded-md border text-[11px] font-medium text-center transition-colors cursor-pointer ${
+                      quality === opt.id
+                        ? 'bg-blue-50 border-blue-500 text-blue-800'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Footer / Progress State */}
+        {isPreparing ? (
+          <div className="pt-3 border-t border-slate-200 space-y-2.5">
+            <div className="flex items-center justify-between text-xs text-slate-700">
+              <span className="flex items-center gap-1.5 font-medium">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                <span>
+                  Preparing page {progressCurrent} / {progressTotal}...
+                </span>
+              </span>
+              <span className="font-mono tabular-nums text-[11px] text-slate-500">
+                {progressPct}%
+              </span>
+            </div>
+            <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-blue-600 rounded-full transition-all duration-150"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={onCancelPrepare}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={resolvedPages.length === 0}
+              onClick={() => onPrint({ pages: resolvedPages, includeMarkups, quality })}
+              className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs disabled:opacity-40 cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>
+                Print ({resolvedPages.length} {resolvedPages.length === 1 ? 'page' : 'pages'})
+              </span>
+            </button>
+          </div>
+        )}
+      </div>
+    </ModalShell>
+  );
+};
+
 

@@ -101,6 +101,7 @@ import {
   ToolLineCapListMap,
   ToolSnapSettings,
   ToolSnapSettingsMap,
+  ViewHistoryEntry,
   ZoomMode,
 } from '../types/pdf';
 import {
@@ -201,6 +202,7 @@ interface RibbonToolbarProps {
   numPages: number;
   onJumpToPage: (page: number) => void;
   scale: number;
+  minScale?: number;
   onZoomStep: (delta: number) => void;
   nudgeStepPt: number;
   onNudgeStepChange: (pt: number) => void;
@@ -241,12 +243,21 @@ interface RibbonToolbarProps {
   onRestoreRichTextFocus?: () => void;
   pagesPanelOpen?: boolean;
   onTogglePagesPanel?: (anchorRect: { left: number; top: number }) => void;
+  pageQueueModeActive?: boolean;
+  pageQueueCount?: number;
+  onTogglePageQueueMode?: () => void;
   quickTagSettings?: QuickTagSettings;
   onUpdateQuickTagSettings?: (patch: Partial<QuickTagSettings>) => void;
   onResetQuickTagSettings?: () => void;
   onCreateQuickTag?: (text: string) => boolean;
   showTagInput?: boolean;
+  isBlueprintMode?: boolean;
   onFutureButtonClick?: () => void;
+  viewHistory?: ViewHistoryEntry[];
+  viewHistoryIndex?: number;
+  onPreviousView?: () => void;
+  onNextView?: () => void;
+  onJumpToViewHistoryIndex?: (index: number) => void;
 }
 
 interface LargeButtonProps {
@@ -537,6 +548,82 @@ const CapAlignIcon: React.FC<{ align: LineCapAlign }> = ({ align }) => {
   );
 };
 
+/** Overlapping-pages + left-arrow icon for Previous View */
+const PreviousViewIcon: React.FC = () => (
+  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" className="shrink-0">
+    <rect
+      x="2"
+      y="2"
+      width="7"
+      height="7"
+      rx="1.2"
+      stroke="currentColor"
+      strokeWidth="1.25"
+    />
+    <rect
+      x="5.5"
+      y="6.5"
+      width="8"
+      height="7.5"
+      rx="1.2"
+      fill="white"
+      stroke="currentColor"
+      strokeWidth="1.25"
+    />
+    <path
+      d="M14.5 4.2H9.8"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+    />
+    <path
+      d="M11.6 2.3L9.5 4.2L11.6 6.1"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+/** Overlapping-pages + right-arrow icon for Next View */
+const NextViewIcon: React.FC = () => (
+  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" className="shrink-0">
+    <rect
+      x="2.5"
+      y="2"
+      width="8"
+      height="7.5"
+      rx="1.2"
+      stroke="currentColor"
+      strokeWidth="1.25"
+    />
+    <rect
+      x="6"
+      y="5.5"
+      width="8"
+      height="8"
+      rx="1.2"
+      fill="white"
+      stroke="currentColor"
+      strokeWidth="1.25"
+    />
+    <path
+      d="M1.5 11.8H6.5"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+    />
+    <path
+      d="M4.7 9.9L6.8 11.8L4.7 13.7"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
 const FRACTION_PRECISION_OPTIONS: Array<{ value: FractionPrecision; label: string }> = [
   { value: 'none', label: 'No rounding' },
   { value: '64', label: '1/64' },
@@ -812,6 +899,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   numPages,
   onJumpToPage,
   scale,
+  minScale = 0.5,
   onZoomStep,
   nudgeStepPt,
   onNudgeStepChange,
@@ -848,15 +936,28 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onRestoreRichTextFocus,
   pagesPanelOpen = false,
   onTogglePagesPanel,
+  pageQueueModeActive = false,
+  pageQueueCount = 0,
+  onTogglePageQueueMode,
   quickTagSettings = DEFAULT_QUICK_TAG_SETTINGS,
   onUpdateQuickTagSettings,
   onResetQuickTagSettings,
   onCreateQuickTag,
   showTagInput = true,
+  isBlueprintMode = false,
   onFutureButtonClick,
+  viewHistory = [],
+  viewHistoryIndex = -1,
+  onPreviousView,
+  onNextView,
+  onJumpToViewHistoryIndex,
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [prevViewMenuOpen, setPrevViewMenuOpen] = useState(false);
+  const [prevViewMenuPos, setPrevViewMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [nextViewMenuOpen, setNextViewMenuOpen] = useState(false);
+  const [nextViewMenuPos, setNextViewMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
   const [zoomMenuPos, setZoomMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [rotateMenuOpen, setRotateMenuOpen] = useState(false);
@@ -909,6 +1010,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
   const nudgeWrapRef = useRef<HTMLDivElement | null>(null);
   const nudgeMenuRef = useRef<HTMLDivElement | null>(null);
+  const prevViewWrapRef = useRef<HTMLDivElement | null>(null);
+  const prevViewMenuRef = useRef<HTMLDivElement | null>(null);
+  const nextViewWrapRef = useRef<HTMLDivElement | null>(null);
+  const nextViewMenuRef = useRef<HTMLDivElement | null>(null);
   const zoomWrapRef = useRef<HTMLDivElement | null>(null);
   const zoomMenuRef = useRef<HTMLDivElement | null>(null);
   const rotateWrapRef = useRef<HTMLDivElement | null>(null);
@@ -945,6 +1050,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const measureAdvMenuRef = useRef<HTMLDivElement | null>(null);
   const capAdvMenuRef = useRef<HTMLDivElement | null>(null);
   const typewriterSplitRef = useRef<HTMLDivElement | null>(null);
+  const pagesSplitRef = useRef<HTMLDivElement | null>(null);
   const homeSavedTextBtnRef = useRef<HTMLButtonElement | null>(null);
   const homeSavedTextProbeRef = useRef<HTMLSpanElement | null>(null);
   const savedTextFullLabel = savedTextCount === 0 ? 'Add Text' : 'Saved Text';
@@ -1128,9 +1234,22 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     setPageDraft(String(currentPage));
   }, [currentPage]);
 
+  const canGoBack = viewHistoryIndex > 0 && viewHistory.length > 0;
+  const canGoForward = viewHistoryIndex >= 0 && viewHistoryIndex < viewHistory.length - 1;
+
+  useEffect(() => {
+    if (!canGoBack) setPrevViewMenuOpen(false);
+  }, [canGoBack]);
+
+  useEffect(() => {
+    if (!canGoForward) setNextViewMenuOpen(false);
+  }, [canGoForward]);
+
   // Close standard popovers on outside click / Escape
   const anyStandardMenuOpen =
     nudgeOpen ||
+    prevViewMenuOpen ||
+    nextViewMenuOpen ||
     zoomMenuOpen ||
     rotateMenuOpen ||
     fontDropOpen ||
@@ -1162,6 +1281,20 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         !nudgeMenuRef.current?.contains(target)
       ) {
         setNudgeOpen(false);
+      }
+      if (
+        prevViewMenuOpen &&
+        !prevViewWrapRef.current?.contains(target) &&
+        !prevViewMenuRef.current?.contains(target)
+      ) {
+        setPrevViewMenuOpen(false);
+      }
+      if (
+        nextViewMenuOpen &&
+        !nextViewWrapRef.current?.contains(target) &&
+        !nextViewMenuRef.current?.contains(target)
+      ) {
+        setNextViewMenuOpen(false);
       }
       if (
         zoomMenuOpen &&
@@ -1302,6 +1435,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setNudgeOpen(false);
+        setPrevViewMenuOpen(false);
+        setNextViewMenuOpen(false);
         setZoomMenuOpen(false);
         setRotateMenuOpen(false);
         setFontDropOpen(false);
@@ -1331,6 +1466,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     anyStandardMenuOpen,
     snapDropOpen,
     nudgeOpen,
+    prevViewMenuOpen,
+    nextViewMenuOpen,
     zoomMenuOpen,
     rotateMenuOpen,
     fontDropOpen,
@@ -1355,6 +1492,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const handledStampDropNonceRef = useRef(0);
   const skipNextStampDropCloseRef = useRef(false);
   useEffect(() => {
+    setPrevViewMenuOpen(false);
+    setNextViewMenuOpen(false);
     setSnapDropOpen(false);
     setMeasureAdvOpen(false);
     setCapAdvOpen(false);
@@ -2257,6 +2396,66 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     </div>
   );
 
+  const renderSignaturesStampsTagBlock = () =>
+    showTagInput ? (
+      <div className="flex flex-col justify-center gap-0.5 h-[64px] shrink-0">
+        {renderSignaturesDropdown('stack-3')}
+        {renderStampsDropdown('stack-3')}
+        <div
+          ref={quickTagWrapRef}
+          className="w-0 min-w-full flex items-center gap-0.5 h-[20px]"
+        >
+          <input
+            type="text"
+            value={quickTagText}
+            onChange={(e) => setQuickTagText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                e.stopPropagation();
+                const created = onCreateQuickTag?.(quickTagText);
+                if (created) {
+                  setQuickTagText('');
+                }
+              } else if (e.key === 'Escape') {
+                e.currentTarget.blur();
+              }
+            }}
+            disabled={numPages === 0}
+            placeholder="Tag..."
+            title="Type short tag text and press Enter to place centered at top of current page"
+            aria-label="Quick tag input"
+            className="w-0 min-w-0 flex-1 h-full px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-400/50 disabled:opacity-45 disabled:bg-slate-100"
+          />
+          <button
+            ref={quickTagBtnRef}
+            type="button"
+            onClick={() => {
+              if (!quickTagOpen && quickTagBtnRef.current) {
+                setQuickTagPos(computeFixedPos(quickTagBtnRef.current, 268));
+              }
+              setQuickTagOpen((v) => !v);
+            }}
+            title="Quick Tag Settings (top margin, font size, color, background)"
+            aria-label="Quick Tag settings"
+            aria-expanded={quickTagOpen}
+            className={`h-full w-[20px] flex items-center justify-center rounded border transition-colors shrink-0 ${
+              quickTagOpen
+                ? 'bg-blue-50 text-blue-700 border-blue-300'
+                : 'bg-white text-slate-600 border-slate-300 hover:text-slate-900 hover:bg-slate-100'
+            }`}
+          >
+            <SlidersHorizontal className="w-3 h-3" />
+          </button>
+        </div>
+      </div>
+    ) : (
+      <div className="flex flex-col gap-0.5 h-[64px] shrink-0">
+        {renderSignaturesDropdown('stack-2')}
+        {renderStampsDropdown('stack-2')}
+      </div>
+    );
+
   return (
     <div
       data-ribbon-toolbar="true"
@@ -2303,6 +2502,206 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         </div>
 
         <div className="flex items-center gap-2.5 text-[11px] text-slate-600 whitespace-nowrap shrink-0">
+          {/* Previous View / Next View Split Buttons */}
+          <div className="flex items-center bg-white border border-slate-200 rounded h-6 overflow-hidden">
+            <div ref={prevViewWrapRef} className="flex items-center h-full">
+              <button
+                type="button"
+                disabled={!canGoBack}
+                title="Previous View (Alt+Left)"
+                aria-label="Previous View"
+                onClick={() => {
+                  setPrevViewMenuOpen(false);
+                  setNextViewMenuOpen(false);
+                  onPreviousView?.();
+                }}
+                className="flex items-center justify-center px-1.5 h-full text-slate-700 hover:bg-slate-100 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
+              >
+                <PreviousViewIcon />
+              </button>
+              <button
+                type="button"
+                disabled={!canGoBack}
+                title="Previous Views History"
+                aria-label="Previous Views History"
+                aria-expanded={prevViewMenuOpen}
+                onClick={(e) => {
+                  if (!prevViewMenuOpen) {
+                    setPrevViewMenuPos(
+                      computeFixedPos(prevViewWrapRef.current || e.currentTarget, 240)
+                    );
+                  }
+                  setNextViewMenuOpen(false);
+                  setPrevViewMenuOpen((v) => !v);
+                }}
+                className={`flex items-center justify-center px-0.5 h-full border-l border-slate-100 transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent ${
+                  prevViewMenuOpen
+                    ? 'bg-blue-50 text-blue-700'
+                    : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+                }`}
+              >
+                <ChevronDown className="w-2.5 h-2.5" />
+              </button>
+
+              <OverlayPortal id="ribbon-prev-view-menu" open={prevViewMenuOpen && canGoBack}>
+                {({ zIndex, bringToFront }) => (
+                  <div
+                    ref={prevViewMenuRef}
+                    onPointerDownCapture={bringToFront}
+                    style={{ top: prevViewMenuPos.top, left: prevViewMenuPos.left, zIndex }}
+                    className="fixed w-60 max-h-64 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-xl py-1 text-left text-xs text-slate-700"
+                  >
+                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                      Previous Views
+                    </div>
+                    {Array.from({ length: Math.max(0, viewHistoryIndex) }, (_, offset) => {
+                      const targetIndex = viewHistoryIndex - 1 - offset;
+                      const entry = viewHistory[targetIndex];
+                      if (!entry) return null;
+                      return (
+                        <button
+                          key={entry.id}
+                          type="button"
+                          onClick={() => {
+                            onJumpToViewHistoryIndex?.(targetIndex);
+                            setPrevViewMenuOpen(false);
+                          }}
+                          className="w-full px-2.5 py-1.5 flex items-center gap-1.5 hover:bg-blue-50 hover:text-blue-700 text-left transition-colors"
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                            {isBlueprintMode && entry.sheetNumber ? (
+                              <>
+                                <span className="font-semibold text-slate-800 truncate">
+                                  {entry.sheetNumber}
+                                </span>
+                                <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
+                                  p.{entry.pageNumber}
+                                </span>
+                              </>
+                            ) : (
+                              <span className="font-medium text-slate-800 shrink-0 tabular-nums">
+                                Page {entry.pageNumber}
+                              </span>
+                            )}
+                            {entry.label && (
+                              <span className="text-[10px] text-slate-400 truncate">
+                                · {entry.label}
+                              </span>
+                            )}
+                          </span>
+                          <span className="ml-auto font-mono tabular-nums text-[10px] text-slate-500 bg-slate-100 px-1 py-0.5 rounded shrink-0">
+                            {Math.round(entry.scale * 100)}%
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </OverlayPortal>
+            </div>
+
+            <div className="w-px h-4 bg-slate-200 shrink-0" />
+
+            <div ref={nextViewWrapRef} className="flex items-center h-full">
+              <button
+                type="button"
+                disabled={!canGoForward}
+                title="Next View (Alt+Right)"
+                aria-label="Next View"
+                onClick={() => {
+                  setPrevViewMenuOpen(false);
+                  setNextViewMenuOpen(false);
+                  onNextView?.();
+                }}
+                className="flex items-center justify-center px-1.5 h-full text-slate-700 hover:bg-slate-100 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
+              >
+                <NextViewIcon />
+              </button>
+              <button
+                type="button"
+                disabled={!canGoForward}
+                title="Next Views History"
+                aria-label="Next Views History"
+                aria-expanded={nextViewMenuOpen}
+                onClick={(e) => {
+                  if (!nextViewMenuOpen) {
+                    setNextViewMenuPos(
+                      computeFixedPos(nextViewWrapRef.current || e.currentTarget, 240)
+                    );
+                  }
+                  setPrevViewMenuOpen(false);
+                  setNextViewMenuOpen((v) => !v);
+                }}
+                className={`flex items-center justify-center px-0.5 h-full border-l border-slate-100 transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent ${
+                  nextViewMenuOpen
+                    ? 'bg-blue-50 text-blue-700'
+                    : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+                }`}
+              >
+                <ChevronDown className="w-2.5 h-2.5" />
+              </button>
+
+              <OverlayPortal id="ribbon-next-view-menu" open={nextViewMenuOpen && canGoForward}>
+                {({ zIndex, bringToFront }) => (
+                  <div
+                    ref={nextViewMenuRef}
+                    onPointerDownCapture={bringToFront}
+                    style={{ top: nextViewMenuPos.top, left: nextViewMenuPos.left, zIndex }}
+                    className="fixed w-60 max-h-64 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-xl py-1 text-left text-xs text-slate-700"
+                  >
+                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                      Next Views
+                    </div>
+                    {Array.from(
+                      { length: Math.max(0, viewHistory.length - 1 - viewHistoryIndex) },
+                      (_, offset) => {
+                        const targetIndex = viewHistoryIndex + 1 + offset;
+                        const entry = viewHistory[targetIndex];
+                        if (!entry) return null;
+                        return (
+                          <button
+                            key={entry.id}
+                            type="button"
+                            onClick={() => {
+                              onJumpToViewHistoryIndex?.(targetIndex);
+                              setNextViewMenuOpen(false);
+                            }}
+                            className="w-full px-2.5 py-1.5 flex items-center gap-1.5 hover:bg-blue-50 hover:text-blue-700 text-left transition-colors"
+                          >
+                            <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                              {isBlueprintMode && entry.sheetNumber ? (
+                                <>
+                                  <span className="font-semibold text-slate-800 truncate">
+                                    {entry.sheetNumber}
+                                  </span>
+                                  <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
+                                    p.{entry.pageNumber}
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="font-medium text-slate-800 shrink-0 tabular-nums">
+                                  Page {entry.pageNumber}
+                                </span>
+                              )}
+                              {entry.label && (
+                                <span className="text-[10px] text-slate-400 truncate">
+                                  · {entry.label}
+                                </span>
+                              )}
+                            </span>
+                            <span className="ml-auto font-mono tabular-nums text-[10px] text-slate-500 bg-slate-100 px-1 py-0.5 rounded shrink-0">
+                              {Math.round(entry.scale * 100)}%
+                            </span>
+                          </button>
+                        );
+                      }
+                    )}
+                  </div>
+                )}
+              </OverlayPortal>
+            </div>
+          </div>
+
           {/* Page Selector */}
           <div className="flex items-center gap-0.5 font-mono tabular-nums bg-white border border-slate-200 rounded px-1 h-6">
             <button
@@ -2321,6 +2720,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               aria-label="Current page number"
               value={pageDraft}
               onChange={(e) => setPageDraft(e.target.value)}
+              onFocus={(e) => e.currentTarget.select()}
+              onMouseUp={(e) => {
+                if (document.activeElement === e.currentTarget) {
+                  e.preventDefault();
+                }
+              }}
               onBlur={() => {
                 const parsed = parseInt(pageDraft, 10);
                 if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= (numPages || 1)) {
@@ -2353,8 +2758,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             <div className="flex items-center gap-0.5 font-mono tabular-nums bg-white border border-slate-200 rounded px-1 h-6">
               <button
                 type="button"
+                disabled={scale <= minScale + 0.001}
                 onClick={() => onZoomStep(-0.15)}
-                className="p-0.5 rounded hover:bg-slate-100 text-slate-700"
+                className="p-0.5 rounded hover:bg-slate-100 text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
                 title="Zoom Out"
               >
                 <ZoomOut className="w-3.5 h-3.5" />
@@ -2369,7 +2775,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   }
                   setZoomMenuOpen((v) => !v);
                 }}
-                title="Zoom & Fit Options"
+                onDoubleClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setZoomMenuOpen(false);
+                  onZoomAction('fit-width');
+                }}
+                title="Zoom & Fit Options (Double-click for Fit Width)"
                 className={`flex items-center gap-0.5 px-1.5 text-[11px] font-semibold rounded min-w-[58px] justify-center transition-colors ${
                   zoomMenuOpen
                     ? 'bg-blue-50 text-blue-700'
@@ -2746,65 +3158,20 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         {activeTab === 'home' && (
           <>
             <RibbonGroup label="Comment">
-              {/* Split Typewriter Button + Stacked Signatures & Stamps (+ Optional Quick Tag) */}
+              {/* Split Typewriter Button + Full-Size Measure (Blueprint Mode) or Stacked Signatures & Stamps (+ Optional Quick Tag) */}
               {renderSplitTypewriterButton(false)}
-              {showTagInput ? (
-                <div className="flex flex-col justify-center gap-0.5 h-[64px] shrink-0">
-                  {renderSignaturesDropdown('stack-3')}
-                  {renderStampsDropdown('stack-3')}
-                  <div
-                    ref={quickTagWrapRef}
-                    className="w-0 min-w-full flex items-center gap-0.5 h-[20px]"
-                  >
-                    <input
-                      type="text"
-                      value={quickTagText}
-                      onChange={(e) => setQuickTagText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          const created = onCreateQuickTag?.(quickTagText);
-                          if (created) {
-                            setQuickTagText('');
-                          }
-                        } else if (e.key === 'Escape') {
-                          e.currentTarget.blur();
-                        }
-                      }}
-                      disabled={numPages === 0}
-                      placeholder="Tag..."
-                      title="Type short tag text and press Enter to place centered at top of current page"
-                      aria-label="Quick tag input"
-                      className="w-0 min-w-0 flex-1 h-full px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-400/50 disabled:opacity-45 disabled:bg-slate-100"
-                    />
-                    <button
-                      ref={quickTagBtnRef}
-                      type="button"
-                      onClick={() => {
-                        if (!quickTagOpen && quickTagBtnRef.current) {
-                          setQuickTagPos(computeFixedPos(quickTagBtnRef.current, 268));
-                        }
-                        setQuickTagOpen((v) => !v);
-                      }}
-                      title="Quick Tag Settings (top margin, font size, color, background)"
-                      aria-label="Quick Tag settings"
-                      aria-expanded={quickTagOpen}
-                      className={`h-full w-[20px] flex items-center justify-center rounded border transition-colors shrink-0 ${
-                        quickTagOpen
-                          ? 'bg-blue-50 text-blue-700 border-blue-300'
-                          : 'bg-white text-slate-600 border-slate-300 hover:text-slate-900 hover:bg-slate-100'
-                      }`}
-                    >
-                      <SlidersHorizontal className="w-3 h-3" />
-                    </button>
-                  </div>
-                </div>
+              {isBlueprintMode ? (
+                <LargeRibbonButton
+                  icon={<Ruler className="w-[18px] h-[18px]" />}
+                  label="Measure"
+                  title="Measure Tool — Click to place once, double-click to lock"
+                  active={activeTool === 'distance'}
+                  locked={lockedTool === 'distance'}
+                  onClick={(e) => onSelectTool('distance', e.detail >= 2)}
+                  onDoubleClick={() => onLockTool('distance')}
+                />
               ) : (
-                <div className="flex flex-col gap-0.5 h-[64px] shrink-0">
-                  {renderSignaturesDropdown('stack-2')}
-                  {renderStampsDropdown('stack-2')}
-                </div>
+                renderSignaturesStampsTagBlock()
               )}
               <LargeRibbonButton
                 icon={<Highlighter className="w-[18px] h-[18px]" />}
@@ -2828,8 +3195,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 />
                 <SmallRibbonButton
                   icon={<SearchCheck className="w-3.5 h-3.5" />}
-                  label="Search & Highlight"
-                  title="Search text and highlight matches"
+                  label="Search"
+                  title="Search text and highlight matches (Ctrl+F)"
                   active={searchBarOpen}
                   onClick={onToggleSearchBar}
                 />
@@ -2963,30 +3330,80 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   onClick={onOpenExtractModal}
                 />
               </div>
-              <button
-                type="button"
+              <div
+                ref={pagesSplitRef}
                 data-pages-panel-trigger="true"
-                disabled={numPages === 0}
-                onClick={(e) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const panelWidth = 312;
-                  const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
-                  const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
-                  onTogglePagesPanel?.({ left, top });
-                }}
-                title="Open floating Pages panel to inspect, jump to, and reorder imported PDF page groups"
-                className={`relative group flex flex-col items-center justify-center gap-1 px-2.5 py-1.5 min-w-[54px] h-[64px] rounded-md text-[11px] font-medium leading-tight transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                className={`relative flex flex-col w-[64px] h-[64px] rounded-md select-none shrink-0 border transition-colors ${
                   numPages === 0
-                    ? 'opacity-40 cursor-not-allowed text-slate-400'
+                    ? 'border-transparent opacity-40 text-slate-400'
                     : pagesPanelOpen
-                    ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
-                    : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+                    ? 'bg-blue-50 text-blue-700 border-blue-300'
+                    : pageQueueModeActive
+                    ? 'border-red-300 text-slate-700'
+                    : 'border-transparent text-slate-700 hover:border-slate-200'
                 }`}
               >
-                <Layers className="w-[18px] h-[18px]" />
-                <span>Pages</span>
-              </button>
+                <button
+                  type="button"
+                  disabled={numPages === 0}
+                  onClick={() => {
+                    const rect = pagesSplitRef.current?.getBoundingClientRect();
+                    const panelWidth = 312;
+                    const left = rect
+                      ? Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8))
+                      : 24;
+                    const top = rect
+                      ? Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64))
+                      : 120;
+                    onTogglePagesPanel?.({ left, top });
+                  }}
+                  title="Open floating Pages panel to inspect, jump to, and reorder imported PDF page groups"
+                  className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 rounded-t-[5px] text-[11px] font-medium leading-none transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                    numPages === 0
+                      ? 'cursor-not-allowed text-slate-400'
+                      : pagesPanelOpen
+                      ? 'bg-blue-50 text-blue-700'
+                      : 'hover:bg-slate-100 hover:text-slate-950'
+                  }`}
+                >
+                  <Layers className="w-[17px] h-[17px]" />
+                  <span className="tracking-[-0.01em]">Pages</span>
+                </button>
+                <button
+                  type="button"
+                  data-page-queue-trigger="true"
+                  disabled={numPages === 0}
+                  aria-pressed={pageQueueModeActive}
+                  title="Page Queue — Counts pages; useful for printing, extracting, deleting, rotating, or handing off sheet sets"
+                  onClick={() => onTogglePageQueueMode?.()}
+                  className={`relative flex-1 w-full rounded-b-[5px] border-t flex items-center justify-center gap-1 px-1 text-[10px] font-medium leading-none transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                    numPages === 0
+                      ? 'cursor-not-allowed border-slate-200 bg-slate-50/70 text-slate-400'
+                      : pageQueueModeActive
+                      ? 'bg-red-600 text-white border border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700 z-10'
+                      : pagesPanelOpen
+                      ? 'border-blue-200 bg-blue-100/60 text-blue-700 hover:bg-blue-100'
+                      : 'border-slate-200 bg-slate-50/90 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                  }`}
+                >
+                  <span>Queue</span>
+                  {!pageQueueModeActive && pageQueueCount > 0 && (
+                    <span
+                      title={`${pageQueueCount} saved page ${pageQueueCount === 1 ? 'queue' : 'queues'} on this PDF`}
+                      className="inline-flex items-center justify-center min-w-[13px] h-[13px] px-1 rounded-full bg-slate-600 text-white text-[9px] font-bold leading-none tabular-nums"
+                    >
+                      {pageQueueCount}
+                    </span>
+                  )}
+                </button>
+              </div>
             </RibbonGroup>
+
+            {isBlueprintMode && (
+              <RibbonGroup label="Sign & Stamp">
+                {renderSignaturesStampsTagBlock()}
+              </RibbonGroup>
+            )}
 
             <RibbonGroup label="Forms" isLast>
               <LargeRibbonButton

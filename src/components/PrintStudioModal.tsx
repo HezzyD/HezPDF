@@ -1,0 +1,5809 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  BookmarkPlus,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Crop,
+  FileText,
+  FlipHorizontal2,
+  History,
+  Loader2,
+  Maximize2,
+  Minus,
+  MoveHorizontal,
+  Pencil,
+  Plus,
+  Printer,
+  RotateCcw,
+  Scan,
+  Trash2,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import type {
+  DistanceScale,
+  MeasureSettings,
+  NamedPrintPreset,
+  PageDimension,
+  PageQueue,
+  PdfAnnotation,
+  PrintCustomPaperSize,
+  PrintHistoryEntry,
+  PrintOrientationMode,
+  PrintRegionNorm,
+  PrintSettings,
+  PrintSubsetMode,
+  PrintWhatMode,
+} from '../types/pdf';
+import {
+  BUILTIN_PRINT_PAPER_SIZES,
+  loadCustomPrintPaperSizes,
+  loadNamedPrintPresets,
+  loadPrintDefaults,
+  saveCustomPrintPaperSizes,
+  saveNamedPrintPresets,
+  savePrintDefaults,
+} from '../utils/settingsPersistence';
+import { formatPageRange, normalizeQueuePages } from '../utils/pageQueues';
+import { parsePageRange } from '../utils/pdfOperations';
+import { pageRenderCache } from '../utils/pageRenderCache';
+import { drawAnnotationsOnThumbnailCanvas } from '../utils/thumbnailAnnotations';
+import { OverlayPortal } from '../utils/uiStacking';
+
+export const PRINTABLE_MARGIN_IN = 0.18;
+const FALLBACK_DOC_W_IN = 8.5;
+const FALLBACK_DOC_H_IN = 11;
+const INK_WHITE_THRESHOLD = 245;
+
+export function getSafePrinterMarginIn(marginIn: number | undefined | null): number {
+  if (typeof marginIn !== 'number' || !Number.isFinite(marginIn)) {
+    return PRINTABLE_MARGIN_IN;
+  }
+  return Math.max(0, Math.min(2, Math.round(marginIn * 1000) / 1000));
+}
+
+export interface NormRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface TileGridInfo {
+  cols: number;
+  rows: number;
+  totalTiles: number;
+  printableW: number;
+  printableH: number;
+  stepW: number;
+  stepH: number;
+  overlap: number;
+}
+
+export function getPaperSpecById(
+  paperSizeId: string,
+  customPaperSizes: PrintCustomPaperSize[]
+): { widthIn: number | null; heightIn: number | null; label: string; shortLabel: string } {
+  const builtin = BUILTIN_PRINT_PAPER_SIZES.find((p) => p.id === paperSizeId);
+  if (builtin) {
+    return {
+      widthIn: builtin.widthIn,
+      heightIn: builtin.heightIn,
+      label: builtin.label,
+      shortLabel: builtin.shortLabel,
+    };
+  }
+  const custom = customPaperSizes.find((p) => p.id === paperSizeId);
+  if (custom && custom.widthIn > 0 && custom.heightIn > 0) {
+    return {
+      widthIn: custom.widthIn,
+      heightIn: custom.heightIn,
+      label: custom.label,
+      shortLabel: custom.label,
+    };
+  }
+  return {
+    widthIn: 8.5,
+    heightIn: 11,
+    label: 'Letter (8.5 × 11")',
+    shortLabel: '8.5×11"',
+  };
+}
+
+export function resolvePrintPaperDimensionsIn(
+  docWIn: number,
+  docHIn: number,
+  paperSizeId: string,
+  customPaperSizes: PrintCustomPaperSize[],
+  orientation: PrintOrientationMode,
+  autoRotate: boolean
+): { paperWIn: number; paperHIn: number } {
+  const safeDocW = Number.isFinite(docWIn) && docWIn > 0 ? docWIn : FALLBACK_DOC_W_IN;
+  const safeDocH = Number.isFinite(docHIn) && docHIn > 0 ? docHIn : FALLBACK_DOC_H_IN;
+
+  let rawW = safeDocW;
+  let rawH = safeDocH;
+
+  if (paperSizeId !== 'match-pdf') {
+    const spec = getPaperSpecById(paperSizeId, customPaperSizes);
+    if (spec.widthIn && spec.heightIn) {
+      rawW = spec.widthIn;
+      rawH = spec.heightIn;
+    } else {
+      rawW = FALLBACK_DOC_W_IN;
+      rawH = FALLBACK_DOC_H_IN;
+    }
+  }
+
+  const shortSide = Math.min(rawW, rawH);
+  const longSide = Math.max(rawW, rawH);
+
+  if (orientation === 'portrait') {
+    return { paperWIn: shortSide, paperHIn: longSide };
+  }
+  if (orientation === 'landscape') {
+    return { paperWIn: longSide, paperHIn: shortSide };
+  }
+  // orientation === 'auto'
+  if (autoRotate) {
+    return safeDocW > safeDocH
+      ? { paperWIn: longSide, paperHIn: shortSide }
+      : { paperWIn: shortSide, paperHIn: longSide };
+  }
+  return { paperWIn: rawW, paperHIn: rawH };
+}
+
+export function applyPrintSubsetAndReverse(
+  pages: number[],
+  subset: PrintSubsetMode,
+  reversePages: boolean
+): number[] {
+  let next = pages;
+  if (subset === 'odd') {
+    next = next.filter((p) => p % 2 === 1);
+  } else if (subset === 'even') {
+    next = next.filter((p) => p % 2 === 0);
+  }
+  if (reversePages) {
+    return [...next].reverse();
+  }
+  return next;
+}
+
+export function filterAnnotationsForPrintWhat(
+  pageAnnotations: PdfAnnotation[],
+  printWhat: PrintWhatMode
+): { shouldRenderPdfPage: boolean; filteredAnnotations: PdfAnnotation[] } {
+  switch (printWhat) {
+    case 'document-only':
+      return { shouldRenderPdfPage: true, filteredAnnotations: [] };
+    case 'annotations-only':
+      return { shouldRenderPdfPage: false, filteredAnnotations: pageAnnotations };
+    case 'document-and-stamps':
+      return {
+        shouldRenderPdfPage: true,
+        filteredAnnotations: pageAnnotations.filter(
+          (a) => a.type === 'signature' || a.type === 'image-stamp' || a.type === 'checkmark'
+        ),
+      };
+    case 'form-fields-only':
+      return {
+        shouldRenderPdfPage: false,
+        filteredAnnotations: pageAnnotations.filter((a) => a.type === 'form-textfield'),
+      };
+    case 'document-and-markups':
+    default:
+      return { shouldRenderPdfPage: true, filteredAnnotations: pageAnnotations };
+  }
+}
+
+export function computeEffectiveScalePct(settings: PrintSettings): number {
+  if (settings.scaleMode === 'original') return 100;
+  if (!Number.isFinite(settings.customScalePct) || settings.customScalePct <= 0) return 100;
+  return Math.max(1, Math.min(1000, Math.round(settings.customScalePct * 1000) / 1000));
+}
+
+export function formatScaleNumber(val: number): string {
+  if (!Number.isFinite(val)) return '100';
+  const rounded = Math.round(val * 1000) / 1000;
+  return String(Number(rounded.toFixed(3)));
+}
+
+export function computeTileGrid(
+  scaledDocWIn: number,
+  scaledDocHIn: number,
+  paperWIn: number,
+  paperHIn: number,
+  tileOverlapIn: number,
+  marginIn = PRINTABLE_MARGIN_IN
+): TileGridInfo {
+  const safeMargin = getSafePrinterMarginIn(marginIn);
+  const printableW = Math.max(0.5, paperWIn - safeMargin * 2);
+  const printableH = Math.max(0.5, paperHIn - safeMargin * 2);
+  const safeOverlap = Number.isFinite(tileOverlapIn) ? Math.max(0, tileOverlapIn) : 0.25;
+  const overlap = Math.min(safeOverlap, Math.min(printableW, printableH) * 0.45);
+  const stepW = Math.max(0.25, printableW - overlap);
+  const stepH = Math.max(0.25, printableH - overlap);
+
+  const cols =
+    scaledDocWIn <= printableW + 0.02
+      ? 1
+      : Math.max(1, 1 + Math.ceil((scaledDocWIn - printableW - 0.005) / stepW));
+  const rows =
+    scaledDocHIn <= printableH + 0.02
+      ? 1
+      : Math.max(1, 1 + Math.ceil((scaledDocHIn - printableH - 0.005) / stepH));
+
+  return {
+    cols,
+    rows,
+    totalTiles: cols * rows,
+    printableW,
+    printableH,
+    stepW,
+    stepH,
+    overlap,
+  };
+}
+
+export function detectInkBoundingBoxNorm(
+  canvas: HTMLCanvasElement,
+  _docWIn?: number,
+  _docHIn?: number
+): NormRect | null {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w <= 0 || h <= 0) return null;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+
+  let data: Uint8ClampedArray;
+  try {
+    data = ctx.getImageData(0, 0, w, h).data;
+  } catch {
+    return null;
+  }
+
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < h; y++) {
+    const rowOffset = y * w * 4;
+    for (let x = 0; x < w; x++) {
+      const idx = rowOffset + x * 4;
+      const a = data[idx + 3];
+      if (a <= 20) continue;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      if (r < INK_WHITE_THRESHOLD || g < INK_WHITE_THRESHOLD || b < INK_WHITE_THRESHOLD) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return null;
+
+  // Zero-buffer ink bounds clamped strictly to [0, 1] page bounds
+  const nx1 = Math.max(0, Math.min(1, minX / w));
+  const ny1 = Math.max(0, Math.min(1, minY / h));
+  const nx2 = Math.max(nx1, Math.min(1, (maxX + 1) / w));
+  const ny2 = Math.max(ny1, Math.min(1, (maxY + 1) / h));
+
+  return {
+    x: nx1,
+    y: ny1,
+    width: Math.max(0.01, Math.min(1 - nx1, nx2 - nx1)),
+    height: Math.max(0.01, Math.min(1 - ny1, ny2 - ny1)),
+  };
+}
+
+export function applyHighContrastBlackAndWhitePass(
+  canvas: HTMLCanvasElement,
+  threshold = 228
+): void {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w <= 0 || h <= 0) return;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return;
+
+  let imgData: ImageData;
+  try {
+    imgData = ctx.getImageData(0, 0, w, h);
+  } catch {
+    return;
+  }
+
+  const data = imgData.data;
+  for (let i = 0; i < data.length; i += 4) {
+    const a = data[i + 3];
+    if (a < 20) {
+      data[i] = 255;
+      data[i + 1] = 255;
+      data[i + 2] = 255;
+      data[i + 3] = 255;
+      continue;
+    }
+    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    const v = lum < threshold ? 0 : 255;
+    data[i] = v;
+    data[i + 1] = v;
+    data[i + 2] = v;
+    data[i + 3] = 255;
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
+
+export function evaluateRegionFitOnPaper(
+  regWIn: number,
+  regHIn: number,
+  paperSizeId: string,
+  customPaperSizes: PrintCustomPaperSize[],
+  orientation: PrintOrientationMode,
+  autoRotate: boolean
+): {
+  fitsAt100: boolean;
+  fitScalePct: number;
+  paperWIn: number;
+  paperHIn: number;
+  paperShortLabel: string;
+} {
+  const spec = getPaperSpecById(paperSizeId, customPaperSizes);
+  if (paperSizeId === 'match-pdf') {
+    return {
+      fitsAt100: true,
+      fitScalePct: 100,
+      paperWIn: regWIn,
+      paperHIn: regHIn,
+      paperShortLabel: spec.shortLabel,
+    };
+  }
+
+  const { paperWIn, paperHIn } = resolvePrintPaperDimensionsIn(
+    regWIn,
+    regHIn,
+    paperSizeId,
+    customPaperSizes,
+    orientation,
+    autoRotate
+  );
+
+  const checkOrientation = (pw: number, ph: number) => {
+    // Evaluate Print Region against FULL physical paper dimensions (e.g. 8.5" x 11")
+    const fullW = Math.max(0.5, pw);
+    const fullH = Math.max(0.5, ph);
+    const fits = regWIn <= fullW + 0.01 && regHIn <= fullH + 0.01;
+    const rawPct = Math.min(fullW / Math.max(0.05, regWIn), fullH / Math.max(0.05, regHIn)) * 100;
+    const fitPct = Math.max(1, Math.min(100, Math.floor(rawPct * 1000) / 1000));
+    return { fits, fitPct, pw, ph };
+  };
+
+  let best = checkOrientation(paperWIn, paperHIn);
+  if (orientation === 'auto' && autoRotate && Math.abs(paperWIn - paperHIn) > 0.01) {
+    const alt = checkOrientation(paperHIn, paperWIn);
+    if ((alt.fits && !best.fits) || alt.fitPct > best.fitPct) {
+      best = alt;
+    }
+  }
+
+  return {
+    fitsAt100: best.fits,
+    fitScalePct: best.fits ? 100 : best.fitPct,
+    paperWIn: best.pw,
+    paperHIn: best.ph,
+    paperShortLabel: spec.shortLabel.replace(/\s+/g, ''),
+  };
+}
+
+interface PaperPreviewSurfaceProps {
+  previewUrl: string | null;
+  isLoading: boolean;
+  docWIn: number;
+  docHIn: number;
+  paperWIn: number;
+  paperHIn: number;
+  printerMarginIn: number;
+  effectiveScalePct: number;
+  autoCenter: boolean;
+  grayscale: boolean;
+  blackAndWhite: boolean;
+  bleedMarks: boolean;
+  tileLargePages: boolean;
+  tileGrid: TileGridInfo | null;
+  zoom: number;
+  darkStage?: boolean;
+  emptyMessage?: string;
+}
+
+const PaperPreviewSurface: React.FC<PaperPreviewSurfaceProps> = ({
+  previewUrl,
+  isLoading,
+  docWIn,
+  docHIn,
+  paperWIn,
+  paperHIn,
+  printerMarginIn,
+  effectiveScalePct,
+  autoCenter,
+  grayscale,
+  blackAndWhite,
+  bleedMarks,
+  tileLargePages,
+  tileGrid,
+  zoom,
+  darkStage = false,
+  emptyMessage,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 360, h: 360 });
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () => {
+      setStageSize({
+        w: Math.max(120, el.clientWidth - 28),
+        h: Math.max(120, el.clientHeight - 28),
+      });
+    };
+    update();
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(update);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
+
+  const scaledDocWIn = docWIn * (effectiveScalePct / 100);
+  const scaledDocHIn = docHIn * (effectiveScalePct / 100);
+  const showTiledPoster = Boolean(tileLargePages && tileGrid && tileGrid.totalTiles > 1);
+
+  const surfaceWIn = showTiledPoster && tileGrid
+    ? Math.max(scaledDocWIn, (tileGrid.cols - 1) * tileGrid.stepW + tileGrid.printableW)
+    : paperWIn;
+  const surfaceHIn = showTiledPoster && tileGrid
+    ? Math.max(scaledDocHIn, (tileGrid.rows - 1) * tileGrid.stepH + tileGrid.printableH)
+    : paperHIn;
+
+  const surfaceAspect = Math.max(0.1, surfaceWIn / Math.max(0.1, surfaceHIn));
+  const stageAspect = stageSize.w / Math.max(1, stageSize.h);
+  let basePaperW = stageSize.w;
+  let basePaperH = stageSize.h;
+  if (surfaceAspect > stageAspect) {
+    basePaperW = stageSize.w;
+    basePaperH = basePaperW / surfaceAspect;
+  } else {
+    basePaperH = stageSize.h;
+    basePaperW = basePaperH * surfaceAspect;
+  }
+
+  const displayPaperW = Math.max(48, Math.round(basePaperW * zoom));
+  const displayPaperH = Math.max(48, Math.round(basePaperH * zoom));
+
+  const imgWidthPct = (scaledDocWIn / Math.max(0.1, surfaceWIn)) * 100;
+  const imgHeightPct = (scaledDocHIn / Math.max(0.1, surfaceHIn)) * 100;
+
+  const safeMarginIn = getSafePrinterMarginIn(printerMarginIn);
+  const marginLeftPct = Math.min(25, (safeMarginIn / Math.max(0.5, paperWIn)) * 100);
+  const marginTopPct = Math.min(25, (safeMarginIn / Math.max(0.5, paperHIn)) * 100);
+
+  const cropLeftPct = autoCenter ? Math.max(2, (100 - imgWidthPct) / 2) : 2;
+  const cropRightPct = autoCenter
+    ? Math.max(2, (100 - imgWidthPct) / 2)
+    : Math.max(2, 100 - imgWidthPct);
+  const cropTopPct = autoCenter ? Math.max(2, (100 - imgHeightPct) / 2) : 2;
+  const cropBottomPct = autoCenter
+    ? Math.max(2, (100 - imgHeightPct) / 2)
+    : Math.max(2, 100 - imgHeightPct);
+
+  const cssFilter = blackAndWhite
+    ? 'grayscale(1) contrast(2.2)'
+    : grayscale
+    ? 'grayscale(1)'
+    : 'none';
+
+  return (
+    <div
+      ref={containerRef}
+      className={`flex-1 min-h-0 overflow-auto flex p-3.5 ${
+        darkStage ? 'bg-slate-900' : 'bg-slate-200/75'
+      }`}
+    >
+      <div className="m-auto flex items-center justify-center">
+        {emptyMessage ? (
+          <div className="px-4 py-3 rounded-lg bg-white/90 border border-slate-200 text-xs text-slate-500">
+            {emptyMessage}
+          </div>
+        ) : (
+          <div
+            style={{
+              width: `${displayPaperW}px`,
+              height: `${displayPaperH}px`,
+            }}
+            className="relative bg-white shadow-md border border-slate-300 overflow-hidden shrink-0 select-none"
+          >
+            {/* Rendered Page Image positioned at exact physical scale on paper */}
+            {previewUrl ? (
+              <img
+                src={previewUrl}
+                alt="Print page preview"
+                draggable={false}
+                style={{
+                  position: 'absolute',
+                  width: `${imgWidthPct}%`,
+                  height: `${imgHeightPct}%`,
+                  maxWidth: 'none',
+                  maxHeight: 'none',
+                  left: showTiledPoster ? '0' : autoCenter ? '50%' : '0',
+                  top: showTiledPoster ? '0' : autoCenter ? '50%' : '0',
+                  transform: showTiledPoster ? 'none' : autoCenter ? 'translate(-50%, -50%)' : 'none',
+                  filter: cssFilter,
+                }}
+              />
+            ) : (
+              <div className="absolute inset-0 bg-white flex items-center justify-center">
+                {isLoading && <Loader2 className="w-5 h-5 animate-spin text-slate-400" />}
+              </div>
+            )}
+
+            {/* Dashed tile grid lines when Tile Large Pages (Poster) is active */}
+            {showTiledPoster && tileGrid ? (
+              <div aria-hidden="true" className="absolute inset-0 pointer-events-none">
+                {Array.from({ length: tileGrid.cols - 1 }, (_, i) => {
+                  const xIn = (i + 1) * tileGrid.stepW;
+                  const leftPct = (xIn / Math.max(0.1, surfaceWIn)) * 100;
+                  return (
+                    <div
+                      key={`v-${i}`}
+                      style={{ left: `${leftPct}%` }}
+                      className="absolute top-0 bottom-0 border-l border-dashed border-blue-600/75"
+                    />
+                  );
+                })}
+                {Array.from({ length: tileGrid.rows - 1 }, (_, i) => {
+                  const yIn = (i + 1) * tileGrid.stepH;
+                  const topPct = (yIn / Math.max(0.1, surfaceHIn)) * 100;
+                  return (
+                    <div
+                      key={`h-${i}`}
+                      style={{ top: `${topPct}%` }}
+                      className="absolute left-0 right-0 border-t border-dashed border-blue-600/75"
+                    />
+                  );
+                })}
+                {Array.from({ length: tileGrid.rows }, (_, r) =>
+                  Array.from({ length: tileGrid.cols }, (_, c) => {
+                    const tileNum = r * tileGrid.cols + c + 1;
+                    const leftPct = ((c * tileGrid.stepW) / Math.max(0.1, surfaceWIn)) * 100;
+                    const topPct = ((r * tileGrid.stepH) / Math.max(0.1, surfaceHIn)) * 100;
+                    return (
+                      <div
+                        key={`lbl-${r}-${c}`}
+                        style={{ left: `calc(${leftPct}% + 4px)`, top: `calc(${topPct}% + 4px)` }}
+                        className="absolute px-1 py-0.5 rounded bg-blue-600/80 text-white text-[9px] font-mono leading-none shadow-xs"
+                      >
+                        {tileNum}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            ) : safeMarginIn > 0 ? (
+              /* Dashed printable margin guide on single sheet */
+              <div
+                aria-hidden="true"
+                style={{
+                  left: `${marginLeftPct}%`,
+                  right: `${marginLeftPct}%`,
+                  top: `${marginTopPct}%`,
+                  bottom: `${marginTopPct}%`,
+                }}
+                className="absolute border border-dashed border-slate-400/55 pointer-events-none"
+              />
+            ) : null}
+
+            {/* Optional Bleed / Crop Marks (single-sheet preview) */}
+            {bleedMarks && !showTiledPoster && (
+              <div aria-hidden="true" className="absolute inset-0 pointer-events-none">
+                <div
+                  style={{ left: `${cropLeftPct}%`, top: `${cropTopPct}%` }}
+                  className="absolute w-3 h-3 border-t border-l border-slate-900"
+                />
+                <div
+                  style={{ right: `${cropRightPct}%`, top: `${cropTopPct}%` }}
+                  className="absolute w-3 h-3 border-t border-r border-slate-900"
+                />
+                <div
+                  style={{ left: `${cropLeftPct}%`, bottom: `${cropBottomPct}%` }}
+                  className="absolute w-3 h-3 border-b border-l border-slate-900"
+                />
+                <div
+                  style={{ right: `${cropRightPct}%`, bottom: `${cropBottomPct}%` }}
+                  className="absolute w-3 h-3 border-b border-r border-slate-900"
+                />
+              </div>
+            )}
+
+            {/* Subtle loading spinner overlay while refreshing preview */}
+            {isLoading && previewUrl && (
+              <div className="absolute top-2 right-2 p-1 rounded bg-white/85 border border-slate-200 shadow-xs">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+// Interactive Print Region Picker Overlay
+type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+type RegionZoomMode = 'actual' | 'fit-page' | 'fit-width' | 'fit-visible' | 'custom';
+
+export interface MainViewportSnapshot {
+  pageNumber: number;
+  scale: number;
+  centerXNorm: number;
+  centerYNorm: number;
+}
+
+const REGION_MIN_SCALE = 0.15;
+const REGION_MAX_SCALE = 32;
+const REGION_STAGE_PAD_PX = 48;
+const REGION_ZOOM_STOPS = [
+  0.15, 0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
+  6.0, 8.0, 12.0, 16.0, 24.0, 32.0,
+];
+const REGION_ZOOM_PRESETS = [50, 75, 100, 125, 150, 200, 400, 800, 1600, 3200];
+
+interface PendingZoomAnchor {
+  targetScale: number;
+  pdfX: number;
+  pdfY: number;
+  /** Viewport offset in px from stageContainer left/top; null means center of stage viewport */
+  cursorViewportX: number | null;
+  cursorViewportY: number | null;
+}
+
+interface HiResSliceNorm {
+  nx: number;
+  ny: number;
+  nw: number;
+  nh: number;
+}
+
+interface PrintRegionPickerOverlayProps {
+  open: boolean;
+  pdfDoc: PDFDocumentProxy | null;
+  tabId: string;
+  docRevision: number;
+  pageNumber: number;
+  pageWIn: number;
+  pageHIn: number;
+  virtualWindow: { start: number; end: number };
+  pageAnnotations: PdfAnnotation[];
+  printWhat: PrintWhatMode;
+  measureSettings: MeasureSettings;
+  distanceScale: DistanceScale;
+  paperSizeId: string;
+  customPaperSizes: PrintCustomPaperSize[];
+  printerMarginIn: number;
+  orientation: PrintOrientationMode;
+  autoRotate: boolean;
+  initialRegion: PrintRegionNorm | null;
+  getMainViewportSnapshot?: () => MainViewportSnapshot | null;
+  onChangePaperSizeId: (paperSizeId: string) => void;
+  onChangePrinterMarginIn: (marginIn: number) => void;
+  onCancel: () => void;
+  onCommit: (region: PrintRegionNorm, fitInfo: ReturnType<typeof evaluateRegionFitOnPaper>) => void;
+}
+
+const REGION_MARGIN_PRESETS: Array<{ value: number; label: string }> = [
+  { value: 0, label: '0" (Borderless)' },
+  { value: 0.17, label: '0.17"' },
+  { value: 0.25, label: '0.25"' },
+];
+
+const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
+  open,
+  pdfDoc,
+  tabId,
+  docRevision,
+  pageNumber,
+  pageWIn,
+  pageHIn,
+  virtualWindow,
+  pageAnnotations,
+  printWhat,
+  measureSettings,
+  distanceScale,
+  paperSizeId,
+  customPaperSizes,
+  printerMarginIn,
+  orientation,
+  autoRotate,
+  initialRegion,
+  getMainViewportSnapshot,
+  onChangePaperSizeId,
+  onChangePrinterMarginIn,
+  onCancel,
+  onCommit,
+}) => {
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
+  const pageSurfaceRef = useRef<HTMLDivElement | null>(null);
+  const hiResCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const baseImgRef = useRef<HTMLImageElement | null>(null);
+  const zoomWrapRef = useRef<HTMLDivElement | null>(null);
+  const zoomMenuRef = useRef<HTMLDivElement | null>(null);
+  const marginChipRef = useRef<HTMLButtonElement | null>(null);
+  const marginPopoverRef = useRef<HTMLDivElement | null>(null);
+  const marginInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [pageBlobUrl, setPageBlobUrl] = useState<string | null>(null);
+  const [loadingPage, setLoadingPage] = useState<boolean>(false);
+  const blobUrlRef = useRef<string | null>(null);
+  const baseImgNaturalWRef = useRef<number>(0);
+  const inkBoundsCacheRef = useRef<{ key: string; bounds: NormRect | null } | null>(null);
+
+  // Ref-backed props so parent re-renders NEVER re-trigger overlay initialization or zoom resets
+  const virtualWindowRef = useRef(virtualWindow);
+  virtualWindowRef.current = virtualWindow;
+  const getMainViewportSnapshotRef = useRef(getMainViewportSnapshot);
+  getMainViewportSnapshotRef.current = getMainViewportSnapshot;
+  const initialRegionRef = useRef(initialRegion);
+  initialRegionRef.current = initialRegion;
+  const onChangePrinterMarginInRef = useRef(onChangePrinterMarginIn);
+  onChangePrinterMarginInRef.current = onChangePrinterMarginIn;
+
+  const pageWidthPt = Math.max(1, pageWIn * 72);
+  const pageHeightPt = Math.max(1, pageHIn * 72);
+  const pageWidthPtRef = useRef(pageWidthPt);
+  pageWidthPtRef.current = pageWidthPt;
+  const pageHeightPtRef = useRef(pageHeightPt);
+  pageHeightPtRef.current = pageHeightPt;
+
+  // One-shot init guard: stores `${pageNumber}` once initialized; resets ONLY on close or page change
+  const regionInitDoneRef = useRef<string | null>(null);
+
+  // Nullable selection box: starts null when opening fresh without a saved region for this page
+  const [draftRegion, setDraftRegion] = useState<NormRect | null>(null);
+
+  // Zoom & scroll state (mirrors App.tsx main viewport mechanics)
+  const [regionScale, setRegionScale] = useState<number>(1);
+  const regionScaleRef = useRef<number>(1);
+  const [regionZoomMode, setRegionZoomMode] = useState<RegionZoomMode>('fit-page');
+  const [anchorCommitNonce, setAnchorCommitNonce] = useState<number>(0);
+  const [zoomMenuOpen, setZoomMenuOpen] = useState<boolean>(false);
+  const zoomMenuOpenRef = useRef<boolean>(false);
+  zoomMenuOpenRef.current = zoomMenuOpen;
+  const [zoomMenuPos, setZoomMenuPos] = useState<{ top: number; left: number }>({
+    top: 56,
+    left: 200,
+  });
+
+  // Inline editable printer margin popover state
+  const [marginEditorOpen, setMarginEditorOpen] = useState<boolean>(false);
+  const marginEditorOpenRef = useRef<boolean>(false);
+  marginEditorOpenRef.current = marginEditorOpen;
+  const [marginEditorPos, setMarginEditorPos] = useState<{ top: number; left: number }>({
+    top: 56,
+    left: 200,
+  });
+  const [marginInputDraft, setMarginInputDraft] = useState<string>(() =>
+    formatScaleNumber(getSafePrinterMarginIn(printerMarginIn))
+  );
+  const marginBeforeEditRef = useRef<number>(getSafePrinterMarginIn(printerMarginIn));
+
+  // Panning state (Space+Drag or Middle-Click Drag)
+  const [spacePressed, setSpacePressed] = useState<boolean>(false);
+  const spacePressedRef = useRef<boolean>(false);
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const panRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+  } | null>(null);
+
+  // Pending scroll anchor consumed strictly ONCE in useLayoutEffect([open, regionScale, anchorCommitNonce])
+  const pendingZoomAnchorRef = useRef<PendingZoomAnchor | null>(null);
+
+  // High-res visible-slice canvas state
+  const [hiResSliceNorm, setHiResSliceNorm] = useState<HiResSliceNorm | null>(null);
+  const [sliceTrigger, setSliceTrigger] = useState<number>(0);
+  const activeHiResTaskRef = useRef<{ cancel: () => void } | null>(null);
+
+  const clampRegionScale = useCallback((val: number) => {
+    if (!Number.isFinite(val)) return 1;
+    return Math.max(REGION_MIN_SCALE, Math.min(REGION_MAX_SCALE, val));
+  }, []);
+
+  const getPageScrollOffsets = useCallback((stage: HTMLDivElement, pageEl: HTMLDivElement) => {
+    const stageRect = stage.getBoundingClientRect();
+    const pageRect = pageEl.getBoundingClientRect();
+    return {
+      stageRect,
+      pageRect,
+      pageOffsetLeft: stage.scrollLeft + (pageRect.left - stageRect.left),
+      pageOffsetTop: stage.scrollTop + (pageRect.top - stageRect.top),
+    };
+  }, []);
+
+  const computeFitPageScaleFromEl = useCallback(
+    (el: HTMLDivElement | null): number => {
+      const availW = Math.max(
+        200,
+        (el && el.clientWidth > 0 ? el.clientWidth : Math.max(320, window.innerWidth - 48)) -
+          REGION_STAGE_PAD_PX * 2
+      );
+      const availH = Math.max(
+        200,
+        (el && el.clientHeight > 0 ? el.clientHeight : Math.max(320, window.innerHeight - 140)) -
+          REGION_STAGE_PAD_PX * 2
+      );
+      return Number(
+        clampRegionScale(
+          Math.min(availW / pageWidthPtRef.current, availH / pageHeightPtRef.current)
+        ).toFixed(3)
+      );
+    },
+    [clampRegionScale]
+  );
+
+  const computeFitWidthScaleFromEl = useCallback(
+    (el: HTMLDivElement | null): number => {
+      const availW = Math.max(
+        200,
+        (el && el.clientWidth > 0 ? el.clientWidth : Math.max(320, window.innerWidth - 48)) -
+          REGION_STAGE_PAD_PX * 2
+      );
+      return Number(clampRegionScale(availW / pageWidthPtRef.current).toFixed(3));
+    },
+    [clampRegionScale]
+  );
+
+  // Sync margin input draft when printerMarginIn changes externally while editor is closed
+  useEffect(() => {
+    if (!marginEditorOpen) {
+      setMarginInputDraft(formatScaleNumber(getSafePrinterMarginIn(printerMarginIn)));
+    }
+  }, [printerMarginIn, marginEditorOpen]);
+
+  // One-shot initialization guarded strictly by regionInitDoneRef:
+  // resets ONLY when the overlay closes or pageNumber changes; NEVER resets zoom/scroll on re-renders or setting edits.
+  useLayoutEffect(() => {
+    if (!open) {
+      regionInitDoneRef.current = null;
+      pendingZoomAnchorRef.current = null;
+      setZoomMenuOpen(false);
+      setMarginEditorOpen(false);
+      setSpacePressed(false);
+      spacePressedRef.current = false;
+      setIsPanning(false);
+      panRef.current = null;
+      setHiResSliceNorm(null);
+      if (activeHiResTaskRef.current) {
+        try {
+          activeHiResTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+        activeHiResTaskRef.current = null;
+      }
+      if (hiResCanvasRef.current) {
+        hiResCanvasRef.current.width = 0;
+        hiResCanvasRef.current.height = 0;
+      }
+      return;
+    }
+
+    const initKey = `${pageNumber}`;
+    if (regionInitDoneRef.current === initKey) return;
+    regionInitDoneRef.current = initKey;
+
+    // Load saved region for this exact page if present; otherwise start fresh with NO selection box
+    const saved = initialRegionRef.current;
+    if (saved && saved.pageNumber === pageNumber) {
+      setDraftRegion({
+        x: saved.x,
+        y: saved.y,
+        width: saved.width,
+        height: saved.height,
+      });
+    } else {
+      setDraftRegion(null);
+    }
+
+    // Read main viewport snapshot ONCE
+    const snapshot = getMainViewportSnapshotRef.current?.() ?? null;
+    if (snapshot && snapshot.pageNumber === pageNumber) {
+      const initScale = Number(clampRegionScale(snapshot.scale).toFixed(3));
+      regionScaleRef.current = initScale;
+      setRegionScale(initScale);
+      setRegionZoomMode('custom');
+      pendingZoomAnchorRef.current = {
+        targetScale: initScale,
+        pdfX: snapshot.centerXNorm * pageWidthPtRef.current,
+        pdfY: snapshot.centerYNorm * pageHeightPtRef.current,
+        cursorViewportX: null,
+        cursorViewportY: null,
+      };
+    } else {
+      const fitScale = computeFitPageScaleFromEl(stageContainerRef.current);
+      regionScaleRef.current = fitScale;
+      setRegionScale(fitScale);
+      setRegionZoomMode('fit-page');
+      pendingZoomAnchorRef.current = {
+        targetScale: fitScale,
+        pdfX: 0.5 * pageWidthPtRef.current,
+        pdfY: 0.5 * pageHeightPtRef.current,
+        cursorViewportX: null,
+        cursorViewportY: null,
+      };
+    }
+    setAnchorCommitNonce((n) => n + 1);
+  }, [open, pageNumber, clampRegionScale, computeFitPageScaleFromEl]);
+
+  // Synchronize scrollLeft/scrollTop AFTER React has committed the new scaled page wrapper dimensions
+  useLayoutEffect(() => {
+    if (!open) return;
+    const anchor = pendingZoomAnchorRef.current;
+    const stage = stageContainerRef.current;
+    const pageEl = pageSurfaceRef.current;
+    if (!anchor || !stage || !pageEl) return;
+    if (stage.clientWidth <= 0 || stage.clientHeight <= 0) return;
+    if (Math.abs(regionScale - anchor.targetScale) > 0.0005) return;
+
+    pendingZoomAnchorRef.current = null;
+    const { pageOffsetLeft, pageOffsetTop } = getPageScrollOffsets(stage, pageEl);
+    const targetVpX = anchor.cursorViewportX ?? stage.clientWidth / 2;
+    const targetVpY = anchor.cursorViewportY ?? stage.clientHeight / 2;
+    stage.scrollLeft = Math.max(0, pageOffsetLeft + anchor.pdfX * regionScale - targetVpX);
+    stage.scrollTop = Math.max(0, pageOffsetTop + anchor.pdfY * regionScale - targetVpY);
+  }, [open, regionScale, anchorCommitNonce, getPageScrollOffsets]);
+
+  // Capture current viewport center in PDF points & normalized coords
+  const getCurrentCenterPdfPoint = useCallback((): {
+    pdfX: number;
+    pdfY: number;
+    nx: number;
+    ny: number;
+  } => {
+    const stage = stageContainerRef.current;
+    const pageEl = pageSurfaceRef.current;
+    const wPt = pageWidthPtRef.current;
+    const hPt = pageHeightPtRef.current;
+    if (!stage || !pageEl) {
+      return { pdfX: wPt * 0.5, pdfY: hPt * 0.5, nx: 0.5, ny: 0.5 };
+    }
+    const { pageRect, pageOffsetLeft, pageOffsetTop } = getPageScrollOffsets(stage, pageEl);
+    const domScale = Math.max(0.01, pageRect.width / wPt);
+    const pdfX = Math.max(
+      0,
+      Math.min(wPt, (stage.scrollLeft + stage.clientWidth / 2 - pageOffsetLeft) / domScale)
+    );
+    const pdfY = Math.max(
+      0,
+      Math.min(hPt, (stage.scrollTop + stage.clientHeight / 2 - pageOffsetTop) / domScale)
+    );
+    return {
+      pdfX,
+      pdfY,
+      nx: Math.max(0, Math.min(1, pdfX / wPt)),
+      ny: Math.max(0, Math.min(1, pdfY / hPt)),
+    };
+  }, [getPageScrollOffsets]);
+
+  const applyCenteredZoom = useCallback(
+    (nextScaleRaw: number, mode: RegionZoomMode, overrideCenterNorm?: { nx: number; ny: number }) => {
+      const nextScale = Number(clampRegionScale(nextScaleRaw).toFixed(3));
+      const curCenter = getCurrentCenterPdfPoint();
+      const pdfX = overrideCenterNorm
+        ? overrideCenterNorm.nx * pageWidthPtRef.current
+        : curCenter.pdfX;
+      const pdfY = overrideCenterNorm
+        ? overrideCenterNorm.ny * pageHeightPtRef.current
+        : curCenter.pdfY;
+
+      pendingZoomAnchorRef.current = {
+        targetScale: nextScale,
+        pdfX,
+        pdfY,
+        cursorViewportX: null,
+        cursorViewportY: null,
+      };
+      regionScaleRef.current = nextScale;
+      setRegionScale(nextScale);
+      setRegionZoomMode(mode);
+      setAnchorCommitNonce((n) => n + 1);
+    },
+    [clampRegionScale, getCurrentCenterPdfPoint]
+  );
+
+  const handleZoomStep = useCallback(
+    (direction: 'in' | 'out') => {
+      const cur = regionScaleRef.current;
+      let target: number;
+      if (direction === 'in') {
+        const nextStop = REGION_ZOOM_STOPS.find((s) => s > cur * 1.03);
+        target = nextStop ?? REGION_MAX_SCALE;
+      } else {
+        const prevStops = REGION_ZOOM_STOPS.filter((s) => s < cur / 1.03);
+        target = prevStops.length > 0 ? prevStops[prevStops.length - 1] : REGION_MIN_SCALE;
+      }
+      applyCenteredZoom(target, 'custom');
+    },
+    [applyCenteredZoom]
+  );
+
+  const handleFitVisible = useCallback(() => {
+    const stage = stageContainerRef.current;
+    const availW = Math.max(
+      200,
+      (stage && stage.clientWidth > 0 ? stage.clientWidth : Math.max(320, window.innerWidth - 48)) -
+        REGION_STAGE_PAD_PX * 2
+    );
+    const availH = Math.max(
+      200,
+      (stage && stage.clientHeight > 0
+        ? stage.clientHeight
+        : Math.max(320, window.innerHeight - 140)) -
+        REGION_STAGE_PAD_PX * 2
+    );
+    const cacheKey = `${tabId}:${docRevision}:${pageNumber}:${printWhat}`;
+    let inkBounds: NormRect | null = null;
+
+    if (inkBoundsCacheRef.current?.key === cacheKey) {
+      inkBounds = inkBoundsCacheRef.current.bounds;
+    } else if (baseImgRef.current && baseImgRef.current.naturalWidth > 0) {
+      const img = baseImgRef.current;
+      const detectCanvas = document.createElement('canvas');
+      try {
+        const maxDim = 800;
+        const factor = Math.min(1, maxDim / Math.max(1, img.naturalWidth, img.naturalHeight));
+        detectCanvas.width = Math.max(1, Math.round(img.naturalWidth * factor));
+        detectCanvas.height = Math.max(1, Math.round(img.naturalHeight * factor));
+        const dCtx = detectCanvas.getContext('2d', { willReadFrequently: true });
+        if (dCtx) {
+          dCtx.fillStyle = '#ffffff';
+          dCtx.fillRect(0, 0, detectCanvas.width, detectCanvas.height);
+          dCtx.drawImage(img, 0, 0, detectCanvas.width, detectCanvas.height);
+          inkBounds = detectInkBoundingBoxNorm(detectCanvas, pageWIn, pageHIn);
+          inkBoundsCacheRef.current = { key: cacheKey, bounds: inkBounds };
+        }
+      } finally {
+        detectCanvas.width = 0;
+        detectCanvas.height = 0;
+      }
+    }
+
+    if (inkBounds && inkBounds.width > 0.02 && inkBounds.height > 0.02) {
+      const contentWPt = Math.max(1, inkBounds.width * pageWidthPt);
+      const contentHPt = Math.max(1, inkBounds.height * pageHeightPt);
+      const fitScale = clampRegionScale(
+        Math.min((availW * 0.96) / contentWPt, (availH * 0.96) / contentHPt)
+      );
+      applyCenteredZoom(fitScale, 'fit-visible', {
+        nx: inkBounds.x + inkBounds.width / 2,
+        ny: inkBounds.y + inkBounds.height / 2,
+      });
+    } else {
+      applyCenteredZoom(computeFitWidthScaleFromEl(stage), 'fit-visible', { nx: 0.5, ny: 0.5 });
+    }
+  }, [
+    tabId,
+    docRevision,
+    pageNumber,
+    printWhat,
+    pageWIn,
+    pageHIn,
+    pageWidthPt,
+    pageHeightPt,
+    clampRegionScale,
+    applyCenteredZoom,
+    computeFitWidthScaleFromEl,
+  ]);
+
+  const handleRegionZoomAction = useCallback(
+    (action: 'actual' | 'fit-page' | 'fit-width' | 'fit-visible') => {
+      const stage = stageContainerRef.current;
+      if (action === 'actual') {
+        applyCenteredZoom(1.0, 'actual');
+      } else if (action === 'fit-page') {
+        applyCenteredZoom(computeFitPageScaleFromEl(stage), 'fit-page', { nx: 0.5, ny: 0.5 });
+      } else if (action === 'fit-width') {
+        const cur = getCurrentCenterPdfPoint();
+        applyCenteredZoom(computeFitWidthScaleFromEl(stage), 'fit-width', { nx: 0.5, ny: cur.ny });
+      } else {
+        handleFitVisible();
+      }
+    },
+    [
+      applyCenteredZoom,
+      computeFitPageScaleFromEl,
+      computeFitWidthScaleFromEl,
+      getCurrentCenterPdfPoint,
+      handleFitVisible,
+    ]
+  );
+
+  // Commit or cancel inline printer margin edit
+  const commitMarginDraft = useCallback(
+    (rawDraft: string, closeAfter: boolean) => {
+      const parsed = parseFloat(rawDraft);
+      if (Number.isFinite(parsed)) {
+        const clamped = getSafePrinterMarginIn(parsed);
+        onChangePrinterMarginInRef.current(clamped);
+        setMarginInputDraft(formatScaleNumber(clamped));
+      } else {
+        setMarginInputDraft(formatScaleNumber(getSafePrinterMarginIn(printerMarginIn)));
+      }
+      if (closeAfter) {
+        setMarginEditorOpen(false);
+      }
+    },
+    [printerMarginIn]
+  );
+
+  const cancelMarginEdit = useCallback(() => {
+    const prev = marginBeforeEditRef.current;
+    onChangePrinterMarginInRef.current(prev);
+    setMarginInputDraft(formatScaleNumber(prev));
+    setMarginEditorOpen(false);
+  }, []);
+
+  // Auto-focus numeric input when margin editor opens
+  useEffect(() => {
+    if (!open || !marginEditorOpen) return;
+    const raf = window.requestAnimationFrame(() => {
+      marginInputRef.current?.focus();
+      marginInputRef.current?.select();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [open, marginEditorOpen]);
+
+  // Close margin editor on outside pointerdown (committing draft)
+  useEffect(() => {
+    if (!open || !marginEditorOpen) return;
+    const handleOutside = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (marginPopoverRef.current?.contains(target) || marginChipRef.current?.contains(target)) {
+        return;
+      }
+      commitMarginDraft(marginInputRef.current?.value ?? marginInputDraft, true);
+    };
+    window.addEventListener('pointerdown', handleOutside, true);
+    return () => window.removeEventListener('pointerdown', handleOutside, true);
+  }, [open, marginEditorOpen, marginInputDraft, commitMarginDraft]);
+
+  // ResizeObserver so container resizes trigger crisp slice updates
+  useEffect(() => {
+    if (!open) return;
+    const el = stageContainerRef.current;
+    if (!el) return;
+    const onResize = () => setSliceTrigger((n) => n + 1);
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(onResize);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [open]);
+
+  // Close zoom popover menu on outside pointerdown
+  useEffect(() => {
+    if (!open || !zoomMenuOpen) return;
+    const handleOutside = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (zoomMenuRef.current?.contains(target) || zoomWrapRef.current?.contains(target)) {
+        return;
+      }
+      setZoomMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', handleOutside, true);
+    return () => window.removeEventListener('pointerdown', handleOutside, true);
+  }, [open, zoomMenuOpen]);
+
+  // Non-passive Ctrl/Meta + Wheel cursor-anchored zoom matching App.tsx main viewport exactly
+  useEffect(() => {
+    if (!open) return;
+    const stage = stageContainerRef.current;
+    if (!stage) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const pageEl = pageSurfaceRef.current;
+      if (!pageEl) return;
+
+      const oldScale = regionScaleRef.current;
+      const rawFactor = Math.exp(-e.deltaY * 0.0022);
+      const factor = Math.max(0.75, Math.min(1.35, rawFactor));
+      const nextScale = Number(clampRegionScale(oldScale * factor).toFixed(3));
+      if (Math.abs(nextScale - oldScale) < 0.0005) return;
+
+      const { stageRect, pageRect, pageOffsetLeft, pageOffsetTop } = getPageScrollOffsets(
+        stage,
+        pageEl
+      );
+      if (pageRect.width <= 0 || pageRect.height <= 0) return;
+
+      // Compute exact PDF point under cursor using the DOM's currently rendered scale
+      const domScale = Math.max(0.01, pageRect.width / pageWidthPtRef.current);
+      const cursorViewportX = e.clientX - stageRect.left;
+      const cursorViewportY = e.clientY - stageRect.top;
+      const pdfX = (stage.scrollLeft + cursorViewportX - pageOffsetLeft) / domScale;
+      const pdfY = (stage.scrollTop + cursorViewportY - pageOffsetTop) / domScale;
+
+      pendingZoomAnchorRef.current = {
+        targetScale: nextScale,
+        pdfX,
+        pdfY,
+        cursorViewportX,
+        cursorViewportY,
+      };
+      regionScaleRef.current = nextScale;
+      setRegionScale(nextScale);
+      setRegionZoomMode('custom');
+    };
+
+    stage.addEventListener('wheel', handleWheel, { passive: false });
+    return () => stage.removeEventListener('wheel', handleWheel);
+  }, [open, clampRegionScale, getPageScrollOffsets]);
+
+  // Spacebar hold tracking for hand panning + Escape handling
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (marginEditorOpenRef.current) {
+          cancelMarginEdit();
+        } else if (zoomMenuOpenRef.current) {
+          setZoomMenuOpen(false);
+        } else {
+          onCancel();
+        }
+        return;
+      }
+      if (e.code === 'Space' || e.key === ' ') {
+        const tag = (document.activeElement as HTMLElement | null)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        e.preventDefault();
+        if (!spacePressedRef.current) {
+          spacePressedRef.current = true;
+          setSpacePressed(true);
+        }
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space' || e.key === ' ') {
+        spacePressedRef.current = false;
+        setSpacePressed(false);
+      }
+    };
+    const onBlur = () => {
+      spacePressedRef.current = false;
+      setSpacePressed(false);
+      panRef.current = null;
+      setIsPanning(false);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [open, onCancel, cancelMarginEdit]);
+
+  // Render fast base page image for instant 60 FPS CSS zoom & pan
+  useEffect(() => {
+    if (!open || !pdfDoc || pageNumber < 1) return;
+    let cancelled = false;
+    let baseRenderTask: { cancel: () => void; promise: Promise<void> } | null = null;
+    setLoadingPage(true);
+    inkBoundsCacheRef.current = null;
+
+    const setNextUrl = (nextUrl: string | null) => {
+      const prev = blobUrlRef.current;
+      blobUrlRef.current = nextUrl;
+      setPageBlobUrl(nextUrl);
+      if (prev && prev !== nextUrl) {
+        try {
+          URL.revokeObjectURL(prev);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const run = async () => {
+      const { shouldRenderPdfPage, filteredAnnotations } = filterAnnotationsForPrintWhat(
+        pageAnnotations,
+        printWhat
+      );
+      let page: PDFPageProxy | null = null;
+      let decodedBitmap: ImageBitmap | null = null;
+      const canvas = document.createElement('canvas');
+
+      try {
+        let baseWidthPt = pageWIn * 72;
+        let baseHeightPt = pageHIn * 72;
+
+        let cachedBlob: Blob | null = null;
+        if (shouldRenderPdfPage) {
+          cachedBlob = await pageRenderCache.getPreviewBlob(tabId, docRevision, pageNumber);
+          if (cancelled) return;
+        }
+
+        if (shouldRenderPdfPage && cachedBlob && filteredAnnotations.length === 0) {
+          const url = URL.createObjectURL(cachedBlob);
+          if (cancelled) {
+            URL.revokeObjectURL(url);
+            return;
+          }
+          setNextUrl(url);
+          return;
+        }
+
+        if (shouldRenderPdfPage && cachedBlob && typeof createImageBitmap === 'function') {
+          try {
+            decodedBitmap = await createImageBitmap(cachedBlob);
+            if (cancelled) return;
+            canvas.width = Math.max(1, decodedBitmap.width);
+            canvas.height = Math.max(1, decodedBitmap.height);
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.drawImage(decodedBitmap, 0, 0, canvas.width, canvas.height);
+              if (filteredAnnotations.length > 0) {
+                await drawAnnotationsOnThumbnailCanvas({
+                  ctx,
+                  pageAnnotations: filteredAnnotations,
+                  canvasWidth: canvas.width,
+                  canvasHeight: canvas.height,
+                  baseWidthPt,
+                  baseHeightPt,
+                  measureSettings,
+                  distanceScale,
+                });
+              }
+            }
+          } catch {
+            decodedBitmap = null;
+          }
+        }
+
+        if (!decodedBitmap) {
+          page = await pdfDoc.getPage(pageNumber);
+          if (cancelled) return;
+          const vp1 = page.getViewport({ scale: 1 });
+          baseWidthPt = vp1.width;
+          baseHeightPt = vp1.height;
+          const maxSide = 1800;
+          const renderScale = Math.min(2.2, maxSide / Math.max(1, baseWidthPt, baseHeightPt));
+
+          if (shouldRenderPdfPage) {
+            const vp = page.getViewport({ scale: renderScale });
+            canvas.width = Math.max(1, Math.round(vp.width));
+            canvas.height = Math.max(1, Math.round(vp.height));
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return;
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            baseRenderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
+            await baseRenderTask.promise;
+            baseRenderTask = null;
+            if (cancelled) return;
+            if (filteredAnnotations.length > 0) {
+              await drawAnnotationsOnThumbnailCanvas({
+                ctx,
+                pageAnnotations: filteredAnnotations,
+                canvasWidth: canvas.width,
+                canvasHeight: canvas.height,
+                baseWidthPt,
+                baseHeightPt,
+                measureSettings,
+                distanceScale,
+              });
+            }
+          } else {
+            canvas.width = Math.max(1, Math.round(baseWidthPt * renderScale));
+            canvas.height = Math.max(1, Math.round(baseHeightPt * renderScale));
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return;
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            if (filteredAnnotations.length > 0) {
+              await drawAnnotationsOnThumbnailCanvas({
+                ctx,
+                pageAnnotations: filteredAnnotations,
+                canvasWidth: canvas.width,
+                canvasHeight: canvas.height,
+                baseWidthPt,
+                baseHeightPt,
+                measureSettings,
+                distanceScale,
+              });
+            }
+          }
+        }
+
+        if (cancelled) return;
+        baseImgNaturalWRef.current = canvas.width;
+        const outBlob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
+        if (cancelled || !outBlob) return;
+        const url = URL.createObjectURL(outBlob);
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        setNextUrl(url);
+      } catch (err) {
+        if (
+          !cancelled &&
+          !(err instanceof Error && err.name === 'RenderingCancelledException')
+        ) {
+          console.error('Region picker page render failed:', err);
+        }
+      } finally {
+        if (decodedBitmap) {
+          try {
+            decodedBitmap.close();
+          } catch {
+            // ignore
+          }
+        }
+        canvas.width = 0;
+        canvas.height = 0;
+        if (page) {
+          const win = virtualWindowRef.current;
+          if (pageNumber < win.start || pageNumber > win.end) {
+            try {
+              page.cleanup();
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (!cancelled) setLoadingPage(false);
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+      if (baseRenderTask) {
+        try {
+          baseRenderTask.cancel();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [
+    open,
+    pdfDoc,
+    tabId,
+    docRevision,
+    pageNumber,
+    pageWIn,
+    pageHIn,
+    pageAnnotations,
+    printWhat,
+    measureSettings,
+    distanceScale,
+  ]);
+
+  // Debounced crisp visible-slice canvas render (~120ms after zoom/scroll settles, matching main viewport sharpness from 25% to 3200%)
+  useEffect(() => {
+    if (!open || !pdfDoc || pageNumber < 1) return;
+    let cancelled = false;
+
+    const timerId = window.setTimeout(() => {
+      if (cancelled) return;
+      const stage = stageContainerRef.current;
+      const pageEl = pageSurfaceRef.current;
+      if (!stage || !pageEl) return;
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const curScale = regionScaleRef.current;
+      const dispWNow = Math.max(1, pageWidthPt * curScale);
+      const dispHNow = Math.max(1, pageHeightPt * curScale);
+      const targetEffectiveScale = curScale * dpr;
+      const baseNaturalW = baseImgNaturalWRef.current || baseImgRef.current?.naturalWidth || 0;
+      const baseEffectiveScale = baseNaturalW > 0 ? baseNaturalW / pageWidthPt : 0;
+
+      // Only render high-res slice when zoomed past the base image's native sharpness
+      if (baseEffectiveScale > 0 && targetEffectiveScale <= baseEffectiveScale * 1.05) {
+        setHiResSliceNorm(null);
+        if (hiResCanvasRef.current) {
+          hiResCanvasRef.current.width = 0;
+          hiResCanvasRef.current.height = 0;
+        }
+        return;
+      }
+
+      const stageRect = stage.getBoundingClientRect();
+      const pageRect = pageEl.getBoundingClientRect();
+      const overscanPx = 120;
+      const visLeft = Math.max(0, stageRect.left - pageRect.left - overscanPx);
+      const visTop = Math.max(0, stageRect.top - pageRect.top - overscanPx);
+      const visRight = Math.min(dispWNow, stageRect.right - pageRect.left + overscanPx);
+      const visBottom = Math.min(dispHNow, stageRect.bottom - pageRect.top + overscanPx);
+      const sliceCssW = visRight - visLeft;
+      const sliceCssH = visBottom - visTop;
+      if (sliceCssW < 4 || sliceCssH < 4) return;
+
+      // Cancel any previous in-flight visible-slice render task
+      if (activeHiResTaskRef.current) {
+        try {
+          activeHiResTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+        activeHiResTaskRef.current = null;
+      }
+
+      const runSliceRender = async () => {
+        const { shouldRenderPdfPage, filteredAnnotations } = filterAnnotationsForPrintWhat(
+          pageAnnotations,
+          printWhat
+        );
+        let page: PDFPageProxy | null = null;
+        const tempCanvas = document.createElement('canvas');
+
+        try {
+          page = await pdfDoc.getPage(pageNumber);
+          if (cancelled) return;
+
+          const baseVp = page.getViewport({ scale: 1 });
+          const maxSidePx = 4096;
+          const maxPixels = 16_000_000;
+          const desiredW = sliceCssW * dpr;
+          const desiredH = sliceCssH * dpr;
+          const capFactor = Math.min(
+            1,
+            maxSidePx / Math.max(1, desiredW),
+            maxSidePx / Math.max(1, desiredH),
+            Math.sqrt(maxPixels / Math.max(1, desiredW * desiredH))
+          );
+          const renderScale = targetEffectiveScale * capFactor;
+          const originPtX = visLeft / curScale;
+          const originPtY = visTop / curScale;
+          const slicePtW = sliceCssW / curScale;
+          const slicePtH = sliceCssH / curScale;
+
+          const canvasW = Math.max(1, Math.round(slicePtW * renderScale));
+          const canvasH = Math.max(1, Math.round(slicePtH * renderScale));
+          tempCanvas.width = canvasW;
+          tempCanvas.height = canvasH;
+          const ctx = tempCanvas.getContext('2d');
+          if (!ctx) return;
+
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvasW, canvasH);
+
+          if (shouldRenderPdfPage) {
+            const vp = page.getViewport({
+              scale: renderScale,
+              offsetX: -originPtX * renderScale,
+              offsetY: -originPtY * renderScale,
+            });
+            const task = page.render({ canvas: tempCanvas, canvasContext: ctx, viewport: vp });
+            activeHiResTaskRef.current = task;
+            await task.promise;
+            if (activeHiResTaskRef.current === task) {
+              activeHiResTaskRef.current = null;
+            }
+            if (cancelled) return;
+          }
+
+          if (filteredAnnotations.length > 0) {
+            ctx.save();
+            ctx.translate(-originPtX * renderScale, -originPtY * renderScale);
+            await drawAnnotationsOnThumbnailCanvas({
+              ctx,
+              pageAnnotations: filteredAnnotations,
+              canvasWidth: baseVp.width * renderScale,
+              canvasHeight: baseVp.height * renderScale,
+              baseWidthPt: baseVp.width,
+              baseHeightPt: baseVp.height,
+              measureSettings,
+              distanceScale,
+            });
+            ctx.restore();
+            if (cancelled) return;
+          }
+
+          const targetCanvas = hiResCanvasRef.current;
+          if (!targetCanvas || cancelled) return;
+          targetCanvas.width = canvasW;
+          targetCanvas.height = canvasH;
+          const targetCtx = targetCanvas.getContext('2d');
+          if (targetCtx) {
+            targetCtx.clearRect(0, 0, canvasW, canvasH);
+            targetCtx.drawImage(tempCanvas, 0, 0);
+            setHiResSliceNorm({
+              nx: visLeft / dispWNow,
+              ny: visTop / dispHNow,
+              nw: sliceCssW / dispWNow,
+              nh: sliceCssH / dispHNow,
+            });
+          }
+        } catch (err) {
+          if (
+            !cancelled &&
+            !(err instanceof Error && err.name === 'RenderingCancelledException')
+          ) {
+            console.error('Region picker high-zoom slice render failed:', err);
+          }
+        } finally {
+          tempCanvas.width = 0;
+          tempCanvas.height = 0;
+          if (page) {
+            const win = virtualWindowRef.current;
+            if (pageNumber < win.start || pageNumber > win.end) {
+              try {
+                page.cleanup();
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      };
+
+      void runSliceRender();
+    }, 120);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+      if (activeHiResTaskRef.current) {
+        try {
+          activeHiResTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+        activeHiResTaskRef.current = null;
+      }
+    };
+  }, [
+    open,
+    pdfDoc,
+    pageNumber,
+    pageWidthPt,
+    pageHeightPt,
+    regionScale,
+    sliceTrigger,
+    pageBlobUrl,
+    pageAnnotations,
+    printWhat,
+    measureSettings,
+    distanceScale,
+  ]);
+
+  useEffect(() => {
+    const hiResCanvas = hiResCanvasRef.current;
+    return () => {
+      if (blobUrlRef.current) {
+        try {
+          URL.revokeObjectURL(blobUrlRef.current);
+        } catch {
+          // ignore
+        }
+        blobUrlRef.current = null;
+      }
+      if (activeHiResTaskRef.current) {
+        try {
+          activeHiResTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+        activeHiResTaskRef.current = null;
+      }
+      if (hiResCanvas) {
+        hiResCanvas.width = 0;
+        hiResCanvas.height = 0;
+      }
+    };
+  }, []);
+
+  // Pointer drag state (draw / move / resize)
+  const dragRef = useRef<
+    | {
+        mode: 'draw';
+        startX: number;
+        startY: number;
+        startClientX: number;
+        startClientY: number;
+        hasDragged: boolean;
+      }
+    | {
+        mode: 'move';
+        startX: number;
+        startY: number;
+        orig: NormRect;
+      }
+    | {
+        mode: 'resize';
+        handle: ResizeHandle;
+        startX: number;
+        startY: number;
+        orig: NormRect;
+      }
+    | null
+  >(null);
+
+  const clientToNorm = (clientX: number, clientY: number): { nx: number; ny: number } | null => {
+    const el = pageSurfaceRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return {
+      nx: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
+      ny: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
+    };
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const MIN_NORM = 0.015;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const pan = panRef.current;
+      if (pan) {
+        const stage = stageContainerRef.current;
+        if (stage) {
+          stage.scrollLeft = pan.startScrollLeft - (e.clientX - pan.startClientX);
+          stage.scrollTop = pan.startScrollTop - (e.clientY - pan.startClientY);
+        }
+        return;
+      }
+
+      const drag = dragRef.current;
+      if (!drag) return;
+      const pt = clientToNorm(e.clientX, e.clientY);
+      if (!pt) return;
+
+      if (drag.mode === 'draw') {
+        if (!drag.hasDragged) {
+          const distPx = Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY);
+          if (distPx < 4) return;
+          drag.hasDragged = true;
+        }
+        const x1 = Math.min(drag.startX, pt.nx);
+        const y1 = Math.min(drag.startY, pt.ny);
+        const x2 = Math.max(drag.startX, pt.nx);
+        const y2 = Math.max(drag.startY, pt.ny);
+        setDraftRegion({
+          x: x1,
+          y: y1,
+          width: Math.max(MIN_NORM, Math.min(1 - x1, x2 - x1)),
+          height: Math.max(MIN_NORM, Math.min(1 - y1, y2 - y1)),
+        });
+      } else if (drag.mode === 'move') {
+        const dx = pt.nx - drag.startX;
+        const dy = pt.ny - drag.startY;
+        const nextX = Math.max(0, Math.min(1 - drag.orig.width, drag.orig.x + dx));
+        const nextY = Math.max(0, Math.min(1 - drag.orig.height, drag.orig.y + dy));
+        setDraftRegion({
+          x: nextX,
+          y: nextY,
+          width: drag.orig.width,
+          height: drag.orig.height,
+        });
+      } else if (drag.mode === 'resize') {
+        const { orig, handle } = drag;
+        let left = orig.x;
+        let top = orig.y;
+        let right = orig.x + orig.width;
+        let bottom = orig.y + orig.height;
+        const dx = pt.nx - drag.startX;
+        const dy = pt.ny - drag.startY;
+
+        if (handle.includes('w')) {
+          left = Math.max(0, Math.min(right - MIN_NORM, orig.x + dx));
+        }
+        if (handle.includes('e')) {
+          right = Math.min(1, Math.max(left + MIN_NORM, orig.x + orig.width + dx));
+        }
+        if (handle.includes('n')) {
+          top = Math.max(0, Math.min(bottom - MIN_NORM, orig.y + dy));
+        }
+        if (handle.includes('s')) {
+          bottom = Math.min(1, Math.max(top + MIN_NORM, orig.y + orig.height + dy));
+        }
+        setDraftRegion({
+          x: left,
+          y: top,
+          width: Math.max(MIN_NORM, right - left),
+          height: Math.max(MIN_NORM, bottom - top),
+        });
+      }
+    };
+
+    const handlePointerUp = () => {
+      if (panRef.current) {
+        panRef.current = null;
+        setIsPanning(false);
+        setSliceTrigger((n) => n + 1);
+      }
+      dragRef.current = null;
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+  }, [open]);
+
+  if (!open) return null;
+
+  const dispW = Math.max(1, Math.round(pageWidthPt * regionScale));
+  const dispH = Math.max(1, Math.round(pageHeightPt * regionScale));
+
+  const regWIn = draftRegion ? draftRegion.width * pageWIn : 0;
+  const regHIn = draftRegion ? draftRegion.height * pageHIn : 0;
+  const fitInfo = draftRegion
+    ? evaluateRegionFitOnPaper(
+        regWIn,
+        regHIn,
+        paperSizeId,
+        customPaperSizes,
+        orientation,
+        autoRotate
+      )
+    : null;
+
+  const paperSpec = getPaperSpecById(paperSizeId, customPaperSizes);
+  const snapPaperShortLabel =
+    paperSizeId === 'match-pdf' ? '8.5×11"' : paperSpec.shortLabel.replace(/\s+/g, '');
+
+  const handleSnapToPaper = () => {
+    // Snap to FULL physical paper dimensions (e.g. 8.5" x 11")
+    const rawW = paperSpec.widthIn ?? 8.5;
+    const rawH = paperSpec.heightIn ?? 11;
+    const shortSide = Math.min(rawW, rawH);
+    const longSide = Math.max(rawW, rawH);
+    const naturalLandscape = draftRegion ? regWIn >= regHIn : pageWIn >= pageHIn;
+    const wantLandscape =
+      orientation === 'landscape'
+        ? true
+        : orientation === 'portrait'
+        ? false
+        : naturalLandscape;
+    const targetWIn = Math.min(pageWIn, wantLandscape ? longSide : shortSide);
+    const targetHIn = Math.min(pageHIn, wantLandscape ? shortSide : longSide);
+    const nextW = Math.max(0.02, Math.min(1, targetWIn / Math.max(0.1, pageWIn)));
+    const nextH = Math.max(0.02, Math.min(1, targetHIn / Math.max(0.1, pageHIn)));
+
+    // Center on existing box if present, otherwise center in the currently visible viewport
+    let cx: number;
+    let cy: number;
+    if (draftRegion) {
+      cx = draftRegion.x + draftRegion.width / 2;
+      cy = draftRegion.y + draftRegion.height / 2;
+    } else {
+      const vpCenter = getCurrentCenterPdfPoint();
+      cx = vpCenter.nx;
+      cy = vpCenter.ny;
+    }
+    const nextX = Math.max(0, Math.min(1 - nextW, cx - nextW / 2));
+    const nextY = Math.max(0, Math.min(1 - nextH, cy - nextH / 2));
+    setDraftRegion({ x: nextX, y: nextY, width: nextW, height: nextH });
+  };
+
+  const handleFlipOrientation = () => {
+    if (!draftRegion) return;
+    const nextWIn = Math.min(pageWIn, regHIn);
+    const nextHIn = Math.min(pageHIn, regWIn);
+    const nextW = Math.max(0.02, Math.min(1, nextWIn / Math.max(0.1, pageWIn)));
+    const nextH = Math.max(0.02, Math.min(1, nextHIn / Math.max(0.1, pageHIn)));
+    const cx = draftRegion.x + draftRegion.width / 2;
+    const cy = draftRegion.y + draftRegion.height / 2;
+    const nextX = Math.max(0, Math.min(1 - nextW, cx - nextW / 2));
+    const nextY = Math.max(0, Math.min(1 - nextH, cy - nextH / 2));
+    setDraftRegion({ x: nextX, y: nextY, width: nextW, height: nextH });
+  };
+
+  const handles: Array<{ id: ResizeHandle; className: string; cursor: string }> = [
+    { id: 'nw', className: '-top-1.5 -left-1.5', cursor: 'nwse-resize' },
+    { id: 'n', className: '-top-1.5 left-1/2 -translate-x-1/2', cursor: 'ns-resize' },
+    { id: 'ne', className: '-top-1.5 -right-1.5', cursor: 'nesw-resize' },
+    { id: 'e', className: 'top-1/2 -right-1.5 -translate-y-1/2', cursor: 'ew-resize' },
+    { id: 'se', className: '-bottom-1.5 -right-1.5', cursor: 'nwse-resize' },
+    { id: 's', className: '-bottom-1.5 left-1/2 -translate-x-1/2', cursor: 'ns-resize' },
+    { id: 'sw', className: '-bottom-1.5 -left-1.5', cursor: 'nesw-resize' },
+    { id: 'w', className: 'top-1/2 -left-1.5 -translate-y-1/2', cursor: 'ew-resize' },
+  ];
+
+  const safeMarginIn = getSafePrinterMarginIn(printerMarginIn);
+  const boxWidthPx = draftRegion ? draftRegion.width * dispW : 0;
+  const boxHeightPx = draftRegion ? draftRegion.height * dispH : 0;
+  const badgeAbove = draftRegion ? draftRegion.y * dispH > 38 : true;
+  const rawMarginPx = safeMarginIn * 72 * regionScale;
+  const clampedMarginX = Math.min(rawMarginPx, Math.max(0, boxWidthPx / 2 - 0.5));
+  const clampedMarginY = Math.min(rawMarginPx, Math.max(0, boxHeightPx / 2 - 0.5));
+  const showAmberMarginBand =
+    Boolean(draftRegion) &&
+    safeMarginIn > 0 &&
+    boxWidthPx > 4 &&
+    boxHeightPx > 4 &&
+    clampedMarginX > 0.5 &&
+    clampedMarginY > 0.5;
+
+  const physicalBuiltinPapers = BUILTIN_PRINT_PAPER_SIZES.filter((p) => p.id !== 'match-pdf');
+  const panCursorClass = isPanning
+    ? 'cursor-grabbing'
+    : spacePressed
+    ? 'cursor-grab'
+    : '';
+
+  const openZoomDropdown = (anchorEl: HTMLElement | null) => {
+    setMarginEditorOpen(false);
+    if (!zoomMenuOpen && anchorEl) {
+      const r = anchorEl.getBoundingClientRect();
+      const menuW = 192;
+      const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, r.right - menuW));
+      const top = Math.min(window.innerHeight - 280, r.bottom + 6);
+      setZoomMenuPos({ top: Math.max(8, top), left });
+    }
+    setZoomMenuOpen((v) => !v);
+  };
+
+  const toggleMarginEditor = (anchorEl: HTMLElement | null) => {
+    setZoomMenuOpen(false);
+    if (!marginEditorOpen) {
+      marginBeforeEditRef.current = safeMarginIn;
+      setMarginInputDraft(formatScaleNumber(safeMarginIn));
+      if (anchorEl) {
+        const r = anchorEl.getBoundingClientRect();
+        const popW = 248;
+        const left = Math.max(8, Math.min(window.innerWidth - popW - 8, r.left));
+        const top = Math.min(window.innerHeight - 160, r.bottom + 6);
+        setMarginEditorPos({ top: Math.max(8, top), left });
+      }
+      setMarginEditorOpen(true);
+    } else {
+      commitMarginDraft(marginInputDraft, true);
+    }
+  };
+
+  return (
+    <>
+      <OverlayPortal id="print-studio-region-picker" open={open}>
+        {({ zIndex, bringToFront }) => (
+          <div
+            onPointerDownCapture={bringToFront}
+            style={{ zIndex: zIndex + 20 }}
+            className="fixed inset-0 bg-slate-950/85 backdrop-blur-xs flex flex-col p-3"
+          >
+            <div className="flex-1 min-h-0 bg-slate-900 rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden">
+              {/* Header Toolbar */}
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-700 bg-slate-900 text-slate-100">
+                <div className="flex flex-wrap items-center gap-2 min-w-0 text-xs">
+                  <Crop className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span className="font-semibold text-white whitespace-nowrap">
+                    Select Print Region
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">
+                    ·
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                    Page {pageNumber} ({pageWIn.toFixed(1)}×{pageHIn.toFixed(1)}&quot;)
+                  </span>
+
+                  {/* Compact in-overlay Paper Size chips (physical sizes only; updates live badge without resetting box) */}
+                  <div className="w-px h-4 bg-slate-700 mx-0.5 hidden sm:block" aria-hidden="true" />
+                  <div className="flex items-center gap-1 flex-wrap" role="group" aria-label="Paper size">
+                    <span className="text-[11px] text-slate-400 mr-0.5">Paper:</span>
+                    {physicalBuiltinPapers.map((p) => {
+                      const active = paperSizeId === p.id;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          title={p.label}
+                          onClick={() => onChangePaperSizeId(p.id)}
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors whitespace-nowrap cursor-pointer ${
+                            active
+                              ? 'bg-blue-600 border-blue-400 text-white'
+                              : 'bg-slate-800 border-slate-600 text-slate-300 hover:bg-slate-700 hover:text-white'
+                          }`}
+                        >
+                          {p.shortLabel.replace(/\s+/g, '')}
+                        </button>
+                      );
+                    })}
+                    {customPaperSizes.map((p) => {
+                      const active = paperSizeId === p.id;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          title={`${p.label} (${p.widthIn} × ${p.heightIn}")`}
+                          onClick={() => onChangePaperSizeId(p.id)}
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors whitespace-nowrap cursor-pointer ${
+                            active
+                              ? 'bg-blue-600 border-blue-400 text-white'
+                              : 'bg-slate-800 border-slate-600 text-slate-300 hover:bg-slate-700 hover:text-white'
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Clickable inline-editable Amber Print Margin chip (always visible even at 0") */}
+                  <button
+                    ref={marginChipRef}
+                    type="button"
+                    onClick={(e) => toggleMarginEditor(e.currentTarget)}
+                    title="Click to change printer margin"
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                      marginEditorOpen
+                        ? 'bg-amber-500/30 border-amber-400 text-amber-100 ring-1 ring-amber-400/50'
+                        : safeMarginIn > 0
+                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-200 hover:bg-amber-500/25 hover:border-amber-400/70'
+                        : 'bg-slate-800/90 border-amber-500/30 text-amber-200/80 hover:bg-amber-500/15 hover:text-amber-100'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`w-2.5 h-2.5 rounded-[2px] border border-dashed shrink-0 ${
+                        safeMarginIn > 0
+                          ? 'border-amber-400 bg-amber-400/35'
+                          : 'border-amber-400/50 bg-transparent'
+                      }`}
+                    />
+                    <span className="font-mono tabular-nums">
+                      {safeMarginIn > 0
+                        ? `Margin: ${formatScaleNumber(safeMarginIn)}"`
+                        : 'Margin: 0" (Borderless)'}
+                    </span>
+                    <Pencil className="w-2.5 h-2.5 opacity-70 shrink-0" />
+                  </button>
+
+                  {/* Non-blocking draw hint while no selection box exists */}
+                  {!draftRegion && (
+                    <span className="text-[11px] text-slate-400 italic whitespace-nowrap">
+                      Drag on the page to draw a region, or click Snap to {snapPaperShortLabel}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  {/* Full Viewport Zoom Control Bar (matching RibbonToolbar) */}
+                  <div ref={zoomWrapRef} className="relative">
+                    <div className="flex items-center gap-0.5 font-mono tabular-nums bg-slate-800 border border-slate-600 rounded-md px-1 h-7">
+                      <button
+                        type="button"
+                        disabled={regionScale <= REGION_MIN_SCALE + 0.001}
+                        onClick={() => handleZoomStep('out')}
+                        title="Zoom Out (or Ctrl+Scroll)"
+                        className="p-1 rounded hover:bg-slate-700 text-slate-200 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        <ZoomOut className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => openZoomDropdown(zoomWrapRef.current || e.currentTarget)}
+                        onDoubleClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setZoomMenuOpen(false);
+                          handleRegionZoomAction('fit-width');
+                        }}
+                        title="Zoom & Fit Options (Double-click for Fit Width · Space+Drag or Middle-Click to pan)"
+                        className={`flex items-center gap-0.5 px-1.5 py-0.5 text-[11px] font-semibold rounded min-w-[60px] justify-center transition-colors cursor-pointer ${
+                          zoomMenuOpen
+                            ? 'bg-blue-600 text-white'
+                            : 'hover:bg-slate-700 text-slate-100'
+                        }`}
+                      >
+                        <span className="font-mono tabular-nums">
+                          {Math.round(regionScale * 100)}%
+                        </span>
+                        <ChevronDown className="w-3 h-3 opacity-75" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={regionScale >= REGION_MAX_SCALE - 0.001}
+                        onClick={() => handleZoomStep('in')}
+                        title="Zoom In (up to 3200% · or Ctrl+Scroll)"
+                        className="p-1 rounded hover:bg-slate-700 text-slate-200 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        <ZoomIn className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="w-px h-5 bg-slate-700 mx-0.5" aria-hidden="true" />
+
+                  <button
+                    type="button"
+                    onClick={handleSnapToPaper}
+                    title={`Drop or snap box to full ${snapPaperShortLabel} sheet dimensions so you can drag it over a detail at 100% true scale`}
+                    className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-100 bg-emerald-700/80 hover:bg-emerald-600 border border-emerald-500/50 rounded-md whitespace-nowrap cursor-pointer transition-colors"
+                  >
+                    <Scan className="w-3.5 h-3.5" />
+                    <span>Snap to {snapPaperShortLabel}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!draftRegion}
+                    onClick={handleFlipOrientation}
+                    title="Swap box width and height (portrait ↔ landscape)"
+                    className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded-md whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-slate-800 transition-colors"
+                  >
+                    <FlipHorizontal2 className="w-3.5 h-3.5" />
+                    <span>Flip Orientation</span>
+                  </button>
+
+                  {draftRegion && (
+                    <button
+                      type="button"
+                      onClick={() => setDraftRegion(null)}
+                      title="Clear selection box and draw a new region from scratch"
+                      className="flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-slate-300 hover:text-rose-200 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded-md whitespace-nowrap cursor-pointer transition-colors"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Clear</span>
+                    </button>
+                  )}
+
+                  <div className="w-px h-5 bg-slate-700 mx-0.5" aria-hidden="true" />
+
+                  <button
+                    type="button"
+                    onClick={onCancel}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white hover:bg-slate-800 rounded-md cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!draftRegion || !fitInfo}
+                    onClick={() => {
+                      if (!draftRegion || !fitInfo) return;
+                      onCommit(
+                        {
+                          pageNumber,
+                          x: draftRegion.x,
+                          y: draftRegion.y,
+                          width: draftRegion.width,
+                          height: draftRegion.height,
+                        },
+                        fitInfo
+                      );
+                    }}
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-blue-600 rounded-md shadow-xs whitespace-nowrap cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Use Region</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Scrollable Interactive Page Stage (mirrors main PDF viewport sizing & overflow) */}
+              <div
+                ref={stageContainerRef}
+                onScroll={() => setSliceTrigger((n) => n + 1)}
+                onPointerDown={(e) => {
+                  if (e.button === 1 || (e.button === 0 && spacePressedRef.current)) {
+                    const stage = stageContainerRef.current;
+                    if (!stage) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    panRef.current = {
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      startScrollLeft: stage.scrollLeft,
+                      startScrollTop: stage.scrollTop,
+                    };
+                    setIsPanning(true);
+                  }
+                }}
+                onAuxClick={(e) => {
+                  if (e.button === 1) e.preventDefault();
+                }}
+                className={`flex-1 min-h-0 overflow-auto bg-slate-950 select-none relative ${panCursorClass}`}
+              >
+                <div
+                  style={{
+                    minWidth: '100%',
+                    minHeight: '100%',
+                    width: `${dispW + REGION_STAGE_PAD_PX * 2}px`,
+                    height: `${dispH + REGION_STAGE_PAD_PX * 2}px`,
+                    padding: `${REGION_STAGE_PAD_PX}px`,
+                    boxSizing: 'border-box',
+                  }}
+                  className="flex items-center justify-center"
+                >
+                  <div
+                    ref={pageSurfaceRef}
+                    style={{
+                      width: `${dispW}px`,
+                      height: `${dispH}px`,
+                      maxWidth: 'none',
+                      maxHeight: 'none',
+                      transformOrigin: 'top left',
+                    }}
+                    onPointerDown={(e) => {
+                      if (e.button !== 0 || spacePressedRef.current) return;
+                      const pt = clientToNorm(e.clientX, e.clientY);
+                      if (!pt) return;
+                      e.preventDefault();
+                      dragRef.current = {
+                        mode: 'draw',
+                        startX: pt.nx,
+                        startY: pt.ny,
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        hasDragged: false,
+                      };
+                    }}
+                    className={`relative bg-white shadow-2xl border border-slate-600 shrink-0 ${
+                      panCursorClass || 'cursor-crosshair'
+                    }`}
+                  >
+                    {/* Base page image (instant 60 FPS CSS scaling during active zoom/pan) */}
+                    {pageBlobUrl ? (
+                      <img
+                        ref={baseImgRef}
+                        src={pageBlobUrl}
+                        alt="Page for region selection"
+                        draggable={false}
+                        onLoad={(e) => {
+                          baseImgNaturalWRef.current = e.currentTarget.naturalWidth;
+                          setSliceTrigger((n) => n + 1);
+                        }}
+                        className="w-full h-full object-fill pointer-events-none select-none"
+                      />
+                    ) : (
+                      <div className="absolute inset-0 flex items-center justify-center bg-white">
+                        {loadingPage && <Loader2 className="w-6 h-6 animate-spin text-slate-400" />}
+                      </div>
+                    )}
+
+                    {/* Debounced high-res visible-slice canvas overlay for crisp detail from 25% to 3200% */}
+                    <canvas
+                      ref={hiResCanvasRef}
+                      aria-hidden="true"
+                      style={
+                        hiResSliceNorm
+                          ? {
+                              left: `${hiResSliceNorm.nx * 100}%`,
+                              top: `${hiResSliceNorm.ny * 100}%`,
+                              width: `${hiResSliceNorm.nw * 100}%`,
+                              height: `${hiResSliceNorm.nh * 100}%`,
+                            }
+                          : { display: 'none' }
+                      }
+                      className="absolute pointer-events-none select-none"
+                    />
+
+                    {/* Subtle non-print scrim panels & interactive selection box (rendered only once a region exists) */}
+                    {draftRegion && fitInfo && (
+                      <>
+                        {/* Very subtle light gray scrim outside the selected region */}
+                        <div
+                          aria-hidden="true"
+                          style={{ left: 0, top: 0, right: 0, height: `${draftRegion.y * 100}%` }}
+                          className="absolute bg-slate-900/15 pointer-events-none"
+                        />
+                        <div
+                          aria-hidden="true"
+                          style={{
+                            left: 0,
+                            top: `${(draftRegion.y + draftRegion.height) * 100}%`,
+                            right: 0,
+                            bottom: 0,
+                          }}
+                          className="absolute bg-slate-900/15 pointer-events-none"
+                        />
+                        <div
+                          aria-hidden="true"
+                          style={{
+                            left: 0,
+                            top: `${draftRegion.y * 100}%`,
+                            width: `${draftRegion.x * 100}%`,
+                            height: `${draftRegion.height * 100}%`,
+                          }}
+                          className="absolute bg-slate-900/15 pointer-events-none"
+                        />
+                        <div
+                          aria-hidden="true"
+                          style={{
+                            left: `${(draftRegion.x + draftRegion.width) * 100}%`,
+                            top: `${draftRegion.y * 100}%`,
+                            right: 0,
+                            height: `${draftRegion.height * 100}%`,
+                          }}
+                          className="absolute bg-slate-900/15 pointer-events-none"
+                        />
+
+                        {/* Active Draggable & Resizable Selection Frame */}
+                        <div
+                          style={{
+                            left: `${draftRegion.x * 100}%`,
+                            top: `${draftRegion.y * 100}%`,
+                            width: `${draftRegion.width * 100}%`,
+                            height: `${draftRegion.height * 100}%`,
+                          }}
+                          onPointerDown={(e) => {
+                            if (e.button !== 0 || spacePressedRef.current) return;
+                            e.stopPropagation();
+                            const pt = clientToNorm(e.clientX, e.clientY);
+                            if (!pt) return;
+                            e.preventDefault();
+                            dragRef.current = {
+                              mode: 'move',
+                              startX: pt.nx,
+                              startY: pt.ny,
+                              orig: { ...draftRegion },
+                            };
+                          }}
+                          className={`absolute border-2 ${
+                            panCursorClass || 'cursor-move'
+                          } ${
+                            fitInfo.fitsAt100
+                              ? 'border-emerald-500 shadow-[0_0_0_1px_rgba(16,185,129,0.5)]'
+                              : 'border-amber-500 shadow-[0_0_0_1px_rgba(245,158,11,0.5)]'
+                          }`}
+                        >
+                          {/* Translucent amber unprintable margin perimeter band + crisp dashed inner border */}
+                          {showAmberMarginBand && (
+                            <svg
+                              aria-hidden="true"
+                              viewBox={`0 0 ${boxWidthPx} ${boxHeightPx}`}
+                              preserveAspectRatio="none"
+                              className="absolute inset-0 w-full h-full pointer-events-none overflow-visible"
+                            >
+                              <path
+                                d={`M 0 0 H ${boxWidthPx} V ${boxHeightPx} H 0 Z M ${clampedMarginX} ${clampedMarginY} H ${
+                                  boxWidthPx - clampedMarginX
+                                } V ${boxHeightPx - clampedMarginY} H ${clampedMarginX} Z`}
+                                fill="rgba(245, 158, 11, 0.18)"
+                                fillRule="evenodd"
+                              />
+                              <rect
+                                x={clampedMarginX}
+                                y={clampedMarginY}
+                                width={Math.max(0, boxWidthPx - clampedMarginX * 2)}
+                                height={Math.max(0, boxHeightPx - clampedMarginY * 2)}
+                                fill="none"
+                                stroke="rgba(217, 119, 6, 0.85)"
+                                strokeWidth={1.25}
+                                strokeDasharray="5 3"
+                              />
+                            </svg>
+                          )}
+
+                          {/* Live Floating Dimension & Fit Badge */}
+                          <div
+                            className={`absolute left-1/2 -translate-x-1/2 ${
+                              badgeAbove ? '-top-8' : 'top-2'
+                            } pointer-events-none z-10 px-2.5 py-1 rounded-md shadow-lg text-[11px] font-semibold font-mono tabular-nums whitespace-nowrap flex items-center gap-1.5 ${
+                              fitInfo.fitsAt100
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-amber-600 text-white'
+                            }`}
+                          >
+                            {fitInfo.fitsAt100 ? (
+                              <Check className="w-3 h-3 shrink-0" />
+                            ) : (
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                            )}
+                            <span>
+                              {regWIn.toFixed(2)}&quot; × {regHIn.toFixed(2)}&quot;
+                            </span>
+                            <span className="opacity-75">·</span>
+                            <span className="font-sans font-medium">
+                              {fitInfo.fitsAt100
+                                ? `Fits ${fitInfo.paperShortLabel} @ 100%`
+                                : `Exceeds ${fitInfo.paperShortLabel} — will shrink to ${formatScaleNumber(
+                                    fitInfo.fitScalePct
+                                  )}%`}
+                            </span>
+                          </div>
+
+                          {/* 8 Corner & Edge Resize Handles */}
+                          {handles.map((h) => (
+                            <div
+                              key={h.id}
+                              style={{ cursor: panCursorClass ? undefined : h.cursor }}
+                              onPointerDown={(e) => {
+                                if (e.button !== 0 || spacePressedRef.current) return;
+                                e.stopPropagation();
+                                const pt = clientToNorm(e.clientX, e.clientY);
+                                if (!pt) return;
+                                e.preventDefault();
+                                dragRef.current = {
+                                  mode: 'resize',
+                                  handle: h.id,
+                                  startX: pt.nx,
+                                  startY: pt.ny,
+                                  orig: { ...draftRegion },
+                                };
+                              }}
+                              className={`absolute w-3 h-3 rounded-xs bg-white border-2 shadow-xs ${
+                                fitInfo.fitsAt100 ? 'border-emerald-600' : 'border-amber-600'
+                              } ${h.className}`}
+                            />
+                          ))}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </OverlayPortal>
+
+      {/* Inline Printer Margin Editor Popover */}
+      <OverlayPortal id="print-region-margin-editor" open={open && marginEditorOpen}>
+        {({ zIndex, bringToFront }) => (
+          <div
+            ref={marginPopoverRef}
+            onPointerDownCapture={bringToFront}
+            style={{ top: marginEditorPos.top, left: marginEditorPos.left, zIndex: zIndex + 40 }}
+            className="fixed w-62 bg-slate-900 border border-slate-700 rounded-lg shadow-2xl p-3 text-xs text-slate-100"
+          >
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <span className="text-[11px] font-semibold text-amber-200">
+                Printer Margin (in)
+              </span>
+              <span className="text-[10px] text-slate-400">0–2 in</span>
+            </div>
+
+            <div className="flex items-center gap-1.5 mb-2.5">
+              <div className="relative flex-1">
+                <input
+                  ref={marginInputRef}
+                  type="number"
+                  step="any"
+                  min={0}
+                  max={2}
+                  value={marginInputDraft}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setMarginInputDraft(val);
+                    const parsed = parseFloat(val);
+                    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
+                      onChangePrinterMarginInRef.current(getSafePrinterMarginIn(parsed));
+                    }
+                  }}
+                  onBlur={() => commitMarginDraft(marginInputDraft, false)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      commitMarginDraft(marginInputDraft, true);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cancelMarginEdit();
+                    }
+                  }}
+                  aria-label="Printer margin in inches"
+                  className="w-full pl-2.5 pr-7 py-1 text-xs font-mono tabular-nums bg-slate-800 border border-slate-600 focus:border-amber-400 focus:outline-none rounded text-white [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                />
+                <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-mono text-slate-400 pointer-events-none">
+                  in
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => commitMarginDraft(marginInputDraft, true)}
+                className="px-2.5 py-1 text-[11px] font-semibold bg-amber-600 hover:bg-amber-500 text-white rounded cursor-pointer whitespace-nowrap"
+              >
+                Done
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1 flex-wrap">
+              {REGION_MARGIN_PRESETS.map((preset) => {
+                const active = Math.abs(safeMarginIn - preset.value) < 0.001;
+                return (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      onChangePrinterMarginInRef.current(preset.value);
+                      setMarginInputDraft(formatScaleNumber(preset.value));
+                      setMarginEditorOpen(false);
+                    }}
+                    className={`px-2 py-0.5 rounded text-[11px] font-mono tabular-nums border transition-colors cursor-pointer whitespace-nowrap ${
+                      active
+                        ? 'bg-amber-500/25 border-amber-400 text-amber-100 font-semibold'
+                        : 'bg-slate-800 border-slate-600 text-slate-300 hover:bg-slate-700 hover:text-white'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </OverlayPortal>
+
+      {/* Zoom Dropdown Popover Menu (matching RibbonToolbar) */}
+      <OverlayPortal id="print-region-zoom-menu" open={open && zoomMenuOpen}>
+        {({ zIndex, bringToFront }) => (
+          <div
+            ref={zoomMenuRef}
+            onPointerDownCapture={bringToFront}
+            style={{ top: zoomMenuPos.top, left: zoomMenuPos.left, zIndex: zIndex + 40 }}
+            className="fixed w-48 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-left text-xs text-slate-700"
+          >
+            <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+              Page Fit
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                handleRegionZoomAction('actual');
+                setZoomMenuOpen(false);
+              }}
+              className={`w-full px-2.5 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
+                regionZoomMode === 'actual' ? 'bg-blue-50/70 text-blue-700 font-semibold' : ''
+              }`}
+            >
+              <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+              <span>Actual Size</span>
+              <span className="ml-auto font-mono text-[10px] text-slate-400">100%</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                handleRegionZoomAction('fit-page');
+                setZoomMenuOpen(false);
+              }}
+              className={`w-full px-2.5 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
+                regionZoomMode === 'fit-page' ? 'bg-blue-50/70 text-blue-700 font-semibold' : ''
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5 shrink-0" />
+              <span>Fit Page</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                handleRegionZoomAction('fit-width');
+                setZoomMenuOpen(false);
+              }}
+              className={`w-full px-2.5 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
+                regionZoomMode === 'fit-width' ? 'bg-blue-50/70 text-blue-700 font-semibold' : ''
+              }`}
+            >
+              <MoveHorizontal className="w-3.5 h-3.5 shrink-0" />
+              <span>Fit Width</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                handleRegionZoomAction('fit-visible');
+                setZoomMenuOpen(false);
+              }}
+              className={`w-full px-2.5 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
+                regionZoomMode === 'fit-visible' ? 'bg-blue-50/70 text-blue-700 font-semibold' : ''
+              }`}
+            >
+              <Scan className="w-3.5 h-3.5 shrink-0" />
+              <span>Fit Visible</span>
+            </button>
+
+            <div className="my-1 border-t border-slate-100" />
+            <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+              Presets (up to 3200%)
+            </div>
+            <div className="grid grid-cols-2 gap-1 px-2 pb-1">
+              {REGION_ZOOM_PRESETS.map((pct) => (
+                <button
+                  key={pct}
+                  type="button"
+                  onClick={() => {
+                    applyCenteredZoom(pct / 100, 'custom');
+                    setZoomMenuOpen(false);
+                  }}
+                  className={`px-2 py-1 rounded text-[11px] font-mono tabular-nums text-left hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
+                    Math.round(regionScale * 100) === pct
+                      ? 'bg-blue-50 text-blue-700 font-semibold'
+                      : 'text-slate-700'
+                  }`}
+                >
+                  {pct}%
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </OverlayPortal>
+    </>
+  );
+};
+
+export interface PrintStudioModalProps {
+  open: boolean;
+  pdfDoc: PDFDocumentProxy | null;
+  tabId: string;
+  docRevision: number;
+  currentPage: number;
+  numPages: number;
+  isBlueprintMode: boolean;
+  virtualWindow: { start: number; end: number };
+  pageDimensions: Record<number, PageDimension>;
+  annotations: PdfAnnotation[];
+  measureSettings: MeasureSettings;
+  distanceScale: DistanceScale;
+  pageQueues: PageQueue[];
+  activePageQueueId: string | null;
+  printHistory: PrintHistoryEntry[];
+  onDeletePrintHistoryEntry: (entryId: string) => void;
+  onClearPrintHistory?: () => void;
+  onSetQueuePages: (queueId: string, pages: number[]) => void;
+  onCreateQueueWithPages: (name: string, pages: number[]) => string | null;
+  settings: PrintSettings;
+  onChangeSettings: (next: PrintSettings) => void;
+  isPreparing: boolean;
+  progress: { current: number; total: number } | null;
+  onCancelPrepare: () => void;
+  getMainViewportSnapshot?: () => MainViewportSnapshot | null;
+  onPrint: (params: {
+    pages: number[];
+    settings: PrintSettings;
+    customPaperSizes: PrintCustomPaperSize[];
+  }) => void;
+  onClose: () => void;
+}
+
+function formatPrintHistoryTimestamp(ts: number): string {
+  const d = new Date(ts);
+  const datePart = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const timePart = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  return `${datePart} · ${timePart}`;
+}
+
+function formatPrintWhatShortTag(mode: PrintWhatMode): string | null {
+  switch (mode) {
+    case 'document-only':
+      return 'Doc Only';
+    case 'annotations-only':
+      return 'Markups Only';
+    case 'document-and-stamps':
+      return 'Doc + Stamps';
+    case 'form-fields-only':
+      return 'Form Fields';
+    default:
+      return null;
+  }
+}
+
+export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
+  open,
+  pdfDoc,
+  tabId,
+  docRevision,
+  currentPage,
+  numPages,
+  isBlueprintMode,
+  virtualWindow,
+  pageDimensions,
+  annotations,
+  measureSettings,
+  distanceScale,
+  pageQueues,
+  activePageQueueId,
+  printHistory,
+  onDeletePrintHistoryEntry,
+  onClearPrintHistory,
+  onSetQueuePages,
+  onCreateQueueWithPages,
+  settings,
+  onChangeSettings,
+  isPreparing,
+  progress,
+  onCancelPrepare,
+  getMainViewportSnapshot,
+  onPrint,
+  onClose,
+}) => {
+  const modeKey = isBlueprintMode ? 'blueprint' : 'default';
+
+  const queuesWithPages = useMemo(
+    () => pageQueues.filter((q) => q.pages.length > 0),
+    [pageQueues]
+  );
+
+  // Persistent presets & custom paper sizes
+  const [namedPresets, setNamedPresets] = useState<NamedPrintPreset[]>(() =>
+    loadNamedPrintPresets()
+  );
+  const [selectedPresetId, setSelectedPresetId] = useState<string>('__default__');
+  const [savingPresetOpen, setSavingPresetOpen] = useState<boolean>(false);
+  const [presetNameDraft, setPresetNameDraft] = useState<string>('');
+  const [defaultSavedToast, setDefaultSavedToast] = useState<boolean>(false);
+
+  const [customPaperSizes, setCustomPaperSizes] = useState<PrintCustomPaperSize[]>(() =>
+    loadCustomPrintPaperSizes()
+  );
+  const [customPaperOpen, setCustomPaperOpen] = useState<boolean>(false);
+  const [customPaperLabel, setCustomPaperLabel] = useState<string>('');
+  const [customPaperW, setCustomPaperW] = useState<string>('');
+  const [customPaperH, setCustomPaperH] = useState<string>('');
+  const [customPaperError, setCustomPaperError] = useState<string | null>(null);
+
+  // Free-typing local draft for Custom Scale % (supports up to 3 decimal places)
+  const [scaleDraft, setScaleDraft] = useState<string>(() =>
+    formatScaleNumber(settings.customScalePct)
+  );
+  const scaleInputFocusedRef = useRef<boolean>(false);
+  const [scaleFromPrintRegion, setScaleFromPrintRegion] = useState<boolean>(false);
+
+  // Free-typing local draft for Printer Margin (in)
+  const marginIn = getSafePrinterMarginIn(settings.printerMarginIn);
+  const [marginDraft, setMarginDraft] = useState<string>(() => formatScaleNumber(marginIn));
+  const marginInputFocusedRef = useRef<boolean>(false);
+
+  // Fit-to-content detection state
+  const [detectingInk, setDetectingInk] = useState<boolean>(false);
+  const [detectedInkBox, setDetectedInkBox] = useState<{
+    page: number;
+    printWhat: PrintWhatMode;
+    box: NormRect;
+  } | null>(null);
+
+  // Interactive Region Picker overlay
+  const [regionPickerOpen, setRegionPickerOpen] = useState<boolean>(false);
+
+  // Advanced accordion (collapsed by default) & left-pane Print History view
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
+  const [leftPaneView, setLeftPaneView] = useState<'settings' | 'history'>('settings');
+
+  // Editable Page Queue range draft & inline Save-as-New state
+  const [queueRangeDraft, setQueueRangeDraft] = useState<string>('');
+  const [savingNewQueueOpen, setSavingNewQueueOpen] = useState<boolean>(false);
+  const [newQueueNameDraft, setNewQueueNameDraft] = useState<string>('');
+  const lastSyncedQueueIdRef = useRef<string>('');
+  const lastSyncedQueueRangeRef = useRef<string>('');
+  const pendingLoadedQueueDraftRef = useRef<string | null>(null);
+
+  // Right-pane preview controls
+  const [previewIdx, setPreviewIdx] = useState<number>(0);
+  const [previewZoom, setPreviewZoom] = useState<number>(1);
+  const [enlargedOpen, setEnlargedOpen] = useState<boolean>(false);
+  const [enlargedZoom, setEnlargedZoom] = useState<number>(1);
+
+  // Rendered preview Blob URL + actual active page dimensions
+  const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState<boolean>(false);
+  const [liveDocDimsIn, setLiveDocDimsIn] = useState<{
+    page: number;
+    w: number;
+    h: number;
+  } | null>(null);
+  const previewBlobUrlRef = useRef<string | null>(null);
+  const virtualWindowRef = useRef(virtualWindow);
+  virtualWindowRef.current = virtualWindow;
+
+  const wasOpenRef = useRef<boolean>(false);
+
+  // Refresh stored presets/custom papers & reset transient UI state when modal opens
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      setEnlargedOpen(false);
+      setRegionPickerOpen(false);
+      setSavingPresetOpen(false);
+      setCustomPaperOpen(false);
+      setCustomPaperError(null);
+      setLeftPaneView('settings');
+      setSavingNewQueueOpen(false);
+      setNewQueueNameDraft('');
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
+    setNamedPresets(loadNamedPrintPresets());
+    setCustomPaperSizes(loadCustomPrintPaperSizes());
+    setSelectedPresetId('__default__');
+    setPreviewIdx(0);
+    setPreviewZoom(1);
+    setEnlargedZoom(1);
+    setAdvancedOpen(false);
+    setLeftPaneView('settings');
+    setSavingNewQueueOpen(false);
+    setNewQueueNameDraft('');
+    lastSyncedQueueIdRef.current = '';
+    lastSyncedQueueRangeRef.current = '';
+    setScaleDraft(formatScaleNumber(settings.customScalePct));
+    setMarginDraft(formatScaleNumber(getSafePrinterMarginIn(settings.printerMarginIn)));
+  }, [open, settings.customScalePct, settings.printerMarginIn]);
+
+  // Sync scaleDraft when customScalePct changes externally (preset load, Fit/Expand/Region helpers)
+  useEffect(() => {
+    if (!scaleInputFocusedRef.current) {
+      setScaleDraft(formatScaleNumber(settings.customScalePct));
+    }
+  }, [settings.customScalePct]);
+
+  // Sync marginDraft when printerMarginIn changes externally (preset load)
+  useEffect(() => {
+    if (!marginInputFocusedRef.current) {
+      setMarginDraft(formatScaleNumber(marginIn));
+    }
+  }, [marginIn]);
+
+  // Revoke preview blob URL on unmount
+  useEffect(() => {
+    return () => {
+      if (previewBlobUrlRef.current) {
+        try {
+          URL.revokeObjectURL(previewBlobUrlRef.current);
+        } catch {
+          // ignore
+        }
+        previewBlobUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const updateSettings = useCallback(
+    (patch: Partial<PrintSettings>) => {
+      onChangeSettings({ ...settings, ...patch });
+    },
+    [settings, onChangeSettings]
+  );
+
+  // Keep selectedQueueId valid if queues change while open
+  useEffect(() => {
+    if (!open) return;
+    if (queuesWithPages.length === 0) {
+      if (settings.scope === 'queue') {
+        updateSettings({
+          scope: isBlueprintMode || numPages > 10 ? 'current' : 'all',
+          selectedQueueId: '',
+        });
+      }
+      return;
+    }
+    if (!queuesWithPages.some((q) => q.id === settings.selectedQueueId)) {
+      const preferred =
+        activePageQueueId && queuesWithPages.some((q) => q.id === activePageQueueId)
+          ? activePageQueueId
+          : queuesWithPages[0].id;
+      updateSettings({ selectedQueueId: preferred });
+    }
+  }, [
+    open,
+    queuesWithPages,
+    settings.scope,
+    settings.selectedQueueId,
+    activePageQueueId,
+    isBlueprintMode,
+    numPages,
+    updateSettings,
+  ]);
+
+  // Keep paperSizeId valid if a custom paper size was deleted externally (never select match-pdf during region scope)
+  useEffect(() => {
+    if (!open) return;
+    const isBuiltin = BUILTIN_PRINT_PAPER_SIZES.some((p) => p.id === settings.paperSizeId);
+    const isCustom = customPaperSizes.some((p) => p.id === settings.paperSizeId);
+    if (!isBuiltin && !isCustom) {
+      updateSettings({
+        paperSizeId: settings.scope === 'region' ? 'letter' : isBlueprintMode ? 'match-pdf' : 'letter',
+      });
+    } else if (settings.scope === 'region' && settings.paperSizeId === 'match-pdf') {
+      updateSettings({ paperSizeId: 'letter' });
+    }
+  }, [open, settings.scope, settings.paperSizeId, customPaperSizes, isBlueprintMode, updateSettings]);
+
+  const selectedQueue = useMemo(
+    () =>
+      queuesWithPages.find((q) => q.id === settings.selectedQueueId) ??
+      queuesWithPages[0] ??
+      null,
+    [queuesWithPages, settings.selectedQueueId]
+  );
+
+  const savedSelectedQueuePages = useMemo(
+    () =>
+      selectedQueue && numPages > 0
+        ? normalizeQueuePages(selectedQueue.pages, numPages)
+        : [],
+    [selectedQueue, numPages]
+  );
+
+  const savedSelectedQueueRange = useMemo(
+    () => formatPageRange(savedSelectedQueuePages),
+    [savedSelectedQueuePages]
+  );
+
+  // Sync editable queue draft when switching queues or when saved queue updates while unmodified
+  useEffect(() => {
+    if (!open) return;
+    if (!selectedQueue) {
+      lastSyncedQueueIdRef.current = '';
+      lastSyncedQueueRangeRef.current = '';
+      setQueueRangeDraft('');
+      setSavingNewQueueOpen(false);
+      return;
+    }
+    if (pendingLoadedQueueDraftRef.current !== null) {
+      const overrideDraft = pendingLoadedQueueDraftRef.current;
+      pendingLoadedQueueDraftRef.current = null;
+      lastSyncedQueueIdRef.current = selectedQueue.id;
+      lastSyncedQueueRangeRef.current = savedSelectedQueueRange;
+      setQueueRangeDraft(overrideDraft);
+      setSavingNewQueueOpen(false);
+      return;
+    }
+    const switchedQueue = lastSyncedQueueIdRef.current !== selectedQueue.id;
+    const savedChanged = lastSyncedQueueRangeRef.current !== savedSelectedQueueRange;
+    if (switchedQueue) {
+      lastSyncedQueueIdRef.current = selectedQueue.id;
+      lastSyncedQueueRangeRef.current = savedSelectedQueueRange;
+      setQueueRangeDraft(savedSelectedQueueRange);
+      setSavingNewQueueOpen(false);
+    } else if (savedChanged) {
+      const prevSaved = lastSyncedQueueRangeRef.current;
+      lastSyncedQueueRangeRef.current = savedSelectedQueueRange;
+      setQueueRangeDraft((curr) => (curr === prevSaved ? savedSelectedQueueRange : curr));
+    }
+  }, [open, selectedQueue, savedSelectedQueueRange]);
+
+  const parsedQueueDraftPages = useMemo(() => {
+    if (!selectedQueue || numPages <= 0) return [];
+    const trimmed = queueRangeDraft.trim();
+    if (!trimmed) return [];
+    return normalizeQueuePages(parsePageRange(trimmed, numPages), numPages);
+  }, [selectedQueue, queueRangeDraft, numPages]);
+
+  const isQueueDraftSynced =
+    !selectedQueue ||
+    lastSyncedQueueIdRef.current !== selectedQueue.id ||
+    queueRangeDraft.trim() === savedSelectedQueueRange;
+
+  const effectiveQueuePages = useMemo(() => {
+    if (!selectedQueue) return [];
+    if (isQueueDraftSynced) return savedSelectedQueuePages;
+    return parsedQueueDraftPages;
+  }, [selectedQueue, isQueueDraftSynced, savedSelectedQueuePages, parsedQueueDraftPages]);
+
+  const isQueueModified = useMemo(() => {
+    if (!selectedQueue || lastSyncedQueueIdRef.current !== selectedQueue.id) return false;
+    if (parsedQueueDraftPages.length === 0) return false;
+    if (parsedQueueDraftPages.length !== savedSelectedQueuePages.length) return true;
+    for (let i = 0; i < parsedQueueDraftPages.length; i++) {
+      if (parsedQueueDraftPages[i] !== savedSelectedQueuePages[i]) return true;
+    }
+    return false;
+  }, [selectedQueue, parsedQueueDraftPages, savedSelectedQueuePages]);
+
+  const selectedRegionQueue = useMemo(
+    () =>
+      queuesWithPages.find((q) => q.id === (settings.regionQueueId || settings.selectedQueueId)) ??
+      queuesWithPages[0] ??
+      null,
+    [queuesWithPages, settings.regionQueueId, settings.selectedQueueId]
+  );
+
+  const customRangePages = useMemo(
+    () => (numPages > 0 ? parsePageRange(settings.customRange, numPages) : []),
+    [settings.customRange, numPages]
+  );
+
+  const regionCustomRangePages = useMemo(
+    () => (numPages > 0 ? parsePageRange(settings.regionCustomRange ?? '', numPages) : []),
+    [settings.regionCustomRange, numPages]
+  );
+
+  const activeRegion: PrintRegionNorm | null =
+    settings.scope === 'region' &&
+    settings.printRegion &&
+    settings.printRegion.pageNumber >= 1 &&
+    settings.printRegion.pageNumber <= Math.max(1, numPages)
+      ? settings.printRegion
+      : null;
+
+  const regionPageScope = settings.regionPageScope ?? 'current';
+
+  // Raw pages from Print Range (before subset/reverse; passed to onPrint so App applies subset/reverse once)
+  const rawRangePages = useMemo(() => {
+    if (numPages <= 0) return [];
+    if (settings.scope === 'region') {
+      if (!activeRegion) return [];
+      if (regionPageScope === 'queue') {
+        if (!selectedRegionQueue) return [];
+        return Array.from(
+          new Set(selectedRegionQueue.pages.filter((p) => p >= 1 && p <= numPages))
+        ).sort((a, b) => a - b);
+      }
+      if (regionPageScope === 'custom') {
+        return regionCustomRangePages;
+      }
+      return [Math.min(Math.max(1, activeRegion.pageNumber), numPages)];
+    }
+    if (settings.scope === 'current') {
+      const p = Math.min(Math.max(1, currentPage), numPages);
+      return [p];
+    }
+    if (settings.scope === 'all') {
+      return Array.from({ length: numPages }, (_, i) => i + 1);
+    }
+    if (settings.scope === 'queue') {
+      if (!selectedQueue) return [];
+      return effectiveQueuePages;
+    }
+    return customRangePages;
+  }, [
+    settings.scope,
+    activeRegion,
+    regionPageScope,
+    selectedRegionQueue,
+    regionCustomRangePages,
+    currentPage,
+    numPages,
+    selectedQueue,
+    effectiveQueuePages,
+    customRangePages,
+  ]);
+
+  // Final ordered pages after Subset + Reverse (single-page region always prints its drawn page; multi-page region honors subset/reverse)
+  const resolvedPages = useMemo(() => {
+    if (settings.scope === 'region' && regionPageScope === 'current') return rawRangePages;
+    return applyPrintSubsetAndReverse(rawRangePages, settings.subset, settings.reversePages);
+  }, [settings.scope, regionPageScope, rawRangePages, settings.subset, settings.reversePages]);
+
+  // Clamp previewIdx whenever resolvedPages changes
+  const safePreviewIdx =
+    resolvedPages.length > 0 ? Math.min(previewIdx, resolvedPages.length - 1) : 0;
+  useEffect(() => {
+    if (safePreviewIdx !== previewIdx) {
+      setPreviewIdx(safePreviewIdx);
+    }
+  }, [safePreviewIdx, previewIdx]);
+
+  const activePreviewPage =
+    resolvedPages.length > 0
+      ? resolvedPages[safePreviewIdx]
+      : Math.min(Math.max(1, currentPage), Math.max(1, numPages));
+
+  // Full page dimensions in inches for active preview page
+  const cachedPageDim = pageDimensions[activePreviewPage];
+  const matchingLiveDims =
+    liveDocDimsIn && liveDocDimsIn.page === activePreviewPage ? liveDocDimsIn : null;
+  const fullDocWIn = matchingLiveDims
+    ? matchingLiveDims.w
+    : cachedPageDim && cachedPageDim.width > 0
+    ? cachedPageDim.width / 72
+    : FALLBACK_DOC_W_IN;
+  const fullDocHIn = matchingLiveDims
+    ? matchingLiveDims.h
+    : cachedPageDim && cachedPageDim.height > 0
+    ? cachedPageDim.height / 72
+    : FALLBACK_DOC_H_IN;
+
+  const activeInkBox =
+    settings.fitToContent &&
+    settings.scope !== 'region' &&
+    detectedInkBox &&
+    detectedInkBox.page === activePreviewPage &&
+    detectedInkBox.printWhat === settings.printWhat
+      ? detectedInkBox.box
+      : null;
+
+  // Effective cropped content dimensions (region crop, fit-to-content ink trim, or full page)
+  const effectiveCropNorm: NormRect | null = activeRegion
+    ? {
+        x: activeRegion.x,
+        y: activeRegion.y,
+        width: activeRegion.width,
+        height: activeRegion.height,
+      }
+    : activeInkBox;
+
+  const docWIn = effectiveCropNorm ? fullDocWIn * effectiveCropNorm.width : fullDocWIn;
+  const docHIn = effectiveCropNorm ? fullDocHIn * effectiveCropNorm.height : fullDocHIn;
+
+  const { paperWIn, paperHIn } = useMemo(
+    () =>
+      resolvePrintPaperDimensionsIn(
+        docWIn,
+        docHIn,
+        settings.paperSizeId,
+        customPaperSizes,
+        settings.orientation,
+        settings.autoRotate
+      ),
+    [
+      docWIn,
+      docHIn,
+      settings.paperSizeId,
+      customPaperSizes,
+      settings.orientation,
+      settings.autoRotate,
+    ]
+  );
+
+  const effectiveScalePct = computeEffectiveScalePct(settings);
+  const isTrueScale = Math.abs(effectiveScalePct - 100) < 0.0005;
+
+  const activeTileGrid = useMemo(() => {
+    if (!settings.tileLargePages) return null;
+    const scaledW = docWIn * (effectiveScalePct / 100);
+    const scaledH = docHIn * (effectiveScalePct / 100);
+    return computeTileGrid(
+      scaledW,
+      scaledH,
+      paperWIn,
+      paperHIn,
+      settings.tileOverlapIn,
+      marginIn
+    );
+  }, [
+    settings.tileLargePages,
+    docWIn,
+    docHIn,
+    effectiveScalePct,
+    paperWIn,
+    paperHIn,
+    settings.tileOverlapIn,
+    marginIn,
+  ]);
+
+  // Total tiled sheets across all pages in job
+  const totalOutputSheets = useMemo(() => {
+    if (!settings.tileLargePages) return resolvedPages.length;
+    if (resolvedPages.length === 0) return 0;
+    if (resolvedPages.length === 1 && activeTileGrid) {
+      return activeTileGrid.totalTiles;
+    }
+    let total = 0;
+    for (let i = 0; i < resolvedPages.length; i++) {
+      const pNum = resolvedPages[i];
+      const dim = pageDimensions[pNum];
+      const basePw = dim && dim.width > 0 ? dim.width / 72 : fullDocWIn;
+      const basePh = dim && dim.height > 0 ? dim.height / 72 : fullDocHIn;
+      const pw = activeRegion ? basePw * activeRegion.width : basePw;
+      const ph = activeRegion ? basePh * activeRegion.height : basePh;
+      const { paperWIn: pPaperW, paperHIn: pPaperH } = resolvePrintPaperDimensionsIn(
+        pw,
+        ph,
+        settings.paperSizeId,
+        customPaperSizes,
+        settings.orientation,
+        settings.autoRotate
+      );
+      const grid = computeTileGrid(
+        pw * (effectiveScalePct / 100),
+        ph * (effectiveScalePct / 100),
+        pPaperW,
+        pPaperH,
+        settings.tileOverlapIn,
+        marginIn
+      );
+      total += grid.totalTiles;
+    }
+    return total;
+  }, [
+    settings.tileLargePages,
+    resolvedPages,
+    activeTileGrid,
+    pageDimensions,
+    fullDocWIn,
+    fullDocHIn,
+    activeRegion,
+    settings.paperSizeId,
+    customPaperSizes,
+    settings.orientation,
+    settings.autoRotate,
+    effectiveScalePct,
+    settings.tileOverlapIn,
+    marginIn,
+  ]);
+
+  const isLargeJob = totalOutputSheets > 25;
+
+  // Render live preview for activePreviewPage + settings.printWhat (+ region crop or fitToContent ink trim)
+  const activePageAnnotations = useMemo(
+    () => annotations.filter((a) => a.pageNumber === activePreviewPage),
+    [annotations, activePreviewPage]
+  );
+
+  // Fast ink bounding-box sampler for a given page
+  const sampleInkBoundingBoxForPage = useCallback(
+    async (
+      targetPageNum: number,
+      targetPrintWhat: PrintWhatMode
+    ): Promise<{ box: NormRect | null; pageWIn: number; pageHIn: number }> => {
+      if (!pdfDoc || targetPageNum < 1 || targetPageNum > numPages) {
+        return { box: null, pageWIn: fullDocWIn, pageHIn: fullDocHIn };
+      }
+      const pAnnots = annotations.filter((a) => a.pageNumber === targetPageNum);
+      const { shouldRenderPdfPage, filteredAnnotations } = filterAnnotationsForPrintWhat(
+        pAnnots,
+        targetPrintWhat
+      );
+
+      let page: PDFPageProxy | null = null;
+      let decodedBitmap: ImageBitmap | null = null;
+      const canvas = document.createElement('canvas');
+
+      try {
+        const cachedDim = pageDimensions[targetPageNum];
+        let baseWidthPt = cachedDim?.width ?? 0;
+        let baseHeightPt = cachedDim?.height ?? 0;
+
+        let cachedBlob: Blob | null = null;
+        if (shouldRenderPdfPage) {
+          cachedBlob = await pageRenderCache.getPreviewBlob(tabId, docRevision, targetPageNum);
+        }
+
+        if (baseWidthPt <= 0 || baseHeightPt <= 0) {
+          page = await pdfDoc.getPage(targetPageNum);
+          const vp1 = page.getViewport({ scale: 1 });
+          baseWidthPt = vp1.width;
+          baseHeightPt = vp1.height;
+        }
+
+        const pWIn = Math.max(0.1, baseWidthPt / 72);
+        const pHIn = Math.max(0.1, baseHeightPt / 72);
+        const maxSampleSide = 900;
+        const sampleScale = Math.min(1.5, maxSampleSide / Math.max(1, baseWidthPt, baseHeightPt));
+        const targetW = Math.max(1, Math.round(baseWidthPt * sampleScale));
+        const targetH = Math.max(1, Math.round(baseHeightPt * sampleScale));
+
+        if (shouldRenderPdfPage && cachedBlob && typeof createImageBitmap === 'function') {
+          try {
+            decodedBitmap = await createImageBitmap(cachedBlob);
+            const scaleDown = Math.min(
+              1,
+              maxSampleSide / Math.max(1, decodedBitmap.width, decodedBitmap.height)
+            );
+            canvas.width = Math.max(1, Math.round(decodedBitmap.width * scaleDown));
+            canvas.height = Math.max(1, Math.round(decodedBitmap.height * scaleDown));
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.drawImage(decodedBitmap, 0, 0, canvas.width, canvas.height);
+              if (filteredAnnotations.length > 0) {
+                await drawAnnotationsOnThumbnailCanvas({
+                  ctx,
+                  pageAnnotations: filteredAnnotations,
+                  canvasWidth: canvas.width,
+                  canvasHeight: canvas.height,
+                  baseWidthPt,
+                  baseHeightPt,
+                  measureSettings,
+                  distanceScale,
+                });
+              }
+            }
+          } catch {
+            decodedBitmap = null;
+          }
+        }
+
+        if (!decodedBitmap) {
+          if (shouldRenderPdfPage) {
+            if (!page) {
+              page = await pdfDoc.getPage(targetPageNum);
+            }
+            const vp = page.getViewport({ scale: sampleScale });
+            canvas.width = Math.max(1, Math.round(vp.width));
+            canvas.height = Math.max(1, Math.round(vp.height));
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            if (!ctx) return { box: null, pageWIn: pWIn, pageHIn: pHIn };
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+            if (filteredAnnotations.length > 0) {
+              await drawAnnotationsOnThumbnailCanvas({
+                ctx,
+                pageAnnotations: filteredAnnotations,
+                canvasWidth: canvas.width,
+                canvasHeight: canvas.height,
+                baseWidthPt,
+                baseHeightPt,
+                measureSettings,
+                distanceScale,
+              });
+            }
+          } else {
+            canvas.width = targetW;
+            canvas.height = targetH;
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            if (!ctx) return { box: null, pageWIn: pWIn, pageHIn: pHIn };
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            if (filteredAnnotations.length > 0) {
+              await drawAnnotationsOnThumbnailCanvas({
+                ctx,
+                pageAnnotations: filteredAnnotations,
+                canvasWidth: canvas.width,
+                canvasHeight: canvas.height,
+                baseWidthPt,
+                baseHeightPt,
+                measureSettings,
+                distanceScale,
+              });
+            }
+          }
+        }
+
+        const box = detectInkBoundingBoxNorm(canvas, pWIn, pHIn);
+        return { box, pageWIn: pWIn, pageHIn: pHIn };
+      } finally {
+        if (decodedBitmap) {
+          try {
+            decodedBitmap.close();
+          } catch {
+            // ignore
+          }
+        }
+        canvas.width = 0;
+        canvas.height = 0;
+        if (page) {
+          const win = virtualWindowRef.current;
+          if (targetPageNum < win.start || targetPageNum > win.end) {
+            try {
+              page.cleanup();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    },
+    [
+      pdfDoc,
+      numPages,
+      fullDocWIn,
+      fullDocHIn,
+      annotations,
+      pageDimensions,
+      tabId,
+      docRevision,
+      measureSettings,
+      distanceScale,
+    ]
+  );
+
+  // Auto-detect ink box for active preview page whenever fitToContent is enabled
+  useEffect(() => {
+    if (!open || !settings.fitToContent || settings.scope === 'region' || !pdfDoc) return;
+    if (
+      detectedInkBox &&
+      detectedInkBox.page === activePreviewPage &&
+      detectedInkBox.printWhat === settings.printWhat
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void sampleInkBoundingBoxForPage(activePreviewPage, settings.printWhat).then(({ box }) => {
+      if (!cancelled && box) {
+        setDetectedInkBox({ page: activePreviewPage, printWhat: settings.printWhat, box });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    open,
+    settings.fitToContent,
+    settings.scope,
+    settings.printWhat,
+    pdfDoc,
+    activePreviewPage,
+    detectedInkBox,
+    sampleInkBoundingBoxForPage,
+  ]);
+
+  useEffect(() => {
+    if (!open || !pdfDoc || activePreviewPage < 1 || activePreviewPage > numPages) {
+      return;
+    }
+
+    let cancelled = false;
+    setPreviewLoading(true);
+
+    const setNextUrl = (nextUrl: string | null) => {
+      const prev = previewBlobUrlRef.current;
+      previewBlobUrlRef.current = nextUrl;
+      setPreviewBlobUrl(nextUrl);
+      if (prev && prev !== nextUrl) {
+        try {
+          URL.revokeObjectURL(prev);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const run = async () => {
+      const { shouldRenderPdfPage, filteredAnnotations } = filterAnnotationsForPrintWhat(
+        activePageAnnotations,
+        settings.printWhat
+      );
+
+      let page: PDFPageProxy | null = null;
+      const canvas = document.createElement('canvas');
+      let decodedBitmap: ImageBitmap | null = null;
+
+      try {
+        let baseWidthPt = cachedPageDim?.width ?? 0;
+        let baseHeightPt = cachedPageDim?.height ?? 0;
+
+        let cachedBlob: Blob | null = null;
+        if (shouldRenderPdfPage) {
+          cachedBlob = await pageRenderCache.getPreviewBlob(
+            tabId,
+            docRevision,
+            activePreviewPage
+          );
+          if (cancelled) return;
+        }
+
+        if (baseWidthPt <= 0 || baseHeightPt <= 0) {
+          page = await pdfDoc.getPage(activePreviewPage);
+          if (cancelled) return;
+          const vp1 = page.getViewport({ scale: 1 });
+          baseWidthPt = vp1.width;
+          baseHeightPt = vp1.height;
+        }
+
+        if (!cancelled && baseWidthPt > 0 && baseHeightPt > 0) {
+          setLiveDocDimsIn({
+            page: activePreviewPage,
+            w: baseWidthPt / 72,
+            h: baseHeightPt / 72,
+          });
+        }
+
+        const crop = effectiveCropNorm;
+        const needsCrop = Boolean(
+          crop &&
+            (crop.x > 0.001 || crop.y > 0.001 || crop.width < 0.999 || crop.height < 0.999)
+        );
+
+        // Ultra-fast zero-canvas path: cached PDF preview + no annotations + no crop
+        if (shouldRenderPdfPage && cachedBlob && filteredAnnotations.length === 0 && !needsCrop) {
+          const url = URL.createObjectURL(cachedBlob);
+          if (cancelled) {
+            URL.revokeObjectURL(url);
+            return;
+          }
+          setNextUrl(url);
+          return;
+        }
+
+        const maxPreviewSide = enlargedOpen ? 1800 : 1400;
+
+        // High-res sub-region direct render when region/ink crop is active and small
+        if (needsCrop && crop) {
+          const cropWidthPt = Math.max(1, baseWidthPt * crop.width);
+          const cropHeightPt = Math.max(1, baseHeightPt * crop.height);
+          const cropScale = Math.min(3.0, maxPreviewSide / Math.max(1, cropWidthPt, cropHeightPt));
+          const fullScaledW = baseWidthPt * cropScale;
+          const fullScaledH = baseHeightPt * cropScale;
+          const originXPx = crop.x * fullScaledW;
+          const originYPx = crop.y * fullScaledH;
+
+          canvas.width = Math.max(1, Math.round(cropWidthPt * cropScale));
+          canvas.height = Math.max(1, Math.round(cropHeightPt * cropScale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return;
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+          if (shouldRenderPdfPage) {
+            if (!page) {
+              page = await pdfDoc.getPage(activePreviewPage);
+              if (cancelled) return;
+            }
+            const vp = page.getViewport({
+              scale: cropScale,
+              offsetX: -originXPx,
+              offsetY: -originYPx,
+            });
+            const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
+            try {
+              await renderTask.promise;
+            } catch (err: unknown) {
+              if (
+                cancelled ||
+                (err instanceof Error && err.name === 'RenderingCancelledException')
+              ) {
+                return;
+              }
+              throw err;
+            }
+            if (cancelled) return;
+          }
+
+          if (filteredAnnotations.length > 0) {
+            ctx.save();
+            ctx.translate(-originXPx, -originYPx);
+            await drawAnnotationsOnThumbnailCanvas({
+              ctx,
+              pageAnnotations: filteredAnnotations,
+              canvasWidth: fullScaledW,
+              canvasHeight: fullScaledH,
+              baseWidthPt,
+              baseHeightPt,
+              measureSettings,
+              distanceScale,
+            });
+            ctx.restore();
+          }
+
+          if (cancelled) return;
+          const outBlob = await new Promise<Blob | null>((res) =>
+            canvas.toBlob((b) => res(b), 'image/png')
+          );
+          if (cancelled || !outBlob) return;
+          const url = URL.createObjectURL(outBlob);
+          if (cancelled) {
+            URL.revokeObjectURL(url);
+            return;
+          }
+          setNextUrl(url);
+          return;
+        }
+
+        const maxBaseSide = Math.max(1, baseWidthPt, baseHeightPt);
+        const renderScale = Math.min(2.2, maxPreviewSide / maxBaseSide);
+
+        if (shouldRenderPdfPage && cachedBlob && typeof createImageBitmap === 'function') {
+          try {
+            decodedBitmap = await createImageBitmap(cachedBlob);
+            if (cancelled) return;
+            canvas.width = Math.max(1, decodedBitmap.width);
+            canvas.height = Math.max(1, decodedBitmap.height);
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.drawImage(decodedBitmap, 0, 0, canvas.width, canvas.height);
+              if (filteredAnnotations.length > 0) {
+                await drawAnnotationsOnThumbnailCanvas({
+                  ctx,
+                  pageAnnotations: filteredAnnotations,
+                  canvasWidth: canvas.width,
+                  canvasHeight: canvas.height,
+                  baseWidthPt,
+                  baseHeightPt,
+                  measureSettings,
+                  distanceScale,
+                });
+              }
+            }
+          } catch {
+            decodedBitmap = null;
+          }
+        }
+
+        if (!decodedBitmap) {
+          if (shouldRenderPdfPage) {
+            if (!page) {
+              page = await pdfDoc.getPage(activePreviewPage);
+              if (cancelled) return;
+            }
+            const vp = page.getViewport({ scale: renderScale });
+            canvas.width = Math.max(1, Math.round(vp.width));
+            canvas.height = Math.max(1, Math.round(vp.height));
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return;
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
+            try {
+              await renderTask.promise;
+            } catch (err: unknown) {
+              if (
+                cancelled ||
+                (err instanceof Error && err.name === 'RenderingCancelledException')
+              ) {
+                return;
+              }
+              throw err;
+            }
+            if (cancelled) return;
+
+            if (filteredAnnotations.length > 0) {
+              await drawAnnotationsOnThumbnailCanvas({
+                ctx,
+                pageAnnotations: filteredAnnotations,
+                canvasWidth: canvas.width,
+                canvasHeight: canvas.height,
+                baseWidthPt,
+                baseHeightPt,
+                measureSettings,
+                distanceScale,
+              });
+            }
+          } else {
+            canvas.width = Math.max(1, Math.round(baseWidthPt * renderScale));
+            canvas.height = Math.max(1, Math.round(baseHeightPt * renderScale));
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return;
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            if (filteredAnnotations.length > 0) {
+              await drawAnnotationsOnThumbnailCanvas({
+                ctx,
+                pageAnnotations: filteredAnnotations,
+                canvasWidth: canvas.width,
+                canvasHeight: canvas.height,
+                baseWidthPt,
+                baseHeightPt,
+                measureSettings,
+                distanceScale,
+              });
+            }
+          }
+        }
+
+        if (cancelled) return;
+
+        const outBlob = await new Promise<Blob | null>((res) =>
+          canvas.toBlob((b) => res(b), 'image/png')
+        );
+        if (cancelled || !outBlob) return;
+
+        const url = URL.createObjectURL(outBlob);
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        setNextUrl(url);
+      } catch (err) {
+        if (!cancelled) {
+          console.error('Print preview render failed:', err);
+        }
+      } finally {
+        if (decodedBitmap) {
+          try {
+            decodedBitmap.close();
+          } catch {
+            // ignore
+          }
+        }
+        canvas.width = 0;
+        canvas.height = 0;
+        if (page) {
+          const win = virtualWindowRef.current;
+          if (activePreviewPage < win.start || activePreviewPage > win.end) {
+            try {
+              page.cleanup();
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (!cancelled) {
+          setPreviewLoading(false);
+        }
+      }
+    };
+
+    void run();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    open,
+    pdfDoc,
+    tabId,
+    docRevision,
+    activePreviewPage,
+    numPages,
+    settings.printWhat,
+    activePageAnnotations,
+    cachedPageDim?.width,
+    cachedPageDim?.height,
+    measureSettings,
+    distanceScale,
+    enlargedOpen,
+    effectiveCropNorm?.x,
+    effectiveCropNorm?.y,
+    effectiveCropNorm?.width,
+    effectiveCropNorm?.height,
+  ]);
+
+  // Escape in enlarged overlay closes ONLY the enlarged overlay
+  useEffect(() => {
+    if (!enlargedOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setEnlargedOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [enlargedOpen]);
+
+  // Press Enter to print when idle and not inside a button/select/link or inline form/overlay
+  useEffect(() => {
+    if (
+      !open ||
+      isPreparing ||
+      enlargedOpen ||
+      regionPickerOpen ||
+      savingPresetOpen ||
+      customPaperOpen
+    ) {
+      return;
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key !== 'Enter' ||
+        e.defaultPrevented ||
+        e.shiftKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey
+      ) {
+        return;
+      }
+      if (resolvedPages.length === 0) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName;
+      if (tag === 'BUTTON' || tag === 'A' || tag === 'SELECT') return;
+      e.preventDefault();
+      e.stopPropagation();
+      onPrint({ pages: rawRangePages, settings, customPaperSizes });
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    open,
+    isPreparing,
+    enlargedOpen,
+    regionPickerOpen,
+    savingPresetOpen,
+    customPaperOpen,
+    resolvedPages.length,
+    rawRangePages,
+    settings,
+    customPaperSizes,
+    onPrint,
+  ]);
+
+  // Scale helper actions (exact to 3 decimal places using editable printerMarginIn)
+  const computeFitScalePct = useCallback(
+    (clampTo100: boolean, targetWIn = docWIn, targetHIn = docHIn): number => {
+      const { paperWIn: pW, paperHIn: pH } = resolvePrintPaperDimensionsIn(
+        targetWIn,
+        targetHIn,
+        settings.paperSizeId,
+        customPaperSizes,
+        settings.orientation,
+        settings.autoRotate
+      );
+      const availW = Math.max(0.5, pW - marginIn * 2);
+      const availH = Math.max(0.5, pH - marginIn * 2);
+      const rawPct =
+        Math.min(availW / Math.max(0.1, targetWIn), availH / Math.max(0.1, targetHIn)) * 100;
+      const floored3 = Math.floor(rawPct * 1000) / 1000;
+      const capped = clampTo100 ? Math.min(100, floored3) : Math.min(1000, floored3);
+      return Number(Math.max(1, capped).toFixed(3));
+    },
+    [
+      docWIn,
+      docHIn,
+      settings.paperSizeId,
+      customPaperSizes,
+      settings.orientation,
+      settings.autoRotate,
+      marginIn,
+    ]
+  );
+
+  const handleReduceToFit = () => {
+    setScaleFromPrintRegion(false);
+    const baseW = activeRegion ? fullDocWIn * activeRegion.width : fullDocWIn;
+    const baseH = activeRegion ? fullDocHIn * activeRegion.height : fullDocHIn;
+    const pct = computeFitScalePct(true, baseW, baseH);
+    setScaleDraft(formatScaleNumber(pct));
+    updateSettings({ scaleMode: 'custom', customScalePct: pct, fitToContent: false });
+  };
+
+  const handleExpandToFill = () => {
+    setScaleFromPrintRegion(false);
+    const baseW = activeRegion ? fullDocWIn * activeRegion.width : fullDocWIn;
+    const baseH = activeRegion ? fullDocHIn * activeRegion.height : fullDocHIn;
+    const pct = computeFitScalePct(false, baseW, baseH);
+    setScaleDraft(formatScaleNumber(pct));
+    updateSettings({ scaleMode: 'custom', customScalePct: pct, fitToContent: false });
+  };
+
+  const handleFitToContent = async () => {
+    if (detectingInk || settings.scope === 'region') return;
+    setScaleFromPrintRegion(false);
+    setDetectingInk(true);
+    try {
+      const { box, pageWIn, pageHIn } = await sampleInkBoundingBoxForPage(
+        activePreviewPage,
+        settings.printWhat
+      );
+      const chosenBox: NormRect = box ?? { x: 0, y: 0, width: 1, height: 1 };
+      setDetectedInkBox({
+        page: activePreviewPage,
+        printWhat: settings.printWhat,
+        box: chosenBox,
+      });
+      const inkWIn = Math.max(0.1, pageWIn * chosenBox.width);
+      const inkHIn = Math.max(0.1, pageHIn * chosenBox.height);
+      const reduceToFitPct = computeFitScalePct(true, pageWIn, pageHIn);
+      const contentFitPct = computeFitScalePct(false, inkWIn, inkHIn);
+      const pct = Number(Math.max(reduceToFitPct, contentFitPct).toFixed(3));
+      setScaleDraft(formatScaleNumber(pct));
+      updateSettings({
+        scaleMode: 'custom',
+        customScalePct: pct,
+        fitToContent: true,
+        autoCenter: true,
+      });
+    } finally {
+      setDetectingInk(false);
+    }
+  };
+
+  // Switch paper size cleanly (clears "(from print region)" badge)
+  const handleSelectPaperSize = (paperId: string) => {
+    if (settings.scope === 'region' && paperId === 'match-pdf') return;
+    setScaleFromPrintRegion(false);
+    updateSettings({ paperSizeId: paperId });
+  };
+
+  // Update editable printer margin in real time (synced between Print Region overlay & Advanced panel)
+  const handleChangePrinterMarginIn = (nextMargin: number) => {
+    const clamped = getSafePrinterMarginIn(nextMargin);
+    setMarginDraft(formatScaleNumber(clamped));
+    updateSettings({ printerMarginIn: clamped });
+  };
+
+  // Switch scope away from region without wiping printRegion in memory
+  const handleSelectNonRegionScope = (
+    nextScope: 'current' | 'all' | 'queue' | 'custom',
+    extraPatch?: Partial<PrintSettings>
+  ) => {
+    if (settings.scope === 'region') {
+      setScaleFromPrintRegion(false);
+    }
+    updateSettings({ scope: nextScope, ...extraPatch });
+  };
+
+  // Switch into Print Region scope: ONLY switch 'match-pdf' -> 'letter'; preserve any physical paper size already chosen & preserve existing printRegion
+  const handleSelectRegionScope = (openPickerIfEmpty: boolean) => {
+    const nextPaperId = settings.paperSizeId === 'match-pdf' ? 'letter' : settings.paperSizeId;
+    updateSettings({
+      scope: 'region',
+      paperSizeId: nextPaperId,
+      fitToContent: false,
+    });
+    if (openPickerIfEmpty && !settings.printRegion) {
+      setRegionPickerOpen(true);
+    }
+  };
+
+  const handleOpenRegionPicker = () => {
+    const nextPaperId = settings.paperSizeId === 'match-pdf' ? 'letter' : settings.paperSizeId;
+    if (settings.scope !== 'region' || settings.paperSizeId === 'match-pdf') {
+      updateSettings({
+        scope: 'region',
+        paperSizeId: nextPaperId,
+        fitToContent: false,
+      });
+    }
+    setRegionPickerOpen(true);
+  };
+
+  const handleCommitRegion = (
+    region: PrintRegionNorm,
+    fitInfo: ReturnType<typeof evaluateRegionFitOnPaper>
+  ) => {
+    setRegionPickerOpen(false);
+    if (fitInfo.fitsAt100) {
+      setScaleFromPrintRegion(false);
+      setScaleDraft('100');
+      updateSettings({
+        scope: 'region',
+        printRegion: region,
+        fitToContent: false,
+        scaleMode: 'original',
+        customScalePct: 100,
+      });
+    } else {
+      const pct = Number(fitInfo.fitScalePct.toFixed(3));
+      setScaleFromPrintRegion(true);
+      setScaleDraft(formatScaleNumber(pct));
+      updateSettings({
+        scope: 'region',
+        printRegion: region,
+        fitToContent: false,
+        scaleMode: 'custom',
+        customScalePct: pct,
+      });
+    }
+  };
+
+  // Presets & Defaults handlers
+  const handleSelectPreset = (presetId: string) => {
+    setSelectedPresetId(presetId);
+    setScaleFromPrintRegion(false);
+    if (presetId === '__default__') {
+      const defaults = loadPrintDefaults(modeKey);
+      onChangeSettings({
+        ...defaults,
+        printRegion: settings.printRegion ?? defaults.printRegion ?? null,
+        selectedQueueId:
+          defaults.selectedQueueId ||
+          (activePageQueueId && queuesWithPages.some((q) => q.id === activePageQueueId)
+            ? activePageQueueId
+            : queuesWithPages[0]?.id ?? ''),
+      });
+      return;
+    }
+    const found = namedPresets.find((p) => p.id === presetId);
+    if (found) {
+      onChangeSettings({
+        ...found.settings,
+        printRegion: found.settings.printRegion ?? settings.printRegion ?? null,
+      });
+    }
+  };
+
+  const handleConfirmSavePreset = () => {
+    const trimmed = presetNameDraft.trim();
+    if (!trimmed) return;
+    const newPreset: NamedPrintPreset = {
+      id: `preset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: trimmed,
+      settings: { ...settings },
+    };
+    const next = [...namedPresets, newPreset];
+    setNamedPresets(next);
+    saveNamedPrintPresets(next);
+    setSelectedPresetId(newPreset.id);
+    setPresetNameDraft('');
+    setSavingPresetOpen(false);
+  };
+
+  const handleDeleteSelectedPreset = () => {
+    if (selectedPresetId === '__default__') return;
+    const next = namedPresets.filter((p) => p.id !== selectedPresetId);
+    setNamedPresets(next);
+    saveNamedPrintPresets(next);
+    setSelectedPresetId('__default__');
+  };
+
+  const handleSetAsDefault = () => {
+    savePrintDefaults(modeKey, settings);
+    setDefaultSavedToast(true);
+    window.setTimeout(() => setDefaultSavedToast(false), 1800);
+  };
+
+  // Custom Paper Size handlers
+  const handleAddCustomPaper = () => {
+    const w = parseFloat(customPaperW);
+    const h = parseFloat(customPaperH);
+    if (!Number.isFinite(w) || w <= 0 || !Number.isFinite(h) || h <= 0) {
+      setCustomPaperError('Enter valid positive width and height in inches.');
+      return;
+    }
+    if (w > 200 || h > 200) {
+      setCustomPaperError('Dimensions must be 200" or less.');
+      return;
+    }
+    const roundedW = Math.round(w * 1000) / 1000;
+    const roundedH = Math.round(h * 1000) / 1000;
+    const label = customPaperLabel.trim() || `${roundedW} × ${roundedH}"`;
+    const entry: PrintCustomPaperSize = {
+      id: `paper-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      label,
+      widthIn: roundedW,
+      heightIn: roundedH,
+    };
+    const next = [...customPaperSizes, entry];
+    setCustomPaperSizes(next);
+    saveCustomPrintPaperSizes(next);
+    setScaleFromPrintRegion(false);
+    updateSettings({ paperSizeId: entry.id });
+    setCustomPaperLabel('');
+    setCustomPaperW('');
+    setCustomPaperH('');
+    setCustomPaperError(null);
+    setCustomPaperOpen(false);
+  };
+
+  const handleDeleteCustomPaper = (paperId: string) => {
+    const next = customPaperSizes.filter((p) => p.id !== paperId);
+    setCustomPaperSizes(next);
+    saveCustomPrintPaperSizes(next);
+    if (settings.paperSizeId === paperId) {
+      setScaleFromPrintRegion(false);
+      updateSettings({
+        paperSizeId: settings.scope === 'region' ? 'letter' : isBlueprintMode ? 'match-pdf' : 'letter',
+      });
+    }
+  };
+
+  if (!open) return null;
+
+  const progressCurrent = progress?.current ?? 0;
+  const progressTotal = progress?.total ?? Math.max(1, resolvedPages.length);
+  const progressPct =
+    progressTotal > 0 ? Math.min(100, Math.round((progressCurrent / progressTotal) * 100)) : 0;
+
+  const regionTargetPage = Math.min(
+    Math.max(1, settings.printRegion?.pageNumber ?? currentPage),
+    Math.max(1, numPages)
+  );
+  const regionTargetDim = pageDimensions[regionTargetPage];
+  const regionPageWIn =
+    regionTargetDim && regionTargetDim.width > 0 ? regionTargetDim.width / 72 : fullDocWIn;
+  const regionPageHIn =
+    regionTargetDim && regionTargetDim.height > 0 ? regionTargetDim.height / 72 : fullDocHIn;
+  const regionPageAnnotations = annotations.filter((a) => a.pageNumber === regionTargetPage);
+
+  const isTiledOutput = Boolean(settings.tileLargePages && totalOutputSheets > resolvedPages.length);
+  const pagesBadgeText = isTiledOutput
+    ? activeTileGrid && resolvedPages.length === 1
+      ? `${totalOutputSheets} sheets (${activeTileGrid.cols}×${activeTileGrid.rows} tiles)`
+      : `${totalOutputSheets} sheets (${resolvedPages.length} ${
+          resolvedPages.length === 1 ? 'page' : 'pages'
+        } tiled)`
+    : `${resolvedPages.length} ${resolvedPages.length === 1 ? 'page' : 'pages'}`;
+
+  const docSizePrefix = activeRegion ? 'Region' : activeInkBox ? 'Content' : 'Doc';
+
+  return (
+    <>
+      <OverlayPortal id="print-studio-modal" open={open}>
+        {({ zIndex, bringToFront }) => (
+          <div
+            onPointerDownCapture={bringToFront}
+            style={{ zIndex }}
+            className="fixed inset-0 bg-slate-900/45 backdrop-blur-[1px] flex items-center justify-center p-3"
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="hez-print-studio-title"
+              className="w-[min(860px,calc(100vw-24px))] max-h-[calc(100vh-24px)] bg-white rounded-xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+            >
+              {/* Modal Top Bar */}
+              <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-200 bg-slate-50">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Printer className="w-4 h-4 text-blue-600 shrink-0" />
+                  <h2
+                    id="hez-print-studio-title"
+                    className="text-sm font-semibold text-slate-900 whitespace-nowrap"
+                  >
+                    Print Studio
+                  </h2>
+                  <span aria-hidden="true" className="text-slate-300">
+                    ·
+                  </span>
+                  <span className="text-xs text-slate-500 truncate">
+                    {isBlueprintMode ? 'Blueprint Mode' : 'Standard Mode'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={isPreparing ? onCancelPrepare : onClose}
+                  aria-label="Close Print Studio"
+                  className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70 transition-colors cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Main 2-Pane Split */}
+              <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
+                {/* LEFT PANE: Guided 1-Column Scrollable Settings Stack OR Print History (~380px) */}
+                <div
+                  className={`w-full md:w-[380px] shrink-0 border-b md:border-b-0 md:border-r border-slate-200 overflow-y-auto px-4 py-3.5 space-y-4 bg-white ${
+                    isPreparing ? 'opacity-60 pointer-events-none select-none' : ''
+                  }`}
+                >
+                  {leftPaneView === 'history' ? (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
+                        <button
+                          type="button"
+                          onClick={() => setLeftPaneView('settings')}
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-blue-700 transition-colors cursor-pointer"
+                        >
+                          <ArrowLeft className="w-3.5 h-3.5" />
+                          <span>Back to Print Settings</span>
+                        </button>
+                        {printHistory.length > 0 && onClearPrintHistory && (
+                          <button
+                            type="button"
+                            onClick={onClearPrintHistory}
+                            className="text-[11px] font-medium text-slate-500 hover:text-red-600 transition-colors cursor-pointer"
+                          >
+                            Clear All
+                          </button>
+                        )}
+                      </div>
+
+                      {printHistory.length === 0 ? (
+                        <div className="py-10 text-center text-xs text-slate-500">
+                          No print jobs recorded for this PDF yet.
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {printHistory.map((entry) => {
+                            const tags: string[] = [];
+                            if (entry.settings.blackAndWhite) tags.push('B&W');
+                            else if (entry.settings.grayscale) tags.push('Grayscale');
+                            if (entry.settings.fitToContent) tags.push('Fit to Content');
+                            if (entry.settings.scope === 'region') tags.push('Region');
+                            if (entry.settings.tileLargePages) tags.push('Tiled');
+                            const whatTag = formatPrintWhatShortTag(entry.settings.printWhat);
+                            if (whatTag) tags.push(whatTag);
+
+                            const sheetSummary =
+                              entry.sheetNumbers && entry.sheetNumbers.length > 0
+                                ? entry.sheetNumbers.join(', ')
+                                : null;
+
+                            const handleLoadHistoryEntry = () => {
+                              const cloned: PrintSettings = {
+                                ...entry.settings,
+                                printRegion: entry.settings.printRegion
+                                  ? { ...entry.settings.printRegion }
+                                  : entry.settings.printRegion,
+                              };
+                              if (cloned.scope === 'queue') {
+                                const matchedQ = queuesWithPages.find(
+                                  (q) => q.id === cloned.selectedQueueId
+                                );
+                                if (!matchedQ) {
+                                  cloned.scope = 'custom';
+                                  cloned.customRange = entry.pageRangeLabel;
+                                } else {
+                                  const matchedQRange = formatPageRange(
+                                    normalizeQueuePages(matchedQ.pages, numPages > 0 ? numPages : undefined)
+                                  );
+                                  if (entry.pageRangeLabel && entry.pageRangeLabel !== matchedQRange) {
+                                    pendingLoadedQueueDraftRef.current = entry.pageRangeLabel;
+                                    setQueueRangeDraft(entry.pageRangeLabel);
+                                  }
+                                }
+                              }
+                              setScaleFromPrintRegion(false);
+                              setScaleDraft(formatScaleNumber(cloned.customScalePct));
+                              setMarginDraft(
+                                formatScaleNumber(getSafePrinterMarginIn(cloned.printerMarginIn))
+                              );
+                              onChangeSettings(cloned);
+                              setLeftPaneView('settings');
+                            };
+
+                            return (
+                              <div
+                                key={entry.id}
+                                className="rounded-lg border border-slate-200 bg-slate-50/60 hover:border-slate-300 p-2.5 space-y-1.5 transition-colors"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="text-[11px] font-semibold text-slate-800 truncate">
+                                      {formatPrintHistoryTimestamp(entry.printedAt)}
+                                    </div>
+                                    <div
+                                      title={entry.sourceLabel}
+                                      className="text-[11px] text-slate-600 truncate"
+                                    >
+                                      {entry.sourceLabel}
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={handleLoadHistoryEntry}
+                                      className="px-2 py-0.5 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors cursor-pointer"
+                                    >
+                                      Load
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onDeletePrintHistoryEntry(entry.id)}
+                                      title="Delete print history entry"
+                                      aria-label="Delete print history entry"
+                                      className="p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="text-[11px] font-mono tabular-nums text-slate-800 break-words">
+                                  {entry.pages.length}{' '}
+                                  {entry.pages.length === 1 ? 'page' : 'pages'} ({entry.pageRangeLabel})
+                                </div>
+
+                                {sheetSummary && (
+                                  <div
+                                    title={sheetSummary}
+                                    className="text-[10px] font-mono text-sky-800 truncate"
+                                  >
+                                    Sheets: {sheetSummary}
+                                  </div>
+                                )}
+
+                                <div className="flex flex-wrap items-center gap-1 text-[10px] text-slate-600">
+                                  <span className="font-medium text-slate-700">
+                                    {entry.paperLabel}
+                                  </span>
+                                  <span aria-hidden="true" className="text-slate-300">
+                                    ·
+                                  </span>
+                                  <span className="font-mono tabular-nums">
+                                    {formatScaleNumber(entry.effectiveScalePct)}%
+                                  </span>
+                                  {tags.map((tag) => (
+                                    <React.Fragment key={tag}>
+                                      <span aria-hidden="true" className="text-slate-300">
+                                        ·
+                                      </span>
+                                      <span className="text-slate-700 font-medium">{tag}</span>
+                                    </React.Fragment>
+                                  ))}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                  {/* 1. Presets & Defaults Bar */}
+                  <section className="space-y-2 pb-3.5 border-b border-slate-100">
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={selectedPresetId}
+                        disabled={isPreparing}
+                        onChange={(e) => handleSelectPreset(e.target.value)}
+                        aria-label="Print preset"
+                        className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500"
+                      >
+                        <option value="__default__">
+                          Default ({isBlueprintMode ? 'Blueprint' : 'Standard'})
+                        </option>
+                        {namedPresets.map((preset) => (
+                          <option key={preset.id} value={preset.id}>
+                            {preset.name}
+                          </option>
+                        ))}
+                      </select>
+                      {selectedPresetId !== '__default__' && (
+                        <button
+                          type="button"
+                          onClick={handleDeleteSelectedPreset}
+                          title="Delete selected preset"
+                          aria-label="Delete selected preset"
+                          className="p-1.5 rounded-md border border-slate-200 text-slate-500 hover:text-red-600 hover:border-red-200 hover:bg-red-50 transition-colors cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSavingPresetOpen((v) => !v);
+                          setPresetNameDraft('');
+                        }}
+                        className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <BookmarkPlus className="w-3.5 h-3.5 text-slate-600" />
+                        <span>Save Preset</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleSetAsDefault}
+                        className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        {defaultSavedToast ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            <span className="text-emerald-700 font-semibold">Saved!</span>
+                          </>
+                        ) : (
+                          <span>Set as Default</span>
+                        )}
+                      </button>
+                    </div>
+
+                    {savingPresetOpen && (
+                      <div className="flex items-center gap-1.5 pt-1">
+                        <input
+                          type="text"
+                          value={presetNameDraft}
+                          autoFocus
+                          onChange={(e) => setPresetNameDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleConfirmSavePreset();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setSavingPresetOpen(false);
+                            }
+                          }}
+                          placeholder="Preset name (e.g. Half-Size Plan)"
+                          className="flex-1 min-w-0 px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                        />
+                        <button
+                          type="button"
+                          disabled={!presetNameDraft.trim()}
+                          onClick={handleConfirmSavePreset}
+                          className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSavingPresetOpen(false)}
+                          className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 rounded-md cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* 2. Paper Size (positioned ABOVE Print Range) */}
+                  <section className="space-y-2 pb-3.5 border-b border-slate-100">
+                    <div className="text-xs font-semibold text-slate-800">Paper Size</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {BUILTIN_PRINT_PAPER_SIZES.map((paper) => {
+                        const active = settings.paperSizeId === paper.id;
+                        const isMatchPdfDisabled =
+                          paper.id === 'match-pdf' && settings.scope === 'region';
+                        return (
+                          <button
+                            key={paper.id}
+                            type="button"
+                            disabled={isMatchPdfDisabled}
+                            title={
+                              isMatchPdfDisabled
+                                ? 'Disabled while Print Region is active — pick a physical paper size'
+                                : paper.label
+                            }
+                            onClick={() => handleSelectPaperSize(paper.id)}
+                            className={`px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                              isMatchPdfDisabled
+                                ? 'bg-slate-50 border-slate-200 text-slate-400 opacity-50 cursor-not-allowed'
+                                : active
+                                ? 'bg-blue-50 border-blue-500 text-blue-800 cursor-pointer'
+                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer'
+                            }`}
+                          >
+                            {paper.shortLabel}
+                          </button>
+                        );
+                      })}
+
+                      {customPaperSizes.map((paper) => {
+                        const active = settings.paperSizeId === paper.id;
+                        return (
+                          <div
+                            key={paper.id}
+                            className={`inline-flex items-center rounded-md border text-[11px] font-medium transition-colors overflow-hidden ${
+                              active
+                                ? 'bg-blue-50 border-blue-500 text-blue-800'
+                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              title={`${paper.label} (${paper.widthIn} × ${paper.heightIn}")`}
+                              onClick={() => handleSelectPaperSize(paper.id)}
+                              className="pl-2.5 pr-1 py-1 whitespace-nowrap cursor-pointer"
+                            >
+                              {paper.label}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCustomPaper(paper.id)}
+                              title={`Remove ${paper.label}`}
+                              aria-label={`Remove ${paper.label}`}
+                              className="px-1.5 py-1 text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomPaperOpen((v) => !v);
+                          setCustomPaperError(null);
+                        }}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          customPaperOpen
+                            ? 'bg-slate-100 border-slate-400 text-slate-900'
+                            : 'bg-white border-dashed border-slate-300 text-slate-600 hover:border-slate-400 hover:text-slate-900'
+                        }`}
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Custom</span>
+                      </button>
+                    </div>
+
+                    {customPaperOpen && (
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+                        <div className="grid grid-cols-12 gap-1.5">
+                          <input
+                            type="text"
+                            value={customPaperLabel}
+                            onChange={(e) => setCustomPaperLabel(e.target.value)}
+                            placeholder="Label (e.g. Tabloid)"
+                            className="col-span-6 px-2 py-1 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                          />
+                          <input
+                            type="number"
+                            step="any"
+                            min="0.5"
+                            value={customPaperW}
+                            onChange={(e) => {
+                              setCustomPaperW(e.target.value);
+                              setCustomPaperError(null);
+                            }}
+                            placeholder="W (in)"
+                            className="col-span-3 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          />
+                          <input
+                            type="number"
+                            step="any"
+                            min="0.5"
+                            value={customPaperH}
+                            onChange={(e) => {
+                              setCustomPaperH(e.target.value);
+                              setCustomPaperError(null);
+                            }}
+                            placeholder="H (in)"
+                            className="col-span-3 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          />
+                        </div>
+                        {customPaperError && (
+                          <div className="text-[11px] text-red-600">{customPaperError}</div>
+                        )}
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCustomPaperOpen(false);
+                              setCustomPaperError(null);
+                            }}
+                            className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-200/60 rounded cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleAddCustomPaper}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
+                          >
+                            Add
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* 3. Print Range */}
+                  <section className="space-y-2 pb-3.5 border-b border-slate-100">
+                    <div className="text-xs font-semibold text-slate-800">Print Range</div>
+                    <div className="space-y-1.5 text-xs text-slate-800">
+                      <label className="flex items-center justify-between gap-2 py-1 px-2 rounded-md hover:bg-slate-50 cursor-pointer">
+                        <span className="flex items-center gap-2">
+                          <input
+                            type="radio"
+                            name="hez-studio-scope"
+                            checked={settings.scope === 'current'}
+                            onChange={() => handleSelectNonRegionScope('current')}
+                            className="accent-blue-600"
+                          />
+                          <span>Current page</span>
+                        </span>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                          Page {currentPage}
+                        </span>
+                      </label>
+
+                      <label className="flex items-center justify-between gap-2 py-1 px-2 rounded-md hover:bg-slate-50 cursor-pointer">
+                        <span className="flex items-center gap-2">
+                          <input
+                            type="radio"
+                            name="hez-studio-scope"
+                            checked={settings.scope === 'all'}
+                            onChange={() => handleSelectNonRegionScope('all')}
+                            className="accent-blue-600"
+                          />
+                          <span>All pages</span>
+                        </span>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                          1–{numPages}
+                        </span>
+                      </label>
+
+                      <div
+                        className={`px-2 py-1 space-y-1.5 rounded-md ${
+                          queuesWithPages.length === 0 ? 'opacity-55' : 'hover:bg-slate-50/70'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            className={`flex items-center gap-2 ${
+                              queuesWithPages.length === 0 ? 'cursor-not-allowed' : 'cursor-pointer'
+                            }`}
+                          >
+                            <input
+                              type="radio"
+                              name="hez-studio-scope"
+                              checked={settings.scope === 'queue'}
+                              disabled={queuesWithPages.length === 0}
+                              onChange={() => handleSelectNonRegionScope('queue')}
+                              className="accent-blue-600"
+                            />
+                            <span>Page Queue</span>
+                          </label>
+                          {queuesWithPages.length === 0 ? (
+                            <span className="text-[11px] text-slate-400">Empty</span>
+                          ) : queuesWithPages.length === 1 ? (
+                            <span className="text-[11px] font-mono tabular-nums text-slate-500 truncate max-w-[170px]">
+                              {queuesWithPages[0].name} ({queuesWithPages[0].pages.length})
+                            </span>
+                          ) : (
+                            <select
+                              value={selectedQueue?.id ?? ''}
+                              onChange={(e) =>
+                                handleSelectNonRegionScope('queue', {
+                                  selectedQueueId: e.target.value,
+                                })
+                              }
+                              aria-label="Select Page Queue"
+                              className="max-w-[175px] px-2 py-0.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                            >
+                              {queuesWithPages.map((q) => (
+                                <option key={q.id} value={q.id}>
+                                  {q.name} ({q.pages.length})
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+
+                        {settings.scope === 'queue' && selectedQueue && (
+                          <div className="pl-5 space-y-1.5">
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={queueRangeDraft}
+                                onChange={(e) => setQueueRangeDraft(e.target.value)}
+                                placeholder="e.g. 1-5, 8, 12"
+                                aria-label="Edit queue pages to print"
+                                className="flex-1 min-w-0 px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
+                              />
+                              <span
+                                className={`text-[11px] font-mono tabular-nums shrink-0 ${
+                                  effectiveQueuePages.length > 0 ? 'text-blue-700' : 'text-amber-700'
+                                }`}
+                              >
+                                {effectiveQueuePages.length}p
+                              </span>
+                            </div>
+
+                            {isQueueModified && (
+                              <div className="bg-blue-50 border border-blue-200 rounded px-2 py-1.5 text-[11px] space-y-1.5">
+                                {!savingNewQueueOpen ? (
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-medium text-blue-900">
+                                      Queue modified:
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const normalizedStr = formatPageRange(parsedQueueDraftPages);
+                                        onSetQueuePages(selectedQueue.id, parsedQueueDraftPages);
+                                        lastSyncedQueueRangeRef.current = normalizedStr;
+                                        setQueueRangeDraft(normalizedStr);
+                                      }}
+                                      className="px-1.5 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-semibold transition-colors cursor-pointer max-w-full truncate"
+                                    >
+                                      Update &ldquo;{selectedQueue.name}&rdquo;
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setNewQueueNameDraft(`${selectedQueue.name} (2)`);
+                                        setSavingNewQueueOpen(true);
+                                      }}
+                                      className="px-1.5 py-0.5 rounded bg-white hover:bg-blue-100/70 text-blue-800 border border-blue-300 font-medium transition-colors cursor-pointer"
+                                    >
+                                      Save as New...
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setQueueRangeDraft(savedSelectedQueueRange);
+                                        setSavingNewQueueOpen(false);
+                                      }}
+                                      className="px-1.5 py-0.5 rounded text-slate-600 hover:text-slate-900 hover:bg-blue-100/60 font-medium transition-colors cursor-pointer"
+                                    >
+                                      Reset
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      type="text"
+                                      value={newQueueNameDraft}
+                                      autoFocus
+                                      onChange={(e) => setNewQueueNameDraft(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          const trimmed = newQueueNameDraft.trim();
+                                          if (!trimmed || parsedQueueDraftPages.length === 0) return;
+                                          const createdId = onCreateQueueWithPages(
+                                            trimmed,
+                                            parsedQueueDraftPages
+                                          );
+                                          setSavingNewQueueOpen(false);
+                                          if (createdId) {
+                                            updateSettings({ selectedQueueId: createdId });
+                                          }
+                                        } else if (e.key === 'Escape') {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          setSavingNewQueueOpen(false);
+                                        }
+                                      }}
+                                      placeholder="New queue name"
+                                      aria-label="New queue name"
+                                      className="flex-1 min-w-0 px-2 py-0.5 text-[11px] bg-white border border-blue-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={!newQueueNameDraft.trim() || parsedQueueDraftPages.length === 0}
+                                      onClick={() => {
+                                        const trimmed = newQueueNameDraft.trim();
+                                        if (!trimmed || parsedQueueDraftPages.length === 0) return;
+                                        const createdId = onCreateQueueWithPages(
+                                          trimmed,
+                                          parsedQueueDraftPages
+                                        );
+                                        setSavingNewQueueOpen(false);
+                                        if (createdId) {
+                                          updateSettings({ selectedQueueId: createdId });
+                                        }
+                                      }}
+                                      className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-semibold disabled:opacity-40 cursor-pointer shrink-0"
+                                    >
+                                      Save
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setSavingNewQueueOpen(false)}
+                                      className="px-1.5 py-0.5 rounded text-slate-600 hover:bg-blue-100/60 font-medium cursor-pointer shrink-0"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="px-2 py-1 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="radio"
+                              name="hez-studio-scope"
+                              checked={settings.scope === 'custom'}
+                              onChange={() => handleSelectNonRegionScope('custom')}
+                              className="accent-blue-600"
+                            />
+                            <span>Custom pages</span>
+                          </label>
+                          {settings.scope === 'custom' && (
+                            <span
+                              className={`text-[11px] font-mono tabular-nums ${
+                                customRangePages.length > 0 ? 'text-blue-700' : 'text-slate-400'
+                              }`}
+                            >
+                              {customRangePages.length}{' '}
+                              {customRangePages.length === 1 ? 'page' : 'pages'} matched
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          value={settings.customRange}
+                          onFocus={() => {
+                            if (settings.scope !== 'custom') handleSelectNonRegionScope('custom');
+                          }}
+                          onChange={(e) =>
+                            handleSelectNonRegionScope('custom', { customRange: e.target.value })
+                          }
+                          placeholder="e.g. 1-5, 12, 18-20"
+                          className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
+                        />
+                      </div>
+
+                      {/* Print Region (Draw on PDF) */}
+                      <div className="px-2 py-1 space-y-1 rounded-md hover:bg-slate-50">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="flex items-center gap-2 cursor-pointer min-w-0">
+                            <input
+                              type="radio"
+                              name="hez-studio-scope"
+                              checked={settings.scope === 'region'}
+                              onChange={() => handleSelectRegionScope(true)}
+                              className="accent-blue-600 shrink-0"
+                            />
+                            <span className="truncate">Print region (draw on PDF)</span>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={handleOpenRegionPicker}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Crop className="w-3 h-3" />
+                            <span>Draw / Adjust Region...</span>
+                          </button>
+                        </div>
+                        {settings.scope === 'region' && (
+                          <div className="pl-5 text-[11px] font-mono tabular-nums text-slate-500">
+                            {activeRegion ? (
+                              <span>
+                                {regionPageScope === 'current'
+                                  ? `Page ${activeRegion.pageNumber}`
+                                  : `${resolvedPages.length} ${
+                                      resolvedPages.length === 1 ? 'page' : 'pages'
+                                    }`}{' '}
+                                · {(activeRegion.width * regionPageWIn).toFixed(2)}&quot; ×{' '}
+                                {(activeRegion.height * regionPageHIn).toFixed(2)}&quot;
+                              </span>
+                            ) : (
+                              <span className="font-sans text-amber-700">
+                                Click &ldquo;Draw / Adjust Region...&rdquo; to select an area.
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* 4. Scale (2-option layout + 3-decimal input + Fit to Content) */}
+                  <section className="space-y-2 pb-3.5 border-b border-slate-100">
+                    <div className="text-xs font-semibold text-slate-800">Scale</div>
+                    <div className="space-y-2 text-xs text-slate-800">
+                      <label className="flex items-center gap-2 px-2 py-1 rounded-md hover:bg-slate-50 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="hez-studio-scale"
+                          checked={settings.scaleMode === 'original'}
+                          onChange={() => {
+                            setScaleFromPrintRegion(false);
+                            updateSettings({ scaleMode: 'original', fitToContent: false });
+                          }}
+                          className="accent-blue-600"
+                        />
+                        <span className="font-medium">Original Size (100%)</span>
+                      </label>
+
+                      <div className="px-2 py-1 space-y-2">
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="radio"
+                            name="hez-studio-scale"
+                            checked={settings.scaleMode === 'custom'}
+                            onChange={() => updateSettings({ scaleMode: 'custom' })}
+                            className="accent-blue-600"
+                          />
+                          <span className="font-medium">Custom Scale</span>
+                          {scaleFromPrintRegion && settings.scaleMode === 'custom' && (
+                            <span className="text-[10px] font-medium text-blue-600 ml-1.5">
+                              (from print region)
+                            </span>
+                          )}
+                        </label>
+
+                        <div className="flex items-center gap-1.5 pl-5 flex-wrap">
+                          <div className="relative flex items-center">
+                            <input
+                              type="number"
+                              step="any"
+                              min="1"
+                              max="1000"
+                              value={scaleDraft}
+                              onFocus={() => {
+                                scaleInputFocusedRef.current = true;
+                                if (settings.scaleMode !== 'custom') {
+                                  updateSettings({ scaleMode: 'custom' });
+                                }
+                              }}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setScaleFromPrintRegion(false);
+                                setScaleDraft(raw);
+                                const parsed = parseFloat(raw);
+                                if (Number.isFinite(parsed) && parsed > 0 && parsed <= 1000) {
+                                  updateSettings({
+                                    scaleMode: 'custom',
+                                    customScalePct: Math.round(parsed * 1000) / 1000,
+                                  });
+                                } else if (settings.scaleMode !== 'custom') {
+                                  updateSettings({ scaleMode: 'custom' });
+                                }
+                              }}
+                              onBlur={() => {
+                                scaleInputFocusedRef.current = false;
+                                const parsed = parseFloat(scaleDraft);
+                                if (Number.isFinite(parsed) && parsed > 0) {
+                                  const clamped = Math.max(
+                                    1,
+                                    Math.min(1000, Math.round(parsed * 1000) / 1000)
+                                  );
+                                  setScaleDraft(formatScaleNumber(clamped));
+                                  updateSettings({ customScalePct: clamped });
+                                } else {
+                                  setScaleDraft(formatScaleNumber(settings.customScalePct));
+                                }
+                              }}
+                              aria-label="Custom scale percentage"
+                              className="w-[82px] pl-2 pr-5 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                            />
+                            <span className="absolute right-2 text-[11px] text-slate-400 pointer-events-none">
+                              %
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={handleReduceToFit}
+                            title={`Calculate exact percentage to fit within ${formatScaleNumber(
+                              marginIn
+                            )}" margins (never exceeds 100%)`}
+                            className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 border border-slate-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            Reduce to fit
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={handleExpandToFill}
+                            title={`Calculate exact percentage to fill paper within ${formatScaleNumber(
+                              marginIn
+                            )}" margins`}
+                            className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 border border-slate-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            Expand to fill
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={detectingInk || settings.scope === 'region'}
+                            onClick={() => void handleFitToContent()}
+                            title={
+                              settings.scope === 'region'
+                                ? 'Fit to content is unavailable while Print Region is active'
+                                : 'Detect tight non-white ink bounds (zero buffer), trim blank margins, center content, and compute max scale'
+                            }
+                            className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                              settings.fitToContent && settings.scope !== 'region'
+                                ? 'bg-blue-50 border-blue-400 text-blue-800'
+                                : 'text-slate-700 bg-slate-100 hover:bg-slate-200/80 border-slate-200'
+                            }`}
+                          >
+                            {detectingInk && <Loader2 className="w-3 h-3 animate-spin" />}
+                            <span>Fit to content</span>
+                          </button>
+                        </div>
+
+                        {settings.fitToContent && settings.scope !== 'region' && (
+                          <div className="pl-5 flex items-center gap-1.5 text-[11px] text-blue-700">
+                            <span>Blank margins trimmed</span>
+                            <span aria-hidden="true" className="text-slate-300">
+                              ·
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => updateSettings({ fitToContent: false })}
+                              className="underline hover:text-blue-900 font-medium cursor-pointer"
+                            >
+                              Reset
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* 5. Print What */}
+                  <section className="space-y-1.5 pb-3.5 border-b border-slate-100">
+                    <label
+                      htmlFor="hez-studio-print-what"
+                      className="block text-xs font-semibold text-slate-800"
+                    >
+                      Print What
+                    </label>
+                    <select
+                      id="hez-studio-print-what"
+                      value={settings.printWhat}
+                      onChange={(e) =>
+                        updateSettings({ printWhat: e.target.value as PrintWhatMode })
+                      }
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500"
+                    >
+                      <option value="document-and-markups">Document and Markups</option>
+                      <option value="annotations-only">Annotations Only</option>
+                      <option value="document-only">Document Only</option>
+                      <optgroup label="More">
+                        <option value="document-and-stamps">Document and Stamps</option>
+                        <option value="form-fields-only">Form Fields Only</option>
+                      </optgroup>
+                    </select>
+                  </section>
+
+                  {/* 6. Advanced (Collapsed Single-Column Vertical List in exact required order) */}
+                  <section className="space-y-2.5 pb-2">
+                    <button
+                      type="button"
+                      onClick={() => setAdvancedOpen((v) => !v)}
+                      aria-expanded={advancedOpen}
+                      className="w-full flex items-center justify-between py-1 text-xs font-semibold text-slate-700 hover:text-slate-900 cursor-pointer"
+                    >
+                      <span>Advanced</span>
+                      {advancedOpen ? (
+                        <ChevronDown className="w-4 h-4 text-slate-400" />
+                      ) : (
+                        <ChevronRight className="w-4 h-4 text-slate-400" />
+                      )}
+                    </button>
+
+                    {advancedOpen && (
+                      <div className="space-y-2.5 pt-1 text-xs text-slate-800">
+                        {/* 1. Orientation */}
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-medium text-slate-600">
+                            Orientation
+                          </label>
+                          <select
+                            value={settings.orientation}
+                            onChange={(e) =>
+                              updateSettings({
+                                orientation: e.target.value as PrintOrientationMode,
+                              })
+                            }
+                            className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                          >
+                            <option value="auto">Auto</option>
+                            <option value="portrait">Portrait</option>
+                            <option value="landscape">Landscape</option>
+                          </select>
+                        </div>
+
+                        {/* 2. Auto-Center */}
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={settings.autoCenter}
+                            onChange={(e) => updateSettings({ autoCenter: e.target.checked })}
+                            className="accent-blue-600"
+                          />
+                          <span>Auto-Center</span>
+                        </label>
+
+                        {/* 3. Auto-Rotate */}
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={settings.autoRotate}
+                            onChange={(e) => updateSettings({ autoRotate: e.target.checked })}
+                            className="accent-blue-600"
+                          />
+                          <span>Auto-Rotate</span>
+                        </label>
+
+                        {/* Printer Margin (in) */}
+                        <div className="space-y-1 pt-0.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <label
+                              htmlFor="hez-studio-printer-margin"
+                              className="text-[11px] font-medium text-slate-600"
+                            >
+                              Printer Margin (in)
+                            </label>
+                            <div className="relative flex items-center">
+                              <input
+                                id="hez-studio-printer-margin"
+                                type="number"
+                                step="any"
+                                min="0"
+                                max="2"
+                                value={marginDraft}
+                                onFocus={() => {
+                                  marginInputFocusedRef.current = true;
+                                }}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setMarginDraft(raw);
+                                  const parsed = parseFloat(raw);
+                                  if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
+                                    updateSettings({
+                                      printerMarginIn: Math.round(parsed * 1000) / 1000,
+                                    });
+                                  }
+                                }}
+                                onBlur={() => {
+                                  marginInputFocusedRef.current = false;
+                                  const parsed = parseFloat(marginDraft);
+                                  if (Number.isFinite(parsed) && parsed >= 0) {
+                                    const clamped = Math.max(
+                                      0,
+                                      Math.min(2, Math.round(parsed * 1000) / 1000)
+                                    );
+                                    setMarginDraft(formatScaleNumber(clamped));
+                                    updateSettings({ printerMarginIn: clamped });
+                                  } else {
+                                    setMarginDraft(formatScaleNumber(marginIn));
+                                  }
+                                }}
+                                aria-label="Printer margin in inches"
+                                className="w-[72px] pl-2 pr-4 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                              />
+                              <span className="absolute right-1.5 text-[11px] text-slate-400 pointer-events-none">
+                                &quot;
+                              </span>
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-slate-500 leading-snug">
+                            Used by Reduce/Expand/Fit to Content &amp; Region safe-margin guide (0 =
+                            borderless)
+                          </p>
+                        </div>
+
+                        {/* 4. Print as Grayscale */}
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={settings.grayscale}
+                            onChange={(e) =>
+                              updateSettings({
+                                grayscale: e.target.checked,
+                                ...(e.target.checked ? { blackAndWhite: false } : {}),
+                              })
+                            }
+                            className="accent-blue-600"
+                          />
+                          <span>Print as Grayscale</span>
+                        </label>
+
+                        {/* 5. Print as Black & White */}
+                        <div className="space-y-0.5">
+                          <label className="flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={settings.blackAndWhite}
+                              onChange={(e) =>
+                                updateSettings({
+                                  blackAndWhite: e.target.checked,
+                                  ...(e.target.checked ? { grayscale: false } : {}),
+                                })
+                              }
+                              className="accent-blue-600"
+                            />
+                            <span>Print as Black &amp; White</span>
+                          </label>
+                          <p className="pl-5 text-[11px] text-slate-500 leading-snug">
+                            High-contrast monochrome — darkens faint colored CAD lines to crisp black
+                          </p>
+                        </div>
+
+                        {/* 6. Subset */}
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-medium text-slate-600">
+                            Subset
+                          </label>
+                          <select
+                            value={settings.subset}
+                            onChange={(e) =>
+                              updateSettings({ subset: e.target.value as PrintSubsetMode })
+                            }
+                            className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                          >
+                            <option value="all">All pages in range</option>
+                            <option value="odd">Odd pages only</option>
+                            <option value="even">Even pages only</option>
+                          </select>
+                        </div>
+
+                        {/* 7. Reverse pages */}
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={settings.reversePages}
+                            onChange={(e) => updateSettings({ reversePages: e.target.checked })}
+                            className="accent-blue-600"
+                          />
+                          <span>Reverse pages</span>
+                        </label>
+
+                        {/* 8. Bleed / crop marks */}
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={settings.bleedMarks}
+                            onChange={(e) => updateSettings({ bleedMarks: e.target.checked })}
+                            className="accent-blue-600"
+                          />
+                          <span>Bleed / crop marks</span>
+                        </label>
+
+                        {/* 9. Tile large pages (Poster) */}
+                        <div className="space-y-1.5">
+                          <label className="flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={settings.tileLargePages}
+                              onChange={(e) => updateSettings({ tileLargePages: e.target.checked })}
+                              className="accent-blue-600"
+                            />
+                            <span>Tile large pages (Poster)</span>
+                          </label>
+                          {settings.tileLargePages && (
+                            <div className="pl-5 flex items-center gap-2">
+                              <label className="text-[11px] text-slate-600 whitespace-nowrap">
+                                Overlap (in)
+                              </label>
+                              <input
+                                type="number"
+                                step="0.05"
+                                min="0"
+                                max="4"
+                                value={settings.tileOverlapIn}
+                                onChange={(e) => {
+                                  const parsed = parseFloat(e.target.value);
+                                  if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 4) {
+                                    updateSettings({
+                                      tileOverlapIn: Math.round(parsed * 1000) / 1000,
+                                    });
+                                  }
+                                }}
+                                aria-label="Tile overlap in inches"
+                                className="w-16 px-2 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                              />
+                              {activeTileGrid && activeTileGrid.totalTiles > 1 && (
+                                <span className="text-[11px] font-mono tabular-nums text-blue-700">
+                                  {activeTileGrid.cols}×{activeTileGrid.rows} tiles
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Apply Print Region to Pages (shown whenever Print Region scope is active) */}
+                        {settings.scope === 'region' && (
+                          <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                            <label
+                              htmlFor="hez-studio-region-pages"
+                              className="block text-[11px] font-medium text-slate-600"
+                            >
+                              Apply print region to
+                            </label>
+                            <select
+                              id="hez-studio-region-pages"
+                              value={regionPageScope}
+                              onChange={(e) => {
+                                const nextMode = e.target.value as 'current' | 'queue' | 'custom';
+                                updateSettings({
+                                  regionPageScope: nextMode,
+                                  ...(nextMode === 'queue' &&
+                                  !settings.regionQueueId &&
+                                  selectedRegionQueue
+                                    ? { regionQueueId: selectedRegionQueue.id }
+                                    : {}),
+                                  ...(nextMode === 'custom' && !(settings.regionCustomRange ?? '').trim()
+                                    ? { regionCustomRange: String(regionTargetPage) }
+                                    : {}),
+                                });
+                              }}
+                              className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                            >
+                              <option value="current">
+                                Current page only (p. {regionTargetPage})
+                              </option>
+                              <option value="queue" disabled={queuesWithPages.length === 0}>
+                                {queuesWithPages.length === 0
+                                  ? 'Page Queue (empty)'
+                                  : 'Page Queue'}
+                              </option>
+                              <option value="custom">Custom pages</option>
+                            </select>
+
+                            {regionPageScope === 'queue' && queuesWithPages.length > 0 && (
+                              <select
+                                value={selectedRegionQueue?.id ?? ''}
+                                onChange={(e) =>
+                                  updateSettings({ regionQueueId: e.target.value })
+                                }
+                                aria-label="Select Page Queue for Print Region"
+                                className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                              >
+                                {queuesWithPages.map((q) => (
+                                  <option key={q.id} value={q.id}>
+                                    {q.name} ({q.pages.length}{' '}
+                                    {q.pages.length === 1 ? 'page' : 'pages'})
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+
+                            {regionPageScope === 'custom' && (
+                              <div className="space-y-1">
+                                <input
+                                  type="text"
+                                  value={settings.regionCustomRange ?? ''}
+                                  onChange={(e) =>
+                                    updateSettings({ regionCustomRange: e.target.value })
+                                  }
+                                  placeholder="e.g. 1-5, 8, 10-12"
+                                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
+                                />
+                                <div className="text-[11px] font-mono tabular-nums text-slate-500">
+                                  {regionCustomRangePages.length}{' '}
+                                  {regionCustomRangePages.length === 1 ? 'page' : 'pages'} matched
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* 10. Raster DPI (Print as Image) */}
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-medium text-slate-600">
+                            Raster DPI (Print as Image)
+                          </label>
+                          <select
+                            value={String(settings.printAsImageDpi)}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              const nextDpi =
+                                raw === '150'
+                                  ? 150
+                                  : raw === '240'
+                                  ? 240
+                                  : raw === '300'
+                                  ? 300
+                                  : 'auto';
+                              updateSettings({ printAsImageDpi: nextDpi });
+                            }}
+                            className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                          >
+                            <option value="auto">Auto (Recommended)</option>
+                            <option value="150">150 DPI</option>
+                            <option value="240">240 DPI</option>
+                            <option value="300">300 DPI</option>
+                          </select>
+                        </div>
+
+                        {/* 11. Print History (inside collapsible Advanced menu) */}
+                        <div className="pt-2 border-t border-slate-100">
+                          <button
+                            type="button"
+                            onClick={() => setLeftPaneView('history')}
+                            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 hover:border-slate-300 text-xs font-medium text-slate-700 hover:text-slate-900 transition-colors cursor-pointer"
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <History className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              <span className="truncate">
+                                Print History ({printHistory.length})
+                              </span>
+                            </span>
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Subtle OS Dialog Note */}
+                  <p className="text-[11px] text-slate-500 leading-relaxed pt-1">
+                    Printer, copies, and duplex are selected in the system print dialog.
+                  </p>
+                    </>
+                  )}
+                </div>
+
+                {/* RIGHT PANE: Sticky Preview + Key Info Check Strip + Print Footer */}
+                <div className="flex-1 min-w-0 flex flex-col bg-slate-100/80 min-h-[340px]">
+                  {/* Preview Header & Controls */}
+                  <div className="shrink-0 flex items-center justify-between gap-2 px-3.5 py-2 border-b border-slate-200 bg-white">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-xs font-semibold text-slate-800">Preview</span>
+                      {resolvedPages.length > 0 && (
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500 truncate">
+                          PDF p. {activePreviewPage}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPreviewZoom((z) => Math.max(0.5, Math.round((z - 0.25) * 100) / 100))
+                        }
+                        title="Zoom out preview"
+                        aria-label="Zoom out preview"
+                        className="p-1 rounded text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewZoom(1)}
+                        title="Reset preview zoom to fit"
+                        className="px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-slate-700 hover:bg-slate-100 rounded whitespace-nowrap cursor-pointer"
+                      >
+                        {Math.abs(previewZoom - 1) < 0.01
+                          ? 'Fit'
+                          : `${Math.round(previewZoom * 100)}%`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPreviewZoom((z) => Math.min(3, Math.round((z + 0.25) * 100) / 100))
+                        }
+                        title="Zoom in preview"
+                        aria-label="Zoom in preview"
+                        className="p-1 rounded text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+
+                      <div className="w-px h-4 bg-slate-200 mx-1" aria-hidden="true" />
+
+                      <button
+                        type="button"
+                        disabled={resolvedPages.length === 0}
+                        onClick={() => {
+                          setEnlargedZoom(1);
+                          setEnlargedOpen(true);
+                        }}
+                        className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-md disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                      >
+                        <Maximize2 className="w-3 h-3" />
+                        <span>Enlarge</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Live Page-on-Paper Preview Stage */}
+                  <PaperPreviewSurface
+                    previewUrl={previewBlobUrl}
+                    isLoading={previewLoading}
+                    docWIn={docWIn}
+                    docHIn={docHIn}
+                    paperWIn={paperWIn}
+                    paperHIn={paperHIn}
+                    printerMarginIn={marginIn}
+                    effectiveScalePct={effectiveScalePct}
+                    autoCenter={settings.autoCenter}
+                    grayscale={settings.grayscale}
+                    blackAndWhite={settings.blackAndWhite}
+                    bleedMarks={settings.bleedMarks}
+                    tileLargePages={settings.tileLargePages}
+                    tileGrid={activeTileGrid}
+                    zoom={previewZoom}
+                    emptyMessage={
+                      settings.scope === 'region' && !activeRegion
+                        ? 'Draw a print region on the PDF to preview it here.'
+                        : resolvedPages.length === 0
+                        ? 'No pages match the selected range and subset.'
+                        : undefined
+                    }
+                  />
+
+                  {/* Page Scrubber */}
+                  <div className="shrink-0 flex items-center gap-2 px-3.5 py-2 border-t border-slate-200 bg-white">
+                    <button
+                      type="button"
+                      disabled={safePreviewIdx <= 0}
+                      onClick={() => setPreviewIdx((i) => Math.max(0, i - 1))}
+                      aria-label="Previous preview page"
+                      className="p-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(0, resolvedPages.length - 1)}
+                      value={safePreviewIdx}
+                      disabled={resolvedPages.length <= 1}
+                      onChange={(e) => setPreviewIdx(parseInt(e.target.value, 10) || 0)}
+                      aria-label="Preview page slider"
+                      className="flex-1 accent-blue-600 cursor-pointer disabled:opacity-40"
+                    />
+
+                    <button
+                      type="button"
+                      disabled={safePreviewIdx >= resolvedPages.length - 1}
+                      onClick={() =>
+                        setPreviewIdx((i) => Math.min(Math.max(0, resolvedPages.length - 1), i + 1))
+                      }
+                      aria-label="Next preview page"
+                      className="p-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+
+                    <span className="text-[11px] font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                      {resolvedPages.length > 0
+                        ? `Page ${safePreviewIdx + 1} of ${resolvedPages.length} (PDF p. ${activePreviewPage})`
+                        : '0 pages'}
+                    </span>
+                  </div>
+
+                  {/* Key Info Check Strip (Pinned directly above Print Footer) */}
+                  <div className="shrink-0 px-3.5 py-2.5 border-t border-slate-200 bg-slate-50">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      {/* 1. Pages / tiled sheets count (soft amber if > 25) */}
+                      <div
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium tabular-nums whitespace-nowrap ${
+                          isLargeJob
+                            ? 'bg-amber-50 border-amber-200 text-amber-800'
+                            : 'bg-white border-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {isLargeJob && (
+                          <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                        )}
+                        <span>
+                          {pagesBadgeText}
+                          {isLargeJob ? ' · Large job' : ''}
+                        </span>
+                      </div>
+
+                      {/* 2. Size comparison */}
+                      <div className="inline-flex items-center px-2 py-1 rounded-md border border-slate-200 bg-white font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                        {docSizePrefix} {docWIn.toFixed(1)}×{docHIn.toFixed(1)}&quot; → Paper{' '}
+                        {paperWIn.toFixed(1)}×{paperHIn.toFixed(1)}&quot;
+                      </div>
+
+                      {/* 3. Scale status (STRICTLY Green or Amber — NO blue) */}
+                      <div
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium tabular-nums whitespace-nowrap ${
+                          isTrueScale
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : 'bg-amber-50 border-amber-200 text-amber-800'
+                        }`}
+                      >
+                        {isTrueScale ? (
+                          <>
+                            <Check className="w-3 h-3 text-emerald-600 shrink-0" />
+                            <span>100% · True scale</span>
+                          </>
+                        ) : (
+                          <>
+                            <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                            <span>{formatScaleNumber(effectiveScalePct)}% · Not to scale</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Footer Actions / Progress State */}
+                  <div className="shrink-0 px-3.5 py-3 border-t border-slate-200 bg-white">
+                    {isPreparing ? (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between text-xs text-slate-700">
+                          <span className="flex items-center gap-1.5 font-medium">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                            <span>
+                              Preparing page {progressCurrent} / {progressTotal}...
+                            </span>
+                          </span>
+                          <span className="font-mono tabular-nums text-[11px] text-slate-500">
+                            {progressPct}%
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-blue-600 rounded-full transition-all duration-150"
+                            style={{ width: `${progressPct}%` }}
+                          />
+                        </div>
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            onClick={onCancelPrepare}
+                            className="px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={onClose}
+                          className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={resolvedPages.length === 0}
+                          onClick={() =>
+                            onPrint({
+                              pages: rawRangePages,
+                              settings,
+                              customPaperSizes,
+                            })
+                          }
+                          className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>
+                            Print (
+                            {isTiledOutput
+                              ? `${totalOutputSheets} sheets`
+                              : `${resolvedPages.length} ${
+                                  resolvedPages.length === 1 ? 'page' : 'pages'
+                                }`}
+                            )
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </OverlayPortal>
+
+      {/* Enlarged Full-Viewport Live Preview Overlay */}
+      <OverlayPortal id="print-studio-enlarged-preview" open={open && enlargedOpen}>
+        {({ zIndex, bringToFront }) => (
+          <div
+            onPointerDownCapture={bringToFront}
+            style={{ zIndex: zIndex + 10 }}
+            className="fixed inset-0 bg-slate-950/85 backdrop-blur-xs flex flex-col p-3"
+          >
+            <div className="flex-1 min-h-0 bg-slate-900 rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden">
+              <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-700 bg-slate-900 text-slate-100">
+                <div className="flex items-center gap-2 min-w-0 text-xs">
+                  <span className="font-semibold text-white whitespace-nowrap">
+                    Enlarged Print Preview
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">
+                    ·
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-300 truncate">
+                    Page {safePreviewIdx + 1} of {resolvedPages.length} (PDF p. {activePreviewPage})
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600 hidden sm:inline">
+                    ·
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-400 hidden sm:inline whitespace-nowrap">
+                    {docSizePrefix} {docWIn.toFixed(1)}×{docHIn.toFixed(1)}&quot; → Paper{' '}
+                    {paperWIn.toFixed(1)}×{paperHIn.toFixed(1)}&quot; (
+                    {formatScaleNumber(effectiveScalePct)}%)
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEnlargedZoom((z) => Math.max(0.5, Math.round((z - 0.25) * 100) / 100))
+                    }
+                    aria-label="Zoom out enlarged preview"
+                    className="p-1.5 rounded text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEnlargedZoom(1)}
+                    className="px-2 py-1 text-xs font-mono tabular-nums text-slate-200 hover:bg-slate-800 rounded whitespace-nowrap cursor-pointer"
+                  >
+                    {Math.abs(enlargedZoom - 1) < 0.01
+                      ? 'Fit'
+                      : `${Math.round(enlargedZoom * 100)}%`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEnlargedZoom((z) => Math.min(4, Math.round((z + 0.25) * 100) / 100))
+                    }
+                    aria-label="Zoom in enlarged preview"
+                    className="p-1.5 rounded text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEnlargedZoom(1)}
+                    title="Reset zoom"
+                    aria-label="Reset zoom"
+                    className="p-1.5 rounded text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  </button>
+                  <div className="w-px h-4 bg-slate-700 mx-1" aria-hidden="true" />
+                  <button
+                    type="button"
+                    onClick={() => setEnlargedOpen(false)}
+                    className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-md whitespace-nowrap cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Close</span>
+                  </button>
+                </div>
+              </div>
+
+              <PaperPreviewSurface
+                previewUrl={previewBlobUrl}
+                isLoading={previewLoading}
+                docWIn={docWIn}
+                docHIn={docHIn}
+                paperWIn={paperWIn}
+                paperHIn={paperHIn}
+                printerMarginIn={marginIn}
+                effectiveScalePct={effectiveScalePct}
+                autoCenter={settings.autoCenter}
+                grayscale={settings.grayscale}
+                blackAndWhite={settings.blackAndWhite}
+                bleedMarks={settings.bleedMarks}
+                tileLargePages={settings.tileLargePages}
+                tileGrid={activeTileGrid}
+                zoom={enlargedZoom}
+                darkStage
+              />
+
+              {resolvedPages.length > 1 && (
+                <div className="shrink-0 flex items-center gap-2.5 px-4 py-2 border-t border-slate-700 bg-slate-900">
+                  <button
+                    type="button"
+                    disabled={safePreviewIdx <= 0}
+                    onClick={() => setPreviewIdx((i) => Math.max(0, i - 1))}
+                    aria-label="Previous page"
+                    className="p-1 rounded border border-slate-700 text-slate-200 hover:bg-slate-800 disabled:opacity-35 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(0, resolvedPages.length - 1)}
+                    value={safePreviewIdx}
+                    onChange={(e) => setPreviewIdx(parseInt(e.target.value, 10) || 0)}
+                    aria-label="Enlarged preview page slider"
+                    className="flex-1 accent-blue-500 cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    disabled={safePreviewIdx >= resolvedPages.length - 1}
+                    onClick={() =>
+                      setPreviewIdx((i) => Math.min(Math.max(0, resolvedPages.length - 1), i + 1))
+                    }
+                    aria-label="Next page"
+                    className="p-1 rounded border border-slate-700 text-slate-200 hover:bg-slate-800 disabled:opacity-35 cursor-pointer"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                  <span className="text-xs font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                    Page {safePreviewIdx + 1} / {resolvedPages.length} (PDF p. {activePreviewPage})
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </OverlayPortal>
+
+      {/* Interactive Print Region Picker Overlay */}
+      <PrintRegionPickerOverlay
+        open={open && regionPickerOpen}
+        pdfDoc={pdfDoc}
+        tabId={tabId}
+        docRevision={docRevision}
+        pageNumber={regionTargetPage}
+        pageWIn={regionPageWIn}
+        pageHIn={regionPageHIn}
+        virtualWindow={virtualWindow}
+        pageAnnotations={regionPageAnnotations}
+        printWhat={settings.printWhat}
+        measureSettings={measureSettings}
+        distanceScale={distanceScale}
+        paperSizeId={settings.paperSizeId}
+        customPaperSizes={customPaperSizes}
+        printerMarginIn={marginIn}
+        orientation={settings.orientation}
+        autoRotate={settings.autoRotate}
+        initialRegion={settings.printRegion ?? null}
+        getMainViewportSnapshot={getMainViewportSnapshot}
+        onChangePaperSizeId={handleSelectPaperSize}
+        onChangePrinterMarginIn={handleChangePrinterMarginIn}
+        onCancel={() => setRegionPickerOpen(false)}
+        onCommit={handleCommitRegion}
+      />
+    </>
+  );
+};

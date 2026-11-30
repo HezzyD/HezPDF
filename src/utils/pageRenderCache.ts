@@ -1,22 +1,46 @@
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type * as pdfjsLib from 'pdfjs-dist';
-import type { BackgroundPageCacheProgress } from '../types/pdf';
+import type {
+  BackgroundPageCacheProgress,
+  MemoryBreakdownSnapshot,
+  RuntimeMemoryLimitsOverride,
+  StructuralCacheOp,
+} from '../types/pdf';
 import { createPdfJsLoadingTask } from './pdfJsConfig';
 
-const MAX_LIVE_TAB_DOCS = 8;
-const DEFAULT_BUDGET_MB = 512;
+const DEFAULT_BUDGET_MB = 1024;
 const ALLOWED_BUDGET_MB_MIN = 256;
-const ALLOWED_BUDGET_MB_MAX = 2048;
-const L2_MAX_DIMENSION_PX = 1600;
+const ALLOWED_BUDGET_MB_MAX = 3072;
+const DEFAULT_L2_MAX_DIMENSION_PX = 2048;
 const L2_MAX_SCALE = 2.0;
 const L2_WEBP_QUALITY = 0.85;
-const MAX_L1_GPU_BYTES = 192 * 1024 * 1024;
+const WARM_TILE_WEBP_QUALITY = 0.88;
+const BASE_APP_OVERHEAD_BYTES = 60 * 1024 * 1024;
+const WORKER_DOC_OVERHEAD_BYTES = 45 * 1024 * 1024;
+const MIN_REMAINING_CACHE_BUDGET_BYTES = 96 * 1024 * 1024;
+const GPU_POOL_HIGH_MEM_BYTES = 224 * 1024 * 1024;
+const GPU_POOL_STD_MEM_BYTES = 144 * 1024 * 1024;
+const GPU_POOL_MIN_BYTES = 96 * 1024 * 1024;
+const GPU_COMPOSITOR_RESERVE_BYTES = 32 * 1024 * 1024;
+const GPU_USABLE_FLOOR_BYTES = 64 * 1024 * 1024;
+const GPU_ZOOM_TILE_FLOOR_BYTES = 48 * 1024 * 1024;
+const GPU_ZOOM_TILE_HEADROOM_BYTES = 16 * 1024 * 1024;
+const GPU_L1_CAP_FLOOR_BYTES = 24 * 1024 * 1024;
 const L1_PRELOAD_BUDGET_RATIO = 0.85;
 const L1_PRELOAD_PAGE_RADIUS = 3;
 const L1_PRELOAD_MAX_ACTIVE_SCALE = 2.2;
-const MAX_CANVAS_DIM_PX = 4800;
+const MAX_CANVAS_DIM_PX = 2400;
 const PURE_SCAN_MAX_SCALE = 2.5;
 const OPFS_DIR_NAME = 'hezpdf-page-cache';
+const MAX_PENDING_WARM_TILE_ENCODES = 16;
+
+function computeInitialGpuPoolCapBytes(): number {
+  const devMem =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8
+      : 8;
+  return devMem >= 8 ? GPU_POOL_HIGH_MEM_BYTES : GPU_POOL_STD_MEM_BYTES;
+}
 
 interface LiveTabDocEntry {
   tabId: string;
@@ -35,6 +59,8 @@ interface L1BitmapEntry {
   width: number;
   height: number;
   scale: number;
+  cappedAtMaxDim?: boolean;
+  targetActiveScale?: number;
   byteSize: number;
   lastUsedAt: number;
 }
@@ -49,6 +75,25 @@ interface L2PreviewEntry {
   height: number;
   byteSize: number;
   lastUsedAt: number;
+}
+
+interface WarmZoomTileEntry {
+  key: string;
+  tabId: string;
+  revision: number;
+  pageNumber: number;
+  blob: Blob;
+  width: number;
+  height: number;
+  byteSize: number;
+  lastUsedAt: number;
+}
+
+export interface ExternalRamStats {
+  textHubBytes: number;
+  snapBytes: number;
+  snapCachedPages: number;
+  snapSpilledPages: number;
 }
 
 export interface BackgroundPrerenderConfig {
@@ -71,6 +116,16 @@ function makePageKey(tabId: string, revision: number, pageNumber: number): strin
 function makeOpfsFileName(tabId: string, revision: number, pageNumber: number): string {
   const safeTab = tabId.replace(/[^a-zA-Z0-9_-]/g, '_');
   return `${safeTab}__r${revision}__p${pageNumber}.webp`;
+}
+
+function makeWarmTileOpfsFileName(key: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const safe = key.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 72);
+  return `tile__${safe}_${(hash >>> 0).toString(16)}.webp`;
 }
 
 function buildOutwardOrder(numPages: number, currentPage: number): number[] {
@@ -166,14 +221,41 @@ class PageRenderCacheManager {
   >();
   private tabRevisionById = new Map<string, number>();
 
-  // 3-Tier Page Cache
+  // 3-Tier Page Cache + Warm Zoom Tile Cache (CPU WebP + OPFS spill)
   private l1Map = new Map<string, L1BitmapEntry>();
   private l2Map = new Map<string, L2PreviewEntry>();
   private l3Keys = new Map<string, { tabId: string; revision: number; pageNumber: number; fileName: string }>();
+  private warmTileMap = new Map<string, WarmZoomTileEntry>();
+  private warmTileL3Keys = new Map<
+    string,
+    { tabId: string; revision: number; pageNumber: number; fileName: string }
+  >();
   private pureScanByKey = new Map<string, boolean>();
   private l1BytesTotal = 0;
   private l2BytesTotal = 0;
+  private warmTileBytesTotal = 0;
   private budgetBytes = DEFAULT_BUDGET_MB * 1024 * 1024;
+
+  // Tauri-ready VRAM & L2 Resolution limits + Adaptive GPU pool
+  private runtimeMemoryMode: 'browser-cap' | 'tauri-auto' = 'browser-cap';
+  private baseGpuPoolCapBytes = computeInitialGpuPoolCapBytes();
+  private gpuPoolCapBytes = this.baseGpuPoolCapBytes;
+  private gpuCrashCutCount = 0;
+  private l2MaxDimensionPx = DEFAULT_L2_MAX_DIMENSION_PX;
+  private externalGpuBytesByBucket = new Map<string, number>();
+
+  // Total-Tab RAM accounting & external hooks (pageDataHub + snapTargetQueue)
+  private tabDocumentBytesById = new Map<string, number>();
+  private activeTabIdForBudget: string | null = null;
+  private externalRamStatsProvider: (() => ExternalRamStats) | null = null;
+  private externalOverBudgetEvictor: ((activeTabId: string | null) => void) | null = null;
+
+  // Serialized warm zoom tile WebP encoder
+  private warmTileEncodeQueue: Promise<void> = Promise.resolve();
+  private pendingWarmTileEncodes = 0;
+  private warmTileOffscreenCanvas: OffscreenCanvas | null = null;
+  private warmTileFallbackCanvas: HTMLCanvasElement | null = null;
+
   private invalidationEpoch = 0;
 
   // OPFS lazy handle
@@ -184,14 +266,19 @@ class PageRenderCacheManager {
   private prerenderConfig: BackgroundPrerenderConfig | null = null;
   private protectedKeys = new Set<string>();
   private userActivityUntil = 0;
+  private activeForegroundRenders = 0;
+  private foregroundSlotBusy = false;
+  private foregroundWaitQueue: Array<{
+    isPrimary: boolean;
+    signal?: { cancelled: boolean };
+    resolve: (release: () => void) => void;
+  }> = [];
   private prerenderRunning = false;
   private prerenderStage: 'idle' | 'l2-previews' | 'l1-preload' = 'idle';
   private activeRenderTask: pdfjsLib.RenderTask | null = null;
   private activeRenderTabId: string | null = null;
   private activeRenderPage: number | null = null;
   private wakeTimer: number | null = null;
-  private reusableCanvas: HTMLCanvasElement | null = null;
-  private reusableOffscreenCanvas: OffscreenCanvas | null = null;
 
   // Telemetry & Subscriptions
   private listeners = new Set<ProgressListener>();
@@ -305,10 +392,42 @@ class PageRenderCacheManager {
         // ignore
       }
     }
+    this.clearWarmTilesForTab(tabId);
+  }
+
+  private getDocumentsAndEngineBytes(): number {
+    let tabBinaryBytes = 0;
+    for (const bytes of this.tabDocumentBytesById.values()) {
+      tabBinaryBytes += bytes;
+    }
+    return (
+      tabBinaryBytes +
+      this.tabDocs.size * WORKER_DOC_OVERHEAD_BYTES +
+      BASE_APP_OVERHEAD_BYTES
+    );
+  }
+
+  private getDynamicMaxLiveTabDocs(): number {
+    const fixedBaseline = this.getDocumentsAndEngineBytes();
+    const remainingCacheBudget = Math.max(
+      MIN_REMAINING_CACHE_BUDGET_BYTES,
+      this.budgetBytes - fixedBaseline
+    );
+    if (this.budgetBytes <= 512 * 1024 * 1024 || remainingCacheBudget < 200 * 1024 * 1024) {
+      return 2;
+    }
+    if (this.budgetBytes <= 1024 * 1024 * 1024 || remainingCacheBudget < 450 * 1024 * 1024) {
+      return 4;
+    }
+    if (this.budgetBytes < 2048 * 1024 * 1024) {
+      return 6;
+    }
+    return 8;
   }
 
   private evictExcessTabDocs(protectedTabId: string): void {
-    while (this.tabDocs.size > MAX_LIVE_TAB_DOCS) {
+    const maxLiveTabs = this.getDynamicMaxLiveTabDocs();
+    while (this.tabDocs.size > maxLiveTabs) {
       let oldestTabId: string | null = null;
       let oldestTime = Infinity;
       for (const [id, entry] of this.tabDocs.entries()) {
@@ -324,12 +443,73 @@ class PageRenderCacheManager {
   }
 
   // ---------------------------------------------------------------------------
-  // Budget & Eviction (L1 -> L2 -> L3 OPFS)
+  // Total-Tab RAM Target, Tauri-Ready VRAM/L2 Hook & Eviction
   // ---------------------------------------------------------------------------
 
+  public registerExternalRamHooks(hooks: {
+    getStats: () => ExternalRamStats;
+    evictInactive: (activeTabId: string | null) => void;
+  }): void {
+    this.externalRamStatsProvider = hooks.getStats;
+    this.externalOverBudgetEvictor = hooks.evictInactive;
+  }
+
+  public reportTabDocumentBytes(
+    tabBytesMap: Record<string, number>,
+    activeTabId: string | null
+  ): void {
+    this.tabDocumentBytesById.clear();
+    for (const [id, bytes] of Object.entries(tabBytesMap)) {
+      if (Number.isFinite(bytes) && bytes > 0) {
+        this.tabDocumentBytesById.set(id, Math.round(bytes));
+      }
+    }
+    this.activeTabIdForBudget = activeTabId;
+    this.evictExcessTabDocs(activeTabId || '');
+    this.enforceBudget();
+    if (this.prerenderConfig) {
+      this.emitProgress(this.prerenderConfig.tabId, false);
+    }
+  }
+
+  public configureRuntimeMemoryLimits(override: RuntimeMemoryLimitsOverride | null): void {
+    if (!override || override.mode === 'browser-cap' || !override.vramCapBytes) {
+      this.runtimeMemoryMode = 'browser-cap';
+      this.baseGpuPoolCapBytes = computeInitialGpuPoolCapBytes();
+      this.l2MaxDimensionPx = override?.l2MaxDimensionPx
+        ? Math.max(1024, Math.min(4096, Math.round(override.l2MaxDimensionPx)))
+        : DEFAULT_L2_MAX_DIMENSION_PX;
+    } else {
+      const suppliedVram = Math.max(GPU_POOL_MIN_BYTES, Math.round(override.vramCapBytes));
+      this.runtimeMemoryMode = override.mode ?? 'tauri-auto';
+      // Reserve 10% VRAM safety margin when real OS VRAM is supplied by Tauri
+      this.baseGpuPoolCapBytes = Math.max(GPU_POOL_MIN_BYTES, Math.round(suppliedVram * 0.9));
+      this.l2MaxDimensionPx = override.l2MaxDimensionPx
+        ? Math.max(1024, Math.min(4096, Math.round(override.l2MaxDimensionPx)))
+        : suppliedVram >= 1024 * 1024 * 1024
+        ? 3200
+        : suppliedVram >= 512 * 1024 * 1024
+        ? 2400
+        : DEFAULT_L2_MAX_DIMENSION_PX;
+    }
+
+    this.gpuPoolCapBytes = Math.max(
+      GPU_POOL_MIN_BYTES,
+      Math.round(this.baseGpuPoolCapBytes * Math.pow(0.75, this.gpuCrashCutCount))
+    );
+    this.enforceBudget();
+    if (this.prerenderConfig) {
+      this.emitProgress(this.prerenderConfig.tabId, true);
+    }
+  }
+
   public setBudgetMb(mb: number): void {
-    const clamped = Math.max(ALLOWED_BUDGET_MB_MIN, Math.min(ALLOWED_BUDGET_MB_MAX, Math.round(mb || DEFAULT_BUDGET_MB)));
+    const clamped = Math.max(
+      ALLOWED_BUDGET_MB_MIN,
+      Math.min(ALLOWED_BUDGET_MB_MAX, Math.round(mb || DEFAULT_BUDGET_MB))
+    );
     this.budgetBytes = clamped * 1024 * 1024;
+    this.evictExcessTabDocs(this.activeTabIdForBudget || '');
     this.enforceBudget();
     if (this.prerenderConfig) {
       this.emitProgress(this.prerenderConfig.tabId, true);
@@ -338,7 +518,19 @@ class PageRenderCacheManager {
   }
 
   public getRamUsedBytes(): number {
-    return this.l1BytesTotal + this.l2BytesTotal;
+    const ext = this.externalRamStatsProvider?.() ?? {
+      textHubBytes: 0,
+      snapBytes: 0,
+      snapCachedPages: 0,
+      snapSpilledPages: 0,
+    };
+    return (
+      this.getDocumentsAndEngineBytes() +
+      this.l2BytesTotal +
+      this.warmTileBytesTotal +
+      ext.textHubBytes +
+      ext.snapBytes
+    );
   }
 
   public setPagePureScan(tabId: string, revision: number, pageNumber: number, isPureScan: boolean): void {
@@ -359,8 +551,81 @@ class PageRenderCacheManager {
     }
   }
 
+  private getEffectiveGpuPoolCapBytes(): number {
+    if (this.runtimeMemoryMode === 'tauri-auto') {
+      return this.gpuPoolCapBytes;
+    }
+    return Math.min(this.gpuPoolCapBytes, Math.round(this.budgetBytes * 0.5));
+  }
+
+  private getUsableGpuBytes(): number {
+    return Math.max(
+      GPU_USABLE_FLOOR_BYTES,
+      this.getEffectiveGpuPoolCapBytes() - GPU_COMPOSITOR_RESERVE_BYTES
+    );
+  }
+
+  private getExternalGpuBytesTotal(excludeBucketId?: string): number {
+    let total = 0;
+    for (const [bucketId, bytes] of this.externalGpuBytesByBucket.entries()) {
+      if (excludeBucketId && bucketId === excludeBucketId) continue;
+      total += bytes;
+    }
+    return total;
+  }
+
+  public reportExternalGpuBytes(bucketId: string, bytes: number): void {
+    const safeBytes = Math.max(0, Math.round(Number.isFinite(bytes) ? bytes : 0));
+    const prev = this.externalGpuBytesByBucket.get(bucketId) ?? 0;
+    if (safeBytes === 0) {
+      if (prev === 0) return;
+      this.externalGpuBytesByBucket.delete(bucketId);
+    } else {
+      if (prev === safeBytes) return;
+      this.externalGpuBytesByBucket.set(bucketId, safeBytes);
+    }
+    this.enforceBudget();
+  }
+
+  public getAvailableZoomTileBudgetBytes(): number {
+    const usableGpuBytes = this.getUsableGpuBytes();
+    const liveDisplayAndScratchBytes = this.getExternalGpuBytesTotal('zoom-tiles');
+    return Math.max(
+      GPU_ZOOM_TILE_FLOOR_BYTES,
+      usableGpuBytes - liveDisplayAndScratchBytes - GPU_ZOOM_TILE_HEADROOM_BYTES
+    );
+  }
+
+  public notifyGpuContextLost(): void {
+    this.gpuCrashCutCount += 1;
+    const nextCap = Math.max(GPU_POOL_MIN_BYTES, Math.round(this.gpuPoolCapBytes * 0.75));
+    if (nextCap !== this.gpuPoolCapBytes) {
+      this.gpuPoolCapBytes = nextCap;
+    }
+    this.enforceBudget();
+    if (this.prerenderConfig) {
+      this.emitProgress(this.prerenderConfig.tabId, true);
+    }
+  }
+
+  public resetGpuCrashCap(): void {
+    this.gpuCrashCutCount = 0;
+    this.gpuPoolCapBytes = this.baseGpuPoolCapBytes;
+    this.enforceBudget();
+    if (this.prerenderConfig) {
+      this.emitProgress(this.prerenderConfig.tabId, true);
+      this.schedulePrerenderLoop(50);
+    }
+  }
+
+  public hasQueuedForegroundRender(): boolean {
+    return this.foregroundWaitQueue.length > 0;
+  }
+
   private getEffectiveL1CapBytes(): number {
-    return Math.min(MAX_L1_GPU_BYTES, Math.round(this.budgetBytes * 0.5));
+    const usableGpuBytes = this.getUsableGpuBytes();
+    const totalExternalGpuBytes = this.getExternalGpuBytesTotal();
+    return Math.max(GPU_L1_CAP_FLOOR_BYTES, usableGpuBytes - totalExternalGpuBytes);
   }
 
   private getEffectiveProtectedKeys(extraProtectedKeys?: Set<string>): Set<string> {
@@ -376,7 +641,7 @@ class PageRenderCacheManager {
     const protectedSet = this.getEffectiveProtectedKeys(extraProtectedKeys);
     const effectiveL1CapBytes = this.getEffectiveL1CapBytes();
 
-    // 1. Cap GPU-backed L1 ImageBitmaps to effectiveL1CapBytes (max 192 MB or 50% of budget)
+    // 1. Enforce GPU pool ceiling independently (Display + Scratch + Active Zoom Tiles + L1 <= usableGpuBytes)
     while (this.l1BytesTotal > effectiveL1CapBytes) {
       let oldestL1Key: string | null = null;
       let oldestL1Time = Infinity;
@@ -400,8 +665,46 @@ class PageRenderCacheManager {
       }
     }
 
-    // 2. Enforce total (L1 + L2) <= budgetBytes by spilling oldest unprotected L2 WebP blobs to L3 OPFS
-    while (this.l1BytesTotal + this.l2BytesTotal > this.budgetBytes) {
+    // 2. Enforce Total Tab RAM Target across all CPU caches:
+    //    warm zoom tiles -> OPFS, then L2 previews -> OPFS, then inactive text hub / snap targets, then inactive worker docs
+    let extStats = this.externalRamStatsProvider?.() ?? {
+      textHubBytes: 0,
+      snapBytes: 0,
+      snapCachedPages: 0,
+      snapSpilledPages: 0,
+    };
+    let ranExternalEvictor = false;
+
+    const getCurrentEstimatedRam = () =>
+      this.getDocumentsAndEngineBytes() +
+      this.l2BytesTotal +
+      this.warmTileBytesTotal +
+      extStats.textHubBytes +
+      extStats.snapBytes;
+
+    while (getCurrentEstimatedRam() > this.budgetBytes) {
+      // 2a. Spill oldest unprotected warm zoom tile WebP blob to OPFS first
+      let oldestWarmKey: string | null = null;
+      let oldestWarmTime = Infinity;
+      for (const [k, entry] of this.warmTileMap.entries()) {
+        const pageKey = makePageKey(entry.tabId, entry.revision, entry.pageNumber);
+        if (protectedSet.has(pageKey) && this.warmTileMap.size <= 8) continue;
+        if (entry.lastUsedAt < oldestWarmTime) {
+          oldestWarmTime = entry.lastUsedAt;
+          oldestWarmKey = k;
+        }
+      }
+      if (oldestWarmKey) {
+        const entry = this.warmTileMap.get(oldestWarmKey);
+        if (entry) {
+          this.warmTileMap.delete(oldestWarmKey);
+          this.warmTileBytesTotal = Math.max(0, this.warmTileBytesTotal - entry.byteSize);
+          void this.spillWarmTileToOpfs(entry);
+          continue;
+        }
+      }
+
+      // 2b. Spill oldest unprotected L2 WebP preview to OPFS
       let oldestL2Key: string | null = null;
       let oldestL2Time = Infinity;
       for (const [k, entry] of this.l2Map.entries()) {
@@ -411,7 +714,6 @@ class PageRenderCacheManager {
           oldestL2Key = k;
         }
       }
-
       if (oldestL2Key) {
         const entry = this.l2Map.get(oldestL2Key);
         if (entry) {
@@ -422,32 +724,36 @@ class PageRenderCacheManager {
         }
       }
 
-      // Fallback if only protected L2 entries remain: evict oldest unprotected L1 bitmap if any
-      let oldestL1Key: string | null = null;
-      let oldestL1Time = Infinity;
-      for (const [k, entry] of this.l1Map.entries()) {
-        if (protectedSet.has(k)) continue;
-        if (entry.lastUsedAt < oldestL1Time) {
-          oldestL1Time = entry.lastUsedAt;
-          oldestL1Key = k;
+      // 2c. Evict inactive-tab text hub & spill excess snap targets via registered callbacks
+      if (!ranExternalEvictor && this.externalOverBudgetEvictor) {
+        ranExternalEvictor = true;
+        try {
+          this.externalOverBudgetEvictor(this.activeTabIdForBudget);
+        } catch {
+          // ignore
         }
+        extStats = this.externalRamStatsProvider?.() ?? extStats;
+        continue;
       }
 
-      if (oldestL1Key) {
-        const entry = this.l1Map.get(oldestL1Key);
-        if (entry) {
-          this.l1Map.delete(oldestL1Key);
-          this.l1BytesTotal = Math.max(0, this.l1BytesTotal - entry.byteSize);
-          try {
-            entry.bitmap.close();
-          } catch {
-            // ignore
+      // 2d. Evict oldest inactive PDF.js worker doc if > 1 live doc remains
+      if (this.tabDocs.size > 1) {
+        let oldestInactiveTab: string | null = null;
+        let oldestTime = Infinity;
+        for (const [id, entry] of this.tabDocs.entries()) {
+          if (id === this.activeTabIdForBudget) continue;
+          if (entry.lastUsedAt < oldestTime) {
+            oldestTime = entry.lastUsedAt;
+            oldestInactiveTab = id;
           }
+        }
+        if (oldestInactiveTab) {
+          this.destroyTabPdfDoc(oldestInactiveTab);
           continue;
         }
       }
 
-      // Only protected entries remain in RAM
+      // Only protected active-tab baseline remains
       break;
     }
   }
@@ -568,9 +874,10 @@ class PageRenderCacheManager {
     tabId: string,
     revision: number,
     pageNumber: number,
-    canvas: HTMLCanvasElement,
+    canvas: HTMLCanvasElement | OffscreenCanvas,
     renderScale: number,
-    protectedKeys?: Set<string>
+    protectedKeys?: Set<string>,
+    meta?: { cappedAtMaxDim?: boolean; targetActiveScale?: number }
   ): Promise<void> {
     if (canvas.width <= 0 || canvas.height <= 0 || typeof createImageBitmap !== 'function') {
       return;
@@ -604,6 +911,8 @@ class PageRenderCacheManager {
     }
 
     const byteSize = bitmap.width * bitmap.height * 4;
+    const inferredCapped =
+      meta?.cappedAtMaxDim ?? Math.max(bitmap.width, bitmap.height) >= MAX_CANVAS_DIM_PX - 2;
     this.l1Map.set(key, {
       key,
       tabId,
@@ -613,6 +922,8 @@ class PageRenderCacheManager {
       width: bitmap.width,
       height: bitmap.height,
       scale: renderScale,
+      cappedAtMaxDim: inferredCapped,
+      targetActiveScale: meta?.targetActiveScale,
       byteSize,
       lastUsedAt: Date.now(),
     });
@@ -622,6 +933,16 @@ class PageRenderCacheManager {
     localProtected.add(key);
     this.enforceBudget(localProtected);
     this.emitProgress(tabId, false);
+  }
+
+  public getL2PreviewDimensions(
+    tabId: string,
+    revision: number,
+    pageNumber: number
+  ): { width: number; height: number } | null {
+    const entry = this.l2Map.get(makePageKey(tabId, revision, pageNumber));
+    if (!entry || entry.width <= 0 || entry.height <= 0) return null;
+    return { width: entry.width, height: entry.height };
   }
 
   public getCachedPreviewBlobSync(
@@ -690,6 +1011,283 @@ class PageRenderCacheManager {
   }
 
   // ---------------------------------------------------------------------------
+  // Warm CPU WebP + OPFS Zoom Tile Cache (~3-5ms Pan-Back Recovery)
+  // ---------------------------------------------------------------------------
+
+  private async spillWarmTileToOpfs(entry: WarmZoomTileEntry): Promise<void> {
+    const epochAtStart = this.invalidationEpoch;
+    const dir = await this.getOpfsDir();
+    if (!dir || this.invalidationEpoch !== epochAtStart) return;
+    const fileName = makeWarmTileOpfsFileName(entry.key);
+    try {
+      const fileHandle = await dir.getFileHandle(fileName, { create: true });
+      const writable = await fileHandle.createWritable();
+      await writable.write(entry.blob);
+      await writable.close();
+      if (this.invalidationEpoch === epochAtStart) {
+        this.warmTileL3Keys.set(entry.key, {
+          tabId: entry.tabId,
+          revision: entry.revision,
+          pageNumber: entry.pageNumber,
+          fileName,
+        });
+      } else {
+        try {
+          await dir.removeEntry(fileName);
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // OPFS unavailable or quota exceeded — degrade silently
+    }
+  }
+
+  private async readWarmTileBlobFromOpfs(key: string): Promise<Blob | null> {
+    const meta = this.warmTileL3Keys.get(key);
+    if (!meta) return null;
+    const dir = await this.getOpfsDir();
+    if (!dir) {
+      this.warmTileL3Keys.delete(key);
+      return null;
+    }
+    try {
+      const fileHandle = await dir.getFileHandle(meta.fileName);
+      const file = await fileHandle.getFile();
+      if (!file || file.size === 0) {
+        this.warmTileL3Keys.delete(key);
+        return null;
+      }
+      return file;
+    } catch {
+      this.warmTileL3Keys.delete(key);
+      return null;
+    }
+  }
+
+  private async encodeBitmapToWarmWebp(bitmap: ImageBitmap): Promise<Blob | null> {
+    const w = bitmap.width;
+    const h = bitmap.height;
+    if (w <= 0 || h <= 0) return null;
+
+    if (typeof OffscreenCanvas !== 'undefined') {
+      try {
+        if (!this.warmTileOffscreenCanvas) {
+          this.warmTileOffscreenCanvas = new OffscreenCanvas(w, h);
+        } else {
+          this.warmTileOffscreenCanvas.width = w;
+          this.warmTileOffscreenCanvas.height = h;
+        }
+        const ctx = this.warmTileOffscreenCanvas.getContext('2d', { alpha: false });
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0);
+          try {
+            const webp = await this.warmTileOffscreenCanvas.convertToBlob({
+              type: 'image/webp',
+              quality: WARM_TILE_WEBP_QUALITY,
+            });
+            if (webp && webp.size > 0) return webp;
+          } catch {
+            // fall back to PNG below
+          }
+          const png = await this.warmTileOffscreenCanvas.convertToBlob({ type: 'image/png' });
+          if (png && png.size > 0) return png;
+        }
+      } catch {
+        // fall through to HTMLCanvasElement
+      }
+    }
+
+    if (typeof document === 'undefined') return null;
+    try {
+      if (!this.warmTileFallbackCanvas) {
+        this.warmTileFallbackCanvas = document.createElement('canvas');
+      }
+      this.warmTileFallbackCanvas.width = w;
+      this.warmTileFallbackCanvas.height = h;
+      const ctx = this.warmTileFallbackCanvas.getContext('2d', { alpha: false });
+      if (!ctx) return null;
+      ctx.drawImage(bitmap, 0, 0);
+      return await new Promise<Blob | null>((resolve) => {
+        try {
+          this.warmTileFallbackCanvas!.toBlob(
+            (b) => resolve(b && b.size > 0 ? b : null),
+            'image/webp',
+            WARM_TILE_WEBP_QUALITY
+          );
+        } catch {
+          resolve(null);
+        }
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Encodes an evicted GPU zoom tile ImageBitmap into a compact WebP Blob stored in
+   * CPU RAM (spilling to OPFS if Total RAM exceeds target), then ALWAYS closes the bitmap.
+   */
+  public putWarmZoomTileFromBitmap(
+    key: string,
+    tabId: string,
+    revision: number,
+    pageNumber: number,
+    bitmap: ImageBitmap
+  ): Promise<void> {
+    if (
+      !bitmap ||
+      bitmap.width <= 0 ||
+      bitmap.height <= 0 ||
+      this.pendingWarmTileEncodes >= MAX_PENDING_WARM_TILE_ENCODES
+    ) {
+      try {
+        bitmap?.close();
+      } catch {
+        // ignore
+      }
+      return Promise.resolve();
+    }
+
+    const epochAtStart = this.invalidationEpoch;
+    const width = bitmap.width;
+    const height = bitmap.height;
+    this.pendingWarmTileEncodes += 1;
+
+    const job = this.warmTileEncodeQueue.then(async () => {
+      try {
+        if (this.invalidationEpoch !== epochAtStart) return;
+        const blob = await this.encodeBitmapToWarmWebp(bitmap);
+        if (!blob || blob.size === 0 || this.invalidationEpoch !== epochAtStart) return;
+
+        const prev = this.warmTileMap.get(key);
+        if (prev) {
+          this.warmTileBytesTotal = Math.max(0, this.warmTileBytesTotal - prev.byteSize);
+        }
+        const byteSize = Math.max(1, blob.size);
+        this.warmTileMap.set(key, {
+          key,
+          tabId,
+          revision,
+          pageNumber,
+          blob,
+          width,
+          height,
+          byteSize,
+          lastUsedAt: Date.now(),
+        });
+        this.warmTileBytesTotal += byteSize;
+        this.enforceBudget();
+      } catch {
+        // Ignore transient encode errors
+      } finally {
+        this.pendingWarmTileEncodes = Math.max(0, this.pendingWarmTileEncodes - 1);
+        try {
+          bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    this.warmTileEncodeQueue = job.catch(() => {});
+    return job;
+  }
+
+  public async getWarmZoomTileBitmap(key: string): Promise<ImageBitmap | null> {
+    if (typeof createImageBitmap !== 'function') return null;
+
+    const warm = this.warmTileMap.get(key);
+    if (warm) {
+      warm.lastUsedAt = Date.now();
+      try {
+        return await createImageBitmap(warm.blob);
+      } catch {
+        return null;
+      }
+    }
+
+    const spilledMeta = this.warmTileL3Keys.get(key);
+    if (!spilledMeta) return null;
+
+    const epochAtStart = this.invalidationEpoch;
+    const blob = await this.readWarmTileBlobFromOpfs(key);
+    if (!blob || this.invalidationEpoch !== epochAtStart) return null;
+
+    try {
+      const bitmap = await createImageBitmap(blob);
+      if (this.invalidationEpoch !== epochAtStart) {
+        try {
+          bitmap.close();
+        } catch {
+          // ignore
+        }
+        return null;
+      }
+      // Re-promote recovered tile into warm CPU map
+      const prev = this.warmTileMap.get(key);
+      if (prev) {
+        this.warmTileBytesTotal = Math.max(0, this.warmTileBytesTotal - prev.byteSize);
+      }
+      const byteSize = Math.max(1, blob.size);
+      this.warmTileMap.set(key, {
+        key,
+        tabId: spilledMeta.tabId,
+        revision: spilledMeta.revision,
+        pageNumber: spilledMeta.pageNumber,
+        blob,
+        width: bitmap.width,
+        height: bitmap.height,
+        byteSize,
+        lastUsedAt: Date.now(),
+      });
+      this.warmTileBytesTotal += byteSize;
+      this.enforceBudget();
+      return bitmap;
+    } catch {
+      return null;
+    }
+  }
+
+  private clearWarmTilesForTab(tabId: string): void {
+    for (const [k, entry] of this.warmTileMap.entries()) {
+      if (entry.tabId === tabId) {
+        this.warmTileMap.delete(k);
+        this.warmTileBytesTotal = Math.max(0, this.warmTileBytesTotal - entry.byteSize);
+      }
+    }
+    const opfsToDelete: string[] = [];
+    for (const [k, meta] of this.warmTileL3Keys.entries()) {
+      if (meta.tabId === tabId) {
+        this.warmTileL3Keys.delete(k);
+        opfsToDelete.push(meta.fileName);
+      }
+    }
+    if (opfsToDelete.length > 0) {
+      void this.deleteOpfsFiles(opfsToDelete);
+    }
+  }
+
+  private clearWarmTilesForPages(tabId: string, pageSet: Set<number>): void {
+    for (const [k, entry] of this.warmTileMap.entries()) {
+      if (entry.tabId === tabId && pageSet.has(entry.pageNumber)) {
+        this.warmTileMap.delete(k);
+        this.warmTileBytesTotal = Math.max(0, this.warmTileBytesTotal - entry.byteSize);
+      }
+    }
+    const opfsToDelete: string[] = [];
+    for (const [k, meta] of this.warmTileL3Keys.entries()) {
+      if (meta.tabId === tabId && pageSet.has(meta.pageNumber)) {
+        this.warmTileL3Keys.delete(k);
+        opfsToDelete.push(meta.fileName);
+      }
+    }
+    if (opfsToDelete.length > 0) {
+      void this.deleteOpfsFiles(opfsToDelete);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Invalidation
   // ---------------------------------------------------------------------------
 
@@ -732,6 +1330,8 @@ class PageRenderCacheManager {
       void this.deleteOpfsFiles(opfsToDelete);
     }
 
+    this.clearWarmTilesForTab(tabId);
+
     for (const k of this.pureScanByKey.keys()) {
       if (k.startsWith(`${tabId}::`)) {
         this.pureScanByKey.delete(k);
@@ -744,8 +1344,394 @@ class PageRenderCacheManager {
     }
   }
 
-  public invalidatePages(tabId: string, pageNumbers: number[]): void {
-    if (pageNumbers.length === 0) return;
+  private rekeyTabCache(
+    tabId: string,
+    mapPage: (oldPage: number) => number | null,
+    options?: { deferOpfsDelete?: boolean }
+  ): string[] {
+    this.invalidationEpoch += 1;
+    const oldRev = this.getTabRevision(tabId);
+    const nextRev = oldRev + 1;
+    this.tabRevisionById.set(tabId, nextRev);
+
+    if (this.activeRenderTabId === tabId) {
+      this.cancelActiveBackgroundRender();
+    }
+
+    const opfsToDelete: string[] = [];
+
+    // 1. Re-key L1 GPU ImageBitmaps (atomic two-phase staging in descending page order)
+    const l1Entries = Array.from(this.l1Map.entries())
+      .filter(([, entry]) => entry.tabId === tabId)
+      .sort((a, b) => b[1].pageNumber - a[1].pageNumber);
+    const l1Staged: Array<[string, L1BitmapEntry]> = [];
+    for (let i = 0; i < l1Entries.length; i++) {
+      const [k, entry] = l1Entries[i];
+      this.l1Map.delete(k);
+      const newPage = entry.revision === oldRev ? mapPage(entry.pageNumber) : null;
+      if (newPage === null) {
+        this.l1BytesTotal = Math.max(0, this.l1BytesTotal - entry.byteSize);
+        try {
+          entry.bitmap.close();
+        } catch {
+          // ignore
+        }
+      } else {
+        const newKey = makePageKey(tabId, nextRev, newPage);
+        l1Staged.push([
+          newKey,
+          {
+            ...entry,
+            key: newKey,
+            revision: nextRev,
+            pageNumber: newPage,
+          },
+        ]);
+      }
+    }
+    for (let i = 0; i < l1Staged.length; i++) {
+      this.l1Map.set(l1Staged[i][0], l1Staged[i][1]);
+    }
+
+    // 2. Re-key L2 CPU preview blobs (atomic two-phase staging in descending page order)
+    const l2Entries = Array.from(this.l2Map.entries())
+      .filter(([, entry]) => entry.tabId === tabId)
+      .sort((a, b) => b[1].pageNumber - a[1].pageNumber);
+    const l2Staged: Array<[string, L2PreviewEntry]> = [];
+    for (let i = 0; i < l2Entries.length; i++) {
+      const [k, entry] = l2Entries[i];
+      this.l2Map.delete(k);
+      const newPage = entry.revision === oldRev ? mapPage(entry.pageNumber) : null;
+      if (newPage === null) {
+        this.l2BytesTotal = Math.max(0, this.l2BytesTotal - entry.byteSize);
+      } else {
+        const newKey = makePageKey(tabId, nextRev, newPage);
+        l2Staged.push([
+          newKey,
+          {
+            ...entry,
+            key: newKey,
+            revision: nextRev,
+            pageNumber: newPage,
+          },
+        ]);
+      }
+    }
+    for (let i = 0; i < l2Staged.length; i++) {
+      this.l2Map.set(l2Staged[i][0], l2Staged[i][1]);
+    }
+
+    // 3. Re-key L3 OPFS spill pointers (reuse existing disk fileName with zero disk rewrites)
+    const l3Entries = Array.from(this.l3Keys.entries())
+      .filter(([, meta]) => meta.tabId === tabId)
+      .sort((a, b) => b[1].pageNumber - a[1].pageNumber);
+    const l3Staged: Array<
+      [string, { tabId: string; revision: number; pageNumber: number; fileName: string }]
+    > = [];
+    for (let i = 0; i < l3Entries.length; i++) {
+      const [k, meta] = l3Entries[i];
+      this.l3Keys.delete(k);
+      const newPage = meta.revision === oldRev ? mapPage(meta.pageNumber) : null;
+      if (newPage === null) {
+        opfsToDelete.push(meta.fileName);
+      } else {
+        const newKey = makePageKey(tabId, nextRev, newPage);
+        l3Staged.push([
+          newKey,
+          {
+            ...meta,
+            revision: nextRev,
+            pageNumber: newPage,
+          },
+        ]);
+      }
+    }
+    for (let i = 0; i < l3Staged.length; i++) {
+      this.l3Keys.set(l3Staged[i][0], l3Staged[i][1]);
+    }
+
+    // 4. Re-key warm zoom tiles (RAM + OPFS spilled) via two-phase staging
+    const warmEntries = Array.from(this.warmTileMap.entries())
+      .filter(([, entry]) => entry.tabId === tabId)
+      .sort((a, b) => b[1].pageNumber - a[1].pageNumber);
+    const warmStaged: Array<[string, WarmZoomTileEntry]> = [];
+    for (let i = 0; i < warmEntries.length; i++) {
+      const [k, entry] = warmEntries[i];
+      this.warmTileMap.delete(k);
+      const newPage = entry.revision === oldRev ? mapPage(entry.pageNumber) : null;
+      if (newPage === null) {
+        this.warmTileBytesTotal = Math.max(0, this.warmTileBytesTotal - entry.byteSize);
+      } else {
+        const oldPrefix = `${tabId}::${entry.revision}::${entry.pageNumber}::`;
+        const newPrefix = `${tabId}::${nextRev}::${newPage}::`;
+        const newKey = k.startsWith(oldPrefix)
+          ? `${newPrefix}${k.slice(oldPrefix.length)}`
+          : `${newPrefix}${k}`;
+        warmStaged.push([
+          newKey,
+          {
+            ...entry,
+            key: newKey,
+            revision: nextRev,
+            pageNumber: newPage,
+          },
+        ]);
+      }
+    }
+    for (let i = 0; i < warmStaged.length; i++) {
+      this.warmTileMap.set(warmStaged[i][0], warmStaged[i][1]);
+    }
+
+    const warmL3Entries = Array.from(this.warmTileL3Keys.entries())
+      .filter(([, meta]) => meta.tabId === tabId)
+      .sort((a, b) => b[1].pageNumber - a[1].pageNumber);
+    const warmL3Staged: Array<
+      [string, { tabId: string; revision: number; pageNumber: number; fileName: string }]
+    > = [];
+    for (let i = 0; i < warmL3Entries.length; i++) {
+      const [k, meta] = warmL3Entries[i];
+      this.warmTileL3Keys.delete(k);
+      const newPage = meta.revision === oldRev ? mapPage(meta.pageNumber) : null;
+      if (newPage === null) {
+        opfsToDelete.push(meta.fileName);
+      } else {
+        const oldPrefix = `${tabId}::${meta.revision}::${meta.pageNumber}::`;
+        const newPrefix = `${tabId}::${nextRev}::${newPage}::`;
+        const newKey = k.startsWith(oldPrefix)
+          ? `${newPrefix}${k.slice(oldPrefix.length)}`
+          : `${newPrefix}${k}`;
+        warmL3Staged.push([
+          newKey,
+          {
+            ...meta,
+            revision: nextRev,
+            pageNumber: newPage,
+          },
+        ]);
+      }
+    }
+    for (let i = 0; i < warmL3Staged.length; i++) {
+      this.warmTileL3Keys.set(warmL3Staged[i][0], warmL3Staged[i][1]);
+    }
+
+    // 5. Re-key pure-scan classifications
+    const tabPrefix = `${tabId}::`;
+    const pureScanEntries = Array.from(this.pureScanByKey.entries()).filter(([k]) =>
+      k.startsWith(tabPrefix)
+    );
+    const pureScanStaged: Array<[string, boolean]> = [];
+    for (let i = 0; i < pureScanEntries.length; i++) {
+      const [k, isPureScan] = pureScanEntries[i];
+      this.pureScanByKey.delete(k);
+      const rest = k.slice(tabPrefix.length);
+      const sepIdx = rest.indexOf('::');
+      if (sepIdx < 0) continue;
+      const parsedRev = Number(rest.slice(0, sepIdx));
+      const oldPage = Number(rest.slice(sepIdx + 2));
+      if (parsedRev !== oldRev || !Number.isFinite(oldPage)) continue;
+      const newPage = mapPage(oldPage);
+      if (newPage !== null) {
+        pureScanStaged.push([makePageKey(tabId, nextRev, newPage), isPureScan]);
+      }
+    }
+    for (let i = 0; i < pureScanStaged.length; i++) {
+      this.pureScanByKey.set(pureScanStaged[i][0], pureScanStaged[i][1]);
+    }
+
+    if (!options?.deferOpfsDelete && opfsToDelete.length > 0) {
+      void this.deleteOpfsFiles(opfsToDelete);
+    }
+
+    if (this.prerenderConfig?.tabId === tabId) {
+      this.prerenderStage = 'idle';
+    }
+    this.emitProgress(tabId, true);
+    return opfsToDelete;
+  }
+
+  public shiftTabCacheOnDelete(tabId: string, deletedPages: number[]): void {
+    const sorted = Array.from(
+      new Set(deletedPages.filter((p) => Number.isInteger(p) && p >= 1))
+    ).sort((a, b) => a - b);
+    if (sorted.length === 0) return;
+
+    const deletedSet = new Set(sorted);
+    const mapPage = (oldPage: number): number | null => {
+      if (deletedSet.has(oldPage)) return null;
+      let removedBefore = 0;
+      for (let i = 0; i < sorted.length; i++) {
+        if (sorted[i] < oldPage) {
+          removedBefore += 1;
+        } else {
+          break;
+        }
+      }
+      const next = oldPage - removedBefore;
+      return next >= 1 ? next : null;
+    };
+
+    this.rekeyTabCache(tabId, mapPage);
+  }
+
+  public shiftTabCacheOnInsert(tabId: string, shiftFromPage: number, insertedCount: number): void {
+    if (!Number.isFinite(insertedCount) || insertedCount <= 0) return;
+    const count = Math.round(insertedCount);
+    const mapPage = (oldPage: number): number =>
+      oldPage >= shiftFromPage ? oldPage + count : oldPage;
+    this.rekeyTabCache(tabId, mapPage);
+  }
+
+  /**
+   * Reversible, zero-rebuild cache transform across L1 (GPU bitmaps), L2 (CPU WebP previews),
+   * L3 (OPFS spill pointers), and warm zoom tiles for structural undo/redo operations.
+   */
+  public async applyStructuralCacheTransform(
+    docCacheKey: string,
+    op: StructuralCacheOp,
+    direction: 'forward' | 'reverse'
+  ): Promise<void> {
+    if (!docCacheKey) return;
+
+    if (op.kind === 'delete') {
+      const sortedDeleted = Array.from(
+        new Set(op.deletedPages.filter((p) => Number.isInteger(p) && p >= 1))
+      ).sort((a, b) => a - b);
+      if (sortedDeleted.length === 0) return;
+
+      if (direction === 'forward') {
+        const deletedSet = new Set(sortedDeleted);
+        const opfsToDelete = this.rekeyTabCache(
+          docCacheKey,
+          (oldPage) => {
+            if (deletedSet.has(oldPage)) return null;
+            let removedBefore = 0;
+            for (let i = 0; i < sortedDeleted.length; i++) {
+              if (sortedDeleted[i] < oldPage) {
+                removedBefore += 1;
+              } else {
+                break;
+              }
+            }
+            const next = oldPage - removedBefore;
+            return next >= 1 ? next : null;
+          },
+          { deferOpfsDelete: true }
+        );
+        if (opfsToDelete.length > 0) {
+          await this.deleteOpfsFiles(opfsToDelete);
+        }
+      } else {
+        // Reverse delete (undo delete): shift existing page numbers UP to re-open exact slots
+        // for sortedDeleted while keeping every other page's L1/L2/L3 cache intact.
+        const opfsToDelete = this.rekeyTabCache(
+          docCacheKey,
+          (curPage) => {
+            let restored = curPage;
+            for (let i = 0; i < sortedDeleted.length; i++) {
+              if (sortedDeleted[i] <= restored) {
+                restored += 1;
+              } else {
+                break;
+              }
+            }
+            return restored;
+          },
+          { deferOpfsDelete: true }
+        );
+        if (opfsToDelete.length > 0) {
+          await this.deleteOpfsFiles(opfsToDelete);
+        }
+      }
+      return;
+    }
+
+    if (op.kind === 'insert') {
+      if (!Number.isFinite(op.insertedCount) || op.insertedCount <= 0) return;
+      const insertAt = Math.max(1, Math.round(op.insertAtPage));
+      const count = Math.round(op.insertedCount);
+
+      if (direction === 'forward') {
+        const opfsToDelete = this.rekeyTabCache(
+          docCacheKey,
+          (oldPage) => (oldPage >= insertAt ? oldPage + count : oldPage),
+          { deferOpfsDelete: true }
+        );
+        if (opfsToDelete.length > 0) {
+          await this.deleteOpfsFiles(opfsToDelete);
+        }
+      } else {
+        // Reverse insert (undo insert): drop inserted range [insertAt .. insertAt + count - 1]
+        // and shift all pages above DOWN by count.
+        const endExclusive = insertAt + count;
+        const opfsToDelete = this.rekeyTabCache(
+          docCacheKey,
+          (curPage) => {
+            if (curPage >= insertAt && curPage < endExclusive) return null;
+            if (curPage >= endExclusive) return curPage - count;
+            return curPage;
+          },
+          { deferOpfsDelete: true }
+        );
+        if (opfsToDelete.length > 0) {
+          await this.deleteOpfsFiles(opfsToDelete);
+        }
+      }
+      return;
+    }
+
+    if (op.kind === 'reorder') {
+      const order = op.newOrderFromOld;
+      if (!Array.isArray(order) || order.length === 0) return;
+      const pageMap = new Map<number, number>();
+      if (direction === 'forward') {
+        for (let i = 0; i < order.length; i++) {
+          pageMap.set(order[i], i + 1);
+        }
+      } else {
+        for (let i = 0; i < order.length; i++) {
+          pageMap.set(i + 1, order[i]);
+        }
+      }
+      const opfsToDelete = this.rekeyTabCache(
+        docCacheKey,
+        (page) => pageMap.get(page) ?? null,
+        { deferOpfsDelete: true }
+      );
+      if (opfsToDelete.length > 0) {
+        await this.deleteOpfsFiles(opfsToDelete);
+      }
+      return;
+    }
+
+    if (op.kind === 'rotate' || op.kind === 'deskew') {
+      const opfsToDelete = this.invalidatePagesInternal(docCacheKey, op.pages, true);
+      if (opfsToDelete.length > 0) {
+        await this.deleteOpfsFiles(opfsToDelete);
+      }
+    }
+  }
+
+  public invalidatePageL1(tabId: string, revision: number, pageNumber: number): void {
+    const key = makePageKey(tabId, revision, pageNumber);
+    const existing = this.l1Map.get(key);
+    if (existing) {
+      this.l1Map.delete(key);
+      this.l1BytesTotal = Math.max(0, this.l1BytesTotal - existing.byteSize);
+      try {
+        existing.bitmap.close();
+      } catch {
+        // ignore
+      }
+      this.emitProgress(tabId, false);
+    }
+  }
+
+  private invalidatePagesInternal(
+    tabId: string,
+    pageNumbers: number[],
+    deferOpfsDelete = false
+  ): string[] {
+    if (pageNumbers.length === 0) return [];
     this.invalidationEpoch += 1;
     const pageSet = new Set(pageNumbers);
 
@@ -783,7 +1769,33 @@ class PageRenderCacheManager {
         opfsToDelete.push(meta.fileName);
       }
     }
-    if (opfsToDelete.length > 0) {
+
+    for (const [k, entry] of this.warmTileMap.entries()) {
+      if (entry.tabId === tabId && pageSet.has(entry.pageNumber)) {
+        this.warmTileMap.delete(k);
+        this.warmTileBytesTotal = Math.max(0, this.warmTileBytesTotal - entry.byteSize);
+      }
+    }
+    for (const [k, meta] of this.warmTileL3Keys.entries()) {
+      if (meta.tabId === tabId && pageSet.has(meta.pageNumber)) {
+        this.warmTileL3Keys.delete(k);
+        opfsToDelete.push(meta.fileName);
+      }
+    }
+
+    const tabPrefix = `${tabId}::`;
+    for (const k of Array.from(this.pureScanByKey.keys())) {
+      if (!k.startsWith(tabPrefix)) continue;
+      const rest = k.slice(tabPrefix.length);
+      const sepIdx = rest.indexOf('::');
+      if (sepIdx < 0) continue;
+      const pageNum = Number(rest.slice(sepIdx + 2));
+      if (pageSet.has(pageNum)) {
+        this.pureScanByKey.delete(k);
+      }
+    }
+
+    if (!deferOpfsDelete && opfsToDelete.length > 0) {
       void this.deleteOpfsFiles(opfsToDelete);
     }
 
@@ -791,6 +1803,11 @@ class PageRenderCacheManager {
     if (this.prerenderConfig?.tabId === tabId && !this.prerenderConfig.paused) {
       this.schedulePrerenderLoop(50);
     }
+    return opfsToDelete;
+  }
+
+  public invalidatePages(tabId: string, pageNumbers: number[]): void {
+    this.invalidatePagesInternal(tabId, pageNumbers, false);
   }
 
   // ---------------------------------------------------------------------------
@@ -802,12 +1819,17 @@ class PageRenderCacheManager {
     if (until > this.userActivityUntil) {
       this.userActivityUntil = until;
     }
+    if (
+      !this.prerenderConfig ||
+      this.prerenderConfig.paused ||
+      (this.prerenderStage === 'idle' && !this.activeRenderTask && this.wakeTimer === null)
+    ) {
+      return;
+    }
     if (this.activeRenderTask) {
       this.cancelActiveBackgroundRender();
     }
-    if (this.prerenderConfig && !this.prerenderConfig.paused) {
-      this.schedulePrerenderLoop(Math.max(50, pauseMs) + 20);
-    }
+    this.schedulePrerenderLoop(Math.max(50, pauseMs) + 20);
   }
 
   public configureBackgroundPrerender(config: BackgroundPrerenderConfig | null): void {
@@ -849,7 +1871,101 @@ class PageRenderCacheManager {
       return;
     }
 
-    this.schedulePrerenderLoop(40);
+    if (this.activeForegroundRenders === 0) {
+      this.schedulePrerenderLoop(40);
+    }
+  }
+
+  public beginForegroundRender(): void {
+    this.activeForegroundRenders += 1;
+    this.cancelActiveBackgroundRender();
+  }
+
+  public endForegroundRender(): void {
+    this.activeForegroundRenders = Math.max(0, this.activeForegroundRenders - 1);
+    if (
+      this.activeForegroundRenders === 0 &&
+      !this.foregroundSlotBusy &&
+      this.foregroundWaitQueue.length === 0 &&
+      this.prerenderConfig &&
+      !this.prerenderConfig.paused &&
+      this.prerenderConfig.numPages > 0
+    ) {
+      this.schedulePrerenderLoop(450);
+    }
+  }
+
+  private createForegroundSlotRelease(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeForegroundRenders = Math.max(0, this.activeForegroundRenders - 1);
+      this.foregroundSlotBusy = false;
+      this.pumpForegroundQueue();
+    };
+  }
+
+  private pumpForegroundQueue(): void {
+    while (!this.foregroundSlotBusy && this.foregroundWaitQueue.length > 0) {
+      const next = this.foregroundWaitQueue.shift()!;
+      if (next.signal?.cancelled) {
+        this.activeForegroundRenders = Math.max(0, this.activeForegroundRenders - 1);
+        next.resolve(() => {});
+        continue;
+      }
+      this.foregroundSlotBusy = true;
+      next.resolve(this.createForegroundSlotRelease());
+      return;
+    }
+
+    if (
+      !this.foregroundSlotBusy &&
+      this.foregroundWaitQueue.length === 0 &&
+      this.activeForegroundRenders === 0 &&
+      this.prerenderConfig &&
+      !this.prerenderConfig.paused &&
+      this.prerenderConfig.numPages > 0
+    ) {
+      this.schedulePrerenderLoop(450);
+    }
+  }
+
+  /**
+   * Serialized foreground render lock so only 1 visible page runs page.render() at a time.
+   * Primary page requests jump to the front of the queue ahead of ±2 neighbor pages.
+   * While any foreground slot is held or queued, background L2/L1 caching stays paused.
+   */
+  public acquireForegroundRenderSlot(
+    isPrimary: boolean,
+    signal?: { cancelled: boolean }
+  ): Promise<() => void> {
+    if (signal?.cancelled) {
+      return Promise.resolve(() => {});
+    }
+    this.activeForegroundRenders += 1;
+    this.cancelActiveBackgroundRender();
+
+    if (!this.foregroundSlotBusy) {
+      this.foregroundSlotBusy = true;
+      return Promise.resolve(this.createForegroundSlotRelease());
+    }
+
+    return new Promise<() => void>((resolve) => {
+      const waiter = { isPrimary, signal, resolve };
+      if (isPrimary) {
+        let insertIdx = 0;
+        while (
+          insertIdx < this.foregroundWaitQueue.length &&
+          this.foregroundWaitQueue[insertIdx].isPrimary
+        ) {
+          insertIdx += 1;
+        }
+        this.foregroundWaitQueue.splice(insertIdx, 0, waiter);
+      } else {
+        this.foregroundWaitQueue.push(waiter);
+      }
+    });
   }
 
   private cancelActiveBackgroundRender(): void {
@@ -876,29 +1992,6 @@ class PageRenderCacheManager {
     }, delayMs);
   }
 
-  private getReusableCanvas(): HTMLCanvasElement | null {
-    if (typeof document === 'undefined') return null;
-    if (!this.reusableCanvas) {
-      this.reusableCanvas = document.createElement('canvas');
-    }
-    return this.reusableCanvas;
-  }
-
-  private getReusableOffscreenCanvas(width: number, height: number): OffscreenCanvas | null {
-    if (typeof OffscreenCanvas === 'undefined') return null;
-    try {
-      if (!this.reusableOffscreenCanvas) {
-        this.reusableOffscreenCanvas = new OffscreenCanvas(width, height);
-      } else {
-        this.reusableOffscreenCanvas.width = width;
-        this.reusableOffscreenCanvas.height = height;
-      }
-      return this.reusableOffscreenCanvas;
-    } catch {
-      return null;
-    }
-  }
-
   private async runPrerenderLoop(): Promise<void> {
     if (this.prerenderRunning) return;
     this.prerenderRunning = true;
@@ -909,6 +2002,11 @@ class PageRenderCacheManager {
         if (!cfg || cfg.paused || cfg.numPages <= 0) {
           this.prerenderStage = 'idle';
           if (cfg) this.emitProgress(cfg.tabId, true);
+          return;
+        }
+
+        if (this.activeForegroundRenders > 0) {
+          this.schedulePrerenderLoop(450);
           return;
         }
 
@@ -957,34 +2055,69 @@ class PageRenderCacheManager {
         }
 
         const dpr = Math.min(2.5, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
-        let nextL1Page: number | null = null;
-        for (const p of outward) {
-          if (Math.abs(p - cfg.currentPage) > L1_PRELOAD_PAGE_RADIUS) continue;
-          const key = makePageKey(cfg.tabId, cfg.revision, p);
-          const existing = this.l1Map.get(key);
-          // Skip pages that already have a valid L1 bitmap near the active scale
-          if (existing) {
-            const desiredApprox = cfg.activeScale * dpr;
-            const relDiff = Math.abs(existing.scale - desiredApprox) / Math.max(0.01, desiredApprox);
-            if (relDiff <= 0.08) continue;
-          }
-          nextL1Page = p;
-          break;
-        }
+        const satisfiedInPass = new Set<string>();
 
-        if (nextL1Page !== null) {
-          this.prerenderStage = 'l1-preload';
-          this.emitProgress(cfg.tabId, false);
-          const t0 = performance.now();
-          const continued = await this.renderSingleL1Page(cfg, nextL1Page, dpr, l1PreloadLimit);
-          const elapsedMs = performance.now() - t0;
-          if (!continued) {
-            this.prerenderStage = 'idle';
-            this.emitProgress(cfg.tabId, true);
-            return;
+        while (true) {
+          const curCfg = this.prerenderConfig;
+          if (!curCfg || curCfg.paused || curCfg.numPages <= 0 || this.activeForegroundRenders > 0) {
+            break;
           }
-          await yieldAdaptiveBetweenPages(elapsedMs);
-          continue;
+          if (curCfg.tabId !== cfg.tabId || curCfg.revision !== cfg.revision || curCfg.pdfDoc !== cfg.pdfDoc) {
+            break;
+          }
+          if (Date.now() < this.userActivityUntil) {
+            break;
+          }
+
+          const desiredApprox = curCfg.activeScale * dpr;
+          const activeL1Limit = this.getEffectiveL1CapBytes() * L1_PRELOAD_BUDGET_RATIO;
+          if (this.l1BytesTotal >= activeL1Limit) {
+            break;
+          }
+
+          let nextL1Page: number | null = null;
+          for (const p of outward) {
+            if (Math.abs(p - curCfg.currentPage) > L1_PRELOAD_PAGE_RADIUS) continue;
+            const key = makePageKey(curCfg.tabId, curCfg.revision, p);
+            if (satisfiedInPass.has(key)) continue;
+            const existing = this.l1Map.get(key);
+            if (existing) {
+              // Skip if already capped at MAX_CANVAS_DIM_PX (prevents infinite loop on large 42x30 blueprints)
+              if (existing.cappedAtMaxDim && desiredApprox >= existing.scale * 0.92) {
+                continue;
+              }
+              if (
+                existing.targetActiveScale !== undefined &&
+                Math.abs(existing.targetActiveScale - curCfg.activeScale) /
+                  Math.max(0.01, curCfg.activeScale) <=
+                  0.08
+              ) {
+                continue;
+              }
+              const relDiff = Math.abs(existing.scale - desiredApprox) / Math.max(0.01, desiredApprox);
+              if (relDiff <= 0.08) continue;
+            }
+            nextL1Page = p;
+            break;
+          }
+
+          if (nextL1Page === null) {
+            break;
+          }
+
+          const pageKey = makePageKey(curCfg.tabId, curCfg.revision, nextL1Page);
+          this.prerenderStage = 'l1-preload';
+          this.emitProgress(curCfg.tabId, false);
+          const t0 = performance.now();
+          const outcome = await this.renderSingleL1Page(curCfg, nextL1Page, dpr, activeL1Limit);
+          const elapsedMs = performance.now() - t0;
+          satisfiedInPass.add(pageKey);
+          if (outcome === 'budget-full' || outcome === 'aborted') {
+            break;
+          }
+          if (outcome === 'rendered') {
+            await yieldAdaptiveBetweenPages(elapsedMs);
+          }
         }
 
         // Everything ready
@@ -1004,6 +2137,7 @@ class PageRenderCacheManager {
     const epochAtStart = this.invalidationEpoch;
     const key = makePageKey(cfg.tabId, cfg.revision, pageNumber);
     let page: pdfjsLib.PDFPageProxy | null = null;
+    let localCanvas: OffscreenCanvas | HTMLCanvasElement | null = null;
 
     try {
       page = await cfg.pdfDoc.getPage(pageNumber);
@@ -1011,16 +2145,33 @@ class PageRenderCacheManager {
 
       const baseVp = page.getViewport({ scale: 1 });
       const maxDim = Math.max(1, baseVp.width, baseVp.height);
-      const l2Scale = Math.min(L2_MAX_SCALE, L2_MAX_DIMENSION_PX / maxDim);
+      const l2Scale = Math.min(L2_MAX_SCALE, this.l2MaxDimensionPx / maxDim);
       const vp = page.getViewport({ scale: l2Scale });
       const targetW = Math.max(1, Math.round(vp.width));
       const targetH = Math.max(1, Math.round(vp.height));
 
       let blob: Blob | null = null;
-      const offscreen = this.getReusableOffscreenCanvas(targetW, targetH);
-      const offCtx = offscreen ? offscreen.getContext('2d', { alpha: false }) : null;
+      let offscreen: OffscreenCanvas | null = null;
+      let offCtx: OffscreenCanvasRenderingContext2D | null = null;
+      if (typeof OffscreenCanvas !== 'undefined') {
+        try {
+          offscreen = new OffscreenCanvas(targetW, targetH);
+          offCtx = offscreen.getContext('2d', { alpha: false, willReadFrequently: true });
+          if (!offCtx) {
+            offscreen.width = 0;
+            offscreen.height = 0;
+            offscreen = null;
+          }
+        } catch {
+          offscreen = null;
+          offCtx = null;
+        }
+      }
 
       if (offscreen && offCtx) {
+        localCanvas = offscreen;
+        (offCtx as OffscreenCanvasRenderingContext2D & { reset?: () => void }).reset?.();
+        offCtx.setTransform(1, 0, 0, 1, 0, 0);
         offCtx.fillStyle = '#FFFFFF';
         offCtx.fillRect(0, 0, targetW, targetH);
 
@@ -1040,12 +2191,15 @@ class PageRenderCacheManager {
         if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
         blob = await offscreenCanvasToPreviewBlob(offscreen);
       } else {
-        const canvas = this.getReusableCanvas();
-        if (!canvas) return;
+        if (typeof document === 'undefined') return;
+        const canvas = document.createElement('canvas');
         canvas.width = targetW;
         canvas.height = targetH;
-        const ctx = canvas.getContext('2d', { alpha: false });
+        localCanvas = canvas;
+        const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
         if (!ctx) return;
+        (ctx as CanvasRenderingContext2D & { reset?: () => void }).reset?.();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, targetW, targetH);
 
@@ -1072,6 +2226,11 @@ class PageRenderCacheManager {
       this.activeRenderTask = null;
       this.activeRenderTabId = null;
       this.activeRenderPage = null;
+      if (localCanvas) {
+        localCanvas.width = 0;
+        localCanvas.height = 0;
+        localCanvas = null;
+      }
       if (page && !this.protectedKeys.has(key)) {
         try {
           page.cleanup();
@@ -1087,30 +2246,37 @@ class PageRenderCacheManager {
     pageNumber: number,
     dpr: number,
     l1PreloadLimit: number
-  ): Promise<boolean> {
-    const canvas = this.getReusableCanvas();
-    if (!canvas) return false;
+  ): Promise<'rendered' | 'satisfied' | 'budget-full' | 'aborted'> {
+    if (typeof OffscreenCanvas === 'undefined' && typeof document === 'undefined') {
+      return 'budget-full';
+    }
     const epochAtStart = this.invalidationEpoch;
     const key = makePageKey(cfg.tabId, cfg.revision, pageNumber);
     let page: pdfjsLib.PDFPageProxy | null = null;
+    let localCanvas: OffscreenCanvas | HTMLCanvasElement | null = null;
 
     try {
       page = await cfg.pdfDoc.getPage(pageNumber);
-      if (!this.isConfigStillMatching(cfg, epochAtStart)) return true;
+      if (!this.isConfigStillMatching(cfg, epochAtStart)) return 'aborted';
 
       const baseVp = page.getViewport({ scale: 1 });
       const maxDim = Math.max(1, baseVp.width, baseVp.height);
       const rawRenderScale = cfg.activeScale * dpr;
-      let safeRenderScale =
-        maxDim * rawRenderScale > MAX_CANVAS_DIM_PX ? MAX_CANVAS_DIM_PX / maxDim : rawRenderScale;
-      if (this.pureScanByKey.get(key)) {
-        safeRenderScale = Math.min(safeRenderScale, PURE_SCAN_MAX_SCALE);
+      let cappedAtMaxDim = maxDim * rawRenderScale > MAX_CANVAS_DIM_PX;
+      let safeRenderScale = cappedAtMaxDim ? MAX_CANVAS_DIM_PX / maxDim : rawRenderScale;
+      if (this.pureScanByKey.get(key) && safeRenderScale > PURE_SCAN_MAX_SCALE) {
+        safeRenderScale = PURE_SCAN_MAX_SCALE;
+        cappedAtMaxDim = true;
       }
 
       const existing = this.l1Map.get(key);
       if (existing) {
         const relDiff = Math.abs(existing.scale - safeRenderScale) / Math.max(0.01, safeRenderScale);
-        if (relDiff <= 0.04) return true;
+        if (relDiff <= 0.04) {
+          existing.cappedAtMaxDim = existing.cappedAtMaxDim || cappedAtMaxDim;
+          existing.targetActiveScale = cfg.activeScale;
+          return 'satisfied';
+        }
       }
 
       const vp = page.getViewport({ scale: safeRenderScale });
@@ -1121,35 +2287,86 @@ class PageRenderCacheManager {
 
       // Stop Stage 3 once adding the next bitmap would push L1 GPU usage past 85% of effectiveL1CapBytes
       if (this.l1BytesTotal - existingBytes + estimatedBytes > l1PreloadLimit) {
-        return false;
+        return 'budget-full';
       }
 
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const ctx = canvas.getContext('2d', { alpha: false });
-      if (!ctx) return false;
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, targetW, targetH);
+      let offscreen: OffscreenCanvas | null = null;
+      let offCtx: OffscreenCanvasRenderingContext2D | null = null;
+      if (typeof OffscreenCanvas !== 'undefined') {
+        try {
+          offscreen = new OffscreenCanvas(targetW, targetH);
+          offCtx = offscreen.getContext('2d', { alpha: false, willReadFrequently: true });
+          if (!offCtx) {
+            offscreen.width = 0;
+            offscreen.height = 0;
+            offscreen = null;
+          }
+        } catch {
+          offscreen = null;
+          offCtx = null;
+        }
+      }
 
-      const task = page.render({ canvas, canvasContext: ctx, viewport: vp });
-      this.activeRenderTask = task;
-      this.activeRenderTabId = cfg.tabId;
-      this.activeRenderPage = pageNumber;
-      await task.promise;
-      this.activeRenderTask = null;
-      this.activeRenderTabId = null;
-      this.activeRenderPage = null;
+      if (offscreen && offCtx) {
+        localCanvas = offscreen;
+        (offCtx as OffscreenCanvasRenderingContext2D & { reset?: () => void }).reset?.();
+        offCtx.setTransform(1, 0, 0, 1, 0, 0);
+        offCtx.fillStyle = '#FFFFFF';
+        offCtx.fillRect(0, 0, targetW, targetH);
 
-      if (!this.isConfigStillMatching(cfg, epochAtStart)) return true;
+        const task = page.render({
+          canvas: offscreen as unknown as HTMLCanvasElement,
+          canvasContext: offCtx as unknown as CanvasRenderingContext2D,
+          viewport: vp,
+        });
+        this.activeRenderTask = task;
+        this.activeRenderTabId = cfg.tabId;
+        this.activeRenderPage = pageNumber;
+        await task.promise;
+        this.activeRenderTask = null;
+        this.activeRenderTabId = null;
+        this.activeRenderPage = null;
+      } else {
+        if (typeof document === 'undefined') return 'budget-full';
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        localCanvas = canvas;
+        const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+        if (!ctx) return 'budget-full';
+        (ctx as CanvasRenderingContext2D & { reset?: () => void }).reset?.();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, targetW, targetH);
 
-      await this.putL1FromCanvas(cfg.tabId, cfg.revision, pageNumber, canvas, safeRenderScale);
-      return true;
+        const task = page.render({ canvas, canvasContext: ctx, viewport: vp });
+        this.activeRenderTask = task;
+        this.activeRenderTabId = cfg.tabId;
+        this.activeRenderPage = pageNumber;
+        await task.promise;
+        this.activeRenderTask = null;
+        this.activeRenderTabId = null;
+        this.activeRenderPage = null;
+      }
+
+      if (!this.isConfigStillMatching(cfg, epochAtStart)) return 'aborted';
+
+      await this.putL1FromCanvas(cfg.tabId, cfg.revision, pageNumber, localCanvas, safeRenderScale, undefined, {
+        cappedAtMaxDim,
+        targetActiveScale: cfg.activeScale,
+      });
+      return 'rendered';
     } catch {
-      return true;
+      return 'satisfied';
     } finally {
       this.activeRenderTask = null;
       this.activeRenderTabId = null;
       this.activeRenderPage = null;
+      if (localCanvas) {
+        localCanvas.width = 0;
+        localCanvas.height = 0;
+        localCanvas = null;
+      }
       if (page && !this.protectedKeys.has(key)) {
         try {
           page.cleanup();
@@ -1162,6 +2379,7 @@ class PageRenderCacheManager {
 
   private isConfigStillMatching(cfg: BackgroundPrerenderConfig, epochAtStart: number): boolean {
     if (this.invalidationEpoch !== epochAtStart) return false;
+    if (this.activeForegroundRenders > 0) return false;
     const cur = this.prerenderConfig;
     if (!cur || cur.paused) return false;
     if (cur.tabId !== cfg.tabId || cur.revision !== cfg.revision || cur.pdfDoc !== cfg.pdfDoc) {
@@ -1172,8 +2390,58 @@ class PageRenderCacheManager {
   }
 
   // ---------------------------------------------------------------------------
-  // Telemetry & Subscriptions (consumed by Phase 1C pill UI)
+  // Telemetry & Subscriptions (consumed by Settings & BackgroundActivityPill UI)
   // ---------------------------------------------------------------------------
+
+  public getMemoryBreakdown(externalStats?: ExternalRamStats): MemoryBreakdownSnapshot {
+    const ext = externalStats ??
+      this.externalRamStatsProvider?.() ?? {
+        textHubBytes: 0,
+        snapBytes: 0,
+        snapCachedPages: 0,
+        snapSpilledPages: 0,
+      };
+    const documentsAndEngineBytes = this.getDocumentsAndEngineBytes();
+    const l2PreviewsBytes = this.l2BytesTotal;
+    const warmZoomTilesBytes = this.warmTileBytesTotal;
+    const textAndSnapBytes = Math.max(0, ext.textHubBytes) + Math.max(0, ext.snapBytes);
+    const estimatedTotalRamBytes =
+      documentsAndEngineBytes + l2PreviewsBytes + warmZoomTilesBytes + textAndSnapBytes;
+
+    const displayAndScratchBytes = this.getExternalGpuBytesTotal('zoom-tiles');
+    const activeZoomTilesBytes = this.externalGpuBytesByBucket.get('zoom-tiles') ?? 0;
+    const l1BitmapsBytes = this.l1BytesTotal;
+    const gpuUsedBytes = displayAndScratchBytes + activeZoomTilesBytes + l1BitmapsBytes;
+
+    return {
+      targetTotalRamBytes: this.budgetBytes,
+      estimatedTotalRamBytes,
+      overBudgetWarning: estimatedTotalRamBytes > this.budgetBytes,
+      buckets: {
+        documentsAndEngineBytes,
+        l2PreviewsBytes,
+        l2SpilledCount: this.l3Keys.size,
+        warmZoomTilesBytes,
+        warmZoomTilesCount: this.warmTileMap.size,
+        warmZoomTilesSpilledCount: this.warmTileL3Keys.size,
+        textAndSnapBytes,
+        snapCachedPages: ext.snapCachedPages,
+        snapSpilledPages: ext.snapSpilledPages,
+      },
+      gpu: {
+        mode: this.runtimeMemoryMode,
+        capBytes: this.getEffectiveGpuPoolCapBytes(),
+        baseCapBytes: this.baseGpuPoolCapBytes,
+        usedBytes: gpuUsedBytes,
+        displayAndScratchBytes,
+        activeZoomTilesBytes,
+        l1BitmapsBytes,
+        crashCutActive: this.gpuCrashCutCount > 0,
+        crashCutCount: this.gpuCrashCutCount,
+        l2MaxDimensionPx: this.l2MaxDimensionPx,
+      },
+    };
+  }
 
   public getProgress(tabId: string): BackgroundPageCacheProgress {
     const cfg = this.prerenderConfig?.tabId === tabId ? this.prerenderConfig : null;
