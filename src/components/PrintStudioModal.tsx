@@ -55,6 +55,7 @@ import { parsePageRange } from '../utils/pdfOperations';
 import { pageRenderCache } from '../utils/pageRenderCache';
 import { drawAnnotationsOnThumbnailCanvas } from '../utils/thumbnailAnnotations';
 import { OverlayPortal } from '../utils/uiStacking';
+import { type DesktopPrinterInfo, getDesktopBridge } from '../utils/desktopBridge';
 
 export const PRINTABLE_MARGIN_IN = 0.18;
 const FALLBACK_DOC_W_IN = 8.5;
@@ -2782,6 +2783,20 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   const marginIn = getSafePrinterMarginIn(settings.printerMarginIn);
   const [marginDraft, setMarginDraft] = useState<string>(() => formatScaleNumber(marginIn));
   const marginInputFocusedRef = useRef<boolean>(false);
+  const userEditedMarginInSessionRef = useRef<boolean>(false);
+
+  // Native desktop printer discovery state (progressive enhancement; empty in browser mode)
+  const desktopBridge = getDesktopBridge();
+  const hasDesktopNativePrint = Boolean(desktopBridge?.printPdfNative);
+  const [desktopPrinters, setDesktopPrinters] = useState<DesktopPrinterInfo[]>([]);
+  const [copiesDraft, setCopiesDraft] = useState<string>(() =>
+    String(Math.max(1, Math.min(999, Math.round(settings.copies ?? 1))))
+  );
+  const copiesInputFocusedRef = useRef<boolean>(false);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const onChangeSettingsRef = useRef(onChangeSettings);
+  onChangeSettingsRef.current = onChangeSettings;
 
   // Fit-to-content detection state
   const [detectingInk, setDetectingInk] = useState<boolean>(false);
@@ -2866,12 +2881,145 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     }
   }, [settings.customScalePct]);
 
-  // Sync marginDraft when printerMarginIn changes externally (preset load)
+  // Sync marginDraft when printerMarginIn changes externally (preset load or printer auto-fill)
   useEffect(() => {
     if (!marginInputFocusedRef.current) {
       setMarginDraft(formatScaleNumber(marginIn));
     }
   }, [marginIn]);
+
+  // Sync copiesDraft when copies changes externally
+  useEffect(() => {
+    if (!copiesInputFocusedRef.current) {
+      setCopiesDraft(String(Math.max(1, Math.min(999, Math.round(settings.copies ?? 1)))));
+    }
+  }, [settings.copies]);
+
+  // Fetch native desktop printers when Print Studio opens (if desktop bridge provides listPrinters)
+  useEffect(() => {
+    if (!open) {
+      userEditedMarginInSessionRef.current = false;
+      return;
+    }
+    userEditedMarginInSessionRef.current = false;
+    const desktop = getDesktopBridge();
+    if (!desktop?.listPrinters) {
+      setDesktopPrinters([]);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const list = await desktop.listPrinters!();
+        if (cancelled) return;
+        const valid = Array.isArray(list)
+          ? list.filter((p) => p && typeof p.name === 'string' && p.name.trim().length > 0)
+          : [];
+        setDesktopPrinters(valid);
+        if (valid.length > 0) {
+          const cur = settingsRef.current;
+          const matched =
+            (cur.printerName && valid.find((p) => p.name === cur.printerName)) ||
+            valid.find((p) => p.isDefault) ||
+            valid[0];
+          if (matched) {
+            const patch: Partial<PrintSettings> = {};
+            if (cur.printerName !== matched.name) {
+              patch.printerName = matched.name;
+            }
+            if (matched.supportsDuplex === false && cur.duplex && cur.duplex !== 'none') {
+              patch.duplex = 'none';
+            }
+            if (cur.paperTray && (!matched.trays || !matched.trays.includes(cur.paperTray))) {
+              patch.paperTray = '';
+            }
+            if (!userEditedMarginInSessionRef.current && matched.hardwareMarginIn) {
+              const m = matched.hardwareMarginIn;
+              const vals = [m.top, m.right, m.bottom, m.left].filter(
+                (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
+              );
+              if (vals.length > 0) {
+                const maxMargin = getSafePrinterMarginIn(Number(Math.max(...vals).toFixed(3)));
+                if (Math.abs(getSafePrinterMarginIn(cur.printerMarginIn) - maxMargin) > 0.0005) {
+                  patch.printerMarginIn = maxMargin;
+                }
+              }
+            }
+            if (Object.keys(patch).length > 0) {
+              onChangeSettingsRef.current({ ...cur, ...patch });
+            }
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.warn('Desktop listPrinters failed:', err);
+          setDesktopPrinters([]);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  const selectedDesktopPrinter = useMemo<DesktopPrinterInfo | null>(() => {
+    if (desktopPrinters.length === 0) return null;
+    if (settings.printerName) {
+      const matched = desktopPrinters.find((p) => p.name === settings.printerName);
+      if (matched) return matched;
+    }
+    return desktopPrinters.find((p) => p.isDefault) ?? desktopPrinters[0] ?? null;
+  }, [desktopPrinters, settings.printerName]);
+
+  const detectedHardwareMarginIn = useMemo<number | null>(() => {
+    const m = selectedDesktopPrinter?.hardwareMarginIn;
+    if (!m) return null;
+    const vals = [m.top, m.right, m.bottom, m.left].filter(
+      (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
+    );
+    if (vals.length === 0) return null;
+    return getSafePrinterMarginIn(Number(Math.max(...vals).toFixed(3)));
+  }, [selectedDesktopPrinter]);
+
+  const driverPaperSizes = useMemo<PrintCustomPaperSize[]>(() => {
+    const raw = selectedDesktopPrinter?.paperSizes;
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    const seen = new Set<string>([
+      ...BUILTIN_PRINT_PAPER_SIZES.map((p) => p.id),
+      ...customPaperSizes.map((p) => p.id),
+    ]);
+    const list: PrintCustomPaperSize[] = [];
+    for (const ps of raw) {
+      if (
+        !ps ||
+        !ps.id ||
+        !Number.isFinite(ps.widthIn) ||
+        ps.widthIn <= 0 ||
+        !Number.isFinite(ps.heightIn) ||
+        ps.heightIn <= 0
+      ) {
+        continue;
+      }
+      const safeId = seen.has(ps.id) ? `driver:${ps.id}` : ps.id;
+      if (seen.has(safeId)) continue;
+      seen.add(safeId);
+      list.push({
+        id: safeId,
+        label: ps.label || `${ps.widthIn} × ${ps.heightIn}"`,
+        widthIn: Number(ps.widthIn.toFixed(3)),
+        heightIn: Number(ps.heightIn.toFixed(3)),
+      });
+    }
+    return list;
+  }, [selectedDesktopPrinter, customPaperSizes]);
+
+  const allPaperSizesForCalc = useMemo<PrintCustomPaperSize[]>(
+    () =>
+      driverPaperSizes.length > 0
+        ? [...customPaperSizes, ...driverPaperSizes]
+        : customPaperSizes,
+    [customPaperSizes, driverPaperSizes]
+  );
 
   // Revoke preview blob URL on unmount
   useEffect(() => {
@@ -2928,15 +3076,22 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   useEffect(() => {
     if (!open) return;
     const isBuiltin = BUILTIN_PRINT_PAPER_SIZES.some((p) => p.id === settings.paperSizeId);
-    const isCustom = customPaperSizes.some((p) => p.id === settings.paperSizeId);
-    if (!isBuiltin && !isCustom) {
+    const isCustomOrDriver = allPaperSizesForCalc.some((p) => p.id === settings.paperSizeId);
+    if (!isBuiltin && !isCustomOrDriver) {
       updateSettings({
         paperSizeId: settings.scope === 'region' ? 'letter' : isBlueprintMode ? 'match-pdf' : 'letter',
       });
     } else if (settings.scope === 'region' && settings.paperSizeId === 'match-pdf') {
       updateSettings({ paperSizeId: 'letter' });
     }
-  }, [open, settings.scope, settings.paperSizeId, customPaperSizes, isBlueprintMode, updateSettings]);
+  }, [
+    open,
+    settings.scope,
+    settings.paperSizeId,
+    allPaperSizesForCalc,
+    isBlueprintMode,
+    updateSettings,
+  ]);
 
   const selectedQueue = useMemo(
     () =>
@@ -3152,7 +3307,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         docWIn,
         docHIn,
         settings.paperSizeId,
-        customPaperSizes,
+        allPaperSizesForCalc,
         settings.orientation,
         settings.autoRotate
       ),
@@ -3160,7 +3315,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       docWIn,
       docHIn,
       settings.paperSizeId,
-      customPaperSizes,
+      allPaperSizesForCalc,
       settings.orientation,
       settings.autoRotate,
     ]
@@ -3211,7 +3366,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         pw,
         ph,
         settings.paperSizeId,
-        customPaperSizes,
+        allPaperSizesForCalc,
         settings.orientation,
         settings.autoRotate
       );
@@ -3235,7 +3390,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     fullDocHIn,
     activeRegion,
     settings.paperSizeId,
-    customPaperSizes,
+    allPaperSizesForCalc,
     settings.orientation,
     settings.autoRotate,
     effectiveScalePct,
@@ -3798,7 +3953,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       if (tag === 'BUTTON' || tag === 'A' || tag === 'SELECT') return;
       e.preventDefault();
       e.stopPropagation();
-      onPrint({ pages: rawRangePages, settings, customPaperSizes });
+      onPrint({ pages: rawRangePages, settings, customPaperSizes: allPaperSizesForCalc });
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
@@ -3812,7 +3967,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     resolvedPages.length,
     rawRangePages,
     settings,
-    customPaperSizes,
+    allPaperSizesForCalc,
     onPrint,
   ]);
 
@@ -3823,7 +3978,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         targetWIn,
         targetHIn,
         settings.paperSizeId,
-        customPaperSizes,
+        allPaperSizesForCalc,
         settings.orientation,
         settings.autoRotate
       );
@@ -3839,7 +3994,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       docWIn,
       docHIn,
       settings.paperSizeId,
-      customPaperSizes,
+      allPaperSizesForCalc,
       settings.orientation,
       settings.autoRotate,
       marginIn,
@@ -3905,9 +4060,37 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
   // Update editable printer margin in real time (synced between Print Region overlay & Advanced panel)
   const handleChangePrinterMarginIn = (nextMargin: number) => {
+    userEditedMarginInSessionRef.current = true;
     const clamped = getSafePrinterMarginIn(nextMargin);
     setMarginDraft(formatScaleNumber(clamped));
     updateSettings({ printerMarginIn: clamped });
+  };
+
+  // Switch active native desktop printer & auto-fill hardware margins unless user edited margin this session
+  const handleSelectDesktopPrinter = (printerName: string) => {
+    const nextPrinter = desktopPrinters.find((p) => p.name === printerName) ?? null;
+    const patch: Partial<PrintSettings> = { printerName };
+    if (nextPrinter?.supportsDuplex === false) {
+      patch.duplex = 'none';
+    }
+    if (
+      settings.paperTray &&
+      (!nextPrinter?.trays || !nextPrinter.trays.includes(settings.paperTray))
+    ) {
+      patch.paperTray = '';
+    }
+    if (!userEditedMarginInSessionRef.current && nextPrinter?.hardwareMarginIn) {
+      const m = nextPrinter.hardwareMarginIn;
+      const vals = [m.top, m.right, m.bottom, m.left].filter(
+        (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
+      );
+      if (vals.length > 0) {
+        const maxMargin = getSafePrinterMarginIn(Number(Math.max(...vals).toFixed(3)));
+        patch.printerMarginIn = maxMargin;
+        setMarginDraft(formatScaleNumber(maxMargin));
+      }
+    }
+    updateSettings(patch);
   };
 
   // Switch scope away from region without wiping printRegion in memory
@@ -4309,6 +4492,159 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                     </div>
                   ) : (
                     <>
+                  {/* 0. Native Desktop Printer Section (shown ONLY when desktop bridge returns printers) */}
+                  {desktopPrinters.length > 0 && (
+                    <section className="space-y-2 pb-3.5 border-b border-slate-100">
+                      <div className="text-xs font-semibold text-slate-800">Printer</div>
+                      {/* Row 1: Printer selector + Properties... */}
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={selectedDesktopPrinter?.name ?? ''}
+                          disabled={isPreparing}
+                          onChange={(e) => handleSelectDesktopPrinter(e.target.value)}
+                          aria-label="Printer"
+                          className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500"
+                        >
+                          {desktopPrinters.map((printer) => (
+                            <option key={printer.name} value={printer.name}>
+                              {printer.isDefault ? `${printer.name} (Default)` : printer.name}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={
+                            isPreparing ||
+                            !desktopBridge?.openPrinterProperties ||
+                            !selectedDesktopPrinter
+                          }
+                          onClick={() => {
+                            if (selectedDesktopPrinter && desktopBridge?.openPrinterProperties) {
+                              void desktopBridge.openPrinterProperties(selectedDesktopPrinter.name);
+                            }
+                          }}
+                          className="px-2.5 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 border border-slate-200 rounded-md transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
+                        >
+                          Properties...
+                        </button>
+                      </div>
+
+                      {/* Row 2: Compact inline Copies, Collate, Duplex, and optional Paper Tray */}
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[11px] text-slate-700">
+                        <div className="inline-flex items-center gap-1">
+                          <label
+                            htmlFor="hez-studio-copies"
+                            className="text-[11px] font-medium text-slate-600"
+                          >
+                            Copies
+                          </label>
+                          <input
+                            id="hez-studio-copies"
+                            type="number"
+                            min={1}
+                            max={999}
+                            step={1}
+                            disabled={isPreparing}
+                            value={copiesDraft}
+                            onFocus={() => {
+                              copiesInputFocusedRef.current = true;
+                            }}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              setCopiesDraft(raw);
+                              const parsed = parseInt(raw, 10);
+                              if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 999) {
+                                updateSettings({ copies: parsed });
+                              }
+                            }}
+                            onBlur={() => {
+                              copiesInputFocusedRef.current = false;
+                              const parsed = parseInt(copiesDraft, 10);
+                              const clamped = Number.isFinite(parsed)
+                                ? Math.max(1, Math.min(999, parsed))
+                                : Math.max(1, Math.min(999, Math.round(settings.copies ?? 1)));
+                              setCopiesDraft(String(clamped));
+                              updateSettings({ copies: clamped });
+                            }}
+                            className="w-12 px-1.5 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          />
+                        </div>
+
+                        <label
+                          className={`inline-flex items-center gap-1 select-none ${
+                            (settings.copies ?? 1) <= 1
+                              ? 'text-slate-400 cursor-not-allowed'
+                              : 'cursor-pointer'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={isPreparing || (settings.copies ?? 1) <= 1}
+                            checked={settings.collate ?? true}
+                            onChange={(e) => updateSettings({ collate: e.target.checked })}
+                            className="accent-blue-600"
+                          />
+                          <span>Collate</span>
+                        </label>
+
+                        <div className="inline-flex items-center gap-1 min-w-0">
+                          <label
+                            htmlFor="hez-studio-duplex"
+                            className="text-[11px] font-medium text-slate-600"
+                          >
+                            Duplex
+                          </label>
+                          <select
+                            id="hez-studio-duplex"
+                            disabled={
+                              isPreparing || selectedDesktopPrinter?.supportsDuplex === false
+                            }
+                            value={
+                              selectedDesktopPrinter?.supportsDuplex === false
+                                ? 'none'
+                                : settings.duplex ?? 'none'
+                            }
+                            onChange={(e) =>
+                              updateSettings({
+                                duplex: e.target.value as 'none' | 'long-edge' | 'short-edge',
+                              })
+                            }
+                            className="px-1.5 py-1 text-[11px] bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500 disabled:bg-slate-50 disabled:text-slate-400"
+                          >
+                            <option value="none">Off</option>
+                            <option value="long-edge">Long Edge</option>
+                            <option value="short-edge">Short Edge</option>
+                          </select>
+                        </div>
+
+                        {selectedDesktopPrinter?.trays && selectedDesktopPrinter.trays.length > 0 && (
+                          <div className="inline-flex items-center gap-1 min-w-0 max-w-full">
+                            <label
+                              htmlFor="hez-studio-paper-tray"
+                              className="text-[11px] font-medium text-slate-600 shrink-0"
+                            >
+                              Tray
+                            </label>
+                            <select
+                              id="hez-studio-paper-tray"
+                              disabled={isPreparing}
+                              value={settings.paperTray ?? ''}
+                              onChange={(e) => updateSettings({ paperTray: e.target.value })}
+                              className="max-w-[140px] px-1.5 py-1 text-[11px] bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500"
+                            >
+                              <option value="">Auto</option>
+                              {selectedDesktopPrinter.trays.map((tray) => (
+                                <option key={tray} value={tray}>
+                                  {tray}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                      </div>
+                    </section>
+                  )}
+
                   {/* 1. Presets & Defaults Bar */}
                   <section className="space-y-2 pb-3.5 border-b border-slate-100">
                     <div className="flex items-center gap-1.5">
@@ -4488,6 +4824,34 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                         <Plus className="w-3 h-3" />
                         <span>Custom</span>
                       </button>
+
+                      {driverPaperSizes.length > 0 && (
+                        <select
+                          aria-label="Additional printer driver paper sizes"
+                          value={
+                            driverPaperSizes.some((p) => p.id === settings.paperSizeId)
+                              ? settings.paperSizeId
+                              : ''
+                          }
+                          onChange={(e) => {
+                            if (e.target.value) {
+                              handleSelectPaperSize(e.target.value);
+                            }
+                          }}
+                          className={`max-w-[155px] px-2 py-1 rounded-md border text-[11px] font-medium transition-colors focus:outline-none focus:border-blue-500 cursor-pointer ${
+                            driverPaperSizes.some((p) => p.id === settings.paperSizeId)
+                              ? 'bg-blue-50 border-blue-500 text-blue-800'
+                              : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
+                          }`}
+                        >
+                          <option value="">+ Printer sizes</option>
+                          {driverPaperSizes.map((ps) => (
+                            <option key={ps.id} value={ps.id}>
+                              {ps.label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     </div>
 
                     {customPaperOpen && (
@@ -5098,6 +5462,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                                   setMarginDraft(raw);
                                   const parsed = parseFloat(raw);
                                   if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
+                                    userEditedMarginInSessionRef.current = true;
                                     updateSettings({
                                       printerMarginIn: Math.round(parsed * 1000) / 1000,
                                     });
@@ -5107,6 +5472,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                                   marginInputFocusedRef.current = false;
                                   const parsed = parseFloat(marginDraft);
                                   if (Number.isFinite(parsed) && parsed >= 0) {
+                                    userEditedMarginInSessionRef.current = true;
                                     const clamped = Math.max(
                                       0,
                                       Math.min(2, Math.round(parsed * 1000) / 1000)
@@ -5125,6 +5491,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                               </span>
                             </div>
                           </div>
+                          {detectedHardwareMarginIn !== null && (
+                            <p className="text-[11px] text-blue-700/90 leading-snug">
+                              Detected from printer: {formatScaleNumber(detectedHardwareMarginIn)}
+                              &quot;
+                            </p>
+                          )}
                           <p className="text-[11px] text-slate-500 leading-snug">
                             Used by Reduce/Expand/Fit to Content &amp; Region safe-margin guide (0 =
                             borderless)
@@ -5327,33 +5699,84 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                           </div>
                         )}
 
-                        {/* 10. Raster DPI (Print as Image) */}
-                        <div className="space-y-1">
-                          <label className="block text-[11px] font-medium text-slate-600">
-                            Raster DPI (Print as Image)
-                          </label>
-                          <select
-                            value={String(settings.printAsImageDpi)}
-                            onChange={(e) => {
-                              const raw = e.target.value;
-                              const nextDpi =
-                                raw === '150'
-                                  ? 150
-                                  : raw === '240'
-                                  ? 240
-                                  : raw === '300'
-                                  ? 300
-                                  : 'auto';
-                              updateSettings({ printAsImageDpi: nextDpi });
-                            }}
-                            className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
-                          >
-                            <option value="auto">Auto (Recommended)</option>
-                            <option value="150">150 DPI</option>
-                            <option value="240">240 DPI</option>
-                            <option value="300">300 DPI</option>
-                          </select>
-                        </div>
+                        {/* 10. Print as Image (Raster) & Raster DPI */}
+                        {hasDesktopNativePrint ? (
+                          <div className="space-y-1.5">
+                            <label className="flex items-center gap-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(settings.printAsImage)}
+                                onChange={(e) =>
+                                  updateSettings({ printAsImage: e.target.checked })
+                                }
+                                className="accent-blue-600"
+                              />
+                              <span>Print as Image (Raster)</span>
+                            </label>
+                            {!settings.printAsImage && !settings.blackAndWhite ? (
+                              <p className="pl-5 text-[11px] text-slate-500 leading-snug">
+                                Vector mode — prints at printer&apos;s native resolution
+                              </p>
+                            ) : (
+                              <div className="pl-5 space-y-1">
+                                <label className="block text-[11px] font-medium text-slate-600">
+                                  Raster DPI
+                                </label>
+                                <select
+                                  value={String(settings.printAsImageDpi)}
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    const nextDpi =
+                                      raw === '150'
+                                        ? 150
+                                        : raw === '240'
+                                        ? 240
+                                        : raw === '300'
+                                        ? 300
+                                        : raw === '600'
+                                        ? 600
+                                        : 'auto';
+                                    updateSettings({ printAsImageDpi: nextDpi });
+                                  }}
+                                  className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                                >
+                                  <option value="auto">Auto (Recommended)</option>
+                                  <option value="150">150 DPI</option>
+                                  <option value="240">240 DPI</option>
+                                  <option value="300">300 DPI</option>
+                                  <option value="600">600 DPI</option>
+                                </select>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="space-y-1">
+                            <label className="block text-[11px] font-medium text-slate-600">
+                              Raster DPI (Print as Image)
+                            </label>
+                            <select
+                              value={String(settings.printAsImageDpi)}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                const nextDpi =
+                                  raw === '150'
+                                    ? 150
+                                    : raw === '240'
+                                    ? 240
+                                    : raw === '300'
+                                    ? 300
+                                    : 'auto';
+                                updateSettings({ printAsImageDpi: nextDpi });
+                              }}
+                              className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                            >
+                              <option value="auto">Auto (Recommended)</option>
+                              <option value="150">150 DPI</option>
+                              <option value="240">240 DPI</option>
+                              <option value="300">300 DPI</option>
+                            </select>
+                          </div>
+                        )}
 
                         {/* 11. Print History (inside collapsible Advanced menu) */}
                         <div className="pt-2 border-t border-slate-100">
@@ -5375,10 +5798,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                     )}
                   </section>
 
-                  {/* Subtle OS Dialog Note */}
-                  <p className="text-[11px] text-slate-500 leading-relaxed pt-1">
-                    Printer, copies, and duplex are selected in the system print dialog.
-                  </p>
+                  {/* Subtle OS Dialog Note (hidden when native desktop printers are available) */}
+                  {desktopPrinters.length === 0 && (
+                    <p className="text-[11px] text-slate-500 leading-relaxed pt-1">
+                      Printer, copies, and duplex are selected in the system print dialog.
+                    </p>
+                  )}
                     </>
                   )}
                 </div>
@@ -5611,7 +6036,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                             onPrint({
                               pages: rawRangePages,
                               settings,
-                              customPaperSizes,
+                              customPaperSizes: allPaperSizesForCalc,
                             })
                           }
                           className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs disabled:opacity-40 whitespace-nowrap cursor-pointer"
@@ -5793,7 +6218,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         measureSettings={measureSettings}
         distanceScale={distanceScale}
         paperSizeId={settings.paperSizeId}
-        customPaperSizes={customPaperSizes}
+        customPaperSizes={allPaperSizesForCalc}
         printerMarginIn={marginIn}
         orientation={settings.orientation}
         autoRotate={settings.autoRotate}

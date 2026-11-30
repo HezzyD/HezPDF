@@ -1,0 +1,118 @@
+export interface DesktopOpenedFile {
+  path: string;
+  name: string;
+  bytes: Uint8Array;
+}
+
+export interface DesktopPrinterPaperSize {
+  id: string;
+  label: string;
+  widthIn: number;
+  heightIn: number;
+}
+
+export interface DesktopPrinterInfo {
+  name: string;
+  isDefault: boolean;
+  hardwareMarginIn?: { top: number; right: number; bottom: number; left: number } | null;
+  supportsDuplex?: boolean;
+  trays?: string[];
+  paperSizes?: DesktopPrinterPaperSize[];
+}
+
+export interface DesktopNativePrintPayload {
+  pdfBytes: Uint8Array;
+  jobName: string;
+  printerName: string;
+  copies: number;
+  collate: boolean;
+  duplex: 'none' | 'long-edge' | 'short-edge';
+  paperTray?: string;
+  paperWidthIn: number;
+  paperHeightIn: number;
+  landscape: boolean;
+  printAsImage: boolean;
+  printAsImageDpi: number;
+}
+
+export interface DesktopNativePrintResult {
+  dispatched: boolean;
+  cancelled?: boolean;
+  error?: string;
+}
+
+export interface HezPdfDesktopBridge {
+  isDesktop: true;
+  platform?: 'windows' | 'macos' | 'linux';
+  openFileDialog?: (options?: {
+    multiple?: boolean;
+    defaultDir?: string;
+  }) => Promise<DesktopOpenedFile[] | null>;
+  readFileFromPath?: (path: string) => Promise<DesktopOpenedFile | null>;
+  saveFileInPlace?: (path: string, bytes: Uint8Array) => Promise<void>;
+  saveFileAsDialog?: (options: {
+    defaultName: string;
+    defaultDir?: string;
+    bytes: Uint8Array;
+  }) => Promise<{ path: string; name: string } | null>;
+  pickFolderDialog?: (options?: { defaultDir?: string; title?: string }) => Promise<string | null>;
+  writeFilesToFolder?: (
+    folderPath: string,
+    files: Array<{ name: string; bytes: Uint8Array }>
+  ) => Promise<void>;
+  revealInExplorer?: (path: string) => Promise<void>;
+  onOpenFileRequest?: (cb: (files: DesktopOpenedFile[]) => void) => () => void;
+  setHasUnsavedChanges?: (hasUnsaved: boolean) => void;
+  listPrinters?: () => Promise<DesktopPrinterInfo[]>;
+  openPrinterProperties?: (printerName: string) => Promise<void>;
+  printPdfNative?: (payload: DesktopNativePrintPayload) => Promise<DesktopNativePrintResult>;
+}
+
+declare global {
+  interface Window {
+    __HEZPDF_DESKTOP__?: HezPdfDesktopBridge;
+  }
+}
+
+export function getDesktopBridge(): HezPdfDesktopBridge | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = window.__HEZPDF_DESKTOP__;
+  if (bridge && bridge.isDesktop === true) {
+    return bridge;
+  }
+  return null;
+}
+
+/**
+ * Extracts the parent directory from a file path, cleanly handling both
+ * Windows ("\") and POSIX ("/") path separators.
+ */
+export function dirnameFromPath(filePath?: string | null): string | undefined {
+  if (!filePath || typeof filePath !== 'string') return undefined;
+  let trimmed = filePath.trim();
+  if (!trimmed) return undefined;
+
+  // Strip trailing separators unless this is a root path (e.g. "/" or "C:\")
+  while (trimmed.length > 1 && (trimmed.endsWith('/') || trimmed.endsWith('\\'))) {
+    if (/^[a-zA-Z]:[\\/]$/.test(trimmed)) break;
+    trimmed = trimmed.slice(0, -1);
+  }
+
+  const lastFwd = trimmed.lastIndexOf('/');
+  const lastBack = trimmed.lastIndexOf('\\');
+  const lastSep = Math.max(lastFwd, lastBack);
+  if (lastSep < 0) return undefined;
+
+  // POSIX root: "/file.pdf" -> "/"
+  if (lastSep === 0) {
+    return trimmed[0];
+  }
+
+  // Windows drive root: "C:\file.pdf" -> "C:\"
+  if (lastSep === 2 && /^[a-zA-Z]:/.test(trimmed)) {
+    return trimmed.slice(0, 3);
+  }
+
+  const dir = trimmed.slice(0, lastSep);
+  return dir || undefined;
+}
