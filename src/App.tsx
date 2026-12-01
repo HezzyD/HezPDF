@@ -1016,6 +1016,19 @@ const savePersistedTabState: typeof savePersistedTabStateRaw = (...args) =>
 const deletePersistedTab: typeof deletePersistedTabRaw = (...args) =>
   detectIsSecondaryWindow() ? Promise.resolve() : deletePersistedTabRaw(...args);
 
+type PendingCloseAction =
+  | {
+      kind: 'window';
+      isLastWindow: boolean;
+      dirtyTabIds: string[];
+    }
+  | {
+      kind: 'tabs';
+      mode: 'single' | 'right' | 'other' | 'all';
+      targetTabId?: string;
+      dirtyTabIds: string[];
+    };
+
 export default function App() {
   const isSecondaryWindow =
     Boolean(getDesktopBridge()?.isSecondaryWindow) ||
@@ -1025,7 +1038,7 @@ export default function App() {
   const [docTabs, setDocTabs] = useState<PdfDocumentTab[]>([]);
   const [activeDocTabId, setActiveDocTabId] = useState<string | null>(null);
   const [isRestoringWorkspace, setIsRestoringWorkspace] = useState<boolean>(
-    () => !isSecondaryWindow
+    () => !isSecondaryWindow && loadGeneralAppSettings().restoreTabsOnStartup
   );
   const [isDropZoneActive, setIsDropZoneActive] = useState<boolean>(false);
 
@@ -1860,7 +1873,8 @@ export default function App() {
   const [dirtyTabIds, setDirtyTabIds] = useState<Record<string, boolean>>({});
   const dirtyTabIdsRef = useRef<Record<string, boolean>>(dirtyTabIds);
   dirtyTabIdsRef.current = dirtyTabIds;
-  const [closeConfirmModalOpen, setCloseConfirmModalOpen] = useState<boolean>(false);
+  const [pendingCloseAction, setPendingCloseAction] = useState<PendingCloseAction | null>(null);
+  const closeConfirmModalOpen = pendingCloseAction !== null;
   const [closeConfirmSaving, setCloseConfirmSaving] = useState<boolean>(false);
   const cleanBaselineByTabRef = useRef<
     Record<
@@ -2049,6 +2063,52 @@ export default function App() {
     },
     [isSecondaryWindow, loadPersistedTabFilePaths]
   );
+
+  // Raw persistence helpers that bypass the isSecondaryWindow guard for Chrome-style last-window exit
+  const flushWindowSessionForNextStartup = useCallback(
+    async (snapshotTabs: PdfDocumentTab[], activeId: string | null) => {
+      const tabsWithBytes = snapshotTabs.filter(
+        (t): t is PdfDocumentTab & { pdfBytes: Uint8Array } => Boolean(t.pdfBytes)
+      );
+      const filePathMap: Record<string, string> = {};
+      for (const tab of tabsWithBytes) {
+        if (tab.filePath) {
+          filePathMap[tab.id] = tab.filePath;
+        }
+      }
+      try {
+        if (Object.keys(filePathMap).length === 0) {
+          window.localStorage.removeItem(TAB_FILE_PATHS_STORAGE_KEY);
+        } else {
+          window.localStorage.setItem(TAB_FILE_PATHS_STORAGE_KEY, JSON.stringify(filePathMap));
+        }
+      } catch {
+        // ignore storage errors
+      }
+      for (const tab of tabsWithBytes) {
+        await savePersistedTabBinaryRaw(
+          tab.id,
+          tab.originalRawPdfBytes || tab.pdfBytes,
+          tab.pdfBytes
+        );
+        await savePersistedTabStateRaw(extractTabStateForStorage(tab));
+      }
+      const persistedIds = tabsWithBytes.map((t) => t.id);
+      const activePersistedId =
+        activeId && persistedIds.includes(activeId) ? activeId : persistedIds[0] ?? null;
+      await savePersistedSessionMetaRaw(activePersistedId, persistedIds);
+    },
+    []
+  );
+
+  const clearPersistedSessionForBlankStartup = useCallback(async () => {
+    try {
+      window.localStorage.removeItem(TAB_FILE_PATHS_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    await savePersistedSessionMetaRaw(null, []);
+  }, []);
 
   const markTabClean = useCallback(
     (
@@ -2917,9 +2977,9 @@ export default function App() {
     ]
   );
 
-  // Restore persisted IndexedDB workspace tabs on startup (skip in secondary windows so they stay isolated)
+  // Restore persisted IndexedDB workspace tabs on startup (skip in secondary windows or when restoreTabsOnStartup is off)
   useEffect(() => {
-    if (isSecondaryWindow) {
+    if (isSecondaryWindow || !generalSettingsRef.current.restoreTabsOnStartup) {
       setIsRestoringWorkspace(false);
       return;
     }
@@ -3010,19 +3070,56 @@ export default function App() {
     desktop.setHasUnsavedChanges(hasAnyDirty);
   }, [dirtyTabIds]);
 
-  // Intercept desktop window close requests and prompt with Save / Don't Save / Cancel when dirty tabs exist
+  const handleWindowCloseRequestedRef = useRef<(info?: { isLastWindow?: boolean }) => void>(
+    () => {}
+  );
+  handleWindowCloseRequestedRef.current = (info?: { isLastWindow?: boolean }) => {
+    void (async () => {
+      const desktop = getDesktopBridge();
+      const isLastWindow = Boolean(info?.isLastWindow);
+      const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
+
+      // Case 1: Closing the last window with "Restore open tabs on startup" ON -> silently save session and close
+      if (isLastWindow && generalSettingsRef.current.restoreTabsOnStartup) {
+        try {
+          await flushWindowSessionForNextStartup(snapshotTabs, activeDocTabIdRef.current);
+        } catch (err) {
+          console.error('Failed to flush last-window session before close:', err);
+        }
+        await desktop?.forceCloseWindow?.();
+        return;
+      }
+
+      // Case 2: Non-last window OR "Restore open tabs on startup" OFF -> check for dirty tabs
+      const dirtyTabs = snapshotTabs.filter(
+        (t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes)
+      );
+      if (dirtyTabs.length === 0) {
+        if (isLastWindow && !generalSettingsRef.current.restoreTabsOnStartup) {
+          try {
+            await clearPersistedSessionForBlankStartup();
+          } catch (err) {
+            console.error('Failed to clear persisted session before close:', err);
+          }
+        }
+        await desktop?.forceCloseWindow?.();
+        return;
+      }
+
+      setPendingCloseAction({
+        kind: 'window',
+        isLastWindow,
+        dirtyTabIds: dirtyTabs.map((t) => t.id),
+      });
+    })();
+  };
+
+  // Intercept desktop window close requests (Chrome-style last-window session persistence + dirty save guard)
   useEffect(() => {
     const desktop = getDesktopBridge();
     if (!desktop?.onCloseRequested) return;
-    const unsubscribe = desktop.onCloseRequested(() => {
-      const noDirtyTabs =
-        Object.values(dirtyTabIdsRef.current).every((v) => !v) ||
-        !docTabsRef.current.some((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes));
-      if (noDirtyTabs) {
-        void desktop.forceCloseWindow?.();
-        return;
-      }
-      setCloseConfirmModalOpen(true);
+    const unsubscribe = desktop.onCloseRequested((info) => {
+      handleWindowCloseRequestedRef.current(info);
     });
     return () => {
       if (typeof unsubscribe === 'function') {
@@ -3292,6 +3389,7 @@ export default function App() {
   // Flush active tab scroll/state before browser unload or refresh
   useEffect(() => {
     const flushActiveTab = () => {
+      if (!generalSettingsRef.current.restoreTabsOnStartup) return;
       const currentTabId = activeDocTabIdRef.current;
       if (!currentTabId) return;
       const existing = docTabsRef.current.find((t) => t.id === currentTabId);
@@ -5530,8 +5628,8 @@ export default function App() {
     setSelectedAnnotationIds,
   ]);
 
-  // Close a document tab and activate neighbor or return to clean landing drop zone
-  const handleCloseDocTab = useCallback(
+  // Immediately close a document tab and activate neighbor or return to clean landing drop zone
+  const executeCloseDocTab = useCallback(
     (tabId: string) => {
       const currentList = buildActiveTabSnapshot(docTabsRef.current);
       const idx = currentList.findIndex((t) => t.id === tabId);
@@ -5570,8 +5668,8 @@ export default function App() {
     ]
   );
 
-  // Batch-close all tabs to the right of anchorTabId with full per-tab resource cleanup
-  const handleCloseTabsToRight = useCallback(
+  // Immediately batch-close all tabs to the right of anchorTabId with full per-tab resource cleanup
+  const executeCloseTabsToRight = useCallback(
     (anchorTabId: string) => {
       const currentList = buildActiveTabSnapshot(docTabsRef.current);
       const anchorIdx = currentList.findIndex((t) => t.id === anchorTabId);
@@ -5605,8 +5703,8 @@ export default function App() {
     [buildActiveTabSnapshot, cleanupClosedTabResources, hydrateTabToWorkspace]
   );
 
-  // Batch-close every tab except keepTabId with full per-tab resource cleanup
-  const handleCloseOtherTabs = useCallback(
+  // Immediately batch-close every tab except keepTabId with full per-tab resource cleanup
+  const executeCloseOtherTabs = useCallback(
     (keepTabId: string) => {
       const currentList = buildActiveTabSnapshot(docTabsRef.current);
       const keepTab = currentList.find((t) => t.id === keepTabId);
@@ -5634,8 +5732,8 @@ export default function App() {
     [buildActiveTabSnapshot, cleanupClosedTabResources, hydrateTabToWorkspace]
   );
 
-  // Batch-close all open tabs and reset workspace to clean empty landing state
-  const handleCloseAllTabs = useCallback(() => {
+  // Immediately batch-close all open tabs and reset workspace to clean empty landing state
+  const executeCloseAllTabs = useCallback(() => {
     const currentList = buildActiveTabSnapshot(docTabsRef.current);
     if (currentList.length === 0) return;
     if (currentList.length === 1 && !currentList[0]?.pdfBytes) return;
@@ -5646,6 +5744,93 @@ export default function App() {
     setDocTabs([]);
     resetWorkspaceToCleanEmpty();
   }, [buildActiveTabSnapshot, cleanupClosedTabResources, resetWorkspaceToCleanEmpty]);
+
+  // Guarded tab-close handlers that open the 3-button Save / Don't Save / Cancel modal if closing dirty tab(s)
+  const handleCloseDocTab = useCallback(
+    (tabId: string) => {
+      const target = docTabsRef.current.find((t) => t.id === tabId);
+      if (!target) return;
+      if (Boolean(dirtyTabIdsRef.current[target.id]) && Boolean(target.pdfBytes)) {
+        setPendingCloseAction({
+          kind: 'tabs',
+          mode: 'single',
+          targetTabId: tabId,
+          dirtyTabIds: [target.id],
+        });
+        return;
+      }
+      executeCloseDocTab(tabId);
+    },
+    [executeCloseDocTab]
+  );
+
+  const handleCloseTabsToRight = useCallback(
+    (anchorTabId: string) => {
+      const currentList = docTabsRef.current;
+      const anchorIdx = currentList.findIndex((t) => t.id === anchorTabId);
+      if (anchorIdx === -1 || anchorIdx >= currentList.length - 1) return;
+
+      const tabsToClose = currentList.slice(anchorIdx + 1);
+      const dirtyIds = tabsToClose
+        .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
+        .map((t) => t.id);
+      if (dirtyIds.length > 0) {
+        setPendingCloseAction({
+          kind: 'tabs',
+          mode: 'right',
+          targetTabId: anchorTabId,
+          dirtyTabIds: dirtyIds,
+        });
+        return;
+      }
+      executeCloseTabsToRight(anchorTabId);
+    },
+    [executeCloseTabsToRight]
+  );
+
+  const handleCloseOtherTabs = useCallback(
+    (keepTabId: string) => {
+      const currentList = docTabsRef.current;
+      const keepTab = currentList.find((t) => t.id === keepTabId);
+      if (!keepTab || currentList.length <= 1) return;
+
+      const tabsToClose = currentList.filter((t) => t.id !== keepTabId);
+      if (tabsToClose.length === 0) return;
+      const dirtyIds = tabsToClose
+        .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
+        .map((t) => t.id);
+      if (dirtyIds.length > 0) {
+        setPendingCloseAction({
+          kind: 'tabs',
+          mode: 'other',
+          targetTabId: keepTabId,
+          dirtyTabIds: dirtyIds,
+        });
+        return;
+      }
+      executeCloseOtherTabs(keepTabId);
+    },
+    [executeCloseOtherTabs]
+  );
+
+  const handleCloseAllTabs = useCallback(() => {
+    const currentList = docTabsRef.current;
+    if (currentList.length === 0) return;
+    if (currentList.length === 1 && !currentList[0]?.pdfBytes) return;
+
+    const dirtyIds = currentList
+      .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
+      .map((t) => t.id);
+    if (dirtyIds.length > 0) {
+      setPendingCloseAction({
+        kind: 'tabs',
+        mode: 'all',
+        dirtyTabIds: dirtyIds,
+      });
+      return;
+    }
+    executeCloseAllTabs();
+  }, [executeCloseAllTabs]);
 
   // Run 3-tier PDF sanitization in the background right after instant PDF.js open
   const startBackgroundSanitizationForTab = useCallback(
@@ -6854,34 +7039,60 @@ export default function App() {
           annotations: tab.annotations || [],
         })
       );
-      showToast(`Failed to save ${tab.fileName || 'document.pdf'} — window close cancelled.`);
+      showToast(`Failed to save ${tab.fileName || 'document.pdf'} — close cancelled.`);
       return false;
     }
   };
 
+  const executePendingCloseAction = async (action: PendingCloseAction) => {
+    if (action.kind === 'window') {
+      if (action.isLastWindow && !generalSettingsRef.current.restoreTabsOnStartup) {
+        try {
+          await clearPersistedSessionForBlankStartup();
+        } catch (err) {
+          console.error('Failed to clear persisted session before close:', err);
+        }
+      }
+      await getDesktopBridge()?.forceCloseWindow?.();
+      return;
+    }
+
+    if (action.mode === 'single' && action.targetTabId) {
+      executeCloseDocTab(action.targetTabId);
+    } else if (action.mode === 'right' && action.targetTabId) {
+      executeCloseTabsToRight(action.targetTabId);
+    } else if (action.mode === 'other' && action.targetTabId) {
+      executeCloseOtherTabs(action.targetTabId);
+    } else if (action.mode === 'all') {
+      executeCloseAllTabs();
+    }
+  };
+
   const handleConfirmCloseSaveAll = async () => {
-    if (closeConfirmSaving) return;
+    if (closeConfirmSaving || !pendingCloseAction) return;
+    const action = pendingCloseAction;
     setCloseConfirmSaving(true);
     setIsBusy(true);
     try {
       const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
+      const dirtyIdSet = new Set(action.dirtyTabIds);
       const dirtyTabs = snapshotTabs.filter(
-        (t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes)
+        (t) => dirtyIdSet.has(t.id) && Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes)
       );
       for (const tab of dirtyTabs) {
         if (deskewJobsByTab[tab.id]) {
           showToast(`Wait for scan straightening to finish on ${tab.fileName} before saving.`);
-          setCloseConfirmModalOpen(false);
+          setPendingCloseAction(null);
           return;
         }
         const ok = await saveDirtyTabForClose(tab);
         if (!ok) {
-          setCloseConfirmModalOpen(false);
+          setPendingCloseAction(null);
           return;
         }
       }
-      setCloseConfirmModalOpen(false);
-      await getDesktopBridge()?.forceCloseWindow?.();
+      setPendingCloseAction(null);
+      await executePendingCloseAction(action);
     } finally {
       setIsBusy(false);
       setCloseConfirmSaving(false);
@@ -6889,14 +7100,15 @@ export default function App() {
   };
 
   const handleConfirmCloseDontSave = () => {
-    if (closeConfirmSaving) return;
-    setCloseConfirmModalOpen(false);
-    void getDesktopBridge()?.forceCloseWindow?.();
+    if (closeConfirmSaving || !pendingCloseAction) return;
+    const action = pendingCloseAction;
+    setPendingCloseAction(null);
+    void executePendingCloseAction(action);
   };
 
   const handleConfirmCloseCancel = () => {
     if (closeConfirmSaving) return;
-    setCloseConfirmModalOpen(false);
+    setPendingCloseAction(null);
   };
 
   const notifyExportSanitizationAndToast = (
@@ -14856,7 +15068,7 @@ export default function App() {
 
         if (closeConfirmModalOpen) {
           if (!closeConfirmSaving) {
-            setCloseConfirmModalOpen(false);
+            setPendingCloseAction(null);
           }
           return;
         }
@@ -18765,9 +18977,11 @@ export default function App() {
       )}
       <OverlayPortal id="unsaved-close-confirm-modal" open={closeConfirmModalOpen}>
         {({ zIndex }) => {
+          const pendingDirtySet = new Set(pendingCloseAction?.dirtyTabIds ?? []);
           const unsavedTabs = docTabs.filter(
-            (t) => Boolean(dirtyTabIds[t.id]) && Boolean(t.pdfBytes)
+            (t) => pendingDirtySet.has(t.id) && Boolean(t.pdfBytes)
           );
+          const isTabClosePrompt = pendingCloseAction?.kind === 'tabs';
           return (
             <div
               role="dialog"
@@ -18805,7 +19019,11 @@ export default function App() {
 
                 <div className="px-4 py-3.5 space-y-3">
                   <p className="text-xs text-slate-700 leading-relaxed">
-                    {unsavedTabs.length === 1
+                    {isTabClosePrompt
+                      ? unsavedTabs.length === 1
+                        ? `"${unsavedTabs[0]?.fileName || 'This document'}" has unsaved changes. Do you want to save before closing this tab?`
+                        : `${unsavedTabs.length} tabs have unsaved changes. Do you want to save before closing them?`
+                      : unsavedTabs.length === 1
                       ? '1 open document has unsaved changes. Do you want to save before closing this window?'
                       : `${unsavedTabs.length} open documents have unsaved changes. Do you want to save before closing this window?`}
                   </p>

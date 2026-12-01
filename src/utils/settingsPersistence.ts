@@ -1195,6 +1195,7 @@ export const DEFAULT_GENERAL_APP_SETTINGS: GeneralAppSettings = {
   openPdfsInNewWindow: false,
   openDraggedImportedInNewWindow: true,
   permanentInsertionMode: true,
+  restoreTabsOnStartup: true,
 };
 
 export function loadGeneralAppSettings(): GeneralAppSettings {
@@ -1241,6 +1242,10 @@ export function loadGeneralAppSettings(): GeneralAppSettings {
       typeof saved.permanentInsertionMode === 'boolean'
         ? saved.permanentInsertionMode
         : DEFAULT_GENERAL_APP_SETTINGS.permanentInsertionMode,
+    restoreTabsOnStartup:
+      typeof saved.restoreTabsOnStartup === 'boolean'
+        ? saved.restoreTabsOnStartup
+        : DEFAULT_GENERAL_APP_SETTINGS.restoreTabsOnStartup,
   };
 }
 
