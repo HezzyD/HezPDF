@@ -1129,13 +1129,28 @@ export default function App() {
   } | null>(null);
   const tabContextMenuRef = useRef<HTMLDivElement | null>(null);
   const tabStripContainerRef = useRef<HTMLDivElement | null>(null);
+  const tabElementRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [tabStripWidth, setTabStripWidth] = useState<number>(0);
-  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
-  const draggingTabIdRef = useRef<string | null>(null);
-  const [dragOverTabState, setDragOverTabState] = useState<{
+  const [tabDragVisual, setTabDragVisual] = useState<{ tabId: string; offsetX: number } | null>(
+    null
+  );
+  const tabPointerDragRef = useRef<{
     tabId: string;
-    position: 'before' | 'after';
+    pointerId: number;
+    startClientX: number;
+    originClientX: number;
+    isDragging: boolean;
+    didReorder: boolean;
+    tabWidth: number;
+    gapPx: number;
+    stripMinLeft: number;
+    stripMaxRight: number;
+    widthsById: Record<string, number>;
+    prevBodyUserSelect: string;
   } | null>(null);
+  const tabPointerCleanupRef = useRef<(() => void) | null>(null);
+  const suppressNextTabClickRef = useRef<boolean>(false);
+  const pendingTabFlipsRef = useRef<Array<{ tabId: string; fromDeltaX: number }>>([]);
   const tabTextMeasureCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const [pageDimensions, setPageDimensions] = useState<Record<number, PageDimension>>({});
   const pageDimensionsRef = useRef<Record<number, PageDimension>>(pageDimensions);
@@ -5168,32 +5183,248 @@ export default function App() {
     }
   }, [showToast]);
 
-  // Drag-to-reorder open document tabs and persist the updated tab order
-  const handleReorderDocTabs = useCallback(
-    (sourceTabId: string, targetTabId: string, position: 'before' | 'after') => {
-      if (!sourceTabId || !targetTabId || sourceTabId === targetTabId) return;
-      const currentList = buildActiveTabSnapshot(docTabsRef.current);
-      const fromIdx = currentList.findIndex((t) => t.id === sourceTabId);
-      const targetIdx = currentList.findIndex((t) => t.id === targetTabId);
-      if (fromIdx === -1 || targetIdx === -1) return;
+  // Animate sibling tabs smoothly into their new slots after a live pointer-drag swap (FLIP)
+  useLayoutEffect(() => {
+    const flips = pendingTabFlipsRef.current;
+    if (flips.length === 0) return;
+    pendingTabFlipsRef.current = [];
+    for (const flip of flips) {
+      const el = tabElementRefs.current[flip.tabId];
+      if (el && typeof el.animate === 'function') {
+        el.animate(
+          [{ transform: `translateX(${flip.fromDeltaX}px)` }, { transform: 'translateX(0px)' }],
+          { duration: 150, easing: 'cubic-bezier(0.2, 0, 0, 1)' }
+        );
+      }
+    }
+  }, [docTabs]);
 
-      const nextTabs = [...currentList];
-      const [moved] = nextTabs.splice(fromIdx, 1);
-      const adjustedTargetIdx = nextTabs.findIndex((t) => t.id === targetTabId);
-      if (adjustedTargetIdx === -1) return;
-      const insertIdx = position === 'after' ? adjustedTargetIdx + 1 : adjustedTargetIdx;
-      nextTabs.splice(insertIdx, 0, moved);
+  // Ensure any active pointer-drag window listeners are cleaned up on unmount
+  useEffect(() => {
+    return () => {
+      tabPointerCleanupRef.current?.();
+      tabPointerCleanupRef.current = null;
+    };
+  }, []);
 
-      if (nextTabs.every((t, i) => t.id === currentList[i]?.id)) return;
+  // Chrome-style pointer-event live dragging to reorder open document tabs (avoids HTML5 DnD conflicts on WebView2)
+  const handleTabPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>, tabId: string) => {
+      if (e.button !== 0) return;
+      if ((e.target as HTMLElement | null)?.closest('[data-tab-close-btn="true"]')) return;
+      if (docTabsRef.current.length <= 1) return;
 
-      docTabsRef.current = nextTabs;
-      setDocTabs(nextTabs);
-      const persistedIds = nextTabs.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
-      const activeTab = nextTabs.find((t) => t.id === activeDocTabIdRef.current);
-      void savePersistedSessionMeta(
-        activeTab?.pdfBytes ? activeTab.id : persistedIds[0] ?? null,
-        persistedIds
-      );
+      tabPointerCleanupRef.current?.();
+      tabPointerCleanupRef.current = null;
+
+      const dragState = {
+        tabId,
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        originClientX: e.clientX,
+        isDragging: false,
+        didReorder: false,
+        tabWidth: 0,
+        gapPx: 4,
+        stripMinLeft: 0,
+        stripMaxRight: 0,
+        widthsById: {} as Record<string, number>,
+        prevBodyUserSelect: '',
+      };
+      tabPointerDragRef.current = dragState;
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        const drag = tabPointerDragRef.current;
+        if (!drag || moveEvent.pointerId !== drag.pointerId) return;
+
+        if (!drag.isDragging) {
+          if (Math.abs(moveEvent.clientX - drag.startClientX) < 5) {
+            return;
+          }
+          const tabs = docTabsRef.current;
+          if (tabs.length <= 1) return;
+
+          const widthsById: Record<string, number> = {};
+          let firstLeft = Number.POSITIVE_INFINITY;
+          let lastRight = Number.NEGATIVE_INFINITY;
+          let measuredGap: number | null = null;
+          let prevRight: number | null = null;
+
+          for (const t of tabs) {
+            const el = tabElementRefs.current[t.id];
+            if (!el) continue;
+            const rect = el.getBoundingClientRect();
+            widthsById[t.id] = rect.width;
+            if (rect.left < firstLeft) firstLeft = rect.left;
+            if (rect.right > lastRight) lastRight = rect.right;
+            if (prevRight !== null && measuredGap === null) {
+              const g = rect.left - prevRight;
+              if (g >= 0 && g <= 24) {
+                measuredGap = g;
+              }
+            }
+            prevRight = rect.right;
+          }
+
+          const draggedWidth = widthsById[drag.tabId];
+          if (!draggedWidth || !Number.isFinite(firstLeft) || !Number.isFinite(lastRight)) {
+            return;
+          }
+
+          drag.isDragging = true;
+          drag.tabWidth = draggedWidth;
+          drag.gapPx = measuredGap ?? 4;
+          drag.stripMinLeft = firstLeft;
+          drag.stripMaxRight = lastRight;
+          drag.widthsById = widthsById;
+          drag.prevBodyUserSelect = document.body.style.userSelect;
+          document.body.style.userSelect = 'none';
+          setTabModeMenu(null);
+          setTabContextMenu(null);
+        }
+
+        const currentTabs = docTabsRef.current;
+        let idx = currentTabs.findIndex((t) => t.id === drag.tabId);
+        if (idx === -1) return;
+
+        const computeNaturalLeft = (tabsList: PdfDocumentTab[], targetIdx: number): number => {
+          let x = drag.stripMinLeft;
+          for (let i = 0; i < targetIdx; i++) {
+            const w = drag.widthsById[tabsList[i].id] ?? drag.tabWidth;
+            x += w + drag.gapPx;
+          }
+          return x;
+        };
+
+        let workingTabs = currentTabs;
+        let naturalLeft = computeNaturalLeft(workingTabs, idx);
+        let minDeltaX = drag.stripMinLeft - naturalLeft;
+        let maxDeltaX = drag.stripMaxRight - drag.tabWidth - naturalLeft;
+        let clampedDeltaX = Math.max(
+          minDeltaX,
+          Math.min(maxDeltaX, moveEvent.clientX - drag.originClientX)
+        );
+        let visualMidX = naturalLeft + clampedDeltaX + drag.tabWidth / 2;
+
+        let swappedThisMove = false;
+        const flipsToQueue: Array<{ tabId: string; fromDeltaX: number }> = [];
+
+        // Live swap right whenever dragged tab's midpoint crosses the right neighbor's midpoint
+        while (idx < workingTabs.length - 1) {
+          const rightTab = workingTabs[idx + 1];
+          const rightW = drag.widthsById[rightTab.id] ?? drag.tabWidth;
+          const rightMidX = naturalLeft + drag.tabWidth + drag.gapPx + rightW / 2;
+          if (visualMidX > rightMidX) {
+            if (!swappedThisMove) {
+              workingTabs = buildActiveTabSnapshot(workingTabs);
+              swappedThisMove = true;
+            }
+            const next = [...workingTabs];
+            const tmp = next[idx];
+            next[idx] = next[idx + 1];
+            next[idx + 1] = tmp;
+            workingTabs = next;
+
+            const shift = rightW + drag.gapPx;
+            drag.originClientX += shift;
+            naturalLeft += shift;
+            idx += 1;
+            flipsToQueue.push({ tabId: rightTab.id, fromDeltaX: drag.tabWidth + drag.gapPx });
+
+            minDeltaX = drag.stripMinLeft - naturalLeft;
+            maxDeltaX = drag.stripMaxRight - drag.tabWidth - naturalLeft;
+            clampedDeltaX = Math.max(
+              minDeltaX,
+              Math.min(maxDeltaX, moveEvent.clientX - drag.originClientX)
+            );
+            visualMidX = naturalLeft + clampedDeltaX + drag.tabWidth / 2;
+          } else {
+            break;
+          }
+        }
+
+        // Live swap left whenever dragged tab's midpoint crosses the left neighbor's midpoint
+        while (idx > 0) {
+          const leftTab = workingTabs[idx - 1];
+          const leftW = drag.widthsById[leftTab.id] ?? drag.tabWidth;
+          const leftMidX = naturalLeft - drag.gapPx - leftW / 2;
+          if (visualMidX < leftMidX) {
+            if (!swappedThisMove) {
+              workingTabs = buildActiveTabSnapshot(workingTabs);
+              swappedThisMove = true;
+            }
+            const next = [...workingTabs];
+            const tmp = next[idx];
+            next[idx] = next[idx - 1];
+            next[idx - 1] = tmp;
+            workingTabs = next;
+
+            const shift = leftW + drag.gapPx;
+            drag.originClientX -= shift;
+            naturalLeft -= shift;
+            idx -= 1;
+            flipsToQueue.push({ tabId: leftTab.id, fromDeltaX: -(drag.tabWidth + drag.gapPx) });
+
+            minDeltaX = drag.stripMinLeft - naturalLeft;
+            maxDeltaX = drag.stripMaxRight - drag.tabWidth - naturalLeft;
+            clampedDeltaX = Math.max(
+              minDeltaX,
+              Math.min(maxDeltaX, moveEvent.clientX - drag.originClientX)
+            );
+            visualMidX = naturalLeft + clampedDeltaX + drag.tabWidth / 2;
+          } else {
+            break;
+          }
+        }
+
+        if (swappedThisMove) {
+          drag.didReorder = true;
+          pendingTabFlipsRef.current.push(...flipsToQueue);
+          docTabsRef.current = workingTabs;
+          setDocTabs(workingTabs);
+        }
+
+        setTabDragVisual({ tabId: drag.tabId, offsetX: clampedDeltaX });
+      };
+
+      const finishDrag = (endEvent?: PointerEvent) => {
+        const drag = tabPointerDragRef.current;
+        if (!drag) return;
+        if (endEvent && endEvent.pointerId !== drag.pointerId) return;
+
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerCancel);
+        tabPointerCleanupRef.current = null;
+        tabPointerDragRef.current = null;
+
+        if (drag.isDragging) {
+          document.body.style.userSelect = drag.prevBodyUserSelect;
+          setTabDragVisual(null);
+          suppressNextTabClickRef.current = true;
+          window.setTimeout(() => {
+            suppressNextTabClickRef.current = false;
+          }, 0);
+
+          if (drag.didReorder) {
+            const finalTabs = docTabsRef.current;
+            const persistedIds = finalTabs.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
+            const activeTab = finalTabs.find((t) => t.id === activeDocTabIdRef.current);
+            void savePersistedSessionMeta(
+              activeTab?.pdfBytes ? activeTab.id : persistedIds[0] ?? null,
+              persistedIds
+            );
+          }
+        }
+      };
+
+      const onPointerUp = (upEvent: PointerEvent) => finishDrag(upEvent);
+      const onPointerCancel = (cancelEvent: PointerEvent) => finishDrag(cancelEvent);
+
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerCancel);
+      tabPointerCleanupRef.current = () => finishDrag();
     },
     [buildActiveTabSnapshot]
   );
@@ -6216,7 +6447,7 @@ export default function App() {
   // Open files supplied by the native desktop bridge (file dialog, double-click association, or CLI args)
   const handleOpenDesktopFiles = async (
     files: DesktopOpenedFile[],
-    sourceKind: 'os' | 'import' = 'os',
+    sourceKind: 'os' | 'drag-drop' | 'import' = 'os',
     forceCurrentWindow = false
   ) => {
     const validSources = files
@@ -6246,7 +6477,7 @@ export default function App() {
       if (files && files.length > 0) {
         void handleOpenDesktopFilesRef.current(
           files,
-          'os',
+          options?.sourceKind ?? 'os',
           Boolean(options?.targetCurrentWindow)
         );
       }
@@ -16326,9 +16557,8 @@ export default function App() {
               const tabWidthPx = computedTabWidthsById[tab.id] ?? 240;
               const isMicroTab = tabWidthPx < 44;
               const isCompactTab = tabWidthPx >= 44 && tabWidthPx < 64;
-              const isDraggingThis = draggingTabId === tab.id;
-              const dropIndicator =
-                dragOverTabState?.tabId === tab.id ? dragOverTabState.position : null;
+              const isDraggingThis = tabDragVisual?.tabId === tab.id;
+              const dragOffsetX = isDraggingThis ? tabDragVisual.offsetX : 0;
               const tooltipBase = tab.filePath ? `${tab.fileName}\n${tab.filePath}` : tab.fileName;
               const tabTooltip = isActive
                 ? `${tooltipBase}\nClick to switch view mode (${
@@ -16339,63 +16569,21 @@ export default function App() {
               return (
                 <div
                   key={tab.id}
+                  ref={(el) => {
+                    if (el) {
+                      tabElementRefs.current[tab.id] = el;
+                    } else {
+                      delete tabElementRefs.current[tab.id];
+                    }
+                  }}
                   role="tab"
                   aria-selected={isActive}
                   data-active-tab-mode-trigger={isActive ? 'true' : undefined}
-                  draggable
-                  style={{ width: `${tabWidthPx}px` }}
-                  onDragStart={(e) => {
-                    draggingTabIdRef.current = tab.id;
-                    setDraggingTabId(tab.id);
-                    setTabModeMenu(null);
-                    setTabContextMenu(null);
-                    e.dataTransfer.effectAllowed = 'move';
-                    e.dataTransfer.setData('text/hezpdf-tab-id', tab.id);
+                  style={{
+                    width: `${tabWidthPx}px`,
+                    transform: isDraggingThis ? `translateX(${dragOffsetX}px)` : undefined,
                   }}
-                  onDragOver={(e) => {
-                    const sourceId = draggingTabIdRef.current;
-                    if (!sourceId || sourceId === tab.id) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    e.dataTransfer.dropEffect = 'move';
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const position: 'before' | 'after' =
-                      e.clientX - rect.left < rect.width / 2 ? 'before' : 'after';
-                    setDragOverTabState((prev) =>
-                      prev && prev.tabId === tab.id && prev.position === position
-                        ? prev
-                        : { tabId: tab.id, position }
-                    );
-                  }}
-                  onDragLeave={(e) => {
-                    if (!draggingTabIdRef.current) return;
-                    if (
-                      e.relatedTarget &&
-                      e.currentTarget.contains(e.relatedTarget as Node)
-                    ) {
-                      return;
-                    }
-                    setDragOverTabState((prev) => (prev?.tabId === tab.id ? null : prev));
-                  }}
-                  onDrop={(e) => {
-                    const sourceId =
-                      draggingTabIdRef.current || e.dataTransfer.getData('text/hezpdf-tab-id');
-                    if (!sourceId) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const position: 'before' | 'after' =
-                      e.clientX - rect.left < rect.width / 2 ? 'before' : 'after';
-                    draggingTabIdRef.current = null;
-                    setDraggingTabId(null);
-                    setDragOverTabState(null);
-                    handleReorderDocTabs(sourceId, tab.id, position);
-                  }}
-                  onDragEnd={() => {
-                    draggingTabIdRef.current = null;
-                    setDraggingTabId(null);
-                    setDragOverTabState(null);
-                  }}
+                  onPointerDown={(e) => handleTabPointerDown(e, tab.id)}
                   onMouseDown={(e) => {
                     if (e.button === 1) {
                       e.preventDefault();
@@ -16432,6 +16620,10 @@ export default function App() {
                     });
                   }}
                   onClick={(e) => {
+                    if (suppressNextTabClickRef.current) {
+                      suppressNextTabClickRef.current = false;
+                      return;
+                    }
                     setTabContextMenu(null);
                     if (isActive) {
                       const rect = e.currentTarget.getBoundingClientRect();
@@ -16456,8 +16648,10 @@ export default function App() {
                       : isCompactTab
                       ? 'gap-1 px-1'
                       : 'gap-1.5 pl-2 pr-1.5'
-                  } text-xs rounded-t-md cursor-pointer select-none transition-colors shrink-0 ${
-                    isDraggingThis ? 'opacity-50' : ''
+                  } text-xs rounded-t-md select-none shrink-0 ${
+                    isDraggingThis
+                      ? 'z-30 shadow-md ring-1 ring-slate-400/50 cursor-grabbing will-change-transform'
+                      : 'cursor-pointer transition-colors'
                   } ${
                     isActive
                       ? isBlueprintTab
@@ -16466,14 +16660,6 @@ export default function App() {
                       : 'bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white border-t border-x border-slate-700/80'
                   }`}
                 >
-                  {dropIndicator && (
-                    <span
-                      aria-hidden="true"
-                      className={`pointer-events-none absolute top-0.5 bottom-0.5 w-0.5 rounded-full bg-blue-400 ${
-                        dropIndicator === 'before' ? '-left-[3px]' : '-right-[3px]'
-                      }`}
-                    />
-                  )}
                   {isMicroTab ? (
                     <>
                       {isDirty && (
@@ -16488,8 +16674,9 @@ export default function App() {
                       {isActive ? (
                         <button
                           type="button"
-                          draggable={false}
+                          data-tab-close-btn="true"
                           aria-label={`Close ${tab.fileName}`}
+                          onPointerDown={(e) => e.stopPropagation()}
                           onMouseDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -16542,8 +16729,9 @@ export default function App() {
                       )}
                       <button
                         type="button"
-                        draggable={false}
+                        data-tab-close-btn="true"
                         aria-label={`Close ${tab.fileName}`}
+                        onPointerDown={(e) => e.stopPropagation()}
                         onMouseDown={(e) => e.stopPropagation()}
                         onClick={(e) => {
                           e.stopPropagation();

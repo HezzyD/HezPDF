@@ -63,7 +63,10 @@ export interface HezPdfDesktopBridge {
   ) => Promise<void>;
   revealInExplorer?: (path: string) => Promise<void>;
   onOpenFileRequest?: (
-    cb: (files: DesktopOpenedFile[], options?: { targetCurrentWindow?: boolean }) => void
+    cb: (
+      files: DesktopOpenedFile[],
+      options?: { targetCurrentWindow?: boolean; sourceKind?: 'os' | 'drag-drop' }
+    ) => void
   ) => () => void;
   setHasUnsavedChanges?: (hasUnsaved: boolean) => void;
   forceCloseWindow?: () => Promise<void>;
