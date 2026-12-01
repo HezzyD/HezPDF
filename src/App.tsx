@@ -5178,179 +5178,12 @@ export default function App() {
     });
   }, []);
 
-  // Close a document tab and activate neighbor or return to clean landing drop zone
-  const handleCloseDocTab = useCallback(
-    (tabId: string) => {
-      const currentList = buildActiveTabSnapshot(docTabsRef.current);
-      const idx = currentList.findIndex((t) => t.id === tabId);
-      if (idx === -1) return;
-
-      cancelOcrJobForTab(tabId);
-      cancelDeskewJobForTab(tabId);
-      cancelDocSnapTasks(tabId);
-      invalidateDocSnapTargets(tabId);
-      pageRenderCache.destroyTabPdfDoc(tabId);
-      pageRenderCache.invalidateTab(tabId);
-      void deleteUndoBlobsForTab(tabId);
-      clearBlueprintSheetMetaCache(tabId);
-      clearPageDataHubTab(tabId);
-      getOcrGeometryEngine().clearDocCache(tabId);
-      delete bgSanitizePromisesRef.current[tabId];
-      setBgSanitizeProgressByTab((prev) => {
-        if (!(tabId in prev)) return prev;
-        const next = { ...prev };
-        delete next[tabId];
-        return next;
-      });
-      setOcrJobsByTab((prev) => {
-        if (!(tabId in prev)) return prev;
-        const next = { ...prev };
-        delete next[tabId];
-        return next;
-      });
-      setDeskewJobsByTab((prev) => {
-        if (!(tabId in prev)) return prev;
-        const next = { ...prev };
-        delete next[tabId];
-        return next;
-      });
-      setPostOcrHeadsUpByTab((prev) => {
-        if (!(tabId in prev)) return prev;
-        const next = { ...prev };
-        delete next[tabId];
-        return next;
-      });
-      setStraightenInspectionByTab((prev) => {
-        if (!(tabId in prev)) return prev;
-        const next = { ...prev };
-        delete next[tabId];
-        return next;
-      });
-      setDeskewDiagnosticsByTab((prev) => {
-        if (!(tabId in prev)) return prev;
-        const next = { ...prev };
-        delete next[tabId];
-        return next;
-      });
-      setDeskewBatchSummaryByTab((prev) => {
-        if (!(tabId in prev)) return prev;
-        const next = { ...prev };
-        delete next[tabId];
-        return next;
-      });
-
-      const remaining = currentList.filter((t) => t.id !== tabId);
-      delete tabScrollMapRef.current[tabId];
-      delete viewHistoryByTabRef.current[tabId];
-      delete pageTransformHistoryByTabRef.current[tabId];
-      delete savedFileHandleByTabRef.current[tabId];
-      delete printSettingsByTabRef.current[tabId];
-      delete cleanBaselineByTabRef.current[tabId];
-      deletePersistedTabFilePath(tabId);
-      setDirtyTabIds((prev) => {
-        if (!(tabId in prev)) return prev;
-        const next = { ...prev };
-        delete next[tabId];
-        return next;
-      });
-      autoScanTriggeredTabsRef.current.delete(tabId);
-      setAutoScanRunningByTab((prev) => {
-        if (!(tabId in prev)) return prev;
-        const next = { ...prev };
-        delete next[tabId];
-        return next;
-      });
-      setPageQueueModeByTab((prev) => {
-        if (!(tabId in prev)) return prev;
-        const next = { ...prev };
-        delete next[tabId];
-        return next;
-      });
-      void deletePersistedTab(tabId);
-      setDocTabs(remaining);
-      const persistedIds = remaining.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
-
-      if (activeDocTabIdRef.current === tabId) {
-        if (remaining.length > 0) {
-          const nextTab = remaining[Math.min(idx, remaining.length - 1)];
-          void savePersistedSessionMeta(
-            nextTab.pdfBytes ? nextTab.id : persistedIds[0] ?? null,
-            persistedIds
-          );
-          hydrateTabToWorkspace(nextTab);
-        } else {
-          clearViewHistoryTimers();
-          viewHistoryRestoreNonceRef.current += 1;
-          isRestoringViewRef.current = false;
-          syncActiveTabViewHistoryState(null);
-          pendingScrollRestoreRef.current = null;
-          setActiveDocTabId(null);
-          setOriginalRawPdfBytes(null);
-          setPdfBytes(null);
-          setPdfDoc(null);
-          setNumPages(0);
-          setFileName('');
-          setPageDimensions({});
-          setImportedPageGroups([]);
-          setPageQueues([]);
-          setActivePageQueueId(null);
-          resetAutoAddSession();
-          setLastQueuedPage(null);
-          setAnnotations([]);
-          setUndoStack([]);
-          setRedoStack([]);
-          setSelectedAnnotationIds([]);
-          setRichTextSelection(null);
-          setInsertionMode(false);
-          setInsertionModalOpen(false);
-          setOcrBlocks([]);
-          setOcrPageMeta({});
-          setDetectedLinesByPage({});
-          setPageTriageByPage({});
-          setSearchMatches([]);
-          setSearchHasUnocrdScannedPage(false);
-          setActiveDebugHighlight(null);
-          setCurrentPage(1);
-          if (lockedToolRef.current === null) {
-            setActiveTab((prev) => (prev === 'format' || prev === 'align' ? 'home' : prev));
-          }
-          void savePersistedSessionMeta(null, []);
-        }
-      } else {
-        const activeTabObj = remaining.find((t) => t.id === activeDocTabIdRef.current);
-        void savePersistedSessionMeta(
-          activeTabObj?.pdfBytes ? activeTabObj.id : persistedIds[0] ?? null,
-          persistedIds
-        );
-      }
-    },
-    [
-      buildActiveTabSnapshot,
-      cancelOcrJobForTab,
-      clearViewHistoryTimers,
-      deletePersistedTabFilePath,
-      hydrateTabToWorkspace,
-      syncActiveTabViewHistoryState,
-      setAnnotations,
-      setUndoStack,
-      setRedoStack,
-      setSelectedAnnotationIds,
-    ]
-  );
-
-  // Batch-close all tabs to the right of anchorTabId with full per-tab resource cleanup
-  const handleCloseTabsToRight = useCallback(
-    (anchorTabId: string) => {
-      const currentList = buildActiveTabSnapshot(docTabsRef.current);
-      const anchorIdx = currentList.findIndex((t) => t.id === anchorTabId);
-      if (anchorIdx === -1 || anchorIdx >= currentList.length - 1) return;
-
-      const tabsToClose = currentList.slice(anchorIdx + 1);
-      const closedIdSet = new Set(tabsToClose.map((t) => t.id));
-      const remaining = currentList.slice(0, anchorIdx + 1);
-
-      for (const tab of tabsToClose) {
-        const tabId = tab.id;
+  // Shared per-tab resource cleanup for single and batch tab closes
+  const cleanupClosedTabResources = useCallback(
+    (tabIds: string[]) => {
+      if (tabIds.length === 0) return;
+      const closedIdSet = new Set(tabIds);
+      for (const tabId of tabIds) {
         cancelOcrJobForTab(tabId);
         cancelDeskewJobForTab(tabId);
         cancelDocSnapTasks(tabId);
@@ -5399,6 +5232,109 @@ export default function App() {
       setDirtyTabIds(omitClosedTabs);
       setAutoScanRunningByTab(omitClosedTabs);
       setPageQueueModeByTab(omitClosedTabs);
+    },
+    [cancelOcrJobForTab, cancelDeskewJobForTab, deletePersistedTabFilePath]
+  );
+
+  // Reset active workspace state to clean landing drop zone when zero tabs remain
+  const resetWorkspaceToCleanEmpty = useCallback(() => {
+    clearViewHistoryTimers();
+    viewHistoryRestoreNonceRef.current += 1;
+    isRestoringViewRef.current = false;
+    syncActiveTabViewHistoryState(null);
+    pendingScrollRestoreRef.current = null;
+    setActiveDocTabId(null);
+    setOriginalRawPdfBytes(null);
+    setPdfBytes(null);
+    setPdfDoc(null);
+    setNumPages(0);
+    setFileName('');
+    setPageDimensions({});
+    setImportedPageGroups([]);
+    setPageQueues([]);
+    setActivePageQueueId(null);
+    resetAutoAddSession();
+    setLastQueuedPage(null);
+    setAnnotations([]);
+    setUndoStack([]);
+    setRedoStack([]);
+    setSelectedAnnotationIds([]);
+    setRichTextSelection(null);
+    setInsertionMode(false);
+    setInsertionModalOpen(false);
+    setOcrBlocks([]);
+    setOcrPageMeta({});
+    setDetectedLinesByPage({});
+    setPageTriageByPage({});
+    setSearchMatches([]);
+    setSearchHasUnocrdScannedPage(false);
+    setActiveDebugHighlight(null);
+    setCurrentPage(1);
+    if (lockedToolRef.current === null) {
+      setActiveTab((prev) => (prev === 'format' || prev === 'align' ? 'home' : prev));
+    }
+    void savePersistedSessionMeta(null, []);
+  }, [
+    clearViewHistoryTimers,
+    syncActiveTabViewHistoryState,
+    setAnnotations,
+    setUndoStack,
+    setRedoStack,
+    setSelectedAnnotationIds,
+  ]);
+
+  // Close a document tab and activate neighbor or return to clean landing drop zone
+  const handleCloseDocTab = useCallback(
+    (tabId: string) => {
+      const currentList = buildActiveTabSnapshot(docTabsRef.current);
+      const idx = currentList.findIndex((t) => t.id === tabId);
+      if (idx === -1) return;
+
+      cleanupClosedTabResources([tabId]);
+      const remaining = currentList.filter((t) => t.id !== tabId);
+      docTabsRef.current = remaining;
+      setDocTabs(remaining);
+      const persistedIds = remaining.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
+
+      if (activeDocTabIdRef.current === tabId) {
+        if (remaining.length > 0) {
+          const nextTab = remaining[Math.min(idx, remaining.length - 1)];
+          void savePersistedSessionMeta(
+            nextTab.pdfBytes ? nextTab.id : persistedIds[0] ?? null,
+            persistedIds
+          );
+          hydrateTabToWorkspace(nextTab);
+        } else {
+          resetWorkspaceToCleanEmpty();
+        }
+      } else {
+        const activeTabObj = remaining.find((t) => t.id === activeDocTabIdRef.current);
+        void savePersistedSessionMeta(
+          activeTabObj?.pdfBytes ? activeTabObj.id : persistedIds[0] ?? null,
+          persistedIds
+        );
+      }
+    },
+    [
+      buildActiveTabSnapshot,
+      cleanupClosedTabResources,
+      hydrateTabToWorkspace,
+      resetWorkspaceToCleanEmpty,
+    ]
+  );
+
+  // Batch-close all tabs to the right of anchorTabId with full per-tab resource cleanup
+  const handleCloseTabsToRight = useCallback(
+    (anchorTabId: string) => {
+      const currentList = buildActiveTabSnapshot(docTabsRef.current);
+      const anchorIdx = currentList.findIndex((t) => t.id === anchorTabId);
+      if (anchorIdx === -1 || anchorIdx >= currentList.length - 1) return;
+
+      const tabsToClose = currentList.slice(anchorIdx + 1);
+      const closedIdSet = new Set(tabsToClose.map((t) => t.id));
+      const remaining = currentList.slice(0, anchorIdx + 1);
+
+      cleanupClosedTabResources(tabsToClose.map((t) => t.id));
 
       docTabsRef.current = remaining;
       setDocTabs(remaining);
@@ -5419,14 +5355,50 @@ export default function App() {
         );
       }
     },
-    [
-      buildActiveTabSnapshot,
-      cancelOcrJobForTab,
-      cancelDeskewJobForTab,
-      deletePersistedTabFilePath,
-      hydrateTabToWorkspace,
-    ]
+    [buildActiveTabSnapshot, cleanupClosedTabResources, hydrateTabToWorkspace]
   );
+
+  // Batch-close every tab except keepTabId with full per-tab resource cleanup
+  const handleCloseOtherTabs = useCallback(
+    (keepTabId: string) => {
+      const currentList = buildActiveTabSnapshot(docTabsRef.current);
+      const keepTab = currentList.find((t) => t.id === keepTabId);
+      if (!keepTab || currentList.length <= 1) return;
+
+      const tabsToClose = currentList.filter((t) => t.id !== keepTabId);
+      if (tabsToClose.length === 0) return;
+      const closedIdSet = new Set(tabsToClose.map((t) => t.id));
+      const remaining = [keepTab];
+
+      cleanupClosedTabResources(tabsToClose.map((t) => t.id));
+
+      docTabsRef.current = remaining;
+      setDocTabs(remaining);
+      const persistedIds = remaining.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
+      void savePersistedSessionMeta(
+        keepTab.pdfBytes ? keepTab.id : persistedIds[0] ?? null,
+        persistedIds
+      );
+
+      if (activeDocTabIdRef.current && closedIdSet.has(activeDocTabIdRef.current)) {
+        hydrateTabToWorkspace(keepTab);
+      }
+    },
+    [buildActiveTabSnapshot, cleanupClosedTabResources, hydrateTabToWorkspace]
+  );
+
+  // Batch-close all open tabs and reset workspace to clean empty landing state
+  const handleCloseAllTabs = useCallback(() => {
+    const currentList = buildActiveTabSnapshot(docTabsRef.current);
+    if (currentList.length === 0) return;
+    if (currentList.length === 1 && !currentList[0]?.pdfBytes) return;
+
+    cleanupClosedTabResources(currentList.map((t) => t.id));
+
+    docTabsRef.current = [];
+    setDocTabs([]);
+    resetWorkspaceToCleanEmpty();
+  }, [buildActiveTabSnapshot, cleanupClosedTabResources, resetWorkspaceToCleanEmpty]);
 
   // Run 3-tier PDF sanitization in the background right after instant PDF.js open
   const startBackgroundSanitizationForTab = useCallback(
@@ -16107,7 +16079,7 @@ export default function App() {
                     e.stopPropagation();
                     setTabModeMenu(null);
                     const menuWidth = 200;
-                    const menuHeight = tab.filePath ? 128 : 88;
+                    const menuHeight = tab.filePath ? 196 : 156;
                     const left = Math.max(
                       8,
                       Math.min(e.clientX, window.innerWidth - menuWidth - 8)
@@ -16355,6 +16327,8 @@ export default function App() {
                 tabContextMenu ? (() => {
                   const desktopReveal = getDesktopBridge()?.revealInExplorer;
                   const revealPath = tabContextMenu.filePath;
+                  const canCloseAll = !(docTabs.length <= 1 && !docTabs[0]?.pdfBytes);
+                  const canCloseOthers = docTabs.length > 1;
                   const anchorIdx = docTabs.findIndex((t) => t.id === tabContextMenu.tabId);
                   const hasTabsToRight = anchorIdx !== -1 && anchorIdx < docTabs.length - 1;
                   return (
@@ -16383,6 +16357,37 @@ export default function App() {
                         <span>New Blank Window</span>
                       </button>
                       <div className="my-1 border-t border-slate-100" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!canCloseAll}
+                        onClick={() => {
+                          if (!canCloseAll) return;
+                          setTabContextMenu(null);
+                          setTabModeMenu(null);
+                          handleCloseAllTabs();
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-700"
+                      >
+                        <X className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        <span>Close all tabs</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!canCloseOthers}
+                        onClick={() => {
+                          if (!canCloseOthers) return;
+                          const targetTabId = tabContextMenu.tabId;
+                          setTabContextMenu(null);
+                          setTabModeMenu(null);
+                          handleCloseOtherTabs(targetTabId);
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-700"
+                      >
+                        <X className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        <span>Close other tabs</span>
+                      </button>
                       <button
                         type="button"
                         role="menuitem"

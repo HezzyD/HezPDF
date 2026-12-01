@@ -534,6 +534,43 @@ function hydrateExtractedFieldsFromPayload(
   };
 }
 
+async function mergeExternalAnnotations(
+  basePdfBytes: Uint8Array,
+  restoredAnnotations: PdfAnnotation[]
+): Promise<{
+  pdfBytes: Uint8Array;
+  annotations: PdfAnnotation[];
+  ingestedCount: number;
+}> {
+  let ingested: { cleanedBytes: Uint8Array; ingestedAnnotations: PdfAnnotation[] };
+  try {
+    ingested = await ingestPdfAnnotations(basePdfBytes);
+  } catch (err) {
+    console.warn('[HezPDF] Failed ingesting external PDF annotations on .hez restore:', err);
+    ingested = { cleanedBytes: basePdfBytes, ingestedAnnotations: [] };
+  }
+
+  if (ingested.ingestedAnnotations.length === 0) {
+    return {
+      pdfBytes: basePdfBytes,
+      annotations: restoredAnnotations,
+      ingestedCount: 0,
+    };
+  }
+
+  const existingIds = new Set(restoredAnnotations.map((a) => a.id));
+  const merged = [
+    ...restoredAnnotations,
+    ...ingested.ingestedAnnotations.filter((a) => !existingIds.has(a.id)),
+  ];
+
+  return {
+    pdfBytes: ingested.cleanedBytes,
+    annotations: merged,
+    ingestedCount: ingested.ingestedAnnotations.length,
+  };
+}
+
 /**
  * Inspects EVERY opened PDF (or .hez) bytes directly via pdf-lib without skipping
  * based on file extension:
@@ -572,9 +609,16 @@ async function inspectAndRestoreHezProject(
         const cleanBaseBytes = await pdfDoc.save({ useObjectStreams: false });
         const resolvedPageCount = Math.max(1, pdfDoc.getPageCount());
         const hydrated = hydrateExtractedFieldsFromPayload(parsed, resolvedPageCount);
+        const externalMerged = await mergeExternalAnnotations(cleanBaseBytes, hydrated.annotations);
+        const externalNote =
+          externalMerged.ingestedCount > 0
+            ? `, ingested ${externalMerged.ingestedCount} external annotation${
+                externalMerged.ingestedCount === 1 ? '' : 's'
+              }`
+            : '';
 
         console.debug(
-          `[HezPDF] Restored .hez project (${hydrated.annotations.length} annotations), stripped ${strippedOverlayCount} overlay stream${
+          `[HezPDF] Restored .hez project (${hydrated.annotations.length} annotations${externalNote}), stripped ${strippedOverlayCount} overlay stream${
             strippedOverlayCount === 1 ? '' : 's'
           }`
         );
@@ -582,13 +626,14 @@ async function inspectAndRestoreHezProject(
         return {
           hasHezProject: true,
           isHezProject: true,
-          cleanPdfBytes: cleanBaseBytes,
+          cleanPdfBytes: externalMerged.pdfBytes,
           project: parsed as HezProjectPayload,
           strippedOverlayCount,
-          originalRawPdfBytes: cleanBaseBytes,
-          workingPdfBytes: cleanBaseBytes,
+          originalRawPdfBytes: externalMerged.pdfBytes,
+          workingPdfBytes: externalMerged.pdfBytes,
           pageCount: resolvedPageCount,
           ...hydrated,
+          annotations: externalMerged.annotations,
           needsBackgroundSanitization: false,
         };
       }
@@ -769,8 +814,20 @@ async function inspectAndRestoreHezProject(
     }
 
     const hydrated = hydrateExtractedFieldsFromPayload(parsed, resolvedPageCount);
+    const wasOriginalSameAsWorking = originalRawPdfBytes === workingPdfBytes;
+    const externalMerged = await mergeExternalAnnotations(workingPdfBytes, hydrated.annotations);
+    const finalWorkingBytes = externalMerged.pdfBytes;
+    const finalOriginalBytes = wasOriginalSameAsWorking
+      ? externalMerged.pdfBytes
+      : originalRawPdfBytes;
+    const externalNote =
+      externalMerged.ingestedCount > 0
+        ? `, ingested ${externalMerged.ingestedCount} external annotation${
+            externalMerged.ingestedCount === 1 ? '' : 's'
+          }`
+        : '';
     console.debug(
-      `[HezPDF] Restored .hez project (${hydrated.annotations.length} annotations), stripped ${strippedOverlayCount} overlay stream${
+      `[HezPDF] Restored .hez project (${hydrated.annotations.length} annotations${externalNote}), stripped ${strippedOverlayCount} overlay stream${
         strippedOverlayCount === 1 ? '' : 's'
       } [legacy attachment]`
     );
@@ -778,13 +835,14 @@ async function inspectAndRestoreHezProject(
     return {
       hasHezProject: true,
       isHezProject: true,
-      cleanPdfBytes: workingPdfBytes,
+      cleanPdfBytes: finalWorkingBytes,
       project: parsed as HezProjectPayload,
       strippedOverlayCount,
-      originalRawPdfBytes,
-      workingPdfBytes,
+      originalRawPdfBytes: finalOriginalBytes,
+      workingPdfBytes: finalWorkingBytes,
       pageCount: resolvedPageCount,
       ...hydrated,
+      annotations: externalMerged.annotations,
       sanitization,
       needsBackgroundSanitization: false,
     };
