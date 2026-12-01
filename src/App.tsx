@@ -970,34 +970,6 @@ const DEFAULT_STAMPS: PredefinedStamp[] = [
     cellCenterOffsetY: 0.67,
   },
   {
-    id: 'stamp-approved',
-    label: 'Approved Stamp',
-    kind: 'text-stamp',
-    text: 'APPROVED',
-    color: '#16A34A',
-    borderColor: '#16A34A',
-    fillColor: '#FFFFFF',
-    textColor: '#16A34A',
-    borderOpacity: 1,
-    fillOpacity: 1,
-    textOpacity: 1,
-    borderWidth: 2,
-  },
-  {
-    id: 'stamp-reviewed',
-    label: 'Reviewed Stamp',
-    kind: 'text-stamp',
-    text: 'REVIEWED',
-    color: '#2563EB',
-    borderColor: '#2563EB',
-    fillColor: '#FFFFFF',
-    textColor: '#2563EB',
-    borderOpacity: 1,
-    fillOpacity: 1,
-    textOpacity: 1,
-    borderWidth: 2,
-  },
-  {
     id: 'stamp-date',
     label: 'Today Date Stamp',
     kind: 'text-stamp',
@@ -1012,28 +984,14 @@ const DEFAULT_STAMPS: PredefinedStamp[] = [
     borderWidth: 2,
   },
   {
-    id: 'stamp-initials',
-    label: 'Initials Stamp',
+    id: 'stamp-approved',
+    label: 'Approved Stamp',
     kind: 'text-stamp',
-    text: 'A.M.',
-    color: '#7C3AED',
-    borderColor: '#7C3AED',
+    text: 'APPROVED',
+    color: '#16A34A',
+    borderColor: '#16A34A',
     fillColor: '#FFFFFF',
-    textColor: '#7C3AED',
-    borderOpacity: 1,
-    fillOpacity: 1,
-    textOpacity: 1,
-    borderWidth: 2,
-  },
-  {
-    id: 'stamp-conf',
-    label: 'Confidential Stamp',
-    kind: 'text-stamp',
-    text: 'CONFIDENTIAL',
-    color: '#DC2626',
-    borderColor: '#DC2626',
-    fillColor: '#FFFFFF',
-    textColor: '#DC2626',
+    textColor: '#16A34A',
     borderOpacity: 1,
     fillOpacity: 1,
     textOpacity: 1,
@@ -1423,6 +1381,10 @@ export default function App() {
     };
     setGeneralSettings(normalized);
     saveGeneralAppSettings(normalized);
+    if (normalized.permanentInsertionMode) {
+      setInsertionMode(false);
+      setInsertionModalOpen(false);
+    }
     try {
       localStorage.setItem(RAM_TARGET_STORAGE_KEY, String(normalized.pageCacheBudgetMb));
     } catch {
@@ -1583,10 +1545,19 @@ export default function App() {
   const [activeDebugHighlight, setActiveDebugHighlight] =
     useState<DebugHighlightSelection | null>(null);
   const [insertionMode, setInsertionMode] = useState<boolean>(false);
+  const effectiveInsertionMode = Boolean(generalSettings.permanentInsertionMode) || insertionMode;
+  const showManualInsertionGlow = !generalSettings.permanentInsertionMode && insertionMode;
   const [insertionModalOpen, setInsertionModalOpen] = useState<boolean>(false);
   const [hoveredInsertZone, setHoveredInsertZone] = useState<
     'start' | 'middle' | 'end' | null
   >(null);
+  const hoveredInsertZoneRef = useRef<'start' | 'middle' | 'end' | null>(null);
+  hoveredInsertZoneRef.current = hoveredInsertZone;
+  const topRibbonDropZoneRef = useRef<HTMLDivElement | null>(null);
+  const [isTopRibbonDropHovered, setIsTopRibbonDropHovered] = useState<boolean>(false);
+  const isTopRibbonDropHoveredRef = useRef<boolean>(false);
+  isTopRibbonDropHoveredRef.current = isTopRibbonDropHovered;
+  const nativeDragRejectedRef = useRef<boolean>(false);
   const [activeDropSeam, setActiveDropSeam] = useState<{
     afterPage: number;
     seamFraction: number;
@@ -5298,23 +5269,18 @@ export default function App() {
 
         let workingTabs = currentTabs;
         let naturalLeft = computeNaturalLeft(workingTabs, idx);
-        let minDeltaX = drag.stripMinLeft - naturalLeft;
-        let maxDeltaX = drag.stripMaxRight - drag.tabWidth - naturalLeft;
-        let clampedDeltaX = Math.max(
-          minDeltaX,
-          Math.min(maxDeltaX, moveEvent.clientX - drag.originClientX)
-        );
-        let visualMidX = naturalLeft + clampedDeltaX + drag.tabWidth / 2;
+        let rawDeltaX = moveEvent.clientX - drag.originClientX;
+        let unclampedMidX = naturalLeft + rawDeltaX + drag.tabWidth / 2;
 
         let swappedThisMove = false;
         const flipsToQueue: Array<{ tabId: string; fromDeltaX: number }> = [];
 
-        // Live swap right whenever dragged tab's midpoint crosses the right neighbor's midpoint
+        // Live swap right whenever dragged tab's unclamped midpoint or pointer crosses the right neighbor's midpoint
         while (idx < workingTabs.length - 1) {
           const rightTab = workingTabs[idx + 1];
           const rightW = drag.widthsById[rightTab.id] ?? drag.tabWidth;
           const rightMidX = naturalLeft + drag.tabWidth + drag.gapPx + rightW / 2;
-          if (visualMidX > rightMidX) {
+          if (unclampedMidX > rightMidX || moveEvent.clientX > rightMidX) {
             if (!swappedThisMove) {
               workingTabs = buildActiveTabSnapshot(workingTabs);
               swappedThisMove = true;
@@ -5331,24 +5297,19 @@ export default function App() {
             idx += 1;
             flipsToQueue.push({ tabId: rightTab.id, fromDeltaX: drag.tabWidth + drag.gapPx });
 
-            minDeltaX = drag.stripMinLeft - naturalLeft;
-            maxDeltaX = drag.stripMaxRight - drag.tabWidth - naturalLeft;
-            clampedDeltaX = Math.max(
-              minDeltaX,
-              Math.min(maxDeltaX, moveEvent.clientX - drag.originClientX)
-            );
-            visualMidX = naturalLeft + clampedDeltaX + drag.tabWidth / 2;
+            rawDeltaX = moveEvent.clientX - drag.originClientX;
+            unclampedMidX = naturalLeft + rawDeltaX + drag.tabWidth / 2;
           } else {
             break;
           }
         }
 
-        // Live swap left whenever dragged tab's midpoint crosses the left neighbor's midpoint
+        // Live swap left whenever dragged tab's unclamped midpoint or pointer crosses the left neighbor's midpoint
         while (idx > 0) {
           const leftTab = workingTabs[idx - 1];
           const leftW = drag.widthsById[leftTab.id] ?? drag.tabWidth;
           const leftMidX = naturalLeft - drag.gapPx - leftW / 2;
-          if (visualMidX < leftMidX) {
+          if (unclampedMidX < leftMidX || moveEvent.clientX < leftMidX) {
             if (!swappedThisMove) {
               workingTabs = buildActiveTabSnapshot(workingTabs);
               swappedThisMove = true;
@@ -5365,17 +5326,16 @@ export default function App() {
             idx -= 1;
             flipsToQueue.push({ tabId: leftTab.id, fromDeltaX: -(drag.tabWidth + drag.gapPx) });
 
-            minDeltaX = drag.stripMinLeft - naturalLeft;
-            maxDeltaX = drag.stripMaxRight - drag.tabWidth - naturalLeft;
-            clampedDeltaX = Math.max(
-              minDeltaX,
-              Math.min(maxDeltaX, moveEvent.clientX - drag.originClientX)
-            );
-            visualMidX = naturalLeft + clampedDeltaX + drag.tabWidth / 2;
+            rawDeltaX = moveEvent.clientX - drag.originClientX;
+            unclampedMidX = naturalLeft + rawDeltaX + drag.tabWidth / 2;
           } else {
             break;
           }
         }
+
+        const minDeltaX = drag.stripMinLeft - naturalLeft;
+        const maxDeltaX = drag.stripMaxRight - drag.tabWidth - naturalLeft;
+        const clampedDeltaX = Math.max(minDeltaX, Math.min(maxDeltaX, rawDeltaX));
 
         if (swappedThisMove) {
           drag.didReorder = true;
@@ -6466,25 +6426,50 @@ export default function App() {
     await openIncomingPdfSources(validSources, { sourceKind, forceCurrentWindow });
   };
 
-  const handleOpenDesktopFilesRef = useRef(handleOpenDesktopFiles);
-  handleOpenDesktopFilesRef.current = handleOpenDesktopFiles;
+  const handleDesktopOpenFileRequestRef = useRef<
+    (
+      files: DesktopOpenedFile[],
+      options?: {
+        targetCurrentWindow?: boolean;
+        sourceKind?: 'os' | 'drag-drop';
+        dropPosition?: { x: number; y: number };
+      }
+    ) => void
+  >(() => {});
+  const handleNativeFileDragRef = useRef<
+    (evt: {
+      type: 'enter' | 'over' | 'leave';
+      x?: number;
+      y?: number;
+      hasPdf?: boolean;
+    }) => void
+  >(() => {});
 
-  // Subscribe to OS file-open / single-instance events on desktop (no-op in browser mode)
+  // Subscribe to OS file-open / native drag-and-drop events on desktop (no-op in browser mode)
   useEffect(() => {
     const desktop = getDesktopBridge();
-    if (!desktop?.onOpenFileRequest) return;
-    const unsubscribe = desktop.onOpenFileRequest((files, options) => {
-      if (files && files.length > 0) {
-        void handleOpenDesktopFilesRef.current(
-          files,
-          options?.sourceKind ?? 'os',
-          Boolean(options?.targetCurrentWindow)
-        );
-      }
-    });
-    return () => {
+    const cleanups: Array<() => void> = [];
+    if (desktop?.onOpenFileRequest) {
+      const unsubscribe = desktop.onOpenFileRequest((files, options) => {
+        if (files && files.length > 0) {
+          handleDesktopOpenFileRequestRef.current(files, options);
+        }
+      });
       if (typeof unsubscribe === 'function') {
-        unsubscribe();
+        cleanups.push(unsubscribe);
+      }
+    }
+    if (desktop?.onNativeFileDrag) {
+      const unsubscribeDrag = desktop.onNativeFileDrag((evt) => {
+        handleNativeFileDragRef.current(evt);
+      });
+      if (typeof unsubscribeDrag === 'function') {
+        cleanups.push(unsubscribeDrag);
+      }
+    }
+    return () => {
+      for (const cleanup of cleanups) {
+        cleanup();
       }
     };
   }, []);
@@ -10899,8 +10884,8 @@ export default function App() {
     }
   };
 
-  const handleInsertFilesAtPlacement = async (
-    fileList: File[] | FileList,
+  const handleInsertSourcesAtPlacement = async (
+    sources: Array<{ name: string; bytes: Uint8Array }>,
     placement: 'start' | 'after-current' | 'after-page' | 'end',
     explicitAfterPage?: number
   ) => {
@@ -10909,10 +10894,11 @@ export default function App() {
       showToast('Wait for active scan deskew to finish before inserting pages.');
       return;
     }
-    const validFiles = Array.from(fileList).filter(
-      (f) => f.name.toLowerCase().endsWith('.pdf') || f.type === 'application/pdf'
-    );
-    if (validFiles.length === 0) {
+    const validSources = sources.filter((s) => {
+      const lower = (s.name || '').toLowerCase();
+      return lower.endsWith('.pdf') || lower.endsWith('.hez');
+    });
+    if (validSources.length === 0) {
       showToast('Please drop or select valid PDF file(s) to insert.');
       return;
     }
@@ -10942,12 +10928,11 @@ export default function App() {
       }> = [];
       let anyRepaired = false;
 
-      for (const file of validFiles) {
-        const rawExtBytes = new Uint8Array(await file.arrayBuffer());
+      for (const source of validSources) {
         let loaded;
         try {
-          loaded = await loadPdfOrHezProject(rawExtBytes, {
-            onPasswordPrompt: requestPdfPassword(file.name),
+          loaded = await loadPdfOrHezProject(source.bytes, {
+            onPasswordPrompt: requestPdfPassword(source.name),
           });
         } catch (fileErr) {
           if (fileErr instanceof PdfPasswordCancelledError) {
@@ -10958,7 +10943,7 @@ export default function App() {
         if (loaded.sanitization?.wasRepairedOrUnlocked) {
           anyRepaired = true;
         }
-        loadedEntries.push({ fileName: file.name, loaded });
+        loadedEntries.push({ fileName: source.name, loaded });
       }
 
       if (loadedEntries.length === 0) {
@@ -11150,6 +11135,49 @@ export default function App() {
     } finally {
       setIsBusy(false);
     }
+  };
+
+  const handleInsertFilesAtPlacement = async (
+    fileList: File[] | FileList,
+    placement: 'start' | 'after-current' | 'after-page' | 'end',
+    explicitAfterPage?: number
+  ) => {
+    const validFiles = Array.from(fileList).filter((f) => {
+      const lower = f.name.toLowerCase();
+      return lower.endsWith('.pdf') || lower.endsWith('.hez') || f.type === 'application/pdf';
+    });
+    if (validFiles.length === 0) {
+      showToast('Please drop or select valid PDF file(s) to insert.');
+      return;
+    }
+    const sources: Array<{ name: string; bytes: Uint8Array }> = [];
+    for (const file of validFiles) {
+      sources.push({
+        name: file.name,
+        bytes: new Uint8Array(await file.arrayBuffer()),
+      });
+    }
+    await handleInsertSourcesAtPlacement(sources, placement, explicitAfterPage);
+  };
+
+  const handleInsertDesktopFilesAtPlacement = async (
+    files: DesktopOpenedFile[],
+    placement: 'start' | 'after-current' | 'after-page' | 'end',
+    explicitAfterPage?: number
+  ) => {
+    const validSources = files
+      .filter((f) => {
+        const lower = (f.name || f.path || '').toLowerCase();
+        return lower.endsWith('.pdf') || lower.endsWith('.hez');
+      })
+      .map((f) => ({
+        name: f.name || f.path.split(/[\\/]/).pop() || 'Document.pdf',
+        bytes: f.bytes,
+      }));
+    if (validSources.length === 0) {
+      return;
+    }
+    await handleInsertSourcesAtPlacement(validSources, placement, explicitAfterPage);
   };
 
   const handleDeletePages = async (rangeStr: string) => {
@@ -16056,9 +16084,17 @@ export default function App() {
     return () => document.removeEventListener('copy', onDocumentCopy);
   }, [showToast]);
 
+  const clearAllDragHoverState = useCallback(() => {
+    lastDragClientYRef.current = null;
+    setIsDropZoneActive(false);
+    setHoveredInsertZone(null);
+    setIsTopRibbonDropHovered(false);
+    setActiveDropSeam(null);
+  }, []);
+
   const measureActiveViewportSeam = useCallback(
     (cursorClientY: number | null): { afterPage: number; seamFraction: number } | null => {
-      if (!insertionMode || numPages <= 1) return null;
+      if (!effectiveInsertionMode || numPages <= 1) return null;
       const vpEl = viewportRef.current;
       if (!vpEl) return null;
       const vpRect = vpEl.getBoundingClientRect();
@@ -16097,7 +16133,7 @@ export default function App() {
 
       return bestSeam;
     },
-    [insertionMode, numPages]
+    [effectiveInsertionMode, numPages]
   );
 
   const syncActiveDropSeam = useCallback(
@@ -16123,15 +16159,13 @@ export default function App() {
     if (!isDropZoneActive) {
       lastDragClientYRef.current = null;
       setHoveredInsertZone(null);
+      setIsTopRibbonDropHovered(false);
       setActiveDropSeam(null);
       return;
     }
     syncActiveDropSeam(lastDragClientYRef.current);
     const clearDropHighlight = () => {
-      lastDragClientYRef.current = null;
-      setIsDropZoneActive(false);
-      setHoveredInsertZone(null);
-      setActiveDropSeam(null);
+      clearAllDragHoverState();
     };
     window.addEventListener('dragend', clearDropHighlight);
     window.addEventListener('drop', clearDropHighlight);
@@ -16139,134 +16173,338 @@ export default function App() {
       window.removeEventListener('dragend', clearDropHighlight);
       window.removeEventListener('drop', clearDropHighlight);
     };
-  }, [isDropZoneActive, syncActiveDropSeam]);
+  }, [isDropZoneActive, syncActiveDropSeam, clearAllDragHoverState]);
 
-  const dynamicInsertionZones = useMemo<
-    Array<{
-      id: 'start' | 'middle' | 'end';
-      placement: 'start' | 'after-page' | 'end';
-      afterPageNumber?: number;
-      heightPct: number;
-      title: string;
-      subtitle: string;
-    }>
-  >(() => {
-    if (numPages <= 1) {
+  type DynamicInsertionZone = {
+    id: 'start' | 'middle' | 'end';
+    placement: 'start' | 'after-page' | 'end';
+    afterPageNumber?: number;
+    heightPct: number;
+    title: string;
+    subtitle: string;
+  };
+
+  const computeDynamicInsertionZones = useCallback(
+    (
+      seam: { afterPage: number; seamFraction: number } | null,
+      curPage: number,
+      totalPages: number
+    ): DynamicInsertionZone[] => {
+      if (totalPages <= 1) {
+        return [
+          {
+            id: 'start',
+            placement: 'start',
+            heightPct: 50,
+            title: 'Insert at Start',
+            subtitle: 'Before Page 1',
+          },
+          {
+            id: 'end',
+            placement: 'end',
+            heightPct: 50,
+            title: 'Insert at End',
+            subtitle: 'After Page 1',
+          },
+        ];
+      }
+
+      if (seam !== null) {
+        const midHeightPct = 34;
+        const seamCenterPct = seam.seamFraction * 100;
+        const midTopPct = Math.max(
+          10,
+          Math.min(90 - midHeightPct, seamCenterPct - midHeightPct / 2)
+        );
+        const topHeightPct = midTopPct;
+        const bottomHeightPct = 100 - midTopPct - midHeightPct;
+        const seamPage = seam.afterPage;
+
+        return [
+          {
+            id: 'start',
+            placement: 'start',
+            heightPct: topHeightPct,
+            title: 'Insert at Start',
+            subtitle: 'Before Page 1',
+          },
+          {
+            id: 'middle',
+            placement: 'after-page',
+            afterPageNumber: seamPage,
+            heightPct: midHeightPct,
+            title: `Insert between Page ${seamPage} & ${seamPage + 1}`,
+            subtitle: `After Page ${seamPage}`,
+          },
+          {
+            id: 'end',
+            placement: 'end',
+            heightPct: bottomHeightPct,
+            title: 'Insert at End',
+            subtitle: `After Page ${totalPages}`,
+          },
+        ];
+      }
+
+      if (curPage <= 1) {
+        return [
+          {
+            id: 'start',
+            placement: 'start',
+            heightPct: 67,
+            title: 'Insert at Start',
+            subtitle: 'Before Page 1',
+          },
+          {
+            id: 'end',
+            placement: 'end',
+            heightPct: 33,
+            title: 'Insert at End',
+            subtitle: `After Page ${totalPages}`,
+          },
+        ];
+      }
+
+      if (curPage >= totalPages) {
+        return [
+          {
+            id: 'start',
+            placement: 'start',
+            heightPct: 33,
+            title: 'Insert at Start',
+            subtitle: 'Before Page 1',
+          },
+          {
+            id: 'end',
+            placement: 'end',
+            heightPct: 67,
+            title: 'Insert at End',
+            subtitle: `After Page ${totalPages}`,
+          },
+        ];
+      }
+
       return [
         {
           id: 'start',
           placement: 'start',
-          heightPct: 50,
-          title: 'Insert at Start',
-          subtitle: 'Before Page 1',
-        },
-        {
-          id: 'end',
-          placement: 'end',
-          heightPct: 50,
-          title: 'Insert at End',
-          subtitle: 'After Page 1',
-        },
-      ];
-    }
-
-    if (activeDropSeam !== null) {
-      const midHeightPct = 34;
-      const seamCenterPct = activeDropSeam.seamFraction * 100;
-      const midTopPct = Math.max(10, Math.min(90 - midHeightPct, seamCenterPct - midHeightPct / 2));
-      const topHeightPct = midTopPct;
-      const bottomHeightPct = 100 - midTopPct - midHeightPct;
-      const seamPage = activeDropSeam.afterPage;
-
-      return [
-        {
-          id: 'start',
-          placement: 'start',
-          heightPct: topHeightPct,
+          heightPct: 33,
           title: 'Insert at Start',
           subtitle: 'Before Page 1',
         },
         {
           id: 'middle',
           placement: 'after-page',
-          afterPageNumber: seamPage,
-          heightPct: midHeightPct,
-          title: `Insert between Page ${seamPage} & ${seamPage + 1}`,
-          subtitle: `After Page ${seamPage}`,
-        },
-        {
-          id: 'end',
-          placement: 'end',
-          heightPct: bottomHeightPct,
-          title: 'Insert at End',
-          subtitle: `After Page ${numPages}`,
-        },
-      ];
-    }
-
-    if (currentPage <= 1) {
-      return [
-        {
-          id: 'start',
-          placement: 'start',
-          heightPct: 67,
-          title: 'Insert at Start',
-          subtitle: 'Before Page 1',
+          afterPageNumber: curPage,
+          heightPct: 34,
+          title: `Insert between Page ${curPage} & ${curPage + 1}`,
+          subtitle: `After Page ${curPage}`,
         },
         {
           id: 'end',
           placement: 'end',
           heightPct: 33,
           title: 'Insert at End',
-          subtitle: `After Page ${numPages}`,
+          subtitle: `After Page ${totalPages}`,
         },
       ];
+    },
+    []
+  );
+
+  const dynamicInsertionZones = useMemo<DynamicInsertionZone[]>(
+    () => computeDynamicInsertionZones(activeDropSeam, currentPage, numPages),
+    [computeDynamicInsertionZones, activeDropSeam, currentPage, numPages]
+  );
+
+  const isPointInTopRibbon = (x: number, y: number): boolean => {
+    const topRect = topRibbonDropZoneRef.current?.getBoundingClientRect();
+    if (!topRect || topRect.height <= 0) return false;
+    return x >= topRect.left - 8 && x <= topRect.right + 8 && y <= topRect.bottom;
+  };
+
+  const resolveDropTargetAtPoint = (
+    x: number,
+    y: number
+  ):
+    | { target: 'top-ribbon' }
+    | { target: 'insert-zone'; zone: DynamicInsertionZone }
+    | { target: 'viewport-fallback' } => {
+    if (isPointInTopRibbon(x, y)) {
+      return { target: 'top-ribbon' };
     }
 
-    if (currentPage >= numPages) {
-      return [
-        {
-          id: 'start',
-          placement: 'start',
-          heightPct: 33,
-          title: 'Insert at Start',
-          subtitle: 'Before Page 1',
-        },
-        {
-          id: 'end',
-          placement: 'end',
-          heightPct: 67,
-          title: 'Insert at End',
-          subtitle: `After Page ${numPages}`,
-        },
-      ];
+    const seamAtPoint = measureActiveViewportSeam(y);
+    const zonesAtPoint = computeDynamicInsertionZones(seamAtPoint, currentPage, numPages);
+
+    const zoneEls = document.querySelectorAll<HTMLElement>('[data-insert-drop-zone]');
+    for (const el of Array.from(zoneEls)) {
+      const rect = el.getBoundingClientRect();
+      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+        const zId = el.getAttribute('data-insert-drop-zone') as 'start' | 'middle' | 'end' | null;
+        const matched =
+          dynamicInsertionZones.find((z) => z.id === zId) ??
+          zonesAtPoint.find((z) => z.id === zId);
+        if (matched) {
+          return { target: 'insert-zone', zone: matched };
+        }
+      }
     }
 
-    return [
-      {
-        id: 'start',
-        placement: 'start',
-        heightPct: 33,
-        title: 'Insert at Start',
-        subtitle: 'Before Page 1',
-      },
-      {
-        id: 'middle',
-        placement: 'after-page',
-        afterPageNumber: currentPage,
-        heightPct: 34,
-        title: `Insert between Page ${currentPage} & ${currentPage + 1}`,
-        subtitle: `After Page ${currentPage}`,
-      },
-      {
-        id: 'end',
-        placement: 'end',
-        heightPct: 33,
-        title: 'Insert at End',
-        subtitle: `After Page ${numPages}`,
-      },
-    ];
-  }, [activeDropSeam, currentPage, numPages]);
+    const vpRect = viewportRef.current?.getBoundingClientRect();
+    if (
+      vpRect &&
+      vpRect.height > 0 &&
+      x >= vpRect.left &&
+      x <= vpRect.right &&
+      y >= vpRect.top &&
+      y <= vpRect.bottom
+    ) {
+      const fracPct = ((y - vpRect.top) / vpRect.height) * 100;
+      let accum = 0;
+      for (const zone of zonesAtPoint) {
+        accum += zone.heightPct;
+        if (fracPct <= accum || zone === zonesAtPoint[zonesAtPoint.length - 1]) {
+          return { target: 'insert-zone', zone };
+        }
+      }
+    }
+
+    return { target: 'viewport-fallback' };
+  };
+
+  const updateDragHoverFromPoint = (x: number, y: number) => {
+    if (isPointInTopRibbon(x, y)) {
+      setIsTopRibbonDropHovered(true);
+      setHoveredInsertZone(null);
+      lastDragClientYRef.current = null;
+      return;
+    }
+    setIsTopRibbonDropHovered(false);
+    lastDragClientYRef.current = y;
+    syncActiveDropSeam(y);
+    const hit = resolveDropTargetAtPoint(x, y);
+    if (hit.target === 'insert-zone') {
+      setHoveredInsertZone(hit.zone.id);
+    } else {
+      setHoveredInsertZone(null);
+    }
+  };
+
+  handleNativeFileDragRef.current = (evt) => {
+    if (evt.type === 'leave') {
+      nativeDragRejectedRef.current = false;
+      clearAllDragHoverState();
+      return;
+    }
+    if (evt.type === 'enter') {
+      if (evt.hasPdf === false) {
+        nativeDragRejectedRef.current = true;
+        clearAllDragHoverState();
+        return;
+      }
+      nativeDragRejectedRef.current = false;
+    } else if (evt.type === 'over') {
+      if (evt.hasPdf === false || nativeDragRejectedRef.current) {
+        return;
+      }
+    }
+
+    setIsDropZoneActive(true);
+    if (
+      effectiveInsertionMode &&
+      docTabs.length > 0 &&
+      Boolean(pdfBytes) &&
+      typeof evt.x === 'number' &&
+      Number.isFinite(evt.x) &&
+      typeof evt.y === 'number' &&
+      Number.isFinite(evt.y)
+    ) {
+      updateDragHoverFromPoint(evt.x, evt.y);
+    } else {
+      setIsTopRibbonDropHovered(false);
+      setHoveredInsertZone(null);
+    }
+  };
+
+  handleDesktopOpenFileRequestRef.current = (files, options) => {
+    const prevHoveredZoneId = hoveredInsertZoneRef.current;
+    const prevTopRibbonHovered = isTopRibbonDropHoveredRef.current;
+    const isDragDrop = options?.sourceKind === 'drag-drop';
+    const dropPos = options?.dropPosition;
+    const hasPdfOpen = docTabs.length > 0 && Boolean(pdfBytes);
+
+    if (isDragDrop && effectiveInsertionMode && hasPdfOpen) {
+      if (
+        dropPos &&
+        typeof dropPos.x === 'number' &&
+        Number.isFinite(dropPos.x) &&
+        typeof dropPos.y === 'number' &&
+        Number.isFinite(dropPos.y)
+      ) {
+        const hit = resolveDropTargetAtPoint(dropPos.x, dropPos.y);
+        clearAllDragHoverState();
+        nativeDragRejectedRef.current = false;
+        if (hit.target === 'top-ribbon') {
+          void handleOpenDesktopFiles(
+            files,
+            'drag-drop',
+            Boolean(options?.targetCurrentWindow)
+          );
+          return;
+        }
+        if (hit.target === 'insert-zone') {
+          void handleInsertDesktopFilesAtPlacement(
+            files,
+            hit.zone.placement,
+            hit.zone.afterPageNumber
+          );
+          return;
+        }
+        const matchedPrev = dynamicInsertionZones.find((z) => z.id === prevHoveredZoneId);
+        if (matchedPrev) {
+          void handleInsertDesktopFilesAtPlacement(
+            files,
+            matchedPrev.placement,
+            matchedPrev.afterPageNumber
+          );
+        } else {
+          void handleInsertDesktopFilesAtPlacement(files, 'end');
+        }
+        return;
+      }
+
+      clearAllDragHoverState();
+      nativeDragRejectedRef.current = false;
+      if (prevTopRibbonHovered) {
+        void handleOpenDesktopFiles(
+          files,
+          'drag-drop',
+          Boolean(options?.targetCurrentWindow)
+        );
+        return;
+      }
+      const matchedPrev = dynamicInsertionZones.find((z) => z.id === prevHoveredZoneId);
+      if (matchedPrev) {
+        void handleInsertDesktopFilesAtPlacement(
+          files,
+          matchedPrev.placement,
+          matchedPrev.afterPageNumber
+        );
+      } else {
+        void handleInsertDesktopFilesAtPlacement(files, 'end');
+      }
+      return;
+    }
+
+    clearAllDragHoverState();
+    nativeDragRejectedRef.current = false;
+    void handleOpenDesktopFiles(
+      files,
+      options?.sourceKind ?? 'os',
+      Boolean(options?.targetCurrentWindow)
+    );
+  };
 
   const hasAnyOpenPdf = useMemo(
     () => docTabs.some((t) => Boolean(t.pdfBytes)),
@@ -16393,11 +16631,12 @@ export default function App() {
       onDragOver={(e) => {
         e.preventDefault();
         if (e.dataTransfer.types.includes('Files')) {
-          lastDragClientYRef.current = e.clientY;
-          if (insertionMode && docTabs.length > 0 && pdfBytes) {
-            syncActiveDropSeam(e.clientY);
-          }
           setIsDropZoneActive(true);
+          if (effectiveInsertionMode && docTabs.length > 0 && pdfBytes) {
+            updateDragHoverFromPoint(e.clientX, e.clientY);
+          } else {
+            setIsTopRibbonDropHovered(false);
+          }
         }
       }}
       onDragLeave={(e) => {
@@ -16406,31 +16645,42 @@ export default function App() {
           !e.relatedTarget ||
           !e.currentTarget.contains(e.relatedTarget as Node)
         ) {
-          lastDragClientYRef.current = null;
-          setIsDropZoneActive(false);
-          setHoveredInsertZone(null);
-          setActiveDropSeam(null);
+          clearAllDragHoverState();
         }
       }}
       onDrop={(e) => {
         e.preventDefault();
-        lastDragClientYRef.current = null;
-        setIsDropZoneActive(false);
+        const dropX = e.clientX;
+        const dropY = e.clientY;
+        const hitResult =
+          effectiveInsertionMode && docTabs.length > 0 && pdfBytes
+            ? resolveDropTargetAtPoint(dropX, dropY)
+            : null;
         const fallbackZoneId = hoveredInsertZone;
-        setHoveredInsertZone(null);
-        setActiveDropSeam(null);
+        const fallbackTopRibbon = isTopRibbonDropHovered;
+        clearAllDragHoverState();
         const files = e.dataTransfer.files;
         if (files && files.length > 0) {
-          if (insertionMode && docTabs.length > 0 && pdfBytes) {
-            const matchedZone = dynamicInsertionZones.find((z) => z.id === fallbackZoneId);
-            if (matchedZone) {
+          if (effectiveInsertionMode && docTabs.length > 0 && pdfBytes) {
+            if (hitResult?.target === 'top-ribbon' || (!hitResult && fallbackTopRibbon)) {
+              void handleOpenFiles(files, 'drag-drop');
+            } else if (hitResult?.target === 'insert-zone') {
               void handleInsertFilesAtPlacement(
                 files,
-                matchedZone.placement,
-                matchedZone.afterPageNumber
+                hitResult.zone.placement,
+                hitResult.zone.afterPageNumber
               );
             } else {
-              void handleInsertFilesAtPlacement(files, 'end');
+              const matchedZone = dynamicInsertionZones.find((z) => z.id === fallbackZoneId);
+              if (matchedZone) {
+                void handleInsertFilesAtPlacement(
+                  files,
+                  matchedZone.placement,
+                  matchedZone.afterPageNumber
+                );
+              } else {
+                void handleInsertFilesAtPlacement(files, 'end');
+              }
             }
           } else {
             void handleOpenFiles(files, 'drag-drop');
@@ -16438,10 +16688,12 @@ export default function App() {
         }
       }}
     >
+      {/* TOP HEADER + RIBBON WRAPPER (also serves as Top-Ribbon Drop Zone in Insertion Mode) */}
+      <div ref={topRibbonDropZoneRef} className="relative shrink-0">
       {/* 1. TOP BAR WITH QUICK ACCESS TOOLBAR & MULTI-PDF TAB STRIP */}
       <header
         style={{ zIndex: TOOLBAR_TIER_Z.HEADER }}
-        className="relative h-11 px-2 bg-slate-900 text-white flex items-center justify-between gap-1.5 shrink-0 border-b border-slate-800"
+        className="relative h-[36px] px-2 bg-slate-900 text-white flex items-center justify-between gap-1.5 shrink-0 border-b border-slate-800"
       >
         {/* Far-Left Compact Quick Access Toolbar (Save through Print) */}
         <div className="flex items-center gap-0.5 shrink-0">
@@ -16534,14 +16786,14 @@ export default function App() {
           <div
             role="tablist"
             aria-label="Open PDF Documents"
-            className="relative z-10 flex items-end gap-1 min-w-0 flex-1 overflow-x-auto h-full pt-1.5"
+            className="relative z-10 flex items-end gap-1 min-w-0 flex-1 overflow-x-auto h-full"
           >
             <button
               type="button"
               onClick={() => void handleOpenNewBlankWindow()}
               title="New Blank Window"
               aria-label="New Blank Window"
-              className="flex items-center justify-center w-[26px] h-[30px] mb-0.5 p-0.5 bg-slate-900/90 text-slate-300 hover:text-white hover:bg-slate-800 rounded transition-colors shrink-0"
+              className="flex items-center justify-center w-[26px] h-[28px] mb-[2px] p-0.5 bg-slate-900/90 text-slate-300 hover:text-white hover:bg-slate-800 rounded transition-colors shrink-0"
             >
               <SquarePlus className="w-[17px] h-[17px]" />
             </button>
@@ -16957,7 +17209,7 @@ export default function App() {
                 onClick={handleCreateEmptyTab}
                 title="New Tab"
                 aria-label="New Tab"
-                className="flex items-center justify-center w-[26px] h-[30px] mb-0.5 p-0.5 bg-slate-900 text-slate-300 hover:text-white hover:bg-slate-800 rounded transition-colors shrink-0"
+                className="flex items-center justify-center w-[26px] h-[28px] mb-[2px] p-0.5 bg-slate-900 text-slate-300 hover:text-white hover:bg-slate-800 rounded transition-colors shrink-0"
               >
                 <Plus className="w-4 h-4" />
               </button>
@@ -17213,7 +17465,7 @@ export default function App() {
         openStampDropdownNonce={openStampDropdownNonce}
         isBlueprintMode={viewMode === 'blueprint'}
         onOpenAdjustSnapModal={handleOpenAdjustSnapModal}
-        insertionMode={insertionMode}
+        insertionMode={showManualInsertionGlow}
         onOpenInsertionModeModal={() => setInsertionModalOpen(true)}
         richTextRangeStyle={richTextRangeStyle}
         richTextMixedKeys={richTextMixedKeys}
@@ -17231,13 +17483,83 @@ export default function App() {
         onFutureButtonClick={() => showToast('Your future is bright')}
       />
 
+      {generalSettings.permanentInsertionMode &&
+        isDropZoneActive &&
+        docTabs.length > 0 &&
+        Boolean(pdfBytes) && (
+          <div
+            data-top-ribbon-drop-zone="true"
+            style={{ zIndex: TOOLBAR_TIER_Z.HEADER + 5 }}
+            onDragEnter={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDropZoneActive(true);
+              setIsTopRibbonDropHovered(true);
+              setHoveredInsertZone(null);
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (e.dataTransfer) {
+                e.dataTransfer.dropEffect = 'copy';
+              }
+              setIsDropZoneActive(true);
+              if (!isTopRibbonDropHovered) {
+                setIsTopRibbonDropHovered(true);
+              }
+              if (hoveredInsertZone !== null) {
+                setHoveredInsertZone(null);
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              clearAllDragHoverState();
+              const files = e.dataTransfer.files;
+              if (files && files.length > 0) {
+                void handleOpenFiles(files, 'drag-drop');
+              }
+            }}
+            className={`absolute inset-0 p-2 flex items-center justify-center transition-all select-none ${
+              isTopRibbonDropHovered
+                ? 'bg-blue-600/90 backdrop-blur-[2px]'
+                : 'bg-slate-900/78 backdrop-blur-[2px]'
+            }`}
+          >
+            <div
+              className={`pointer-events-none w-full h-full rounded-lg border-2 border-dashed flex items-center justify-center gap-2.5 px-4 transition-all ${
+                isTopRibbonDropHovered
+                  ? 'border-white bg-blue-500/40 shadow-lg ring-2 ring-white/60 text-white'
+                  : 'border-blue-300/85 bg-slate-800/70 text-slate-100'
+              }`}
+            >
+              <div
+                className={`flex items-center gap-2 px-4 py-1.5 rounded-md border shadow-sm font-semibold text-sm tracking-tight ${
+                  isTopRibbonDropHovered
+                    ? 'bg-white text-blue-700 border-white'
+                    : 'bg-slate-900/90 text-white border-blue-400/60'
+                }`}
+              >
+                <FileUp className="w-4 h-4 shrink-0" />
+                <span>
+                  {generalSettings.openPdfsInNewWindow &&
+                  generalSettings.openDraggedImportedInNewWindow
+                    ? 'Drop here to open in New Window'
+                    : 'Drop here to open in New Tab'}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* 3. MAIN WORKSPACE */}
       <div className="flex-1 flex min-h-0 relative">
         <main
           style={{ zIndex: BASE_TIER_Z.WORKSPACE_ROOT }}
           className="flex-1 relative flex flex-col min-w-0 bg-[#E4E8EE]"
         >
-          {insertionMode && docTabs.length > 0 && pdfBytes && (
+          {showManualInsertionGlow && docTabs.length > 0 && pdfBytes && (
             <div
               className="pointer-events-none absolute inset-0 transition-all"
               style={{
@@ -17518,7 +17840,7 @@ export default function App() {
               )}
               </div>
 
-              {insertionMode && isDropZoneActive && (
+              {effectiveInsertionMode && isDropZoneActive && (
                 <div
                   style={{ zIndex: BASE_TIER_Z.INSERTION_BORDER + 2 }}
                   className="absolute inset-0 flex flex-col bg-slate-900/20 backdrop-blur-[1px]"
@@ -17550,6 +17872,7 @@ export default function App() {
                           lastDragClientYRef.current = e.clientY;
                           syncActiveDropSeam(e.clientY);
                           setIsDropZoneActive(true);
+                          setIsTopRibbonDropHovered(false);
                           setHoveredInsertZone(zone.id);
                         }}
                         onDragOver={(e) => {
@@ -17561,6 +17884,9 @@ export default function App() {
                           lastDragClientYRef.current = e.clientY;
                           syncActiveDropSeam(e.clientY);
                           setIsDropZoneActive(true);
+                          if (isTopRibbonDropHovered) {
+                            setIsTopRibbonDropHovered(false);
+                          }
                           if (hoveredInsertZone !== zone.id) {
                             setHoveredInsertZone(zone.id);
                           }
@@ -17568,10 +17894,7 @@ export default function App() {
                         onDrop={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
-                          lastDragClientYRef.current = null;
-                          setIsDropZoneActive(false);
-                          setHoveredInsertZone(null);
-                          setActiveDropSeam(null);
+                          clearAllDragHoverState();
                           const files = e.dataTransfer.files;
                           if (files && files.length > 0) {
                             void handleInsertFilesAtPlacement(
@@ -17855,13 +18178,17 @@ export default function App() {
           onClose={() => setPageModalMode(null)}
           onInsertBlank={handleInsertBlank}
           onMergePdf={handleMergeExternalPdf}
-          onStartInsertionMode={() => {
-            setInsertionMode(true);
-            setPageModalMode(null);
-            showToast(
-              'Insertion Mode active — drag & drop PDF files onto viewport zones to choose placement.'
-            );
-          }}
+          onStartInsertionMode={
+            generalSettings.permanentInsertionMode
+              ? undefined
+              : () => {
+                  setInsertionMode(true);
+                  setPageModalMode(null);
+                  showToast(
+                    'Insertion Mode active — drag & drop PDF files onto viewport zones to choose placement.'
+                  );
+                }
+          }
           onDeletePages={handleDeletePages}
           onExtractPages={handleExtractPages}
           onExtractPerPage={(rangeStr) => {

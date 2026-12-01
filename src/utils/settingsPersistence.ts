@@ -1186,14 +1186,15 @@ export function saveQuickTagSettings(settings: QuickTagSettings): void {
 export const ALLOWED_PAGE_CACHE_BUDGETS_MB = [256, 512, 1024, 2048] as const;
 
 export const DEFAULT_GENERAL_APP_SETTINGS: GeneralAppSettings = {
-  showExportButton: true,
+  showExportButton: false,
   showTagInput: true,
   saveAsFilenameTemplate: '{name}',
   exportFilenameTemplate: '{name}_edited',
   pageCacheBudgetMb: 512,
   tabWidthByFilename: false,
   openPdfsInNewWindow: false,
-  openDraggedImportedInNewWindow: false,
+  openDraggedImportedInNewWindow: true,
+  permanentInsertionMode: true,
 };
 
 export function loadGeneralAppSettings(): GeneralAppSettings {
@@ -1236,6 +1237,10 @@ export function loadGeneralAppSettings(): GeneralAppSettings {
       typeof saved.openDraggedImportedInNewWindow === 'boolean'
         ? saved.openDraggedImportedInNewWindow
         : DEFAULT_GENERAL_APP_SETTINGS.openDraggedImportedInNewWindow,
+    permanentInsertionMode:
+      typeof saved.permanentInsertionMode === 'boolean'
+        ? saved.permanentInsertionMode
+        : DEFAULT_GENERAL_APP_SETTINGS.permanentInsertionMode,
   };
 }
 

@@ -65,8 +65,20 @@ export interface HezPdfDesktopBridge {
   onOpenFileRequest?: (
     cb: (
       files: DesktopOpenedFile[],
-      options?: { targetCurrentWindow?: boolean; sourceKind?: 'os' | 'drag-drop' }
+      options?: {
+        targetCurrentWindow?: boolean;
+        sourceKind?: 'os' | 'drag-drop';
+        dropPosition?: { x: number; y: number };
+      }
     ) => void
+  ) => () => void;
+  onNativeFileDrag?: (
+    cb: (evt: {
+      type: 'enter' | 'over' | 'leave';
+      x?: number;
+      y?: number;
+      hasPdf?: boolean;
+    }) => void
   ) => () => void;
   setHasUnsavedChanges?: (hasUnsaved: boolean) => void;
   forceCloseWindow?: () => Promise<void>;
