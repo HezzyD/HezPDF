@@ -2245,9 +2245,9 @@ export const SnapSettingsModal: React.FC<{
   pdfDoc?: PDFDocumentProxy | null;
   currentPage?: number;
   numPages?: number;
-  activeTab: 'proximity' | 'groups' | 'inspector' | 'ocr' | 'performance' | 'general';
+  activeTab?: 'general' | 'proximity' | 'groups' | 'inspector' | 'ocr' | 'performance';
   onTabChange: (
-    tab: 'proximity' | 'groups' | 'inspector' | 'ocr' | 'performance' | 'general'
+    tab: 'general' | 'proximity' | 'groups' | 'inspector' | 'ocr' | 'performance'
   ) => void;
   activeDebugHighlight: DebugHighlightSelection | null;
   onSelectDebugHighlight: (sel: DebugHighlightSelection | null) => void;
@@ -2292,7 +2292,7 @@ export const SnapSettingsModal: React.FC<{
   pdfDoc = null,
   currentPage = 1,
   numPages = 0,
-  activeTab,
+  activeTab = 'general',
   onTabChange,
   activeDebugHighlight,
   onSelectDebugHighlight,
@@ -3186,7 +3186,9 @@ export const SnapSettingsModal: React.FC<{
   };
 
   const windowTitle =
-    activeTab === 'ocr'
+    activeTab === 'general'
+      ? 'General Settings'
+      : activeTab === 'ocr'
       ? `OCR Diagnostics — Page ${currentPage}`
       : activeTab === 'inspector'
       ? `Debug Inspector — Page ${snapshot?.pageNumber ?? inspectPageNumber}`
@@ -3196,6 +3198,18 @@ export const SnapSettingsModal: React.FC<{
 
   const tabSwitcher = (
     <div className="grid grid-cols-6 gap-1 p-1 bg-slate-100 rounded-md">
+      <button
+        type="button"
+        onClick={() => onTabChange('general')}
+        className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
+          activeTab === 'general'
+            ? 'bg-white text-slate-900 shadow-xs'
+            : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        <Settings className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate">General</span>
+      </button>
       <button
         type="button"
         onClick={() => onTabChange('proximity')}
@@ -3257,18 +3271,6 @@ export const SnapSettingsModal: React.FC<{
       >
         <Gauge className="w-3.5 h-3.5 shrink-0" />
         <span className="truncate">Performance</span>
-      </button>
-      <button
-        type="button"
-        onClick={() => onTabChange('general')}
-        className={`flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium rounded transition-colors ${
-          activeTab === 'general'
-            ? 'bg-white text-slate-900 shadow-xs'
-            : 'text-slate-600 hover:text-slate-900'
-        }`}
-      >
-        <Settings className="w-3.5 h-3.5 shrink-0" />
-        <span className="truncate">General</span>
       </button>
     </div>
   );
