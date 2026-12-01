@@ -31,6 +31,7 @@ import {
 import { rotateAnnotationsForPages } from './pdfOperations';
 import { normalizeRuns } from './richText';
 import { STANDARD_PDF_FONT_HELVETICA } from './styleCapabilities';
+import { resolveProprietarySymbolGlyph } from './stampSymbols';
 import { fitImportedTypewriterBox } from './typewriterLayout';
 
 function stampColorForLabel(label: string): string {
@@ -644,7 +645,76 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
 
           const ftRect = insetRect || baseRect;
 
-          if (freeTextKind === 'callout') {
+          // Detect unflattened proprietary symbol-font FreeText/Typewriter annotations
+          // (e.g., Foxit Wingdings 2 capital "P" checkmarks) and convert them to native vector stamps.
+          const rawFontName =
+            (apInfo.hasTextOps && apInfo.dominantRawFontName) ||
+            rcParsed?.dominantStyle.rawFontFamily ||
+            dsStyle.rawFontFamily ||
+            daStyle.rawFontName ||
+            '';
+          const trimmedFreeText = resolvedText.trim();
+          const matchedSymbol =
+            trimmedFreeText.length === 1 && rawFontName
+              ? resolveProprietarySymbolGlyph(rawFontName, trimmedFreeText)
+              : undefined;
+
+          if (matchedSymbol) {
+            const stampSizePt = Math.max(8, Math.min(300, resolvedFontSize * 0.70));
+            let stampRect: { x: number; y: number; width: number; height: number } | null = null;
+            if (apInfo.firstTextOriginPdf) {
+              const rad = (textCcwDeg * Math.PI) / 180;
+              const ux = Math.cos(rad);
+              const uy = Math.sin(rad);
+              const upX = -uy;
+              const upY = ux;
+              const centerPdfX =
+                apInfo.firstTextOriginPdf.x +
+                ux * (resolvedFontSize * 0.36) +
+                upX * (resolvedFontSize * 0.40);
+              const centerPdfY =
+                apInfo.firstTextOriginPdf.y +
+                uy * (resolvedFontSize * 0.36) +
+                upY * (resolvedFontSize * 0.40);
+              const centerPt = toPagePt(centerPdfX, centerPdfY);
+              stampRect = clampPtBoxToNorm(
+                centerPt.xPt - stampSizePt / 2,
+                centerPt.yPt - stampSizePt / 2,
+                stampSizePt,
+                stampSizePt
+              );
+            }
+            if (!stampRect) {
+              const ftCenterXPt = (ftRect.x + ftRect.width / 2) * bw;
+              const ftCenterYPt = (ftRect.y + ftRect.height / 2) * bh;
+              stampRect =
+                clampPtBoxToNorm(
+                  ftCenterXPt - stampSizePt / 2,
+                  ftCenterYPt - stampSizePt / 2,
+                  stampSizePt,
+                  stampSizePt
+                ) || ftRect;
+            }
+            created = {
+              id: nextId(),
+              type: 'image-stamp',
+              pageNumber,
+              ...stampRect,
+              ...(rawCwRotation !== 0 ? { rotation: rawCwRotation } : {}),
+              stampSymbolId: matchedSymbol.id,
+              text: matchedSymbol.name,
+              style: makeStyle({
+                strokeColor: resolvedTextColor,
+                textColor: resolvedTextColor,
+                fillColor: 'transparent',
+                fillOpacity: 0,
+                borderOpacity: 0,
+                opacity,
+                textOpacity: resolvedTextOpacity ?? 1,
+              }),
+              createdAt: baseTime + seq,
+            };
+          } else if (freeTextKind === 'callout') {
             const ptr = clNums.length >= 2 ? toNormPoint(clNums[0], clNums[1]) : undefined;
             created = {
               id: nextId(),

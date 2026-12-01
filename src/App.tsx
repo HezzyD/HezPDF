@@ -19,6 +19,7 @@ import {
   Printer,
   Save,
   SlidersHorizontal,
+  SquarePlus,
   Trash2,
   X,
 } from 'lucide-react';
@@ -947,6 +948,27 @@ function shiftAndCloneAnnotation(
 
 const DEFAULT_STAMPS: PredefinedStamp[] = [
   {
+    id: 'stamp-wd2-check',
+    label: 'Checkmark',
+    kind: 'symbol-stamp',
+    symbolId: 'wd2-check',
+    color: '#0F172A',
+    borderColor: 'transparent',
+    fillColor: 'transparent',
+    textColor: '#0F172A',
+    borderOpacity: 0,
+    fillOpacity: 0,
+    textOpacity: 1,
+    borderWidth: 0,
+    visible: true,
+    defaultWidthPt: 48,
+    defaultHeightPt: 48,
+    centerOffsetX: 0.38,
+    writingLineOffsetY: 0.9,
+    cellCenterOffsetX: 0.36,
+    cellCenterOffsetY: 0.67,
+  },
+  {
     id: 'stamp-approved',
     label: 'Approved Stamp',
     kind: 'text-stamp',
@@ -1077,11 +1099,20 @@ export default function App() {
   const tabModeMenuRef = useRef<HTMLDivElement | null>(null);
   const [tabContextMenu, setTabContextMenu] = useState<{
     tabId: string;
-    filePath: string;
+    filePath: string | null;
     left: number;
     top: number;
   } | null>(null);
   const tabContextMenuRef = useRef<HTMLDivElement | null>(null);
+  const tabStripContainerRef = useRef<HTMLDivElement | null>(null);
+  const [tabStripWidth, setTabStripWidth] = useState<number>(0);
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const draggingTabIdRef = useRef<string | null>(null);
+  const [dragOverTabState, setDragOverTabState] = useState<{
+    tabId: string;
+    position: 'before' | 'after';
+  } | null>(null);
+  const tabTextMeasureCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const [pageDimensions, setPageDimensions] = useState<Record<number, PageDimension>>({});
   const pageDimensionsRef = useRef<Record<number, PageDimension>>(pageDimensions);
   pageDimensionsRef.current = pageDimensions;
@@ -1328,6 +1359,8 @@ export default function App() {
   const [generalSettings, setGeneralSettings] = useState<GeneralAppSettings>(() =>
     loadInitialGeneralAppSettings()
   );
+  const generalSettingsRef = useRef<GeneralAppSettings>(generalSettings);
+  generalSettingsRef.current = generalSettings;
   const [pagesPanelAnchor, setPagesPanelAnchor] = useState<{ x: number; y: number }>({
     x: 320,
     y: 120,
@@ -3136,6 +3169,29 @@ export default function App() {
     };
   }, [tabContextMenu]);
 
+  // Measure available width of the top tab strip container via ResizeObserver
+  useEffect(() => {
+    const el = tabStripContainerRef.current;
+    if (!el) return;
+    const updateWidth = () => {
+      const nextWidth = Math.floor(el.getBoundingClientRect().width);
+      setTabStripWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+    };
+    updateWidth();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', updateWidth);
+      return () => window.removeEventListener('resize', updateWidth);
+    }
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const nextWidth = Math.floor(entry.contentRect.width);
+        setTabStripWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   const handleSelectTabViewMode = useCallback(
     (nextMode: DocumentViewMode) => {
       const targetTabId = activeDocTabIdRef.current;
@@ -3872,6 +3928,40 @@ export default function App() {
     return Number(Math.max(0.05, Math.min(fitWidthScale, fitPageScale)).toFixed(3));
   }, [viewportSize, pageDimensions, currentPage, getMinManualScale]);
 
+  const centerPageHorizontally = useCallback((pageNum: number) => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const pageEl = pageRefs.current[pageNum];
+    if (!pageEl || vp.scrollWidth <= vp.clientWidth) {
+      vp.scrollLeft = 0;
+      const tabId = activeDocTabIdRef.current;
+      if (tabId) {
+        const existing = tabScrollMapRef.current[tabId];
+        tabScrollMapRef.current[tabId] = {
+          left: 0,
+          top: existing ? existing.top : vp.scrollTop,
+        };
+      }
+      return;
+    }
+    const vpRect = vp.getBoundingClientRect();
+    const pRect = pageEl.getBoundingClientRect();
+    const pageCenterInScroll = vp.scrollLeft + (pRect.left - vpRect.left) + pRect.width / 2;
+    const targetScrollLeft = Math.max(
+      0,
+      Math.min(vp.scrollWidth - vp.clientWidth, pageCenterInScroll - vp.clientWidth / 2)
+    );
+    vp.scrollLeft = targetScrollLeft;
+    const tabId = activeDocTabIdRef.current;
+    if (tabId) {
+      const existing = tabScrollMapRef.current[tabId];
+      tabScrollMapRef.current[tabId] = {
+        left: targetScrollLeft,
+        top: existing ? existing.top : vp.scrollTop,
+      };
+    }
+  }, []);
+
   // Compute scale for dynamic fit modes ('fit-width' | 'fit-page')
   const recalculateFitScale = useCallback(
     (mode: FitMode, forceAnchor = false) => {
@@ -3902,10 +3992,12 @@ export default function App() {
           scaleRef.current = next;
           setScale(next);
           setRenderScale(next);
+        } else if ((mode === 'fit-width' || mode === 'fit-page') && !isRestoringViewRef.current) {
+          centerPageHorizontally(currentPage);
         }
       }
     },
-    [currentPage, pageDimensions, captureViewportCenterZoomAnchor]
+    [currentPage, pageDimensions, captureViewportCenterZoomAnchor, centerPageHorizontally]
   );
 
   // Compute zoom scale for fit modes
@@ -4077,6 +4169,9 @@ export default function App() {
         vp.scrollLeft = anchor.fallbackScrollLeft;
         vp.scrollTop = anchor.fallbackScrollTop;
       }
+      if ((fitMode === 'fit-width' || fitMode === 'fit-page') && !isRestoringViewRef.current) {
+        centerPageHorizontally(currentPage);
+      }
       return;
     }
 
@@ -4088,22 +4183,42 @@ export default function App() {
       pdfDoc &&
       numPages > 0
     ) {
-      vp.scrollLeft = pendingRestore.scrollLeft;
+      const shouldCenterHorizontally = fitMode === 'fit-width' || fitMode === 'fit-page';
       vp.scrollTop = pendingRestore.scrollTop;
+      if (shouldCenterHorizontally) {
+        centerPageHorizontally(currentPageRef.current);
+      } else {
+        vp.scrollLeft = pendingRestore.scrollLeft;
+      }
       const rafId = requestAnimationFrame(() => {
         if (
           pendingScrollRestoreRef.current &&
           pendingScrollRestoreRef.current.tabId === activeDocTabId &&
           viewportRef.current
         ) {
-          viewportRef.current.scrollLeft = pendingRestore.scrollLeft;
           viewportRef.current.scrollTop = pendingRestore.scrollTop;
+          if (shouldCenterHorizontally) {
+            centerPageHorizontally(currentPageRef.current);
+          } else {
+            viewportRef.current.scrollLeft = pendingRestore.scrollLeft;
+          }
           pendingScrollRestoreRef.current = null;
         }
       });
       return () => cancelAnimationFrame(rafId);
     }
-  }, [scale, fitMode, pdfDoc, numPages, pageDimensions, activeDocTabId]);
+
+    if (
+      !anchor &&
+      !pendingRestore &&
+      pdfDoc &&
+      numPages > 0 &&
+      (fitMode === 'fit-width' || fitMode === 'fit-page') &&
+      !isRestoringViewRef.current
+    ) {
+      centerPageHorizontally(currentPage);
+    }
+  }, [scale, fitMode, pdfDoc, numPages, pageDimensions, activeDocTabId, currentPage, centerPageHorizontally]);
 
   // Compute visible page window with ±2 buffer for viewport virtualization
   const recomputeVirtualWindow = useCallback(() => {
@@ -4979,6 +5094,54 @@ export default function App() {
     hydrateTabToWorkspace(emptyTab);
   }, [buildActiveTabSnapshot, hydrateTabToWorkspace]);
 
+  // Open a fresh blank window via native desktop bridge (or new browser tab fallback)
+  const handleOpenNewBlankWindow = useCallback(async () => {
+    const desktop = getDesktopBridge();
+    if (desktop?.openNewBlankWindow) {
+      try {
+        await desktop.openNewBlankWindow();
+      } catch (err) {
+        console.error('Failed to open new blank window:', err);
+        showToast('Failed to open new blank window.');
+      }
+      return;
+    }
+    const popup = window.open(window.location.href, '_blank', 'noopener');
+    if (!popup) {
+      showToast('Pop-up blocked — allow pop-ups to open a new blank window.');
+    }
+  }, [showToast]);
+
+  // Drag-to-reorder open document tabs and persist the updated tab order
+  const handleReorderDocTabs = useCallback(
+    (sourceTabId: string, targetTabId: string, position: 'before' | 'after') => {
+      if (!sourceTabId || !targetTabId || sourceTabId === targetTabId) return;
+      const currentList = buildActiveTabSnapshot(docTabsRef.current);
+      const fromIdx = currentList.findIndex((t) => t.id === sourceTabId);
+      const targetIdx = currentList.findIndex((t) => t.id === targetTabId);
+      if (fromIdx === -1 || targetIdx === -1) return;
+
+      const nextTabs = [...currentList];
+      const [moved] = nextTabs.splice(fromIdx, 1);
+      const adjustedTargetIdx = nextTabs.findIndex((t) => t.id === targetTabId);
+      if (adjustedTargetIdx === -1) return;
+      const insertIdx = position === 'after' ? adjustedTargetIdx + 1 : adjustedTargetIdx;
+      nextTabs.splice(insertIdx, 0, moved);
+
+      if (nextTabs.every((t, i) => t.id === currentList[i]?.id)) return;
+
+      docTabsRef.current = nextTabs;
+      setDocTabs(nextTabs);
+      const persistedIds = nextTabs.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
+      const activeTab = nextTabs.find((t) => t.id === activeDocTabIdRef.current);
+      void savePersistedSessionMeta(
+        activeTab?.pdfBytes ? activeTab.id : persistedIds[0] ?? null,
+        persistedIds
+      );
+    },
+    [buildActiveTabSnapshot]
+  );
+
   // Cancel any active background OCR job scoped to a tab
   const cancelOcrJobForTab = useCallback((tabId: string | null) => {
     if (!tabId) return;
@@ -5172,6 +5335,96 @@ export default function App() {
       setUndoStack,
       setRedoStack,
       setSelectedAnnotationIds,
+    ]
+  );
+
+  // Batch-close all tabs to the right of anchorTabId with full per-tab resource cleanup
+  const handleCloseTabsToRight = useCallback(
+    (anchorTabId: string) => {
+      const currentList = buildActiveTabSnapshot(docTabsRef.current);
+      const anchorIdx = currentList.findIndex((t) => t.id === anchorTabId);
+      if (anchorIdx === -1 || anchorIdx >= currentList.length - 1) return;
+
+      const tabsToClose = currentList.slice(anchorIdx + 1);
+      const closedIdSet = new Set(tabsToClose.map((t) => t.id));
+      const remaining = currentList.slice(0, anchorIdx + 1);
+
+      for (const tab of tabsToClose) {
+        const tabId = tab.id;
+        cancelOcrJobForTab(tabId);
+        cancelDeskewJobForTab(tabId);
+        cancelDocSnapTasks(tabId);
+        invalidateDocSnapTargets(tabId);
+        pageRenderCache.destroyTabPdfDoc(tabId);
+        pageRenderCache.invalidateTab(tabId);
+        void deleteUndoBlobsForTab(tabId);
+        clearBlueprintSheetMetaCache(tabId);
+        clearPageDataHubTab(tabId);
+        getOcrGeometryEngine().clearDocCache(tabId);
+        delete bgSanitizePromisesRef.current[tabId];
+        delete tabScrollMapRef.current[tabId];
+        delete viewHistoryByTabRef.current[tabId];
+        delete pageTransformHistoryByTabRef.current[tabId];
+        delete savedFileHandleByTabRef.current[tabId];
+        delete printSettingsByTabRef.current[tabId];
+        delete cleanBaselineByTabRef.current[tabId];
+        deletePersistedTabFilePath(tabId);
+        autoScanTriggeredTabsRef.current.delete(tabId);
+        void deletePersistedTab(tabId);
+      }
+
+      const omitClosedTabs = <T,>(prev: Record<string, T>): Record<string, T> => {
+        let changed = false;
+        for (const id of closedIdSet) {
+          if (id in prev) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) return prev;
+        const next = { ...prev };
+        for (const id of closedIdSet) {
+          delete next[id];
+        }
+        return next;
+      };
+
+      setBgSanitizeProgressByTab(omitClosedTabs);
+      setOcrJobsByTab(omitClosedTabs);
+      setDeskewJobsByTab(omitClosedTabs);
+      setPostOcrHeadsUpByTab(omitClosedTabs);
+      setStraightenInspectionByTab(omitClosedTabs);
+      setDeskewDiagnosticsByTab(omitClosedTabs);
+      setDeskewBatchSummaryByTab(omitClosedTabs);
+      setDirtyTabIds(omitClosedTabs);
+      setAutoScanRunningByTab(omitClosedTabs);
+      setPageQueueModeByTab(omitClosedTabs);
+
+      docTabsRef.current = remaining;
+      setDocTabs(remaining);
+      const persistedIds = remaining.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
+
+      if (activeDocTabIdRef.current && closedIdSet.has(activeDocTabIdRef.current)) {
+        const anchorTab = remaining[anchorIdx];
+        void savePersistedSessionMeta(
+          anchorTab.pdfBytes ? anchorTab.id : persistedIds[0] ?? null,
+          persistedIds
+        );
+        hydrateTabToWorkspace(anchorTab);
+      } else {
+        const activeTabObj = remaining.find((t) => t.id === activeDocTabIdRef.current);
+        void savePersistedSessionMeta(
+          activeTabObj?.pdfBytes ? activeTabObj.id : persistedIds[0] ?? null,
+          persistedIds
+        );
+      }
+    },
+    [
+      buildActiveTabSnapshot,
+      cancelOcrJobForTab,
+      cancelDeskewJobForTab,
+      deletePersistedTabFilePath,
+      hydrateTabToWorkspace,
     ]
   );
 
@@ -5593,11 +5846,41 @@ export default function App() {
 
   // Shared pipeline for opening one or multiple PDF / .hez sources (browser FileList or desktop bridge)
   const openIncomingPdfSources = async (
-    incomingSources: Array<{ name: string; bytes: Uint8Array; filePath?: string | null }>
+    incomingSources: Array<{ name: string; bytes: Uint8Array; filePath?: string | null }>,
+    options?: { sourceKind?: 'os' | 'drag-drop' | 'import' }
   ) => {
     if (incomingSources.length === 0) {
       showToast('Please select valid PDF file(s).');
       return;
+    }
+
+    const sourceKind = options?.sourceKind;
+    const currentGeneralSettings = generalSettingsRef.current;
+    const hasOpenPdfInWindow = docTabsRef.current.some((t) => Boolean(t.pdfBytes));
+    if (currentGeneralSettings.openPdfsInNewWindow && hasOpenPdfInWindow) {
+      const shouldRouteToNewWindow =
+        sourceKind === 'os' ||
+        ((sourceKind === 'drag-drop' || sourceKind === 'import') &&
+          currentGeneralSettings.openDraggedImportedInNewWindow);
+      if (shouldRouteToNewWindow) {
+        const desktop = getDesktopBridge();
+        if (desktop?.openFilesInNewWindow) {
+          try {
+            const routed = await desktop.openFilesInNewWindow(
+              incomingSources.map((src) => ({
+                name: src.name,
+                bytes: src.bytes,
+                path: src.filePath ?? null,
+              }))
+            );
+            if (routed) {
+              return;
+            }
+          } catch (err) {
+            console.error('Desktop openFilesInNewWindow failed, falling back to current window:', err);
+          }
+        }
+      }
     }
 
     let tabsToAutoCheck: PdfDocumentTab[] = [];
@@ -5876,7 +6159,10 @@ export default function App() {
   };
 
   // Open one or multiple PDF / .hez-embedded PDF files into workspace tabs
-  const handleOpenFiles = async (fileList: File[] | FileList) => {
+  const handleOpenFiles = async (
+    fileList: File[] | FileList,
+    sourceKind: 'drag-drop' | 'import' = 'import'
+  ) => {
     const validFiles = Array.from(fileList).filter((f) => {
       const lower = f.name.toLowerCase();
       return lower.endsWith('.pdf') || lower.endsWith('.hez') || f.type === 'application/pdf';
@@ -5895,11 +6181,14 @@ export default function App() {
         filePath: null,
       });
     }
-    await openIncomingPdfSources(sources);
+    await openIncomingPdfSources(sources, { sourceKind });
   };
 
   // Open files supplied by the native desktop bridge (file dialog, double-click association, or CLI args)
-  const handleOpenDesktopFiles = async (files: DesktopOpenedFile[]) => {
+  const handleOpenDesktopFiles = async (
+    files: DesktopOpenedFile[],
+    sourceKind: 'os' | 'import' = 'os'
+  ) => {
     const validSources = files
       .filter((f) => {
         const lower = (f.name || f.path || '').toLowerCase();
@@ -5913,7 +6202,7 @@ export default function App() {
     if (validSources.length === 0) {
       return;
     }
-    await openIncomingPdfSources(validSources);
+    await openIncomingPdfSources(validSources, { sourceKind });
   };
 
   const handleOpenDesktopFilesRef = useRef(handleOpenDesktopFiles);
@@ -5925,7 +6214,7 @@ export default function App() {
     if (!desktop?.onOpenFileRequest) return;
     const unsubscribe = desktop.onOpenFileRequest((files) => {
       if (files && files.length > 0) {
-        void handleOpenDesktopFilesRef.current(files);
+        void handleOpenDesktopFilesRef.current(files, 'os');
       }
     });
     return () => {
@@ -5946,7 +6235,7 @@ export default function App() {
           defaultDir: dirnameFromPath(activeTab?.filePath),
         });
         if (picked && picked.length > 0) {
-          await handleOpenDesktopFiles(picked);
+          await handleOpenDesktopFiles(picked, 'import');
         }
       } catch (err) {
         console.error('Desktop openFileDialog failed:', err);
@@ -15440,6 +15729,124 @@ export default function App() {
     ];
   }, [activeDropSeam, currentPage, numPages]);
 
+  const hasAnyOpenPdf = useMemo(
+    () => docTabs.some((t) => Boolean(t.pdfBytes)),
+    [docTabs]
+  );
+
+  const showNewTabButton =
+    docTabs.length > 0 && !(generalSettings.openPdfsInNewWindow && hasAnyOpenPdf);
+
+  const computedTabWidthsById = useMemo(() => {
+    const widthsById: Record<string, number> = {};
+    const count = docTabs.length;
+    if (count === 0) return widthsById;
+
+    const TAB_GAP_PX = 4; // gap-1
+    const TAB_MAX_PX = 240;
+    const TAB_FLOOR_PX = 30;
+    const TAB_FILENAME_MIN_PX = 72;
+    const NEW_WINDOW_BTN_RESERVE_PX = 30; // 26px button + 4px gap
+    const NEW_TAB_BTN_RESERVE_PX = showNewTabButton ? 30 : 0; // 26px button + 4px gap
+    const totalGapsPx = Math.max(0, count - 1) * TAB_GAP_PX;
+    const availableWidth =
+      tabStripWidth > 0
+        ? Math.max(
+            0,
+            tabStripWidth - NEW_WINDOW_BTN_RESERVE_PX - NEW_TAB_BTN_RESERVE_PX - totalGapsPx
+          )
+        : count * TAB_MAX_PX;
+
+    if (!generalSettings.tabWidthByFilename) {
+      const equalWidth =
+        tabStripWidth > 0
+          ? Math.min(TAB_MAX_PX, Math.max(TAB_FLOOR_PX, availableWidth / count))
+          : TAB_MAX_PX;
+      const roundedWidth = Math.floor(equalWidth * 10) / 10;
+      for (const tab of docTabs) {
+        widthsById[tab.id] = roundedWidth;
+      }
+      return widthsById;
+    }
+
+    if (!tabTextMeasureCtxRef.current && typeof document !== 'undefined') {
+      const canvas = document.createElement('canvas');
+      tabTextMeasureCtxRef.current = canvas.getContext('2d');
+    }
+    const measureCtx = tabTextMeasureCtxRef.current;
+    if (measureCtx) {
+      measureCtx.font =
+        '600 12px ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+    }
+
+    const naturalWidths = docTabs.map((tab) => {
+      const isActive = tab.id === activeDocTabId;
+      const tabViewMode: DocumentViewMode = isActive
+        ? viewMode
+        : tab.viewMode ||
+          (hasBlueprintPageDimensions(tab.pageDimensions) ? 'blueprint' : 'default');
+      const isBlueprintTab = tabViewMode === 'blueprint';
+      const isDirty = Boolean(dirtyTabIds[tab.id]);
+      const textPx = measureCtx
+        ? measureCtx.measureText(tab.fileName).width
+        : tab.fileName.length * 7.2;
+      const overheadPx =
+        16 + 20 + 22 + (isDirty ? 10 : 0) + (isActive && isBlueprintTab ? 28 : 0) + 8;
+      return Math.min(TAB_MAX_PX, Math.max(TAB_FILENAME_MIN_PX, Math.ceil(textPx + overheadPx)));
+    });
+
+    const totalNatural = naturalWidths.reduce((sum, w) => sum + w, 0);
+    let finalWidths = [...naturalWidths];
+
+    if (tabStripWidth > 0 && totalNatural > availableWidth) {
+      if (availableWidth <= count * TAB_FLOOR_PX) {
+        finalWidths = naturalWidths.map(() => TAB_FLOOR_PX);
+      } else {
+        const locked = new Set<number>();
+        let remainingAvail = availableWidth;
+        let guard = count + 1;
+        while (guard-- > 0) {
+          let unlockedSum = 0;
+          for (let i = 0; i < count; i++) {
+            if (!locked.has(i)) unlockedSum += naturalWidths[i];
+          }
+          if (unlockedSum <= 0) break;
+          const scale = remainingAvail / unlockedSum;
+          let newlyLocked = false;
+          for (let i = 0; i < count; i++) {
+            if (!locked.has(i) && naturalWidths[i] * scale < TAB_FLOOR_PX) {
+              locked.add(i);
+              finalWidths[i] = TAB_FLOOR_PX;
+              remainingAvail -= TAB_FLOOR_PX;
+              newlyLocked = true;
+            }
+          }
+          if (!newlyLocked) {
+            for (let i = 0; i < count; i++) {
+              if (!locked.has(i)) {
+                finalWidths[i] = Math.floor(naturalWidths[i] * scale * 10) / 10;
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    docTabs.forEach((tab, idx) => {
+      widthsById[tab.id] = finalWidths[idx];
+    });
+    return widthsById;
+  }, [
+    docTabs,
+    activeDocTabId,
+    viewMode,
+    dirtyTabIds,
+    generalSettings.tabWidthByFilename,
+    showNewTabButton,
+    tabStripWidth,
+  ]);
+
   return (
     <OverlayStackProvider>
       <div
@@ -15487,7 +15894,7 @@ export default function App() {
               void handleInsertFilesAtPlacement(files, 'end');
             }
           } else {
-            handleOpenFiles(files);
+            void handleOpenFiles(files, 'drag-drop');
           }
         }
       }}
@@ -15495,10 +15902,10 @@ export default function App() {
       {/* 1. TOP BAR WITH QUICK ACCESS TOOLBAR & MULTI-PDF TAB STRIP */}
       <header
         style={{ zIndex: TOOLBAR_TIER_Z.HEADER }}
-        className="relative h-11 px-3 bg-slate-900 text-white flex items-center justify-between gap-2.5 shrink-0 border-b border-slate-800"
+        className="relative h-11 px-2 bg-slate-900 text-white flex items-center justify-between gap-1.5 shrink-0 border-b border-slate-800"
       >
-        {/* Far-Left MS Word-Style Quick Access Toolbar */}
-        <div className="flex items-center gap-1 shrink-0">
+        {/* Far-Left Compact Quick Access Toolbar (Save through Print) */}
+        <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
             disabled={
@@ -15510,9 +15917,9 @@ export default function App() {
             onClick={() => void handleSavePdf()}
             title="Save (Ctrl+S)"
             aria-label="Save"
-            className="flex items-center justify-center w-7 h-7 rounded text-slate-200 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-40 disabled:hover:bg-transparent shrink-0"
+            className="flex items-center justify-center w-[26px] h-[26px] p-0.5 rounded text-slate-200 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-40 disabled:hover:bg-transparent shrink-0"
           >
-            <Save className="w-3.5 h-3.5" />
+            <Save className="w-[18px] h-[18px]" />
           </button>
           <button
             type="button"
@@ -15525,7 +15932,7 @@ export default function App() {
             onClick={() => void handleSaveAsPdf()}
             title="Save As (Ctrl+Shift+S)"
             aria-label="Save As"
-            className="flex items-center justify-center w-7 h-7 rounded text-slate-200 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-40 disabled:hover:bg-transparent shrink-0"
+            className="flex items-center justify-center w-[26px] h-[26px] p-0.5 rounded text-slate-200 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-40 disabled:hover:bg-transparent shrink-0"
           >
             <svg
               viewBox="0 0 24 24"
@@ -15534,7 +15941,7 @@ export default function App() {
               strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"
-              className="w-3.5 h-3.5"
+              className="w-[18px] h-[18px]"
               aria-hidden="true"
             >
               <path d="M19 10V7.5L16.5 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5.5" />
@@ -15564,15 +15971,18 @@ export default function App() {
             onClick={() => void handlePrintPdf()}
             title="Print (Ctrl+P)"
             aria-label="Print"
-            className="flex items-center justify-center w-7 h-7 rounded text-slate-200 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-40 disabled:hover:bg-transparent shrink-0"
+            className="flex items-center justify-center w-[26px] h-[26px] p-0.5 rounded text-slate-200 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-40 disabled:hover:bg-transparent shrink-0"
           >
-            <Printer className="w-3.5 h-3.5" />
+            <Printer className="w-[18px] h-[18px]" />
           </button>
-          <div className="h-5 w-px bg-slate-700/80 mx-1 shrink-0" aria-hidden="true" />
+          <div className="h-5 w-px bg-slate-700/80 mx-0.5 shrink-0" aria-hidden="true" />
         </div>
 
         {/* Middle + Right Tab Strip with Coverable Far-Right HezPDF Branding */}
-        <div className="relative flex items-end min-w-0 flex-1 h-full overflow-hidden">
+        <div
+          ref={tabStripContainerRef}
+          className="relative flex items-end min-w-0 flex-1 h-full overflow-hidden"
+        >
           <div
             aria-hidden="true"
             className="absolute right-1.5 inset-y-0 flex items-center pointer-events-none select-none z-0"
@@ -15582,214 +15992,376 @@ export default function App() {
             </span>
           </div>
 
-          {docTabs.length > 0 && (
-            <div
-              role="tablist"
-              aria-label="Open PDF Documents"
-              className="relative z-10 flex items-end gap-1 min-w-0 flex-1 overflow-x-auto h-full pt-1.5"
+          <div
+            role="tablist"
+            aria-label="Open PDF Documents"
+            className="relative z-10 flex items-end gap-1 min-w-0 flex-1 overflow-x-auto h-full pt-1.5"
+          >
+            <button
+              type="button"
+              onClick={() => void handleOpenNewBlankWindow()}
+              title="New Blank Window"
+              aria-label="New Blank Window"
+              className="flex items-center justify-center w-[26px] h-[30px] mb-0.5 p-0.5 bg-slate-900/90 text-slate-300 hover:text-white hover:bg-slate-800 rounded transition-colors shrink-0"
             >
-              {docTabs.map((tab) => {
-                const isActive = tab.id === activeDocTabId;
-                const tabViewMode: DocumentViewMode = isActive
-                  ? viewMode
-                  : tab.viewMode ||
-                    (hasBlueprintPageDimensions(tab.pageDimensions) ? 'blueprint' : 'default');
-                const isBlueprintTab = tabViewMode === 'blueprint';
-                return (
-                  <div
-                    key={tab.id}
-                    role="tab"
-                    aria-selected={isActive}
-                    data-active-tab-mode-trigger={isActive ? 'true' : undefined}
-                    onContextMenu={(e) => {
-                      const desktop = getDesktopBridge();
-                      if (!desktop?.revealInExplorer || !tab.filePath) return;
+              <SquarePlus className="w-[17px] h-[17px]" />
+            </button>
+
+            {docTabs.map((tab) => {
+              const isActive = tab.id === activeDocTabId;
+              const tabViewMode: DocumentViewMode = isActive
+                ? viewMode
+                : tab.viewMode ||
+                  (hasBlueprintPageDimensions(tab.pageDimensions) ? 'blueprint' : 'default');
+              const isBlueprintTab = tabViewMode === 'blueprint';
+              const isDirty = Boolean(dirtyTabIds[tab.id]);
+              const tabWidthPx = computedTabWidthsById[tab.id] ?? 240;
+              const isMicroTab = tabWidthPx < 44;
+              const isCompactTab = tabWidthPx >= 44 && tabWidthPx < 64;
+              const isDraggingThis = draggingTabId === tab.id;
+              const dropIndicator =
+                dragOverTabState?.tabId === tab.id ? dragOverTabState.position : null;
+              const tooltipBase = tab.filePath ? `${tab.fileName}\n${tab.filePath}` : tab.fileName;
+              const tabTooltip = isActive
+                ? `${tooltipBase}\nClick to switch view mode (${
+                    isBlueprintTab ? 'Blueprint Mode' : 'Default Mode'
+                  })`
+                : tooltipBase;
+
+              return (
+                <div
+                  key={tab.id}
+                  role="tab"
+                  aria-selected={isActive}
+                  data-active-tab-mode-trigger={isActive ? 'true' : undefined}
+                  draggable
+                  style={{ width: `${tabWidthPx}px` }}
+                  onDragStart={(e) => {
+                    draggingTabIdRef.current = tab.id;
+                    setDraggingTabId(tab.id);
+                    setTabModeMenu(null);
+                    setTabContextMenu(null);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/hezpdf-tab-id', tab.id);
+                  }}
+                  onDragOver={(e) => {
+                    const sourceId = draggingTabIdRef.current;
+                    if (!sourceId || sourceId === tab.id) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.dataTransfer.dropEffect = 'move';
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const position: 'before' | 'after' =
+                      e.clientX - rect.left < rect.width / 2 ? 'before' : 'after';
+                    setDragOverTabState((prev) =>
+                      prev && prev.tabId === tab.id && prev.position === position
+                        ? prev
+                        : { tabId: tab.id, position }
+                    );
+                  }}
+                  onDragLeave={(e) => {
+                    if (!draggingTabIdRef.current) return;
+                    if (
+                      e.relatedTarget &&
+                      e.currentTarget.contains(e.relatedTarget as Node)
+                    ) {
+                      return;
+                    }
+                    setDragOverTabState((prev) => (prev?.tabId === tab.id ? null : prev));
+                  }}
+                  onDrop={(e) => {
+                    const sourceId =
+                      draggingTabIdRef.current || e.dataTransfer.getData('text/hezpdf-tab-id');
+                    if (!sourceId) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const position: 'before' | 'after' =
+                      e.clientX - rect.left < rect.width / 2 ? 'before' : 'after';
+                    draggingTabIdRef.current = null;
+                    setDraggingTabId(null);
+                    setDragOverTabState(null);
+                    handleReorderDocTabs(sourceId, tab.id, position);
+                  }}
+                  onDragEnd={() => {
+                    draggingTabIdRef.current = null;
+                    setDraggingTabId(null);
+                    setDragOverTabState(null);
+                  }}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) {
+                      e.preventDefault();
+                    }
+                  }}
+                  onAuxClick={(e) => {
+                    if (e.button === 1) {
                       e.preventDefault();
                       e.stopPropagation();
                       setTabModeMenu(null);
-                      const menuWidth = 192;
+                      setTabContextMenu(null);
+                      handleCloseDocTab(tab.id);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setTabModeMenu(null);
+                    const menuWidth = 200;
+                    const menuHeight = tab.filePath ? 128 : 88;
+                    const left = Math.max(
+                      8,
+                      Math.min(e.clientX, window.innerWidth - menuWidth - 8)
+                    );
+                    const top = Math.max(
+                      8,
+                      Math.min(e.clientY, window.innerHeight - menuHeight - 8)
+                    );
+                    setTabContextMenu({
+                      tabId: tab.id,
+                      filePath: tab.filePath ?? null,
+                      left,
+                      top,
+                    });
+                  }}
+                  onClick={(e) => {
+                    setTabContextMenu(null);
+                    if (isActive) {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const menuWidth = 256;
                       const left = Math.max(
                         8,
-                        Math.min(e.clientX, window.innerWidth - menuWidth - 8)
+                        Math.min(rect.left, window.innerWidth - menuWidth - 8)
                       );
-                      const top = Math.max(8, Math.min(e.clientY, window.innerHeight - 56));
-                      setTabContextMenu({
-                        tabId: tab.id,
-                        filePath: tab.filePath,
-                        left,
-                        top,
-                      });
-                    }}
-                    onClick={(e) => {
-                      setTabContextMenu(null);
-                      if (isActive) {
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        const menuWidth = 256;
-                        const left = Math.max(
-                          8,
-                          Math.min(rect.left, window.innerWidth - menuWidth - 8)
-                        );
-                        const top = rect.bottom + 4;
-                        setTabModeMenu((prev) =>
-                          prev && prev.tabId === tab.id ? null : { tabId: tab.id, left, top }
-                        );
-                      } else {
-                        setTabModeMenu(null);
-                        handleSwitchDocTab(tab.id);
-                      }
-                    }}
-                    title={
-                      isActive
-                        ? `${tab.fileName} — Click to switch view mode (${
-                            isBlueprintTab ? 'Blueprint Mode' : 'Default Mode'
-                          })`
-                        : tab.fileName
+                      const top = rect.bottom + 4;
+                      setTabModeMenu((prev) =>
+                        prev && prev.tabId === tab.id ? null : { tabId: tab.id, left, top }
+                      );
+                    } else {
+                      setTabModeMenu(null);
+                      handleSwitchDocTab(tab.id);
                     }
-                    className={`group flex items-center gap-1.5 h-[32px] pl-2.5 pr-1.5 text-xs rounded-t-md cursor-pointer select-none transition-colors shrink-0 max-w-[220px] ${
-                      isActive
-                        ? isBlueprintTab
-                          ? 'bg-sky-100 text-slate-900 font-semibold border-t border-x border-sky-300'
-                          : 'bg-slate-50 text-slate-900 font-semibold border-t border-x border-slate-300/40'
-                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white border-t border-x border-slate-700/80'
-                    }`}
-                  >
-                    <FileText
-                      className={`w-3.5 h-3.5 shrink-0 ${
-                        isActive
-                          ? isBlueprintTab
-                            ? 'text-sky-700'
-                            : 'text-blue-600'
-                          : 'text-slate-400 group-hover:text-slate-300'
+                  }}
+                  title={tabTooltip}
+                  className={`relative group flex items-center h-[32px] ${
+                    isMicroTab
+                      ? 'justify-center px-0.5'
+                      : isCompactTab
+                      ? 'gap-1 px-1'
+                      : 'gap-1.5 pl-2 pr-1.5'
+                  } text-xs rounded-t-md cursor-pointer select-none transition-colors shrink-0 ${
+                    isDraggingThis ? 'opacity-50' : ''
+                  } ${
+                    isActive
+                      ? isBlueprintTab
+                        ? 'bg-sky-100 text-slate-900 font-semibold border-t border-x border-sky-300'
+                        : 'bg-slate-50 text-slate-900 font-semibold border-t border-x border-slate-300/40'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white border-t border-x border-slate-700/80'
+                  }`}
+                >
+                  {dropIndicator && (
+                    <span
+                      aria-hidden="true"
+                      className={`pointer-events-none absolute top-0.5 bottom-0.5 w-0.5 rounded-full bg-blue-400 ${
+                        dropIndicator === 'before' ? '-left-[3px]' : '-right-[3px]'
                       }`}
                     />
-                    <span className="truncate">{tab.fileName}</span>
-                    {isActive && isBlueprintTab && (
-                      <span
-                        title="Blueprint Mode active"
-                        className="px-1 py-0 rounded bg-sky-200/90 text-sky-800 text-[9px] font-bold tracking-wide leading-[14px] shrink-0"
-                      >
-                        BP
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      aria-label={`Close ${tab.fileName}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setTabModeMenu(null);
-                        setTabContextMenu(null);
-                        handleCloseDocTab(tab.id);
-                      }}
-                      className={`p-0.5 rounded transition-colors shrink-0 ${
-                        isActive
-                          ? isBlueprintTab
-                            ? 'text-slate-500 hover:text-slate-900 hover:bg-sky-200/80'
-                            : 'text-slate-400 hover:text-slate-800 hover:bg-slate-200/80'
-                          : 'text-slate-400 hover:text-white hover:bg-slate-600'
-                      }`}
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
-                );
-              })}
-              <OverlayPortal id="active-tab-mode-menu" open={Boolean(tabModeMenu)}>
-                {({ zIndex }) =>
-                  tabModeMenu ? (() => {
-                    const desktopReveal = getDesktopBridge()?.revealInExplorer;
-                    const menuTab = docTabs.find((t) => t.id === tabModeMenu.tabId);
-                    const revealPath = menuTab?.filePath;
-                    return (
-                      <div
-                        ref={tabModeMenuRef}
-                        role="menu"
-                        aria-label="Document View Mode"
-                        style={{
-                          position: 'fixed',
-                          left: tabModeMenu.left,
-                          top: tabModeMenu.top,
-                          zIndex,
+                  )}
+                  {isMicroTab ? (
+                    <>
+                      {isDirty && (
+                        <span
+                          title="Unsaved changes"
+                          aria-label="Unsaved changes"
+                          className={`pointer-events-none absolute top-1 right-1 w-1.5 h-1.5 rounded-full ${
+                            isActive ? 'bg-amber-500' : 'bg-amber-400'
+                          }`}
+                        />
+                      )}
+                      {isActive ? (
+                        <button
+                          type="button"
+                          draggable={false}
+                          aria-label={`Close ${tab.fileName}`}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setTabModeMenu(null);
+                            setTabContextMenu(null);
+                            handleCloseDocTab(tab.id);
+                          }}
+                          className={`flex items-center justify-center p-0.5 rounded transition-colors shrink-0 ${
+                            isBlueprintTab
+                              ? 'text-slate-500 hover:text-slate-900 hover:bg-sky-200/80'
+                              : 'text-slate-400 hover:text-slate-800 hover:bg-slate-200/80'
+                          }`}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      ) : (
+                        <FileText className="w-3.5 h-3.5 shrink-0 text-slate-400 group-hover:text-slate-200" />
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      {!isCompactTab && (
+                        <FileText
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            isActive
+                              ? isBlueprintTab
+                                ? 'text-sky-700'
+                                : 'text-blue-600'
+                              : 'text-slate-400 group-hover:text-slate-300'
+                          }`}
+                        />
+                      )}
+                      {isDirty && (
+                        <span
+                          title="Unsaved changes"
+                          aria-label="Unsaved changes"
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            isActive ? 'bg-amber-500' : 'bg-amber-400'
+                          }`}
+                        />
+                      )}
+                      <span className="truncate flex-1 min-w-0 text-left">{tab.fileName}</span>
+                      {isActive && isBlueprintTab && !isCompactTab && (
+                        <span
+                          title="Blueprint Mode active"
+                          className="px-1 py-0 rounded bg-sky-200/90 text-sky-800 text-[9px] font-bold tracking-wide leading-[14px] shrink-0"
+                        >
+                          BP
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        draggable={false}
+                        aria-label={`Close ${tab.fileName}`}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setTabModeMenu(null);
+                          setTabContextMenu(null);
+                          handleCloseDocTab(tab.id);
                         }}
-                        className="w-64 bg-white border border-slate-200 rounded-lg shadow-xl py-1 text-left select-none"
+                        className={`p-0.5 rounded transition-colors shrink-0 ${
+                          isActive
+                            ? isBlueprintTab
+                              ? 'text-slate-500 hover:text-slate-900 hover:bg-sky-200/80'
+                              : 'text-slate-400 hover:text-slate-800 hover:bg-slate-200/80'
+                            : 'text-slate-400 hover:text-white hover:bg-slate-600'
+                        }`}
                       >
-                        <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                          Tab View Mode
-                        </div>
-                        <button
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={viewMode === 'default'}
-                          onClick={() => handleSelectTabViewMode('default')}
-                          className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
-                            viewMode === 'default'
-                              ? 'bg-slate-100 text-slate-900'
-                              : 'text-slate-700 hover:bg-slate-50'
-                          }`}
-                        >
-                          <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-blue-600">
-                            {viewMode === 'default' && <Check className="w-3.5 h-3.5" />}
-                          </span>
-                          <span className="min-w-0">
-                            <span className="block text-xs font-semibold text-slate-900">
-                              Default Mode
-                            </span>
-                            <span className="block text-[11px] text-slate-500 leading-snug">
-                              Standard documents, forms &amp; scans
-                            </span>
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={viewMode === 'blueprint'}
-                          onClick={() => handleSelectTabViewMode('blueprint')}
-                          className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
-                            viewMode === 'blueprint'
-                              ? 'bg-sky-50 text-slate-900'
-                              : 'text-slate-700 hover:bg-slate-50'
-                          }`}
-                        >
-                          <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-sky-700">
-                            {viewMode === 'blueprint' && <Check className="w-3.5 h-3.5" />}
-                          </span>
-                          <span className="min-w-0">
-                            <span className="block text-xs font-semibold text-slate-900">
-                              Blueprint Mode
-                            </span>
-                            <span className="block text-[11px] text-slate-500 leading-snug">
-                              Large-format CAD drawings &amp; takeoff layout
-                            </span>
-                          </span>
-                        </button>
-                        {desktopReveal && revealPath && (
-                          <>
-                            <div className="my-1 border-t border-slate-100" />
-                            <button
-                              type="button"
-                              role="menuitem"
-                              onClick={() => {
-                                setTabModeMenu(null);
-                                void desktopReveal(revealPath);
-                              }}
-                              className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors"
-                            >
-                              <FolderOpen className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                              <span>Reveal in Folder</span>
-                            </button>
-                          </>
-                        )}
+                        <X className="w-3 h-3" />
+                      </button>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+
+            <OverlayPortal id="active-tab-mode-menu" open={Boolean(tabModeMenu)}>
+              {({ zIndex }) =>
+                tabModeMenu ? (() => {
+                  const desktopReveal = getDesktopBridge()?.revealInExplorer;
+                  const menuTab = docTabs.find((t) => t.id === tabModeMenu.tabId);
+                  const revealPath = menuTab?.filePath;
+                  return (
+                    <div
+                      ref={tabModeMenuRef}
+                      role="menu"
+                      aria-label="Document View Mode"
+                      style={{
+                        position: 'fixed',
+                        left: tabModeMenu.left,
+                        top: tabModeMenu.top,
+                        zIndex,
+                      }}
+                      className="w-64 bg-white border border-slate-200 rounded-lg shadow-xl py-1 text-left select-none"
+                    >
+                      <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        Tab View Mode
                       </div>
-                    );
-                  })() : null
-                }
-              </OverlayPortal>
-              <OverlayPortal id="tab-desktop-context-menu" open={Boolean(tabContextMenu)}>
-                {({ zIndex }) =>
-                  tabContextMenu ? (
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={viewMode === 'default'}
+                        onClick={() => handleSelectTabViewMode('default')}
+                        className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
+                          viewMode === 'default'
+                            ? 'bg-slate-100 text-slate-900'
+                            : 'text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-blue-600">
+                          {viewMode === 'default' && <Check className="w-3.5 h-3.5" />}
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-xs font-semibold text-slate-900">
+                            Default Mode
+                          </span>
+                          <span className="block text-[11px] text-slate-500 leading-snug">
+                            Standard documents, forms &amp; scans
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={viewMode === 'blueprint'}
+                        onClick={() => handleSelectTabViewMode('blueprint')}
+                        className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
+                          viewMode === 'blueprint'
+                            ? 'bg-sky-50 text-slate-900'
+                            : 'text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-sky-700">
+                          {viewMode === 'blueprint' && <Check className="w-3.5 h-3.5" />}
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-xs font-semibold text-slate-900">
+                            Blueprint Mode
+                          </span>
+                          <span className="block text-[11px] text-slate-500 leading-snug">
+                            Large-format CAD drawings &amp; takeoff layout
+                          </span>
+                        </span>
+                      </button>
+                      {desktopReveal && revealPath && (
+                        <>
+                          <div className="my-1 border-t border-slate-100" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setTabModeMenu(null);
+                              void desktopReveal(revealPath);
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                            <span>Reveal in Folder</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  );
+                })() : null
+              }
+            </OverlayPortal>
+
+            <OverlayPortal id="tab-desktop-context-menu" open={Boolean(tabContextMenu)}>
+              {({ zIndex }) =>
+                tabContextMenu ? (() => {
+                  const desktopReveal = getDesktopBridge()?.revealInExplorer;
+                  const revealPath = tabContextMenu.filePath;
+                  const anchorIdx = docTabs.findIndex((t) => t.id === tabContextMenu.tabId);
+                  const hasTabsToRight = anchorIdx !== -1 && anchorIdx < docTabs.length - 1;
+                  return (
                     <div
                       ref={tabContextMenuRef}
                       role="menu"
-                      aria-label="Tab File Actions"
+                      aria-label="Tab Actions"
                       style={{
                         position: 'fixed',
                         left: tabContextMenu.left,
@@ -15802,33 +16374,69 @@ export default function App() {
                         type="button"
                         role="menuitem"
                         onClick={() => {
-                          const targetPath = tabContextMenu.filePath;
                           setTabContextMenu(null);
-                          void getDesktopBridge()?.revealInExplorer?.(targetPath);
+                          void handleOpenNewBlankWindow();
                         }}
                         className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors"
                       >
-                        <FolderOpen className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                        <span>Reveal in Folder</span>
+                        <SquarePlus className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        <span>New Blank Window</span>
                       </button>
+                      <div className="my-1 border-t border-slate-100" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!hasTabsToRight}
+                        onClick={() => {
+                          if (!hasTabsToRight) return;
+                          const targetTabId = tabContextMenu.tabId;
+                          setTabContextMenu(null);
+                          setTabModeMenu(null);
+                          handleCloseTabsToRight(targetTabId);
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-700"
+                      >
+                        <X className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        <span>Close tabs to the right</span>
+                      </button>
+                      {desktopReveal && revealPath && (
+                        <>
+                          <div className="my-1 border-t border-slate-100" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setTabContextMenu(null);
+                              void desktopReveal(revealPath);
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                            <span>Reveal in Folder</span>
+                          </button>
+                        </>
+                      )}
                     </div>
-                  ) : null
-                }
-              </OverlayPortal>
+                  );
+                })() : null
+              }
+            </OverlayPortal>
+
+            {showNewTabButton && (
               <button
                 type="button"
                 onClick={handleCreateEmptyTab}
                 title="New Tab"
                 aria-label="New Tab"
-                className="flex items-center justify-center w-7 h-[30px] mb-0.5 bg-slate-900 text-slate-300 hover:text-white hover:bg-slate-800 rounded transition-colors shrink-0"
+                className="flex items-center justify-center w-[26px] h-[30px] mb-0.5 p-0.5 bg-slate-900 text-slate-300 hover:text-white hover:bg-slate-800 rounded transition-colors shrink-0"
               >
-                <Plus className="w-3.5 h-3.5" />
+                <Plus className="w-4 h-4" />
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           <input
             ref={openFileInputRef}
             type="file"
@@ -15837,7 +16445,7 @@ export default function App() {
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {
-                handleOpenFiles(e.target.files);
+                void handleOpenFiles(e.target.files, 'import');
               }
               e.target.value = '';
             }}
@@ -15865,9 +16473,10 @@ export default function App() {
                 !activeDocTabId
               }
               onClick={() => void handleExportPdf()}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+              title="Export PDF"
+              className="flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
             >
-              <Download className="w-3.5 h-3.5" />
+              <Download className="w-4 h-4" />
               <span>Export PDF</span>
             </button>
           )}

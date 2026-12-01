@@ -1191,6 +1191,9 @@ export const DEFAULT_GENERAL_APP_SETTINGS: GeneralAppSettings = {
   saveAsFilenameTemplate: '{name}',
   exportFilenameTemplate: '{name}_edited',
   pageCacheBudgetMb: 512,
+  tabWidthByFilename: false,
+  openPdfsInNewWindow: false,
+  openDraggedImportedInNewWindow: false,
 };
 
 export function loadGeneralAppSettings(): GeneralAppSettings {
@@ -1221,6 +1224,18 @@ export function loadGeneralAppSettings(): GeneralAppSettings {
         ? saved.exportFilenameTemplate
         : DEFAULT_GENERAL_APP_SETTINGS.exportFilenameTemplate,
     pageCacheBudgetMb: savedBudget,
+    tabWidthByFilename:
+      typeof saved.tabWidthByFilename === 'boolean'
+        ? saved.tabWidthByFilename
+        : DEFAULT_GENERAL_APP_SETTINGS.tabWidthByFilename,
+    openPdfsInNewWindow:
+      typeof saved.openPdfsInNewWindow === 'boolean'
+        ? saved.openPdfsInNewWindow
+        : DEFAULT_GENERAL_APP_SETTINGS.openPdfsInNewWindow,
+    openDraggedImportedInNewWindow:
+      typeof saved.openDraggedImportedInNewWindow === 'boolean'
+        ? saved.openDraggedImportedInNewWindow
+        : DEFAULT_GENERAL_APP_SETTINGS.openDraggedImportedInNewWindow,
   };
 }
 

@@ -921,6 +921,9 @@ export interface GeneralAppSettings {
   saveAsFilenameTemplate: string;
   exportFilenameTemplate: string;
   pageCacheBudgetMb: number;
+  tabWidthByFilename: boolean;
+  openPdfsInNewWindow: boolean;
+  openDraggedImportedInNewWindow: boolean;
 }
 
 export interface BackgroundSanitizeProgress {

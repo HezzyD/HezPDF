@@ -1334,7 +1334,7 @@ export function resolveProprietarySymbolGlyph(
   fontFamily: string,
   charCode: string
 ): StampSymbolDef | undefined {
-  const fam = fontFamily.trim().toLowerCase().replace(/\s+/g, '');
+  const fam = fontFamily.trim().toLowerCase().replace(/['"\s_-]+/g, '');
   const code = charCode.trim();
   if (!fam || !code) return undefined;
 

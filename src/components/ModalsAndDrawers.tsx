@@ -3405,6 +3405,85 @@ export const SnapSettingsModal: React.FC<{
             </p>
           </div>
 
+          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
+            <div className="text-xs font-semibold text-slate-900">Tabs &amp; Windows</div>
+
+            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={Boolean(generalSettings.tabWidthByFilename)}
+                onChange={(e) =>
+                  onChangeGeneralSettings?.({
+                    ...generalSettings,
+                    tabWidthByFilename: e.target.checked,
+                  })
+                }
+                className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900">
+                  Size tabs to filename
+                </div>
+                <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                  Off: Chrome-style equal-width tabs. On: fit tabs to filename within min/max
+                  bounds.
+                </div>
+              </div>
+            </label>
+
+            <div className="border-t border-slate-200/80 pt-3 space-y-2.5">
+              <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={Boolean(generalSettings.openPdfsInNewWindow)}
+                  onChange={(e) =>
+                    onChangeGeneralSettings?.({
+                      ...generalSettings,
+                      openPdfsInNewWindow: e.target.checked,
+                    })
+                  }
+                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900">
+                    Open PDFs in new windows (disable tabs)
+                  </div>
+                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                    Opens each PDF in its own window instead of adding a tab.
+                  </div>
+                </div>
+              </label>
+
+              <label
+                aria-disabled={!generalSettings.openPdfsInNewWindow}
+                className={`pl-6 flex items-start gap-2.5 select-none ${
+                  generalSettings.openPdfsInNewWindow
+                    ? 'cursor-pointer'
+                    : 'opacity-50 cursor-not-allowed'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(generalSettings.openDraggedImportedInNewWindow)}
+                  disabled={!generalSettings.openPdfsInNewWindow}
+                  onChange={(e) => {
+                    if (!generalSettings.openPdfsInNewWindow) return;
+                    onChangeGeneralSettings?.({
+                      ...generalSettings,
+                      openDraggedImportedInNewWindow: e.target.checked,
+                    });
+                  }}
+                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 disabled:cursor-not-allowed"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-slate-800">
+                    Even if dragged or imported
+                  </div>
+                </div>
+              </label>
+            </div>
+          </div>
+
         </div>
       ) : activeTab === 'performance' ? (
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3.5">
