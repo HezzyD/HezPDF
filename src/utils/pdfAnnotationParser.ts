@@ -350,6 +350,7 @@ export function extractFontResourceMap(
 
 export interface ParsedDaResult {
   fontAlias?: string;
+  rawFontName?: string;
   fontSize?: number;
   shrinkToFit?: boolean;
   textColor?: string;
@@ -633,6 +634,7 @@ export function parseDefaultAppearance(
       if (nameTok.kind === 'name' && szTok.kind === 'num') {
         result.fontAlias = nameTok.value;
         const resolvedName = fontMap?.get(nameTok.value) || nameTok.value;
+        result.rawFontName = resolvedName;
         const classified = classifyPdfFontName(resolvedName);
         if (!classified.fontFamily && resolvedName !== nameTok.value) {
           const fallbackCls = classifyPdfFontName(nameTok.value);
@@ -725,6 +727,7 @@ export function parseDefaultAppearance(
 
 export interface ParsedCssTextStyle {
   fontFamily?: string;
+  rawFontFamily?: string;
   fontSize?: number;
   fontWeight?: 'normal' | 'bold';
   fontStyle?: 'normal' | 'italic';
@@ -800,12 +803,15 @@ export function parseCssStyleDeclarations(cssText: string | undefined): ParsedCs
             }
           }
         }
+        const rawFam = sizeMatch[3].trim();
+        if (rawFam) out.rawFontFamily = rawFam;
         const famCls = classifyPdfFontName(sizeMatch[3]);
         if (famCls.fontFamily) out.fontFamily = famCls.fontFamily;
         if (!out.fontWeight && famCls.fontWeight) out.fontWeight = famCls.fontWeight;
         if (!out.fontStyle && famCls.fontStyle) out.fontStyle = famCls.fontStyle;
       }
     } else if (prop === 'font-family') {
+      out.rawFontFamily = val;
       const famCls = classifyPdfFontName(val);
       if (famCls.fontFamily) out.fontFamily = famCls.fontFamily;
       if (!out.fontWeight && famCls.fontWeight) out.fontWeight = famCls.fontWeight;
@@ -1031,6 +1037,7 @@ function parseRichContentFallback(
 ): ParsedRichContent | null {
   const styleStack: ParsedCssTextStyle[] = [{ ...baseCss }];
   const runs: RichTextRun[] = [];
+  const rawFontFamilyWeights = new Map<string, number>();
   let textAlign: TextAlignment | undefined = baseCss.textAlign;
   let blockCount = 0;
 
@@ -1043,6 +1050,13 @@ function parseRichContentFallback(
       const cleaned = normalizeLineEndings(decodeXmlEntities(textNode));
       if (cleaned) {
         const curStyle = styleStack[styleStack.length - 1];
+        const trimmedLen = cleaned.replace(/\s+/g, '').length;
+        if (trimmedLen > 0 && curStyle.rawFontFamily) {
+          rawFontFamilyWeights.set(
+            curStyle.rawFontFamily,
+            (rawFontFamilyWeights.get(curStyle.rawFontFamily) || 0) + trimmedLen
+          );
+        }
         const runStyle = cssStyleToRunOverride(curStyle);
         runs.push(runStyle ? { text: cleaned, style: runStyle } : { text: cleaned });
       }
@@ -1088,7 +1102,9 @@ function parseRichContentFallback(
       }
       const faceM = (attrs || '').match(/\bface\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
       if (faceM) {
-        const cls = classifyPdfFontName(faceM[1] ?? faceM[2]);
+        const faceVal = (faceM[1] ?? faceM[2] ?? '').trim();
+        if (faceVal) next.rawFontFamily = faceVal;
+        const cls = classifyPdfFontName(faceVal);
         if (cls.fontFamily) next.fontFamily = cls.fontFamily;
       }
     }
@@ -1111,6 +1127,15 @@ function parseRichContentFallback(
   const text = normalized.map((r) => r.text).join('');
   if (!text && normalized.length === 0) return null;
   const dominantStyle = computeDominantStyleFromRuns(normalized, baseCss);
+  let bestRawFontFamily: string | undefined;
+  let bestRawWeight = 0;
+  rawFontFamilyWeights.forEach((w, fam) => {
+    if (w > bestRawWeight) {
+      bestRawWeight = w;
+      bestRawFontFamily = fam;
+    }
+  });
+  if (bestRawFontFamily) dominantStyle.rawFontFamily = bestRawFontFamily;
   if (textAlign) dominantStyle.textAlign = textAlign;
   return { text, runs: normalized, textAlign, dominantStyle };
 }
@@ -1132,6 +1157,7 @@ export function parseRichContent(
       const parseErr = doc.getElementsByTagName('parsererror');
       if (parseErr.length === 0 && doc.documentElement) {
         const runs: RichTextRun[] = [];
+        const rawFontFamilyWeights = new Map<string, number>();
         let textAlign: TextAlignment | undefined = baseCss.textAlign;
         let blockCount = 0;
 
@@ -1139,6 +1165,13 @@ export function parseRichContent(
           if (node.nodeType === 3) {
             const raw = normalizeLineEndings(node.nodeValue || '');
             if (raw) {
+              const trimmedLen = raw.replace(/\s+/g, '').length;
+              if (trimmedLen > 0 && inherited.rawFontFamily) {
+                rawFontFamilyWeights.set(
+                  inherited.rawFontFamily,
+                  (rawFontFamilyWeights.get(inherited.rawFontFamily) || 0) + trimmedLen
+                );
+              }
               const runStyle = cssStyleToRunOverride(inherited);
               runs.push(runStyle ? { text: raw, style: runStyle } : { text: raw });
             }
@@ -1184,6 +1217,8 @@ export function parseRichContent(
             }
             const faceAttr = el.getAttribute('face');
             if (faceAttr) {
+              const trimmedFace = faceAttr.trim();
+              if (trimmedFace) next.rawFontFamily = trimmedFace;
               const cls = classifyPdfFontName(faceAttr);
               if (cls.fontFamily) next.fontFamily = cls.fontFamily;
             }
@@ -1207,6 +1242,15 @@ export function parseRichContent(
         const text = normalized.map((r) => r.text).join('');
         if (text || normalized.length > 0) {
           const dominantStyle = computeDominantStyleFromRuns(normalized, baseCss);
+          let bestRawFontFamily: string | undefined;
+          let bestRawWeight = 0;
+          rawFontFamilyWeights.forEach((w, fam) => {
+            if (w > bestRawWeight) {
+              bestRawWeight = w;
+              bestRawFontFamily = fam;
+            }
+          });
+          if (bestRawFontFamily) dominantStyle.rawFontFamily = bestRawFontFamily;
           if (textAlign) dominantStyle.textAlign = textAlign;
           return { text, runs: normalized, textAlign, dominantStyle };
         }
@@ -1261,10 +1305,12 @@ export interface ParsedAppearanceInfo {
   dominantTextColor?: string;
   dominantTextOpacity?: number;
   dominantFontFamily?: string;
+  dominantRawFontName?: string;
   dominantFontWeight?: 'normal' | 'bold';
   dominantFontStyle?: 'normal' | 'italic';
   dominantTextCcwDeg?: 0 | 90 | 180 | 270;
   dominantCharScaleX?: number;
+  firstTextOriginPdf?: { x: number; y: number };
   visualLineCount: number;
   estimatedLineHeight?: number;
   extractedTextLines: string[];
@@ -1522,6 +1568,7 @@ export function parseAppearanceStream(
     color: string | null;
     opacity: number | null;
     fontFamily?: string;
+    rawFontName?: string;
     fontWeight?: 'normal' | 'bold';
     fontStyle?: 'normal' | 'italic';
     ccwDeg?: 0 | 90 | 180 | 270;
@@ -1532,6 +1579,7 @@ export function parseAppearanceStream(
   }
 
   const textSamples: TextSample[] = [];
+  let firstTextOriginPdf: { x: number; y: number } | undefined;
   const paintState: {
     stroke: {
       color?: string;
@@ -1626,12 +1674,22 @@ export function parseAppearanceStream(
       const ratioScaleX =
         vertScale > 1e-6 ? Math.round((horizScale / vertScale) * gs.charScaleX) : gs.charScaleX;
 
+      if (
+        !firstTextOriginPdf &&
+        shownText.trim().length > 0 &&
+        Number.isFinite(total[4]) &&
+        Number.isFinite(total[5])
+      ) {
+        firstTextOriginPdf = { x: total[4], y: total[5] };
+      }
+
       textSamples.push({
         weight: cleanWeight,
         fontSizePt: Math.round(effFontSizePt * 100) / 100,
         color: gs.fillColor,
         opacity: gs.fillOpacity,
         fontFamily: fontCls.fontFamily,
+        rawFontName: resolvedBase,
         fontWeight: fontCls.fontWeight,
         fontStyle: fontCls.fontStyle,
         ccwDeg,
@@ -1858,6 +1916,7 @@ export function parseAppearanceStream(
   const dominantTextColor = pickWeighted((s) => s.color || undefined);
   const dominantTextOpacity = pickWeighted((s) => (s.opacity !== null ? s.opacity : undefined));
   const dominantFontFamily = pickWeighted((s) => s.fontFamily);
+  const dominantRawFontName = pickWeighted((s) => s.rawFontName);
   const dominantFontWeight = pickWeighted((s) => s.fontWeight);
   const dominantFontStyle = pickWeighted((s) => s.fontStyle);
   const dominantTextCcwDeg = pickWeighted((s) => s.ccwDeg);
@@ -1921,10 +1980,12 @@ export function parseAppearanceStream(
     dominantTextColor,
     dominantTextOpacity,
     dominantFontFamily,
+    dominantRawFontName,
     dominantFontWeight,
     dominantFontStyle,
     dominantTextCcwDeg,
     dominantCharScaleX,
+    firstTextOriginPdf,
     visualLineCount: lineBuckets.length,
     estimatedLineHeight,
     extractedTextLines,

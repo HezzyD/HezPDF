@@ -66,6 +66,10 @@ export interface HezPdfDesktopBridge {
   listPrinters?: () => Promise<DesktopPrinterInfo[]>;
   openPrinterProperties?: (printerName: string) => Promise<void>;
   printPdfNative?: (payload: DesktopNativePrintPayload) => Promise<DesktopNativePrintResult>;
+  openNewBlankWindow?: () => Promise<void>;
+  openFilesInNewWindow?: (
+    files: Array<{ name: string; bytes: Uint8Array; path?: string | null }>
+  ) => Promise<boolean>;
 }
 
 declare global {
