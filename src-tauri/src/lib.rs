@@ -1,7 +1,463 @@
 ﻿mod desktop_fs;
 mod desktop_print;
 
-use tauri::{LogicalPosition, LogicalSize, Manager, WebviewWindow};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use tauri::{LogicalPosition, LogicalSize, Manager, State, WebviewWindow, WebviewWindowBuilder};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropPositionDto {
+    pub x: f64,
+    pub y: f64,
+    pub phys_w: f64,
+    pub phys_h: f64,
+    pub scale: f64,
+}
+
+fn make_drop_position(
+    window: &tauri::Window,
+    position: tauri::PhysicalPosition<f64>,
+) -> DropPositionDto {
+    let (phys_w, phys_h) = window
+        .inner_size()
+        .map(|s| (s.width as f64, s.height as f64))
+        .unwrap_or((0.0, 0.0));
+    let scale = window.scale_factor().unwrap_or(1.0);
+    DropPositionDto {
+        x: position.x,
+        y: position.y,
+        phys_w,
+        phys_h,
+        scale,
+    }
+}
+
+pub struct PendingWindowFile {
+    pub path: Option<String>,
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub target_current_window: bool,
+    pub source_kind: String,
+    pub drop_position: Option<DropPositionDto>,
+}
+
+pub struct DesktopAppState {
+    pub next_window_id: AtomicUsize,
+    pub unsaved_windows: Mutex<HashSet<String>>,
+    pub pending_files_by_window: Mutex<HashMap<String, Vec<PendingWindowFile>>>,
+}
+
+impl Default for DesktopAppState {
+    fn default() -> Self {
+        Self {
+            next_window_id: AtomicUsize::new(2),
+            unsaved_windows: Mutex::new(HashSet::new()),
+            pending_files_by_window: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingNewWindowFile {
+    pub name: String,
+    pub path: Option<String>,
+    #[serde(alias = "bytes_base64")]
+    pub bytes_base64: Option<String>,
+    pub bytes: Option<Vec<u8>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingFileDto {
+    pub path: Option<String>,
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub target_current_window: bool,
+    pub source_kind: String,
+    pub drop_position: Option<DropPositionDto>,
+}
+
+fn is_supported_pdf_path(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("pdf") || ext.eq_ignore_ascii_case("hez"))
+            .unwrap_or(false)
+}
+
+fn extract_pdf_paths_from_args(args: &[String]) -> Vec<String> {
+    args.iter()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .filter(|arg| is_supported_pdf_path(std::path::Path::new(arg)))
+        .cloned()
+        .collect()
+}
+
+fn queue_and_notify_window(
+    app: &tauri::AppHandle,
+    target_label: &str,
+    paths: Vec<String>,
+    target_current_window: bool,
+    source_kind: &str,
+    drop_position: Option<DropPositionDto>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+
+    let entries: Vec<PendingWindowFile> = paths
+        .into_iter()
+        .map(|p| {
+            let name = std::path::Path::new(&p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| p.clone());
+            PendingWindowFile {
+                path: Some(p),
+                name,
+                bytes: Vec::new(),
+                target_current_window,
+                source_kind: source_kind.to_string(),
+                drop_position,
+            }
+        })
+        .collect();
+
+    let state = app.state::<DesktopAppState>();
+    if let Ok(mut pending) = state.pending_files_by_window.lock() {
+        pending
+            .entry(target_label.to_string())
+            .or_default()
+            .extend(entries);
+    }
+
+    if let Some(window) = app.get_webview_window(target_label) {
+        let _ = window.eval(
+            "window.__HEZPDF_FLUSH_PENDING_FILES__ && window.__HEZPDF_FLUSH_PENDING_FILES__();",
+        );
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cleaned.len() % 4 != 0 {
+        return Err("Invalid base64 length".to_string());
+    }
+
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let a = val(chunk[0]).ok_or_else(|| "Invalid base64 character".to_string())?;
+        let b = val(chunk[1]).ok_or_else(|| "Invalid base64 character".to_string())?;
+        out.push((a << 2) | (b >> 4));
+
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).ok_or_else(|| "Invalid base64 character".to_string())?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]).ok_or_else(|| "Invalid base64 character".to_string())?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return Err("Invalid base64 padding".to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn show_native_close_dialog(window: &WebviewWindow) {
+    let label = window.label().to_string();
+    let win_for_dialog = window.clone();
+    let app_handle = window.app_handle().clone();
+    app_handle
+        .dialog()
+        .message("This window has unsaved changes. Close anyway?")
+        .title("Unsaved Changes")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancel)
+        .parent(window)
+        .show(move |confirmed| {
+            if confirmed {
+                let state = win_for_dialog.state::<DesktopAppState>();
+                if let Ok(mut set) = state.unsaved_windows.lock() {
+                    set.remove(&label);
+                }
+                if let Ok(mut map) = state.pending_files_by_window.lock() {
+                    map.remove(&label);
+                }
+                let _ = win_for_dialog.destroy();
+            }
+        });
+}
+
+fn attach_close_guard(window: &WebviewWindow) {
+    let win = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            let label = win.label().to_string();
+            let state = win.state::<DesktopAppState>();
+            let is_dirty = state
+                .unsaved_windows
+                .lock()
+                .map(|set| set.contains(&label))
+                .unwrap_or(false);
+            let is_last_window = win.app_handle().webview_windows().len() <= 1;
+
+            api.prevent_close();
+
+            let script = format!(
+                r#"(function () {{
+                    if (typeof window.__HEZPDF_CLOSE_HANDLER__ === 'function') {{
+                        try {{
+                            window.__HEZPDF_CLOSE_HANDLER__({{ isLastWindow: {is_last_window} }});
+                            return;
+                        }} catch (err) {{
+                            console.error('Error in close request handler:', err);
+                        }}
+                    }}
+                    if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {{
+                        window.__TAURI_INTERNALS__.invoke({is_dirty} ? 'desktop_prompt_native_close_fallback' : 'desktop_force_close');
+                    }}
+                }})();"#,
+            );
+
+            if win.eval(script).is_err() {
+                if is_dirty {
+                    show_native_close_dialog(&win);
+                } else {
+                    if let Ok(mut set) = state.unsaved_windows.lock() {
+                        set.remove(&label);
+                    }
+                    if let Ok(mut map) = state.pending_files_by_window.lock() {
+                        map.remove(&label);
+                    }
+                    let _ = win.destroy();
+                }
+            }
+        }
+    });
+}
+
+pub fn spawn_hezpdf_window(
+    app: &tauri::AppHandle,
+    source_window: Option<&WebviewWindow>,
+    mut initial_files: Vec<PendingWindowFile>,
+) -> Result<WebviewWindow, String> {
+    let state = app.state::<DesktopAppState>();
+    let id = state.next_window_id.fetch_add(1, Ordering::Relaxed);
+    let label = format!("hezpdf-win-{id}");
+
+    let (width, height, position) = if let Some(src) = source_window {
+        let scale = src.scale_factor().unwrap_or(1.0);
+        let (w, h) = src
+            .inner_size()
+            .ok()
+            .map(|sz| {
+                let logical: LogicalSize<f64> = sz.to_logical(scale);
+                (logical.width.max(320.0), logical.height.max(240.0))
+            })
+            .unwrap_or((1280.0, 800.0));
+        let pos = src.outer_position().ok().map(|p| {
+            let logical: LogicalPosition<f64> = p.to_logical(scale);
+            (logical.x + 28.0, logical.y + 28.0)
+        });
+        (w, h, pos)
+    } else {
+        (1280.0, 800.0, None)
+    };
+
+    if !initial_files.is_empty() {
+        for file in &mut initial_files {
+            file.target_current_window = true;
+            if file.source_kind.is_empty() {
+                file.source_kind = "os".to_string();
+            }
+        }
+        let mut pending = state
+            .pending_files_by_window
+            .lock()
+            .map_err(|_| "Failed to lock pending_files_by_window".to_string())?;
+        pending.insert(label.clone(), initial_files);
+    }
+
+    let mut builder =
+        WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
+            .title("HezPDF Studio")
+            .decorations(false)
+            .resizable(true)
+            .visible(false)
+            .inner_size(width, height);
+
+    if let Some((x, y)) = position {
+        builder = builder.position(x, y);
+    }
+
+    let window = match builder.build() {
+        Ok(w) => w,
+        Err(e) => {
+            if let Ok(mut pending) = state.pending_files_by_window.lock() {
+                pending.remove(&label);
+            }
+            return Err(format!("Failed to create window '{label}': {e}"));
+        }
+    };
+
+    attach_close_guard(&window);
+    let _ = window.show();
+
+    Ok(window)
+}
+
+#[tauri::command]
+fn desktop_set_has_unsaved_changes(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    has_unsaved: bool,
+) {
+    let label = window.label().to_string();
+    if let Ok(mut set) = state.unsaved_windows.lock() {
+        if has_unsaved {
+            set.insert(label);
+        } else {
+            set.remove(&label);
+        }
+    }
+}
+
+#[tauri::command]
+fn desktop_force_close(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<(), String> {
+    let label = window.label();
+    if let Ok(mut set) = state.unsaved_windows.lock() {
+        set.remove(label);
+    }
+    if let Ok(mut map) = state.pending_files_by_window.lock() {
+        map.remove(label);
+    }
+    window.destroy().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn desktop_prompt_native_close_fallback(window: WebviewWindow) {
+    show_native_close_dialog(&window);
+}
+
+#[tauri::command]
+async fn desktop_open_new_blank_window(
+    app: tauri::AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    spawn_hezpdf_window(&app, Some(&window), Vec::new())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn desktop_open_files_in_new_window(
+    app: tauri::AppHandle,
+    window: WebviewWindow,
+    files: Vec<IncomingNewWindowFile>,
+) -> Result<bool, String> {
+    let mut initial_files = Vec::with_capacity(files.len());
+    for file in files {
+        let normalized_path = file.path.filter(|p| !p.trim().is_empty());
+        let bytes = if let Some(ref p) = normalized_path {
+            match std::fs::read(p) {
+                Ok(data) => data,
+                Err(err) => {
+                    if let Some(ref b64) = file.bytes_base64 {
+                        decode_base64(b64)?
+                    } else if let Some(raw) = file.bytes {
+                        raw
+                    } else {
+                        return Err(format!("Failed to read file '{p}': {err}"));
+                    }
+                }
+            }
+        } else if let Some(ref b64) = file.bytes_base64 {
+            decode_base64(b64)?
+        } else if let Some(raw) = file.bytes {
+            raw
+        } else {
+            Vec::new()
+        };
+
+        initial_files.push(PendingWindowFile {
+            path: normalized_path,
+            name: file.name,
+            bytes,
+            target_current_window: true,
+            source_kind: "os".to_string(),
+            drop_position: None,
+        });
+    }
+
+    spawn_hezpdf_window(&app, Some(&window), initial_files)?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn desktop_take_pending_open_files(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Vec<PendingFileDto> {
+    let label = window.label();
+    let files = state
+        .pending_files_by_window
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(label))
+        .unwrap_or_default();
+
+    files
+        .into_iter()
+        .map(|f| {
+            let bytes = if f.bytes.is_empty() {
+                if let Some(ref p) = f.path {
+                    std::fs::read(p).unwrap_or_default()
+                } else {
+                    f.bytes
+                }
+            } else {
+                f.bytes
+            };
+            PendingFileDto {
+                path: f.path,
+                name: f.name,
+                bytes,
+                target_current_window: f.target_current_window,
+                source_kind: f.source_kind,
+                drop_position: f.drop_position,
+            }
+        })
+        .collect()
+}
 
 #[tauri::command]
 fn app_minimize(window: WebviewWindow) -> Result<(), String> {
@@ -15,6 +471,11 @@ fn app_toggle_maximize(window: WebviewWindow) -> Result<(), String> {
     } else {
         window.maximize().map_err(|e| e.to_string())
     }
+}
+
+#[tauri::command]
+fn app_is_maximized(window: WebviewWindow) -> bool {
+    window.is_maximized().unwrap_or(false)
 }
 
 #[tauri::command]
@@ -43,6 +504,25 @@ const TITLEBAR_SCRIPT: &str = r#"
     } catch (e) {
       console.error('Titlebar command failed:', cmd, e);
     }
+  }
+
+  const MAXIMIZE_SVG = '<svg width="10" height="10" viewBox="0 0 10 10"><rect x="1" y="1" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>';
+  const RESTORE_SVG = '<svg width="10" height="10" viewBox="0 0 10 10"><path d="M2.5 3.5h5v5h-5z" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M3.5 3.5V1.5h5v5h-2" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>';
+
+  function syncMaximizeIcon() {
+    const btn = document.getElementById('hezpdf-win-max-btn');
+    if (!btn) return;
+    Promise.resolve(invokeCmd('app_is_maximized'))
+      .then((isMax) => {
+        if (isMax) {
+          btn.innerHTML = RESTORE_SVG;
+          btn.title = 'Restore Down';
+        } else {
+          btn.innerHTML = MAXIMIZE_SVG;
+          btn.title = 'Maximize';
+        }
+      })
+      .catch(() => {});
   }
 
   function mountCaptionButtons() {
@@ -97,10 +577,13 @@ const TITLEBAR_SCRIPT: &str = r#"
     minBtn.onclick = () => invokeCmd('app_minimize');
 
     const maxBtn = document.createElement('button');
+    maxBtn.id = 'hezpdf-win-max-btn';
     maxBtn.className = 'hezpdf-win-btn';
-    maxBtn.title = 'Maximize / Restore';
-    maxBtn.innerHTML = '<svg width="11" height="11" viewBox="0 0 11 11"><rect x="1.5" y="1.5" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
-    maxBtn.onclick = () => invokeCmd('app_toggle_maximize');
+    maxBtn.title = 'Maximize';
+    maxBtn.innerHTML = MAXIMIZE_SVG;
+    maxBtn.onclick = () => {
+      Promise.resolve(invokeCmd('app_toggle_maximize')).finally(syncMaximizeIcon);
+    };
 
     const closeBtn = document.createElement('button');
     closeBtn.className = 'hezpdf-win-btn hezpdf-win-btn-close';
@@ -112,23 +595,71 @@ const TITLEBAR_SCRIPT: &str = r#"
     bar.appendChild(maxBtn);
     bar.appendChild(closeBtn);
     document.body.appendChild(bar);
+    syncMaximizeIcon();
+  }
+
+  function isTopHeaderRect(rect) {
+    return (
+      rect.top <= 10 &&
+      rect.width >= window.innerWidth * 0.8 &&
+      rect.height >= 32 &&
+      rect.height <= 76
+    );
+  }
+
+  function findTopHeader() {
+    const headers = Array.from(document.querySelectorAll('header'));
+    for (const el of headers) {
+      if (isTopHeaderRect(el.getBoundingClientRect())) {
+        return el;
+      }
+    }
+
+    const candidates = Array.from(
+      document.querySelectorAll('body > div, #root > div, #root > div > div, nav, [role="banner"]')
+    );
+    let best = null;
+    let bestTop = Infinity;
+    for (const el of candidates) {
+      if (el.id === 'hezpdf-win-controls') continue;
+      const rect = el.getBoundingClientRect();
+      if (isTopHeaderRect(rect) && rect.top < bestTop) {
+        best = el;
+        bestTop = rect.top;
+      }
+    }
+    if (best) return best;
+
+    const topElements = Array.from(document.querySelectorAll('button, [role="tab"], a, span, div'));
+    for (const el of topElements) {
+      if (el.closest('#hezpdf-win-controls')) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.height === 0 || rect.width === 0 || rect.top < 0 || rect.top > 48) continue;
+      let cur = el;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        if (cur.id !== 'hezpdf-win-controls' && isTopHeaderRect(cur.getBoundingClientRect())) {
+          return cur;
+        }
+        cur = cur.parentElement;
+      }
+    }
+
+    return null;
   }
 
   function enhanceTopHeader() {
-    const buttons = Array.from(document.querySelectorAll('button'));
-    const exportBtn = buttons.find((b) => (b.textContent || '').includes('Export PDF'));
-    if (!exportBtn) return;
-
-    let headerEl = exportBtn.parentElement;
-    while (headerEl && headerEl !== document.body) {
-      const rect = headerEl.getBoundingClientRect();
-      if (rect.top <= 10 && rect.width >= window.innerWidth * 0.8 && rect.height >= 36 && rect.height <= 70) {
-        break;
-      }
-      headerEl = headerEl.parentElement;
-    }
-
+    const headerEl = findTopHeader();
     if (!headerEl || headerEl === document.body) return;
+
+    const h = Math.max(32, Math.min(44, Math.round(headerEl.getBoundingClientRect().height)));
+    const hPx = h + 'px';
+    const controls = document.getElementById('hezpdf-win-controls');
+    if (controls && controls.style.height !== hPx) {
+      controls.style.height = hPx;
+      controls.querySelectorAll('.hezpdf-win-btn').forEach((btn) => {
+        btn.style.height = hPx;
+      });
+    }
 
     headerEl.style.paddingRight = '146px';
     headerEl.setAttribute('data-tauri-drag-region', '');
@@ -142,15 +673,19 @@ const TITLEBAR_SCRIPT: &str = r#"
       headerEl.__hezpdfDragWired = true;
       headerEl.addEventListener('mousedown', (e) => {
         if (e.button !== 0) return;
-        const interactive = e.target.closest('button, input, a, [role="tab"], [data-tauri-drag-region="false"]');
+        const interactive = e.target && e.target.closest
+          ? e.target.closest('button, input, a, [role="tab"], [data-tauri-drag-region="false"]')
+          : null;
         if (!interactive) {
           invokeCmd('app_start_dragging');
         }
       });
       headerEl.addEventListener('dblclick', (e) => {
-        const interactive = e.target.closest('button, input, a, [role="tab"], [data-tauri-drag-region="false"]');
+        const interactive = e.target && e.target.closest
+          ? e.target.closest('button, input, a, [role="tab"], [data-tauri-drag-region="false"]')
+          : null;
         if (!interactive) {
-          invokeCmd('app_toggle_maximize');
+          Promise.resolve(invokeCmd('app_toggle_maximize')).finally(syncMaximizeIcon);
         }
       });
     }
@@ -166,6 +701,7 @@ const TITLEBAR_SCRIPT: &str = r#"
     observer.observe(document.documentElement, { childList: true, subtree: true });
   }
   window.addEventListener('DOMContentLoaded', tick);
+  window.addEventListener('resize', syncMaximizeIcon);
   setInterval(tick, 500);
 })();
 "#;
@@ -289,10 +825,278 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     });
   }
 
+  function uint8ToBase64(bytes) {
+    const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+    if (arr.length === 0) return '';
+    const chunkSize = 0x8000;
+    let binary = '';
+    for (let i = 0; i < arr.length; i += chunkSize) {
+      const sub = arr.subarray(i, Math.min(i + chunkSize, arr.length));
+      binary += String.fromCharCode.apply(null, sub);
+    }
+    return btoa(binary);
+  }
+
+  function base64ToUint8(b64) {
+    if (!b64) return new Uint8Array(0);
+    const binary = atob(b64);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function normalizeIncomingFiles(rawFiles) {
+    if (!Array.isArray(rawFiles)) return [];
+    const normalized = [];
+    for (const item of rawFiles) {
+      if (!item) continue;
+      let bytes;
+      if (item.bytes instanceof Uint8Array) {
+        bytes = item.bytes;
+      } else if (item.bytes instanceof ArrayBuffer) {
+        bytes = new Uint8Array(item.bytes);
+      } else if (Array.isArray(item.bytes)) {
+        bytes = new Uint8Array(item.bytes);
+      } else if (typeof item.bytesBase64 === 'string') {
+        bytes = base64ToUint8(item.bytesBase64);
+      } else if (typeof item.bytes_base64 === 'string') {
+        bytes = base64ToUint8(item.bytes_base64);
+      } else {
+        bytes = new Uint8Array(0);
+      }
+      const path = typeof item.path === 'string' ? item.path : '';
+      const name = item.name || (path ? basename(path) : 'document.pdf');
+      normalized.push({ path, name, bytes });
+    }
+    return normalized;
+  }
+
+  function setHasUnsavedChanges(hasUnsaved) {
+    tauriInvoke('desktop_set_has_unsaved_changes', {
+      hasUnsaved: Boolean(hasUnsaved),
+    }).catch((err) => {
+      console.error('Failed to update unsaved changes state:', err);
+    });
+  }
+
+  async function forceCloseWindow() {
+    await tauriInvoke('desktop_force_close');
+  }
+
+  function onCloseRequested(cb) {
+    if (typeof cb !== 'function') {
+      return function () {};
+    }
+    window.__HEZPDF_CLOSE_HANDLER__ = cb;
+    return function unsubscribe() {
+      if (window.__HEZPDF_CLOSE_HANDLER__ === cb) {
+        window.__HEZPDF_CLOSE_HANDLER__ = null;
+      }
+    };
+  }
+
+  async function openNewBlankWindow() {
+    await tauriInvoke('desktop_open_new_blank_window');
+  }
+
+  async function openFilesInNewWindow(files) {
+    if (!Array.isArray(files) || files.length === 0) return false;
+    const payload = files.map((file) => {
+      const path = file && typeof file.path === 'string' && file.path.trim() ? file.path : null;
+      const name = (file && file.name) || (path ? basename(path) : 'document.pdf');
+      const bytesBase64 = path ? null : uint8ToBase64(file && file.bytes);
+      return {
+        name,
+        path,
+        bytesBase64,
+      };
+    });
+    return await tauriInvoke('desktop_open_files_in_new_window', { files: payload });
+  }
+
+  const openFileListeners = [];
+  let bufferedOpenFileDeliveries = [];
+  let flushPendingFilesInFlight = false;
+  let flushPendingFilesQueued = false;
+
+  function deliverOpenFiles(rawFiles, opts) {
+    const normalized = normalizeIncomingFiles(rawFiles);
+    if (normalized.length === 0) return;
+    if (openFileListeners.length === 0) {
+      bufferedOpenFileDeliveries.push({ files: normalized, opts });
+      return;
+    }
+    const listenersSnapshot = openFileListeners.slice();
+    for (const listener of listenersSnapshot) {
+      try {
+        listener(normalized, opts);
+      } catch (err) {
+        console.error('Error in onOpenFileRequest listener:', err);
+      }
+    }
+  }
+
+  window.__HEZPDF_DELIVER_OPEN_FILES__ = deliverOpenFiles;
+
+  function toCssDropCoords(pos) {
+    if (!pos || typeof pos.x !== 'number' || typeof pos.y !== 'number') return undefined;
+    if (pos.physW > 0 && pos.physH > 0 && window.innerWidth > 0 && window.innerHeight > 0) {
+      return {
+        x: (pos.x / pos.physW) * window.innerWidth,
+        y: (pos.y / pos.physH) * window.innerHeight,
+      };
+    }
+    const dpr = (window.devicePixelRatio && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio
+      : (pos.scale || 1);
+    return { x: pos.x / dpr, y: pos.y / dpr };
+  }
+
+  function flushPendingFiles() {
+    if (flushPendingFilesInFlight) {
+      flushPendingFilesQueued = true;
+      return;
+    }
+    flushPendingFilesInFlight = true;
+    tauriInvoke('desktop_take_pending_open_files')
+      .then((pending) => {
+        if (!Array.isArray(pending) || pending.length === 0) return;
+
+        let currentBatch = [];
+        let currentTarget = null;
+        let currentSourceKind = null;
+        let currentDropPosition = undefined;
+
+        function dropPositionsEqual(a, b) {
+          if (!a && !b) return true;
+          if (!a || !b) return false;
+          return a.x === b.x && a.y === b.y;
+        }
+
+        function emitBatch() {
+          if (currentBatch.length === 0) return;
+          window.__HEZPDF_DELIVER_OPEN_FILES__(currentBatch, {
+            targetCurrentWindow: Boolean(currentTarget),
+            sourceKind: currentSourceKind || 'os',
+            dropPosition: currentDropPosition || undefined,
+          });
+          currentBatch = [];
+        }
+
+        for (const item of pending) {
+          if (!item) continue;
+          const targetCurrent = Boolean(item.targetCurrentWindow);
+          const sourceKind = item.sourceKind || 'os';
+          const dropPosition = toCssDropCoords(item.dropPosition);
+          const bytes =
+            item.bytes instanceof Uint8Array
+              ? item.bytes
+              : item.bytes instanceof ArrayBuffer
+                ? new Uint8Array(item.bytes)
+                : Array.isArray(item.bytes)
+                  ? new Uint8Array(item.bytes)
+                  : new Uint8Array(0);
+          const path = typeof item.path === 'string' ? item.path : '';
+          const name = item.name || (path ? basename(path) : 'document.pdf');
+
+          if (
+            (currentTarget !== null && currentTarget !== targetCurrent) ||
+            (currentSourceKind !== null && currentSourceKind !== sourceKind) ||
+            (currentBatch.length > 0 && !dropPositionsEqual(currentDropPosition, dropPosition))
+          ) {
+            emitBatch();
+          }
+          currentTarget = targetCurrent;
+          currentSourceKind = sourceKind;
+          currentDropPosition = dropPosition;
+          currentBatch.push({ path, name, bytes });
+        }
+        emitBatch();
+      })
+      .catch((err) => {
+        console.error('Failed to take pending open files:', err);
+      })
+      .finally(() => {
+        flushPendingFilesInFlight = false;
+        if (flushPendingFilesQueued) {
+          flushPendingFilesQueued = false;
+          flushPendingFiles();
+        }
+      });
+  }
+
+  window.__HEZPDF_FLUSH_PENDING_FILES__ = flushPendingFiles;
+
+  function onOpenFileRequest(cb) {
+    if (typeof cb !== 'function') {
+      return function () {};
+    }
+    openFileListeners.push(cb);
+
+    if (bufferedOpenFileDeliveries.length > 0) {
+      const toFlush = bufferedOpenFileDeliveries;
+      bufferedOpenFileDeliveries = [];
+      for (const delivery of toFlush) {
+        try {
+          cb(delivery.files, delivery.opts);
+        } catch (err) {
+          console.error('Error flushing buffered open files:', err);
+        }
+      }
+    }
+
+    flushPendingFiles();
+
+    return function unsubscribe() {
+      const idx = openFileListeners.indexOf(cb);
+      if (idx !== -1) {
+        openFileListeners.splice(idx, 1);
+      }
+    };
+  }
+
+  const nativeDragListeners = [];
+
+  window.__HEZPDF_NATIVE_DRAG_EVENT__ = function dispatchNativeDragEvent(event) {
+    let dispatchedEvent = event;
+    if (event && (event.type === 'enter' || event.type === 'over')) {
+      const coords = toCssDropCoords(event);
+      if (coords) {
+        dispatchedEvent = Object.assign({}, event, { x: coords.x, y: coords.y });
+      }
+    }
+    const listenersSnapshot = nativeDragListeners.slice();
+    for (const listener of listenersSnapshot) {
+      try {
+        listener(dispatchedEvent);
+      } catch (err) {
+        console.error('Error in onNativeFileDrag listener:', err);
+      }
+    }
+  };
+
+  function onNativeFileDrag(cb) {
+    if (typeof cb !== 'function') {
+      return function () {};
+    }
+    nativeDragListeners.push(cb);
+    return function unsubscribe() {
+      const idx = nativeDragListeners.indexOf(cb);
+      if (idx !== -1) {
+        nativeDragListeners.splice(idx, 1);
+      }
+    };
+  }
+
+  const currentLabel = window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
+
   window.__HEZPDF_DESKTOP__ = Object.assign(window.__HEZPDF_DESKTOP__ || {}, {
     __fsWired: true,
     isDesktop: true,
     platform: 'windows',
+    isSecondaryWindow: Boolean(currentLabel && currentLabel !== 'main'),
     openFileDialog,
     readFileFromPath,
     saveFileInPlace,
@@ -303,6 +1107,13 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     listPrinters,
     openPrinterProperties,
     printPdfNative,
+    setHasUnsavedChanges,
+    forceCloseWindow,
+    onCloseRequested,
+    openNewBlankWindow,
+    openFilesInNewWindow,
+    onOpenFileRequest,
+    onNativeFileDrag,
   });
 })();
 "#;
@@ -318,6 +1129,83 @@ pub fn run() {
         .build();
 
     tauri::Builder::default()
+        .manage(DesktopAppState::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(drag_event) = event {
+                let webview = window.app_handle().get_webview_window(window.label());
+                match drag_event {
+                    tauri::DragDropEvent::Enter { paths, position } => {
+                        let dp = make_drop_position(window, *position);
+                        let has_pdf = paths.iter().any(|p| is_supported_pdf_path(p));
+                        if let Some(wv) = webview {
+                            let _ = wv.eval(format!(
+                                "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({{ type: 'enter', x: {}, y: {}, physW: {}, physH: {}, scale: {}, hasPdf: {} }});",
+                                dp.x, dp.y, dp.phys_w, dp.phys_h, dp.scale, has_pdf
+                            ));
+                        }
+                    }
+                    tauri::DragDropEvent::Over { position } => {
+                        let dp = make_drop_position(window, *position);
+                        if let Some(wv) = webview {
+                            let _ = wv.eval(format!(
+                                "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({{ type: 'over', x: {}, y: {}, physW: {}, physH: {}, scale: {} }});",
+                                dp.x, dp.y, dp.phys_w, dp.phys_h, dp.scale
+                            ));
+                        }
+                    }
+                    tauri::DragDropEvent::Leave => {
+                        if let Some(wv) = webview {
+                            let _ = wv.eval(
+                                "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({ type: 'leave' });",
+                            );
+                        }
+                    }
+                    tauri::DragDropEvent::Drop { paths, position } => {
+                        let dp = make_drop_position(window, *position);
+                        if let Some(wv) = webview {
+                            let _ = wv.eval(
+                                "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({ type: 'leave' });",
+                            );
+                        }
+
+                        let valid_paths: Vec<String> = paths
+                            .iter()
+                            .filter(|p| is_supported_pdf_path(p))
+                            .filter_map(|p| p.to_str().map(|s| s.to_string()))
+                            .collect();
+
+                        if !valid_paths.is_empty() {
+                            queue_and_notify_window(
+                                window.app_handle(),
+                                window.label(),
+                                valid_paths,
+                                false,
+                                "drag-drop",
+                                Some(dp),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let paths = extract_pdf_paths_from_args(&argv);
+            let target_window = app
+                .webview_windows()
+                .into_values()
+                .find(|w| w.is_focused().unwrap_or(false))
+                .or_else(|| app.get_webview_window("main"))
+                .or_else(|| app.webview_windows().into_values().next());
+
+            if let Some(window) = target_window {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+                if !paths.is_empty() {
+                    queue_and_notify_window(app, window.label(), paths, false, "os", None);
+                }
+            }
+        }))
         .plugin(window_controls_plugin)
         .plugin(desktop_bridge_plugin)
         .plugin(tauri_plugin_dialog::init())
@@ -325,8 +1213,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             app_minimize,
             app_toggle_maximize,
+            app_is_maximized,
             app_close,
             app_start_dragging,
+            desktop_set_has_unsaved_changes,
+            desktop_force_close,
+            desktop_prompt_native_close_fallback,
+            desktop_open_new_blank_window,
+            desktop_open_files_in_new_window,
+            desktop_take_pending_open_files,
             desktop_fs::desktop_open_file_dialog,
             desktop_fs::desktop_read_file_bytes,
             desktop_fs::desktop_write_file_bytes,
@@ -378,6 +1273,20 @@ pub fn run() {
                     }
                 }
 
+                let args: Vec<String> = std::env::args().collect();
+                let startup_paths = extract_pdf_paths_from_args(&args);
+                if !startup_paths.is_empty() {
+                    queue_and_notify_window(
+                        app.handle(),
+                        "main",
+                        startup_paths,
+                        false,
+                        "os",
+                        None,
+                    );
+                }
+
+                attach_close_guard(&window);
                 let _ = window.show();
             }
 

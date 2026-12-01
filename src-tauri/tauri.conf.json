@@ -17,7 +17,7 @@
         "title": "HezPDF Studio",
         "width": 1280,
         "height": 800,
-        "dragDropEnabled": false,
+        "dragDropEnabled": true,
         "decorations": false,
         "resizable": true,
         "fullscreen": false,
@@ -33,6 +33,21 @@
     "targets": "all",
     "resources": [
       "resources/pdfium.dll"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["pdf"],
+        "name": "PDF Document",
+        "description": "Portable Document Format",
+        "mimeType": "application/pdf",
+        "role": "Editor"
+      },
+      {
+        "ext": ["hez"],
+        "name": "HezPDF Project",
+        "description": "HezPDF Annotated Project",
+        "role": "Editor"
+      }
     ],
     "icon": [
       "icons/32x32.png",
