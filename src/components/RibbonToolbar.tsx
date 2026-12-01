@@ -79,6 +79,7 @@ import {
   AlignOperation,
   AnnotationStyle,
   ClipboardPayload,
+  ColumnSelectMode,
   DistanceScale,
   DistanceUnit,
   FormatPreset,
@@ -258,6 +259,8 @@ interface RibbonToolbarProps {
   onPreviousView?: () => void;
   onNextView?: () => void;
   onJumpToViewHistoryIndex?: (index: number) => void;
+  columnSelectMode?: ColumnSelectMode;
+  onSelectColumnMode?: (mode: ColumnSelectMode) => void;
 }
 
 interface LargeButtonProps {
@@ -951,6 +954,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onPreviousView,
   onNextView,
   onJumpToViewHistoryIndex,
+  columnSelectMode = 'none',
+  onSelectColumnMode,
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -962,6 +967,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [zoomMenuPos, setZoomMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [rotateMenuOpen, setRotateMenuOpen] = useState(false);
   const [rotateMenuPos, setRotateMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [textColumnMenuOpen, setTextColumnMenuOpen] = useState(false);
+  const [textColumnMenuPos, setTextColumnMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const textColumnWrapRef = useRef<HTMLDivElement>(null);
+  const textColumnMenuRef = useRef<HTMLDivElement>(null);
 
   // Format & Align Dropdowns
   const [snapDropOpen, setSnapDropOpen] = useState(false);
@@ -1252,6 +1261,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     nextViewMenuOpen ||
     zoomMenuOpen ||
     rotateMenuOpen ||
+    textColumnMenuOpen ||
     fontDropOpen ||
     moreTextOpen ||
     textColorOpen ||
@@ -1309,6 +1319,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         !rotateMenuRef.current?.contains(target)
       ) {
         setRotateMenuOpen(false);
+      }
+      if (
+        textColumnMenuOpen &&
+        !textColumnWrapRef.current?.contains(target) &&
+        !textColumnMenuRef.current?.contains(target)
+      ) {
+        setTextColumnMenuOpen(false);
       }
       if (
         fontDropOpen &&
@@ -1439,6 +1456,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setNextViewMenuOpen(false);
         setZoomMenuOpen(false);
         setRotateMenuOpen(false);
+        setTextColumnMenuOpen(false);
         setFontDropOpen(false);
         setMoreTextOpen(false);
         setTextColorOpen(false);
@@ -1470,6 +1488,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     nextViewMenuOpen,
     zoomMenuOpen,
     rotateMenuOpen,
+    textColumnMenuOpen,
     fontDropOpen,
     moreTextOpen,
     textColorOpen,
@@ -3135,13 +3154,180 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               active={activeTool === 'hand'}
               onClick={() => onSelectTool('hand')}
             />
-            <SmallRibbonButton
-              icon={<Type className="w-3.5 h-3.5" />}
-              label="Text"
-              title="Select Text — Select embedded PDF text and text inside markups"
-              active={activeTool === 'text-select'}
-              onClick={() => onSelectTool('text-select')}
-            />
+            <div ref={textColumnWrapRef} className="relative flex items-center h-[21px] shrink-0">
+              <button
+                type="button"
+                title={
+                  activeTool === 'text-select' && columnSelectMode === 'single'
+                    ? 'Column Select active — Drag a rectangle to extract a column (Esc to return to standard Text Select)'
+                    : activeTool === 'text-select' && columnSelectMode === 'multi'
+                    ? 'Select Multiple Columns active — Drag across tables to auto-split or add columns (Esc to exit)'
+                    : 'Select Text — Drag to select text, or hold Alt + drag for Column Select'
+                }
+                onClick={() => {
+                  setTextColumnMenuOpen(false);
+                  if (activeTool === 'text-select' && columnSelectMode !== 'none') {
+                    onSelectColumnMode?.('none');
+                  } else {
+                    onSelectTool('text-select');
+                  }
+                }}
+                className={`relative flex items-center gap-1.5 pl-2 pr-1.5 h-[21px] rounded-l text-[11px] font-medium transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  activeTool === 'text-select'
+                    ? columnSelectMode !== 'none'
+                      ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-300/90'
+                      : 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
+                    : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+                }`}
+              >
+                <span className="flex items-center justify-center w-3.5 h-3.5 shrink-0">
+                  <Type className="w-3.5 h-3.5" />
+                </span>
+                <span>Text</span>
+                {activeTool === 'text-select' && columnSelectMode !== 'none' && (
+                  <span className="inline-flex items-center justify-center px-1 h-[13px] rounded bg-indigo-600 text-white text-[9px] font-bold leading-none">
+                    {columnSelectMode === 'multi' ? 'M' : 'C'}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label="Text and column selection modes"
+                title="Column & Multi-Column Text Selection Modes"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!textColumnMenuOpen && textColumnWrapRef.current) {
+                    const rect = textColumnWrapRef.current.getBoundingClientRect();
+                    setTextColumnMenuPos({
+                      top: rect.bottom + 4,
+                      left: Math.max(8, Math.min(rect.left, window.innerWidth - 252)),
+                    });
+                  }
+                  setTextColumnMenuOpen((v) => !v);
+                }}
+                className={`flex items-center justify-center w-[15px] h-[21px] rounded-r border-l transition-colors select-none shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  textColumnMenuOpen
+                    ? 'bg-blue-600 text-white border-blue-500'
+                    : activeTool === 'text-select'
+                    ? columnSelectMode !== 'none'
+                      ? 'bg-indigo-100/70 text-indigo-700 border-indigo-200 ring-1 ring-indigo-300/90 hover:bg-indigo-100'
+                      : 'bg-blue-100/60 text-blue-700 border-blue-200 ring-1 ring-blue-300/80 hover:bg-blue-100'
+                    : 'text-slate-500 border-slate-200/80 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <ChevronDown className="w-2.5 h-2.5" />
+              </button>
+
+              <OverlayPortal id="ribbon-text-column-menu" open={textColumnMenuOpen}>
+                {({ zIndex, bringToFront }) => (
+                  <div
+                    ref={textColumnMenuRef}
+                    onPointerDownCapture={bringToFront}
+                    style={{ top: textColumnMenuPos.top, left: textColumnMenuPos.left, zIndex }}
+                    className="fixed w-[244px] bg-white border border-slate-200 rounded-md shadow-xl py-1 text-left text-xs text-slate-700"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectColumnMode?.('single');
+                        setTextColumnMenuOpen(false);
+                      }}
+                      className={`w-full px-2.5 py-2 flex items-start gap-2.5 text-left transition-colors ${
+                        activeTool === 'text-select' && columnSelectMode === 'single'
+                          ? 'bg-blue-50 text-blue-800'
+                          : 'hover:bg-slate-50 text-slate-700'
+                      }`}
+                    >
+                      <span className="mt-0.5 flex items-center justify-center w-4 h-4 shrink-0 text-blue-600">
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+                          <rect
+                            x="3.5"
+                            y="2"
+                            width="9"
+                            height="12"
+                            rx="1.2"
+                            stroke="currentColor"
+                            strokeWidth="1.4"
+                            strokeDasharray="2.2 1.6"
+                          />
+                          <line x1="5.8" y1="5" x2="10.2" y2="5" stroke="currentColor" strokeWidth="1.2" />
+                          <line x1="5.8" y1="8" x2="10.2" y2="8" stroke="currentColor" strokeWidth="1.2" />
+                          <line x1="5.8" y1="11" x2="9.2" y2="11" stroke="currentColor" strokeWidth="1.2" />
+                        </svg>
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[11.5px] leading-tight">Column Select</span>
+                          {activeTool === 'text-select' && columnSelectMode === 'single' ? (
+                            <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                          ) : (
+                            <span className="text-[10px] font-mono text-slate-400">Alt+Drag</span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[10.5px] text-slate-500 leading-snug">
+                          Drag a box over a single column for Excel copy &amp; Compare.
+                        </p>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectColumnMode?.('multi');
+                        setTextColumnMenuOpen(false);
+                      }}
+                      className={`w-full px-2.5 py-2 flex items-start gap-2.5 text-left transition-colors ${
+                        activeTool === 'text-select' && columnSelectMode === 'multi'
+                          ? 'bg-indigo-50 text-indigo-800'
+                          : 'hover:bg-slate-50 text-slate-700'
+                      }`}
+                    >
+                      <span className="mt-0.5 flex items-center justify-center w-4 h-4 shrink-0 text-indigo-600">
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+                          <rect
+                            x="1.5"
+                            y="2"
+                            width="5.5"
+                            height="12"
+                            rx="1"
+                            stroke="currentColor"
+                            strokeWidth="1.35"
+                            strokeDasharray="2 1.4"
+                          />
+                          <rect
+                            x="9"
+                            y="2"
+                            width="5.5"
+                            height="12"
+                            rx="1"
+                            stroke="currentColor"
+                            strokeWidth="1.35"
+                            strokeDasharray="2 1.4"
+                          />
+                          <line x1="3" y1="5.5" x2="5.5" y2="5.5" stroke="currentColor" strokeWidth="1.15" />
+                          <line x1="3" y1="8.5" x2="5.5" y2="8.5" stroke="currentColor" strokeWidth="1.15" />
+                          <line x1="10.5" y1="5.5" x2="13" y2="5.5" stroke="currentColor" strokeWidth="1.15" />
+                          <line x1="10.5" y1="8.5" x2="13" y2="8.5" stroke="currentColor" strokeWidth="1.15" />
+                        </svg>
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[11.5px] leading-tight">
+                            Select Multiple Columns
+                          </span>
+                          {activeTool === 'text-select' && columnSelectMode === 'multi' && (
+                            <Check className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[10.5px] text-slate-500 leading-snug">
+                          Auto-splits tables across gutters or appends non-adjacent columns.
+                        </p>
+                      </div>
+                    </button>
+                  </div>
+                )}
+              </OverlayPortal>
+            </div>
             <SmallRibbonButton
               icon={<MousePointer className="w-3.5 h-3.5" />}
               label="Annot"

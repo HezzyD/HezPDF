@@ -1084,6 +1084,47 @@ export interface ViewHistoryEntry {
   timestamp: number;
 }
 
+export type ColumnSelectMode = 'none' | 'single' | 'multi';
 
+export interface ColumnSelectRectPt {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
 
+export interface ColumnExtractedRow {
+  id: string;
+  yPt: number;
+  topPt: number;
+  bottomPt: number;
+  heightPt: number;
+  rawText: string;
+  source: 'native' | 'ocr' | 'mixed';
+  minConfidence: number; // 0..1 (1 for native text)
+}
 
+export interface ColumnSelectionBox {
+  id: string;
+  rectPt: ColumnSelectRectPt;
+  rows: ColumnExtractedRow[];
+  splitGroupId?: string;
+}
+
+export interface ColumnSelectionSplitGroup {
+  id: string;
+  sourceRectPt: ColumnSelectRectPt;
+  boxIds: string[];
+}
+
+export interface ColumnSelectionState {
+  pageNumber: number;
+  mode: 'single' | 'multi';
+  columns: ColumnSelectionBox[];
+  compareOpen: boolean;
+  cleanNumbers: boolean;
+  keepBlankRows: boolean;
+  manualEdits: Record<string, string>;
+  dismissedBlankKeys: Record<string, true>;
+  lastSplitGroup: ColumnSelectionSplitGroup | null;
+}
