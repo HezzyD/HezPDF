@@ -32,6 +32,8 @@ import {
   BackgroundSanitizeProgress,
   BackgroundSnapIndexProgress,
   ClipboardPayload,
+  ColumnSelectionState,
+  ColumnSelectMode,
   DebugHighlightSelection,
   DeskewBatchSummary,
   DeskewJobState,
@@ -185,6 +187,10 @@ import {
   saveToolStyles,
   sanitizeToolSnapPatch,
 } from './utils/settingsPersistence';
+import {
+  buildAlignedColumnGrid,
+  copyColumnSelectionToClipboard,
+} from './utils/columnSelect';
 import {
   DEFAULT_STYLE,
   DEFAULT_TOOL_PRESETS,
@@ -1277,6 +1283,9 @@ export default function App() {
   }, []);
   const [ctrlPressed, setCtrlPressed] = useState<boolean>(false);
   const [shiftPressed, setShiftPressed] = useState<boolean>(false);
+  const [altPressed, setAltPressed] = useState<boolean>(false);
+  const [columnSelectMode, setColumnSelectMode] = useState<ColumnSelectMode>('none');
+  const [columnSelection, setColumnSelection] = useState<ColumnSelectionState | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -13094,6 +13103,8 @@ export default function App() {
           savedTextPopulatedAnnotIdRef.current = null;
           setSavedTextSelectionResetNonce((n) => n + 1);
         }
+        setColumnSelectMode('none');
+        setColumnSelection(null);
         setLockedTool(null);
         setActiveTool('hand');
         setPendingTypewriterText(null);
@@ -13106,6 +13117,9 @@ export default function App() {
         }
         return;
       }
+
+      setColumnSelectMode('none');
+      setColumnSelection(null);
 
       if (tool !== 'typewriter' || resetFromSavedText) {
         typewriterFromSavedTextRef.current = false;
@@ -13171,6 +13185,29 @@ export default function App() {
       setSelectedAnnotationIds,
     ]
   );
+
+  const handleSelectColumnMode = useCallback(
+    (mode: ColumnSelectMode) => {
+      setPendingCursorPaste(null);
+      if (activeEmptyTypewriter) {
+        discardEmptyTypewriter(activeEmptyTypewriter.id);
+      }
+      setSelectedAnnotationIds([]);
+      setLockedTool(null);
+      setActiveTool('text-select');
+      setColumnSelectMode(mode);
+      if (mode === 'none') {
+        setColumnSelection(null);
+      } else if (mode === 'single') {
+        setColumnSelection((prev) => (prev && prev.mode === 'multi' ? null : prev));
+      }
+    },
+    [activeEmptyTypewriter, discardEmptyTypewriter, setSelectedAnnotationIds]
+  );
+
+  useEffect(() => {
+    setColumnSelection(null);
+  }, [activeDocTabId, pdfDocRevision]);
 
   const handleCloseSavedTextWidget = useCallback(() => {
     setSavedTextWidget((prev) => ({
@@ -14915,15 +14952,17 @@ export default function App() {
     };
   }, [contextMenu]);
 
-  // Live modifier key tracking (Ctrl inverts text/vector snap, Shift inverts angle snap)
+  // Live modifier key tracking (Ctrl inverts text/vector snap, Shift inverts angle snap, Alt enables Column Select in Text Select)
   useEffect(() => {
     const syncModifiers = (e: KeyboardEvent) => {
       setCtrlPressed(e.ctrlKey);
       setShiftPressed(e.shiftKey);
+      setAltPressed(e.altKey);
     };
     const clearModifiers = () => {
       setCtrlPressed(false);
       setShiftPressed(false);
+      setAltPressed(false);
     };
     window.addEventListener('keydown', syncModifiers);
     window.addEventListener('keyup', syncModifiers);
@@ -15143,7 +15182,11 @@ export default function App() {
 
         setContextMenu(null);
         setSearchOpen(false);
-        if (pendingCursorPaste) {
+        if (columnSelection !== null || columnSelectMode !== 'none') {
+          setColumnSelection(null);
+          setColumnSelectMode('none');
+          return;
+        } else if (pendingCursorPaste) {
           setPendingCursorPaste(null);
         } else if (savedTextWidget.open && !savedTextModalOpen) {
           if (pendingTypewriterText || selectedSavedChunk) {
@@ -15303,6 +15346,22 @@ export default function App() {
       }
 
       if (isMod && lowerKey === 'c' && !e.shiftKey) {
+        if (columnSelection && columnSelection.columns.length > 0) {
+          e.preventDefault();
+          const grid = buildAlignedColumnGrid(columnSelection);
+          void copyColumnSelectionToClipboard(grid, 'plain').then((res) => {
+            if (res.ok) {
+              showToast(
+                `Copied for Excel (${res.rowCount} ${res.rowCount === 1 ? 'row' : 'rows'}${
+                  res.colCount > 1 ? ` × ${res.colCount} cols` : ''
+                })`
+              );
+            } else {
+              showToast('Unable to copy to clipboard.');
+            }
+          });
+          return;
+        }
         if (selectedAnnotations.length === 0) {
           const normalizedSel = extractNormalizedTextLayerSelection(window.getSelection());
           if (normalizedSel !== null && normalizedSel.trim().length > 0) {
@@ -15461,6 +15520,9 @@ export default function App() {
     handleNextView,
     commitAnnotationsEdit,
     setAnnotations,
+    columnSelection,
+    columnSelectMode,
+    showToast,
   ]);
 
   // Mouse Back (button 3) & Forward (button 4) side-button shortcuts for Previous/Next View
@@ -17484,6 +17546,8 @@ export default function App() {
         lockedTool={lockedTool}
         onSelectTool={handleSelectTool}
         onLockTool={handleLockTool}
+        columnSelectMode={columnSelectMode}
+        onSelectColumnMode={handleSelectColumnMode}
         zoomMode={zoomMode}
         onZoomAction={applyZoomMode}
         onSetZoomScale={(nextScale) => {
@@ -18029,6 +18093,16 @@ export default function App() {
                                 onRichTextShortcut={handleRichTextShortcut}
                                 onSanitizationNotice={showToast}
                                 onRenderError={handleCanvasRenderError}
+                                columnSelectMode={columnSelectMode}
+                                altPressed={altPressed}
+                                columnSelection={
+                                  columnSelection?.pageNumber === pageNum
+                                    ? columnSelection
+                                    : null
+                                }
+                                onChangeColumnSelection={setColumnSelection}
+                                onSelectColumnMode={handleSelectColumnMode}
+                                onColumnSelectionToast={showToast}
                               />
                             </PdfPageErrorBoundary>
                           ) : (
