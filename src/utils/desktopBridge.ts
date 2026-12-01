@@ -44,6 +44,7 @@ export interface DesktopNativePrintResult {
 export interface HezPdfDesktopBridge {
   isDesktop: true;
   platform?: 'windows' | 'macos' | 'linux';
+  isSecondaryWindow?: boolean;
   openFileDialog?: (options?: {
     multiple?: boolean;
     defaultDir?: string;
@@ -61,8 +62,12 @@ export interface HezPdfDesktopBridge {
     files: Array<{ name: string; bytes: Uint8Array }>
   ) => Promise<void>;
   revealInExplorer?: (path: string) => Promise<void>;
-  onOpenFileRequest?: (cb: (files: DesktopOpenedFile[]) => void) => () => void;
+  onOpenFileRequest?: (
+    cb: (files: DesktopOpenedFile[], options?: { targetCurrentWindow?: boolean }) => void
+  ) => () => void;
   setHasUnsavedChanges?: (hasUnsaved: boolean) => void;
+  forceCloseWindow?: () => Promise<void>;
+  onCloseRequested?: (cb: () => void) => () => void;
   listPrinters?: () => Promise<DesktopPrinterInfo[]>;
   openPrinterProperties?: (printerName: string) => Promise<void>;
   printPdfNative?: (payload: DesktopNativePrintPayload) => Promise<DesktopNativePrintResult>;

@@ -4,6 +4,7 @@ import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import { degrees, PDFDocument } from 'pdf-lib';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowDownToLine,
   ArrowUp,
@@ -234,12 +235,12 @@ import {
   sweepStaleUndoBlobs,
 } from './utils/undoBlobStore';
 import {
-  deletePersistedTab,
+  deletePersistedTab as deletePersistedTabRaw,
   extractTabStateForStorage,
   loadPersistedWorkspace,
-  savePersistedSessionMeta,
-  savePersistedTabBinary,
-  savePersistedTabState,
+  savePersistedSessionMeta as savePersistedSessionMetaRaw,
+  savePersistedTabBinary as savePersistedTabBinaryRaw,
+  savePersistedTabState as savePersistedTabStateRaw,
 } from './utils/workspacePersistence';
 import {
   DEFAULT_DISTANCE_SCALE,
@@ -1040,11 +1041,34 @@ const DEFAULT_STAMPS: PredefinedStamp[] = [
   },
 ];
 
+const detectIsSecondaryWindow = (): boolean =>
+  typeof window !== 'undefined' &&
+  (Boolean(getDesktopBridge()?.isSecondaryWindow) ||
+    new URLSearchParams(window.location.search).get('hez_window') === 'blank');
+
+const savePersistedSessionMeta: typeof savePersistedSessionMetaRaw = (...args) =>
+  detectIsSecondaryWindow() ? Promise.resolve() : savePersistedSessionMetaRaw(...args);
+
+const savePersistedTabBinary: typeof savePersistedTabBinaryRaw = (...args) =>
+  detectIsSecondaryWindow() ? Promise.resolve() : savePersistedTabBinaryRaw(...args);
+
+const savePersistedTabState: typeof savePersistedTabStateRaw = (...args) =>
+  detectIsSecondaryWindow() ? Promise.resolve() : savePersistedTabStateRaw(...args);
+
+const deletePersistedTab: typeof deletePersistedTabRaw = (...args) =>
+  detectIsSecondaryWindow() ? Promise.resolve() : deletePersistedTabRaw(...args);
+
 export default function App() {
+  const isSecondaryWindow =
+    Boolean(getDesktopBridge()?.isSecondaryWindow) ||
+    new URLSearchParams(window.location.search).get('hez_window') === 'blank';
+
   // Multi-tab document workspace state
   const [docTabs, setDocTabs] = useState<PdfDocumentTab[]>([]);
   const [activeDocTabId, setActiveDocTabId] = useState<string | null>(null);
-  const [isRestoringWorkspace, setIsRestoringWorkspace] = useState<boolean>(true);
+  const [isRestoringWorkspace, setIsRestoringWorkspace] = useState<boolean>(
+    () => !isSecondaryWindow
+  );
   const [isDropZoneActive, setIsDropZoneActive] = useState<boolean>(false);
 
   // Core active PDF state
@@ -1528,8 +1552,8 @@ export default function App() {
   const [clipboardModalOpen, setClipboardModalOpen] = useState<boolean>(false);
   const [snapSettingsOpen, setSnapSettingsOpen] = useState<boolean>(false);
   const [snapModalTab, setSnapModalTab] = useState<
-    'proximity' | 'groups' | 'inspector' | 'ocr' | 'performance' | 'general'
-  >('proximity');
+    'general' | 'proximity' | 'groups' | 'inspector' | 'ocr' | 'performance'
+  >('general');
   const [activityMonitorManualOpen, setActivityMonitorManualOpen] = useState<boolean>(false);
   const handleToggleActivityMonitor = useCallback(() => {
     setActivityMonitorManualOpen((prev) => !prev);
@@ -1848,6 +1872,10 @@ export default function App() {
 
   // Per-tab unsaved/dirty state tracking (used for desktop window close guard)
   const [dirtyTabIds, setDirtyTabIds] = useState<Record<string, boolean>>({});
+  const dirtyTabIdsRef = useRef<Record<string, boolean>>(dirtyTabIds);
+  dirtyTabIdsRef.current = dirtyTabIds;
+  const [closeConfirmModalOpen, setCloseConfirmModalOpen] = useState<boolean>(false);
+  const [closeConfirmSaving, setCloseConfirmSaving] = useState<boolean>(false);
   const cleanBaselineByTabRef = useRef<
     Record<
       string,
@@ -1989,9 +2017,10 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast, toastAction]);
 
-  // Lightweight localStorage persistence for desktop tab file paths (never writes in browser mode)
+  // Lightweight localStorage persistence for desktop tab file paths (never writes in browser or secondary window mode)
   const TAB_FILE_PATHS_STORAGE_KEY = 'hezpdf_desktop_tab_file_paths_v1';
   const loadPersistedTabFilePaths = useCallback((): Record<string, string> => {
+    if (isSecondaryWindow) return {};
     try {
       const raw = window.localStorage.getItem(TAB_FILE_PATHS_STORAGE_KEY);
       if (!raw) return {};
@@ -2000,11 +2029,11 @@ export default function App() {
     } catch {
       return {};
     }
-  }, []);
+  }, [isSecondaryWindow]);
 
   const persistTabFilePath = useCallback(
     (tabId: string, filePath?: string | null) => {
-      if (!filePath) return;
+      if (isSecondaryWindow || !filePath) return;
       try {
         const map = loadPersistedTabFilePaths();
         map[tabId] = filePath;
@@ -2013,11 +2042,12 @@ export default function App() {
         // ignore storage errors
       }
     },
-    [loadPersistedTabFilePaths]
+    [isSecondaryWindow, loadPersistedTabFilePaths]
   );
 
   const deletePersistedTabFilePath = useCallback(
     (tabId: string) => {
+      if (isSecondaryWindow) return;
       try {
         const map = loadPersistedTabFilePaths();
         if (!(tabId in map)) return;
@@ -2031,7 +2061,7 @@ export default function App() {
         // ignore storage errors
       }
     },
-    [loadPersistedTabFilePaths]
+    [isSecondaryWindow, loadPersistedTabFilePaths]
   );
 
   const markTabClean = useCallback(
@@ -2901,8 +2931,12 @@ export default function App() {
     ]
   );
 
-  // Restore persisted IndexedDB workspace tabs on startup (no pre-loaded sample PDF)
+  // Restore persisted IndexedDB workspace tabs on startup (skip in secondary windows so they stay isolated)
   useEffect(() => {
+    if (isSecondaryWindow) {
+      setIsRestoringWorkspace(false);
+      return;
+    }
     let cancelled = false;
     (async () => {
       try {
@@ -2954,7 +2988,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [hydrateTabToWorkspace, loadPersistedTabFilePaths]);
+  }, [isSecondaryWindow, hydrateTabToWorkspace, loadPersistedTabFilePaths]);
 
   // Track active tab dirty/unsaved state and notify desktop wrapper bridge
   useEffect(() => {
@@ -2989,6 +3023,27 @@ export default function App() {
     const hasAnyDirty = Object.values(dirtyTabIds).some(Boolean);
     desktop.setHasUnsavedChanges(hasAnyDirty);
   }, [dirtyTabIds]);
+
+  // Intercept desktop window close requests and prompt with Save / Don't Save / Cancel when dirty tabs exist
+  useEffect(() => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.onCloseRequested) return;
+    const unsubscribe = desktop.onCloseRequested(() => {
+      const noDirtyTabs =
+        Object.values(dirtyTabIdsRef.current).every((v) => !v) ||
+        !docTabsRef.current.some((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes));
+      if (noDirtyTabs) {
+        void desktop.forceCloseWindow?.();
+        return;
+      }
+      setCloseConfirmModalOpen(true);
+    });
+    return () => {
+      if (typeof unsubscribe === 'function') {
+        unsubscribe();
+      }
+    };
+  }, []);
 
   // Synchronize active document state edits back into docTabs and debounce-persist to IndexedDB
   useEffect(() => {
@@ -5106,7 +5161,8 @@ export default function App() {
       }
       return;
     }
-    const popup = window.open(window.location.href, '_blank', 'noopener');
+    const blankUrl = `${window.location.origin}${window.location.pathname}?hez_window=blank`;
+    const popup = window.open(blankUrl, '_blank', 'noopener');
     if (!popup) {
       showToast('Pop-up blocked — allow pop-ups to open a new blank window.');
     }
@@ -5819,7 +5875,7 @@ export default function App() {
   // Shared pipeline for opening one or multiple PDF / .hez sources (browser FileList or desktop bridge)
   const openIncomingPdfSources = async (
     incomingSources: Array<{ name: string; bytes: Uint8Array; filePath?: string | null }>,
-    options?: { sourceKind?: 'os' | 'drag-drop' | 'import' }
+    options?: { sourceKind?: 'os' | 'drag-drop' | 'import'; forceCurrentWindow?: boolean }
   ) => {
     if (incomingSources.length === 0) {
       showToast('Please select valid PDF file(s).');
@@ -5827,9 +5883,10 @@ export default function App() {
     }
 
     const sourceKind = options?.sourceKind;
+    const forceCurrentWindow = Boolean(options?.forceCurrentWindow);
     const currentGeneralSettings = generalSettingsRef.current;
     const hasOpenPdfInWindow = docTabsRef.current.some((t) => Boolean(t.pdfBytes));
-    if (currentGeneralSettings.openPdfsInNewWindow && hasOpenPdfInWindow) {
+    if (!forceCurrentWindow && currentGeneralSettings.openPdfsInNewWindow && hasOpenPdfInWindow) {
       const shouldRouteToNewWindow =
         sourceKind === 'os' ||
         ((sourceKind === 'drag-drop' || sourceKind === 'import') &&
@@ -6159,7 +6216,8 @@ export default function App() {
   // Open files supplied by the native desktop bridge (file dialog, double-click association, or CLI args)
   const handleOpenDesktopFiles = async (
     files: DesktopOpenedFile[],
-    sourceKind: 'os' | 'import' = 'os'
+    sourceKind: 'os' | 'import' = 'os',
+    forceCurrentWindow = false
   ) => {
     const validSources = files
       .filter((f) => {
@@ -6174,7 +6232,7 @@ export default function App() {
     if (validSources.length === 0) {
       return;
     }
-    await openIncomingPdfSources(validSources, { sourceKind });
+    await openIncomingPdfSources(validSources, { sourceKind, forceCurrentWindow });
   };
 
   const handleOpenDesktopFilesRef = useRef(handleOpenDesktopFiles);
@@ -6184,9 +6242,13 @@ export default function App() {
   useEffect(() => {
     const desktop = getDesktopBridge();
     if (!desktop?.onOpenFileRequest) return;
-    const unsubscribe = desktop.onOpenFileRequest((files) => {
+    const unsubscribe = desktop.onOpenFileRequest((files, options) => {
       if (files && files.length > 0) {
-        void handleOpenDesktopFilesRef.current(files, 'os');
+        void handleOpenDesktopFilesRef.current(
+          files,
+          'os',
+          Boolean(options?.targetCurrentWindow)
+        );
       }
     });
     return () => {
@@ -6356,6 +6418,269 @@ export default function App() {
       exportSanitizationOut: sanitizationSummary,
     });
     return { outBytes, sanitizationSummary };
+  };
+
+  // Build export PDF bytes for any specific tab snapshot (used by batch Save-on-Close)
+  const buildExportPdfBytesForTab = async (
+    tab: PdfDocumentTab,
+    outName: string,
+    stepLogs: string[],
+    overrideWorkingBytes?: Uint8Array
+  ): Promise<{ outBytes: Uint8Array; sanitizationSummary: ExportSanitizationSummary }> => {
+    const workingBytes = overrideWorkingBytes ?? tab.pdfBytes;
+    if (!workingBytes) {
+      throw new Error('No PDF document loaded.');
+    }
+    const sanitizationSummary: ExportSanitizationSummary = {
+      operation: 'export-pdf',
+      fileName: outName,
+      totalAffectedAnnotations: 0,
+      allStrippedOutliers: [],
+      allDiacriticFallbacks: [],
+      totalStrippedControls: 0,
+      totalTypographicNormalized: 0,
+      entries: [],
+      layoutWarnings: [],
+    };
+    const tabAnnotations = tab.annotations || [];
+    const tabOcrBlocks = tab.ocrBlocks || [];
+    const tabOcrPageMeta = tab.ocrPageMeta || {};
+    const tabDetectedLines = tab.detectedLinesByPage || {};
+    const tabPageQueues = tab.pageQueues || [];
+    const tabActiveQueueId = tab.activePageQueueId ?? null;
+    const tabPrintHistory = tab.printHistory || [];
+    const tabPageDimensions = tab.pageDimensions || {};
+    const tabImportedPageGroups = tab.importedPageGroups || [];
+    const maxGroupPage = tabImportedPageGroups.reduce(
+      (max, g) => Math.max(max, g.endPage || 0),
+      0
+    );
+    const tabPageCount = Math.max(
+      1,
+      Object.keys(tabPageDimensions).length,
+      maxGroupPage,
+      tab.id === activeDocTabIdRef.current ? numPagesRef.current : 0
+    );
+    const tabFileName = tab.fileName || 'document.pdf';
+    stepLogs.push(
+      `[${new Date().toISOString()}] Preparing close-save output "${outName}" from "${tabFileName}" (${tabPageCount} pages, ${tabAnnotations.length} annotations)`
+    );
+    const exportGroups = normalizeImportedPageGroups(
+      tabImportedPageGroups,
+      tabPageCount,
+      tabFileName
+    );
+    const outBytes = await exportPdfWithHezProject({
+      originalRawPdfBytes: tab.originalRawPdfBytes || workingBytes,
+      workingPdfBytes: workingBytes,
+      fileName: tabFileName,
+      annotations: tabAnnotations,
+      ocrBlocks: tabOcrBlocks,
+      ocrPageMeta: tabOcrPageMeta,
+      detectedLinesByPage: tabDetectedLines,
+      importedPageGroups: exportGroups,
+      pageQueues: tabPageQueues,
+      activePageQueueId: tabActiveQueueId,
+      printHistory: tabPrintHistory,
+      userModifications: {
+        currentPage: tab.currentPage || 1,
+        scale: tab.scale || 1.15,
+        fitMode: tab.fitMode || 'fit-width',
+        zoomMode: tab.zoomMode || 'fit-width',
+        scrollLeft: tab.scrollLeft || 0,
+        scrollTop: tab.scrollTop || 0,
+        pageDimensions: tabPageDimensions,
+        distanceScale: tab.distanceScale,
+        measureSettings: tab.measureSettings,
+        importedPageGroups: exportGroups,
+        pageQueues: tabPageQueues,
+        activePageQueueId: tabActiveQueueId,
+        printHistory: tabPrintHistory,
+        viewMode: tab.viewMode,
+        viewModeUserOverridden: tab.viewModeUserOverridden,
+        modifiedAt: Date.now(),
+      },
+      stepLogs,
+      exportSanitizationOut: sanitizationSummary,
+    });
+    return { outBytes, sanitizationSummary };
+  };
+
+  // Save a single dirty tab during desktop window-close confirmation (returns false if cancelled or failed)
+  const saveDirtyTabForClose = async (tab: PdfDocumentTab): Promise<boolean> => {
+    const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
+    const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+    if (!workingBytes) return true;
+
+    const desktop = getDesktopBridge();
+    const stepLogs: string[] = [];
+    const suggestedName = resolveOutputPdfFilename(
+      generalSettingsRef.current.saveAsFilenameTemplate,
+      tab.fileName,
+      '{name}'
+    );
+    const cleanSnapshot = {
+      pdfBytes: workingBytes,
+      annotations: tab.annotations || [],
+      ocrBlocks: tab.ocrBlocks || [],
+      pageQueues: tab.pageQueues || [],
+    };
+
+    try {
+      // 1. Native desktop in-place overwrite when tab already has a known filePath
+      if (desktop?.saveFileInPlace && tab.filePath) {
+        const outName = tab.fileName || suggestedName;
+        const { outBytes } = await buildExportPdfBytesForTab(tab, outName, stepLogs, workingBytes);
+        await desktop.saveFileInPlace(tab.filePath, outBytes);
+        markTabClean(tab.id, cleanSnapshot);
+        return true;
+      }
+
+      // 2. Native desktop Save As dialog for untitled / pathless tabs
+      if (desktop?.saveFileAsDialog) {
+        const { outBytes } = await buildExportPdfBytesForTab(
+          tab,
+          suggestedName,
+          stepLogs,
+          workingBytes
+        );
+        const savedResult = await desktop.saveFileAsDialog({
+          defaultName: suggestedName,
+          defaultDir: dirnameFromPath(tab.filePath),
+          bytes: outBytes,
+        });
+        if (!savedResult) {
+          // User cancelled Save As — abort closing and keep window open
+          return false;
+        }
+        const nextName = savedResult.name || suggestedName;
+        const now = Date.now();
+        if (activeDocTabIdRef.current === tab.id) {
+          fileNameRef.current = nextName;
+          setFileName(nextName);
+        }
+        persistTabFilePath(tab.id, savedResult.path);
+        setDocTabs((prevTabs) => {
+          const nextTabs = prevTabs.map((t) => {
+            if (t.id !== tab.id) return t;
+            const updated: PdfDocumentTab = {
+              ...t,
+              fileName: nextName,
+              filePath: savedResult.path,
+              updatedAt: now,
+            };
+            void savePersistedTabState(extractTabStateForStorage(updated));
+            return updated;
+          });
+          docTabsRef.current = nextTabs;
+          return nextTabs;
+        });
+        markTabClean(tab.id, cleanSnapshot);
+        return true;
+      }
+
+      // 3. Browser fallback (cached file handle, File System Access API picker, or download)
+      const existingHandle = savedFileHandleByTabRef.current[tab.id];
+      if (existingHandle) {
+        const outName = existingHandle.name || suggestedName;
+        const { outBytes } = await buildExportPdfBytesForTab(tab, outName, stepLogs, workingBytes);
+        const copy = new Uint8Array(outBytes.byteLength);
+        copy.set(outBytes);
+        const writable = await existingHandle.createWritable();
+        await writable.write(copy);
+        await writable.close();
+        markTabClean(tab.id, cleanSnapshot);
+        return true;
+      }
+
+      const picker = (window as WindowWithFileSavePicker).showSaveFilePicker;
+      let pickedHandle: BrowserFileSystemFileHandle | null = null;
+      if (typeof picker === 'function') {
+        try {
+          pickedHandle = await picker({
+            suggestedName,
+            types: [
+              {
+                description: 'PDF Document',
+                accept: { 'application/pdf': ['.pdf'] },
+              },
+            ],
+          });
+        } catch (err) {
+          const errName = err instanceof Error ? err.name : '';
+          if (errName === 'AbortError') {
+            return false;
+          }
+          pickedHandle = null;
+        }
+      }
+      const outName = pickedHandle?.name || suggestedName;
+      const { outBytes } = await buildExportPdfBytesForTab(tab, outName, stepLogs, workingBytes);
+      if (pickedHandle) {
+        const copy = new Uint8Array(outBytes.byteLength);
+        copy.set(outBytes);
+        const writable = await pickedHandle.createWritable();
+        await writable.write(copy);
+        await writable.close();
+        savedFileHandleByTabRef.current[tab.id] = pickedHandle;
+      } else {
+        triggerDownload(outBytes, outName);
+      }
+      markTabClean(tab.id, cleanSnapshot);
+      return true;
+    } catch (err) {
+      console.error(`Failed to save tab "${tab.fileName}" during close:`, err);
+      setExportDiagnostic(
+        buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+          fileName: tab.fileName || 'document.pdf',
+          pageCount: Math.max(1, Object.keys(tab.pageDimensions || {}).length),
+          pdfByteLength: workingBytes.byteLength,
+          annotations: tab.annotations || [],
+        })
+      );
+      showToast(`Failed to save ${tab.fileName || 'document.pdf'} — window close cancelled.`);
+      return false;
+    }
+  };
+
+  const handleConfirmCloseSaveAll = async () => {
+    if (closeConfirmSaving) return;
+    setCloseConfirmSaving(true);
+    setIsBusy(true);
+    try {
+      const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
+      const dirtyTabs = snapshotTabs.filter(
+        (t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes)
+      );
+      for (const tab of dirtyTabs) {
+        if (deskewJobsByTab[tab.id]) {
+          showToast(`Wait for scan straightening to finish on ${tab.fileName} before saving.`);
+          setCloseConfirmModalOpen(false);
+          return;
+        }
+        const ok = await saveDirtyTabForClose(tab);
+        if (!ok) {
+          setCloseConfirmModalOpen(false);
+          return;
+        }
+      }
+      setCloseConfirmModalOpen(false);
+      await getDesktopBridge()?.forceCloseWindow?.();
+    } finally {
+      setIsBusy(false);
+      setCloseConfirmSaving(false);
+    }
+  };
+
+  const handleConfirmCloseDontSave = () => {
+    if (closeConfirmSaving) return;
+    setCloseConfirmModalOpen(false);
+    void getDesktopBridge()?.forceCloseWindow?.();
+  };
+
+  const handleConfirmCloseCancel = () => {
+    if (closeConfirmSaving) return;
+    setCloseConfirmModalOpen(false);
   };
 
   const notifyExportSanitizationAndToast = (
@@ -14166,6 +14491,7 @@ export default function App() {
         fixScanModalOpen ||
         ocrOptionsModalOpen ||
         snapSettingsOpen ||
+        closeConfirmModalOpen ||
         adjustSnapModalState.open ||
         presetModalOpen ||
         capListModalTool !== null ||
@@ -14240,6 +14566,7 @@ export default function App() {
     fixScanModalOpen,
     ocrOptionsModalOpen,
     snapSettingsOpen,
+    closeConfirmModalOpen,
     adjustSnapModalState.open,
     presetModalOpen,
     capListModalTool,
@@ -14268,6 +14595,12 @@ export default function App() {
         e.preventDefault();
         e.stopPropagation();
 
+        if (closeConfirmModalOpen) {
+          if (!closeConfirmSaving) {
+            setCloseConfirmModalOpen(false);
+          }
+          return;
+        }
         if (formFieldPropsAnnotId) {
           setFormFieldPropsAnnotId(null);
           return;
@@ -14388,6 +14721,7 @@ export default function App() {
         fixScanModalOpen ||
         ocrOptionsModalOpen ||
         snapSettingsOpen ||
+        closeConfirmModalOpen ||
         adjustSnapModalState.open ||
         presetModalOpen ||
         capListModalTool !== null ||
@@ -14629,6 +14963,8 @@ export default function App() {
     formFieldPropsAnnotId,
     adjustSnapModalState.open,
     snapSettingsOpen,
+    closeConfirmModalOpen,
+    closeConfirmSaving,
     presetModalOpen,
     capListModalTool,
     signatureStampsModalScope,
@@ -16670,7 +17006,10 @@ export default function App() {
         ctrlPressed={ctrlPressed}
         shiftPressed={shiftPressed}
         lastCreationTool={lastCreationTool}
-        onOpenSnapSettings={() => setSnapSettingsOpen(true)}
+        onOpenSnapSettings={() => {
+          setSnapModalTab('general');
+          setSnapSettingsOpen(true);
+        }}
         isBusy={isBusy || Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId])}
         toolLineCapLists={toolLineCapLists}
         onOpenCapListModal={(tool) => setCapListModalTool(tool)}
@@ -17909,6 +18248,104 @@ export default function App() {
           }}
         />
       )}
+      <OverlayPortal id="unsaved-close-confirm-modal" open={closeConfirmModalOpen}>
+        {({ zIndex }) => {
+          const unsavedTabs = docTabs.filter(
+            (t) => Boolean(dirtyTabIds[t.id]) && Boolean(t.pdfBytes)
+          );
+          return (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="unsaved-close-modal-title"
+              style={{ zIndex }}
+              className="fixed inset-0 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget && !closeConfirmSaving) {
+                  handleConfirmCloseCancel();
+                }
+              }}
+            >
+              <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden">
+                <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50/80">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                    <h2
+                      id="unsaved-close-modal-title"
+                      className="text-sm font-semibold text-slate-900"
+                    >
+                      Unsaved Changes
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={closeConfirmSaving}
+                    onClick={handleConfirmCloseCancel}
+                    aria-label="Cancel"
+                    className="p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 rounded transition-colors disabled:opacity-40"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="px-4 py-3.5 space-y-3">
+                  <p className="text-xs text-slate-700 leading-relaxed">
+                    {unsavedTabs.length === 1
+                      ? '1 open document has unsaved changes. Do you want to save before closing this window?'
+                      : `${unsavedTabs.length} open documents have unsaved changes. Do you want to save before closing this window?`}
+                  </p>
+                  {unsavedTabs.length > 0 && (
+                    <ul className="max-h-40 overflow-y-auto rounded-md border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/70">
+                      {unsavedTabs.map((tab) => (
+                        <li
+                          key={tab.id}
+                          className="flex items-center gap-2 px-2.5 py-1.5 text-xs text-slate-800"
+                          title={tab.filePath ? `${tab.fileName}\n${tab.filePath}` : tab.fileName}
+                        >
+                          <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span className="truncate font-medium">{tab.fileName}</span>
+                          {!tab.filePath && (
+                            <span className="ml-auto text-[10px] text-slate-400 shrink-0">
+                              Save As
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-slate-200 bg-slate-50/60">
+                  <button
+                    type="button"
+                    disabled={closeConfirmSaving}
+                    onClick={handleConfirmCloseCancel}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md transition-colors disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={closeConfirmSaving}
+                    onClick={handleConfirmCloseDontSave}
+                    className="px-3 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md shadow-xs transition-colors disabled:opacity-50"
+                  >
+                    Don&apos;t Save
+                  </button>
+                  <button
+                    type="button"
+                    disabled={closeConfirmSaving}
+                    onClick={() => void handleConfirmCloseSaveAll()}
+                    className="px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs transition-colors disabled:opacity-50"
+                  >
+                    {closeConfirmSaving ? 'Saving...' : 'Save'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        }}
+      </OverlayPortal>
       </div>
     </OverlayStackProvider>
   );
