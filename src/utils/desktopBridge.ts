@@ -82,7 +82,7 @@ export interface HezPdfDesktopBridge {
   ) => () => void;
   setHasUnsavedChanges?: (hasUnsaved: boolean) => void;
   forceCloseWindow?: () => Promise<void>;
-  onCloseRequested?: (cb: () => void) => () => void;
+  onCloseRequested?: (cb: (info?: { isLastWindow?: boolean }) => void) => () => void;
   listPrinters?: () => Promise<DesktopPrinterInfo[]>;
   openPrinterProperties?: (printerName: string) => Promise<void>;
   printPdfNative?: (payload: DesktopNativePrintPayload) => Promise<DesktopNativePrintResult>;

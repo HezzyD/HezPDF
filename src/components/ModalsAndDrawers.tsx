@@ -3484,6 +3484,32 @@ export const SnapSettingsModal: React.FC<{
                 </div>
               </label>
             </div>
+
+            <div className="border-t border-slate-200/80 pt-3">
+              <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={generalSettings.restoreTabsOnStartup !== false}
+                  onChange={(e) =>
+                    onChangeGeneralSettings?.({
+                      ...generalSettings,
+                      restoreTabsOnStartup: e.target.checked,
+                    })
+                  }
+                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900">
+                    Restore open tabs on startup
+                  </div>
+                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                    Reopens your last window&apos;s tabs and unsaved edits next time you launch
+                    HezPDF. When turned off, closing the last window prompts to save unsaved PDFs
+                    and opens blank next time.
+                  </div>
+                </div>
+              </label>
+            </div>
           </div>
 
           <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-2">
