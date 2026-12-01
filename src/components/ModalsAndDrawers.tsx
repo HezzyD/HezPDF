@@ -3486,6 +3486,31 @@ export const SnapSettingsModal: React.FC<{
             </div>
           </div>
 
+          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-2">
+            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={Boolean(generalSettings.permanentInsertionMode)}
+                onChange={(e) =>
+                  onChangeGeneralSettings?.({
+                    ...generalSettings,
+                    permanentInsertionMode: e.target.checked,
+                  })
+                }
+                className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900">
+                  Permanent insertion mode
+                </div>
+                <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                  Keeps PDF drop-to-insert active without the glowing border. If turned off, you can
+                  still toggle insertion mode anytime from the Insert menu.
+                </div>
+              </div>
+            </label>
+          </div>
+
         </div>
       ) : activeTab === 'performance' ? (
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3.5">

@@ -924,6 +924,7 @@ export interface GeneralAppSettings {
   tabWidthByFilename: boolean;
   openPdfsInNewWindow: boolean;
   openDraggedImportedInNewWindow: boolean;
+  permanentInsertionMode: boolean;
 }
 
 export interface BackgroundSanitizeProgress {
