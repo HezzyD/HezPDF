@@ -1,4 +1,5 @@
 # HezPDF Studio
+[![Download for Windows](https://img.shields.io/badge/Download_for_Windows-Latest_Release-2563EB?style=for-the-badge&logo=windows)](https://github.com/HezzyD/HezPDF/releases/latest)
 
 A fast, offline-first Windows desktop PDF viewer, annotator, and data-extraction tool built with Tauri, React, and PDF.js. 
 This was vibe-coded, but thoroughly tested and refined. 
