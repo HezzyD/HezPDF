@@ -15,5 +15,5 @@ if errorlevel 1 (
     exit /b 1
 )
 echo.
-echo Sync complete! If package.json changed in AI Studio, run: npm install --legacy-peer-deps
+echo Sync complete! If package.json changed in AI Studio, run: npm install
 pause
