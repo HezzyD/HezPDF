@@ -4003,7 +4003,15 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     let minScalePct = Infinity;
     let maxScalePct = -1;
     let allPagesTrueScale = evaluated.length > 0;
+    let allPagesLetterDoc = evaluated.length > 0;
+    let allPaperSheetsLetter = evaluated.length > 0;
     let paperMismatchCount = 0;
+
+    const isLetterDimensionsIn = (wIn: number, hIn: number): boolean => {
+      const shortSide = Math.min(wIn, hIn);
+      const longSide = Math.max(wIn, hIn);
+      return Math.abs(shortSide - 8.5) <= 0.15 && Math.abs(longSide - 11) <= 0.15;
+    };
 
     const shouldCheckFixedPaperMismatch =
       settings.paperSizeId !== 'match-pdf' &&
@@ -4096,6 +4104,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       if (Math.abs(e.scalePct - 100) >= 0.005) {
         allPagesTrueScale = false;
       }
+      if (!isLetterDimensionsIn(e.fullWIn, e.fullHIn)) {
+        allPagesLetterDoc = false;
+      }
+      if (!isLetterDimensionsIn(e.paperWIn, e.paperHIn)) {
+        allPaperSheetsLetter = false;
+      }
     }
 
     let paperMismatchNotice: string | null = null;
@@ -4134,6 +4148,8 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       hasVaryingScale:
         Number.isFinite(minScalePct) && maxScalePct >= 0 && maxScalePct - minScalePct > 0.05,
       allPagesTrueScale,
+      allPagesLetterDoc,
+      allPaperSheetsLetter,
     };
   }, [
     rangePageEntries,
@@ -7046,41 +7062,103 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                         </div>
                       )}
 
-                      {/* 5. Scale status (STRICTLY Green or Amber — NO blue) */}
-                      <div
-                        title={
-                          rangeEvaluation.hasVaryingScale
-                            ? `Active preview p. ${activePreviewPage}: ${formatScaleNumber(
-                                effectiveScalePct
-                              )}%`
-                            : undefined
+                      {/* 5. Scale / Standard Print status (STRICTLY Green or Amber — NO blue) */}
+                      {(() => {
+                        const isStandardPrintClean =
+                          !isBlueprintMode &&
+                          resolvedPages.length > 0 &&
+                          rangeEvaluation.allPagesLetterDoc &&
+                          rangeEvaluation.allPaperSheetsLetter &&
+                          isTrueScale &&
+                          rangeEvaluation.allPagesTrueScale &&
+                          !rangeEvaluation.hasVaryingScale &&
+                          !isLargeJob &&
+                          rangeEvaluation.clippingPages.length === 0 &&
+                          !rangeEvaluation.hasMixedPageSizes &&
+                          !rangeEvaluation.hasMixedSizesForMatchPdf &&
+                          !rangeEvaluation.paperMismatchNotice &&
+                          !settings.tileLargePages &&
+                          !isTiledOutput &&
+                          settings.scope !== 'region' &&
+                          !activeRegion;
+
+                        if (isBlueprintMode) {
+                          return (
+                            <div
+                              title={
+                                rangeEvaluation.hasVaryingScale
+                                  ? `Active preview p. ${activePreviewPage}: ${formatScaleNumber(
+                                      effectiveScalePct
+                                    )}%`
+                                  : undefined
+                              }
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium tabular-nums whitespace-nowrap ${
+                                isTrueScale
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                  : 'bg-amber-50 border-amber-200 text-amber-800'
+                              }`}
+                            >
+                              {isTrueScale ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-600 shrink-0" />
+                                  <span>100% · True scale</span>
+                                </>
+                              ) : rangeEvaluation.hasVaryingScale ? (
+                                <>
+                                  <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                                  <span>
+                                    {formatScaleNumber(rangeEvaluation.minScalePct)}–
+                                    {formatScaleNumber(rangeEvaluation.maxScalePct)}% · Per-page scale
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                                  <span>{formatScaleNumber(effectiveScalePct)}% · Not to scale</span>
+                                </>
+                              )}
+                            </div>
+                          );
                         }
-                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium tabular-nums whitespace-nowrap ${
-                          isTrueScale
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                            : 'bg-amber-50 border-amber-200 text-amber-800'
-                        }`}
-                      >
-                        {isTrueScale ? (
-                          <>
-                            <Check className="w-3 h-3 text-emerald-600 shrink-0" />
-                            <span>100% · True scale</span>
-                          </>
-                        ) : rangeEvaluation.hasVaryingScale ? (
-                          <>
-                            <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
-                            <span>
-                              {formatScaleNumber(rangeEvaluation.minScalePct)}–
-                              {formatScaleNumber(rangeEvaluation.maxScalePct)}% · Per-page scale
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
-                            <span>{formatScaleNumber(effectiveScalePct)}% · Not to scale</span>
-                          </>
-                        )}
-                      </div>
+
+                        if (isTrueScale) {
+                          if (!isStandardPrintClean) return null;
+                          return (
+                            <div className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-emerald-800 font-medium tabular-nums whitespace-nowrap">
+                              <Check className="w-3 h-3 text-emerald-600 shrink-0" />
+                              <span>Standard Print</span>
+                            </div>
+                          );
+                        }
+
+                        return (
+                          <div
+                            title={
+                              rangeEvaluation.hasVaryingScale
+                                ? `Active preview p. ${activePreviewPage}: ${formatScaleNumber(
+                                    effectiveScalePct
+                                  )}%`
+                                : undefined
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-amber-200 bg-amber-50 text-amber-800 font-medium tabular-nums whitespace-nowrap"
+                          >
+                            {rangeEvaluation.hasVaryingScale ? (
+                              <>
+                                <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                                <span>
+                                  {formatScaleNumber(rangeEvaluation.minScalePct)}–
+                                  {formatScaleNumber(rangeEvaluation.maxScalePct)}% · Per-page scale
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                                <span>{formatScaleNumber(effectiveScalePct)}% · Not to scale</span>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
 
