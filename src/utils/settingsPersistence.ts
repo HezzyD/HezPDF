@@ -12,6 +12,7 @@ import {
   PredefinedStamp,
   PrintCustomPaperSize,
   PrintOrientationMode,
+  PrintPagePlacement,
   PrintRegionNorm,
   PrintScaleMode,
   PrintScopeMode,
@@ -1360,6 +1361,7 @@ const PRINT_STORAGE_KEYS = {
   blueprintModeDefaults: 'hezpdf_print_defaults_blueprint_v1',
   namedPresets: 'hezpdf_print_presets_v1',
   customPapers: 'hezpdf_print_custom_papers_v1',
+  printAsImagePrefs: 'hezpdf_print_as_image_prefs_v1',
 } as const;
 
 export interface BuiltinPrintPaperSize {
@@ -1401,8 +1403,11 @@ export function getDefaultPrintSettingsForMode(mode: DocumentViewMode): PrintSet
       selectedQueueId: '',
       customRange: '1',
       paperSizeId: 'match-pdf',
+      choosePaperSourceByPdfSize: false,
+      pagePlacement: 'center',
       scaleMode: 'original',
       customScalePct: 100,
+      consistentScaleAcrossPages: false,
       printWhat: 'document-and-markups',
       subset: 'all',
       reversePages: false,
@@ -1428,8 +1433,11 @@ export function getDefaultPrintSettingsForMode(mode: DocumentViewMode): PrintSet
     selectedQueueId: '',
     customRange: '1',
     paperSizeId: 'letter',
+    choosePaperSourceByPdfSize: false,
+    pagePlacement: 'center',
     scaleMode: 'original',
     customScalePct: 100,
+    consistentScaleAcrossPages: false,
     printWhat: 'document-and-markups',
     subset: 'all',
     reversePages: false,
@@ -1458,7 +1466,23 @@ const VALID_PRINT_SCOPES = new Set<PrintScopeMode>([
   'custom',
   'region',
 ]);
-const VALID_PRINT_SCALE_MODES = new Set<PrintScaleMode>(['original', 'custom']);
+const VALID_PRINT_SCALE_MODES = new Set<PrintScaleMode>([
+  'original',
+  'custom',
+  'reduce-to-fit',
+  'expand-to-fill',
+]);
+const VALID_PRINT_PAGE_PLACEMENTS = new Set<PrintPagePlacement>([
+  'top-left',
+  'top-center',
+  'top-right',
+  'middle-left',
+  'center',
+  'middle-right',
+  'bottom-left',
+  'bottom-center',
+  'bottom-right',
+]);
 const VALID_PRINT_WHAT = new Set<PrintWhatMode>([
   'document-and-markups',
   'annotations-only',
@@ -1510,7 +1534,8 @@ function sanitizePrintSettings(
     raw.printAsImageDpi === 'auto' ||
     raw.printAsImageDpi === 150 ||
     raw.printAsImageDpi === 240 ||
-    raw.printAsImageDpi === 300
+    raw.printAsImageDpi === 300 ||
+    raw.printAsImageDpi === 600
       ? raw.printAsImageDpi
       : fallback.printAsImageDpi;
   const customScalePct =
@@ -1546,6 +1571,15 @@ function sanitizePrintSettings(
     VALID_REGION_PAGE_SCOPES.has(raw.regionPageScope as 'current' | 'queue' | 'custom')
       ? (raw.regionPageScope as 'current' | 'queue' | 'custom')
       : fallback.regionPageScope ?? 'current';
+  const autoCenter =
+    typeof raw.autoCenter === 'boolean' ? raw.autoCenter : fallback.autoCenter;
+  const pagePlacement: PrintPagePlacement =
+    typeof raw.pagePlacement === 'string' &&
+    VALID_PRINT_PAGE_PLACEMENTS.has(raw.pagePlacement as PrintPagePlacement)
+      ? (raw.pagePlacement as PrintPagePlacement)
+      : autoCenter
+      ? 'center'
+      : 'top-left';
   return {
     scope:
       typeof raw.scope === 'string' && VALID_PRINT_SCOPES.has(raw.scope as PrintScopeMode)
@@ -1558,12 +1592,21 @@ function sanitizePrintSettings(
       typeof raw.paperSizeId === 'string' && raw.paperSizeId.trim()
         ? raw.paperSizeId.trim()
         : fallback.paperSizeId,
+    choosePaperSourceByPdfSize:
+      typeof raw.choosePaperSourceByPdfSize === 'boolean'
+        ? raw.choosePaperSourceByPdfSize
+        : fallback.choosePaperSourceByPdfSize ?? false,
+    pagePlacement,
     scaleMode:
       typeof raw.scaleMode === 'string' &&
       VALID_PRINT_SCALE_MODES.has(raw.scaleMode as PrintScaleMode)
         ? (raw.scaleMode as PrintScaleMode)
         : fallback.scaleMode,
     customScalePct,
+    consistentScaleAcrossPages:
+      typeof raw.consistentScaleAcrossPages === 'boolean'
+        ? raw.consistentScaleAcrossPages
+        : fallback.consistentScaleAcrossPages ?? false,
     printWhat:
       typeof raw.printWhat === 'string' && VALID_PRINT_WHAT.has(raw.printWhat as PrintWhatMode)
         ? (raw.printWhat as PrintWhatMode)
@@ -1591,7 +1634,7 @@ function sanitizePrintSettings(
     regionQueueId:
       typeof raw.regionQueueId === 'string' ? raw.regionQueueId : fallback.regionQueueId ?? '',
     autoRotate: typeof raw.autoRotate === 'boolean' ? raw.autoRotate : fallback.autoRotate,
-    autoCenter: typeof raw.autoCenter === 'boolean' ? raw.autoCenter : fallback.autoCenter,
+    autoCenter: pagePlacement === 'center',
     orientation:
       typeof raw.orientation === 'string' &&
       VALID_PRINT_ORIENTATIONS.has(raw.orientation as PrintOrientationMode)
@@ -1599,6 +1642,7 @@ function sanitizePrintSettings(
         : fallback.orientation,
     bleedMarks: typeof raw.bleedMarks === 'boolean' ? raw.bleedMarks : fallback.bleedMarks,
     printAsImageDpi: dpi,
+    ...(typeof raw.printAsImage === 'boolean' ? { printAsImage: raw.printAsImage } : {}),
   };
 }
 
@@ -1722,6 +1766,112 @@ export function saveCustomPrintPaperSizes(sizes: PrintCustomPaperSize[]): void {
     });
   }
   safeWriteJson(PRINT_STORAGE_KEYS.customPapers, cleaned);
+}
+
+export type PrintAsImageRememberScope = 'job' | 'printer' | 'all';
+
+export interface PrintAsImagePreferences {
+  alwaysForAllPrinters: boolean;
+  alwaysForPrinters: Record<string, boolean>;
+}
+
+export function loadPrintAsImagePreferences(): PrintAsImagePreferences {
+  const saved = safeReadJson<Partial<PrintAsImagePreferences>>(PRINT_STORAGE_KEYS.printAsImagePrefs);
+  if (!saved || typeof saved !== 'object') {
+    return { alwaysForAllPrinters: false, alwaysForPrinters: {} };
+  }
+  const alwaysForAllPrinters = Boolean(saved.alwaysForAllPrinters);
+  const alwaysForPrinters: Record<string, boolean> = {};
+  if (saved.alwaysForPrinters && typeof saved.alwaysForPrinters === 'object') {
+    for (const [key, val] of Object.entries(saved.alwaysForPrinters)) {
+      if (typeof key === 'string' && key.trim() && val === true) {
+        alwaysForPrinters[key.trim()] = true;
+      }
+    }
+  }
+  return { alwaysForAllPrinters, alwaysForPrinters };
+}
+
+export function savePrintAsImagePreferences(prefs: PrintAsImagePreferences): void {
+  const cleanPrinters: Record<string, boolean> = {};
+  for (const [key, val] of Object.entries(prefs.alwaysForPrinters || {})) {
+    if (typeof key === 'string' && key.trim() && val === true) {
+      cleanPrinters[key.trim()] = true;
+    }
+  }
+  safeWriteJson(PRINT_STORAGE_KEYS.printAsImagePrefs, {
+    alwaysForAllPrinters: Boolean(prefs.alwaysForAllPrinters),
+    alwaysForPrinters: cleanPrinters,
+  });
+}
+
+export function getEffectivePrintAsImagePreference(
+  printerName: string | undefined,
+  prefs?: PrintAsImagePreferences
+): { enabled: boolean; scope: PrintAsImageRememberScope } {
+  const resolved = prefs ?? loadPrintAsImagePreferences();
+  if (resolved.alwaysForAllPrinters) {
+    return { enabled: true, scope: 'all' };
+  }
+  const trimmed = printerName?.trim();
+  if (trimmed && resolved.alwaysForPrinters[trimmed] === true) {
+    return { enabled: true, scope: 'printer' };
+  }
+  return { enabled: false, scope: 'job' };
+}
+
+export function updatePrintAsImagePreference(
+  printerName: string | undefined,
+  enabled: boolean,
+  scope: PrintAsImageRememberScope
+): PrintAsImagePreferences {
+  const current = loadPrintAsImagePreferences();
+  const nextPrinters = { ...current.alwaysForPrinters };
+  const trimmed = printerName?.trim();
+
+  if (!enabled) {
+    if (trimmed) {
+      delete nextPrinters[trimmed];
+    }
+    const next: PrintAsImagePreferences = {
+      alwaysForAllPrinters: false,
+      alwaysForPrinters: nextPrinters,
+    };
+    savePrintAsImagePreferences(next);
+    return next;
+  }
+
+  if (scope === 'all') {
+    const next: PrintAsImagePreferences = {
+      alwaysForAllPrinters: true,
+      alwaysForPrinters: nextPrinters,
+    };
+    savePrintAsImagePreferences(next);
+    return next;
+  }
+
+  if (scope === 'printer') {
+    if (trimmed) {
+      nextPrinters[trimmed] = true;
+    }
+    const next: PrintAsImagePreferences = {
+      alwaysForAllPrinters: false,
+      alwaysForPrinters: nextPrinters,
+    };
+    savePrintAsImagePreferences(next);
+    return next;
+  }
+
+  // scope === 'job'
+  if (trimmed) {
+    delete nextPrinters[trimmed];
+  }
+  const next: PrintAsImagePreferences = {
+    alwaysForAllPrinters: false,
+    alwaysForPrinters: nextPrinters,
+  };
+  savePrintAsImagePreferences(next);
+  return next;
 }
 
 

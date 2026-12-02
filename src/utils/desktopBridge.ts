@@ -33,6 +33,7 @@ export interface DesktopNativePrintPayload {
   landscape: boolean;
   printAsImage: boolean;
   printAsImageDpi: number;
+  choosePaperSourceByPdfSize?: boolean;
 }
 
 export interface DesktopNativePrintResult {
