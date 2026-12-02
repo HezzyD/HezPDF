@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "HezPDF",
   "mainBinaryName": "HezPDF",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "com.hezpdf.snap",
   "build": {
     "frontendDist": "../dist",
