@@ -926,6 +926,7 @@ export interface GeneralAppSettings {
   openDraggedImportedInNewWindow: boolean;
   permanentInsertionMode: boolean;
   restoreTabsOnStartup: boolean;
+  autoInstallUpdatesSilently: boolean;
 }
 
 export interface BackgroundSanitizeProgress {

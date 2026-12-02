@@ -226,6 +226,14 @@ import { ingestPdfAnnotations } from './utils/pdfIngestion';
 import { createPdfJsLoadingTask } from './utils/pdfJsConfig';
 import { PdfPasswordCancelledError, sanitizeAndNormalizePdf } from './utils/pdfSanitizer';
 import {
+  checkAndStageUpdateSilently,
+  getAppUpdateState,
+  installStagedUpdateOnExit,
+  isLastTauriWindow,
+  isTauriRuntime,
+  refreshCurrentAppVersion,
+} from './utils/appUpdater';
+import {
   cancelDocSnapTasks,
   evictSnapTargetsForBudget,
   getSnapCacheMemoryStats,
@@ -3133,12 +3141,25 @@ export default function App() {
     desktop.setHasUnsavedChanges(hasAnyDirty);
   }, [dirtyTabIds]);
 
+  const finalizeDesktopWindowClose = async (hintIsLastWindow?: boolean) => {
+    try {
+      if (isTauriRuntime() && getAppUpdateState().status === 'ready') {
+        const lastWindow = await isLastTauriWindow(hintIsLastWindow);
+        if (lastWindow) {
+          await installStagedUpdateOnExit();
+        }
+      }
+    } catch {
+      // Never block window closing if silent update installation fails
+    }
+    await getDesktopBridge()?.forceCloseWindow?.();
+  };
+
   const handleWindowCloseRequestedRef = useRef<(info?: { isLastWindow?: boolean }) => void>(
     () => {}
   );
   handleWindowCloseRequestedRef.current = (info?: { isLastWindow?: boolean }) => {
     void (async () => {
-      const desktop = getDesktopBridge();
       const isLastWindow = Boolean(info?.isLastWindow);
       const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
 
@@ -3149,7 +3170,7 @@ export default function App() {
         } catch (err) {
           console.error('Failed to flush last-window session before close:', err);
         }
-        await desktop?.forceCloseWindow?.();
+        await finalizeDesktopWindowClose(isLastWindow);
         return;
       }
 
@@ -3165,7 +3186,7 @@ export default function App() {
             console.error('Failed to clear persisted session before close:', err);
           }
         }
-        await desktop?.forceCloseWindow?.();
+        await finalizeDesktopWindowClose(isLastWindow);
         return;
       }
 
@@ -3188,6 +3209,20 @@ export default function App() {
       if (typeof unsubscribe === 'function') {
         unsubscribe();
       }
+    };
+  }, []);
+
+  // Silent background auto-update check in Tauri (5s startup delay, zero popups/toasts)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void refreshCurrentAppVersion();
+    const timerId = window.setTimeout(() => {
+      if (generalSettingsRef.current.autoInstallUpdatesSilently !== false) {
+        void checkAndStageUpdateSilently({ manual: false });
+      }
+    }, 5000);
+    return () => {
+      window.clearTimeout(timerId);
     };
   }, []);
 
@@ -7116,7 +7151,7 @@ export default function App() {
           console.error('Failed to clear persisted session before close:', err);
         }
       }
-      await getDesktopBridge()?.forceCloseWindow?.();
+      await finalizeDesktopWindowClose(action.isLastWindow);
       return;
     }
 
