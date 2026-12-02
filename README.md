@@ -1,6 +1,6 @@
 # HezPDF Studio
 
-> [![Download for Windows](https://img.shields.io/badge/Download_for_Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/HezzyD/HezPDF/releases/latest)<br/>
+> [![Download for Windows](https://img.shields.io/badge/Download_for_Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/HezzyD/HezPDF/releases/latest/download/HezSnap-Installer.exe)<br/>
 > Click the button above, scroll to **Assets**, and click the **`...-setup.exe`** file.<br/>
 > *(When Windows shows "Windows protected your PC," click **More info → Run anyway**.)*
 
