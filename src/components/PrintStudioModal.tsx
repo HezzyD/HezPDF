@@ -3981,17 +3981,45 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     });
 
     let hasMixedPageSizes = false;
+    let hasMixedFullPageSizes = false;
     let minArea = Infinity;
     let maxArea = -1;
     let minDim = { w: docWIn, h: docHIn };
     let maxDim = { w: docWIn, h: docHIn };
+    let fullMinArea = Infinity;
+    let fullMaxArea = -1;
+    let fullMinDim =
+      evaluated.length > 0 ? { w: evaluated[0].fullWIn, h: evaluated[0].fullHIn } : { w: 0, h: 0 };
+    let fullMaxDim =
+      evaluated.length > 0 ? { w: evaluated[0].fullWIn, h: evaluated[0].fullHIn } : { w: 0, h: 0 };
     let firstShort = 0;
     let firstLong = 0;
+    let firstFullShort = 0;
+    let firstFullLong = 0;
     const clippingPages: number[] = [];
     let minScalePct = Infinity;
     let maxScalePct = -1;
     let allPagesTrueScale = evaluated.length > 0;
     let paperMismatchCount = 0;
+
+    const shouldCheckFixedPaperMismatch =
+      settings.paperSizeId !== 'match-pdf' &&
+      settings.scope !== 'region' &&
+      evaluated.length > 0;
+    const selectedPaperSpec = shouldCheckFixedPaperMismatch
+      ? getPaperSpecById(settings.paperSizeId, allPaperSizesForCalc)
+      : null;
+    const rawPaperW =
+      selectedPaperSpec?.widthIn && selectedPaperSpec.widthIn > 0
+        ? selectedPaperSpec.widthIn
+        : FALLBACK_DOC_W_IN;
+    const rawPaperH =
+      selectedPaperSpec?.heightIn && selectedPaperSpec.heightIn > 0
+        ? selectedPaperSpec.heightIn
+        : FALLBACK_DOC_H_IN;
+    const paperShort = Math.min(rawPaperW, rawPaperH);
+    const paperLong = Math.max(rawPaperW, rawPaperH);
+    const isAutoRotatePaperMatch = settings.orientation === 'auto' && settings.autoRotate;
 
     for (let i = 0; i < evaluated.length; i++) {
       const e = evaluated[i];
@@ -4012,12 +4040,39 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         maxArea = area;
         maxDim = { w: e.docWIn, h: e.docHIn };
       }
+
+      const fullShort = Math.min(e.fullWIn, e.fullHIn);
+      const fullLong = Math.max(e.fullWIn, e.fullHIn);
+      if (i === 0) {
+        firstFullShort = fullShort;
+        firstFullLong = fullLong;
+      } else if (
+        Math.abs(fullShort - firstFullShort) > 0.15 ||
+        Math.abs(fullLong - firstFullLong) > 0.15
+      ) {
+        hasMixedFullPageSizes = true;
+      }
+      const fullArea = e.fullWIn * e.fullHIn;
+      if (fullArea < fullMinArea) {
+        fullMinArea = fullArea;
+        fullMinDim = { w: e.fullWIn, h: e.fullHIn };
+      }
+      if (fullArea > fullMaxArea) {
+        fullMaxArea = fullArea;
+        fullMaxDim = { w: e.fullWIn, h: e.fullHIn };
+      }
+
       if (e.willClip) {
         clippingPages.push(e.pageNumber);
       }
-      if (settings.paperSizeId !== 'match-pdf' && settings.scope !== 'region') {
-        const matchesSelectedPaper =
-          Math.abs(e.fullWIn - e.paperWIn) <= 0.15 && Math.abs(e.fullHIn - e.paperHIn) <= 0.15;
+      if (shouldCheckFixedPaperMismatch) {
+        const matchesSelectedPaper = isAutoRotatePaperMatch
+          ? Math.abs(fullShort - paperShort) <= 0.15 && Math.abs(fullLong - paperLong) <= 0.15
+          : settings.orientation === 'portrait'
+          ? Math.abs(e.fullWIn - paperShort) <= 0.15 && Math.abs(e.fullHIn - paperLong) <= 0.15
+          : settings.orientation === 'landscape'
+          ? Math.abs(e.fullWIn - paperLong) <= 0.15 && Math.abs(e.fullHIn - paperShort) <= 0.15
+          : Math.abs(e.fullWIn - rawPaperW) <= 0.15 && Math.abs(e.fullHIn - rawPaperH) <= 0.15;
         if (!matchesSelectedPaper) {
           paperMismatchCount += 1;
         }
@@ -4030,23 +4085,17 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     }
 
     let paperMismatchNotice: string | null = null;
-    if (
-      settings.paperSizeId !== 'match-pdf' &&
-      settings.scope !== 'region' &&
-      evaluated.length > 0 &&
-      paperMismatchCount > 0
-    ) {
-      const spec = getPaperSpecById(settings.paperSizeId, allPaperSizesForCalc);
+    if (shouldCheckFixedPaperMismatch && selectedPaperSpec && paperMismatchCount > 0) {
       const fmtCompact = (v: number) => {
         const r = Math.round(v * 10) / 10;
         return Number.isInteger(r) ? `${r}` : r.toFixed(1);
       };
       const targetPaperLabel =
-        spec.widthIn && spec.heightIn
-          ? `${fmtCompact(spec.widthIn)}×${fmtCompact(spec.heightIn)}"`
-          : spec.shortLabel;
-      if (hasMixedPageSizes) {
-        paperMismatchNotice = `Note: ${paperMismatchCount} of ${evaluated.length} pages don't match ${targetPaperLabel} (pages range from ${fmtCompact(minDim.w)}×${fmtCompact(minDim.h)}" to ${maxDim.w.toFixed(1)}×${maxDim.h.toFixed(1)}").`;
+        selectedPaperSpec.widthIn && selectedPaperSpec.heightIn
+          ? `${fmtCompact(selectedPaperSpec.widthIn)}×${fmtCompact(selectedPaperSpec.heightIn)}"`
+          : selectedPaperSpec.shortLabel;
+      if (hasMixedFullPageSizes) {
+        paperMismatchNotice = `Note: ${paperMismatchCount} of ${evaluated.length} pages don't match ${targetPaperLabel} (pages range from ${fmtCompact(fullMinDim.w)}×${fmtCompact(fullMinDim.h)}" to ${fullMaxDim.w.toFixed(1)}×${fullMaxDim.h.toFixed(1)}").`;
       } else if (paperMismatchCount === evaluated.length) {
         paperMismatchNotice = `Note: Selected ${evaluated.length === 1 ? 'page is' : 'pages are'} ${evaluated[0].fullWIn.toFixed(1)}×${evaluated[0].fullHIn.toFixed(1)}", which differs from ${targetPaperLabel}.`;
       } else {
