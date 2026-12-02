@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import { degrees, PDFDocument } from 'pdf-lib';
@@ -15,6 +16,7 @@ import {
   FileText,
   FileUp,
   FolderOpen,
+  Loader2,
   Lock,
   Plus,
   Printer,
@@ -1657,7 +1659,36 @@ export default function App() {
   const [exportDiagnostic, setExportDiagnostic] = useState<ExportDiagnosticReport | null>(null);
   const [exportSanitizationNotice, setExportSanitizationNotice] =
     useState<ExportSanitizationSummary | null>(null);
-  const [printModalOpen, setPrintModalOpen] = useState<boolean>(false);
+  const [printModalOpenByTab, setPrintModalOpenByTab] = useState<Record<string, boolean>>({});
+  const printModalOpen = Boolean(activeDocTabId && printModalOpenByTab[activeDocTabId]);
+  const isPrintModalVisibleOnActiveTab = Boolean(printModalOpen && pdfDoc && numPages > 0);
+  const isPrintModalVisibleOnActiveTabRef = useRef<boolean>(false);
+  isPrintModalVisibleOnActiveTabRef.current = isPrintModalVisibleOnActiveTab;
+
+  const setPrintModalOpenForTab = useCallback(
+    (tabId: string | null | undefined, open: boolean) => {
+      if (!tabId) return;
+      setPrintModalOpenByTab((prev) => {
+        const current = Boolean(prev[tabId]);
+        if (current === open) return prev;
+        if (!open) {
+          const next = { ...prev };
+          delete next[tabId];
+          return next;
+        }
+        return { ...prev, [tabId]: true };
+      });
+    },
+    []
+  );
+
+  const setPrintModalOpen = useCallback(
+    (open: boolean) => {
+      setPrintModalOpenForTab(activeDocTabIdRef.current, open);
+    },
+    [setPrintModalOpenForTab]
+  );
+
   const [printProgress, setPrintProgress] = useState<{ current: number; total: number } | null>(
     null
   );
@@ -1672,14 +1703,27 @@ export default function App() {
       printAbortControllerRef.current?.abort();
     };
   }, []);
+  useEffect(() => {
+    getDesktopBridge()?.setWindowCloseDisabled?.(isPrintModalVisibleOnActiveTab);
+  }, [isPrintModalVisibleOnActiveTab]);
+  useEffect(() => {
+    return () => {
+      getDesktopBridge()?.setWindowCloseDisabled?.(false);
+    };
+  }, []);
   const prevPrintActiveTabIdRef = useRef<string | null>(activeDocTabId);
   useEffect(() => {
     if (prevPrintActiveTabIdRef.current !== activeDocTabId) {
       prevPrintActiveTabIdRef.current = activeDocTabId;
       printAbortControllerRef.current?.abort();
-      setPrintModalOpen(false);
+      if (activeDocTabId && printModalOpenByTab[activeDocTabId]) {
+        const savedForTab = printSettingsByTabRef.current[activeDocTabId];
+        if (savedForTab) {
+          setActivePrintSettings({ ...savedForTab });
+        }
+      }
     }
-  }, [activeDocTabId]);
+  }, [activeDocTabId, printModalOpenByTab]);
   const [passwordPromptState, setPasswordPromptState] = useState<{
     fileName: string;
     isRetry: boolean;
@@ -3003,11 +3047,13 @@ export default function App() {
 
       return tabsList.map((tab) =>
         tab.id === currentTabId
-          ? {
-              ...tab,
-              fileName: fileName || tab.fileName,
-              originalRawPdfBytes: originalRawPdfBytes || tab.originalRawPdfBytes,
-              pdfBytes: pdfBytes || tab.pdfBytes,
+          ? tab.isLoading
+            ? tab
+            : {
+                ...tab,
+                fileName: fileName || tab.fileName,
+                originalRawPdfBytes: originalRawPdfBytes || tab.originalRawPdfBytes,
+                pdfBytes: pdfBytes || tab.pdfBytes,
               annotations,
               undoStack,
               redoStack,
@@ -3171,6 +3217,9 @@ export default function App() {
     () => {}
   );
   handleWindowCloseRequestedRef.current = (info?: { isLastWindow?: boolean }) => {
+    if (isPrintModalVisibleOnActiveTabRef.current) {
+      return;
+    }
     void (async () => {
       const isLastWindow = Boolean(info?.isLastWindow);
       const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
@@ -5687,6 +5736,7 @@ export default function App() {
       setDirtyTabIds(omitClosedTabs);
       setAutoScanRunningByTab(omitClosedTabs);
       setPageQueueModeByTab(omitClosedTabs);
+      setPrintModalOpenByTab(omitClosedTabs);
     },
     [cancelOcrJobForTab, cancelDeskewJobForTab, deletePersistedTabFilePath]
   );
@@ -6360,7 +6410,12 @@ export default function App() {
 
   // Shared pipeline for opening one or multiple PDF / .hez sources (browser FileList or desktop bridge)
   const openIncomingPdfSources = async (
-    incomingSources: Array<{ name: string; bytes: Uint8Array; filePath?: string | null }>,
+    incomingSources: Array<{
+      name: string;
+      bytes?: Uint8Array;
+      readBytes?: () => Promise<Uint8Array>;
+      filePath?: string | null;
+    }>,
     options?: { sourceKind?: 'os' | 'drag-drop' | 'import'; forceCurrentWindow?: boolean }
   ) => {
     if (incomingSources.length === 0) {
@@ -6371,7 +6426,9 @@ export default function App() {
     const sourceKind = options?.sourceKind;
     const forceCurrentWindow = Boolean(options?.forceCurrentWindow);
     const currentGeneralSettings = generalSettingsRef.current;
-    const hasOpenPdfInWindow = docTabsRef.current.some((t) => Boolean(t.pdfBytes));
+    const hasOpenPdfInWindow = docTabsRef.current.some(
+      (t) => Boolean(t.pdfBytes) || Boolean(t.isLoading)
+    );
     if (!forceCurrentWindow && currentGeneralSettings.openPdfsInNewWindow && hasOpenPdfInWindow) {
       const shouldRouteToNewWindow =
         sourceKind === 'os' ||
@@ -6381,13 +6438,16 @@ export default function App() {
         const desktop = getDesktopBridge();
         if (desktop?.openFilesInNewWindow) {
           try {
-            const routed = await desktop.openFilesInNewWindow(
-              incomingSources.map((src) => ({
+            const resolvedForNewWindow = await Promise.all(
+              incomingSources.map(async (src) => ({
                 name: src.name,
-                bytes: src.bytes,
+                bytes:
+                  src.bytes ??
+                  (src.readBytes ? await src.readBytes() : new Uint8Array()),
                 path: src.filePath ?? null,
               }))
             );
+            const routed = await desktop.openFilesInNewWindow(resolvedForNewWindow);
             if (routed) {
               return;
             }
@@ -6398,9 +6458,8 @@ export default function App() {
       }
     }
 
-    // Auto-close Print Studio and abort any in-progress print prep whenever another PDF is opened in this window
+    // Abort any in-progress print preparation (Print Studio remains open per-tab on previous tabs)
     printAbortControllerRef.current?.abort();
-    setPrintModalOpen(false);
 
     let tabsToAutoCheck: PdfDocumentTab[] = [];
     const tabsForBgSanitize: Array<{
@@ -6409,14 +6468,57 @@ export default function App() {
       fileName: string;
       isHezProject: boolean;
     }> = [];
+    const batchPlaceholderIds = new Set<string>();
+    const hydratedTabIds = new Set<string>();
+    let prevActiveTabIdBeforeOpen: string | null = null;
+    let lastMatchedExistingTabId: string | null = null;
+    const newlyCreatedTabs: PdfDocumentTab[] = [];
+
+    const removePendingPlaceholderTabs = (idsToRemove: Set<string>) => {
+      if (idsToRemove.size === 0) return;
+      const remaining = docTabsRef.current.filter((t) => !idsToRemove.has(t.id));
+      docTabsRef.current = remaining;
+      setDocTabs(remaining);
+      const currentActive = activeDocTabIdRef.current;
+      if (currentActive && idsToRemove.has(currentActive)) {
+        const fallbackTab =
+          (newlyCreatedTabs.length > 0
+            ? remaining.find(
+                (t) => t.id === newlyCreatedTabs[newlyCreatedTabs.length - 1].id
+              )
+            : undefined) ??
+          (prevActiveTabIdBeforeOpen
+            ? remaining.find((t) => t.id === prevActiveTabIdBeforeOpen)
+            : undefined) ??
+          (lastMatchedExistingTabId
+            ? remaining.find((t) => t.id === lastMatchedExistingTabId)
+            : undefined) ??
+          remaining[remaining.length - 1] ??
+          null;
+        if (fallbackTab) {
+          activeDocTabIdRef.current = fallbackTab.id;
+          pdfBytesRef.current = fallbackTab.pdfBytes ?? null;
+          originalRawPdfBytesRef.current = fallbackTab.originalRawPdfBytes ?? null;
+          hydrateTabToWorkspace(fallbackTab);
+        } else {
+          resetWorkspaceToCleanEmpty();
+        }
+      }
+    };
+
     setIsBusy(true);
     try {
       const snapshottedTabs = buildActiveTabSnapshot(docTabsRef.current);
+      prevActiveTabIdBeforeOpen = activeDocTabIdRef.current;
 
       // Deduplicate incoming desktop file opens by exact filePath so OS file-open requests focus existing tabs
-      let lastMatchedExistingTabId: string | null = null;
       const seenBatchPaths = new Set<string>();
-      const sourcesToOpen: Array<{ name: string; bytes: Uint8Array; filePath?: string | null }> = [];
+      const sourcesToOpen: Array<{
+        name: string;
+        bytes?: Uint8Array;
+        readBytes?: () => Promise<Uint8Array>;
+        filePath?: string | null;
+      }> = [];
       for (const src of incomingSources) {
         const normalizedPath = src.filePath?.trim() || null;
         if (normalizedPath) {
@@ -6447,29 +6549,110 @@ export default function App() {
 
       const defaultDistScale = loadDistanceScale(DEFAULT_DISTANCE_SCALE);
       const defaultMeasureCfg = loadMeasureSettings(DEFAULT_MEASURE_SETTINGS);
-      const newlyCreatedTabs: PdfDocumentTab[] = [];
+
+      // Immediately create lightweight placeholder loading tabs and switch to the incoming tab BEFORE parsing
+      const batchNow = Date.now();
+      const pendingEntries = sourcesToOpen.map((source, idx) => {
+        const tabId = `doc-${batchNow}-${idx}-${Math.random().toString(36).slice(2, 8)}`;
+        batchPlaceholderIds.add(tabId);
+        const placeholderTab: PdfDocumentTab = {
+          id: tabId,
+          fileName: source.name,
+          filePath: source.filePath ?? null,
+          originalRawPdfBytes: null,
+          pdfBytes: null,
+          annotations: [],
+          undoStack: [],
+          redoStack: [],
+          ocrBlocks: [],
+          ocrPageMeta: {},
+          detectedLinesByPage: {},
+          pageDimensions: {},
+          importedPageGroups: [],
+          pageQueues: [],
+          activePageQueueId: null,
+          printHistory: [],
+          currentPage: 1,
+          scale: 1.15,
+          fitMode: 'fit-width',
+          zoomMode: 'fit-width',
+          scrollLeft: 0,
+          scrollTop: 0,
+          distanceScale: { ...defaultDistScale },
+          measureSettings: { ...defaultMeasureCfg },
+          isLoading: true,
+          createdAt: batchNow + idx,
+          updatedAt: batchNow + idx,
+        };
+        return { source, tabId, placeholderTab };
+      });
+
+      const activeIdx = snapshottedTabs.findIndex((t) => t.id === activeDocTabIdRef.current);
+      const activeIsEmpty =
+        activeIdx !== -1 &&
+        !snapshottedTabs[activeIdx].pdfBytes &&
+        !snapshottedTabs[activeIdx].isLoading;
+      if (activeIsEmpty) {
+        delete tabScrollMapRef.current[snapshottedTabs[activeIdx].id];
+      }
+      const placeholderTabs = pendingEntries.map((entry) => entry.placeholderTab);
+      const tabsWithPlaceholders = activeIsEmpty
+        ? [
+            ...snapshottedTabs.slice(0, activeIdx),
+            ...placeholderTabs,
+            ...snapshottedTabs.slice(activeIdx + 1),
+          ]
+        : [...snapshottedTabs, ...placeholderTabs];
+      const initialActivePlaceholder = placeholderTabs[placeholderTabs.length - 1];
+      docTabsRef.current = tabsWithPlaceholders;
+      activeDocTabIdRef.current = initialActivePlaceholder.id;
+      pdfBytesRef.current = null;
+      originalRawPdfBytesRef.current = null;
+      setDocTabs(tabsWithPlaceholders);
+      hydrateTabToWorkspace(initialActivePlaceholder);
+
+      // Yield a paint frame so the instant loading tab & centered spinner render before heavy PDF parsing begins
+      await new Promise<void>((resolve) => {
+        window.requestAnimationFrame(() => {
+          window.setTimeout(resolve, 0);
+        });
+      });
+
       let restoredHezCount = 0;
       let totalLoadedAnnots = 0;
       let tier2RepairedCount = 0;
       let tier3FlattenedCount = 0;
       let cancelledCount = 0;
 
-      for (const source of sourcesToOpen) {
+      for (const { source, tabId } of pendingEntries) {
+        // Skip if the user already closed the placeholder tab while earlier files were loading
+        if (!docTabsRef.current.some((t) => t.id === tabId)) {
+          continue;
+        }
         let loaded;
         try {
-          loaded = await loadPdfOrHezProject(source.bytes, {
+          const rawBytes =
+            source.bytes ??
+            (source.readBytes ? await source.readBytes() : new Uint8Array());
+          loaded = await loadPdfOrHezProject(rawBytes, {
             onPasswordPrompt: requestPdfPassword(source.name),
             deferSanitization: true,
           });
         } catch (fileErr) {
           if (fileErr instanceof PdfPasswordCancelledError) {
             cancelledCount += 1;
+            removePendingPlaceholderTabs(new Set([tabId]));
             continue;
           }
           throw fileErr;
         }
+
+        // Verify the placeholder tab wasn't closed during parsing
+        if (!docTabsRef.current.some((t) => t.id === tabId)) {
+          continue;
+        }
+
         const now = Date.now();
-        const tabId = `doc-${now}-${Math.random().toString(36).slice(2, 8)}`;
         const uMod = loaded.userModifications;
         const initialGroups =
           loaded.importedPageGroups && loaded.importedPageGroups.length > 0
@@ -6529,6 +6712,7 @@ export default function App() {
           hasHezDistanceScale: Boolean(isHezRestored && uMod?.distanceScale),
           viewMode: uMod?.viewMode,
           viewModeUserOverridden: uMod?.viewModeUserOverridden,
+          isLoading: false,
           createdAt: now,
           updatedAt: now,
         };
@@ -6566,7 +6750,36 @@ export default function App() {
         if (loaded.sanitization?.tierUsed === 2) tier2RepairedCount += 1;
         if (loaded.sanitization?.tierUsed === 3) tier3FlattenedCount += 1;
         totalLoadedAnnots += loaded.annotations.length;
+        hydratedTabIds.add(tabId);
         newlyCreatedTabs.push(tab);
+
+        // Hydrate this placeholder tab in-place
+        const updatedList = docTabsRef.current.map((t) => (t.id === tabId ? tab : t));
+        docTabsRef.current = updatedList;
+        setDocTabs(updatedList);
+        void savePersistedSessionMeta(
+          activeDocTabIdRef.current && updatedList.some((t) => t.id === activeDocTabIdRef.current && t.pdfBytes)
+            ? activeDocTabIdRef.current
+            : tab.id,
+          updatedList.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id)
+        );
+        if (activeDocTabIdRef.current === tabId) {
+          pdfBytesRef.current = tab.pdfBytes ?? null;
+          originalRawPdfBytesRef.current = tab.originalRawPdfBytes ?? null;
+          hydrateTabToWorkspace(tab);
+          setFloatingWindowResetNonce((n) => n + 1);
+        }
+      }
+
+      // Clean up any unhydrated placeholder tabs left in this batch
+      const leftoverPlaceholders = new Set<string>();
+      for (const id of batchPlaceholderIds) {
+        if (!hydratedTabIds.has(id)) {
+          leftoverPlaceholders.add(id);
+        }
+      }
+      if (leftoverPlaceholders.size > 0) {
+        removePendingPlaceholderTabs(leftoverPlaceholders);
       }
 
       if (newlyCreatedTabs.length === 0) {
@@ -6578,35 +6791,14 @@ export default function App() {
         return;
       }
 
-      const activeIdx = snapshottedTabs.findIndex((t) => t.id === activeDocTabIdRef.current);
-      const activeIsEmpty = activeIdx !== -1 && !snapshottedTabs[activeIdx].pdfBytes;
-      if (activeIsEmpty) {
-        delete tabScrollMapRef.current[snapshottedTabs[activeIdx].id];
-      }
-      const nextTabs = activeIsEmpty
-        ? [
-            ...snapshottedTabs.slice(0, activeIdx),
-            ...newlyCreatedTabs,
-            ...snapshottedTabs.slice(activeIdx + 1),
-          ]
-        : [...snapshottedTabs, ...newlyCreatedTabs];
-      const nextActive = newlyCreatedTabs[newlyCreatedTabs.length - 1];
-      docTabsRef.current = nextTabs;
-      activeDocTabIdRef.current = nextActive.id;
-      pdfBytesRef.current = nextActive.pdfBytes ?? null;
-      originalRawPdfBytesRef.current = nextActive.originalRawPdfBytes ?? null;
-      setDocTabs(nextTabs);
-      void savePersistedSessionMeta(
-        nextActive.id,
-        nextTabs.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id)
-      );
-      hydrateTabToWorkspace(nextActive);
-      setFloatingWindowResetNonce((n) => n + 1);
+      const activeTabAfterLoad =
+        docTabsRef.current.find((t) => t.id === activeDocTabIdRef.current) ??
+        newlyCreatedTabs[newlyCreatedTabs.length - 1];
 
       // Launch non-blocking background sanitization (active tab first)
       const orderedBgSanitize = [
-        ...tabsForBgSanitize.filter((item) => item.tabId === nextActive.id),
-        ...tabsForBgSanitize.filter((item) => item.tabId !== nextActive.id),
+        ...tabsForBgSanitize.filter((item) => item.tabId === activeTabAfterLoad.id),
+        ...tabsForBgSanitize.filter((item) => item.tabId !== activeTabAfterLoad.id),
       ];
       for (const item of orderedBgSanitize) {
         startBackgroundSanitizationForTab(
@@ -6658,10 +6850,19 @@ export default function App() {
       );
       // Run active tab first so user gets immediate hands-off scan fixing
       tabsToAutoCheck = [
-        ...candidateTabs.filter((t) => t.id === nextActive.id),
-        ...candidateTabs.filter((t) => t.id !== nextActive.id),
+        ...candidateTabs.filter((t) => t.id === activeTabAfterLoad.id),
+        ...candidateTabs.filter((t) => t.id !== activeTabAfterLoad.id),
       ];
     } catch (err) {
+      const leftoverPlaceholders = new Set<string>();
+      for (const id of batchPlaceholderIds) {
+        if (!hydratedTabIds.has(id)) {
+          leftoverPlaceholders.add(id);
+        }
+      }
+      if (leftoverPlaceholders.size > 0) {
+        removePendingPlaceholderTabs(leftoverPlaceholders);
+      }
       console.error('Failed to open PDF file(s):', err);
       showToast('Failed to open selected PDF file(s).');
     } finally {
@@ -6691,15 +6892,11 @@ export default function App() {
       return;
     }
 
-    const sources: Array<{ name: string; bytes: Uint8Array; filePath?: string | null }> = [];
-    for (const file of validFiles) {
-      const buf = await file.arrayBuffer();
-      sources.push({
-        name: file.name,
-        bytes: new Uint8Array(buf),
-        filePath: null,
-      });
-    }
+    const sources = validFiles.map((file) => ({
+      name: file.name,
+      readBytes: async () => new Uint8Array(await file.arrayBuffer()),
+      filePath: null,
+    }));
     await openIncomingPdfSources(sources, { sourceKind });
   };
 
@@ -7598,6 +7795,7 @@ export default function App() {
     customPaperSizes: PrintCustomPaperSize[];
   }) => {
     if (!pdfDoc || !pdfBytes || !activeDocTabId || isRenderingExactPrint) return;
+    const printTargetTabId = activeDocTabId;
     const pageCount = pdfDoc.numPages || numPages;
     const isRegionMode = Boolean(settings.scope === 'region' && settings.printRegion);
     const regionPageScope = settings.regionPageScope ?? 'current';
@@ -7803,7 +8001,7 @@ export default function App() {
             built.firstPaperHIn,
             built.firstPageScalePct
           );
-          setPrintModalOpen(false);
+          setPrintModalOpenForTab(printTargetTabId, false);
           showToast(`Sent to ${settings.printerName}`);
         } else if (printResult?.error) {
           showToast(`Print failed: ${printResult.error}`);
@@ -8460,7 +8658,7 @@ export default function App() {
       // Record this print job into per-tab Print History (newest first, capped at 100, saved to IndexedDB & .hez)
       recordPrintHistoryEntry(firstPage.paperWIn, firstPage.paperHIn, firstPageScalePct);
 
-      setPrintModalOpen(false);
+      setPrintModalOpenForTab(printTargetTabId, false);
 
       let cleaned = false;
       const cleanup = () => {
@@ -17222,6 +17420,42 @@ export default function App() {
     }
   };
 
+  const updateDragHoverFromPointRef = useRef<(x: number, y: number) => void>(() => {});
+  updateDragHoverFromPointRef.current = updateDragHoverFromPoint;
+  const effectiveInsertionModeRef = useRef<boolean>(false);
+  effectiveInsertionModeRef.current = effectiveInsertionMode;
+
+  // Capture window-level HTML5 file drags even when a portaled modal (e.g. Print Studio) is under the pointer
+  useEffect(() => {
+    const onWindowDragOver = (e: DragEvent) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      e.preventDefault();
+      setIsDropZoneActive(true);
+      if (
+        effectiveInsertionModeRef.current &&
+        docTabsRef.current.length > 0 &&
+        Boolean(pdfBytesRef.current)
+      ) {
+        updateDragHoverFromPointRef.current(e.clientX, e.clientY);
+      } else {
+        setIsTopRibbonDropHovered(false);
+      }
+    };
+    const onWindowDragLeave = (e: DragEvent) => {
+      if (!e.relatedTarget) {
+        clearAllDragHoverState();
+      }
+    };
+    window.addEventListener('dragenter', onWindowDragOver);
+    window.addEventListener('dragover', onWindowDragOver);
+    window.addEventListener('dragleave', onWindowDragLeave);
+    return () => {
+      window.removeEventListener('dragenter', onWindowDragOver);
+      window.removeEventListener('dragover', onWindowDragOver);
+      window.removeEventListener('dragleave', onWindowDragLeave);
+    };
+  }, [clearAllDragHoverState]);
+
   handleNativeFileDragRef.current = (evt) => {
     if (evt.type === 'leave') {
       nativeDragRejectedRef.current = false;
@@ -17775,23 +18009,32 @@ export default function App() {
                         >
                           <X className="w-3 h-3" />
                         </button>
+                      ) : tab.isLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-blue-400" />
                       ) : (
                         <FileText className="w-3.5 h-3.5 shrink-0 text-slate-400 group-hover:text-slate-200" />
                       )}
                     </>
                   ) : (
                     <>
-                      {!isCompactTab && (
-                        <FileText
-                          className={`w-3.5 h-3.5 shrink-0 ${
-                            isActive
-                              ? isBlueprintTab
-                                ? 'text-sky-700'
-                                : 'text-blue-600'
-                              : 'text-slate-400 group-hover:text-slate-300'
-                          }`}
-                        />
-                      )}
+                      {!isCompactTab &&
+                        (tab.isLoading ? (
+                          <Loader2
+                            className={`w-3.5 h-3.5 shrink-0 animate-spin ${
+                              isActive ? 'text-blue-600' : 'text-blue-400'
+                            }`}
+                          />
+                        ) : (
+                          <FileText
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              isActive
+                                ? isBlueprintTab
+                                  ? 'text-sky-700'
+                                  : 'text-blue-600'
+                                : 'text-slate-400 group-hover:text-slate-300'
+                            }`}
+                          />
+                        ))}
                       {isDirty && (
                         <span
                           title="Unsaved changes"
@@ -18323,29 +18566,114 @@ export default function App() {
       {generalSettings.permanentInsertionMode &&
         isDropZoneActive &&
         docTabs.length > 0 &&
-        Boolean(pdfBytes) && (
+        Boolean(pdfBytes) &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          (() => {
+            const topRect = topRibbonDropZoneRef.current?.getBoundingClientRect();
+            const topStyle: React.CSSProperties = topRect
+              ? {
+                  position: 'fixed',
+                  top: topRect.top,
+                  left: topRect.left,
+                  width: topRect.width,
+                  height: topRect.height,
+                  zIndex: OVERLAY_TIER_Z.TOAST + 110,
+                }
+              : {
+                  position: 'fixed',
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  height: 112,
+                  zIndex: OVERLAY_TIER_Z.TOAST + 110,
+                };
+            return (
+              <div
+                data-top-ribbon-drop-zone="true"
+                style={topStyle}
+                onDragEnter={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsDropZoneActive(true);
+                  setIsTopRibbonDropHovered(true);
+                  setHoveredInsertZone(null);
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (e.dataTransfer) {
+                    e.dataTransfer.dropEffect = 'copy';
+                  }
+                  setIsDropZoneActive(true);
+                  if (!isTopRibbonDropHovered) {
+                    setIsTopRibbonDropHovered(true);
+                  }
+                  if (hoveredInsertZone !== null) {
+                    setHoveredInsertZone(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  clearAllDragHoverState();
+                  const files = e.dataTransfer.files;
+                  if (files && files.length > 0) {
+                    void handleOpenFiles(files, 'drag-drop');
+                  }
+                }}
+                className={`p-2 flex items-center justify-center transition-all select-none ${
+                  isTopRibbonDropHovered
+                    ? 'bg-blue-600/90 backdrop-blur-[2px]'
+                    : 'bg-slate-900/78 backdrop-blur-[2px]'
+                }`}
+              >
+                <div
+                  className={`pointer-events-none w-full h-full rounded-lg border-2 border-dashed flex items-center justify-center gap-2.5 px-4 transition-all ${
+                    isTopRibbonDropHovered
+                      ? 'border-white bg-blue-500/40 shadow-lg ring-2 ring-white/60 text-white'
+                      : 'border-blue-300/85 bg-slate-800/70 text-slate-100'
+                  }`}
+                >
+                  <div
+                    className={`flex items-center gap-2 px-4 py-1.5 rounded-md border shadow-sm font-semibold text-sm tracking-tight ${
+                      isTopRibbonDropHovered
+                        ? 'bg-white text-blue-700 border-white'
+                        : 'bg-slate-900/90 text-white border-blue-400/60'
+                    }`}
+                  >
+                    <FileUp className="w-4 h-4 shrink-0" />
+                    <span>
+                      {generalSettings.openPdfsInNewWindow &&
+                      generalSettings.openDraggedImportedInNewWindow
+                        ? 'Drop here to open in New Window'
+                        : 'Drop here to open in New Tab'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            );
+          })(),
+          document.body
+        )}
+
+      {/* Full-window drag-and-drop overlay strictly above Print Studio and all active modals when not in insertion mode */}
+      {isDropZoneActive &&
+        !(effectiveInsertionMode && docTabs.length > 0 && Boolean(pdfBytes)) &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            data-top-ribbon-drop-zone="true"
-            style={{ zIndex: TOOLBAR_TIER_Z.HEADER + 5 }}
-            onDragEnter={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setIsDropZoneActive(true);
-              setIsTopRibbonDropHovered(true);
-              setHoveredInsertZone(null);
-            }}
+            style={{ zIndex: OVERLAY_TIER_Z.TOAST + 100 }}
             onDragOver={(e) => {
               e.preventDefault();
               e.stopPropagation();
               if (e.dataTransfer) {
                 e.dataTransfer.dropEffect = 'copy';
               }
-              setIsDropZoneActive(true);
-              if (!isTopRibbonDropHovered) {
-                setIsTopRibbonDropHovered(true);
-              }
-              if (hoveredInsertZone !== null) {
-                setHoveredInsertZone(null);
+            }}
+            onDragLeave={(e) => {
+              if (!e.relatedTarget) {
+                clearAllDragHoverState();
               }
             }}
             onDrop={(e) => {
@@ -18357,36 +18685,23 @@ export default function App() {
                 void handleOpenFiles(files, 'drag-drop');
               }
             }}
-            className={`absolute inset-0 p-2 flex items-center justify-center transition-all select-none ${
-              isTopRibbonDropHovered
-                ? 'bg-blue-600/90 backdrop-blur-[2px]'
-                : 'bg-slate-900/78 backdrop-blur-[2px]'
-            }`}
+            className="fixed inset-0 p-4 bg-slate-900/45 backdrop-blur-[2px] flex items-center justify-center select-none"
           >
-            <div
-              className={`pointer-events-none w-full h-full rounded-lg border-2 border-dashed flex items-center justify-center gap-2.5 px-4 transition-all ${
-                isTopRibbonDropHovered
-                  ? 'border-white bg-blue-500/40 shadow-lg ring-2 ring-white/60 text-white'
-                  : 'border-blue-300/85 bg-slate-800/70 text-slate-100'
-              }`}
-            >
-              <div
-                className={`flex items-center gap-2 px-4 py-1.5 rounded-md border shadow-sm font-semibold text-sm tracking-tight ${
-                  isTopRibbonDropHovered
-                    ? 'bg-white text-blue-700 border-white'
-                    : 'bg-slate-900/90 text-white border-blue-400/60'
-                }`}
-              >
-                <FileUp className="w-4 h-4 shrink-0" />
+            <div className="pointer-events-none w-full h-full rounded-xl border-2 border-dashed border-blue-400 bg-blue-600/15 shadow-2xl flex items-center justify-center">
+              <div className="flex items-center gap-2.5 px-5 py-3 rounded-lg bg-white/95 border border-blue-200 shadow-lg text-slate-900 font-semibold text-sm tracking-tight">
+                <FileUp className="w-5 h-5 text-blue-600 shrink-0" />
                 <span>
-                  {generalSettings.openPdfsInNewWindow &&
-                  generalSettings.openDraggedImportedInNewWindow
-                    ? 'Drop here to open in New Window'
-                    : 'Drop here to open in New Tab'}
+                  {docTabs.length > 0 && Boolean(pdfBytes)
+                    ? generalSettings.openPdfsInNewWindow &&
+                      generalSettings.openDraggedImportedInNewWindow
+                      ? 'Drop PDF to open in New Window'
+                      : 'Drop PDF to open in New Tab'
+                    : 'Drop PDF to open'}
                 </span>
               </div>
             </div>
-          </div>
+          </div>,
+          document.body
         )}
       </div>
 
@@ -18448,7 +18763,16 @@ export default function App() {
             />
           )}
 
-          {docTabs.length === 0 || !pdfBytes ? (
+          {activeDocTabId && docTabs.find((t) => t.id === activeDocTabId)?.isLoading ? (
+            <div className="flex-1 flex items-center justify-center p-6">
+              <div className="flex flex-col items-center gap-3 text-center max-w-md px-7 py-6 rounded-xl bg-white/95 border border-slate-200 shadow-sm">
+                <Loader2 className="w-7 h-7 text-blue-600 animate-spin" />
+                <div className="text-sm font-medium text-slate-800 break-all">
+                  Opening {docTabs.find((t) => t.id === activeDocTabId)?.fileName || 'PDF'}...
+                </div>
+              </div>
+            </div>
+          ) : docTabs.length === 0 || !pdfBytes ? (
             <div className="flex-1 flex items-center justify-center p-6">
               {isRestoringWorkspace ? (
                 <div className="text-sm font-medium text-slate-600">
@@ -18691,116 +19015,144 @@ export default function App() {
               )}
               </div>
 
-              {effectiveInsertionMode && isDropZoneActive && (
-                <div
-                  style={{ zIndex: BASE_TIER_Z.INSERTION_BORDER + 2 }}
-                  className="absolute inset-0 flex flex-col bg-slate-900/20 backdrop-blur-[1px]"
-                >
-                  {activeDropSeam !== null && (
-                    <div
-                      aria-hidden="true"
-                      style={{ top: `${activeDropSeam.seamFraction * 100}%` }}
-                      className="pointer-events-none absolute inset-x-3 border-t border-dashed border-blue-500/70"
-                    />
-                  )}
-                  {dynamicInsertionZones.map((zone, zoneIdx) => {
-                    const isHovered = hoveredInsertZone === zone.id;
-                    const isCompactZone = zone.heightPct < 18;
-                    const padClass =
-                      zoneIdx === 0
-                        ? 'px-3 pt-2.5 pb-1'
-                        : zoneIdx === dynamicInsertionZones.length - 1
-                        ? 'px-3 pt-1 pb-2.5'
-                        : 'px-3 py-1';
+              {effectiveInsertionMode &&
+                isDropZoneActive &&
+                typeof document !== 'undefined' &&
+                createPortal(
+                  (() => {
+                    const vpRect = viewportRef.current?.getBoundingClientRect();
+                    const topRect = topRibbonDropZoneRef.current?.getBoundingClientRect();
+                    const overlayStyle: React.CSSProperties =
+                      vpRect && vpRect.width > 0 && vpRect.height > 0
+                        ? {
+                            position: 'fixed',
+                            top: vpRect.top,
+                            left: vpRect.left,
+                            width: vpRect.width,
+                            height: vpRect.height,
+                            zIndex: OVERLAY_TIER_Z.TOAST + 100,
+                          }
+                        : {
+                            position: 'fixed',
+                            top: topRect ? topRect.bottom : 112,
+                            left: 0,
+                            right: 0,
+                            bottom: 0,
+                            zIndex: OVERLAY_TIER_Z.TOAST + 100,
+                          };
                     return (
                       <div
-                        key={zone.id}
-                        data-insert-drop-zone={zone.id}
-                        style={{ height: `${zone.heightPct}%` }}
-                        onDragEnter={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          lastDragClientYRef.current = e.clientY;
-                          syncActiveDropSeam(e.clientY);
-                          setIsDropZoneActive(true);
-                          setIsTopRibbonDropHovered(false);
-                          setHoveredInsertZone(zone.id);
-                        }}
-                        onDragOver={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          if (e.dataTransfer) {
-                            e.dataTransfer.dropEffect = 'copy';
-                          }
-                          lastDragClientYRef.current = e.clientY;
-                          syncActiveDropSeam(e.clientY);
-                          setIsDropZoneActive(true);
-                          if (isTopRibbonDropHovered) {
-                            setIsTopRibbonDropHovered(false);
-                          }
-                          if (hoveredInsertZone !== zone.id) {
-                            setHoveredInsertZone(zone.id);
-                          }
-                        }}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          clearAllDragHoverState();
-                          const files = e.dataTransfer.files;
-                          if (files && files.length > 0) {
-                            void handleInsertFilesAtPlacement(
-                              files,
-                              zone.placement,
-                              zone.afterPageNumber
-                            );
-                          }
-                        }}
-                        className={`w-full min-h-0 flex ${padClass}`}
+                        style={overlayStyle}
+                        className="flex flex-col bg-slate-900/20 backdrop-blur-[1px]"
                       >
-                        <div
-                          className={`w-full h-full rounded-lg border-2 border-dashed flex flex-col items-center justify-center text-center px-6 transition-all select-none ${
-                            isHovered
-                              ? 'border-blue-600 bg-blue-600/25 shadow-lg ring-2 ring-blue-500/60'
-                              : 'border-blue-400/90 bg-white/80 hover:bg-blue-50/85'
-                          }`}
-                        >
+                        {activeDropSeam !== null && (
                           <div
-                            className={`pointer-events-none flex items-center gap-2.5 rounded-md shadow-sm border ${
-                              isCompactZone ? 'px-3 py-1' : 'px-4 py-2'
-                            } ${
-                              isHovered
-                                ? 'bg-blue-600 text-white border-blue-700'
-                                : 'bg-white/95 text-slate-900 border-slate-200'
-                            }`}
-                          >
-                            {zone.placement === 'start' ? (
-                              <ArrowUpToLine className="w-4 h-4 shrink-0" />
-                            ) : zone.placement === 'after-page' ? (
-                              <FileUp className="w-4 h-4 shrink-0" />
-                            ) : (
-                              <ArrowDownToLine className="w-4 h-4 shrink-0" />
-                            )}
-                            <span
-                              className={`font-semibold tracking-tight tabular-nums ${
-                                isCompactZone ? 'text-xs' : 'text-sm'
-                              }`}
+                            aria-hidden="true"
+                            style={{ top: `${activeDropSeam.seamFraction * 100}%` }}
+                            className="pointer-events-none absolute inset-x-3 border-t border-dashed border-blue-500/70"
+                          />
+                        )}
+                        {dynamicInsertionZones.map((zone, zoneIdx) => {
+                          const isHovered = hoveredInsertZone === zone.id;
+                          const isCompactZone = zone.heightPct < 18;
+                          const padClass =
+                            zoneIdx === 0
+                              ? 'px-3 pt-2.5 pb-1'
+                              : zoneIdx === dynamicInsertionZones.length - 1
+                              ? 'px-3 pt-1 pb-2.5'
+                              : 'px-3 py-1';
+                          return (
+                            <div
+                              key={zone.id}
+                              data-insert-drop-zone={zone.id}
+                              style={{ height: `${zone.heightPct}%` }}
+                              onDragEnter={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                lastDragClientYRef.current = e.clientY;
+                                syncActiveDropSeam(e.clientY);
+                                setIsDropZoneActive(true);
+                                setIsTopRibbonDropHovered(false);
+                                setHoveredInsertZone(zone.id);
+                              }}
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (e.dataTransfer) {
+                                  e.dataTransfer.dropEffect = 'copy';
+                                }
+                                lastDragClientYRef.current = e.clientY;
+                                syncActiveDropSeam(e.clientY);
+                                setIsDropZoneActive(true);
+                                if (isTopRibbonDropHovered) {
+                                  setIsTopRibbonDropHovered(false);
+                                }
+                                if (hoveredInsertZone !== zone.id) {
+                                  setHoveredInsertZone(zone.id);
+                                }
+                              }}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                clearAllDragHoverState();
+                                const files = e.dataTransfer.files;
+                                if (files && files.length > 0) {
+                                  void handleInsertFilesAtPlacement(
+                                    files,
+                                    zone.placement,
+                                    zone.afterPageNumber
+                                  );
+                                }
+                              }}
+                              className={`w-full min-h-0 flex ${padClass}`}
                             >
-                              {zone.title}
-                            </span>
-                            <span
-                              className={`text-xs tabular-nums ${
-                                isHovered ? 'text-blue-100' : 'text-slate-500'
-                              }`}
-                            >
-                              · {zone.subtitle}
-                            </span>
-                          </div>
-                        </div>
+                              <div
+                                className={`w-full h-full rounded-lg border-2 border-dashed flex flex-col items-center justify-center text-center px-6 transition-all select-none ${
+                                  isHovered
+                                    ? 'border-blue-600 bg-blue-600/25 shadow-lg ring-2 ring-blue-500/60'
+                                    : 'border-blue-400/90 bg-white/80 hover:bg-blue-50/85'
+                                }`}
+                              >
+                                <div
+                                  className={`pointer-events-none flex items-center gap-2.5 rounded-md shadow-sm border ${
+                                    isCompactZone ? 'px-3 py-1' : 'px-4 py-2'
+                                  } ${
+                                    isHovered
+                                      ? 'bg-blue-600 text-white border-blue-700'
+                                      : 'bg-white/95 text-slate-900 border-slate-200'
+                                  }`}
+                                >
+                                  {zone.placement === 'start' ? (
+                                    <ArrowUpToLine className="w-4 h-4 shrink-0" />
+                                  ) : zone.placement === 'after-page' ? (
+                                    <FileUp className="w-4 h-4 shrink-0" />
+                                  ) : (
+                                    <ArrowDownToLine className="w-4 h-4 shrink-0" />
+                                  )}
+                                  <span
+                                    className={`font-semibold tracking-tight tabular-nums ${
+                                      isCompactZone ? 'text-xs' : 'text-sm'
+                                    }`}
+                                  >
+                                    {zone.title}
+                                  </span>
+                                  <span
+                                    className={`text-xs tabular-nums ${
+                                      isHovered ? 'text-blue-100' : 'text-slate-500'
+                                    }`}
+                                  >
+                                    · {zone.subtitle}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     );
-                  })}
-                </div>
-              )}
+                  })(),
+                  document.body
+                )}
             </div>
           )}
 

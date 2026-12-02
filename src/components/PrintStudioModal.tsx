@@ -2333,9 +2333,9 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
           <div
             onPointerDownCapture={bringToFront}
             style={{ zIndex: zIndex + 20 }}
-            className="fixed inset-0 bg-slate-950/85 backdrop-blur-xs flex flex-col px-3 pb-3 pt-10"
+            className="fixed inset-x-0 bottom-0 top-[36px] bg-slate-950/85 backdrop-blur-xs flex flex-col p-3"
           >
-            <div className="flex-1 min-h-0 max-h-[calc(100vh-52px)] bg-slate-900 rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex-1 min-h-0 max-h-full bg-slate-900 rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden">
               {/* Header Toolbar */}
               <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-700 bg-slate-900 text-slate-100">
                 <div className="flex flex-wrap items-center gap-2 min-w-0 text-xs">
@@ -3996,6 +3996,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     let firstLong = 0;
     let firstFullShort = 0;
     let firstFullLong = 0;
+    let firstFullW = 0;
+    let firstFullH = 0;
+    let hasMixedSizesForMatchPdf = false;
     const clippingPages: number[] = [];
     let minScalePct = Infinity;
     let maxScalePct = -1;
@@ -4046,11 +4049,22 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       if (i === 0) {
         firstFullShort = fullShort;
         firstFullLong = fullLong;
-      } else if (
-        Math.abs(fullShort - firstFullShort) > 0.15 ||
-        Math.abs(fullLong - firstFullLong) > 0.15
-      ) {
-        hasMixedFullPageSizes = true;
+        firstFullW = e.fullWIn;
+        firstFullH = e.fullHIn;
+      } else {
+        const differsOrientationAgnostic =
+          Math.abs(fullShort - firstFullShort) > 0.15 ||
+          Math.abs(fullLong - firstFullLong) > 0.15;
+        if (differsOrientationAgnostic) {
+          hasMixedFullPageSizes = true;
+        }
+        const differsForMatchPdf = isAutoRotatePaperMatch
+          ? differsOrientationAgnostic
+          : Math.abs(e.fullWIn - firstFullW) > 0.15 ||
+            Math.abs(e.fullHIn - firstFullH) > 0.15;
+        if (differsForMatchPdf) {
+          hasMixedSizesForMatchPdf = true;
+        }
       }
       const fullArea = e.fullWIn * e.fullHIn;
       if (fullArea < fullMinArea) {
@@ -4109,6 +4123,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       uniformReducePct,
       uniformExpandPct,
       hasMixedPageSizes,
+      hasMixedSizesForMatchPdf,
       minDim,
       maxDim,
       clippingPages,
@@ -5095,13 +5110,13 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
           <div
             onPointerDownCapture={bringToFront}
             style={{ zIndex }}
-            className="fixed inset-0 bg-slate-900/45 backdrop-blur-[1px] flex items-center justify-center px-3 pb-3 pt-10"
+            className="fixed inset-x-0 bottom-0 top-[36px] bg-slate-900/45 backdrop-blur-[1px] flex items-center justify-center p-3"
           >
             <div
               role="dialog"
               aria-modal="true"
               aria-labelledby="hez-print-studio-title"
-              className="w-[min(860px,calc(100vw-24px))] max-h-[calc(100vh-52px)] bg-white rounded-xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+              className="w-[min(860px,calc(100vw-24px))] max-h-full bg-white rounded-xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
             >
               {/* Modal Top Bar */}
               <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-200 bg-slate-50">
@@ -5970,8 +5985,10 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                       </div>
                     )}
 
-                    {/* Match PDF sheet-sizing radio group (visible ONLY when Match PDF is selected) */}
-                    {settings.paperSizeId === 'match-pdf' && settings.scope !== 'region' && (
+                    {/* Match PDF sheet-sizing radio group (visible ONLY when Match PDF is selected AND range has mixed page sizes) */}
+                    {settings.paperSizeId === 'match-pdf' &&
+                      settings.scope !== 'region' &&
+                      rangeEvaluation.hasMixedSizesForMatchPdf && (
                       <div className="pt-1 space-y-1.5">
                         <label className="flex items-start gap-2 px-2 py-1.5 rounded-md hover:bg-slate-50 cursor-pointer text-xs text-slate-800">
                           <input
@@ -5988,7 +6005,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                               Change printer page size for each page of the PDF
                             </span>
                             <span className="block text-[11px] text-slate-500 mt-0.5">
-                              Some pages will be bigger than others.
+                              The printer will need to use multiple page sizes.
                             </span>
                           </span>
                         </label>
@@ -7007,7 +7024,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                         </div>
                       )}
 
-                      {/* 4. Clipping warning across ALL resolvedPages */}
+                      {/* 4. Cut-off / clipping warning across ALL resolvedPages */}
                       {!settings.tileLargePages && rangeEvaluation.clippingPages.length > 0 && (
                         <div
                           title={`Pages exceeding target paper: ${rangeEvaluation.clippingPages
@@ -7016,13 +7033,15 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                             .join(', ')}${
                             rangeEvaluation.clippingPages.length > 12 ? '…' : ''
                           } — use Reduce to fit or Tile large pages`}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-amber-200 bg-amber-50 text-amber-800 font-medium tabular-nums whitespace-nowrap"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-red-200 bg-red-50 text-red-700 font-medium tabular-nums whitespace-nowrap"
                         >
-                          <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                          <AlertTriangle className="w-3 h-3 text-red-600 shrink-0" />
                           <span>
-                            {rangeEvaluation.clippingPages.length}{' '}
-                            {rangeEvaluation.clippingPages.length === 1 ? 'page' : 'pages'} will
-                            clip
+                            {resolvedPages.length === 1
+                              ? 'Page will be cut off'
+                              : rangeEvaluation.clippingPages.length === 1
+                              ? '1 page will be cut off'
+                              : `${rangeEvaluation.clippingPages.length} pages will be cut off`}
                           </span>
                         </div>
                       )}
@@ -7148,9 +7167,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
           <div
             onPointerDownCapture={bringToFront}
             style={{ zIndex: zIndex + 10 }}
-            className="fixed inset-0 bg-slate-950/85 backdrop-blur-xs flex flex-col px-3 pb-3 pt-10"
+            className="fixed inset-x-0 bottom-0 top-[36px] bg-slate-950/85 backdrop-blur-xs flex flex-col p-3"
           >
-            <div className="flex-1 min-h-0 max-h-[calc(100vh-52px)] bg-slate-900 rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex-1 min-h-0 max-h-full bg-slate-900 rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden">
               <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-700 bg-slate-900 text-slate-100">
                 <div className="flex items-center gap-2 min-w-0 text-xs">
                   <span className="font-semibold text-white whitespace-nowrap">
