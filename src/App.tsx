@@ -1180,6 +1180,8 @@ export default function App() {
     setLastAutoAddSkippedPage(null);
   }, []);
   const [isBusy, setIsBusy] = useState<boolean>(false);
+  const isBusyRef = useRef<boolean>(false);
+  isBusyRef.current = isBusy;
 
   // Ribbon & tool state (per-tool independent settings memory + double-click sticky lock + persistence)
   const [activeTab, setActiveTab] = useState<RibbonTab>('home');
@@ -1931,6 +1933,8 @@ export default function App() {
     Record<string, DeskewBatchSummary>
   >({});
   const [deskewJobsByTab, setDeskewJobsByTab] = useState<Record<string, DeskewJobState>>({});
+  const deskewJobsByTabRef = useRef<Record<string, DeskewJobState>>(deskewJobsByTab);
+  deskewJobsByTabRef.current = deskewJobsByTab;
   const [isRevertingStraighten, setIsRevertingStraighten] = useState<boolean>(false);
   const deskewJobAbortRefs = useRef<Record<string, AbortController>>({});
   const deskewKeepAllWhenDoneByTabRef = useRef<Record<string, boolean>>({});
@@ -1961,6 +1965,8 @@ export default function App() {
   >({});
   const [pageTriageByPage, setPageTriageByPage] = useState<Record<number, PageTriageInfo>>({});
   const [ocrJobsByTab, setOcrJobsByTab] = useState<Record<string, OcrJobState>>({});
+  const ocrJobsByTabRef = useRef<Record<string, OcrJobState>>(ocrJobsByTab);
+  ocrJobsByTabRef.current = ocrJobsByTab;
   const [postOcrHeadsUpByTab, setPostOcrHeadsUpByTab] = useState<Record<string, boolean>>({});
   const [ocrDiagnosticsByTab, setOcrDiagnosticsByTab] = useState<
     Record<string, Record<number, OcrRunDiagnostics>>
@@ -3273,17 +3279,63 @@ export default function App() {
     };
   }, []);
 
-  // Silent background auto-update check in Tauri (5s startup delay, zero popups/toasts)
+  // Idle-gated silent background auto-update check in Tauri (60s initial delay + 60s retry while busy, runs once per session)
   useEffect(() => {
     if (!isTauriRuntime()) return;
     void refreshCurrentAppVersion();
-    const timerId = window.setTimeout(() => {
-      if (generalSettingsRef.current.autoInstallUpdatesSilently !== false) {
-        void checkAndStageUpdateSilently({ manual: false });
+
+    const IDLE_UPDATE_CHECK_INTERVAL_MS = 60_000;
+    let timerId: number | null = null;
+    let cancelled = false;
+    let hasTriggeredUpdateCheck = false;
+
+    const isHezPdfIdleForUpdateCheck = (): boolean => {
+      if (isBusyRef.current) return false;
+      if (docTabsRef.current.some((t) => Boolean(t.isLoading))) return false;
+      if (
+        Object.values(bgSanitizeProgressByTabRef.current).some(
+          (entry) => entry?.status === 'running'
+        )
+      ) {
+        return false;
       }
-    }, 5000);
+      if (Object.keys(ocrJobsByTabRef.current).length > 0) return false;
+      if (Object.keys(deskewJobsByTabRef.current).length > 0) return false;
+      const activeTabId = activeDocTabIdRef.current;
+      if (activeTabId) {
+        const cacheProgress = pageRenderCache.getProgress(activeTabId);
+        if (cacheProgress.isRunning || cacheProgress.stage !== 'idle') {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const scheduleIdleUpdateCheck = (delayMs: number) => {
+      if (cancelled || hasTriggeredUpdateCheck) return;
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        if (cancelled || hasTriggeredUpdateCheck) return;
+        if (generalSettingsRef.current.autoInstallUpdatesSilently === false) {
+          return;
+        }
+        if (!isHezPdfIdleForUpdateCheck()) {
+          scheduleIdleUpdateCheck(IDLE_UPDATE_CHECK_INTERVAL_MS);
+          return;
+        }
+        hasTriggeredUpdateCheck = true;
+        void checkAndStageUpdateSilently({ manual: false });
+      }, delayMs);
+    };
+
+    scheduleIdleUpdateCheck(IDLE_UPDATE_CHECK_INTERVAL_MS);
+
     return () => {
-      window.clearTimeout(timerId);
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
     };
   }, []);
 
