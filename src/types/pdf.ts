@@ -926,6 +926,7 @@ export interface GeneralAppSettings {
   openDraggedImportedInNewWindow: boolean;
   permanentInsertionMode: boolean;
   restoreTabsOnStartup: boolean;
+  autoInstallUpdatesSilently: boolean;
 }
 
 export interface BackgroundSanitizeProgress {
@@ -1086,6 +1087,8 @@ export interface ViewHistoryEntry {
 
 export type ColumnSelectMode = 'none' | 'single' | 'multi';
 
+export type TextSelectCopyFormat = 'plain' | 'rich';
+
 export interface ColumnSelectRectPt {
   left: number;
   top: number;
@@ -1102,6 +1105,11 @@ export interface ColumnExtractedRow {
   rawText: string;
   source: 'native' | 'ocr' | 'mixed';
   minConfidence: number; // 0..1 (1 for native text)
+  fontFamily?: string;
+  fontSizePt?: number;
+  isBold?: boolean;
+  isItalic?: boolean;
+  color?: string;
 }
 
 export interface ColumnSelectionBox {

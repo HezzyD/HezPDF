@@ -360,6 +360,13 @@ export interface RecognizeCanvasCropResult {
   avgConfidence: number;
 }
 
+export interface RecognizePdfRegionRequest {
+  page: PDFPageProxy;
+  pageNumber: number;
+  rectPt: { left: number; top: number; right: number; bottom: number };
+  signal?: AbortSignal;
+}
+
 export interface OcrGeometryEngine {
   readonly runtimeId: 'browser-onnx' | 'tauri-native';
   triagePage(page: PDFPageProxy, context?: PageTriageContext): Promise<PageTriageInfo>;
@@ -369,6 +376,7 @@ export interface OcrGeometryEngine {
   detectPageOrientation?(page: PDFPageProxy, signal?: AbortSignal): Promise<PageOrientationEstimate>;
   recognizePage(req: OcrRecognizePageRequest): Promise<OcrResultBlock[]>;
   recognizeCanvasCrop(req: RecognizeCanvasCropRequest): Promise<RecognizeCanvasCropResult>;
+  recognizePdfRegion(req: RecognizePdfRegionRequest): Promise<OcrResultBlock[]>;
   redecodePageWithTuning?(
     docKey: string,
     pageNumber: number,
@@ -972,6 +980,233 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
       if (paddedCanvas) {
         paddedCanvas.width = 0;
         paddedCanvas.height = 0;
+      }
+    }
+  }
+
+  /**
+   * High-accuracy cropped-region OCR for Column Select:
+   * Renders ONLY the selected PDF rectangle (+ small margin) at ~300–350 DPI with a safe
+   * pixel cap, applies mild grayscale contrast & sharpening for faint scanned digits, runs
+   * the ONNX worker in `'accurate'` mode, and converts word boxes back to page-normalized
+   * `OcrResultBlock[]` coordinates.
+   */
+  public async recognizePdfRegion(req: RecognizePdfRegionRequest): Promise<OcrResultBlock[]> {
+    if (req.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const baseVp = req.page.getViewport({ scale: 1 });
+    const pageW = Math.max(1, baseVp.width);
+    const pageH = Math.max(1, baseVp.height);
+
+    const rLeft = Math.max(0, Math.min(req.rectPt.left, req.rectPt.right));
+    const rTop = Math.max(0, Math.min(req.rectPt.top, req.rectPt.bottom));
+    const rRight = Math.min(pageW, Math.max(req.rectPt.left, req.rectPt.right));
+    const rBottom = Math.min(pageH, Math.max(req.rectPt.top, req.rectPt.bottom));
+    if (rRight - rLeft < 2 || rBottom - rTop < 2) return [];
+
+    // Expand slightly around the selection border so edge glyphs aren't clipped
+    const padPt = 6;
+    const cropLeftPt = Math.max(0, rLeft - padPt);
+    const cropTopPt = Math.max(0, rTop - padPt);
+    const cropRightPt = Math.min(pageW, rRight + padPt);
+    const cropBottomPt = Math.min(pageH, rBottom + padPt);
+    const cropWPt = Math.max(4, cropRightPt - cropLeftPt);
+    const cropHPt = Math.max(4, cropBottomPt - cropTopPt);
+
+    // High-resolution crop scale (~300-350 DPI) with safe dimension & pixel caps
+    const desiredScale = Math.min(4.5, Math.max(3.5, 300 / 72));
+    const maxDimPx = 2400;
+    const maxPixels = 3_200_000;
+    const scaleByDim = maxDimPx / Math.max(cropWPt, cropHPt, 1);
+    const scaleByArea = Math.sqrt(maxPixels / Math.max(1, cropWPt * cropHPt));
+    const cropScale = Math.max(1.5, Math.min(desiredScale, scaleByDim, scaleByArea));
+
+    const borderPx = 24;
+    const renderW = Math.max(16, Math.round(cropWPt * cropScale));
+    const renderH = Math.max(16, Math.round(cropHPt * cropScale));
+    const canvasW = renderW + borderPx * 2;
+    const canvasH = renderH + borderPx * 2;
+
+    let canvas: HTMLCanvasElement | null = document.createElement('canvas');
+    canvas.width = canvasW;
+    canvas.height = canvasH;
+    const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    if (!ctx) {
+      canvas.width = 0;
+      canvas.height = 0;
+      throw new Error('Could not create offscreen 2D canvas for cropped column OCR.');
+    }
+
+    const jobId = `region-ocr-${++this.reqCounter}-${Date.now()}`;
+    let renderTask: ReturnType<PDFPageProxy['render']> | null = null;
+    const abortHandler = () => {
+      try {
+        renderTask?.cancel();
+      } catch {
+        // ignore
+      }
+      this.cancelJob(jobId);
+    };
+    req.signal?.addEventListener('abort', abortHandler, { once: true });
+
+    try {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvasW, canvasH);
+
+      // Clip to the inner crop window so the 24px white border stays spotless for DBNet
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(borderPx, borderPx, renderW, renderH);
+      ctx.clip();
+
+      const offsetX = borderPx - cropLeftPt * cropScale;
+      const offsetY = borderPx - cropTopPt * cropScale;
+      const vp = req.page.getViewport({
+        scale: cropScale,
+        offsetX,
+        offsetY,
+      });
+
+      renderTask = req.page.render({
+        canvas,
+        canvasContext: ctx,
+        viewport: vp,
+      });
+      await renderTask.promise;
+      ctx.restore();
+
+      if (req.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
+      const imgData = ctx.getImageData(0, 0, canvasW, canvasH);
+      const src = imgData.data;
+      const totalPx = canvasW * canvasH;
+
+      // Mild grayscale + gentle contrast stretch & 3x3 unsharp sharpening for faint scanned digits
+      const gray = new Uint8Array(totalPx);
+      let minLum = 255;
+      let maxLum = 0;
+      for (let p = 0, o = 0; p < totalPx; p++, o += 4) {
+        const lum = Math.round(src[o] * 0.299 + src[o + 1] * 0.587 + src[o + 2] * 0.114);
+        gray[p] = lum;
+        if (lum < minLum) minLum = lum;
+        if (lum > maxLum) maxLum = lum;
+      }
+
+      // Compute mild contrast curve only when the crop actually contains ink
+      const range = Math.max(1, maxLum - minLum);
+      const lowCut = range > 20 ? minLum + range * 0.04 : 0;
+      const highCut = range > 20 ? Math.min(255, maxLum - range * 0.03) : 255;
+      const invSpan = 255 / Math.max(16, highCut - lowCut);
+
+      const stretched = new Uint8Array(totalPx);
+      for (let p = 0; p < totalPx; p++) {
+        let v = (gray[p] - lowCut) * invSpan;
+        // Mild contrast boost around 195 so light-gray digits darken cleanly while paper stays white
+        v = 195 + (v - 195) * 1.18;
+        stretched[p] = v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v);
+      }
+
+      const outRgba = new Uint8ClampedArray(src.length);
+      for (let y = 0; y < canvasH; y++) {
+        const rowOff = y * canvasW;
+        const isEdgeY = y === 0 || y === canvasH - 1;
+        for (let x = 0; x < canvasW; x++) {
+          const idx = rowOff + x;
+          let v = stretched[idx];
+          if (!isEdgeY && x > 0 && x < canvasW - 1) {
+            // Mild 3x3 unsharp mask (amount 0.35) to clarify decimal periods and thin strokes
+            const blur =
+              (stretched[idx - canvasW - 1] +
+                stretched[idx - canvasW] +
+                stretched[idx - canvasW + 1] +
+                stretched[idx - 1] +
+                v +
+                stretched[idx + 1] +
+                stretched[idx + canvasW - 1] +
+                stretched[idx + canvasW] +
+                stretched[idx + canvasW + 1]) /
+              9;
+            v = Math.max(0, Math.min(255, Math.round(v + (v - blur) * 0.35)));
+          }
+          const o = idx * 4;
+          outRgba[o] = v;
+          outRgba[o + 1] = v;
+          outRgba[o + 2] = v;
+          outRgba[o + 3] = 255;
+        }
+      }
+
+      // Release offscreen canvas before awaiting ONNX worker
+      canvas.width = 0;
+      canvas.height = 0;
+      canvas = null;
+
+      const res = await this.postToWorker(
+        {
+          type: 'recognizePage',
+          jobId,
+          pageNumber: req.pageNumber,
+          width: canvasW,
+          height: canvasH,
+          pageWidthPt: canvasW,
+          pageHeightPt: canvasH,
+          speedMode: 'accurate',
+          spaceGapMultiplier: 0.72,
+          rgbaBuffer: outRgba.buffer,
+        },
+        [outRgba.buffer]
+      );
+
+      if (res.cancelled || req.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
+      const mapped: OcrResultBlock[] = [];
+      const rawBlocks = res.blocks || [];
+      for (let i = 0; i < rawBlocks.length; i++) {
+        const b = rawBlocks[i];
+        const text = typeof b.text === 'string' ? b.text.trim() : '';
+        if (!text) continue;
+
+        const pxLeft = b.x * canvasW;
+        const pxTop = b.y * canvasH;
+        const pxRight = (b.x + b.width) * canvasW;
+        const pxBottom = (b.y + b.height) * canvasH;
+
+        const ptLeft = Math.max(0, Math.min(pageW, cropLeftPt + (pxLeft - borderPx) / cropScale));
+        const ptTop = Math.max(0, Math.min(pageH, cropTopPt + (pxTop - borderPx) / cropScale));
+        const ptRight = Math.max(
+          ptLeft + 0.5,
+          Math.min(pageW, cropLeftPt + (pxRight - borderPx) / cropScale)
+        );
+        const ptBottom = Math.max(
+          ptTop + 0.5,
+          Math.min(pageH, cropTopPt + (pxBottom - borderPx) / cropScale)
+        );
+
+        mapped.push({
+          id: `col-ocr-${req.pageNumber}-${Date.now()}-${i}`,
+          pageNumber: req.pageNumber,
+          text,
+          x: ptLeft / pageW,
+          y: ptTop / pageH,
+          width: Math.max(0.001, (ptRight - ptLeft) / pageW),
+          height: Math.max(0.001, (ptBottom - ptTop) / pageH),
+          confidence: Number.isFinite(b.confidence) ? Math.max(0, Math.min(1, b.confidence)) : 0,
+          angleDeg: b.angleDeg,
+        });
+      }
+
+      return mapped;
+    } finally {
+      req.signal?.removeEventListener('abort', abortHandler);
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
       }
     }
   }

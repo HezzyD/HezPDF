@@ -26,6 +26,11 @@ export interface UniversalTextItem {
   transform: number[];
   /** Raw PDF.js item.width value (for exact text-layer scaleX & snapEngine fidelity) */
   rawWidth: number;
+  fontFamily?: string;
+  isBold?: boolean;
+  isItalic?: boolean;
+  /** Hex string like #DC2626; undefined when default black or not yet hydrated */
+  color?: string;
 }
 
 export interface UniversalTextStyle {
@@ -43,6 +48,7 @@ export interface PageUniversalData {
   hasNativeText: boolean;
   textItems: UniversalTextItem[];
   textStyles?: Record<string, UniversalTextStyle>;
+  colorsHydrated?: boolean;
 }
 
 export interface PageDataHubProgress {
@@ -119,6 +125,237 @@ export function storePageUniversalData(
   map.set(data.pageNumber, data);
 }
 
+interface ParsedPdfFontMeta {
+  fontFamily?: string;
+  isBold: boolean;
+  isItalic: boolean;
+}
+
+function normalizeGenericFontFamily(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/^['"]+|['"]+$/g, '');
+  if (!cleaned) return undefined;
+  const lower = cleaned.toLowerCase();
+  if (lower === 'monospace' || lower.includes('monospace')) return 'monospace';
+  if (lower === 'sans-serif' || lower.includes('sans-serif') || lower === 'sans') {
+    return 'sans-serif';
+  }
+  if (lower === 'serif' || lower.includes('serif')) return 'serif';
+  return undefined;
+}
+
+interface LoadedFontObjMeta {
+  name?: string;
+  loadedName?: string;
+  fallbackName?: string;
+  isBold: boolean;
+  isItalic: boolean;
+}
+
+function getLoadedFontObjMeta(
+  pageProxy: PDFPageProxy,
+  fontName: string
+): LoadedFontObjMeta | undefined {
+  if (!fontName) return undefined;
+  try {
+    const commonObjs = (pageProxy as unknown as {
+      commonObjs?: {
+        has?: (name: string) => boolean;
+        get?: (name: string) => unknown;
+      };
+    }).commonObjs;
+    if (commonObjs && typeof commonObjs.has === 'function' && commonObjs.has(fontName)) {
+      const obj = commonObjs.get?.(fontName) as
+        | {
+            name?: unknown;
+            loadedName?: unknown;
+            fallbackName?: unknown;
+            bold?: unknown;
+            black?: unknown;
+            italic?: unknown;
+            weight?: unknown;
+            fontWeight?: unknown;
+            fontStyle?: unknown;
+            fontDescriptor?: {
+              fontWeight?: unknown;
+              weight?: unknown;
+              italicAngle?: unknown;
+              fontStyle?: unknown;
+            };
+          }
+        | null
+        | undefined;
+      if (obj && typeof obj === 'object') {
+        const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : undefined;
+        const loadedName =
+          typeof obj.loadedName === 'string' && obj.loadedName.trim()
+            ? obj.loadedName.trim()
+            : undefined;
+        const fallbackName =
+          typeof obj.fallbackName === 'string' && obj.fallbackName.trim()
+            ? obj.fallbackName.trim()
+            : undefined;
+
+        const rawWeight =
+          obj.fontDescriptor?.fontWeight ??
+          obj.fontDescriptor?.weight ??
+          obj.fontWeight ??
+          obj.weight;
+        let weightBold = false;
+        if (typeof rawWeight === 'number' && Number.isFinite(rawWeight)) {
+          weightBold = rawWeight >= 600;
+        } else if (typeof rawWeight === 'string') {
+          const parsedW = Number.parseFloat(rawWeight);
+          weightBold =
+            (Number.isFinite(parsedW) && parsedW >= 600) || /bold|black|heavy|semi|demi/i.test(rawWeight);
+        }
+
+        const rawItalicAngle = obj.fontDescriptor?.italicAngle;
+        const angleItalic =
+          typeof rawItalicAngle === 'number' && Number.isFinite(rawItalicAngle) && Math.abs(rawItalicAngle) >= 1;
+        const styleItalic =
+          typeof obj.fontDescriptor?.fontStyle === 'string'
+            ? /italic|oblique/i.test(obj.fontDescriptor.fontStyle)
+            : typeof obj.fontStyle === 'string'
+            ? /italic|oblique/i.test(obj.fontStyle)
+            : false;
+
+        return {
+          name,
+          loadedName,
+          fallbackName,
+          isBold: Boolean(obj.bold || obj.black || weightBold),
+          isItalic: Boolean(obj.italic || angleItalic || styleItalic),
+        };
+      }
+    }
+  } catch {
+    // Safe fallback if font object is not loaded
+  }
+  return undefined;
+}
+
+function parsePdfFontMetadata(
+  fontName: string,
+  styleFontFamily?: string,
+  loadedMeta?: LoadedFontObjMeta
+): ParsedPdfFontMeta {
+  const combined = `${loadedMeta?.name || ''} ${loadedMeta?.loadedName || ''} ${
+    loadedMeta?.fallbackName || ''
+  } ${fontName || ''} ${styleFontFamily || ''}`;
+  const isBold =
+    Boolean(loadedMeta?.isBold) ||
+    /(?:bold|black|heavy|semibold|semi-bold|demibold|demi|extrabold|ultrabold|[-_,]bd\b|[-_,]b\b|[-_,]bi\b|[-_,]w?700\b)/i.test(
+      combined
+    );
+  const isItalic =
+    Boolean(loadedMeta?.isItalic) ||
+    /(?:italic|oblique|[-_,]it\b|[-_,]i\b|[-_,]bi\b)/i.test(combined);
+
+  // Extract a clean named font family when available (skip PDF.js synthetic IDs like g_d0_f1)
+  const candidates = [
+    loadedMeta?.name,
+    loadedMeta?.fallbackName,
+    loadedMeta?.loadedName,
+    fontName,
+    styleFontFamily,
+  ];
+  let resolvedFamily: string | undefined;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const raw = candidates[i];
+    if (!raw || typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    // Ignore PDF.js internal synthetic font object identifiers
+    if (/^(?:g_d\d+_f\d+|g_font_|f\d+|font_\d+)$/i.test(trimmed)) continue;
+
+    // Strip 6-letter PDF subset prefix (e.g. "ABCDEE+Arial-BoldMT")
+    const withoutSubset = trimmed.replace(/^[A-Z]{6}\+/, '');
+    const lower = withoutSubset.toLowerCase();
+
+    if (/courier|consolas|monaco|menlo|lucida\s*console|dejavu\s*sans\s*mono|mono/.test(lower)) {
+      if (lower.includes('consolas')) {
+        resolvedFamily = 'Consolas, monospace';
+      } else if (lower.includes('courier')) {
+        resolvedFamily = '"Courier New", Courier, monospace';
+      } else {
+        resolvedFamily = 'monospace';
+      }
+      break;
+    }
+    if (/times\s*new\s*roman|timesnewroman|\btimes\b/.test(lower)) {
+      resolvedFamily = '"Times New Roman", Times, serif';
+      break;
+    }
+    if (/cambria/.test(lower)) {
+      resolvedFamily = 'Cambria, Georgia, serif';
+      break;
+    }
+    if (/georgia/.test(lower)) {
+      resolvedFamily = 'Georgia, serif';
+      break;
+    }
+    if (/garamond/.test(lower)) {
+      resolvedFamily = 'Garamond, serif';
+      break;
+    }
+    if (/calibri/.test(lower)) {
+      resolvedFamily = 'Calibri, Arial, sans-serif';
+      break;
+    }
+    if (/arial/.test(lower)) {
+      resolvedFamily = 'Arial, Helvetica, sans-serif';
+      break;
+    }
+    if (/helvetica/.test(lower)) {
+      resolvedFamily = 'Helvetica, Arial, sans-serif';
+      break;
+    }
+    if (/verdana/.test(lower)) {
+      resolvedFamily = 'Verdana, sans-serif';
+      break;
+    }
+    if (/tahoma/.test(lower)) {
+      resolvedFamily = 'Tahoma, sans-serif';
+      break;
+    }
+    if (/segoe\s*ui|segoeui/.test(lower)) {
+      resolvedFamily = '"Segoe UI", Arial, sans-serif';
+      break;
+    }
+    if (/trebuchet/.test(lower)) {
+      resolvedFamily = '"Trebuchet MS", sans-serif';
+      break;
+    }
+    if (/roboto/.test(lower)) {
+      resolvedFamily = 'Roboto, Arial, sans-serif';
+      break;
+    }
+    if (/inter\b/.test(lower)) {
+      resolvedFamily = 'Inter, Arial, sans-serif';
+      break;
+    }
+
+    const generic = normalizeGenericFontFamily(withoutSubset);
+    if (generic) {
+      resolvedFamily = generic;
+      break;
+    }
+  }
+
+  if (!resolvedFamily) {
+    resolvedFamily = normalizeGenericFontFamily(styleFontFamily);
+  }
+
+  return {
+    fontFamily: resolvedFamily,
+    isBold,
+    isItalic,
+  };
+}
+
 /**
  * Extracts viewport + text content from a PDFPageProxy into plain UniversalTextItem[]
  * and optionally stores it in the hub when (tabId, revision) are provided.
@@ -140,6 +377,35 @@ export async function buildPageUniversalData(
   } catch {
     textContent = null;
   }
+
+  let textStyles: Record<string, UniversalTextStyle> | undefined;
+  if (textContent?.styles && typeof textContent.styles === 'object') {
+    const compact: Record<string, UniversalTextStyle> = {};
+    let hasAny = false;
+    for (const [fontKey, styleVal] of Object.entries(textContent.styles)) {
+      if (!styleVal || typeof styleVal !== 'object') continue;
+      compact[fontKey] = {
+        fontFamily: typeof styleVal.fontFamily === 'string' ? styleVal.fontFamily : undefined,
+        ascent: typeof styleVal.ascent === 'number' ? styleVal.ascent : undefined,
+        descent: typeof styleVal.descent === 'number' ? styleVal.descent : undefined,
+      };
+      hasAny = true;
+    }
+    if (hasAny) {
+      textStyles = compact;
+    }
+  }
+
+  const fontMetaCache = new Map<string, ParsedPdfFontMeta>();
+  const getFontMeta = (fontName: string): ParsedPdfFontMeta => {
+    const cached = fontMetaCache.get(fontName);
+    if (cached) return cached;
+    const styleFamily = textStyles?.[fontName]?.fontFamily;
+    const loadedMeta = getLoadedFontObjMeta(pageProxy, fontName);
+    const meta = parsePdfFontMetadata(fontName, styleFamily, loadedMeta);
+    fontMetaCache.set(fontName, meta);
+    return meta;
+  };
 
   const textItems: UniversalTextItem[] = [];
   let nativeCharCount = 0;
@@ -189,6 +455,9 @@ export async function buildPageUniversalData(
       const trimmedLen = str.replace(/\s+/g, '').length;
       nativeCharCount += trimmedLen;
 
+      const fontName = typeof item.fontName === 'string' ? item.fontName : '';
+      const fontMeta = getFontMeta(fontName);
+
       textItems.push({
         str,
         strLower: str.toLowerCase(),
@@ -198,29 +467,14 @@ export async function buildPageUniversalData(
         height,
         fontSizePt: Number.isFinite(fontSizePt) ? fontSizePt : 10,
         angleDeg,
-        fontName: typeof item.fontName === 'string' ? item.fontName : '',
+        fontName,
         hasEOL: Boolean('hasEOL' in item && item.hasEOL),
         transform: rawTransform,
         rawWidth,
+        ...(fontMeta.fontFamily ? { fontFamily: fontMeta.fontFamily } : {}),
+        isBold: fontMeta.isBold,
+        isItalic: fontMeta.isItalic,
       });
-    }
-  }
-
-  let textStyles: Record<string, UniversalTextStyle> | undefined;
-  if (textContent?.styles && typeof textContent.styles === 'object') {
-    const compact: Record<string, UniversalTextStyle> = {};
-    let hasAny = false;
-    for (const [fontKey, styleVal] of Object.entries(textContent.styles)) {
-      if (!styleVal || typeof styleVal !== 'object') continue;
-      compact[fontKey] = {
-        fontFamily: typeof styleVal.fontFamily === 'string' ? styleVal.fontFamily : undefined,
-        ascent: typeof styleVal.ascent === 'number' ? styleVal.ascent : undefined,
-        descent: typeof styleVal.descent === 'number' ? styleVal.descent : undefined,
-      };
-      hasAny = true;
-    }
-    if (hasAny) {
-      textStyles = compact;
     }
   }
 
@@ -233,6 +487,7 @@ export async function buildPageUniversalData(
     hasNativeText: nativeCharCount >= NATIVE_TEXT_CHAR_THRESHOLD,
     textItems,
     textStyles,
+    colorsHydrated: false,
   };
 
   if (tabId !== undefined && revision !== undefined) {
@@ -585,6 +840,314 @@ export function getCachedPageHasImages(
   pageNumber: number
 ): boolean | undefined {
   return hasImagesByPage.get(makePageKey(tabId, revision, pageNumber));
+}
+
+function rgbBytesToHexOrUndefined(r: number, g: number, b: number): string | undefined {
+  const cr = Math.max(0, Math.min(255, Math.round(r)));
+  const cg = Math.max(0, Math.min(255, Math.round(g)));
+  const cb = Math.max(0, Math.min(255, Math.round(b)));
+  // Leave default black / near-black text as undefined
+  if (cr <= 12 && cg <= 12 && cb <= 12) return undefined;
+  const toHex = (v: number) => v.toString(16).padStart(2, '0').toUpperCase();
+  return `#${toHex(cr)}${toHex(cg)}${toHex(cb)}`;
+}
+
+function parseColorStringOrUndefined(raw: string): string | undefined {
+  const s = raw.trim();
+  if (!s || s.toLowerCase() === 'transparent') return undefined;
+  const hex6 = /^#([0-9a-f]{6})$/i.exec(s);
+  if (hex6) {
+    const num = parseInt(hex6[1], 16);
+    return rgbBytesToHexOrUndefined((num >> 16) & 0xff, (num >> 8) & 0xff, num & 0xff);
+  }
+  const hex3 = /^#([0-9a-f]{3})$/i.exec(s);
+  if (hex3) {
+    const r = parseInt(hex3[1][0] + hex3[1][0], 16);
+    const g = parseInt(hex3[1][1] + hex3[1][1], 16);
+    const b = parseInt(hex3[1][2] + hex3[1][2], 16);
+    return rgbBytesToHexOrUndefined(r, g, b);
+  }
+  const rgbMatch = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i.exec(s);
+  if (rgbMatch) {
+    return rgbBytesToHexOrUndefined(
+      Number(rgbMatch[1]),
+      Number(rgbMatch[2]),
+      Number(rgbMatch[3])
+    );
+  }
+  return undefined;
+}
+
+function parseFillRGBColorArgs(args: unknown): string | undefined {
+  if (!args) return undefined;
+  if (typeof args === 'string') return parseColorStringOrUndefined(args);
+  if (!Array.isArray(args) || args.length === 0) return undefined;
+
+  const first = args[0];
+  if (typeof first === 'string') {
+    return parseColorStringOrUndefined(first);
+  }
+
+  let r: number;
+  let g: number;
+  let b: number;
+  if (
+    first &&
+    typeof first === 'object' &&
+    'length' in first &&
+    Number((first as ArrayLike<number>).length) >= 3
+  ) {
+    const arr = first as ArrayLike<number>;
+    r = Number(arr[0]);
+    g = Number(arr[1]);
+    b = Number(arr[2]);
+  } else if (args.length >= 3) {
+    r = Number(args[0]);
+    g = Number(args[1]);
+    b = Number(args[2]);
+  } else {
+    return undefined;
+  }
+
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return undefined;
+  // Detect 0..1 normalized floats vs 0..255 integers
+  const maxVal = Math.max(r, g, b);
+  const hasFraction =
+    (r > 0 && r < 1) || (g > 0 && g < 1) || (b > 0 && b < 1);
+  if (maxVal <= 1 && (hasFraction || maxVal === 1)) {
+    return rgbBytesToHexOrUndefined(r * 255, g * 255, b * 255);
+  }
+  return rgbBytesToHexOrUndefined(r, g, b);
+}
+
+function parseFillGrayArgs(args: unknown): string | undefined {
+  if (!Array.isArray(args) || args.length === 0) return undefined;
+  const g = Number(args[0]);
+  if (!Number.isFinite(g)) return undefined;
+  const v = g <= 1 ? g * 255 : g;
+  return rgbBytesToHexOrUndefined(v, v, v);
+}
+
+function parseFillCMYKArgs(args: unknown): string | undefined {
+  if (!Array.isArray(args) || args.length < 4) return undefined;
+  const c = Number(args[0]);
+  const m = Number(args[1]);
+  const y = Number(args[2]);
+  const k = Number(args[3]);
+  if (![c, m, y, k].every(Number.isFinite)) return undefined;
+  const r = 255 * (1 - c) * (1 - k);
+  const g = 255 * (1 - m) * (1 - k);
+  const b = 255 * (1 - y) * (1 - k);
+  return rgbBytesToHexOrUndefined(r, g, b);
+}
+
+function extractUnicodeFromShowTextArgs(args: unknown): string {
+  if (!Array.isArray(args) || args.length === 0) return '';
+  const glyphs = args[0];
+  if (typeof glyphs === 'string') return glyphs;
+  if (!Array.isArray(glyphs)) return '';
+  let out = '';
+  for (let i = 0; i < glyphs.length; i++) {
+    const g = glyphs[i];
+    if (!g) continue;
+    if (typeof g === 'string') {
+      out += g;
+    } else if (typeof g === 'object' && 'unicode' in g && typeof (g as { unicode?: unknown }).unicode === 'string') {
+      out += (g as { unicode: string }).unicode;
+    }
+  }
+  return out;
+}
+
+/**
+ * On-demand, cached text color (and loaded font metadata) hydrator for a page's
+ * UniversalTextItem[] in pageDataHub. Inspects the page's operator list once per
+ * (tabId, revision, pageNumber), tracks graphics-state fill colors across
+ * OPS.save/restore and color-setting operators, matches colors onto cached
+ * UniversalTextItem entries, and caches colorsHydrated = true.
+ */
+export async function ensurePageTextColors(
+  page: PDFPageProxy,
+  tabId: string,
+  revision: number,
+  pageNumber: number
+): Promise<UniversalTextItem[]> {
+  let pageData = getPageUniversalData(tabId, revision, pageNumber);
+  if (pageData?.colorsHydrated) {
+    return pageData.textItems;
+  }
+
+  if (!pageData) {
+    pageData = await buildPageUniversalData(page, pageNumber, tabId, revision);
+  }
+
+  if (pageData.textItems.length === 0) {
+    pageData.colorsHydrated = true;
+    return pageData.textItems;
+  }
+
+  const opList = await getSharedOperatorList(tabId, revision, pageNumber, page);
+  if (!opList || !Array.isArray(opList.fnArray)) {
+    pageData.colorsHydrated = true;
+    return pageData.textItems;
+  }
+
+  const { OPS } = pdfjsLib;
+  const fnArray = opList.fnArray;
+  const argsArray = Array.isArray(opList.argsArray) ? opList.argsArray : [];
+
+  const colorStack: Array<string | undefined> = [];
+  const renderingModeStack: number[] = [];
+  let currentFillColor: string | undefined = undefined;
+  let currentRenderingMode = 0;
+
+  const opChars: Array<{ ch: string; color: string | undefined; isFauxBold: boolean }> = [];
+  const textOpEntries: Array<{ color: string | undefined; isFauxBold: boolean }> = [];
+
+  const setFillTransparentOp = (OPS as Record<string, number>).setFillTransparent;
+
+  for (let i = 0; i < fnArray.length; i++) {
+    const fn = fnArray[i];
+    const args = argsArray[i];
+
+    if (fn === OPS.save) {
+      colorStack.push(currentFillColor);
+      renderingModeStack.push(currentRenderingMode);
+    } else if (fn === OPS.restore) {
+      if (colorStack.length > 0) {
+        currentFillColor = colorStack.pop();
+      }
+      if (renderingModeStack.length > 0) {
+        currentRenderingMode = renderingModeStack.pop() ?? 0;
+      }
+    } else if (fn === OPS.setFillRGBColor) {
+      currentFillColor = parseFillRGBColorArgs(args);
+    } else if (fn === OPS.setFillGray) {
+      currentFillColor = parseFillGrayArgs(args);
+    } else if (fn === OPS.setFillCMYKColor) {
+      currentFillColor = parseFillCMYKArgs(args);
+    } else if (setFillTransparentOp !== undefined && fn === setFillTransparentOp) {
+      currentFillColor = undefined;
+    } else if (fn === OPS.setTextRenderingMode) {
+      if (Array.isArray(args) && args.length > 0) {
+        const modeVal = Number(args[0]);
+        if (Number.isFinite(modeVal)) {
+          currentRenderingMode = modeVal;
+        }
+      }
+    } else if (
+      fn === OPS.showText ||
+      fn === OPS.showSpacedText ||
+      fn === OPS.nextLineShowText ||
+      fn === OPS.nextLineSetSpacingShowText
+    ) {
+      const isFauxBold = currentRenderingMode === 2;
+      textOpEntries.push({ color: currentFillColor, isFauxBold });
+      const rawText = extractUnicodeFromShowTextArgs(args);
+      if (rawText) {
+        for (let c = 0; c < rawText.length; c++) {
+          const ch = rawText[c];
+          if (!/\s/.test(ch)) {
+            opChars.push({ ch, color: currentFillColor, isFauxBold });
+          }
+        }
+      }
+    }
+  }
+
+  // Refresh fontFamily/isBold/isItalic from commonObjs now that getOperatorList() has loaded fonts
+  const refreshedFontCache = new Map<string, ParsedPdfFontMeta>();
+  const getRefreshedFontMeta = (fontName: string): ParsedPdfFontMeta | null => {
+    if (!fontName) return null;
+    if (refreshedFontCache.has(fontName)) {
+      return refreshedFontCache.get(fontName) || null;
+    }
+    const loadedMeta = getLoadedFontObjMeta(page, fontName);
+    if (!loadedMeta) {
+      refreshedFontCache.set(fontName, { isBold: false, isItalic: false });
+      return null;
+    }
+    const styleFamily = pageData?.textStyles?.[fontName]?.fontFamily;
+    const meta = parsePdfFontMetadata(fontName, styleFamily, loadedMeta);
+    refreshedFontCache.set(fontName, meta);
+    return meta;
+  };
+
+  // Align operator-list colors & faux-bold rendering mode onto pageData.textItems
+  let charCursor = 0;
+  const useCharAlignment = opChars.length > 0;
+
+  for (let i = 0; i < pageData.textItems.length; i++) {
+    const item = pageData.textItems[i];
+
+    // Enrich font metadata now that commonObjs holds loaded font descriptors & flags
+    if (item.fontName) {
+      const refreshed = getRefreshedFontMeta(item.fontName);
+      if (refreshed && (refreshed.fontFamily || refreshed.isBold || refreshed.isItalic)) {
+        if (refreshed.fontFamily) item.fontFamily = refreshed.fontFamily;
+        if (refreshed.isBold) item.isBold = true;
+        if (refreshed.isItalic) item.isItalic = true;
+      }
+    }
+
+    if (useCharAlignment) {
+      const stripped = item.str.replace(/\s+/g, '');
+      if (stripped.length === 0) continue;
+
+      const colorCounts = new Map<string, number>();
+      let blackCount = 0;
+      let fauxBoldCount = 0;
+      let matched = 0;
+
+      for (let k = 0; k < stripped.length; k++) {
+        const targetCh = stripped[k];
+        const maxLookahead = Math.min(opChars.length, charCursor + 64);
+        let foundIdx = -1;
+        for (let probe = charCursor; probe < maxLookahead; probe++) {
+          if (opChars[probe].ch === targetCh) {
+            foundIdx = probe;
+            break;
+          }
+        }
+        if (foundIdx >= 0) {
+          const entry = opChars[foundIdx];
+          if (entry.color) {
+            colorCounts.set(entry.color, (colorCounts.get(entry.color) || 0) + 1);
+          } else {
+            blackCount++;
+          }
+          if (entry.isFauxBold) {
+            fauxBoldCount++;
+          }
+          charCursor = foundIdx + 1;
+          matched++;
+        }
+      }
+
+      if (matched > 0) {
+        let bestColor: string | undefined = undefined;
+        let bestCount = blackCount;
+        for (const [col, cnt] of colorCounts.entries()) {
+          if (cnt > bestCount) {
+            bestCount = cnt;
+            bestColor = col;
+          }
+        }
+        item.color = bestColor;
+        if (fauxBoldCount >= matched * 0.5) {
+          item.isBold = true;
+        }
+      }
+    } else if (i < textOpEntries.length) {
+      item.color = textOpEntries[i].color;
+      if (textOpEntries[i].isFauxBold) {
+        item.isBold = true;
+      }
+    }
+  }
+
+  pageData.colorsHydrated = true;
+  return pageData.textItems;
 }
 
 export function getPageUniversalData(
