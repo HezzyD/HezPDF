@@ -4,10 +4,19 @@ import type {
   ColumnSelectionState,
   ColumnSelectRectPt,
   OcrResultBlock,
+  PdfAnnotation,
 } from '../types/pdf';
 import type { UniversalTextItem } from './pageDataHub';
 
-export interface ColumnTextAtom {
+export interface ColumnTextStyleMeta {
+  fontFamily?: string;
+  fontSizePt?: number;
+  isBold?: boolean;
+  isItalic?: boolean;
+  color?: string;
+}
+
+export interface ColumnTextAtom extends ColumnTextStyleMeta {
   left: number;
   top: number;
   right: number;
@@ -23,7 +32,7 @@ export interface ColumnTextAtom {
   precededBySpace?: boolean;
 }
 
-export interface AlignedColumnCell {
+export interface AlignedColumnCell extends ColumnTextStyleMeta {
   colId: string;
   rowId: string | null;
   rawText: string;
@@ -47,6 +56,13 @@ export interface AlignedColumnRowBand {
   cellsByColId: Record<string, AlignedColumnCell>;
 }
 
+export interface ColumnStats {
+  rowCount: number;
+  numericCount: number;
+  sum: number;
+  formattedSum: string;
+}
+
 export interface AlignedColumnGrid {
   columns: ColumnSelectionBox[];
   bands: AlignedColumnRowBand[];
@@ -56,6 +72,7 @@ export interface AlignedColumnGrid {
   sum: number;
   formattedSum: string;
   isNumericColumnById: Record<string, boolean>;
+  columnStatsById: Record<string, ColumnStats>;
 }
 
 function normalizeConfidence(raw: number | undefined): number {
@@ -85,7 +102,8 @@ function subTokenizeTextSpan(
   top: number,
   bottom: number,
   source: 'native' | 'ocr',
-  confidence: number
+  confidence: number,
+  style?: ColumnTextStyleMeta
 ): ColumnTextAtom[] {
   const len = rawStr.length;
   if (len === 0) return [];
@@ -150,22 +168,52 @@ function subTokenizeTextSpan(
       source,
       confidence,
       precededBySpace: part.startInRaw > 0 && /\s/.test(rawStr[part.startInRaw - 1]),
+      ...(style?.fontFamily ? { fontFamily: style.fontFamily } : {}),
+      ...(typeof style?.fontSizePt === 'number' && Number.isFinite(style.fontSizePt)
+        ? { fontSizePt: style.fontSizePt }
+        : {}),
+      ...(style?.isBold ? { isBold: true } : {}),
+      ...(style?.isItalic ? { isItalic: true } : {}),
+      ...(style?.color ? { color: style.color } : {}),
     });
   }
 
   return out;
 }
 
+function normalizeAnnotHexColor(raw: string | undefined): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const s = raw.trim();
+  if (!s || s === 'transparent') return undefined;
+  const hex6 = /^#([0-9a-f]{6})$/i.exec(s);
+  if (hex6) {
+    const n = parseInt(hex6[1], 16);
+    const r = (n >> 16) & 0xff;
+    const g = (n >> 8) & 0xff;
+    const b = n & 0xff;
+    if (r <= 12 && g <= 12 && b <= 12) return undefined;
+    return `#${hex6[1].toUpperCase()}`;
+  }
+  const hex3 = /^#([0-9a-f]{3})$/i.exec(s);
+  if (hex3) {
+    const expanded =
+      hex3[1][0] + hex3[1][0] + hex3[1][1] + hex3[1][1] + hex3[1][2] + hex3[1][2];
+    return normalizeAnnotHexColor(`#${expanded}`);
+  }
+  return undefined;
+}
+
 /**
- * Normalizes both native PDF.js UniversalTextItem entries and page OCR blocks into
- * top-left PDF-point atoms suitable for rectangular hit-testing, row grouping, and
- * X-gutter multi-column auto-splitting.
+ * Normalizes native PDF.js UniversalTextItem entries, page OCR blocks, and optionally
+ * typewriter/textbox annotations into top-left PDF-point atoms suitable for rectangular
+ * hit-testing, row grouping, and X-gutter multi-column auto-splitting.
  */
 export function collectColumnTextAtoms(
   textItems: UniversalTextItem[] | null | undefined,
   ocrBlocks: OcrResultBlock[] | null | undefined,
   pageWidthPt: number,
-  pageHeightPt: number
+  pageHeightPt: number,
+  textAnnotations?: PdfAnnotation[] | null
 ): ColumnTextAtom[] {
   const atoms: ColumnTextAtom[] = [];
   const safePageW = Math.max(1, pageWidthPt);
@@ -193,7 +241,17 @@ export function collectColumnTextAtoms(
         rawTop,
         bottom,
         'native',
-        1
+        1,
+        {
+          fontFamily: item.fontFamily,
+          fontSizePt:
+            Number.isFinite(item.fontSizePt) && item.fontSizePt > 0
+              ? item.fontSizePt
+              : fontHeight,
+          isBold: Boolean(item.isBold),
+          isItalic: Boolean(item.isItalic),
+          color: item.color,
+        }
       );
       for (let s = 0; s < subAtoms.length; s++) {
         atoms.push(subAtoms[s]);
@@ -238,10 +296,141 @@ export function collectColumnTextAtoms(
         top,
         bottom,
         'ocr',
-        conf
+        conf,
+        {
+          fontSizePt: Math.max(6, Math.round(height * 0.85 * 10) / 10),
+        }
       );
       for (let s = 0; s < subAtoms.length; s++) {
         atoms.push(subAtoms[s]);
+      }
+    }
+  }
+
+  if (textAnnotations && textAnnotations.length > 0) {
+    for (let i = 0; i < textAnnotations.length; i++) {
+      const annot = textAnnotations[i];
+      if (!annot || (annot.type !== 'typewriter' && annot.type !== 'textbox')) continue;
+
+      const rawText =
+        annot.runs && annot.runs.length > 0
+          ? annot.runs.map((r) => r.text).join('')
+          : annot.text || '';
+      if (!rawText.trim()) continue;
+
+      const boxLeft = annot.x * safePageW;
+      const boxTop = annot.y * safePageH;
+      const boxWidth = Math.max(4, annot.width * safePageW);
+      const boxHeight = Math.max(4, annot.height * safePageH);
+
+      const isTextbox = annot.type === 'textbox';
+      const hasBorder =
+        Boolean(annot.style.strokeColor && annot.style.strokeColor !== 'transparent') &&
+        (annot.style.borderOpacity ?? 1) > 0 &&
+        (annot.style.strokeWidth ?? 0) > 0;
+      const borderPt = isTextbox && hasBorder ? Math.max(0, annot.style.strokeWidth ?? 0) : 0;
+      const insetX = isTextbox ? borderPt + 4 : 2;
+      const insetY = isTextbox ? borderPt + 4 : 0;
+
+      const contentLeft = boxLeft + insetX;
+      const contentTop = boxTop + insetY;
+      const contentWidth = Math.max(4, boxWidth - insetX * 2);
+      const contentHeight = Math.max(4, boxHeight - insetY * 2);
+
+      let fontSizePt = Math.max(4, annot.style.fontSize || 12);
+      const lineHeightMult = annot.style.lineHeight ?? (isTextbox ? 1.2 : 1.0);
+      const spaceBefore = Math.max(0, annot.style.spaceBefore ?? 0);
+      const spaceAfter = Math.max(0, annot.style.spaceAfter ?? 0);
+      const align = annot.style.textAlign || annot.textAlign || 'left';
+      const vAlign = isTextbox ? annot.style.verticalAlign || 'top' : 'top';
+      const estCharW = Math.max(2.5, fontSizePt * 0.54);
+
+      const rawLines = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+      const visualLines: string[] = [];
+      const shouldWrap = isTextbox && !annot.style.autoGrowRight;
+      const maxCharsPerLine = shouldWrap
+        ? Math.max(1, Math.floor(contentWidth / estCharW))
+        : Infinity;
+
+      for (let l = 0; l < rawLines.length; l++) {
+        const line = rawLines[l];
+        if (!shouldWrap || line.length <= maxCharsPerLine) {
+          visualLines.push(line);
+        } else {
+          // Wrap paragraph into approximate visual lines matching box width
+          let remaining = line;
+          while (remaining.length > maxCharsPerLine) {
+            let cut = remaining.lastIndexOf(' ', maxCharsPerLine);
+            if (cut <= 0) cut = maxCharsPerLine;
+            visualLines.push(remaining.slice(0, cut));
+            remaining = remaining.slice(cut).replace(/^ /, '');
+          }
+          visualLines.push(remaining);
+        }
+      }
+
+      let lineStepPt = Math.max(fontSizePt * 0.9, fontSizePt * lineHeightMult);
+      let totalLinesH = visualLines.length * (lineStepPt + spaceBefore + spaceAfter);
+
+      // Fit shrink-to-fit typewriter lines proportionally inside the annotation height
+      if (!isTextbox && annot.typewriterShrinkToFit && totalLinesH > contentHeight && totalLinesH > 0) {
+        const shrinkRatio = Math.max(0.3, contentHeight / totalLinesH);
+        fontSizePt *= shrinkRatio;
+        lineStepPt *= shrinkRatio;
+        totalLinesH = contentHeight;
+      }
+
+      let cursorY = contentTop;
+      if (isTextbox && vAlign === 'middle') {
+        cursorY = contentTop + Math.max(0, (contentHeight - totalLinesH) / 2);
+      } else if (isTextbox && vAlign === 'bottom') {
+        cursorY = contentTop + Math.max(0, contentHeight - totalLinesH);
+      }
+
+      const firstRunStyle = annot.runs?.find((r) => r.text && r.text.trim().length > 0)?.style;
+      const effectiveFontWeight = firstRunStyle?.fontWeight ?? annot.style.fontWeight;
+      const effectiveFontStyle = firstRunStyle?.fontStyle ?? annot.style.fontStyle;
+      const annotStyleMeta: ColumnTextStyleMeta = {
+        fontFamily: firstRunStyle?.fontFamily || annot.style.fontFamily || undefined,
+        fontSizePt: firstRunStyle?.fontSize ?? fontSizePt,
+        isBold: effectiveFontWeight === 'bold',
+        isItalic: effectiveFontStyle === 'italic',
+        color: normalizeAnnotHexColor(firstRunStyle?.textColor || annot.style.textColor),
+      };
+
+      const lineCharW = Math.max(2.5, fontSizePt * 0.54);
+      for (let l = 0; l < visualLines.length; l++) {
+        const lineStr = visualLines[l];
+        const lineTop = cursorY + spaceBefore;
+        const lineBottom = lineTop + fontSizePt * 1.05;
+        cursorY += lineStepPt + spaceBefore + spaceAfter;
+
+        if (!lineStr.trim()) continue;
+
+        const estLineW = Math.min(
+          contentWidth,
+          Math.max(fontSizePt * 0.5, lineStr.length * lineCharW)
+        );
+        let lineLeft = contentLeft;
+        if (align === 'center') {
+          lineLeft = contentLeft + Math.max(0, (contentWidth - estLineW) / 2);
+        } else if (align === 'right') {
+          lineLeft = contentLeft + Math.max(0, contentWidth - estLineW);
+        }
+
+        const subAtoms = subTokenizeTextSpan(
+          lineStr,
+          lineLeft,
+          estLineW,
+          lineTop,
+          lineBottom,
+          'native',
+          1,
+          annotStyleMeta
+        );
+        for (let s = 0; s < subAtoms.length; s++) {
+          atoms.push(subAtoms[s]);
+        }
       }
     }
   }
@@ -374,11 +563,38 @@ export function extractRowsFromAtoms(
     let hasOcr = false;
     let minConf = 1;
 
+    // Aggregate dominant text style across row atoms weighted by non-whitespace character count
+    let totalStyleWeight = 0;
+    let boldWeight = 0;
+    let italicWeight = 0;
+    let weightedFontSizeSum = 0;
+    let fontSizeWeightSum = 0;
+    const familyWeights = new Map<string, number>();
+    const colorWeights = new Map<string, number>();
+    let defaultColorWeight = 0;
+
     for (let i = 0; i < rowAtoms.length; i++) {
       const cur = rowAtoms[i];
       if (cur.source === 'native') hasNative = true;
       else hasOcr = true;
       if (cur.confidence < minConf) minConf = cur.confidence;
+
+      const w = Math.max(1, cur.text.replace(/\s+/g, '').length);
+      totalStyleWeight += w;
+      if (cur.isBold) boldWeight += w;
+      if (cur.isItalic) italicWeight += w;
+      if (typeof cur.fontSizePt === 'number' && Number.isFinite(cur.fontSizePt) && cur.fontSizePt > 0) {
+        weightedFontSizeSum += cur.fontSizePt * w;
+        fontSizeWeightSum += w;
+      }
+      if (cur.fontFamily) {
+        familyWeights.set(cur.fontFamily, (familyWeights.get(cur.fontFamily) || 0) + w);
+      }
+      if (cur.color) {
+        colorWeights.set(cur.color, (colorWeights.get(cur.color) || 0) + w);
+      } else {
+        defaultColorWeight += w;
+      }
 
       if (i === 0) {
         joined = cur.text;
@@ -390,6 +606,31 @@ export function extractRowsFromAtoms(
         joined += needsSpace ? ` ${cur.text}` : cur.text;
       }
     }
+
+    let dominantFamily: string | undefined;
+    let bestFamilyW = 0;
+    for (const [fam, fw] of familyWeights.entries()) {
+      if (fw > bestFamilyW) {
+        bestFamilyW = fw;
+        dominantFamily = fam;
+      }
+    }
+
+    let dominantColor: string | undefined;
+    let bestColorW = defaultColorWeight;
+    for (const [col, cw] of colorWeights.entries()) {
+      if (cw > bestColorW) {
+        bestColorW = cw;
+        dominantColor = col;
+      }
+    }
+
+    const dominantFontSizePt =
+      fontSizeWeightSum > 0
+        ? Math.round((weightedFontSizeSum / fontSizeWeightSum) * 10) / 10
+        : undefined;
+    const isBold = totalStyleWeight > 0 && boldWeight >= totalStyleWeight * 0.5;
+    const isItalic = totalStyleWeight > 0 && italicWeight >= totalStyleWeight * 0.5;
 
     const yPt = bucket.sumMidY / rowAtoms.length;
     const source: 'native' | 'ocr' | 'mixed' =
@@ -404,6 +645,11 @@ export function extractRowsFromAtoms(
       rawText: joined.trim(),
       source,
       minConfidence: minConf,
+      ...(dominantFamily ? { fontFamily: dominantFamily } : {}),
+      ...(dominantFontSizePt !== undefined ? { fontSizePt: dominantFontSizePt } : {}),
+      ...(isBold ? { isBold: true } : {}),
+      ...(isItalic ? { isItalic: true } : {}),
+      ...(dominantColor ? { color: dominantColor } : {}),
     };
   });
 }
@@ -505,7 +751,14 @@ export function detectMultiColumnSplits(
         a.top,
         a.bottom,
         a.source,
-        a.confidence
+        a.confidence,
+        {
+          fontFamily: a.fontFamily,
+          fontSizePt: a.fontSizePt,
+          isBold: a.isBold,
+          isItalic: a.isItalic,
+          color: a.color,
+        }
       );
       for (let p = 0; p < parts.length; p++) {
         tokens.push(parts[p]);
@@ -1020,6 +1273,11 @@ export function buildAlignedColumnGrid(
           suspectReason,
           numericValue,
           isMissingSlot: false,
+          ...(row.fontFamily ? { fontFamily: row.fontFamily } : {}),
+          ...(row.fontSizePt !== undefined ? { fontSizePt: row.fontSizePt } : {}),
+          ...(row.isBold ? { isBold: true } : {}),
+          ...(row.isItalic ? { isItalic: true } : {}),
+          ...(row.color ? { color: row.color } : {}),
         };
       } else {
         const missingKey = `missing:${col.id}:${memberKey}`;
@@ -1104,18 +1362,41 @@ export function buildAlignedColumnGrid(
     finalBands.push(cur);
   }
 
-  // 5. Compute live numeric Count & Sum across active cells
+  // 5. Compute live numeric Count & Sum overall and per-column
   let numericCount = 0;
   let sum = 0;
+  const columnStatsById: Record<string, ColumnStats> = {};
+  for (let c = 0; c < columns.length; c++) {
+    columnStatsById[columns[c].id] = {
+      rowCount: 0,
+      numericCount: 0,
+      sum: 0,
+      formattedSum: '0',
+    };
+  }
+
   for (let b = 0; b < finalBands.length; b++) {
     const band = finalBands[b];
     for (let c = 0; c < columns.length; c++) {
-      const cell = band.cellsByColId[columns[c].id];
-      if (cell && cell.numericValue !== null) {
+      const colId = columns[c].id;
+      const cell = band.cellsByColId[colId];
+      if (!cell) continue;
+      const colStat = columnStatsById[colId];
+      if (!band.isSyntheticBlank && (!cell.isMissingSlot || cell.displayText.trim().length > 0)) {
+        colStat.rowCount++;
+      }
+      if (cell.numericValue !== null) {
         numericCount++;
         sum += cell.numericValue;
+        colStat.numericCount++;
+        colStat.sum += cell.numericValue;
       }
     }
+  }
+
+  for (let c = 0; c < columns.length; c++) {
+    const colStat = columnStatsById[columns[c].id];
+    colStat.formattedSum = formatNumericSum(colStat.sum);
   }
 
   return {
@@ -1127,6 +1408,7 @@ export function buildAlignedColumnGrid(
     sum,
     formattedSum: formatNumericSum(sum),
     isNumericColumnById,
+    columnStatsById,
   };
 }
 
@@ -1166,6 +1448,11 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function sanitizeCssFontFamily(raw: string): string {
+  // Strip any characters that could break an inline CSS style attribute
+  return raw.replace(/[;"<>\\]/g, '').trim();
+}
+
 export function buildRichHtmlTable(grid: AlignedColumnGrid): string {
   const { columns, bands } = grid;
   if (columns.length === 0 || bands.length === 0) return '';
@@ -1178,9 +1465,39 @@ export function buildRichHtmlTable(grid: AlignedColumnGrid): string {
           const text = sanitizeTsvCell(cell?.displayText || '');
           const isNum = cell?.numericValue !== null && cell?.numericValue !== undefined;
           const align = isNum ? 'right' : 'left';
-          return `<td style="border:1px solid #cbd5e1;padding:3px 8px;text-align:${align};white-space:nowrap;">${escapeHtml(
-            text
-          )}</td>`;
+          const styles: string[] = [
+            'border:1px solid #cbd5e1',
+            'padding:3px 8px',
+            `text-align:${align}`,
+            'white-space:nowrap',
+          ];
+          if (cell?.fontFamily) {
+            const safeFam = sanitizeCssFontFamily(cell.fontFamily);
+            if (safeFam) styles.push(`font-family:${safeFam}`);
+          }
+          if (
+            typeof cell?.fontSizePt === 'number' &&
+            Number.isFinite(cell.fontSizePt) &&
+            cell.fontSizePt > 0
+          ) {
+            const clampedPt = Math.max(6, Math.min(48, Math.round(cell.fontSizePt * 10) / 10));
+            styles.push(`font-size:${clampedPt}pt`);
+          }
+          if (cell?.isBold) {
+            styles.push('font-weight:700');
+          }
+          if (cell?.isItalic) {
+            styles.push('font-style:italic');
+          }
+          if (cell?.color && /^#[0-9a-f]{6}$/i.test(cell.color)) {
+            styles.push(`color:${cell.color}`);
+          }
+          let innerHtml = escapeHtml(text);
+          if (innerHtml) {
+            if (cell?.isItalic) innerHtml = `<i>${innerHtml}</i>`;
+            if (cell?.isBold) innerHtml = `<b>${innerHtml}</b>`;
+          }
+          return `<td style="${styles.join(';')};">${innerHtml}</td>`;
         })
         .join('');
       return `<tr>${tds}</tr>`;
@@ -1188,6 +1505,198 @@ export function buildRichHtmlTable(grid: AlignedColumnGrid): string {
     .join('');
 
   return `<table style="border-collapse:collapse;font-family:Calibri,Arial,sans-serif;font-size:11pt;color:#0f172a;"><tbody>${rowsHtml}</tbody></table>`;
+}
+
+function getSelectedRangeSpanText(range: Range, span: HTMLElement): string | null {
+  const childLen = span.childNodes.length;
+  if (childLen === 0) return null;
+  try {
+    if (range.comparePoint(span, 0) > 0) return null;
+    if (range.comparePoint(span, childLen) < 0) return null;
+
+    const subRange = document.createRange();
+    subRange.selectNodeContents(span);
+    if (range.comparePoint(span, 0) < 0) {
+      subRange.setStart(range.startContainer, range.startOffset);
+    }
+    if (range.comparePoint(span, childLen) > 0) {
+      subRange.setEnd(range.endContainer, range.endOffset);
+    }
+    const txt = subRange.toString();
+    return txt.length > 0 ? txt : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds rich styled HTML (`<b>`, `<i>`, `font-family`, `font-size`, `color`) from
+ * a standard `.pdf-text-layer` DOM Selection matched against `pageDataHub` UniversalTextItems.
+ */
+export function buildStyledSelectionHtml(
+  selection: Selection | null,
+  getPageItems: (pageNumber: number) => UniversalTextItem[] | undefined
+): string | null {
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return null;
+
+  interface StyledRun {
+    text: string;
+    fontFamily?: string;
+    fontSizePt?: number;
+    isBold?: boolean;
+    isItalic?: boolean;
+    color?: string;
+  }
+
+  const lines: Array<{ key: string; runs: StyledRun[]; sawSpaceSep: boolean }> = [];
+  let activeLine: { key: string; runs: StyledRun[]; sawSpaceSep: boolean } | null = null;
+  let touched = false;
+
+  for (let rIdx = 0; rIdx < selection.rangeCount; rIdx++) {
+    const range = selection.getRangeAt(rIdx);
+    const root = range.commonAncestorContainer;
+    const rootEl = root.nodeType === Node.ELEMENT_NODE ? (root as Element) : root.parentElement;
+    if (!rootEl) continue;
+
+    const closestLayer = rootEl.closest('.pdf-text-layer');
+    const layers = closestLayer
+      ? [closestLayer]
+      : Array.from(rootEl.querySelectorAll('.pdf-text-layer'));
+    if (layers.length === 0) continue;
+
+    for (const layer of layers) {
+      const spans = layer.querySelectorAll('span');
+      for (let i = 0; i < spans.length; i++) {
+        const span = spans[i] as HTMLElement;
+        const isSpaceSep =
+          span.getAttribute('data-ocr-separator') === 'space' ||
+          span.getAttribute('data-text-separator') === 'space';
+        const isAnySep =
+          isSpaceSep ||
+          span.hasAttribute('data-ocr-separator') ||
+          span.hasAttribute('data-text-separator');
+
+        if (isAnySep) {
+          if (isSpaceSep && activeLine && activeLine.runs.length > 0) {
+            try {
+              if (range.intersectsNode(span)) {
+                activeLine.sawSpaceSep = true;
+              }
+            } catch {
+              // ignore range intersection edge error
+            }
+          }
+          continue;
+        }
+
+        if (!span.hasAttribute('data-text-span')) continue;
+        const piece = getSelectedRangeSpanText(range, span);
+        if (!piece) continue;
+
+        touched = true;
+        const pageAttr =
+          span.getAttribute('data-page-number') ||
+          layer.closest('[data-page-number]')?.getAttribute('data-page-number') ||
+          '1';
+        const pageNumber = Number.parseInt(pageAttr, 10) || 1;
+        const lineIdxAttr = span.getAttribute('data-line-idx');
+        const spanKind = span.getAttribute('data-text-span') || 't';
+        const lineKey =
+          lineIdxAttr !== null && lineIdxAttr !== ''
+            ? `${pageNumber}:idx:${lineIdxAttr}:${spanKind}`
+            : `${pageNumber}:span:${i}`;
+
+        if (!activeLine || activeLine.key !== lineKey) {
+          activeLine = { key: lineKey, runs: [], sawSpaceSep: false };
+          lines.push(activeLine);
+        }
+
+        const itemIdxAttr = span.getAttribute('data-item-idx');
+        const itemIdx = itemIdxAttr !== null ? Number.parseInt(itemIdxAttr, 10) : NaN;
+        const pageItems = getPageItems(pageNumber);
+        const hubItem =
+          Number.isFinite(itemIdx) && pageItems && itemIdx >= 0 && itemIdx < pageItems.length
+            ? pageItems[itemIdx]
+            : undefined;
+
+        const styleMeta: Omit<StyledRun, 'text'> = hubItem
+          ? {
+              fontFamily: hubItem.fontFamily,
+              fontSizePt:
+                Number.isFinite(hubItem.fontSizePt) && hubItem.fontSizePt > 0
+                  ? Math.round(hubItem.fontSizePt * 10) / 10
+                  : undefined,
+              isBold: Boolean(hubItem.isBold),
+              isItalic: Boolean(hubItem.isItalic),
+              color: hubItem.color,
+            }
+          : {};
+
+        let textToAppend = piece;
+        if (activeLine.runs.length > 0 && activeLine.sawSpaceSep) {
+          const prevText = activeLine.runs[activeLine.runs.length - 1].text;
+          const needsSpace =
+            !/\s$/.test(prevText) &&
+            !/^\s/.test(piece) &&
+            !/\S[-\u2010]$/.test(prevText) &&
+            !/^[,.;:!?%)\]}’”]/.test(piece);
+          if (needsSpace) {
+            textToAppend = ` ${piece}`;
+          }
+        }
+        activeLine.sawSpaceSep = false;
+
+        const prevRun = activeLine.runs[activeLine.runs.length - 1];
+        if (
+          prevRun &&
+          prevRun.fontFamily === styleMeta.fontFamily &&
+          prevRun.fontSizePt === styleMeta.fontSizePt &&
+          Boolean(prevRun.isBold) === Boolean(styleMeta.isBold) &&
+          Boolean(prevRun.isItalic) === Boolean(styleMeta.isItalic) &&
+          prevRun.color === styleMeta.color
+        ) {
+          prevRun.text += textToAppend;
+        } else {
+          activeLine.runs.push({ text: textToAppend, ...styleMeta });
+        }
+      }
+    }
+  }
+
+  if (!touched || lines.length === 0) return null;
+
+  const renderedLines = lines
+    .filter((ln) => ln.runs.some((r) => r.text.trim().length > 0))
+    .map((ln) =>
+      ln.runs
+        .map((run) => {
+          const styles: string[] = [];
+          if (run.fontFamily) {
+            const safeFam = sanitizeCssFontFamily(run.fontFamily);
+            if (safeFam) styles.push(`font-family:${safeFam}`);
+          }
+          if (typeof run.fontSizePt === 'number' && Number.isFinite(run.fontSizePt)) {
+            const clampedPt = Math.max(6, Math.min(48, run.fontSizePt));
+            styles.push(`font-size:${clampedPt}pt`);
+          }
+          if (run.isBold) styles.push('font-weight:700');
+          if (run.isItalic) styles.push('font-style:italic');
+          if (run.color && /^#[0-9a-f]{6}$/i.test(run.color)) {
+            styles.push(`color:${run.color}`);
+          }
+
+          let inner = escapeHtml(run.text);
+          if (run.isItalic) inner = `<i>${inner}</i>`;
+          if (run.isBold) inner = `<b>${inner}</b>`;
+          return styles.length > 0
+            ? `<span style="${styles.join(';')};">${inner}</span>`
+            : inner;
+        })
+        .join('')
+    );
+
+  if (renderedLines.length === 0) return null;
+  return `<!DOCTYPE html><html><body><!--StartFragment--><div>${renderedLines.join('<br>')}</div><!--EndFragment--></body></html>`;
 }
 
 export async function copyColumnSelectionToClipboard(
@@ -1226,8 +1735,14 @@ export async function copyColumnSelectionToClipboard(
     // Fall through to execCommand fallback
   }
 
-  // Fallback for restricted clipboard contexts
+  // Fallback for restricted clipboard contexts (preserving focus/caret if user is typing in a sidecar input)
   try {
+    const prevActive = document.activeElement as HTMLElement | null;
+    const prevSelStart =
+      prevActive instanceof HTMLInputElement ? prevActive.selectionStart : null;
+    const prevSelEnd =
+      prevActive instanceof HTMLInputElement ? prevActive.selectionEnd : null;
+
     const ta = document.createElement('textarea');
     ta.value = plainText;
     ta.style.position = 'fixed';
@@ -1238,6 +1753,21 @@ export async function copyColumnSelectionToClipboard(
     ta.select();
     const ok = document.execCommand('copy');
     document.body.removeChild(ta);
+
+    if (prevActive && typeof prevActive.focus === 'function') {
+      prevActive.focus();
+      if (
+        prevActive instanceof HTMLInputElement &&
+        prevSelStart !== null &&
+        prevSelEnd !== null
+      ) {
+        try {
+          prevActive.setSelectionRange(prevSelStart, prevSelEnd);
+        } catch {
+          // ignore
+        }
+      }
+    }
     return { ok, rowCount, colCount };
   } catch {
     return { ok: false, rowCount, colCount };

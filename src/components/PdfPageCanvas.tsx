@@ -7,9 +7,11 @@ import {
   Eye,
   GripHorizontal,
   Layers,
+  Loader2,
   Lock,
   Minus,
   Plus,
+  ScanText,
   Sparkles,
   Table2,
   Unlock,
@@ -37,6 +39,7 @@ import {
   SnapGuideLine,
   SnapOffsetSettings,
   SnapProximitySettings,
+  TextSelectCopyFormat,
   ToolId,
   ToolSnapSettingsMap,
   VectorLineSnapTarget,
@@ -78,9 +81,14 @@ import {
 } from '../utils/snapEngine';
 import { getCachedSnapTargets, requestSnapTargets } from '../utils/snapTargetQueue';
 import { pageRenderCache } from '../utils/pageRenderCache';
-import { buildPageUniversalData, getPageUniversalData } from '../utils/pageDataHub';
+import {
+  buildPageUniversalData,
+  ensurePageTextColors,
+  getPageUniversalData,
+} from '../utils/pageDataHub';
 import {
   buildAlignedColumnGrid,
+  buildStyledSelectionHtml,
   collectColumnTextAtoms,
   copyColumnSelectionToClipboard,
   detectMultiColumnSplits,
@@ -289,10 +297,15 @@ export interface PdfPageCanvasProps {
   ) => void;
   onSelectColumnMode?: (mode: ColumnSelectMode) => void;
   onColumnSelectionToast?: (msg: string) => void;
+  textSelectIncludeTextAnnots?: boolean;
+  textSelectCopyFormat?: TextSelectCopyFormat;
+  onHoveredAnnotChange?: (pageNumber: number, annotId: string | null) => void;
+  onHandInteractionTarget?: (target: 'annotation' | 'text') => void;
 }
 
 interface TextSpanItem {
   key: string;
+  itemIdx?: number;
   str: string;
   leftPct: number;
   topPct: number;
@@ -636,6 +649,8 @@ interface RichTextInlineEditorProps {
   pageHeightPt?: number;
   forceWrap?: boolean;
   isEditing: boolean;
+  selectableText?: boolean;
+  onTextSelectPointerDown?: () => void;
   focusNonce: number | null;
   restoreFocusNonce?: number | null;
   onCommit: (nextText: string, nextRuns?: RichTextRun[]) => void;
@@ -650,7 +665,9 @@ const RichTextInlineDisplay: React.FC<{
   annot: PdfAnnotation;
   scale: number;
   fitScale?: number;
-}> = ({ annot, scale, fitScale = 1 }) => {
+  selectableText?: boolean;
+  onTextSelectPointerDown?: () => void;
+}> = ({ annot, scale, fitScale = 1, selectableText = false, onTextSelectPointerDown }) => {
   const runs = getAnnotationRuns(annot);
   const isEmptyTypewriter =
     annot.type === 'typewriter' && isTypewriterEmptyOrPhantomNewline(annot.text);
@@ -683,6 +700,7 @@ const RichTextInlineDisplay: React.FC<{
 
   const blockContent = (
     <div
+      onPointerDown={selectableText ? () => onTextSelectPointerDown?.() : undefined}
       style={{
         display: 'block',
         width: '100%',
@@ -705,6 +723,14 @@ const RichTextInlineDisplay: React.FC<{
         overflowWrap: noWrapLine ? 'normal' : 'break-word',
         wordBreak: noWrapLine ? 'normal' : 'break-word',
         tabSize: 4,
+        ...(selectableText
+          ? {
+              pointerEvents: 'auto' as const,
+              cursor: 'text',
+              userSelect: 'text' as const,
+              WebkitUserSelect: 'text' as const,
+            }
+          : {}),
       }}
     >
       {runLines.map((line, lIdx) => (
@@ -799,6 +825,8 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
   fitScale = 1,
   forceWrap = false,
   isEditing,
+  selectableText = false,
+  onTextSelectPointerDown,
   focusNonce,
   restoreFocusNonce = null,
   onCommit,
@@ -1158,7 +1186,15 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
   );
 
   if (!isEditing) {
-    return <RichTextInlineDisplay annot={annot} scale={scale} fitScale={fitScale} />;
+    return (
+      <RichTextInlineDisplay
+        annot={annot}
+        scale={scale}
+        fitScale={fitScale}
+        selectableText={selectableText}
+        onTextSelectPointerDown={onTextSelectPointerDown}
+      />
+    );
   }
 
   const isUnifiedBox = annot.type === 'textbox' || annot.type === 'callout';
@@ -1455,6 +1491,7 @@ const MemoizedTextSpanList = React.memo<MemoizedTextSpanListProps>(
             key={sp.key}
             data-text-span="native"
             data-page-number={pageNumber}
+            data-item-idx={sp.itemIdx}
             data-line-idx={sp.lineIdx}
             style={{
               left: `${sp.leftPct}%`,
@@ -1578,6 +1615,9 @@ interface ColumnSelectionOverlayProps {
   ) => void;
   onSelectColumnMode?: (mode: ColumnSelectMode) => void;
   onMergeLastSplit: () => void;
+  onCopyRich?: () => Promise<void>;
+  onRunColumnOcr?: () => Promise<void>;
+  isRunningOcr?: boolean;
   onToast?: (msg: string) => void;
 }
 
@@ -1590,6 +1630,9 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     onChangeSelection,
     onSelectColumnMode,
     onMergeLastSplit,
+    onCopyRich,
+    onRunColumnOcr,
+    isRunningOcr = false,
     onToast,
   }) => {
     const grid = useMemo(() => buildAlignedColumnGrid(selection), [selection]);
@@ -1615,6 +1658,12 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
 
     const { columns, bands } = grid;
     const isMulti = selection.mode === 'multi';
+    const isColumnsOutOfOrder =
+      isMulti &&
+      columns.length >= 2 &&
+      columns.some((col, i) => i > 0 && col.rectPt.left < columns[i - 1].rectPt.left - 1);
+    const showBlanksButton = !isMulti && columns.length === 1;
+    const showPillStatsBadge = !selection.compareOpen && !isMulti && grid.numericCount > 0;
     const canMergeLastSplit = Boolean(
       isMulti &&
         selection.lastSplitGroup &&
@@ -1622,6 +1671,77 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           columns.some((c) => c.id === id)
         ).length >= 2
     );
+
+    // Live clipboard refresh in Single-Column mode when Clean/Blanks toggle, blank dismissed, or cell edited
+    const singleColId = !isMulti && columns.length === 1 ? columns[0].id : null;
+    const prevSingleStateRef = useRef<{
+      colId: string | null;
+      cleanNumbers: boolean;
+      keepBlankRows: boolean;
+      dismissedBlankKeys: Record<string, true>;
+      manualEdits: Record<string, string>;
+    }>({
+      colId: singleColId,
+      cleanNumbers: selection.cleanNumbers,
+      keepBlankRows: selection.keepBlankRows,
+      dismissedBlankKeys: selection.dismissedBlankKeys,
+      manualEdits: selection.manualEdits,
+    });
+    const liveRefreshTimerRef = useRef<number | null>(null);
+
+    useEffect(() => {
+      if (liveRefreshTimerRef.current !== null) {
+        window.clearTimeout(liveRefreshTimerRef.current);
+        liveRefreshTimerRef.current = null;
+      }
+
+      const prev = prevSingleStateRef.current;
+      prevSingleStateRef.current = {
+        colId: singleColId,
+        cleanNumbers: selection.cleanNumbers,
+        keepBlankRows: selection.keepBlankRows,
+        dismissedBlankKeys: selection.dismissedBlankKeys,
+        manualEdits: selection.manualEdits,
+      };
+
+      if (!singleColId || prev.colId !== singleColId) {
+        return;
+      }
+
+      const toggleOrDismissChanged =
+        prev.cleanNumbers !== selection.cleanNumbers ||
+        prev.keepBlankRows !== selection.keepBlankRows ||
+        (prev.dismissedBlankKeys !== selection.dismissedBlankKeys &&
+          (Object.keys(prev.dismissedBlankKeys).length > 0 ||
+            Object.keys(selection.dismissedBlankKeys).length > 0));
+      const manualEditsChanged =
+        prev.manualEdits !== selection.manualEdits &&
+        (Object.keys(prev.manualEdits).length > 0 ||
+          Object.keys(selection.manualEdits).length > 0);
+
+      if (toggleOrDismissChanged) {
+        void copyColumnSelectionToClipboard(grid, 'plain');
+      } else if (manualEditsChanged) {
+        liveRefreshTimerRef.current = window.setTimeout(() => {
+          liveRefreshTimerRef.current = null;
+          void copyColumnSelectionToClipboard(grid, 'plain');
+        }, 250);
+      }
+
+      return () => {
+        if (liveRefreshTimerRef.current !== null) {
+          window.clearTimeout(liveRefreshTimerRef.current);
+          liveRefreshTimerRef.current = null;
+        }
+      };
+    }, [
+      singleColId,
+      selection.cleanNumbers,
+      selection.keepBlankRows,
+      selection.dismissedBlankKeys,
+      selection.manualEdits,
+      grid,
+    ]);
 
     const bringSidecarToFront = useCallback((colId: string) => {
       setActiveColId(colId);
@@ -1654,6 +1774,9 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     }, [
       columns.length,
       isMulti,
+      isColumnsOutOfOrder,
+      showBlanksButton,
+      showPillStatsBadge,
       canMergeLastSplit,
       grid.numericCount,
       grid.rowCount,
@@ -1661,6 +1784,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       selection.compareOpen,
       selection.cleanNumbers,
       selection.keepBlankRows,
+      isRunningOcr,
       widthPx,
     ]);
 
@@ -1743,6 +1867,10 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     const pillZ = overlayZ + 60;
 
     const handleCopy = async (format: 'plain' | 'rich', singleColId?: string, colNum?: number) => {
+      if (format === 'rich' && !singleColId && onCopyRich) {
+        await onCopyRich();
+        return;
+      }
       const res = await copyColumnSelectionToClipboard(grid, format, singleColId);
       if (!res.ok) {
         onToast?.('Unable to copy to clipboard.');
@@ -1971,10 +2099,11 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       selection.compareOpen &&
       bands.length > 0 &&
       columns.some((c) => !collapsedByCol[c.id]);
-    const hasTopBadges = isMulti || hasExpandedSidecar;
-    const selectionTopForPill = hasTopBadges
-      ? Math.min(unionTopPx, hasExpandedSidecar ? stripTopPx : unionTopPx) - 22
-      : unionTopPx;
+    const topClearancePx = hasExpandedSidecar ? 42 : isMulti ? 22 : 0;
+    const selectionTopForPill =
+      topClearancePx > 0
+        ? Math.min(unionTopPx, hasExpandedSidecar ? stripTopPx : unionTopPx) - topClearancePx
+        : unionTopPx;
     const flipPillBelow = selectionTopForPill < pillDims.height + 12;
     const pillTopPx = flipPillBelow
       ? Math.min(heightPx - pillDims.height - 6, unionBottomPx + 8)
@@ -2159,11 +2288,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
               }}
               className={`absolute rounded-[2px] border-[1.5px] pointer-events-none transition-shadow ${
                 isActiveCol
-                  ? isMulti
-                    ? 'border-indigo-600 bg-indigo-500/15 ring-2 ring-indigo-400/50'
-                    : 'border-blue-600 bg-blue-500/15 ring-2 ring-blue-400/50'
-                  : isMulti
-                  ? 'border-indigo-600/85 bg-indigo-500/10'
+                  ? 'border-blue-600 bg-blue-500/15 ring-2 ring-blue-400/45'
                   : 'border-blue-600/85 bg-blue-500/10'
               }`}
             >
@@ -2173,7 +2298,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                   onPointerDown={(e) => e.stopPropagation()}
                   onMouseDown={(e) => e.stopPropagation()}
                   style={{ top: '-20px', left: '-1px' }}
-                  className="pointer-events-auto absolute inline-flex items-center gap-0.5 px-1 h-[19px] rounded-t bg-slate-800 hover:bg-indigo-600 text-white text-[10px] font-semibold shadow-sm whitespace-nowrap select-none transition-colors"
+                  className="pointer-events-auto absolute inline-flex items-center gap-0.5 px-1 h-[19px] rounded-t bg-slate-100 hover:bg-blue-600 text-slate-700 hover:text-white border border-slate-300 hover:border-blue-600 text-[10px] font-semibold shadow-sm whitespace-nowrap select-none transition-colors"
                 >
                   <button
                     type="button"
@@ -2194,7 +2319,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                       e.stopPropagation();
                       void handleCopy('plain', col.id, idx + 1);
                     }}
-                    className="p-0.5 rounded hover:bg-white/20 transition-colors"
+                    className="p-0.5 rounded hover:bg-black/10 transition-colors"
                   >
                     <Copy className="w-2.5 h-2.5" />
                   </button>
@@ -2205,7 +2330,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                       e.stopPropagation();
                       handleRemoveColumn(col.id);
                     }}
-                    className="p-0.5 rounded hover:bg-red-500/90 transition-colors"
+                    className="p-0.5 rounded hover:bg-red-500 hover:text-white transition-colors"
                   >
                     <X className="w-2.5 h-2.5" />
                   </button>
@@ -2218,7 +2343,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                   onPointerDown={(e) => e.stopPropagation()}
                   onMouseDown={(e) => e.stopPropagation()}
                   style={{ top: '-20px', left: '-1px' }}
-                  className="pointer-events-auto absolute inline-flex items-center gap-0.5 px-1.5 h-[19px] rounded-t bg-indigo-600 text-white text-[10px] font-semibold shadow-sm whitespace-nowrap select-none"
+                  className="pointer-events-auto absolute inline-flex items-center gap-0.5 px-1.5 h-[19px] rounded-t bg-blue-600 text-white text-[10px] font-semibold shadow-sm whitespace-nowrap select-none"
                 >
                   <span>#{idx + 1}</span>
                   <button
@@ -2228,7 +2353,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                       e.stopPropagation();
                       void handleCopy('plain', col.id, idx + 1);
                     }}
-                    className="ml-0.5 p-0.5 rounded hover:bg-indigo-500 transition-colors"
+                    className="ml-0.5 p-0.5 rounded hover:bg-blue-700 transition-colors"
                   >
                     <Copy className="w-2.5 h-2.5" />
                   </button>
@@ -2259,8 +2384,8 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                   style={{ top: '-17px', left: '-1px' }}
                   className={`pointer-events-auto absolute inline-flex items-center px-1 h-[16px] rounded-t text-[9.5px] font-bold leading-none shadow-sm select-none transition-colors ${
                     isActiveCol
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-indigo-600/80 hover:bg-indigo-600 text-white'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-blue-600/85 hover:bg-blue-600 text-white'
                   }`}
                 >
                   #{idx + 1}
@@ -2302,9 +2427,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                   ? layout.leftPx
                   : layout.leftPx + layout.widthPx;
               const strokeColor = isActiveCol
-                ? isMulti
-                  ? '#4F46E5'
-                  : '#2563EB'
+                ? '#2563EB'
                 : 'rgba(100, 116, 139, 0.7)';
 
               return (
@@ -2337,6 +2460,16 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
             const isActiveCol =
               activeColId === col.id || draggingSidecar?.colId === col.id;
             const isDraggingThis = draggingSidecar?.colId === col.id;
+            const colStats = grid.columnStatsById[col.id] ?? {
+              rowCount: col.rows.length,
+              numericCount: 0,
+              sum: 0,
+              formattedSum: '0',
+            };
+            const headerAnchorStyle =
+              layout.leftPx + layout.widthPx >= widthPx - 28
+                ? { right: '-1px', left: 'auto' as const }
+                : { left: '-1px' };
 
             return (
               <div
@@ -2354,14 +2487,45 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                   zIndex: sidecarZ,
                   overflow: 'visible',
                 }}
-                className={`pointer-events-auto absolute rounded-b-md rounded-tr-md bg-white/95 backdrop-blur-[2px] border shadow-lg px-1 transition-shadow ${
+                className={`pointer-events-auto absolute rounded-b-md bg-white/95 backdrop-blur-[2px] border shadow-lg px-1 transition-shadow ${
                   isActiveCol
-                    ? isMulti
-                      ? 'border-indigo-500 ring-1 ring-indigo-400/40 shadow-xl'
-                      : 'border-blue-500 ring-1 ring-blue-400/40 shadow-xl'
-                    : 'border-slate-300/95'
+                    ? 'border-blue-500 ring-1 ring-blue-400/40 shadow-xl'
+                    : 'border-slate-300'
                 }`}
               >
+                {/* Per-Column Compact Stats Strip (stacked above drag header so Y-locked row inputs never shift) */}
+                <div
+                  style={{
+                    top: '-38px',
+                    ...headerAnchorStyle,
+                    minWidth: 'calc(100% + 2px)',
+                  }}
+                  title={
+                    colStats.numericCount > 0
+                      ? `Column #${colIdx + 1}: ${colStats.rowCount} ${
+                          colStats.rowCount === 1 ? 'row' : 'rows'
+                        } · ${colStats.numericCount} numeric · Sum ${colStats.formattedSum}`
+                      : `Column #${colIdx + 1}: ${colStats.rowCount} ${
+                          colStats.rowCount === 1 ? 'row' : 'rows'
+                        }`
+                  }
+                  className={`absolute h-[18px] px-1.5 rounded-t border border-b-0 flex items-center gap-1 text-[10px] font-medium tabular-nums whitespace-nowrap select-none shadow-sm ${
+                    isActiveCol
+                      ? 'bg-blue-50/95 border-blue-500 text-blue-700'
+                      : 'bg-white/95 border-slate-300 text-slate-600'
+                  }`}
+                >
+                  <span>
+                    {colStats.rowCount} {colStats.rowCount === 1 ? 'row' : 'rows'}
+                  </span>
+                  {colStats.numericCount > 0 && (
+                    <>
+                      <span className={isActiveCol ? 'text-blue-400' : 'text-slate-400'}>·</span>
+                      <span className="font-semibold">Σ {colStats.formattedSum}</span>
+                    </>
+                  )}
+                </div>
+
                 {/* Compact Horizontal-Only Drag Header Bar */}
                 <div
                   onPointerDown={(e) => {
@@ -2381,19 +2545,15 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                   title="Drag horizontally to reposition sidecar (rows stay Y-locked to PDF)"
                   style={{
                     top: '-20px',
-                    ...(layout.leftPx + layout.widthPx >= widthPx - 28
-                      ? { right: '-1px', left: 'auto' }
-                      : { left: '-1px' }),
+                    ...headerAnchorStyle,
                     minWidth: 'calc(100% + 2px)',
                   }}
-                  className={`absolute h-[20px] px-1 rounded-t flex items-center justify-between gap-0.5 text-[10px] font-semibold text-white whitespace-nowrap select-none shadow-sm ${
+                  className={`absolute h-[20px] px-1 flex items-center justify-between gap-0.5 text-[10px] font-semibold whitespace-nowrap select-none shadow-sm transition-colors ${
                     isDraggingThis ? 'cursor-grabbing' : 'cursor-grab'
                   } ${
                     isActiveCol
-                      ? isMulti
-                        ? 'bg-indigo-600'
-                        : 'bg-blue-600'
-                      : 'bg-slate-700 hover:bg-slate-800'
+                      ? 'bg-blue-600 text-white border border-blue-600'
+                      : 'bg-slate-100 text-slate-700 border border-slate-300 hover:bg-slate-200/80'
                   }`}
                 >
                   <span className="inline-flex items-center gap-0.5 pointer-events-none">
@@ -2409,7 +2569,9 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                         e.stopPropagation();
                         handleFlipSide(col.id, layout.effectiveSide);
                       }}
-                      className="flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-white/20 transition-colors cursor-pointer"
+                      className={`flex items-center justify-center w-[15px] h-[15px] rounded transition-colors cursor-pointer ${
+                        isActiveCol ? 'hover:bg-white/20' : 'hover:bg-slate-300/70'
+                      }`}
                     >
                       <ArrowLeftRight className="w-2.5 h-2.5" />
                     </button>
@@ -2420,7 +2582,9 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                         e.stopPropagation();
                         handleToggleCollapseCol(col.id, true);
                       }}
-                      className="flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-white/20 transition-colors cursor-pointer"
+                      className={`flex items-center justify-center w-[15px] h-[15px] rounded transition-colors cursor-pointer ${
+                        isActiveCol ? 'hover:bg-white/20' : 'hover:bg-slate-300/70'
+                      }`}
                     >
                       <Minus className="w-2.5 h-2.5" />
                     </button>
@@ -2431,7 +2595,9 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                         e.stopPropagation();
                         void handleCopy('plain', col.id, colIdx + 1);
                       }}
-                      className="flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-white/20 transition-colors cursor-pointer"
+                      className={`flex items-center justify-center w-[15px] h-[15px] rounded transition-colors cursor-pointer ${
+                        isActiveCol ? 'hover:bg-white/20' : 'hover:bg-slate-300/70'
+                      }`}
                     >
                       <Copy className="w-2.5 h-2.5" />
                     </button>
@@ -2446,7 +2612,11 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                           handleClearDone();
                         }
                       }}
-                      className="flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-red-500/90 transition-colors cursor-pointer"
+                      className={`flex items-center justify-center w-[15px] h-[15px] rounded transition-colors cursor-pointer ${
+                        isActiveCol
+                          ? 'hover:bg-red-500/90'
+                          : 'hover:bg-red-100 hover:text-red-600'
+                      }`}
                     >
                       <X className="w-2.5 h-2.5" />
                     </button>
@@ -2463,7 +2633,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
             );
           })}
 
-        {/* 3. Master Floating Action Pill (Single-line, grows upward, shifts left instead of wrapping) */}
+        {/* 3. Master Floating Action Pill (White & Blue theme; single-line, grows upward, shifts left instead of wrapping) */}
         <div
           ref={pillRef}
           onPointerDown={(e) => e.stopPropagation()}
@@ -2474,16 +2644,16 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
             transform: flipPillBelow ? undefined : 'translateY(-100%)',
             zIndex: pillZ,
           }}
-          className="pointer-events-auto absolute inline-flex flex-nowrap items-center gap-1 px-1.5 py-0.5 rounded-lg bg-slate-900/95 text-white border border-slate-700/85 shadow-xl text-[11px] whitespace-nowrap select-none"
+          className="pointer-events-auto absolute inline-flex flex-nowrap items-center gap-1 px-1.5 py-0.5 rounded-lg bg-white/98 text-slate-700 border border-slate-300 shadow-lg text-[11px] whitespace-nowrap select-none"
         >
-          {/* Compact Live Count · Sum Badge (auto-hides when no numeric values) */}
-          {grid.numericCount > 0 && (
+          {/* Compact Live Count · Sum Badge (shown ONLY in Single-Column mode while Compare is collapsed) */}
+          {showPillStatsBadge && (
             <span
               title={`${grid.rowCount} rows · ${grid.numericCount} numeric values · Sum: ${grid.formattedSum}`}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-emerald-300 font-medium tabular-nums whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-700 font-medium tabular-nums whitespace-nowrap"
             >
               <span>{grid.rowCount}</span>
-              <span className="text-slate-500">·</span>
+              <span className="text-blue-300">·</span>
               <span>Σ {grid.formattedSum}</span>
             </span>
           )}
@@ -2503,8 +2673,8 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
             }
             className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-medium transition-colors whitespace-nowrap ${
               selection.compareOpen
-                ? 'bg-blue-600 text-white hover:bg-blue-500'
-                : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                ? 'bg-blue-600 text-white hover:bg-blue-700'
+                : 'bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100'
             }`}
           >
             <Eye className="w-3 h-3 shrink-0" />
@@ -2526,35 +2696,37 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
             }
             className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-medium transition-colors whitespace-nowrap ${
               selection.cleanNumbers
-                ? 'bg-emerald-600/90 text-white hover:bg-emerald-500'
-                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                ? 'bg-blue-600 text-white hover:bg-blue-700'
+                : 'bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100'
             }`}
           >
             <Sparkles className="w-3 h-3 shrink-0" />
             <span>{selection.cleanNumbers ? 'Clean' : 'Raw'}</span>
           </button>
 
-          {/* Blanks Toggle */}
-          <button
-            type="button"
-            title={
-              selection.keepBlankRows
-                ? 'Blank Rows: Keep (inserts blank slots for gaps >= 1.8× median pitch) — click to Skip'
-                : 'Blank Rows: Skip — click to Keep blank row gaps'
-            }
-            onClick={() =>
-              onChangeSelection((prev) =>
-                prev ? { ...prev, keepBlankRows: !prev.keepBlankRows } : prev
-              )
-            }
-            className={`inline-flex items-center px-1.5 py-0.5 rounded font-medium transition-colors whitespace-nowrap ${
-              selection.keepBlankRows
-                ? 'bg-amber-600/90 text-white hover:bg-amber-500'
-                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-            }`}
-          >
-            <span>Blanks</span>
-          </button>
+          {/* Blanks Toggle (Single-Column mode only) */}
+          {showBlanksButton && (
+            <button
+              type="button"
+              title={
+                selection.keepBlankRows
+                  ? 'Blank Rows: Keep (inserts blank slots for gaps >= 1.8× median pitch) — click to Skip'
+                  : 'Blank Rows: Skip — click to Keep blank row gaps'
+              }
+              onClick={() =>
+                onChangeSelection((prev) =>
+                  prev ? { ...prev, keepBlankRows: !prev.keepBlankRows } : prev
+                )
+              }
+              className={`inline-flex items-center px-1.5 py-0.5 rounded font-medium transition-colors whitespace-nowrap ${
+                selection.keepBlankRows
+                  ? 'bg-blue-600 text-white hover:bg-blue-700'
+                  : 'bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <span>Blanks</span>
+            </button>
+          )}
 
           {/* + Col (Single-Column Mode) */}
           {!isMulti && (
@@ -2562,20 +2734,20 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
               type="button"
               title="Add another column (promotes to Multi-Column mode keeping Column 1)"
               onClick={handlePromoteToMulti}
-              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-600/90 hover:bg-indigo-500 text-white font-medium transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100 font-medium transition-colors whitespace-nowrap"
             >
               <Plus className="w-3 h-3 shrink-0" />
               <span>Col</span>
             </button>
           )}
 
-          {/* Sort (Multi-Column Mode) */}
-          {isMulti && columns.length >= 2 && (
+          {/* Sort (Multi-Column Mode, ONLY when columns are out of left-to-right order) */}
+          {isColumnsOutOfOrder && (
             <button
               type="button"
-              title="Sort columns left to right"
+              title="Copy order currently matches the order you drew these columns. Click to reorder them left-to-right for copying."
               onClick={handleSortLeftToRight}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100 font-medium transition-colors whitespace-nowrap"
             >
               <ArrowLeftRight className="w-3 h-3 shrink-0" />
               <span>Sort</span>
@@ -2588,32 +2760,58 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
               type="button"
               title="Merge last auto-split drag back into a single column"
               onClick={onMergeLastSplit}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 hover:bg-amber-500/30 text-amber-200 font-medium transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100 font-medium transition-colors whitespace-nowrap"
             >
               <Layers className="w-3 h-3 shrink-0" />
               <span>Merge</span>
             </button>
           )}
 
-          <span className="h-3.5 w-px bg-slate-700 mx-0.5 shrink-0" />
+          {/* High-Accuracy Cropped Column OCR */}
+          {onRunColumnOcr && (
+            <button
+              type="button"
+              disabled={isRunningOcr}
+              title={
+                isRunningOcr
+                  ? 'Running high-accuracy OCR on selected column(s)...'
+                  : 'Run high-accuracy OCR on the selected column box(es) (great for scans or garbled PDF text)'
+              }
+              onClick={() => void onRunColumnOcr()}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-medium transition-colors whitespace-nowrap disabled:opacity-60 disabled:cursor-wait ${
+                isRunningOcr || bands.length === 0
+                  ? 'bg-blue-50 text-blue-700 border border-blue-300 hover:bg-blue-100'
+                  : 'bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              {isRunningOcr ? (
+                <Loader2 className="w-3 h-3 shrink-0 animate-spin" />
+              ) : (
+                <ScanText className="w-3 h-3 shrink-0" />
+              )}
+              <span>{isRunningOcr ? 'OCR…' : 'OCR'}</span>
+            </button>
+          )}
+
+          <span className="h-3.5 w-px bg-slate-200 mx-0.5 shrink-0" />
 
           {/* Copy (Excel Plain TSV) */}
           <button
             type="button"
             title="Copy plain tab-separated text for Excel (Ctrl+C)"
             onClick={() => void handleCopy('plain')}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-semibold transition-colors whitespace-nowrap"
           >
             <Copy className="w-3 h-3 shrink-0" />
             <span>Copy</span>
           </button>
 
-          {/* Rich (HTML Table + TSV) */}
+          {/* Rich (HTML Table + TSV with PDF styling & text colors) */}
           <button
             type="button"
-            title="Copy formatted HTML table + plain TSV"
+            title="Copy formatted HTML table + plain TSV (preserves PDF fonts, bold/italic & colors)"
             onClick={() => void handleCopy('rich')}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-100 font-medium transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100 font-medium transition-colors whitespace-nowrap"
           >
             <Table2 className="w-3 h-3 shrink-0" />
             <span>Rich</span>
@@ -2625,7 +2823,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
             aria-label="Clear column selection"
             title="Clear selection & exit Column Select mode (Esc)"
             onClick={handleClearDone}
-            className="inline-flex items-center justify-center w-5 h-5 rounded bg-slate-800 hover:bg-red-600/90 text-slate-300 hover:text-white transition-colors shrink-0"
+            className="inline-flex items-center justify-center w-5 h-5 rounded text-slate-500 hover:bg-red-50 hover:text-red-600 transition-colors shrink-0"
           >
             <X className="w-3 h-3" />
           </button>
@@ -2703,6 +2901,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onChangeColumnSelection,
   onSelectColumnMode,
   onColumnSelectionToast,
+  textSelectIncludeTextAnnots = false,
+  textSelectCopyFormat = 'plain',
+  onHoveredAnnotChange,
+  onHandInteractionTarget,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -2724,8 +2926,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
   const activeToolRef = useRef<ToolId>(activeTool);
   const globalSnapEnabledRef = useRef<boolean>(globalSnapEnabled);
+  const columnSelectionRef = useRef<ColumnSelectionState | null>(columnSelection);
   activeToolRef.current = activeTool;
   globalSnapEnabledRef.current = globalSnapEnabled;
+  columnSelectionRef.current = columnSelection;
 
   const pageTriageRef = useRef<PageTriageInfo | null>(null);
   const checkedBlankWhiteDocRef = useRef<PDFDocumentProxy | null>(null);
@@ -3007,6 +3211,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     (annot: PdfAnnotation): boolean => {
       if (isArmedCursorPaste) return true;
       if (isArmedSavedText) return true;
+      if (activeTool === 'text-select') {
+        // Text Select (regular, single-column, multi-column) always bypasses annotation
+        // hover glow, move drags, resize handles, and annotation context menus so clicks
+        // and drags pass straight through to the PDF/OCR text layer.
+        return true;
+      }
+      if (activeTool === 'highlight') return true;
       if (activeTool === 'typewriter') {
         // Plain Typewriter: allow selecting/editing existing typewriter & textbox annotations,
         // while bypassing shapes/highlights/lines/stamps so text can be placed over them cleanly.
@@ -3128,7 +3339,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     }
   }, [hoveredAnnotId, pageAnnotations, shouldBypassAnnotationHit]);
 
-  useEffect(() => () => setHoveredAnnotId(null), []);
+  useEffect(() => {
+    onHoveredAnnotChange?.(pageNumber, hoveredAnnotId);
+  }, [hoveredAnnotId, pageNumber, onHoveredAnnotChange]);
+
+  useEffect(
+    () => () => {
+      setHoveredAnnotId(null);
+      onHoveredAnnotChange?.(pageNumber, null);
+    },
+    [pageNumber, onHoveredAnnotChange]
+  );
 
   const lastFittedEditAnnotIdRef = useRef<string | null>(null);
 
@@ -3233,6 +3454,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
           nextSpans.push({
             key: `span-${pageNumber}-${idx}`,
+            itemIdx: idx,
             str: item.str,
             leftPct: (leftPt / pageW) * 100,
             topPct: (topPt / pageH) * 100,
@@ -5475,15 +5697,55 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       sel.removeAllRanges();
       return;
     }
+    if (activeTool === 'hand') {
+      onHandInteractionTarget?.('text');
+    }
+    if (
+      textSelectCopyFormat === 'rich' &&
+      !isPdfDocDestroyed(pdfDoc) &&
+      pageNumber >= 1 &&
+      pageNumber <= (pdfDoc.numPages || 0)
+    ) {
+      void pdfDoc
+        .getPage(pageNumber)
+        .then((page) => ensurePageTextColors(page, docKey, docRevision, pageNumber))
+        .catch(() => {
+          // Ignore background rich-style hydration errors
+        });
+    }
   }, [
     activeTool,
     activeStyle,
+    docKey,
+    docRevision,
     heightPx,
     onAddAnnotation,
+    onHandInteractionTarget,
     onSelectAnnotations,
     pageNumber,
+    pdfDoc,
+    textSelectCopyFormat,
     widthPx,
   ]);
+
+  // Eagerly hydrate text colors & faux-bold rendering modes in background when Rich Text copy format is active
+  useEffect(() => {
+    if (textSelectCopyFormat !== 'rich' || !isPrimaryPage) return;
+    if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) return;
+    let cancelled = false;
+    void pdfDoc
+      .getPage(pageNumber)
+      .then((page) => {
+        if (cancelled) return;
+        return ensurePageTextColors(page, docKey, docRevision, pageNumber);
+      })
+      .catch(() => {
+        // Ignore background rich-style hydration errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [textSelectCopyFormat, isPrimaryPage, pdfDoc, docKey, docRevision, pageNumber]);
 
   const handleTextLayerCopy = useCallback(
     (e: React.ClipboardEvent<HTMLDivElement>) => {
@@ -5495,11 +5757,20 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       e.stopPropagation();
       if (e.clipboardData) {
         e.clipboardData.setData('text/plain', normalizedText);
-        e.clipboardData.setData('text/html', buildCleanClipboardHtml(normalizedText));
+        if (textSelectCopyFormat === 'rich') {
+          const styledHtml = buildStyledSelectionHtml(
+            sel,
+            (pNum) => getPageUniversalData(docKey, docRevision, pNum)?.textItems
+          );
+          e.clipboardData.setData(
+            'text/html',
+            styledHtml || buildCleanClipboardHtml(normalizedText)
+          );
+        }
       }
       onTextCopied?.(normalizedText);
     },
-    [onTextCopied]
+    [docKey, docRevision, onTextCopied, textSelectCopyFormat]
   );
 
   const handleTextLayerMouseUpRef = useRef(handleTextLayerMouseUp);
@@ -6343,26 +6614,44 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             }
           }
           const pageOcr = ocrBlocks.filter((b) => b.pageNumber === pageNumber);
+          const includeTextAnnots = textSelectIncludeTextAnnots
+            ? pageAnnotations.filter(
+                (a) => a.type === 'typewriter' || a.type === 'textbox'
+              )
+            : undefined;
           const atoms = collectColumnTextAtoms(
             hubData?.textItems,
             pageOcr,
             baseSize.width,
-            baseSize.height
+            baseSize.height,
+            includeTextAnnots
           );
 
           if (dragMode === 'single') {
             const box = extractColumnBoxFromRect(atoms, rectPt);
-            onChangeColumnSelection?.((prev) => ({
+            const prevSel = columnSelectionRef.current;
+            const nextSelection: ColumnSelectionState = {
               pageNumber,
               mode: 'single',
               columns: [box],
               compareOpen: false,
-              cleanNumbers: prev ? prev.cleanNumbers : true,
-              keepBlankRows: prev ? prev.keepBlankRows : false,
+              cleanNumbers: prevSel ? prevSel.cleanNumbers : true,
+              keepBlankRows: prevSel ? prevSel.keepBlankRows : false,
               manualEdits: {},
               dismissedBlankKeys: {},
               lastSplitGroup: null,
-            }));
+            };
+            onChangeColumnSelection?.(nextSelection);
+            const immediateGrid = buildAlignedColumnGrid(nextSelection);
+            if (immediateGrid.rowCount > 0) {
+              void copyColumnSelectionToClipboard(immediateGrid, 'plain').then((res) => {
+                if (res.ok) {
+                  onColumnSelectionToast?.(
+                    `Copied ${res.rowCount} ${res.rowCount === 1 ? 'row' : 'rows'} for Excel`
+                  );
+                }
+              });
+            }
           } else {
             const splitRects = detectMultiColumnSplits(atoms, rectPt, baseSize.width);
             const isAutoSplit = splitRects.length >= 2;
@@ -6570,6 +6859,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     ocrBlocks,
     onChangeColumnSelection,
     onColumnSelectionToast,
+    textSelectIncludeTextAnnots,
   ]);
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -6625,6 +6915,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       const targetEl = e.target as HTMLElement | null;
       if (targetEl?.closest('.pdf-text-layer span')) {
         setIsTextSelectingInHand(true);
+        onHandInteractionTarget?.('text');
         onSelectAnnotations([]);
         return;
       }
@@ -6971,6 +7262,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     if (shouldBypassAnnotationHit(annot)) return;
     if (editingAnnotId === annot.id) return;
     e.stopPropagation();
+    if (activeTool === 'hand') {
+      onHandInteractionTarget?.('annotation');
+    }
 
     let nextSelected: string[];
     if (e.shiftKey) {
@@ -7043,11 +7337,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
       }
       const pageOcr = ocrBlocks.filter((b) => b.pageNumber === pageNumber);
+      const includeTextAnnots = textSelectIncludeTextAnnots
+        ? pageAnnotations.filter(
+            (a) => a.type === 'typewriter' || a.type === 'textbox'
+          )
+        : undefined;
       const atoms = collectColumnTextAtoms(
         hubData?.textItems,
         pageOcr,
         baseSize.width,
-        baseSize.height
+        baseSize.height,
+        includeTextAnnots
       );
       const mergedBox = extractColumnBoxFromRect(atoms, splitGroup.sourceRectPt);
       const splitIdSet = new Set(splitGroup.boxIds);
@@ -7073,6 +7373,221 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     docRevision,
     pdfDoc,
     ocrBlocks,
+    pageAnnotations,
+    textSelectIncludeTextAnnots,
+    baseSize.width,
+    baseSize.height,
+    onChangeColumnSelection,
+    onColumnSelectionToast,
+  ]);
+
+  const handleCopyRichColumnSelection = useCallback(async () => {
+    const currentSel = columnSelectionRef.current;
+    if (!currentSel || currentSel.pageNumber !== pageNumber || currentSel.columns.length === 0) {
+      return;
+    }
+
+    let hydratedTextItems = getPageUniversalData(docKey, docRevision, pageNumber)?.textItems;
+    if (
+      !isPdfDocDestroyed(pdfDoc) &&
+      pageNumber >= 1 &&
+      pageNumber <= (pdfDoc.numPages || 0)
+    ) {
+      try {
+        const page = await pdfDoc.getPage(pageNumber);
+        hydratedTextItems = await ensurePageTextColors(page, docKey, docRevision, pageNumber);
+      } catch {
+        // Fall back to existing hub textItems
+      }
+    }
+
+    const latestSel = columnSelectionRef.current;
+    if (!latestSel || latestSel.pageNumber !== pageNumber || latestSel.columns.length === 0) {
+      return;
+    }
+
+    const pageOcr = ocrBlocks.filter((b) => b.pageNumber === pageNumber);
+    const includeTextAnnots = textSelectIncludeTextAnnots
+      ? pageAnnotations.filter(
+          (a) => a.type === 'typewriter' || a.type === 'textbox'
+        )
+      : undefined;
+    const atoms = collectColumnTextAtoms(
+      hydratedTextItems,
+      pageOcr,
+      baseSize.width,
+      baseSize.height,
+      includeTextAnnots
+    );
+
+    const hydratedColumns = latestSel.columns.map((col) => {
+      const reextracted = extractColumnBoxFromRect(atoms, col.rectPt, {
+        boxId: col.id,
+        splitGroupId: col.splitGroupId,
+      });
+      if (reextracted.rows.length === col.rows.length) {
+        return {
+          ...col,
+          rows: col.rows.map((oldRow, rIdx) => {
+            const fresh = reextracted.rows[rIdx];
+            return {
+              ...oldRow,
+              ...(fresh.fontFamily || oldRow.fontFamily
+                ? { fontFamily: fresh.fontFamily || oldRow.fontFamily }
+                : {}),
+              ...(fresh.fontSizePt !== undefined || oldRow.fontSizePt !== undefined
+                ? { fontSizePt: fresh.fontSizePt ?? oldRow.fontSizePt }
+                : {}),
+              ...(fresh.isBold || oldRow.isBold ? { isBold: true } : {}),
+              ...(fresh.isItalic || oldRow.isItalic ? { isItalic: true } : {}),
+              ...(fresh.color ? { color: fresh.color } : {}),
+            };
+          }),
+        };
+      }
+      if (reextracted.rows.length === 0 && col.rows.length > 0) {
+        return col;
+      }
+      return reextracted;
+    });
+
+    const hydratedSelection: ColumnSelectionState = {
+      ...latestSel,
+      columns: hydratedColumns,
+    };
+    onChangeColumnSelection?.(hydratedSelection);
+
+    const richGrid = buildAlignedColumnGrid(hydratedSelection);
+    const res = await copyColumnSelectionToClipboard(richGrid, 'rich');
+    if (!res.ok) {
+      onColumnSelectionToast?.('Unable to copy to clipboard.');
+      return;
+    }
+    onColumnSelectionToast?.(
+      `Copied Rich Table (${res.rowCount} ${res.rowCount === 1 ? 'row' : 'rows'}${
+        res.colCount > 1 ? ` × ${res.colCount} cols` : ''
+      })`
+    );
+  }, [
+    pageNumber,
+    docKey,
+    docRevision,
+    pdfDoc,
+    ocrBlocks,
+    pageAnnotations,
+    textSelectIncludeTextAnnots,
+    baseSize.width,
+    baseSize.height,
+    onChangeColumnSelection,
+    onColumnSelectionToast,
+  ]);
+
+  const [isRunningColumnOcr, setIsRunningColumnOcr] = useState(false);
+  const isRunningColumnOcrRef = useRef(false);
+
+  const handleRunColumnOcr = useCallback(async () => {
+    if (isRunningColumnOcrRef.current) return;
+    const startSel = columnSelectionRef.current;
+    if (!startSel || startSel.pageNumber !== pageNumber || startSel.columns.length === 0) {
+      return;
+    }
+    if (
+      isPdfDocDestroyed(pdfDoc) ||
+      pageNumber < 1 ||
+      pageNumber > (pdfDoc.numPages || 0)
+    ) {
+      onColumnSelectionToast?.('Page is not ready for OCR.');
+      return;
+    }
+
+    isRunningColumnOcrRef.current = true;
+    setIsRunningColumnOcr(true);
+    try {
+      const page = await pdfDoc.getPage(pageNumber);
+      const engine = getOcrGeometryEngine();
+      const targetColumns = startSel.columns;
+      const oldRowIds = new Set<string>();
+      for (const col of targetColumns) {
+        for (const r of col.rows) {
+          oldRowIds.add(r.id);
+        }
+      }
+
+      const ocrColumns = [];
+      for (let i = 0; i < targetColumns.length; i++) {
+        const col = targetColumns[i];
+        const regionBlocks = await engine.recognizePdfRegion({
+          page,
+          pageNumber,
+          rectPt: col.rectPt,
+        });
+        const ocrAtoms = collectColumnTextAtoms(
+          null,
+          regionBlocks,
+          baseSize.width,
+          baseSize.height
+        );
+        const extracted = extractColumnBoxFromRect(ocrAtoms, col.rectPt, {
+          boxId: col.id,
+          splitGroupId: col.splitGroupId,
+        });
+        ocrColumns.push(extracted);
+      }
+
+      const latestSel = columnSelectionRef.current;
+      if (!latestSel || latestSel.pageNumber !== pageNumber) return;
+
+      const cleanedManualEdits: Record<string, string> = {};
+      for (const [k, v] of Object.entries(latestSel.manualEdits)) {
+        const belongsToReplacedCol = targetColumns.some(
+          (c) => k.startsWith(`${c.id}::`) || oldRowIds.has(k)
+        );
+        if (!belongsToReplacedCol) {
+          cleanedManualEdits[k] = v;
+        }
+      }
+
+      const nextSelection: ColumnSelectionState = {
+        ...latestSel,
+        columns: ocrColumns,
+        compareOpen: true,
+        manualEdits: cleanedManualEdits,
+        dismissedBlankKeys: {},
+      };
+      onChangeColumnSelection?.(nextSelection);
+
+      const ocrGrid = buildAlignedColumnGrid(nextSelection);
+      if (ocrGrid.rowCount === 0) {
+        onColumnSelectionToast?.('OCR found no text in the selected region.');
+        return;
+      }
+
+      if (nextSelection.mode === 'single') {
+        const copyRes = await copyColumnSelectionToClipboard(ocrGrid, 'plain');
+        if (copyRes.ok) {
+          onColumnSelectionToast?.(
+            `OCR extracted & copied ${copyRes.rowCount} ${copyRes.rowCount === 1 ? 'row' : 'rows'}`
+          );
+        } else {
+          onColumnSelectionToast?.(
+            `OCR extracted ${ocrGrid.rowCount} ${ocrGrid.rowCount === 1 ? 'row' : 'rows'}`
+          );
+        }
+      } else {
+        onColumnSelectionToast?.(
+          `OCR extracted ${ocrGrid.rowCount} ${ocrGrid.rowCount === 1 ? 'row' : 'rows'} across ${ocrColumns.length} ${ocrColumns.length === 1 ? 'column' : 'columns'}`
+        );
+      }
+    } catch (err) {
+      console.error('[ColumnOCR] Cropped OCR failed:', err);
+      onColumnSelectionToast?.('OCR failed for the selected column.');
+    } finally {
+      isRunningColumnOcrRef.current = false;
+      setIsRunningColumnOcr(false);
+    }
+  }, [
+    pageNumber,
+    pdfDoc,
     baseSize.width,
     baseSize.height,
     onChangeColumnSelection,
@@ -7938,6 +8453,30 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           annot.type === 'checkmark' ||
           annot.type === 'ink'
         ) {
+          const isPerimeterShape =
+            annot.type === 'rect' || annot.type === 'oval' || annot.type === 'cloud';
+          const shapeDefaultFillOp = annot.type === 'rect' ? 1 : 0.35;
+          const shapeFillOp = (annot.style.fillOpacity ?? shapeDefaultFillOp) * opacity;
+          const isUnfilled =
+            isPerimeterShape && (fill === 'none' || !hasFill || shapeFillOp <= 0.001);
+          const perimeterHitStrokeWidth = Math.max(12, sw + 10);
+          const handlePerimeterPointerEnter = () => {
+            if (!bypassHit) setHoveredAnnotId(annot.id);
+          };
+          const handlePerimeterPointerLeave = () => {
+            setHoveredAnnotId((prev) => (prev === annot.id ? null : prev));
+          };
+          const handlePerimeterPointerDown = (e: React.PointerEvent<SVGElement>) => {
+            startMoveAnnotation(e, annot);
+          };
+          const handlePerimeterContextMenu = (e: React.MouseEvent<SVGElement>) => {
+            if (bypassHit) return;
+            e.preventDefault();
+            e.stopPropagation();
+            onSelectAnnotations([annot.id]);
+            onAnnotationContextMenu(e, annot);
+          };
+
           let shapeSvgBody: React.ReactNode = null;
           if (annot.type === 'rect') {
             const fillOp = (annot.style.fillOpacity ?? 1) * opacity;
@@ -7976,6 +8515,23 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   fill={fill}
                   fillOpacity={fill !== 'none' ? fillOp : 0}
                 />
+                {isUnfilled && !bypassHit && (
+                  <rect
+                    x={x}
+                    y={y}
+                    width={Math.max(2, wRaw)}
+                    height={Math.max(2, hRaw)}
+                    fill="none"
+                    stroke="transparent"
+                    strokeWidth={perimeterHitStrokeWidth}
+                    pointerEvents="stroke"
+                    style={{ pointerEvents: 'stroke', cursor: 'move' }}
+                    onPointerEnter={handlePerimeterPointerEnter}
+                    onPointerLeave={handlePerimeterPointerLeave}
+                    onPointerDown={handlePerimeterPointerDown}
+                    onContextMenu={handlePerimeterContextMenu}
+                  />
+                )}
               </>
             );
           } else if (annot.type === 'oval') {
@@ -8013,6 +8569,23 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   fill={fill}
                   fillOpacity={fill !== 'none' ? fillOp : 0}
                 />
+                {isUnfilled && !bypassHit && (
+                  <ellipse
+                    cx={x + wRaw / 2}
+                    cy={y + hRaw / 2}
+                    rx={Math.max(1, wRaw / 2)}
+                    ry={Math.max(1, hRaw / 2)}
+                    fill="none"
+                    stroke="transparent"
+                    strokeWidth={perimeterHitStrokeWidth}
+                    pointerEvents="stroke"
+                    style={{ pointerEvents: 'stroke', cursor: 'move' }}
+                    onPointerEnter={handlePerimeterPointerEnter}
+                    onPointerLeave={handlePerimeterPointerLeave}
+                    onPointerDown={handlePerimeterPointerDown}
+                    onContextMenu={handlePerimeterContextMenu}
+                  />
+                )}
               </>
             );
           } else if (annot.type === 'cloud') {
@@ -8036,6 +8609,20 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   fill={fill}
                   fillOpacity={fill !== 'none' ? fillOp : 0}
                 />
+                {isUnfilled && !bypassHit && (
+                  <path
+                    d={cloudD}
+                    fill="none"
+                    stroke="transparent"
+                    strokeWidth={perimeterHitStrokeWidth}
+                    pointerEvents="stroke"
+                    style={{ pointerEvents: 'stroke', cursor: 'move' }}
+                    onPointerEnter={handlePerimeterPointerEnter}
+                    onPointerLeave={handlePerimeterPointerLeave}
+                    onPointerDown={handlePerimeterPointerDown}
+                    onContextMenu={handlePerimeterContextMenu}
+                  />
+                )}
               </>
             );
           } else if (annot.type === 'checkmark') {
@@ -8128,35 +8715,54 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   {shapeSvgBody}
                 </svg>
               )}
-              <div
-                className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
-                style={{
-                  boxSizing: 'border-box',
-                  left: `${x}px`,
-                  top: `${y}px`,
-                  width: `${w}px`,
-                  height: `${h}px`,
-                  zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
-                  boxShadow: boxShadowStyle,
-                  outline: boxOutlineStyle,
-                  outlineOffset: boxOutlineOffset,
-                  cursor: bypassHit ? undefined : 'move',
-                }}
-                onPointerEnter={() => {
-                  if (!bypassHit) setHoveredAnnotId(annot.id);
-                }}
-                onPointerLeave={() =>
-                  setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
-                }
-                onPointerDown={(e) => startMoveAnnotation(e, annot)}
-                onContextMenu={(e) => {
-                  if (bypassHit) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onSelectAnnotations([annot.id]);
-                  onAnnotationContextMenu(e, annot);
-                }}
-              />
+              {isUnfilled ? (
+                isHighlightedSelection ? (
+                  <div
+                    className="absolute pointer-events-none"
+                    style={{
+                      boxSizing: 'border-box',
+                      left: `${x}px`,
+                      top: `${y}px`,
+                      width: `${w}px`,
+                      height: `${h}px`,
+                      zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                      boxShadow: boxSelShadow,
+                      outline: boxOutlineStyle,
+                      outlineOffset: boxOutlineOffset,
+                    }}
+                  />
+                ) : null
+              ) : (
+                <div
+                  className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
+                  style={{
+                    boxSizing: 'border-box',
+                    left: `${x}px`,
+                    top: `${y}px`,
+                    width: `${w}px`,
+                    height: `${h}px`,
+                    zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                    boxShadow: boxShadowStyle,
+                    outline: boxOutlineStyle,
+                    outlineOffset: boxOutlineOffset,
+                    cursor: bypassHit ? undefined : 'move',
+                  }}
+                  onPointerEnter={() => {
+                    if (!bypassHit) setHoveredAnnotId(annot.id);
+                  }}
+                  onPointerLeave={() =>
+                    setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
+                  }
+                  onPointerDown={(e) => startMoveAnnotation(e, annot)}
+                  onContextMenu={(e) => {
+                    if (bypassHit) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onSelectAnnotations([annot.id]);
+                    onAnnotationContextMenu(e, annot);
+                  }}
+                />
+              )}
             </React.Fragment>
           );
         }
@@ -8374,6 +8980,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     annot.type === 'textbox' && Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
                   }
                   isEditing={isEditing}
+                  selectableText={
+                    textSelectIncludeTextAnnots &&
+                    activeTool === 'text-select' &&
+                    !isColumnSelectArmed &&
+                    !isEditing &&
+                    annot.type === 'textbox'
+                  }
+                  onTextSelectPointerDown={() => {
+                    if (selectedAnnotationIds.length > 0) {
+                      onSelectAnnotations([]);
+                    }
+                  }}
                   focusNonce={
                     focusTextareaRequest?.annotId === annot.id ? focusTextareaRequest.nonce : null
                   }
@@ -8555,6 +9173,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 scale={scale}
                 fitScale={typewriterFitScale}
                 isEditing={isEditing}
+                selectableText={
+                  textSelectIncludeTextAnnots &&
+                  activeTool === 'text-select' &&
+                  !isColumnSelectArmed &&
+                  !isEditing
+                }
+                onTextSelectPointerDown={() => {
+                  if (selectedAnnotationIds.length > 0) {
+                    onSelectAnnotations([]);
+                  }
+                }}
                 focusNonce={
                   focusTextareaRequest?.annotId === annot.id ? focusTextareaRequest.nonce : null
                 }
@@ -9096,12 +9725,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             y={Math.min(drawDraft.startYPt, drawDraft.curYPt) * scale}
             width={Math.abs(drawDraft.curXPt - drawDraft.startXPt) * scale}
             height={Math.abs(drawDraft.curYPt - drawDraft.startYPt) * scale}
-            fill={
-              drawDraft.mode === 'multi'
-                ? 'rgba(79, 70, 229, 0.13)'
-                : 'rgba(37, 99, 235, 0.13)'
-            }
-            stroke={drawDraft.mode === 'multi' ? '#4F46E5' : '#2563EB'}
+            fill="rgba(37, 99, 235, 0.13)"
+            stroke="#2563EB"
             strokeWidth={1.5}
             strokeDasharray="5 3"
           />
@@ -9796,6 +10421,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             onChangeSelection={onChangeColumnSelection}
             onSelectColumnMode={onSelectColumnMode}
             onMergeLastSplit={handleMergeLastSplit}
+            onCopyRich={handleCopyRichColumnSelection}
+            onRunColumnOcr={handleRunColumnOcr}
+            isRunningOcr={isRunningColumnOcr}
             onToast={onColumnSelectionToast}
           />
         )}

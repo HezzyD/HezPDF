@@ -82,6 +82,7 @@ import {
   StyleOverrideKey,
   TextCaseMode,
   TextListType,
+  TextSelectCopyFormat,
   ToolActivePresetMap,
   ToolCapLinkSettingsMap,
   ToolId,
@@ -189,7 +190,10 @@ import {
 } from './utils/settingsPersistence';
 import {
   buildAlignedColumnGrid,
+  buildStyledSelectionHtml,
+  collectColumnTextAtoms,
   copyColumnSelectionToClipboard,
+  extractRowsFromAtoms,
 } from './utils/columnSelect';
 import {
   DEFAULT_STYLE,
@@ -1286,6 +1290,56 @@ export default function App() {
   const [altPressed, setAltPressed] = useState<boolean>(false);
   const [columnSelectMode, setColumnSelectMode] = useState<ColumnSelectMode>('none');
   const [columnSelection, setColumnSelection] = useState<ColumnSelectionState | null>(null);
+  const [textSelectIncludeTextAnnots, setTextSelectIncludeTextAnnots] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('hezpdf_text_select_include_text_annots') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const handleToggleTextSelectIncludeTextAnnots = useCallback(() => {
+    setTextSelectIncludeTextAnnots((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('hezpdf_text_select_include_text_annots', String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+  const [textSelectCopyFormat, setTextSelectCopyFormat] = useState<TextSelectCopyFormat>(() => {
+    try {
+      const stored = localStorage.getItem('hezpdf_text_select_copy_format');
+      return stored === 'rich' ? 'rich' : 'plain';
+    } catch {
+      return 'plain';
+    }
+  });
+  const handleChangeTextSelectCopyFormat = useCallback((format: TextSelectCopyFormat) => {
+    setTextSelectCopyFormat(format);
+    try {
+      localStorage.setItem('hezpdf_text_select_copy_format', format);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+  const hoveredAnnotRef = useRef<{ pageNumber: number; annotId: string } | null>(null);
+  const isHoveringPdfTextRef = useRef<boolean>(false);
+  const lastHandTargetRef = useRef<'annotation' | 'text' | null>(null);
+  const handleHoveredAnnotChange = useCallback(
+    (pageNum: number, annotId: string | null) => {
+      if (annotId) {
+        hoveredAnnotRef.current = { pageNumber: pageNum, annotId };
+      } else if (hoveredAnnotRef.current?.pageNumber === pageNum) {
+        hoveredAnnotRef.current = null;
+      }
+    },
+    []
+  );
+  const handleHandInteractionTarget = useCallback((target: 'annotation' | 'text') => {
+    lastHandTargetRef.current = target;
+  }, []);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -14656,7 +14710,41 @@ export default function App() {
           timestamp: Date.now(),
         });
         internalClipTrackRef.current = null;
-        void writeCleanClipboardPayload(winSel);
+        if (textSelectCopyFormat === 'rich') {
+          const tabKey = activeDocTabId || 'default';
+          const styledHtml = buildStyledSelectionHtml(
+            sel,
+            (pNum) => getPageUniversalData(tabKey, pdfDocRevision, pNum)?.textItems
+          );
+          if (
+            styledHtml &&
+            typeof navigator !== 'undefined' &&
+            navigator.clipboard &&
+            typeof navigator.clipboard.write === 'function' &&
+            typeof ClipboardItem !== 'undefined'
+          ) {
+            void navigator.clipboard
+              .write([
+                new ClipboardItem({
+                  'text/plain': new Blob([winSel], { type: 'text/plain' }),
+                  'text/html': new Blob([styledHtml], { type: 'text/html' }),
+                }),
+              ])
+              .catch(() => {
+                void writeCleanClipboardPayload(winSel);
+              });
+          } else {
+            void writeCleanClipboardPayload(winSel);
+          }
+        } else if (
+          typeof navigator !== 'undefined' &&
+          navigator.clipboard &&
+          typeof navigator.clipboard.writeText === 'function'
+        ) {
+          void navigator.clipboard.writeText(winSel).catch(() => {
+            // Ignore clipboard errors
+          });
+        }
         showToast('Copied selected text to clipboard.');
         return true;
       }
@@ -14709,7 +14797,16 @@ export default function App() {
       }
       return true;
     },
-    [selectedAnnotations, selectedAnnotationIds, lockedTool, handleDeleteAnnotations, showToast]
+    [
+      activeDocTabId,
+      pdfDocRevision,
+      textSelectCopyFormat,
+      selectedAnnotations,
+      selectedAnnotationIds,
+      lockedTool,
+      handleDeleteAnnotations,
+      showToast,
+    ]
   );
 
   const executeInternalClipboardPaste = useCallback(
@@ -15098,6 +15195,246 @@ export default function App() {
     return () => window.removeEventListener('keydown', onCaptureEscape, { capture: true });
   }, []);
 
+  useEffect(() => {
+    hoveredAnnotRef.current = null;
+    isHoveringPdfTextRef.current = false;
+    lastHandTargetRef.current = null;
+  }, [activeDocTabId]);
+
+  useEffect(() => {
+    if (activeTool !== 'hand') {
+      isHoveringPdfTextRef.current = false;
+      return;
+    }
+    const onPointerMove = (e: PointerEvent) => {
+      const el = e.target as HTMLElement | null;
+      isHoveringPdfTextRef.current = Boolean(
+        el?.closest('.pdf-text-layer span[data-text-span]')
+      );
+    };
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      isHoveringPdfTextRef.current = false;
+    };
+  }, [activeTool]);
+
+  const copyEntireDocumentText = useCallback(async () => {
+    const doc = pdfDocRef.current;
+    if (!doc || numPages <= 0) return;
+
+    const docTabKey = activeDocTabId || 'default';
+    const pageTexts: string[] = [];
+
+    for (let p = 1; p <= numPages; p++) {
+      let pageData = getPageUniversalData(docTabKey, pdfDocRevision, p);
+      if (!pageData) {
+        try {
+          const page = await doc.getPage(p);
+          pageData = await buildPageUniversalData(page, p, docTabKey, pdfDocRevision);
+          const win = virtualWindowRef.current;
+          if (p < win.start || p > win.end) {
+            try {
+              page.cleanup();
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+        } catch {
+          pageData = undefined;
+        }
+      }
+
+      const dim = pageDimensions[p];
+      const pageW = Math.max(1, pageData?.width || dim?.width || 612);
+      const pageH = Math.max(1, pageData?.height || dim?.height || 792);
+      const pageOcr = ocrBlocks.filter((b) => b.pageNumber === p);
+      const includeTextAnnots = textSelectIncludeTextAnnots
+        ? annotations.filter(
+            (a) => a.pageNumber === p && (a.type === 'typewriter' || a.type === 'textbox')
+          )
+        : undefined;
+      const atoms = collectColumnTextAtoms(
+        pageData?.textItems,
+        pageOcr,
+        pageW,
+        pageH,
+        includeTextAnnots
+      );
+      const rows = extractRowsFromAtoms(atoms, `doc-p${p}`);
+      const pageText = rows
+        .map((r) => r.rawText)
+        .filter((line) => line.length > 0)
+        .join('\n');
+      if (pageText.trim().length > 0) {
+        pageTexts.push(pageText);
+      }
+    }
+
+    const combined = pageTexts.join('\n\n').trim();
+    if (!combined) {
+      showToast('No extractable text found in document.');
+      return;
+    }
+
+    internalClipTrackRef.current = null;
+    setClipboard({
+      kind: 'text',
+      text: combined,
+      label: `Document Text (${numPages} pages)`,
+      timestamp: Date.now(),
+    });
+    await writeCleanClipboardPayload(combined);
+    showToast(
+      `Copied entire document text (${pageTexts.length} of ${numPages} page${
+        numPages === 1 ? '' : 's'
+      }) to clipboard.`
+    );
+  }, [
+    activeDocTabId,
+    annotations,
+    numPages,
+    ocrBlocks,
+    pageDimensions,
+    pdfDocRevision,
+    showToast,
+    textSelectIncludeTextAnnots,
+  ]);
+
+  const selectAllTextOnCurrentPage = useCallback(() => {
+    if (selectedAnnotationIds.length > 0) {
+      handleSelectAnnotations([]);
+    }
+    const wasColumnSelect = columnSelectMode !== 'none' || columnSelection !== null;
+    if (wasColumnSelect) {
+      setColumnSelection(null);
+      setColumnSelectMode('none');
+    }
+
+    const doSelect = () => {
+      const vp = viewportRef.current;
+      const textLayerEl = vp?.querySelector(
+        `[data-page-number="${currentPage}"] .pdf-text-layer`
+      ) as HTMLElement | null;
+      const hasTextSpans = Boolean(textLayerEl?.querySelector('[data-text-span]'));
+
+      if (textLayerEl && hasTextSpans) {
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(textLayerEl);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        showToast(
+          `Selected all text on Page ${currentPage}`,
+          numPages > 1
+            ? {
+                label: 'Copy entire document text',
+                onClick: () => {
+                  void copyEntireDocumentText();
+                },
+              }
+            : undefined
+        );
+      } else {
+        showToast(
+          `No selectable text on Page ${currentPage}`,
+          numPages > 1
+            ? {
+                label: 'Copy entire document text',
+                onClick: () => {
+                  void copyEntireDocumentText();
+                },
+              }
+            : undefined
+        );
+      }
+    };
+
+    if (wasColumnSelect) {
+      requestAnimationFrame(doSelect);
+    } else {
+      doSelect();
+    }
+  }, [
+    columnSelectMode,
+    columnSelection,
+    copyEntireDocumentText,
+    currentPage,
+    handleSelectAnnotations,
+    numPages,
+    selectedAnnotationIds.length,
+    showToast,
+  ]);
+
+  const selectAllAnnotationsScoped = useCallback(
+    (filterType: AnnotationType | null) => {
+      window.getSelection()?.removeAllRanges();
+
+      const PLURAL_LABELS: Record<AnnotationType, [string, string]> = {
+        rect: ['rectangle', 'rectangles'],
+        oval: ['oval', 'ovals'],
+        cloud: ['cloud', 'clouds'],
+        line: ['line', 'lines'],
+        arrow: ['arrow', 'arrows'],
+        distance: ['measurement', 'measurements'],
+        textbox: ['text box', 'text boxes'],
+        callout: ['callout', 'callouts'],
+        typewriter: ['typewriter note', 'typewriter notes'],
+        highlight: ['highlight', 'highlights'],
+        'area-highlight': ['area highlight', 'area highlights'],
+        'image-stamp': ['stamp', 'stamps'],
+        signature: ['signature', 'signatures'],
+        checkmark: ['checkmark', 'checkmarks'],
+        'form-textfield': ['text field', 'text fields'],
+        ink: ['ink stroke', 'ink strokes'],
+      };
+
+      const labelForCount = (count: number): string => {
+        if (!filterType) {
+          return `${count} annotation${count === 1 ? '' : 's'}`;
+        }
+        const [singular, plural] = PLURAL_LABELS[filterType] || ['annotation', 'annotations'];
+        return `${count} ${count === 1 ? singular : plural}`;
+      };
+      const pluralName = filterType
+        ? PLURAL_LABELS[filterType]?.[1] || 'annotations'
+        : 'annotations';
+
+      const docMatches = filterType
+        ? annotations.filter((a) => a.type === filterType)
+        : annotations;
+      const pageMatches = docMatches.filter((a) => a.pageNumber === currentPage);
+      const hasMoreInDoc = docMatches.length > pageMatches.length;
+
+      handleSelectAnnotations(pageMatches.map((a) => a.id));
+
+      const expandAction = hasMoreInDoc
+        ? {
+            label: `Select all ${docMatches.length} in document`,
+            onClick: () => {
+              window.getSelection()?.removeAllRanges();
+              handleSelectAnnotations(docMatches.map((a) => a.id));
+              showToast(`Selected all ${labelForCount(docMatches.length)} in document`);
+            },
+          }
+        : undefined;
+
+      if (pageMatches.length > 0) {
+        showToast(
+          `Selected ${labelForCount(pageMatches.length)} on Page ${currentPage}`,
+          expandAction
+        );
+      } else if (docMatches.length > 0) {
+        showToast(`No ${pluralName} on Page ${currentPage}`, expandAction);
+      } else {
+        showToast(`No ${pluralName} in document`);
+      }
+    },
+    [annotations, currentPage, handleSelectAnnotations, showToast]
+  );
+
   // Keyboard shortcuts (Find, Cut/Copy/Paste, Delete, Escape, Arrow Key Nudging)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -15341,7 +15678,74 @@ export default function App() {
         return;
       }
 
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) {
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        targetEl?.isContentEditable ||
+        Boolean(targetEl?.closest('[contenteditable="true"]')) ||
+        isTextEditableElement(activeEl) ||
+        Boolean(activeEl?.closest('[contenteditable="true"]'))
+      ) {
+        return;
+      }
+
+      if (isMod && lowerKey === 'a' && !e.shiftKey) {
+        if (hasBlockingModal || !pdfDoc) {
+          return;
+        }
+        e.preventDefault();
+
+        const CREATION_TOOL_TO_ANNOT_TYPE: Partial<Record<ToolId, AnnotationType>> = {
+          rect: 'rect',
+          oval: 'oval',
+          cloud: 'cloud',
+          line: 'line',
+          arrow: 'arrow',
+          distance: 'distance',
+          textbox: 'textbox',
+          callout: 'callout',
+          typewriter: 'typewriter',
+          highlight: 'highlight',
+          'area-highlight': 'area-highlight',
+          stamp: 'image-stamp',
+          signature: 'signature',
+          checkmark: 'checkmark',
+          'form-textfield': 'form-textfield',
+        };
+
+        const mappedType = CREATION_TOOL_TO_ANNOT_TYPE[activeTool];
+        if (mappedType) {
+          selectAllAnnotationsScoped(mappedType);
+          return;
+        }
+        if (activeTool === 'annot-select') {
+          selectAllAnnotationsScoped(null);
+          return;
+        }
+        if (activeTool === 'text-select') {
+          selectAllTextOnCurrentPage();
+          return;
+        }
+        if (activeTool === 'hand') {
+          if (hoveredAnnotRef.current?.annotId) {
+            selectAllAnnotationsScoped(null);
+            return;
+          }
+          if (isHoveringPdfTextRef.current) {
+            selectAllTextOnCurrentPage();
+            return;
+          }
+          const pageHasAnnotations = annotations.some((a) => a.pageNumber === currentPage);
+          const resolvedTarget: 'annotation' | 'text' =
+            lastHandTargetRef.current ?? (pageHasAnnotations ? 'annotation' : 'text');
+          if (resolvedTarget === 'text') {
+            selectAllTextOnCurrentPage();
+          } else {
+            selectAllAnnotationsScoped(null);
+          }
+          return;
+        }
         return;
       }
 
@@ -15523,6 +15927,10 @@ export default function App() {
     columnSelection,
     columnSelectMode,
     showToast,
+    annotations,
+    currentPage,
+    selectAllAnnotationsScoped,
+    selectAllTextOnCurrentPage,
   ]);
 
   // Mouse Back (button 3) & Forward (button 4) side-button shortcuts for Previous/Next View
@@ -16337,13 +16745,24 @@ export default function App() {
       ) {
         return;
       }
-      const normalized = extractNormalizedTextLayerSelection(window.getSelection());
+      const sel = window.getSelection();
+      const normalized = extractNormalizedTextLayerSelection(sel);
       if (normalized === null || normalized.trim().length === 0) return;
 
       e.preventDefault();
       if (e.clipboardData) {
         e.clipboardData.setData('text/plain', normalized);
-        e.clipboardData.setData('text/html', buildCleanClipboardHtml(normalized));
+        if (textSelectCopyFormat === 'rich') {
+          const tabKey = activeDocTabId || 'default';
+          const styledHtml = buildStyledSelectionHtml(
+            sel,
+            (pNum) => getPageUniversalData(tabKey, pdfDocRevision, pNum)?.textItems
+          );
+          e.clipboardData.setData(
+            'text/html',
+            styledHtml || buildCleanClipboardHtml(normalized)
+          );
+        }
       }
       internalClipTrackRef.current = null;
       setClipboard({
@@ -16356,7 +16775,7 @@ export default function App() {
     };
     document.addEventListener('copy', onDocumentCopy);
     return () => document.removeEventListener('copy', onDocumentCopy);
-  }, [showToast]);
+  }, [activeDocTabId, pdfDocRevision, showToast, textSelectCopyFormat]);
 
   const clearAllDragHoverState = useCallback(() => {
     lastDragClientYRef.current = null;
@@ -17548,6 +17967,10 @@ export default function App() {
         onLockTool={handleLockTool}
         columnSelectMode={columnSelectMode}
         onSelectColumnMode={handleSelectColumnMode}
+        textSelectIncludeTextAnnots={textSelectIncludeTextAnnots}
+        onToggleTextSelectIncludeTextAnnots={handleToggleTextSelectIncludeTextAnnots}
+        textSelectCopyFormat={textSelectCopyFormat}
+        onChangeTextSelectCopyFormat={handleChangeTextSelectCopyFormat}
         zoomMode={zoomMode}
         onZoomAction={applyZoomMode}
         onSetZoomScale={(nextScale) => {
@@ -18103,6 +18526,10 @@ export default function App() {
                                 onChangeColumnSelection={setColumnSelection}
                                 onSelectColumnMode={handleSelectColumnMode}
                                 onColumnSelectionToast={showToast}
+                                textSelectIncludeTextAnnots={textSelectIncludeTextAnnots}
+                                textSelectCopyFormat={textSelectCopyFormat}
+                                onHoveredAnnotChange={handleHoveredAnnotChange}
+                                onHandInteractionTarget={handleHandInteractionTarget}
                               />
                             </PdfPageErrorBoundary>
                           ) : (
