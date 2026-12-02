@@ -25,7 +25,7 @@ set "PORTABLE_DIR=src-tauri\target\release\HezPDF-Portable"
 if exist "%PORTABLE_DIR%" rmdir /s /q "%PORTABLE_DIR%"
 mkdir "%PORTABLE_DIR%"
 
-copy /y "src-tauri\target\release\hezpdf-snap.exe" "%PORTABLE_DIR%\" >nul
+copy /y "src-tauri\target\release\HezPDF.exe" "%PORTABLE_DIR%\" >nul
 if exist "src-tauri\target\release\WebView2Loader.dll" copy /y "src-tauri\target\release\WebView2Loader.dll" "%PORTABLE_DIR%\" >nul
 if exist "src-tauri\resources\pdfium.dll" (
     copy /y "src-tauri\resources\pdfium.dll" "%PORTABLE_DIR%\" >nul

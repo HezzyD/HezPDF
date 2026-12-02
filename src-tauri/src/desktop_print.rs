@@ -45,6 +45,8 @@ pub struct NativePrintMetadata {
     pub landscape: bool,
     pub print_as_image: bool,
     pub print_as_image_dpi: u32,
+    #[serde(default)]
+    pub choose_paper_source_by_pdf_size: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,23 +183,22 @@ mod windows_impl {
     use windows::core::{s, w, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::{
-        CreateDCW, DeleteDC, GetDeviceCaps, RestoreDC, SaveDC, SetBrushOrgEx, SetMapMode,
+        CreateDCW, DeleteDC, GetDeviceCaps, ResetDCW, RestoreDC, SaveDC, SetBrushOrgEx, SetMapMode,
         SetStretchBltMode, SetViewportExtEx, SetWindowExtEx, StretchDIBits, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_FALSE, DMCOLLATE_TRUE,
         DMDUP_HORIZONTAL, DMDUP_SIMPLEX, DMDUP_VERTICAL, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT,
         DM_COLLATE, DM_COPIES, DM_DEFAULTSOURCE, DM_DUPLEX, DM_IN_BUFFER, DM_IN_PROMPT,
-        DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH,
-        DM_PRINTQUALITY, DM_YRESOLUTION, HALFTONE, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY,
-        MM_ANISOTROPIC, PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH,
-        POSTSCRIPT_PASSTHROUGH, QUERYESCSUPPORT, SRCCOPY, VERTRES,
+        DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH, HALFTONE, HDC,
+        HORZRES, LOGPIXELSX, LOGPIXELSY, MM_ANISOTROPIC, PHYSICALHEIGHT, PHYSICALOFFSETX,
+        PHYSICALOFFSETY, PHYSICALWIDTH, SRCCOPY, VERTRES,
     };
     use windows::Win32::Graphics::Printing::{
         ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW,
         PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_2W,
     };
     use windows::Win32::Storage::Xps::{
-        AbortDoc, DeviceCapabilitiesW, EndDoc, EndPage, ExtEscape, StartDocW, StartPage,
-        DC_BINNAMES, DC_BINS, DC_DUPLEX, DC_PAPERNAMES, DC_PAPERS, DC_PAPERSIZE, DOCINFOW,
+        AbortDoc, DeviceCapabilitiesW, EndDoc, EndPage, StartDocW, StartPage, DC_BINNAMES, DC_BINS,
+        DC_DUPLEX, DC_PAPERNAMES, DC_PAPERS, DC_PAPERSIZE, DOCINFOW,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
@@ -732,6 +733,184 @@ mod windows_impl {
         None
     }
 
+    const DMPAPER_USER_ID: i16 = 256;
+    const PAPER_MATCH_TOLERANCE_IN: f64 = 0.12;
+
+    fn query_printer_paper_table(name_wide: &[u16]) -> Vec<(i16, f64, f64)> {
+        unsafe {
+            let paper_id_count = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                PCWSTR::null(),
+                DC_PAPERS,
+                None,
+                None,
+            );
+            let paper_size_count = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                PCWSTR::null(),
+                DC_PAPERSIZE,
+                None,
+                None,
+            );
+            if paper_id_count <= 0 || paper_size_count <= 0 {
+                return Vec::new();
+            }
+
+            let mut paper_ids = vec![0u16; paper_id_count as usize];
+            let filled_ids = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                PCWSTR::null(),
+                DC_PAPERS,
+                Some(PWSTR(paper_ids.as_mut_ptr())),
+                None,
+            );
+
+            let mut paper_dims = vec![POINT::default(); paper_size_count as usize];
+            let filled_dims = DeviceCapabilitiesW(
+                PCWSTR(name_wide.as_ptr()),
+                PCWSTR::null(),
+                DC_PAPERSIZE,
+                Some(PWSTR(paper_dims.as_mut_ptr() as *mut u16)),
+                None,
+            );
+
+            if filled_ids <= 0 || filled_dims <= 0 {
+                return Vec::new();
+            }
+
+            let count = (filled_ids as usize).min(filled_dims as usize);
+            let mut result = Vec::with_capacity(count);
+            for i in 0..count {
+                let id = paper_ids[i] as i16;
+                let w_in = paper_dims[i].x as f64 / 254.0;
+                let h_in = paper_dims[i].y as f64 / 254.0;
+                if id > 0 && w_in > 0.0 && h_in > 0.0 {
+                    result.push((id, w_in, h_in));
+                }
+            }
+            result
+        }
+    }
+
+    fn match_standard_paper_id(
+        papers: &[(i16, f64, f64)],
+        short_edge_in: f64,
+        long_edge_in: f64,
+    ) -> Option<i16> {
+        let mut best: Option<(i16, f64)> = None;
+        for &(id, w_in, h_in) in papers {
+            let direct_ok = (w_in - short_edge_in).abs() <= PAPER_MATCH_TOLERANCE_IN
+                && (h_in - long_edge_in).abs() <= PAPER_MATCH_TOLERANCE_IN;
+            let swapped_ok = (h_in - short_edge_in).abs() <= PAPER_MATCH_TOLERANCE_IN
+                && (w_in - long_edge_in).abs() <= PAPER_MATCH_TOLERANCE_IN;
+
+            let err = match (direct_ok, swapped_ok) {
+                (true, true) => {
+                    let e1 = (w_in - short_edge_in).abs() + (h_in - long_edge_in).abs();
+                    let e2 = (h_in - short_edge_in).abs() + (w_in - long_edge_in).abs();
+                    Some(e1.min(e2))
+                }
+                (true, false) => Some((w_in - short_edge_in).abs() + (h_in - long_edge_in).abs()),
+                (false, true) => Some((h_in - short_edge_in).abs() + (w_in - long_edge_in).abs()),
+                (false, false) => None,
+            };
+
+            if let Some(err) = err {
+                if best.map(|(_, best_err)| err < best_err).unwrap_or(true) {
+                    best = Some((id, err));
+                }
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    unsafe fn apply_paper_to_devmode(
+        dm: &mut DEVMODEW,
+        papers: &[(i16, f64, f64)],
+        width_in: f64,
+        height_in: f64,
+        landscape: bool,
+    ) {
+        dm.Anonymous1.Anonymous1.dmOrientation = if landscape {
+            DMORIENT_LANDSCAPE as i16
+        } else {
+            DMORIENT_PORTRAIT as i16
+        };
+        dm.dmFields |= DM_ORIENTATION;
+
+        if width_in > 0.0 && height_in > 0.0 {
+            let short_edge_in = width_in.min(height_in);
+            let long_edge_in = width_in.max(height_in);
+
+            if let Some(matched_id) = match_standard_paper_id(papers, short_edge_in, long_edge_in) {
+                dm.Anonymous1.Anonymous1.dmPaperSize = matched_id;
+                dm.dmFields |= DM_PAPERSIZE;
+                dm.dmFields &= !(DM_PAPERWIDTH | DM_PAPERLENGTH);
+            } else {
+                dm.Anonymous1.Anonymous1.dmPaperSize = DMPAPER_USER_ID;
+                dm.Anonymous1.Anonymous1.dmPaperWidth = (short_edge_in * 254.0)
+                    .round()
+                    .clamp(1.0, i16::MAX as f64)
+                    as i16;
+                dm.Anonymous1.Anonymous1.dmPaperLength = (long_edge_in * 254.0)
+                    .round()
+                    .clamp(1.0, i16::MAX as f64)
+                    as i16;
+                dm.dmFields |= DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH;
+            }
+        }
+    }
+
+    unsafe fn maybe_switch_page_devmode(
+        hprinter: PRINTER_HANDLE,
+        name_wide: &[u16],
+        hdc: HDC,
+        devmode_ptr: *mut DEVMODEW,
+        papers: &[(i16, f64, f64)],
+        page_w_in: f64,
+        page_h_in: f64,
+        current_page_spec: &mut Option<(f64, f64, bool)>,
+    ) -> Result<(), String> {
+        let short_edge_in = page_w_in.min(page_h_in);
+        let long_edge_in = page_w_in.max(page_h_in);
+        let is_landscape = page_w_in > page_h_in;
+
+        let changed = match *current_page_spec {
+            Some((prev_short, prev_long, prev_land)) => {
+                prev_land != is_landscape
+                    || (prev_short - short_edge_in).abs() > 0.05
+                    || (prev_long - long_edge_in).abs() > 0.05
+            }
+            None => true,
+        };
+
+        if !changed {
+            return Ok(());
+        }
+
+        apply_paper_to_devmode(&mut *devmode_ptr, papers, page_w_in, page_h_in, is_landscape);
+
+        let merge_res = DocumentPropertiesW(
+            None,
+            hprinter,
+            PCWSTR(name_wide.as_ptr()),
+            Some(devmode_ptr),
+            Some(devmode_ptr as *const DEVMODEW),
+            (DM_IN_BUFFER | DM_OUT_BUFFER).0,
+        );
+        if merge_res < 0 {
+            return Err("Failed to update DEVMODE for per-page paper size".into());
+        }
+
+        let reset_hdc = ResetDCW(hdc, devmode_ptr as *const DEVMODEW);
+        if reset_hdc.is_invalid() {
+            return Err("ResetDCW failed while switching per-page paper size".into());
+        }
+
+        *current_page_spec = Some((short_edge_in, long_edge_in, is_landscape));
+        Ok(())
+    }
+
     type FpdfRenderPageFn = unsafe extern "system" fn(
         dc: *mut c_void,
         page: FPDF_PAGE,
@@ -819,7 +998,7 @@ mod windows_impl {
 
         let name_wide = to_wide_null(printer_name);
         let job_title = if meta.job_name.trim().is_empty() {
-            "HezPDF Studio Document"
+            "HezPDF Document"
         } else {
             meta.job_name.trim()
         };
@@ -862,6 +1041,8 @@ mod windows_impl {
                 ));
             }
 
+            let printer_papers = query_printer_paper_table(&name_wide);
+
             {
                 let dm = &mut *devmode_ptr;
                 let copies = meta.copies.max(1).min(i16::MAX as u32) as i16;
@@ -882,25 +1063,13 @@ mod windows_impl {
                 };
                 dm.dmFields |= DM_DUPLEX;
 
-                dm.Anonymous1.Anonymous1.dmOrientation = if meta.landscape {
-                    DMORIENT_LANDSCAPE as i16
-                } else {
-                    DMORIENT_PORTRAIT as i16
-                };
-                dm.dmFields |= DM_ORIENTATION;
-
-                if meta.paper_width_in > 0.0 && meta.paper_height_in > 0.0 {
-                    dm.Anonymous1.Anonymous1.dmPaperSize = 0;
-                    dm.Anonymous1.Anonymous1.dmPaperWidth = (meta.paper_width_in * 254.0)
-                        .round()
-                        .clamp(1.0, i16::MAX as f64)
-                        as i16;
-                    dm.Anonymous1.Anonymous1.dmPaperLength = (meta.paper_height_in * 254.0)
-                        .round()
-                        .clamp(1.0, i16::MAX as f64)
-                        as i16;
-                    dm.dmFields |= DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH;
-                }
+                apply_paper_to_devmode(
+                    dm,
+                    &printer_papers,
+                    meta.paper_width_in,
+                    meta.paper_height_in,
+                    meta.landscape,
+                );
 
                 if let Some(ref tray) = meta.paper_tray {
                     if let Some(bin_id) = find_bin_id_for_tray(&name_wide, tray) {
@@ -908,11 +1077,17 @@ mod windows_impl {
                         dm.dmFields |= DM_DEFAULTSOURCE;
                     }
                 }
-
-                dm.Anonymous1.Anonymous1.dmPrintQuality = 600;
-                dm.dmYResolution = 600;
-                dm.dmFields |= DM_PRINTQUALITY | DM_YRESOLUTION;
             }
+
+            let mut current_page_spec = if meta.paper_width_in > 0.0 && meta.paper_height_in > 0.0 {
+                Some((
+                    meta.paper_width_in.min(meta.paper_height_in),
+                    meta.paper_width_in.max(meta.paper_height_in),
+                    meta.landscape,
+                ))
+            } else {
+                None
+            };
 
             let merge_res = DocumentPropertiesW(
                 None,
@@ -960,18 +1135,9 @@ mod windows_impl {
             if let Some(fpdf_render_page) = render_page_fn {
                 // True Vector printing path via PDFium FPDF_RenderPage directly onto Win32 HDC
                 if let Some(fpdf_set_print_mode) = set_print_mode_fn {
-                    let ps_escape = POSTSCRIPT_PASSTHROUGH as i32;
-                    let ps_escape_bytes = ps_escape.to_ne_bytes();
-                    let supports_ps = ExtEscape(
-                        hdc,
-                        QUERYESCSUPPORT as i32,
-                        Some(&ps_escape_bytes),
-                        None,
-                    ) > 0;
-                    if supports_ps {
-                        // FPDF_PRINTMODE_POSTSCRIPT3
-                        fpdf_set_print_mode(3);
-                    }
+                    // FPDF_PRINTMODE_EMF (0): standard GDI vector output that honors MM_ANISOTROPIC
+                    // subsampling on both PCL and PostScript drivers.
+                    fpdf_set_print_mode(0);
                 }
 
                 let bindings = pdfium.bindings();
@@ -998,6 +1164,21 @@ mod windows_impl {
                         bindings,
                         handle: page_handle,
                     };
+
+                    if meta.choose_paper_source_by_pdf_size {
+                        let page_w_in = (bindings.FPDF_GetPageWidthF(page_handle) as f64 / 72.0).max(0.1);
+                        let page_h_in = (bindings.FPDF_GetPageHeightF(page_handle) as f64 / 72.0).max(0.1);
+                        maybe_switch_page_devmode(
+                            hprinter,
+                            &name_wide,
+                            hdc,
+                            devmode_ptr,
+                            &printer_papers,
+                            page_w_in,
+                            page_h_in,
+                            &mut current_page_spec,
+                        )?;
+                    }
 
                     let start_page_res = StartPage(hdc);
                     if start_page_res <= 0 {
@@ -1067,6 +1248,22 @@ mod windows_impl {
                 }
 
                 for (idx, page) in document.pages().iter().enumerate() {
+                    let page_w_in = (page.width().value as f64 / 72.0).max(0.1);
+                    let page_h_in = (page.height().value as f64 / 72.0).max(0.1);
+
+                    if meta.choose_paper_source_by_pdf_size {
+                        maybe_switch_page_devmode(
+                            hprinter,
+                            &name_wide,
+                            hdc,
+                            devmode_ptr,
+                            &printer_papers,
+                            page_w_in,
+                            page_h_in,
+                            &mut current_page_spec,
+                        )?;
+                    }
+
                     let start_page_res = StartPage(hdc);
                     if start_page_res <= 0 {
                         return Err(format!(
@@ -1083,12 +1280,10 @@ mod windows_impl {
                     let off_y = GetDeviceCaps(Some(hdc), PHYSICALOFFSETY).max(0);
 
                     let dpi = meta.print_as_image_dpi.clamp(72, 1200) as f32;
-                    let page_w_in = (page.width().value / 72.0).max(0.1);
-                    let page_h_in = (page.height().value / 72.0).max(0.1);
-                    let target_w_from_dpi = (page_w_in * dpi).round().max(1.0) as i32;
-                    let target_h_from_dpi = (page_h_in * dpi).round().max(1.0) as i32;
-                    let raw_target_w = target_w_from_dpi.min(phys_w.max(target_w_from_dpi));
-                    let raw_target_h = target_h_from_dpi.min(phys_h.max(target_h_from_dpi));
+                    let target_w_from_dpi = (page_w_in as f32 * dpi).round().max(1.0) as i32;
+                    let target_h_from_dpi = (page_h_in as f32 * dpi).round().max(1.0) as i32;
+                    let raw_target_w = target_w_from_dpi.min(phys_w).max(1);
+                    let raw_target_h = target_h_from_dpi.min(phys_h).max(1);
                     let max_dim = raw_target_w.max(raw_target_h);
                     let (target_w, target_h) = if max_dim > MAX_RASTER_DIM {
                         let scale = MAX_RASTER_DIM as f32 / max_dim as f32;

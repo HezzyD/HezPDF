@@ -1,7 +1,7 @@
 [package]
 name = "hezpdf-snap"
 version = "0.1.0"
-description = "HezPDF Studio Desktop"
+description = "HezPDF"
 authors = ["Hez"]
 license = ""
 repository = ""
@@ -10,6 +10,10 @@ edition = "2021"
 [lib]
 name = "hezpdf_snap_lib"
 crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "HezPDF"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2.7.6", features = [] }

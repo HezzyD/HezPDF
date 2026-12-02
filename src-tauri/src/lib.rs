@@ -307,7 +307,7 @@ pub fn spawn_hezpdf_window(
 
     let mut builder =
         WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
-            .title("HezPDF Studio")
+            .title("HezPDF")
             .decorations(false)
             .resizable(true)
             .visible(false)
