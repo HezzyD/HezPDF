@@ -2,9 +2,12 @@
 title HezPDF Snap - Build Windows Installer
 cd /d "%~dp0.."
 
-echo Building standalone Windows NSIS installer...
-call npx tauri build
-if errorlevel 1 (
+echo Building standalone Windows NSIS installer (unsigned local test build)...
+echo {"bundle":{"createUpdaterArtifacts":false}} > "%TEMP%\tauri-local-nosign.json"
+call npx tauri build --config "%TEMP%\tauri-local-nosign.json"
+set "BUILD_EXIT=%ERRORLEVEL%"
+del /q "%TEMP%\tauri-local-nosign.json" 2>nul
+if not "%BUILD_EXIT%"=="0" (
     echo.
     echo Build failed! Stopping before packaging.
     pause
