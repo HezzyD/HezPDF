@@ -12,11 +12,16 @@ import { drawAnnotationsOnThumbnailCanvas } from './thumbnailAnnotations';
 import {
   applyHighContrastBlackAndWhitePass,
   computeEffectiveScalePct,
+  computeLargestRangePageSizeIn,
+  computePagePlacementOffsetIn,
   computeTileGrid,
+  computeUniformFitScalePct,
   detectInkBoundingBoxNorm,
   filterAnnotationsForPrintWhat,
   getSafePrinterMarginIn,
-  resolvePrintPaperDimensionsIn,
+  resolveEffectivePagePlacement,
+  resolvePageEffectiveScalePct,
+  resolveSheetDimensionsForPageIn,
   type NormRect,
 } from '../components/PrintStudioModal';
 
@@ -41,6 +46,7 @@ export interface BuildNativePrintPdfResult {
   pdfBytes: Uint8Array;
   firstPaperWIn: number;
   firstPaperHIn: number;
+  firstPageScalePct: number;
   sheetCount: number;
   resolvedNumericDpi: number;
   usedRaster: boolean;
@@ -164,8 +170,10 @@ export async function buildNativePrintPdfBytes(
   } = options;
 
   const isRegionMode = Boolean(settings.scope === 'region' && settings.printRegion);
-  const effectiveScalePct = computeEffectiveScalePct(settings);
   const marginIn = getSafePrinterMarginIn(settings.printerMarginIn);
+  const pagePlacement = resolveEffectivePagePlacement(settings);
+  const isFitScaleMode =
+    settings.scaleMode === 'reduce-to-fit' || settings.scaleMode === 'expand-to-fill';
 
   const resolvedNumericDpi =
     settings.printAsImageDpi === 'auto'
@@ -243,6 +251,7 @@ export async function buildNativePrintPdfBytes(
 
   let firstPaperWIn = 8.5;
   let firstPaperHIn = 11;
+  let firstPageScalePct = computeEffectiveScalePct(settings);
   let producedSheetCount = 0;
 
   if (!useRasterPipeline) {
@@ -289,32 +298,101 @@ export async function buildNativePrintPdfBytes(
 
     if (signal.aborted) return null;
 
+    const readySrcPdf = await PDFDocument.load(vectorSourceBytes, { ignoreEncryption: true });
+
+    const vectorPageMetas = targetPages.map((_, idx) => {
+      const srcPage = readySrcPdf.getPage(idx);
+      const info = getPageCropAndVisualSize(srcPage);
+      return {
+        ...info,
+        fullDocWIn: Math.max(0.1, info.visW / 72),
+        fullDocHIn: Math.max(0.1, info.visH / 72),
+      };
+    });
+
+    const anyPageNeedsNormalization = vectorPageMetas.some(
+      (m) => m.rot !== 0 || m.hasNonZeroCropOffset
+    );
+    const hasMixedPageSizes =
+      vectorPageMetas.length > 1 &&
+      vectorPageMetas.some(
+        (m) =>
+          Math.abs(m.fullDocWIn - vectorPageMetas[0].fullDocWIn) > 0.05 ||
+          Math.abs(m.fullDocHIn - vectorPageMetas[0].fullDocHIn) > 0.05
+      );
+    const isFixed100Scale =
+      settings.scaleMode === 'original' ||
+      (settings.scaleMode === 'custom' &&
+        Math.abs(computeEffectiveScalePct(settings) - 100) < 0.0005);
+
+    // Never bypass imposition when any page has /Rotate !== 0 or a non-zero CropBox offset,
+    // or when printing mixed-size pages onto a unified largest-page sheet (choosePaperSourceByPdfSize OFF).
     const isDirectPassThrough =
       !isRegionMode &&
       !settings.fitToContent &&
-      settings.paperSizeId === 'match-pdf' &&
-      Math.abs(effectiveScalePct - 100) < 0.0005 &&
+      !anyPageNeedsNormalization &&
+      (settings.paperSizeId === 'match-pdf' || Boolean(settings.choosePaperSourceByPdfSize)) &&
+      (!hasMixedPageSizes || Boolean(settings.choosePaperSourceByPdfSize)) &&
+      isFixed100Scale &&
       !settings.tileLargePages &&
       !settings.bleedMarks &&
       settings.orientation === 'auto';
 
     if (isDirectPassThrough) {
-      const firstPageObj = subsetPdf.getPage(0);
-      const { visW, visH } = getPageCropAndVisualSize(firstPageObj);
-      firstPaperWIn = Math.max(0.1, visW / 72);
-      firstPaperHIn = Math.max(0.1, visH / 72);
+      const firstMeta = vectorPageMetas[0];
+      firstPaperWIn = firstMeta ? firstMeta.fullDocWIn : 8.5;
+      firstPaperHIn = firstMeta ? firstMeta.fullDocHIn : 11;
       onProgress?.({ current: targetPages.length, total: targetPages.length });
       return {
         pdfBytes: vectorSourceBytes,
         firstPaperWIn,
         firstPaperHIn,
+        firstPageScalePct: 100,
         sheetCount: targetPages.length,
         resolvedNumericDpi,
         usedRaster: false,
       };
     }
 
-    const readySrcPdf = await PDFDocument.load(vectorSourceBytes, { ignoreEncryption: true });
+    const vectorRangeSamples = vectorPageMetas.map((m) => ({
+      widthIn:
+        isRegionMode && settings.printRegion
+          ? Math.max(0.05, m.fullDocWIn * settings.printRegion.width)
+          : m.fullDocWIn,
+      heightIn:
+        isRegionMode && settings.printRegion
+          ? Math.max(0.05, m.fullDocHIn * settings.printRegion.height)
+          : m.fullDocHIn,
+    }));
+    const largestRangePageSizeIn = computeLargestRangePageSizeIn(
+      vectorRangeSamples,
+      settings.orientation,
+      settings.autoRotate
+    );
+    let uniformFitScalePct: number | null = null;
+    if (isFitScaleMode && settings.consistentScaleAcrossPages && targetPages.length > 1) {
+      const uniformEntries = vectorRangeSamples.map((sample) => {
+        const sheet = resolveSheetDimensionsForPageIn(
+          sample.widthIn,
+          sample.heightIn,
+          settings,
+          customPaperSizes,
+          largestRangePageSizeIn
+        );
+        return {
+          docWIn: sample.widthIn,
+          docHIn: sample.heightIn,
+          paperWIn: sheet.paperWIn,
+          paperHIn: sheet.paperHIn,
+        };
+      });
+      uniformFitScalePct = computeUniformFitScalePct(
+        uniformEntries,
+        marginIn,
+        settings.scaleMode === 'reduce-to-fit'
+      );
+    }
+
     const outPdf = await PDFDocument.create();
     const tileLabelFont = settings.tileLargePages
       ? await outPdf.embedFont(StandardFonts.Courier)
@@ -326,10 +404,18 @@ export async function buildNativePrintPdfBytes(
       onProgress?.({ current: idx + 1, total: targetPages.length });
 
       const srcPage = readySrcPdf.getPage(idx);
-      const { cropX, cropY, rawW, rawH, rot, visW, visH, hasNonZeroCropOffset } =
-        getPageCropAndVisualSize(srcPage);
-      const fullDocWIn = visW / 72;
-      const fullDocHIn = visH / 72;
+      const {
+        cropX,
+        cropY,
+        rawW,
+        rawH,
+        rot,
+        visW,
+        visH,
+        hasNonZeroCropOffset,
+        fullDocWIn,
+        fullDocHIn,
+      } = vectorPageMetas[idx];
 
       let normCrop: NormRect = { x: 0, y: 0, width: 1, height: 1 };
       if (isRegionMode && settings.printRegion) {
@@ -378,18 +464,27 @@ export async function buildNativePrintPdfBytes(
 
       const cropWIn = Math.max(0.05, fullDocWIn * normCrop.width);
       const cropHIn = Math.max(0.05, fullDocHIn * normCrop.height);
-      const { paperWIn, paperHIn } = resolvePrintPaperDimensionsIn(
+      const { paperWIn, paperHIn } = resolveSheetDimensionsForPageIn(
         cropWIn,
         cropHIn,
-        settings.paperSizeId,
+        settings,
         customPaperSizes,
-        settings.orientation,
-        settings.autoRotate
+        largestRangePageSizeIn
+      );
+      const pageScalePct = resolvePageEffectiveScalePct(
+        cropWIn,
+        cropHIn,
+        paperWIn,
+        paperHIn,
+        settings,
+        marginIn,
+        uniformFitScalePct
       );
 
       if (producedSheetCount === 0) {
         firstPaperWIn = paperWIn;
         firstPaperHIn = paperHIn;
+        firstPageScalePct = pageScalePct;
       }
 
       // Normalize rotated or CropBox-offset pages onto an upright [0, 0, visW, visH] page
@@ -436,8 +531,8 @@ export async function buildNativePrintPdfBytes(
         uprightSourcePage = reloadedNorm.getPage(0);
       }
 
-      const scaledDocWIn = cropWIn * (effectiveScalePct / 100);
-      const scaledDocHIn = cropHIn * (effectiveScalePct / 100);
+      const scaledDocWIn = cropWIn * (pageScalePct / 100);
+      const scaledDocHIn = cropHIn * (pageScalePct / 100);
       const tileGrid = settings.tileLargePages
         ? computeTileGrid(
             scaledDocWIn,
@@ -542,8 +637,15 @@ export async function buildNativePrintPdfBytes(
         const sheet = outPdf.addPage([paperWPt, paperHPt]);
         const drawWPt = scaledDocWIn * 72;
         const drawHPt = scaledDocHIn * 72;
-        const drawXPt = settings.autoCenter ? (paperWPt - drawWPt) / 2 : 0;
-        const drawYPt = settings.autoCenter ? (paperHPt - drawHPt) / 2 : paperHPt - drawHPt;
+        const { leftIn, topIn } = computePagePlacementOffsetIn(
+          scaledDocWIn,
+          scaledDocHIn,
+          paperWIn,
+          paperHIn,
+          pagePlacement
+        );
+        const drawXPt = leftIn * 72;
+        const drawYPt = paperHPt - topIn * 72 - drawHPt;
         sheet.drawPage(embeddedPage, {
           x: drawXPt,
           y: drawYPt,
@@ -575,6 +677,7 @@ export async function buildNativePrintPdfBytes(
       pdfBytes,
       firstPaperWIn,
       firstPaperHIn,
+      firstPageScalePct,
       sheetCount: producedSheetCount,
       resolvedNumericDpi,
       usedRaster: false,
@@ -582,6 +685,66 @@ export async function buildNativePrintPdfBytes(
   }
 
   // RASTER NATIVE PRINT PIPELINE (Black & White or Grayscale pixel-filtered output)
+  const rasterRangeSamples: Array<{ widthIn: number; heightIn: number }> = [];
+  for (let i = 0; i < targetPages.length; i++) {
+    if (signal.aborted) return null;
+    const pNum = targetPages[i];
+    let probePage: PDFPageProxy | null = null;
+    try {
+      probePage = await pdfDoc.getPage(pNum);
+      if (signal.aborted) return null;
+      const probeVp = probePage.getViewport({ scale: 1 });
+      const baseWIn = Math.max(0.1, probeVp.width / 72);
+      const baseHIn = Math.max(0.1, probeVp.height / 72);
+      rasterRangeSamples.push({
+        widthIn:
+          isRegionMode && settings.printRegion
+            ? Math.max(0.05, baseWIn * settings.printRegion.width)
+            : baseWIn,
+        heightIn:
+          isRegionMode && settings.printRegion
+            ? Math.max(0.05, baseHIn * settings.printRegion.height)
+            : baseHIn,
+      });
+    } finally {
+      if (probePage && (pNum < virtualWindow.start || pNum > virtualWindow.end)) {
+        try {
+          probePage.cleanup();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    }
+  }
+  const rasterLargestRangePageSizeIn = computeLargestRangePageSizeIn(
+    rasterRangeSamples,
+    settings.orientation,
+    settings.autoRotate
+  );
+  let rasterUniformFitScalePct: number | null = null;
+  if (isFitScaleMode && settings.consistentScaleAcrossPages && targetPages.length > 1) {
+    const uniformEntries = rasterRangeSamples.map((sample) => {
+      const sheet = resolveSheetDimensionsForPageIn(
+        sample.widthIn,
+        sample.heightIn,
+        settings,
+        customPaperSizes,
+        rasterLargestRangePageSizeIn
+      );
+      return {
+        docWIn: sample.widthIn,
+        docHIn: sample.heightIn,
+        paperWIn: sheet.paperWIn,
+        paperHIn: sheet.paperHIn,
+      };
+    });
+    rasterUniformFitScalePct = computeUniformFitScalePct(
+      uniformEntries,
+      marginIn,
+      settings.scaleMode === 'reduce-to-fit'
+    );
+  }
+
   const rasterDesiredScale = resolvedNumericDpi / 72;
   const outPdf = await PDFDocument.create();
   const tileLabelFont = settings.tileLargePages
@@ -630,18 +793,27 @@ export async function buildNativePrintPdfBytes(
       const cropWidthPt = Math.max(1, baseVp.width * normCrop.width);
       const cropHeightPt = Math.max(1, baseVp.height * normCrop.height);
 
-      const { paperWIn, paperHIn } = resolvePrintPaperDimensionsIn(
+      const { paperWIn, paperHIn } = resolveSheetDimensionsForPageIn(
         cropWIn,
         cropHIn,
-        settings.paperSizeId,
+        settings,
         customPaperSizes,
-        settings.orientation,
-        settings.autoRotate
+        rasterLargestRangePageSizeIn
+      );
+      const pageScalePct = resolvePageEffectiveScalePct(
+        cropWIn,
+        cropHIn,
+        paperWIn,
+        paperHIn,
+        settings,
+        marginIn,
+        rasterUniformFitScalePct
       );
 
       if (producedSheetCount === 0) {
         firstPaperWIn = paperWIn;
         firstPaperHIn = paperHIn;
+        firstPageScalePct = pageScalePct;
       }
 
       const maxCropSidePt = Math.max(1, cropWidthPt, cropHeightPt);
@@ -741,8 +913,8 @@ export async function buildNativePrintPdfBytes(
         ctx.restore();
       }
 
-      const scaledDocWIn = cropWIn * (effectiveScalePct / 100);
-      const scaledDocHIn = cropHIn * (effectiveScalePct / 100);
+      const scaledDocWIn = cropWIn * (pageScalePct / 100);
+      const scaledDocHIn = cropHIn * (pageScalePct / 100);
       const tileGrid = settings.tileLargePages
         ? computeTileGrid(
             scaledDocWIn,
@@ -866,8 +1038,15 @@ export async function buildNativePrintPdfBytes(
         const sheet = outPdf.addPage([paperWPt, paperHPt]);
         const drawWPt = scaledDocWIn * 72;
         const drawHPt = scaledDocHIn * 72;
-        const drawXPt = settings.autoCenter ? (paperWPt - drawWPt) / 2 : 0;
-        const drawYPt = settings.autoCenter ? (paperHPt - drawHPt) / 2 : paperHPt - drawHPt;
+        const { leftIn, topIn } = computePagePlacementOffsetIn(
+          scaledDocWIn,
+          scaledDocHIn,
+          paperWIn,
+          paperHIn,
+          pagePlacement
+        );
+        const drawXPt = leftIn * 72;
+        const drawYPt = paperHPt - topIn * 72 - drawHPt;
         sheet.drawImage(embeddedPng, {
           x: drawXPt,
           y: drawYPt,
@@ -911,6 +1090,7 @@ export async function buildNativePrintPdfBytes(
     pdfBytes,
     firstPaperWIn,
     firstPaperHIn,
+    firstPageScalePct,
     sheetCount: producedSheetCount,
     resolvedNumericDpi,
     usedRaster: true,

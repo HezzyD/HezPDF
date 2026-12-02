@@ -996,7 +996,17 @@ export interface RuntimeMemoryLimitsOverride {
 }
 
 export type PrintScopeMode = 'current' | 'all' | 'queue' | 'custom' | 'region';
-export type PrintScaleMode = 'original' | 'custom';
+export type PrintScaleMode = 'original' | 'custom' | 'reduce-to-fit' | 'expand-to-fill';
+export type PrintPagePlacement =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'middle-left'
+  | 'center'
+  | 'middle-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right';
 export type PrintWhatMode =
   | 'document-and-markups'
   | 'annotations-only'
@@ -1026,8 +1036,11 @@ export interface PrintSettings {
   selectedQueueId: string;
   customRange: string;
   paperSizeId: string;
+  choosePaperSourceByPdfSize?: boolean;
+  pagePlacement?: PrintPagePlacement;
   scaleMode: PrintScaleMode;
   customScalePct: number;
+  consistentScaleAcrossPages?: boolean;
   printWhat: PrintWhatMode;
   subset: PrintSubsetMode;
   reversePages: boolean;

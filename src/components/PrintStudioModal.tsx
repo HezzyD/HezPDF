@@ -36,6 +36,7 @@ import type {
   PrintCustomPaperSize,
   PrintHistoryEntry,
   PrintOrientationMode,
+  PrintPagePlacement,
   PrintRegionNorm,
   PrintSettings,
   PrintSubsetMode,
@@ -43,12 +44,15 @@ import type {
 } from '../types/pdf';
 import {
   BUILTIN_PRINT_PAPER_SIZES,
+  type PrintAsImageRememberScope,
+  getEffectivePrintAsImagePreference,
   loadCustomPrintPaperSizes,
   loadNamedPrintPresets,
   loadPrintDefaults,
   saveCustomPrintPaperSizes,
   saveNamedPrintPresets,
   savePrintDefaults,
+  updatePrintAsImagePreference,
 } from '../utils/settingsPersistence';
 import { formatPageRange, normalizeQueuePages } from '../utils/pageQueues';
 import { parsePageRange } from '../utils/pdfOperations';
@@ -202,6 +206,219 @@ export function filterAnnotationsForPrintWhat(
     default:
       return { shouldRenderPdfPage: true, filteredAnnotations: pageAnnotations };
   }
+}
+
+export function resolveEffectivePagePlacement(
+  settings: Pick<PrintSettings, 'pagePlacement' | 'autoCenter'>
+): PrintPagePlacement {
+  if (settings.pagePlacement) return settings.pagePlacement;
+  return settings.autoCenter === false ? 'top-left' : 'center';
+}
+
+export function computePagePlacementOffsetIn(
+  contentWIn: number,
+  contentHIn: number,
+  paperWIn: number,
+  paperHIn: number,
+  placement: PrintPagePlacement
+): { leftIn: number; topIn: number } {
+  let leftIn = 0;
+  if (placement === 'top-center' || placement === 'center' || placement === 'bottom-center') {
+    leftIn = (paperWIn - contentWIn) / 2;
+  } else if (placement === 'top-right' || placement === 'middle-right' || placement === 'bottom-right') {
+    leftIn = paperWIn - contentWIn;
+  }
+
+  let topIn = 0;
+  if (placement === 'middle-left' || placement === 'center' || placement === 'middle-right') {
+    topIn = (paperHIn - contentHIn) / 2;
+  } else if (placement === 'bottom-left' || placement === 'bottom-center' || placement === 'bottom-right') {
+    topIn = paperHIn - contentHIn;
+  }
+
+  return { leftIn, topIn };
+}
+
+export function computeLargestRangePageSizeIn(
+  pages: Array<{ widthIn: number; heightIn: number }>,
+  orientation: PrintOrientationMode,
+  autoRotate: boolean
+): { widthIn: number; heightIn: number } {
+  if (pages.length === 0) {
+    return { widthIn: FALLBACK_DOC_W_IN, heightIn: FALLBACK_DOC_H_IN };
+  }
+  if (orientation === 'auto' && !autoRotate) {
+    let maxW = 0;
+    let maxH = 0;
+    for (const p of pages) {
+      if (Number.isFinite(p.widthIn) && p.widthIn > maxW) maxW = p.widthIn;
+      if (Number.isFinite(p.heightIn) && p.heightIn > maxH) maxH = p.heightIn;
+    }
+    return {
+      widthIn: Math.max(0.1, maxW || FALLBACK_DOC_W_IN),
+      heightIn: Math.max(0.1, maxH || FALLBACK_DOC_H_IN),
+    };
+  }
+  let maxShort = 0;
+  let maxLong = 0;
+  let largestArea = -1;
+  let largestIsLandscape = false;
+  for (const p of pages) {
+    const w = Number.isFinite(p.widthIn) && p.widthIn > 0 ? p.widthIn : FALLBACK_DOC_W_IN;
+    const h = Number.isFinite(p.heightIn) && p.heightIn > 0 ? p.heightIn : FALLBACK_DOC_H_IN;
+    const shortSide = Math.min(w, h);
+    const longSide = Math.max(w, h);
+    if (shortSide > maxShort) maxShort = shortSide;
+    if (longSide > maxLong) maxLong = longSide;
+    const area = w * h;
+    if (area > largestArea) {
+      largestArea = area;
+      largestIsLandscape = w > h;
+    }
+  }
+  const safeShort = Math.max(0.1, maxShort || FALLBACK_DOC_W_IN);
+  const safeLong = Math.max(0.1, maxLong || FALLBACK_DOC_H_IN);
+  if (orientation === 'portrait') {
+    return { widthIn: safeShort, heightIn: safeLong };
+  }
+  if (orientation === 'landscape') {
+    return { widthIn: safeLong, heightIn: safeShort };
+  }
+  return largestIsLandscape
+    ? { widthIn: safeLong, heightIn: safeShort }
+    : { widthIn: safeShort, heightIn: safeLong };
+}
+
+export function resolveSheetDimensionsForPageIn(
+  docWIn: number,
+  docHIn: number,
+  settings: Pick<
+    PrintSettings,
+    'paperSizeId' | 'choosePaperSourceByPdfSize' | 'orientation' | 'autoRotate' | 'scope'
+  >,
+  customPaperSizes: PrintCustomPaperSize[],
+  largestRangePageSizeIn?: { widthIn: number; heightIn: number } | null
+): { paperWIn: number; paperHIn: number } {
+  const safeDocW = Number.isFinite(docWIn) && docWIn > 0 ? docWIn : FALLBACK_DOC_W_IN;
+  const safeDocH = Number.isFinite(docHIn) && docHIn > 0 ? docHIn : FALLBACK_DOC_H_IN;
+
+  if (settings.choosePaperSourceByPdfSize && settings.scope !== 'region') {
+    return resolvePrintPaperDimensionsIn(
+      safeDocW,
+      safeDocH,
+      'match-pdf',
+      customPaperSizes,
+      settings.orientation,
+      settings.autoRotate
+    );
+  }
+
+  if (settings.paperSizeId === 'match-pdf' && settings.scope !== 'region' && largestRangePageSizeIn) {
+    const rawW =
+      Number.isFinite(largestRangePageSizeIn.widthIn) && largestRangePageSizeIn.widthIn > 0
+        ? largestRangePageSizeIn.widthIn
+        : safeDocW;
+    const rawH =
+      Number.isFinite(largestRangePageSizeIn.heightIn) && largestRangePageSizeIn.heightIn > 0
+        ? largestRangePageSizeIn.heightIn
+        : safeDocH;
+    const shortSide = Math.min(rawW, rawH);
+    const longSide = Math.max(rawW, rawH);
+    if (settings.orientation === 'portrait') {
+      return { paperWIn: shortSide, paperHIn: longSide };
+    }
+    if (settings.orientation === 'landscape') {
+      return { paperWIn: longSide, paperHIn: shortSide };
+    }
+    if (settings.autoRotate) {
+      return safeDocW > safeDocH
+        ? { paperWIn: longSide, paperHIn: shortSide }
+        : { paperWIn: shortSide, paperHIn: longSide };
+    }
+    return { paperWIn: rawW, paperHIn: rawH };
+  }
+
+  return resolvePrintPaperDimensionsIn(
+    safeDocW,
+    safeDocH,
+    settings.paperSizeId,
+    customPaperSizes,
+    settings.orientation,
+    settings.autoRotate
+  );
+}
+
+export function computeSinglePageFitScalePct(
+  docWIn: number,
+  docHIn: number,
+  paperWIn: number,
+  paperHIn: number,
+  marginIn: number,
+  clampTo100: boolean
+): number {
+  const safeMargin = getSafePrinterMarginIn(marginIn);
+  const availW = Math.max(0.5, paperWIn - safeMargin * 2);
+  const availH = Math.max(0.5, paperHIn - safeMargin * 2);
+  const rawPct =
+    Math.min(availW / Math.max(0.05, docWIn), availH / Math.max(0.05, docHIn)) * 100;
+  const floored3 = Math.floor(rawPct * 1000) / 1000;
+  const capped = clampTo100 ? Math.min(100, floored3) : Math.min(1000, floored3);
+  return Number(Math.max(1, capped).toFixed(3));
+}
+
+export function computeUniformFitScalePct(
+  pageEntries: Array<{ docWIn: number; docHIn: number; paperWIn: number; paperHIn: number }>,
+  marginIn: number,
+  clampTo100: boolean
+): number {
+  if (pageEntries.length === 0) return 100;
+  let minPct = Infinity;
+  for (const entry of pageEntries) {
+    const pct = computeSinglePageFitScalePct(
+      entry.docWIn,
+      entry.docHIn,
+      entry.paperWIn,
+      entry.paperHIn,
+      marginIn,
+      clampTo100
+    );
+    if (pct < minPct) {
+      minPct = pct;
+    }
+  }
+  return Number.isFinite(minPct) ? minPct : 100;
+}
+
+export function resolvePageEffectiveScalePct(
+  docWIn: number,
+  docHIn: number,
+  paperWIn: number,
+  paperHIn: number,
+  settings: Pick<PrintSettings, 'scaleMode' | 'customScalePct' | 'consistentScaleAcrossPages'>,
+  marginIn: number,
+  uniformFitScalePct?: number | null
+): number {
+  if (settings.scaleMode === 'original') return 100;
+  if (settings.scaleMode === 'reduce-to-fit' || settings.scaleMode === 'expand-to-fill') {
+    if (
+      settings.consistentScaleAcrossPages &&
+      typeof uniformFitScalePct === 'number' &&
+      Number.isFinite(uniformFitScalePct) &&
+      uniformFitScalePct > 0
+    ) {
+      return uniformFitScalePct;
+    }
+    return computeSinglePageFitScalePct(
+      docWIn,
+      docHIn,
+      paperWIn,
+      paperHIn,
+      marginIn,
+      settings.scaleMode === 'reduce-to-fit'
+    );
+  }
+  if (!Number.isFinite(settings.customScalePct) || settings.customScalePct <= 0) return 100;
+  return Math.max(1, Math.min(1000, Math.round(settings.customScalePct * 1000) / 1000));
 }
 
 export function computeEffectiveScalePct(settings: PrintSettings): number {
@@ -417,7 +634,7 @@ interface PaperPreviewSurfaceProps {
   paperHIn: number;
   printerMarginIn: number;
   effectiveScalePct: number;
-  autoCenter: boolean;
+  pagePlacement: PrintPagePlacement;
   grayscale: boolean;
   blackAndWhite: boolean;
   bleedMarks: boolean;
@@ -437,7 +654,7 @@ const PaperPreviewSurface: React.FC<PaperPreviewSurfaceProps> = ({
   paperHIn,
   printerMarginIn,
   effectiveScalePct,
-  autoCenter,
+  pagePlacement,
   grayscale,
   blackAndWhite,
   bleedMarks,
@@ -498,18 +715,24 @@ const PaperPreviewSurface: React.FC<PaperPreviewSurfaceProps> = ({
   const imgWidthPct = (scaledDocWIn / Math.max(0.1, surfaceWIn)) * 100;
   const imgHeightPct = (scaledDocHIn / Math.max(0.1, surfaceHIn)) * 100;
 
+  const { leftIn: placementLeftIn, topIn: placementTopIn } = computePagePlacementOffsetIn(
+    scaledDocWIn,
+    scaledDocHIn,
+    surfaceWIn,
+    surfaceHIn,
+    pagePlacement
+  );
+  const imgLeftPct = showTiledPoster ? 0 : (placementLeftIn / Math.max(0.1, surfaceWIn)) * 100;
+  const imgTopPct = showTiledPoster ? 0 : (placementTopIn / Math.max(0.1, surfaceHIn)) * 100;
+
   const safeMarginIn = getSafePrinterMarginIn(printerMarginIn);
   const marginLeftPct = Math.min(25, (safeMarginIn / Math.max(0.5, paperWIn)) * 100);
   const marginTopPct = Math.min(25, (safeMarginIn / Math.max(0.5, paperHIn)) * 100);
 
-  const cropLeftPct = autoCenter ? Math.max(2, (100 - imgWidthPct) / 2) : 2;
-  const cropRightPct = autoCenter
-    ? Math.max(2, (100 - imgWidthPct) / 2)
-    : Math.max(2, 100 - imgWidthPct);
-  const cropTopPct = autoCenter ? Math.max(2, (100 - imgHeightPct) / 2) : 2;
-  const cropBottomPct = autoCenter
-    ? Math.max(2, (100 - imgHeightPct) / 2)
-    : Math.max(2, 100 - imgHeightPct);
+  const cropLeftPct = Math.max(2, Math.min(96, imgLeftPct));
+  const cropRightPct = Math.max(2, Math.min(96, 100 - (imgLeftPct + imgWidthPct)));
+  const cropTopPct = Math.max(2, Math.min(96, imgTopPct));
+  const cropBottomPct = Math.max(2, Math.min(96, 100 - (imgTopPct + imgHeightPct)));
 
   const cssFilter = blackAndWhite
     ? 'grayscale(1) contrast(2.2)'
@@ -549,9 +772,8 @@ const PaperPreviewSurface: React.FC<PaperPreviewSurfaceProps> = ({
                   height: `${imgHeightPct}%`,
                   maxWidth: 'none',
                   maxHeight: 'none',
-                  left: showTiledPoster ? '0' : autoCenter ? '50%' : '0',
-                  top: showTiledPoster ? '0' : autoCenter ? '50%' : '0',
-                  transform: showTiledPoster ? 'none' : autoCenter ? 'translate(-50%, -50%)' : 'none',
+                  left: `${imgLeftPct}%`,
+                  top: `${imgTopPct}%`,
                   filter: cssFilter,
                 }}
               />
@@ -703,12 +925,15 @@ interface PrintRegionPickerOverlayProps {
   distanceScale: DistanceScale;
   paperSizeId: string;
   customPaperSizes: PrintCustomPaperSize[];
+  driverPaperSizes: PrintCustomPaperSize[];
   printerMarginIn: number;
   orientation: PrintOrientationMode;
   autoRotate: boolean;
   initialRegion: PrintRegionNorm | null;
   getMainViewportSnapshot?: () => MainViewportSnapshot | null;
   onChangePaperSizeId: (paperSizeId: string) => void;
+  onAddCustomPaperSize: (entry: { label: string; widthIn: number; heightIn: number }) => void;
+  onDeleteCustomPaperSize: (paperId: string) => void;
   onChangePrinterMarginIn: (marginIn: number) => void;
   onCancel: () => void;
   onCommit: (region: PrintRegionNorm, fitInfo: ReturnType<typeof evaluateRegionFitOnPaper>) => void;
@@ -735,12 +960,15 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
   distanceScale,
   paperSizeId,
   customPaperSizes,
+  driverPaperSizes,
   printerMarginIn,
   orientation,
   autoRotate,
   initialRegion,
   getMainViewportSnapshot,
   onChangePaperSizeId,
+  onAddCustomPaperSize,
+  onDeleteCustomPaperSize,
   onChangePrinterMarginIn,
   onCancel,
   onCommit,
@@ -754,6 +982,9 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
   const marginChipRef = useRef<HTMLButtonElement | null>(null);
   const marginPopoverRef = useRef<HTMLDivElement | null>(null);
   const marginInputRef = useRef<HTMLInputElement | null>(null);
+  const customPaperBtnRef = useRef<HTMLButtonElement | null>(null);
+  const customPaperPopoverRef = useRef<HTMLDivElement | null>(null);
+  const customPaperLabelInputRef = useRef<HTMLInputElement | null>(null);
 
   const [pageBlobUrl, setPageBlobUrl] = useState<string | null>(null);
   const [loadingPage, setLoadingPage] = useState<boolean>(false);
@@ -809,6 +1040,27 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
     formatScaleNumber(getSafePrinterMarginIn(printerMarginIn))
   );
   const marginBeforeEditRef = useRef<number>(getSafePrinterMarginIn(printerMarginIn));
+
+  // Inline dark-themed "+ Custom" paper size popover state
+  const [customPaperOpen, setCustomPaperOpen] = useState<boolean>(false);
+  const customPaperOpenRef = useRef<boolean>(false);
+  customPaperOpenRef.current = customPaperOpen;
+  const [customPaperPos, setCustomPaperPos] = useState<{ top: number; left: number }>({
+    top: 56,
+    left: 200,
+  });
+  const [customPaperLabel, setCustomPaperLabel] = useState<string>('');
+  const [customPaperW, setCustomPaperW] = useState<string>('');
+  const [customPaperH, setCustomPaperH] = useState<string>('');
+  const [customPaperError, setCustomPaperError] = useState<string | null>(null);
+
+  const allOverlayPaperSizes = useMemo<PrintCustomPaperSize[]>(
+    () =>
+      driverPaperSizes.length > 0
+        ? [...customPaperSizes, ...driverPaperSizes]
+        : customPaperSizes,
+    [customPaperSizes, driverPaperSizes]
+  );
 
   // Panning state (Space+Drag or Middle-Click Drag)
   const [spacePressed, setSpacePressed] = useState<boolean>(false);
@@ -893,6 +1145,8 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
       pendingZoomAnchorRef.current = null;
       setZoomMenuOpen(false);
       setMarginEditorOpen(false);
+      setCustomPaperOpen(false);
+      setCustomPaperError(null);
       setSpacePressed(false);
       spacePressedRef.current = false;
       setIsPanning(false);
@@ -1193,6 +1447,53 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
     return () => window.removeEventListener('pointerdown', handleOutside, true);
   }, [open, marginEditorOpen, marginInputDraft, commitMarginDraft]);
 
+  // Auto-focus label input when "+ Custom" paper popover opens
+  useEffect(() => {
+    if (!open || !customPaperOpen) return;
+    const raf = window.requestAnimationFrame(() => {
+      customPaperLabelInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [open, customPaperOpen]);
+
+  // Close "+ Custom" paper popover on outside pointerdown
+  useEffect(() => {
+    if (!open || !customPaperOpen) return;
+    const handleOutside = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        customPaperPopoverRef.current?.contains(target) ||
+        customPaperBtnRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setCustomPaperOpen(false);
+      setCustomPaperError(null);
+    };
+    window.addEventListener('pointerdown', handleOutside, true);
+    return () => window.removeEventListener('pointerdown', handleOutside, true);
+  }, [open, customPaperOpen]);
+
+  const handleSubmitOverlayCustomPaper = () => {
+    const w = parseFloat(customPaperW);
+    const h = parseFloat(customPaperH);
+    if (!Number.isFinite(w) || w <= 0 || !Number.isFinite(h) || h <= 0) {
+      setCustomPaperError('Enter valid positive width and height in inches.');
+      return;
+    }
+    if (w > 200 || h > 200) {
+      setCustomPaperError('Dimensions must be 200" or less.');
+      return;
+    }
+    onAddCustomPaperSize({ label: customPaperLabel, widthIn: w, heightIn: h });
+    setCustomPaperLabel('');
+    setCustomPaperW('');
+    setCustomPaperH('');
+    setCustomPaperError(null);
+    setCustomPaperOpen(false);
+  };
+
   // ResizeObserver so container resizes trigger crisp slice updates
   useEffect(() => {
     if (!open) return;
@@ -1281,6 +1582,9 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
         e.stopPropagation();
         if (marginEditorOpenRef.current) {
           cancelMarginEdit();
+        } else if (customPaperOpenRef.current) {
+          setCustomPaperOpen(false);
+          setCustomPaperError(null);
         } else if (zoomMenuOpenRef.current) {
           setZoomMenuOpen(false);
         } else {
@@ -1880,13 +2184,13 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
         regWIn,
         regHIn,
         paperSizeId,
-        customPaperSizes,
+        allOverlayPaperSizes,
         orientation,
         autoRotate
       )
     : null;
 
-  const paperSpec = getPaperSpecById(paperSizeId, customPaperSizes);
+  const paperSpec = getPaperSpecById(paperSizeId, allOverlayPaperSizes);
   const snapPaperShortLabel =
     paperSizeId === 'match-pdf' ? '8.5×11"' : paperSpec.shortLabel.replace(/\s+/g, '');
 
@@ -1972,6 +2276,8 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
 
   const openZoomDropdown = (anchorEl: HTMLElement | null) => {
     setMarginEditorOpen(false);
+    setCustomPaperOpen(false);
+    setCustomPaperError(null);
     if (!zoomMenuOpen && anchorEl) {
       const r = anchorEl.getBoundingClientRect();
       const menuW = 192;
@@ -1984,6 +2290,8 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
 
   const toggleMarginEditor = (anchorEl: HTMLElement | null) => {
     setZoomMenuOpen(false);
+    setCustomPaperOpen(false);
+    setCustomPaperError(null);
     if (!marginEditorOpen) {
       marginBeforeEditRef.current = safeMarginIn;
       setMarginInputDraft(formatScaleNumber(safeMarginIn));
@@ -2000,6 +2308,24 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
     }
   };
 
+  const toggleCustomPaperEditor = (anchorEl: HTMLElement | null) => {
+    setZoomMenuOpen(false);
+    setMarginEditorOpen(false);
+    setCustomPaperError(null);
+    if (!customPaperOpen) {
+      if (anchorEl) {
+        const r = anchorEl.getBoundingClientRect();
+        const popW = 276;
+        const left = Math.max(8, Math.min(window.innerWidth - popW - 8, r.left));
+        const top = Math.min(window.innerHeight - 180, r.bottom + 6);
+        setCustomPaperPos({ top: Math.max(8, top), left });
+      }
+      setCustomPaperOpen(true);
+    } else {
+      setCustomPaperOpen(false);
+    }
+  };
+
   return (
     <>
       <OverlayPortal id="print-studio-region-picker" open={open}>
@@ -2007,9 +2333,9 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
           <div
             onPointerDownCapture={bringToFront}
             style={{ zIndex: zIndex + 20 }}
-            className="fixed inset-0 bg-slate-950/85 backdrop-blur-xs flex flex-col p-3"
+            className="fixed inset-0 bg-slate-950/85 backdrop-blur-xs flex flex-col px-3 pb-3 pt-10"
           >
-            <div className="flex-1 min-h-0 bg-slate-900 rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex-1 min-h-0 max-h-[calc(100vh-52px)] bg-slate-900 rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden">
               {/* Header Toolbar */}
               <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-700 bg-slate-900 text-slate-100">
                 <div className="flex flex-wrap items-center gap-2 min-w-0 text-xs">
@@ -2024,7 +2350,7 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
                     Page {pageNumber} ({pageWIn.toFixed(1)}×{pageHIn.toFixed(1)}&quot;)
                   </span>
 
-                  {/* Compact in-overlay Paper Size chips (physical sizes only; updates live badge without resetting box) */}
+                  {/* Compact in-overlay Paper Size selector (mirrors main Print Studio modal) */}
                   <div className="w-px h-4 bg-slate-700 mx-0.5 hidden sm:block" aria-hidden="true" />
                   <div className="flex items-center gap-1 flex-wrap" role="group" aria-label="Paper size">
                     <span className="text-[11px] text-slate-400 mr-0.5">Paper:</span>
@@ -2049,21 +2375,79 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
                     {customPaperSizes.map((p) => {
                       const active = paperSizeId === p.id;
                       return (
-                        <button
+                        <div
                           key={p.id}
-                          type="button"
-                          title={`${p.label} (${p.widthIn} × ${p.heightIn}")`}
-                          onClick={() => onChangePaperSizeId(p.id)}
-                          className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors whitespace-nowrap cursor-pointer ${
+                          className={`inline-flex items-center rounded text-[11px] font-medium border transition-colors overflow-hidden ${
                             active
                               ? 'bg-blue-600 border-blue-400 text-white'
                               : 'bg-slate-800 border-slate-600 text-slate-300 hover:bg-slate-700 hover:text-white'
                           }`}
                         >
-                          {p.label}
-                        </button>
+                          <button
+                            type="button"
+                            title={`${p.label} (${p.widthIn} × ${p.heightIn}")`}
+                            onClick={() => onChangePaperSizeId(p.id)}
+                            className="pl-2 pr-1 py-0.5 whitespace-nowrap cursor-pointer"
+                          >
+                            {p.label}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteCustomPaperSize(p.id)}
+                            title={`Remove ${p.label}`}
+                            aria-label={`Remove ${p.label}`}
+                            className={`px-1 py-0.5 transition-colors cursor-pointer ${
+                              active
+                                ? 'text-blue-100 hover:text-white hover:bg-blue-700/80'
+                                : 'text-slate-400 hover:text-rose-300 hover:bg-slate-700'
+                            }`}
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
+                        </div>
                       );
                     })}
+                    <button
+                      ref={customPaperBtnRef}
+                      type="button"
+                      onClick={(e) => toggleCustomPaperEditor(e.currentTarget)}
+                      title="Add a custom paper size"
+                      className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded text-[11px] font-medium border transition-colors whitespace-nowrap cursor-pointer ${
+                        customPaperOpen
+                          ? 'bg-blue-600/30 border-blue-400 text-blue-100 ring-1 ring-blue-400/50'
+                          : 'bg-slate-800/80 border-dashed border-slate-500 text-slate-300 hover:bg-slate-700 hover:border-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Custom</span>
+                    </button>
+                    {driverPaperSizes.length > 0 && (
+                      <select
+                        aria-label="Additional printer driver paper sizes"
+                        value={
+                          driverPaperSizes.some((p) => p.id === paperSizeId) ? paperSizeId : ''
+                        }
+                        onChange={(e) => {
+                          if (e.target.value) {
+                            onChangePaperSizeId(e.target.value);
+                          }
+                        }}
+                        className={`max-w-[145px] px-1.5 py-0.5 rounded border text-[11px] font-medium transition-colors focus:outline-none focus:border-blue-400 cursor-pointer ${
+                          driverPaperSizes.some((p) => p.id === paperSizeId)
+                            ? 'bg-blue-600 border-blue-400 text-white'
+                            : 'bg-slate-800 border-slate-600 text-slate-300 hover:bg-slate-700 hover:text-white'
+                        }`}
+                      >
+                        <option value="" className="bg-slate-900 text-slate-200">
+                          + Printer sizes
+                        </option>
+                        {driverPaperSizes.map((ps) => (
+                          <option key={ps.id} value={ps.id} className="bg-slate-900 text-slate-100">
+                            {ps.label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
 
                   {/* Clickable inline-editable Amber Print Margin chip (always visible even at 0") */}
@@ -2566,6 +2950,117 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
         )}
       </OverlayPortal>
 
+      {/* Inline Dark-Themed Custom Paper Size Popover */}
+      <OverlayPortal id="print-region-custom-paper-editor" open={open && customPaperOpen}>
+        {({ zIndex, bringToFront }) => (
+          <div
+            ref={customPaperPopoverRef}
+            onPointerDownCapture={bringToFront}
+            style={{ top: customPaperPos.top, left: customPaperPos.left, zIndex: zIndex + 40 }}
+            className="fixed w-[276px] bg-slate-900 border border-slate-700 rounded-lg shadow-2xl p-3 text-xs text-slate-100 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-blue-200">
+                Add Custom Paper Size
+              </span>
+              <span className="text-[10px] text-slate-400">inches</span>
+            </div>
+            <div className="grid grid-cols-12 gap-1.5">
+              <input
+                ref={customPaperLabelInputRef}
+                type="text"
+                value={customPaperLabel}
+                onChange={(e) => setCustomPaperLabel(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    handleSubmitOverlayCustomPaper();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setCustomPaperOpen(false);
+                    setCustomPaperError(null);
+                  }
+                }}
+                placeholder="Label (e.g. Tabloid)"
+                className="col-span-6 px-2 py-1 text-xs bg-slate-800 border border-slate-600 focus:border-blue-400 focus:outline-none rounded text-white placeholder:text-slate-400"
+              />
+              <input
+                type="number"
+                step="any"
+                min="0.5"
+                value={customPaperW}
+                onChange={(e) => {
+                  setCustomPaperW(e.target.value);
+                  setCustomPaperError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    handleSubmitOverlayCustomPaper();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setCustomPaperOpen(false);
+                    setCustomPaperError(null);
+                  }
+                }}
+                placeholder="W (in)"
+                className="col-span-3 px-2 py-1 text-xs font-mono tabular-nums bg-slate-800 border border-slate-600 focus:border-blue-400 focus:outline-none rounded text-white placeholder:text-slate-400 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+              />
+              <input
+                type="number"
+                step="any"
+                min="0.5"
+                value={customPaperH}
+                onChange={(e) => {
+                  setCustomPaperH(e.target.value);
+                  setCustomPaperError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    handleSubmitOverlayCustomPaper();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setCustomPaperOpen(false);
+                    setCustomPaperError(null);
+                  }
+                }}
+                placeholder="H (in)"
+                className="col-span-3 px-2 py-1 text-xs font-mono tabular-nums bg-slate-800 border border-slate-600 focus:border-blue-400 focus:outline-none rounded text-white placeholder:text-slate-400 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+              />
+            </div>
+            {customPaperError && (
+              <div className="text-[11px] text-rose-400">{customPaperError}</div>
+            )}
+            <div className="flex items-center justify-end gap-1.5 pt-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomPaperOpen(false);
+                  setCustomPaperError(null);
+                }}
+                className="px-2 py-1 text-[11px] font-medium text-slate-300 hover:text-white hover:bg-slate-800 rounded cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSubmitOverlayCustomPaper}
+                className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded cursor-pointer"
+              >
+                Add
+              </button>
+            </div>
+          </div>
+        )}
+      </OverlayPortal>
+
       {/* Zoom Dropdown Popover Menu (matching RibbonToolbar) */}
       <OverlayPortal id="print-region-zoom-menu" open={open && zoomMenuOpen}>
         {({ zIndex, bringToFront }) => (
@@ -2790,6 +3285,11 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   const hasDesktopNativePrint = Boolean(desktopBridge?.printPdfNative);
   const [desktopPrinters, setDesktopPrinters] = useState<DesktopPrinterInfo[]>([]);
   const lastSyncedPrinterRef = useRef<string>('');
+  const [printAsImageRememberScope, setPrintAsImageRememberScope] =
+    useState<PrintAsImageRememberScope>('job');
+  const [probedPageDims, setProbedPageDims] = useState<
+    Record<number, { width: number; height: number }>
+  >({});
   const [copiesDraft, setCopiesDraft] = useState<string>(() =>
     String(Math.max(1, Math.min(999, Math.round(settings.copies ?? 1))))
   );
@@ -2873,7 +3373,13 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     lastSyncedQueueRangeRef.current = '';
     setScaleDraft(formatScaleNumber(settings.customScalePct));
     setMarginDraft(formatScaleNumber(getSafePrinterMarginIn(settings.printerMarginIn)));
-  }, [open, settings.customScalePct, settings.printerMarginIn]);
+
+    const initialRasterPref = getEffectivePrintAsImagePreference(settings.printerName);
+    setPrintAsImageRememberScope(initialRasterPref.scope);
+    if (initialRasterPref.enabled && !settings.printAsImage) {
+      onChangeSettingsRef.current({ ...settingsRef.current, printAsImage: true });
+    }
+  }, [open, settings.customScalePct, settings.printerMarginIn, settings.printerName, settings.printAsImage]);
 
   // Sync scaleDraft when customScalePct changes externally (preset load, Fit/Expand/Region helpers)
   useEffect(() => {
@@ -2980,6 +3486,11 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         }
       }
     }
+    const rasterPref = getEffectivePrintAsImagePreference(targetName);
+    setPrintAsImageRememberScope(rasterPref.scope);
+    if (Boolean(cur.printAsImage) !== rasterPref.enabled) {
+      patch.printAsImage = rasterPref.enabled;
+    }
     if (Object.keys(patch).length > 0) {
       onChangeSettingsRef.current({ ...cur, ...patch });
     }
@@ -3062,7 +3573,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     if (queuesWithPages.length === 0) {
       if (settings.scope === 'queue') {
         updateSettings({
-          scope: isBlueprintMode || numPages > 10 ? 'current' : 'all',
+          scope: isBlueprintMode ? 'current' : 'all',
           selectedQueueId: '',
         });
       }
@@ -3082,7 +3593,6 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     settings.selectedQueueId,
     activePageQueueId,
     isBlueprintMode,
-    numPages,
     updateSettings,
   ]);
 
@@ -3278,8 +3788,66 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       ? resolvedPages[safePreviewIdx]
       : Math.min(Math.max(1, currentPage), Math.max(1, numPages));
 
+  // Reset probed page dimensions when document tab or revision changes
+  useEffect(() => {
+    setProbedPageDims({});
+  }, [tabId, docRevision]);
+
+  // Asynchronously probe any pages in resolvedPages whose dimensions aren't yet in pageDimensions
+  useEffect(() => {
+    if (!open || !pdfDoc || resolvedPages.length === 0) return;
+    const missingPages = resolvedPages.filter((p) => {
+      const cached = pageDimensions[p];
+      if (cached && cached.width > 0 && cached.height > 0) return false;
+      const probed = probedPageDims[p];
+      if (probed && probed.width > 0 && probed.height > 0) return false;
+      return true;
+    });
+    if (missingPages.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      const batch: Record<number, { width: number; height: number }> = {};
+      for (let i = 0; i < missingPages.length; i++) {
+        if (cancelled) return;
+        const pNum = missingPages[i];
+        let page: PDFPageProxy | null = null;
+        try {
+          page = await pdfDoc.getPage(pNum);
+          if (cancelled) return;
+          const vp = page.getViewport({ scale: 1 });
+          if (vp.width > 0 && vp.height > 0) {
+            batch[pNum] = { width: vp.width, height: vp.height };
+          }
+        } catch {
+          // ignore individual probe failures
+        } finally {
+          if (page) {
+            const win = virtualWindowRef.current;
+            if (pNum < win.start || pNum > win.end) {
+              try {
+                page.cleanup();
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      }
+      if (!cancelled && Object.keys(batch).length > 0) {
+        setProbedPageDims((prev) => ({ ...prev, ...batch }));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, pdfDoc, resolvedPages, pageDimensions, probedPageDims]);
+
+  const effectivePagePlacement = resolveEffectivePagePlacement(settings);
+
   // Full page dimensions in inches for active preview page
-  const cachedPageDim = pageDimensions[activePreviewPage];
+  const cachedPageDim = pageDimensions[activePreviewPage] ?? probedPageDims[activePreviewPage];
   const matchingLiveDims =
     liveDocDimsIn && liveDocDimsIn.page === activePreviewPage ? liveDocDimsIn : null;
   const fullDocWIn = matchingLiveDims
@@ -3315,28 +3883,243 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   const docWIn = effectiveCropNorm ? fullDocWIn * effectiveCropNorm.width : fullDocWIn;
   const docHIn = effectiveCropNorm ? fullDocHIn * effectiveCropNorm.height : fullDocHIn;
 
+  // Resolve dimensions for EVERY page in resolvedPages
+  const rangePageEntries = useMemo(() => {
+    return resolvedPages.map((pNum) => {
+      const live = liveDocDimsIn && liveDocDimsIn.page === pNum ? liveDocDimsIn : null;
+      const dim = pageDimensions[pNum] ?? probedPageDims[pNum];
+      const baseWIn = live
+        ? live.w
+        : dim && dim.width > 0
+        ? dim.width / 72
+        : FALLBACK_DOC_W_IN;
+      const baseHIn = live
+        ? live.h
+        : dim && dim.height > 0
+        ? dim.height / 72
+        : FALLBACK_DOC_H_IN;
+      const crop = activeRegion
+        ? activeRegion
+        : pNum === activePreviewPage && activeInkBox
+        ? activeInkBox
+        : null;
+      return {
+        pageNumber: pNum,
+        fullWIn: baseWIn,
+        fullHIn: baseHIn,
+        docWIn: crop ? Math.max(0.05, baseWIn * crop.width) : baseWIn,
+        docHIn: crop ? Math.max(0.05, baseHIn * crop.height) : baseHIn,
+      };
+    });
+  }, [
+    resolvedPages,
+    liveDocDimsIn,
+    pageDimensions,
+    probedPageDims,
+    activeRegion,
+    activePreviewPage,
+    activeInkBox,
+  ]);
+
+  // Largest page dimensions across all pages in resolvedPages (used when Match PDF + Choose paper source OFF)
+  const largestRangePageSizeIn = useMemo(() => {
+    const sourcePages =
+      rangePageEntries.length > 0
+        ? rangePageEntries.map((e) => ({ widthIn: e.docWIn, heightIn: e.docHIn }))
+        : [{ widthIn: docWIn, heightIn: docHIn }];
+    return computeLargestRangePageSizeIn(sourcePages, settings.orientation, settings.autoRotate);
+  }, [rangePageEntries, docWIn, docHIn, settings.orientation, settings.autoRotate]);
+
+  // Evaluate paper sheet size, per-page / uniform scale, and clip status for ALL pages in resolvedPages
+  const rangeEvaluation = useMemo(() => {
+    const withPaper = rangePageEntries.map((entry) => {
+      const { paperWIn: pPaperW, paperHIn: pPaperH } = resolveSheetDimensionsForPageIn(
+        entry.docWIn,
+        entry.docHIn,
+        settings,
+        allPaperSizesForCalc,
+        largestRangePageSizeIn
+      );
+      return { ...entry, paperWIn: pPaperW, paperHIn: pPaperH };
+    });
+
+    const isFitMode =
+      settings.scaleMode === 'reduce-to-fit' || settings.scaleMode === 'expand-to-fill';
+    const uniformReducePct =
+      withPaper.length > 0 ? computeUniformFitScalePct(withPaper, marginIn, true) : 100;
+    const uniformExpandPct =
+      withPaper.length > 0 ? computeUniformFitScalePct(withPaper, marginIn, false) : 100;
+    const activeUniformFitPct =
+      isFitMode && settings.consistentScaleAcrossPages && withPaper.length > 1
+        ? settings.scaleMode === 'reduce-to-fit'
+          ? uniformReducePct
+          : uniformExpandPct
+        : null;
+
+    const evaluated = withPaper.map((entry) => {
+      const scalePct = resolvePageEffectiveScalePct(
+        entry.docWIn,
+        entry.docHIn,
+        entry.paperWIn,
+        entry.paperHIn,
+        settings,
+        marginIn,
+        activeUniformFitPct
+      );
+      const scaledWIn = entry.docWIn * (scalePct / 100);
+      const scaledHIn = entry.docHIn * (scalePct / 100);
+      const willClip =
+        !settings.tileLargePages &&
+        (scaledWIn > entry.paperWIn + 0.05 || scaledHIn > entry.paperHIn + 0.05);
+      return {
+        ...entry,
+        scalePct,
+        scaledWIn,
+        scaledHIn,
+        willClip,
+      };
+    });
+
+    let hasMixedPageSizes = false;
+    let minArea = Infinity;
+    let maxArea = -1;
+    let minDim = { w: docWIn, h: docHIn };
+    let maxDim = { w: docWIn, h: docHIn };
+    let firstShort = 0;
+    let firstLong = 0;
+    const clippingPages: number[] = [];
+    let minScalePct = Infinity;
+    let maxScalePct = -1;
+    let allPagesTrueScale = evaluated.length > 0;
+    let paperMismatchCount = 0;
+
+    for (let i = 0; i < evaluated.length; i++) {
+      const e = evaluated[i];
+      const s = Math.min(e.docWIn, e.docHIn);
+      const l = Math.max(e.docWIn, e.docHIn);
+      if (i === 0) {
+        firstShort = s;
+        firstLong = l;
+      } else if (Math.abs(s - firstShort) > 0.15 || Math.abs(l - firstLong) > 0.15) {
+        hasMixedPageSizes = true;
+      }
+      const area = e.docWIn * e.docHIn;
+      if (area < minArea) {
+        minArea = area;
+        minDim = { w: e.docWIn, h: e.docHIn };
+      }
+      if (area > maxArea) {
+        maxArea = area;
+        maxDim = { w: e.docWIn, h: e.docHIn };
+      }
+      if (e.willClip) {
+        clippingPages.push(e.pageNumber);
+      }
+      if (settings.paperSizeId !== 'match-pdf' && settings.scope !== 'region') {
+        const matchesSelectedPaper =
+          Math.abs(e.fullWIn - e.paperWIn) <= 0.15 && Math.abs(e.fullHIn - e.paperHIn) <= 0.15;
+        if (!matchesSelectedPaper) {
+          paperMismatchCount += 1;
+        }
+      }
+      if (e.scalePct < minScalePct) minScalePct = e.scalePct;
+      if (e.scalePct > maxScalePct) maxScalePct = e.scalePct;
+      if (Math.abs(e.scalePct - 100) >= 0.005) {
+        allPagesTrueScale = false;
+      }
+    }
+
+    let paperMismatchNotice: string | null = null;
+    if (
+      settings.paperSizeId !== 'match-pdf' &&
+      settings.scope !== 'region' &&
+      evaluated.length > 0 &&
+      paperMismatchCount > 0
+    ) {
+      const spec = getPaperSpecById(settings.paperSizeId, allPaperSizesForCalc);
+      const fmtCompact = (v: number) => {
+        const r = Math.round(v * 10) / 10;
+        return Number.isInteger(r) ? `${r}` : r.toFixed(1);
+      };
+      const targetPaperLabel =
+        spec.widthIn && spec.heightIn
+          ? `${fmtCompact(spec.widthIn)}×${fmtCompact(spec.heightIn)}"`
+          : spec.shortLabel;
+      if (hasMixedPageSizes) {
+        paperMismatchNotice = `Note: ${paperMismatchCount} of ${evaluated.length} pages don't match ${targetPaperLabel} (pages range from ${fmtCompact(minDim.w)}×${fmtCompact(minDim.h)}" to ${maxDim.w.toFixed(1)}×${maxDim.h.toFixed(1)}").`;
+      } else if (paperMismatchCount === evaluated.length) {
+        paperMismatchNotice = `Note: Selected ${evaluated.length === 1 ? 'page is' : 'pages are'} ${evaluated[0].fullWIn.toFixed(1)}×${evaluated[0].fullHIn.toFixed(1)}", which differs from ${targetPaperLabel}.`;
+      } else {
+        paperMismatchNotice = `Note: ${paperMismatchCount} of ${evaluated.length} pages don't match ${targetPaperLabel} in the current orientation.`;
+      }
+    }
+
+    return {
+      pages: evaluated,
+      activeUniformFitPct,
+      uniformReducePct,
+      uniformExpandPct,
+      hasMixedPageSizes,
+      minDim,
+      maxDim,
+      clippingPages,
+      paperMismatchCount,
+      paperMismatchNotice,
+      minScalePct: Number.isFinite(minScalePct) ? minScalePct : 100,
+      maxScalePct: maxScalePct >= 0 ? maxScalePct : 100,
+      hasVaryingScale:
+        Number.isFinite(minScalePct) && maxScalePct >= 0 && maxScalePct - minScalePct > 0.05,
+      allPagesTrueScale,
+    };
+  }, [
+    rangePageEntries,
+    settings,
+    allPaperSizesForCalc,
+    largestRangePageSizeIn,
+    marginIn,
+    docWIn,
+    docHIn,
+  ]);
+
   const { paperWIn, paperHIn } = useMemo(
     () =>
-      resolvePrintPaperDimensionsIn(
+      resolveSheetDimensionsForPageIn(
         docWIn,
         docHIn,
-        settings.paperSizeId,
+        settings,
         allPaperSizesForCalc,
-        settings.orientation,
-        settings.autoRotate
+        largestRangePageSizeIn
       ),
-    [
-      docWIn,
-      docHIn,
-      settings.paperSizeId,
-      allPaperSizesForCalc,
-      settings.orientation,
-      settings.autoRotate,
-    ]
+    [docWIn, docHIn, settings, allPaperSizesForCalc, largestRangePageSizeIn]
   );
 
-  const effectiveScalePct = computeEffectiveScalePct(settings);
-  const isTrueScale = Math.abs(effectiveScalePct - 100) < 0.0005;
+  const effectiveScalePct = useMemo(
+    () =>
+      resolvePageEffectiveScalePct(
+        docWIn,
+        docHIn,
+        paperWIn,
+        paperHIn,
+        settings,
+        marginIn,
+        rangeEvaluation.activeUniformFitPct
+      ),
+    [docWIn, docHIn, paperWIn, paperHIn, settings, marginIn, rangeEvaluation.activeUniformFitPct]
+  );
+
+  const activePageReducePct = useMemo(
+    () => computeSinglePageFitScalePct(docWIn, docHIn, paperWIn, paperHIn, marginIn, true),
+    [docWIn, docHIn, paperWIn, paperHIn, marginIn]
+  );
+  const activePageExpandPct = useMemo(
+    () => computeSinglePageFitScalePct(docWIn, docHIn, paperWIn, paperHIn, marginIn, false),
+    [docWIn, docHIn, paperWIn, paperHIn, marginIn]
+  );
+
+  const isTrueScale =
+    rangeEvaluation.pages.length > 0
+      ? rangeEvaluation.allPagesTrueScale
+      : Math.abs(effectiveScalePct - 100) < 0.0005;
 
   const activeTileGrid = useMemo(() => {
     if (!settings.tileLargePages) return null;
@@ -3369,26 +4152,13 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       return activeTileGrid.totalTiles;
     }
     let total = 0;
-    for (let i = 0; i < resolvedPages.length; i++) {
-      const pNum = resolvedPages[i];
-      const dim = pageDimensions[pNum];
-      const basePw = dim && dim.width > 0 ? dim.width / 72 : fullDocWIn;
-      const basePh = dim && dim.height > 0 ? dim.height / 72 : fullDocHIn;
-      const pw = activeRegion ? basePw * activeRegion.width : basePw;
-      const ph = activeRegion ? basePh * activeRegion.height : basePh;
-      const { paperWIn: pPaperW, paperHIn: pPaperH } = resolvePrintPaperDimensionsIn(
-        pw,
-        ph,
-        settings.paperSizeId,
-        allPaperSizesForCalc,
-        settings.orientation,
-        settings.autoRotate
-      );
+    for (let i = 0; i < rangeEvaluation.pages.length; i++) {
+      const p = rangeEvaluation.pages[i];
       const grid = computeTileGrid(
-        pw * (effectiveScalePct / 100),
-        ph * (effectiveScalePct / 100),
-        pPaperW,
-        pPaperH,
+        p.scaledWIn,
+        p.scaledHIn,
+        p.paperWIn,
+        p.paperHIn,
         settings.tileOverlapIn,
         marginIn
       );
@@ -3397,17 +4167,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     return total;
   }, [
     settings.tileLargePages,
-    resolvedPages,
+    resolvedPages.length,
     activeTileGrid,
-    pageDimensions,
-    fullDocWIn,
-    fullDocHIn,
-    activeRegion,
-    settings.paperSizeId,
-    allPaperSizesForCalc,
-    settings.orientation,
-    settings.autoRotate,
-    effectiveScalePct,
+    rangeEvaluation.pages,
     settings.tileOverlapIn,
     marginIn,
   ]);
@@ -3997,49 +4759,26 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   // Scale helper actions (exact to 3 decimal places using editable printerMarginIn)
   const computeFitScalePct = useCallback(
     (clampTo100: boolean, targetWIn = docWIn, targetHIn = docHIn): number => {
-      const { paperWIn: pW, paperHIn: pH } = resolvePrintPaperDimensionsIn(
+      const { paperWIn: pW, paperHIn: pH } = resolveSheetDimensionsForPageIn(
         targetWIn,
         targetHIn,
-        settings.paperSizeId,
+        settings,
         allPaperSizesForCalc,
-        settings.orientation,
-        settings.autoRotate
+        largestRangePageSizeIn
       );
-      const availW = Math.max(0.5, pW - marginIn * 2);
-      const availH = Math.max(0.5, pH - marginIn * 2);
-      const rawPct =
-        Math.min(availW / Math.max(0.1, targetWIn), availH / Math.max(0.1, targetHIn)) * 100;
-      const floored3 = Math.floor(rawPct * 1000) / 1000;
-      const capped = clampTo100 ? Math.min(100, floored3) : Math.min(1000, floored3);
-      return Number(Math.max(1, capped).toFixed(3));
+      return computeSinglePageFitScalePct(targetWIn, targetHIn, pW, pH, marginIn, clampTo100);
     },
-    [
-      docWIn,
-      docHIn,
-      settings.paperSizeId,
-      allPaperSizesForCalc,
-      settings.orientation,
-      settings.autoRotate,
-      marginIn,
-    ]
+    [docWIn, docHIn, settings, allPaperSizesForCalc, largestRangePageSizeIn, marginIn]
   );
 
   const handleReduceToFit = () => {
     setScaleFromPrintRegion(false);
-    const baseW = activeRegion ? fullDocWIn * activeRegion.width : fullDocWIn;
-    const baseH = activeRegion ? fullDocHIn * activeRegion.height : fullDocHIn;
-    const pct = computeFitScalePct(true, baseW, baseH);
-    setScaleDraft(formatScaleNumber(pct));
-    updateSettings({ scaleMode: 'custom', customScalePct: pct, fitToContent: false });
+    updateSettings({ scaleMode: 'reduce-to-fit', fitToContent: false });
   };
 
   const handleExpandToFill = () => {
     setScaleFromPrintRegion(false);
-    const baseW = activeRegion ? fullDocWIn * activeRegion.width : fullDocWIn;
-    const baseH = activeRegion ? fullDocHIn * activeRegion.height : fullDocHIn;
-    const pct = computeFitScalePct(false, baseW, baseH);
-    setScaleDraft(formatScaleNumber(pct));
-    updateSettings({ scaleMode: 'custom', customScalePct: pct, fitToContent: false });
+    updateSettings({ scaleMode: 'expand-to-fill', fitToContent: false });
   };
 
   const handleFitToContent = async () => {
@@ -4068,17 +4807,21 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         customScalePct: pct,
         fitToContent: true,
         autoCenter: true,
+        pagePlacement: 'center',
       });
     } finally {
       setDetectingInk(false);
     }
   };
 
-  // Switch paper size cleanly (clears "(from print region)" badge)
+  // Switch paper size cleanly (clears "(from print region)" badge and disables per-page paper source when picking a fixed physical size)
   const handleSelectPaperSize = (paperId: string) => {
     if (settings.scope === 'region' && paperId === 'match-pdf') return;
     setScaleFromPrintRegion(false);
-    updateSettings({ paperSizeId: paperId });
+    updateSettings({
+      paperSizeId: paperId,
+      ...(paperId !== 'match-pdf' ? { choosePaperSourceByPdfSize: false } : {}),
+    });
   };
 
   // Update editable printer margin in real time (synced between Print Region overlay & Advanced panel)
@@ -4215,7 +4958,27 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     window.setTimeout(() => setDefaultSavedToast(false), 1800);
   };
 
-  // Custom Paper Size handlers
+  // Custom Paper Size handlers (shared between main Print Studio modal and PrintRegionPickerOverlay)
+  const addCustomPaperEntry = (labelInput: string, widthIn: number, heightIn: number) => {
+    const roundedW = Math.round(widthIn * 1000) / 1000;
+    const roundedH = Math.round(heightIn * 1000) / 1000;
+    const label = labelInput.trim() || `${roundedW} × ${roundedH}"`;
+    const entry: PrintCustomPaperSize = {
+      id: `paper-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      label,
+      widthIn: roundedW,
+      heightIn: roundedH,
+    };
+    const next = [...customPaperSizes, entry];
+    setCustomPaperSizes(next);
+    saveCustomPrintPaperSizes(next);
+    setScaleFromPrintRegion(false);
+    updateSettings({
+      paperSizeId: entry.id,
+      choosePaperSourceByPdfSize: false,
+    });
+  };
+
   const handleAddCustomPaper = () => {
     const w = parseFloat(customPaperW);
     const h = parseFloat(customPaperH);
@@ -4227,20 +4990,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       setCustomPaperError('Dimensions must be 200" or less.');
       return;
     }
-    const roundedW = Math.round(w * 1000) / 1000;
-    const roundedH = Math.round(h * 1000) / 1000;
-    const label = customPaperLabel.trim() || `${roundedW} × ${roundedH}"`;
-    const entry: PrintCustomPaperSize = {
-      id: `paper-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      label,
-      widthIn: roundedW,
-      heightIn: roundedH,
-    };
-    const next = [...customPaperSizes, entry];
-    setCustomPaperSizes(next);
-    saveCustomPrintPaperSizes(next);
-    setScaleFromPrintRegion(false);
-    updateSettings({ paperSizeId: entry.id });
+    addCustomPaperEntry(customPaperLabel, w, h);
     setCustomPaperLabel('');
     setCustomPaperW('');
     setCustomPaperH('');
@@ -4296,13 +5046,13 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
           <div
             onPointerDownCapture={bringToFront}
             style={{ zIndex }}
-            className="fixed inset-0 bg-slate-900/45 backdrop-blur-[1px] flex items-center justify-center p-3"
+            className="fixed inset-0 bg-slate-900/45 backdrop-blur-[1px] flex items-center justify-center px-3 pb-3 pt-10"
           >
             <div
               role="dialog"
               aria-modal="true"
               aria-labelledby="hez-print-studio-title"
-              className="w-[min(860px,calc(100vw-24px))] max-h-[calc(100vh-24px)] bg-white rounded-xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+              className="w-[min(860px,calc(100vw-24px))] max-h-[calc(100vh-52px)] bg-white rounded-xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
             >
               {/* Modal Top Bar */}
               <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-200 bg-slate-50">
@@ -4704,177 +5454,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                     )}
                   </section>
 
-                  {/* 2. Paper Size (positioned ABOVE Print Range) */}
-                  <section className="space-y-2 pb-3.5 border-b border-slate-100">
-                    <div className="text-xs font-semibold text-slate-800">Paper Size</div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {BUILTIN_PRINT_PAPER_SIZES.map((paper) => {
-                        const active = settings.paperSizeId === paper.id;
-                        const isMatchPdfDisabled =
-                          paper.id === 'match-pdf' && settings.scope === 'region';
-                        return (
-                          <button
-                            key={paper.id}
-                            type="button"
-                            disabled={isMatchPdfDisabled}
-                            title={
-                              isMatchPdfDisabled
-                                ? 'Disabled while Print Region is active — pick a physical paper size'
-                                : paper.label
-                            }
-                            onClick={() => handleSelectPaperSize(paper.id)}
-                            className={`px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap ${
-                              isMatchPdfDisabled
-                                ? 'bg-slate-50 border-slate-200 text-slate-400 opacity-50 cursor-not-allowed'
-                                : active
-                                ? 'bg-blue-50 border-blue-500 text-blue-800 cursor-pointer'
-                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer'
-                            }`}
-                          >
-                            {paper.shortLabel}
-                          </button>
-                        );
-                      })}
-
-                      {customPaperSizes.map((paper) => {
-                        const active = settings.paperSizeId === paper.id;
-                        return (
-                          <div
-                            key={paper.id}
-                            className={`inline-flex items-center rounded-md border text-[11px] font-medium transition-colors overflow-hidden ${
-                              active
-                                ? 'bg-blue-50 border-blue-500 text-blue-800'
-                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              title={`${paper.label} (${paper.widthIn} × ${paper.heightIn}")`}
-                              onClick={() => handleSelectPaperSize(paper.id)}
-                              className="pl-2.5 pr-1 py-1 whitespace-nowrap cursor-pointer"
-                            >
-                              {paper.label}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteCustomPaper(paper.id)}
-                              title={`Remove ${paper.label}`}
-                              aria-label={`Remove ${paper.label}`}
-                              className="px-1.5 py-1 text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
-                            >
-                              <X className="w-3 h-3" />
-                            </button>
-                          </div>
-                        );
-                      })}
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCustomPaperOpen((v) => !v);
-                          setCustomPaperError(null);
-                        }}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                          customPaperOpen
-                            ? 'bg-slate-100 border-slate-400 text-slate-900'
-                            : 'bg-white border-dashed border-slate-300 text-slate-600 hover:border-slate-400 hover:text-slate-900'
-                        }`}
-                      >
-                        <Plus className="w-3 h-3" />
-                        <span>Custom</span>
-                      </button>
-
-                      {driverPaperSizes.length > 0 && (
-                        <select
-                          aria-label="Additional printer driver paper sizes"
-                          value={
-                            driverPaperSizes.some((p) => p.id === settings.paperSizeId)
-                              ? settings.paperSizeId
-                              : ''
-                          }
-                          onChange={(e) => {
-                            if (e.target.value) {
-                              handleSelectPaperSize(e.target.value);
-                            }
-                          }}
-                          className={`max-w-[155px] px-2 py-1 rounded-md border text-[11px] font-medium transition-colors focus:outline-none focus:border-blue-500 cursor-pointer ${
-                            driverPaperSizes.some((p) => p.id === settings.paperSizeId)
-                              ? 'bg-blue-50 border-blue-500 text-blue-800'
-                              : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
-                          }`}
-                        >
-                          <option value="">+ Printer sizes</option>
-                          {driverPaperSizes.map((ps) => (
-                            <option key={ps.id} value={ps.id}>
-                              {ps.label}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                    </div>
-
-                    {customPaperOpen && (
-                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
-                        <div className="grid grid-cols-12 gap-1.5">
-                          <input
-                            type="text"
-                            value={customPaperLabel}
-                            onChange={(e) => setCustomPaperLabel(e.target.value)}
-                            placeholder="Label (e.g. Tabloid)"
-                            className="col-span-6 px-2 py-1 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                          />
-                          <input
-                            type="number"
-                            step="any"
-                            min="0.5"
-                            value={customPaperW}
-                            onChange={(e) => {
-                              setCustomPaperW(e.target.value);
-                              setCustomPaperError(null);
-                            }}
-                            placeholder="W (in)"
-                            className="col-span-3 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                          />
-                          <input
-                            type="number"
-                            step="any"
-                            min="0.5"
-                            value={customPaperH}
-                            onChange={(e) => {
-                              setCustomPaperH(e.target.value);
-                              setCustomPaperError(null);
-                            }}
-                            placeholder="H (in)"
-                            className="col-span-3 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                          />
-                        </div>
-                        {customPaperError && (
-                          <div className="text-[11px] text-red-600">{customPaperError}</div>
-                        )}
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setCustomPaperOpen(false);
-                              setCustomPaperError(null);
-                            }}
-                            className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-200/60 rounded cursor-pointer"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleAddCustomPaper}
-                            className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
-                          >
-                            Add
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </section>
-
-                  {/* 3. Print Range */}
+                  {/* 2. Print Range (positioned ABOVE Paper Size) */}
                   <section className="space-y-2 pb-3.5 border-b border-slate-100">
                     <div className="text-xs font-semibold text-slate-800">Print Range</div>
                     <div className="space-y-1.5 text-xs text-slate-800">
@@ -5164,23 +5744,398 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                     </div>
                   </section>
 
-                  {/* 4. Scale (2-option layout + 3-decimal input + Fit to Content) */}
+                  {/* 3. Paper Size (positioned BELOW Print Range) */}
+                  <section className="space-y-2 pb-3.5 border-b border-slate-100">
+                    <div className="text-xs font-semibold text-slate-800">Paper Size</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {BUILTIN_PRINT_PAPER_SIZES.map((paper) => {
+                        const active = settings.paperSizeId === paper.id;
+                        const isMatchPdfDisabled =
+                          paper.id === 'match-pdf' && settings.scope === 'region';
+                        return (
+                          <button
+                            key={paper.id}
+                            type="button"
+                            disabled={isMatchPdfDisabled}
+                            title={
+                              isMatchPdfDisabled
+                                ? 'Disabled while Print Region is active — pick a physical paper size'
+                                : paper.label
+                            }
+                            onClick={() => handleSelectPaperSize(paper.id)}
+                            className={`px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                              isMatchPdfDisabled
+                                ? 'bg-slate-50 border-slate-200 text-slate-400 opacity-50 cursor-not-allowed'
+                                : active
+                                ? 'bg-blue-50 border-blue-500 text-blue-800 cursor-pointer'
+                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer'
+                            }`}
+                          >
+                            {paper.shortLabel}
+                          </button>
+                        );
+                      })}
+
+                      {customPaperSizes.map((paper) => {
+                        const active = settings.paperSizeId === paper.id;
+                        return (
+                          <div
+                            key={paper.id}
+                            className={`inline-flex items-center rounded-md border text-[11px] font-medium transition-colors overflow-hidden ${
+                              active
+                                ? 'bg-blue-50 border-blue-500 text-blue-800'
+                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              title={`${paper.label} (${paper.widthIn} × ${paper.heightIn}")`}
+                              onClick={() => handleSelectPaperSize(paper.id)}
+                              className="pl-2.5 pr-1 py-1 whitespace-nowrap cursor-pointer"
+                            >
+                              {paper.label}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCustomPaper(paper.id)}
+                              title={`Remove ${paper.label}`}
+                              aria-label={`Remove ${paper.label}`}
+                              className="px-1.5 py-1 text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomPaperOpen((v) => !v);
+                          setCustomPaperError(null);
+                        }}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          customPaperOpen
+                            ? 'bg-slate-100 border-slate-400 text-slate-900'
+                            : 'bg-white border-dashed border-slate-300 text-slate-600 hover:border-slate-400 hover:text-slate-900'
+                        }`}
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Custom</span>
+                      </button>
+
+                      {driverPaperSizes.length > 0 && (
+                        <select
+                          aria-label="Additional printer driver paper sizes"
+                          value={
+                            driverPaperSizes.some((p) => p.id === settings.paperSizeId)
+                              ? settings.paperSizeId
+                              : ''
+                          }
+                          onChange={(e) => {
+                            if (e.target.value) {
+                              handleSelectPaperSize(e.target.value);
+                            }
+                          }}
+                          className={`max-w-[155px] px-2 py-1 rounded-md border text-[11px] font-medium transition-colors focus:outline-none focus:border-blue-500 cursor-pointer ${
+                            driverPaperSizes.some((p) => p.id === settings.paperSizeId)
+                              ? 'bg-blue-50 border-blue-500 text-blue-800'
+                              : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
+                          }`}
+                        >
+                          <option value="">+ Printer sizes</option>
+                          {driverPaperSizes.map((ps) => (
+                            <option key={ps.id} value={ps.id}>
+                              {ps.label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+
+                    {customPaperOpen && (
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+                        <div className="grid grid-cols-12 gap-1.5">
+                          <input
+                            type="text"
+                            value={customPaperLabel}
+                            onChange={(e) => setCustomPaperLabel(e.target.value)}
+                            placeholder="Label (e.g. Tabloid)"
+                            className="col-span-6 px-2 py-1 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                          />
+                          <input
+                            type="number"
+                            step="any"
+                            min="0.5"
+                            value={customPaperW}
+                            onChange={(e) => {
+                              setCustomPaperW(e.target.value);
+                              setCustomPaperError(null);
+                            }}
+                            placeholder="W (in)"
+                            className="col-span-3 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          />
+                          <input
+                            type="number"
+                            step="any"
+                            min="0.5"
+                            value={customPaperH}
+                            onChange={(e) => {
+                              setCustomPaperH(e.target.value);
+                              setCustomPaperError(null);
+                            }}
+                            placeholder="H (in)"
+                            className="col-span-3 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          />
+                        </div>
+                        {customPaperError && (
+                          <div className="text-[11px] text-red-600">{customPaperError}</div>
+                        )}
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCustomPaperOpen(false);
+                              setCustomPaperError(null);
+                            }}
+                            className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-200/60 rounded cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleAddCustomPaper}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
+                          >
+                            Add
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Fixed-paper size mismatch notice */}
+                    {rangeEvaluation.paperMismatchNotice && (
+                      <div className="flex items-start gap-1.5 px-2.5 py-1.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] text-amber-800 leading-snug">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                        <span>{rangeEvaluation.paperMismatchNotice}</span>
+                      </div>
+                    )}
+
+                    {/* Match PDF sheet-sizing radio group (visible ONLY when Match PDF is selected) */}
+                    {settings.paperSizeId === 'match-pdf' && settings.scope !== 'region' && (
+                      <div className="pt-1 space-y-1.5">
+                        <label className="flex items-start gap-2 px-2 py-1.5 rounded-md hover:bg-slate-50 cursor-pointer text-xs text-slate-800">
+                          <input
+                            type="radio"
+                            name="hez-studio-match-pdf-mode"
+                            checked={Boolean(settings.choosePaperSourceByPdfSize)}
+                            onChange={() =>
+                              updateSettings({ choosePaperSourceByPdfSize: true })
+                            }
+                            className="accent-blue-600 mt-0.5 shrink-0"
+                          />
+                          <span className="min-w-0 leading-snug">
+                            <span className="block font-medium text-slate-800">
+                              Change printer page size for each page of the PDF
+                            </span>
+                            <span className="block text-[11px] text-slate-500 mt-0.5">
+                              Some pages will be bigger than others.
+                            </span>
+                          </span>
+                        </label>
+
+                        <label className="flex items-start gap-2 px-2 py-1.5 rounded-md hover:bg-slate-50 cursor-pointer text-xs text-slate-800">
+                          <input
+                            type="radio"
+                            name="hez-studio-match-pdf-mode"
+                            checked={!settings.choosePaperSourceByPdfSize}
+                            onChange={() =>
+                              updateSettings({ choosePaperSourceByPdfSize: false })
+                            }
+                            className="accent-blue-600 mt-0.5 shrink-0"
+                          />
+                          <span className="min-w-0 leading-snug">
+                            <span className="font-medium text-slate-800">
+                              Print all pages on the largest page size in the PDF (
+                              <span className="font-mono tabular-nums text-slate-900">
+                                {largestRangePageSizeIn.widthIn.toFixed(1)}×
+                                {largestRangePageSizeIn.heightIn.toFixed(1)}&quot;
+                              </span>
+                              )
+                            </span>
+                            <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 align-middle">
+                              Recommended
+                            </span>
+                          </span>
+                        </label>
+
+                        {/* Compact 3x3 Page Placement Picker (visible ONLY when Match PDF Option 2 is active) */}
+                        {!settings.choosePaperSourceByPdfSize && (
+                          <div className="pt-1 pl-6 space-y-1.5">
+                            <div className="flex items-start gap-3">
+                              <div
+                                role="group"
+                                aria-label="Page placement on paper"
+                                className="grid grid-cols-3 gap-0.5 p-1 rounded-md bg-slate-100 border border-slate-200 shrink-0"
+                              >
+                                {(
+                                  [
+                                    { id: 'top-left', label: 'Top Left' },
+                                    { id: 'top-center', label: 'Top Center' },
+                                    { id: 'top-right', label: 'Top Right' },
+                                    { id: 'middle-left', label: 'Middle Left' },
+                                    { id: 'center', label: 'Center' },
+                                    { id: 'middle-right', label: 'Middle Right' },
+                                    { id: 'bottom-left', label: 'Bottom Left' },
+                                    { id: 'bottom-center', label: 'Bottom Center' },
+                                    { id: 'bottom-right', label: 'Bottom Right' },
+                                  ] as ReadonlyArray<{ id: PrintPagePlacement; label: string }>
+                                ).map((pos) => {
+                                  const isActive = effectivePagePlacement === pos.id;
+                                  return (
+                                    <button
+                                      key={pos.id}
+                                      type="button"
+                                      title={pos.label}
+                                      aria-label={`Align page ${pos.label}`}
+                                      aria-pressed={isActive}
+                                      onClick={() =>
+                                        updateSettings({
+                                          pagePlacement: pos.id,
+                                          autoCenter: pos.id === 'center',
+                                        })
+                                      }
+                                      className={`w-5 h-4 rounded-[3px] flex items-center justify-center transition-colors cursor-pointer ${
+                                        isActive
+                                          ? 'bg-blue-600 text-white shadow-2xs'
+                                          : 'bg-white text-slate-400 hover:bg-blue-50 hover:text-blue-600 border border-slate-200/80'
+                                      }`}
+                                    >
+                                      <span
+                                        className={`w-1.5 h-1.5 rounded-[1px] ${
+                                          isActive ? 'bg-white' : 'bg-current'
+                                        }`}
+                                      />
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              <div className="min-w-0 space-y-0.5 pt-0.5">
+                                <div className="text-[11px] font-medium text-slate-700">
+                                  Page Placement:{' '}
+                                  <span className="font-semibold text-slate-900">
+                                    {effectivePagePlacement
+                                      .split('-')
+                                      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+                                      .join(' ')}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-slate-500 leading-snug">
+                                  Want smaller pages scaled up? Use Scale → Expand to fill.
+                                </p>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </section>
+
+                  {/* 4. Scale (Original, Per-Page Reduce/Expand + Consistent Scale, Custom + Fit to Content) */}
                   <section className="space-y-2 pb-3.5 border-b border-slate-100">
                     <div className="text-xs font-semibold text-slate-800">Scale</div>
-                    <div className="space-y-2 text-xs text-slate-800">
-                      <label className="flex items-center gap-2 px-2 py-1 rounded-md hover:bg-slate-50 cursor-pointer">
-                        <input
-                          type="radio"
-                          name="hez-studio-scale"
-                          checked={settings.scaleMode === 'original'}
-                          onChange={() => {
-                            setScaleFromPrintRegion(false);
-                            updateSettings({ scaleMode: 'original', fitToContent: false });
-                          }}
-                          className="accent-blue-600"
-                        />
-                        <span className="font-medium">Original Size (100%)</span>
+                    <div className="space-y-1.5 text-xs text-slate-800">
+                      <label className="flex items-center justify-between gap-2 px-2 py-1 rounded-md hover:bg-slate-50 cursor-pointer">
+                        <span className="flex items-center gap-2">
+                          <input
+                            type="radio"
+                            name="hez-studio-scale"
+                            checked={settings.scaleMode === 'original'}
+                            onChange={() => {
+                              setScaleFromPrintRegion(false);
+                              updateSettings({ scaleMode: 'original', fitToContent: false });
+                            }}
+                            className="accent-blue-600"
+                          />
+                          <span className="font-medium">Original Size (100%)</span>
+                        </span>
                       </label>
+
+                      <label
+                        title={`Scale each page down to fit within ${formatScaleNumber(
+                          marginIn
+                        )}" margins (never exceeds 100%)`}
+                        className="flex items-center justify-between gap-2 px-2 py-1 rounded-md hover:bg-slate-50 cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2">
+                          <input
+                            type="radio"
+                            name="hez-studio-scale"
+                            checked={settings.scaleMode === 'reduce-to-fit'}
+                            onChange={handleReduceToFit}
+                            className="accent-blue-600"
+                          />
+                          <span className="font-medium">Reduce to fit</span>
+                        </span>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                          {settings.consistentScaleAcrossPages && resolvedPages.length > 1
+                            ? `${formatScaleNumber(rangeEvaluation.uniformReducePct)}%`
+                            : `${formatScaleNumber(activePageReducePct)}%`}
+                        </span>
+                      </label>
+
+                      <label
+                        title={`Scale each page up or down to fill paper within ${formatScaleNumber(
+                          marginIn
+                        )}" margins`}
+                        className="flex items-center justify-between gap-2 px-2 py-1 rounded-md hover:bg-slate-50 cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2">
+                          <input
+                            type="radio"
+                            name="hez-studio-scale"
+                            checked={settings.scaleMode === 'expand-to-fill'}
+                            onChange={handleExpandToFill}
+                            className="accent-blue-600"
+                          />
+                          <span className="font-medium">Expand to fill</span>
+                        </span>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                          {settings.consistentScaleAcrossPages && resolvedPages.length > 1
+                            ? `${formatScaleNumber(rangeEvaluation.uniformExpandPct)}%`
+                            : `${formatScaleNumber(activePageExpandPct)}%`}
+                        </span>
+                      </label>
+
+                      {(settings.scaleMode === 'reduce-to-fit' ||
+                        settings.scaleMode === 'expand-to-fill') &&
+                        resolvedPages.length > 1 && (
+                          <div className="pl-7 pr-2 py-0.5 space-y-0.5">
+                            <label className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(settings.consistentScaleAcrossPages)}
+                                onChange={(e) =>
+                                  updateSettings({
+                                    consistentScaleAcrossPages: e.target.checked,
+                                  })
+                                }
+                                className="accent-blue-600"
+                              />
+                              <span>Use consistent scale across all pages</span>
+                            </label>
+                            {settings.consistentScaleAcrossPages &&
+                              rangeEvaluation.activeUniformFitPct !== null && (
+                                <p className="pl-5 text-[10px] text-slate-500 leading-snug">
+                                  Uniform{' '}
+                                  <span className="font-mono tabular-nums text-slate-700">
+                                    {formatScaleNumber(rangeEvaluation.activeUniformFitPct)}%
+                                  </span>{' '}
+                                  so the largest page fits without clipping
+                                </p>
+                              )}
+                          </div>
+                        )}
 
                       <div className="px-2 py-1 space-y-2">
                         <label className="flex items-center gap-2 cursor-pointer">
@@ -5210,7 +6165,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                               onFocus={() => {
                                 scaleInputFocusedRef.current = true;
                                 if (settings.scaleMode !== 'custom') {
-                                  updateSettings({ scaleMode: 'custom' });
+                                  const seedPct = effectiveScalePct;
+                                  setScaleDraft(formatScaleNumber(seedPct));
+                                  updateSettings({
+                                    scaleMode: 'custom',
+                                    customScalePct: seedPct,
+                                  });
                                 }
                               }}
                               onChange={(e) => {
@@ -5248,28 +6208,6 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                               %
                             </span>
                           </div>
-
-                          <button
-                            type="button"
-                            onClick={handleReduceToFit}
-                            title={`Calculate exact percentage to fit within ${formatScaleNumber(
-                              marginIn
-                            )}" margins (never exceeds 100%)`}
-                            className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 border border-slate-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-                          >
-                            Reduce to fit
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={handleExpandToFill}
-                            title={`Calculate exact percentage to fill paper within ${formatScaleNumber(
-                              marginIn
-                            )}" margins`}
-                            className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 border border-slate-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-                          >
-                            Expand to fill
-                          </button>
 
                           <button
                             type="button"
@@ -5374,18 +6312,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                           </select>
                         </div>
 
-                        {/* 2. Auto-Center */}
-                        <label className="flex items-center gap-2 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={settings.autoCenter}
-                            onChange={(e) => updateSettings({ autoCenter: e.target.checked })}
-                            className="accent-blue-600"
-                          />
-                          <span>Auto-Center</span>
-                        </label>
-
-                        {/* 3. Auto-Rotate */}
+                        {/* 2. Auto-Rotate */}
                         <label className="flex items-center gap-2 cursor-pointer">
                           <input
                             type="checkbox"
@@ -5714,13 +6641,60 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                               <input
                                 type="checkbox"
                                 checked={Boolean(settings.printAsImage)}
-                                onChange={(e) =>
-                                  updateSettings({ printAsImage: e.target.checked })
-                                }
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  updateSettings({ printAsImage: checked });
+                                  if (!checked) {
+                                    setPrintAsImageRememberScope('job');
+                                    updatePrintAsImagePreference(
+                                      selectedDesktopPrinter?.name ?? settings.printerName,
+                                      false,
+                                      'job'
+                                    );
+                                  } else {
+                                    const pref = getEffectivePrintAsImagePreference(
+                                      selectedDesktopPrinter?.name ?? settings.printerName
+                                    );
+                                    setPrintAsImageRememberScope(pref.enabled ? pref.scope : 'job');
+                                  }
+                                }}
                                 className="accent-blue-600"
                               />
                               <span>Print as Image (Raster)</span>
                             </label>
+                            {Boolean(settings.printAsImage) && (
+                              <div className="pl-5 flex items-center gap-2">
+                                <label
+                                  htmlFor="hez-studio-raster-remember"
+                                  className="text-[11px] font-medium text-slate-600 whitespace-nowrap"
+                                >
+                                  Remember:
+                                </label>
+                                <select
+                                  id="hez-studio-raster-remember"
+                                  value={printAsImageRememberScope}
+                                  onChange={(e) => {
+                                    const nextScope = e.target.value as PrintAsImageRememberScope;
+                                    setPrintAsImageRememberScope(nextScope);
+                                    updatePrintAsImagePreference(
+                                      selectedDesktopPrinter?.name ?? settings.printerName,
+                                      true,
+                                      nextScope
+                                    );
+                                  }}
+                                  className="flex-1 min-w-0 px-2 py-1 text-[11px] bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500"
+                                >
+                                  <option value="job">This job only</option>
+                                  <option
+                                    value="printer"
+                                    disabled={!(selectedDesktopPrinter?.name ?? settings.printerName)}
+                                  >
+                                    Always for this printer
+                                  </option>
+                                  <option value="all">Always for all printers</option>
+                                </select>
+                              </div>
+                            )}
                             {!settings.printAsImage && !settings.blackAndWhite ? (
                               <p className="pl-5 text-[11px] text-slate-500 leading-snug">
                                 Vector mode — prints at printer&apos;s native resolution
@@ -5890,7 +6864,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                     paperHIn={paperHIn}
                     printerMarginIn={marginIn}
                     effectiveScalePct={effectiveScalePct}
-                    autoCenter={settings.autoCenter}
+                    pagePlacement={effectivePagePlacement}
                     grayscale={settings.grayscale}
                     blackAndWhite={settings.blackAndWhite}
                     bleedMarks={settings.bleedMarks}
@@ -5974,8 +6948,45 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                         {paperWIn.toFixed(1)}×{paperHIn.toFixed(1)}&quot;
                       </div>
 
-                      {/* 3. Scale status (STRICTLY Green or Amber — NO blue) */}
+                      {/* 3. Mixed page sizes indicator across all resolvedPages */}
+                      {rangeEvaluation.hasMixedPageSizes && (
+                        <div className="inline-flex items-center px-2 py-1 rounded-md border border-slate-200 bg-white font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                          Mixed sizes · {rangeEvaluation.minDim.w.toFixed(1)}×
+                          {rangeEvaluation.minDim.h.toFixed(1)}&quot;–
+                          {rangeEvaluation.maxDim.w.toFixed(1)}×
+                          {rangeEvaluation.maxDim.h.toFixed(1)}&quot;
+                        </div>
+                      )}
+
+                      {/* 4. Clipping warning across ALL resolvedPages */}
+                      {!settings.tileLargePages && rangeEvaluation.clippingPages.length > 0 && (
+                        <div
+                          title={`Pages exceeding target paper: ${rangeEvaluation.clippingPages
+                            .slice(0, 12)
+                            .map((p) => `p. ${p}`)
+                            .join(', ')}${
+                            rangeEvaluation.clippingPages.length > 12 ? '…' : ''
+                          } — use Reduce to fit or Tile large pages`}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-amber-200 bg-amber-50 text-amber-800 font-medium tabular-nums whitespace-nowrap"
+                        >
+                          <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                          <span>
+                            {rangeEvaluation.clippingPages.length}{' '}
+                            {rangeEvaluation.clippingPages.length === 1 ? 'page' : 'pages'} will
+                            clip
+                          </span>
+                        </div>
+                      )}
+
+                      {/* 5. Scale status (STRICTLY Green or Amber — NO blue) */}
                       <div
+                        title={
+                          rangeEvaluation.hasVaryingScale
+                            ? `Active preview p. ${activePreviewPage}: ${formatScaleNumber(
+                                effectiveScalePct
+                              )}%`
+                            : undefined
+                        }
                         className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium tabular-nums whitespace-nowrap ${
                           isTrueScale
                             ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
@@ -5986,6 +6997,14 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                           <>
                             <Check className="w-3 h-3 text-emerald-600 shrink-0" />
                             <span>100% · True scale</span>
+                          </>
+                        ) : rangeEvaluation.hasVaryingScale ? (
+                          <>
+                            <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                            <span>
+                              {formatScaleNumber(rangeEvaluation.minScalePct)}–
+                              {formatScaleNumber(rangeEvaluation.maxScalePct)}% · Per-page scale
+                            </span>
                           </>
                         ) : (
                           <>
@@ -6080,9 +7099,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
           <div
             onPointerDownCapture={bringToFront}
             style={{ zIndex: zIndex + 10 }}
-            className="fixed inset-0 bg-slate-950/85 backdrop-blur-xs flex flex-col p-3"
+            className="fixed inset-0 bg-slate-950/85 backdrop-blur-xs flex flex-col px-3 pb-3 pt-10"
           >
-            <div className="flex-1 min-h-0 bg-slate-900 rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex-1 min-h-0 max-h-[calc(100vh-52px)] bg-slate-900 rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden">
               <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-700 bg-slate-900 text-slate-100">
                 <div className="flex items-center gap-2 min-w-0 text-xs">
                   <span className="font-semibold text-white whitespace-nowrap">
@@ -6164,7 +7183,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                 paperHIn={paperHIn}
                 printerMarginIn={marginIn}
                 effectiveScalePct={effectiveScalePct}
-                autoCenter={settings.autoCenter}
+                pagePlacement={effectivePagePlacement}
                 grayscale={settings.grayscale}
                 blackAndWhite={settings.blackAndWhite}
                 bleedMarks={settings.bleedMarks}
@@ -6230,13 +7249,18 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         measureSettings={measureSettings}
         distanceScale={distanceScale}
         paperSizeId={settings.paperSizeId}
-        customPaperSizes={allPaperSizesForCalc}
+        customPaperSizes={customPaperSizes}
+        driverPaperSizes={driverPaperSizes}
         printerMarginIn={marginIn}
         orientation={settings.orientation}
         autoRotate={settings.autoRotate}
         initialRegion={settings.printRegion ?? null}
         getMainViewportSnapshot={getMainViewportSnapshot}
         onChangePaperSizeId={handleSelectPaperSize}
+        onAddCustomPaperSize={({ label, widthIn, heightIn }) =>
+          addCustomPaperEntry(label, widthIn, heightIn)
+        }
+        onDeleteCustomPaperSize={handleDeleteCustomPaper}
         onChangePrinterMarginIn={handleChangePrinterMarginIn}
         onCancel={() => setRegionPickerOpen(false)}
         onCommit={handleCommitRegion}

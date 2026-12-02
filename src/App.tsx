@@ -136,7 +136,6 @@ import {
   PagesPanelState,
   SavedTextPinSettings,
   getDefaultPrintSettingsForMode,
-  hasSavedPrintDefaults,
   loadBlueprintDistanceScale,
   loadBlueprintDistanceToolStyle,
   loadBlueprintMeasureSettings,
@@ -344,12 +343,17 @@ import {
   applyHighContrastBlackAndWhitePass,
   applyPrintSubsetAndReverse,
   computeEffectiveScalePct,
+  computeLargestRangePageSizeIn,
+  computePagePlacementOffsetIn,
   computeTileGrid,
+  computeUniformFitScalePct,
   detectInkBoundingBoxNorm,
   filterAnnotationsForPrintWhat,
   getPaperSpecById,
   getSafePrinterMarginIn,
-  resolvePrintPaperDimensionsIn,
+  resolveEffectivePagePlacement,
+  resolvePageEffectiveScalePct,
+  resolveSheetDimensionsForPageIn,
   type NormRect,
 } from './components/PrintStudioModal';
 import { loadImageElement } from './utils/signatureCleanup';
@@ -1668,6 +1672,14 @@ export default function App() {
       printAbortControllerRef.current?.abort();
     };
   }, []);
+  const prevPrintActiveTabIdRef = useRef<string | null>(activeDocTabId);
+  useEffect(() => {
+    if (prevPrintActiveTabIdRef.current !== activeDocTabId) {
+      prevPrintActiveTabIdRef.current = activeDocTabId;
+      printAbortControllerRef.current?.abort();
+      setPrintModalOpen(false);
+    }
+  }, [activeDocTabId]);
   const [passwordPromptState, setPasswordPromptState] = useState<{
     fileName: string;
     isRetry: boolean;
@@ -6386,6 +6398,10 @@ export default function App() {
       }
     }
 
+    // Auto-close Print Studio and abort any in-progress print prep whenever another PDF is opened in this window
+    printAbortControllerRef.current?.abort();
+    setPrintModalOpen(false);
+
     let tabsToAutoCheck: PdfDocumentTab[] = [];
     const tabsForBgSanitize: Array<{
       tabId: string;
@@ -7523,7 +7539,6 @@ export default function App() {
     }
     const mode = viewModeRef.current;
     const loaded = loadPrintDefaults(mode);
-    const hasSavedDefault = hasSavedPrintDefaults(mode);
     const nonEmptyQueues = pageQueues.filter((q) => q.pages.length > 0);
     const preferredQueueId =
       activePageQueueId && nonEmptyQueues.some((q) => q.id === activePageQueueId)
@@ -7532,7 +7547,6 @@ export default function App() {
     const clampedCurrent = Math.min(Math.max(1, currentPage), Math.max(1, numPages));
     return {
       ...loaded,
-      scope: !hasSavedDefault && numPages > 10 ? 'current' : loaded.scope,
       selectedQueueId:
         loaded.selectedQueueId && nonEmptyQueues.some((q) => q.id === loaded.selectedQueueId)
           ? loaded.selectedQueueId
@@ -7629,8 +7643,11 @@ export default function App() {
     const desiredScale = targetDpi / 72;
     const MAX_SIDE_PX = 4096;
     const MAX_CANVAS_PIXELS = 200_000_000; // safely under Chromium's 268M pixel canvas limit
-    const effectiveScalePct = computeEffectiveScalePct(settings);
     const marginIn = getSafePrinterMarginIn(settings.printerMarginIn);
+    const pagePlacement = resolveEffectivePagePlacement(settings);
+    const isFitScaleMode =
+      settings.scaleMode === 'reduce-to-fit' || settings.scaleMode === 'expand-to-fill';
+    let firstPageScalePct = computeEffectiveScalePct(settings);
 
     interface RenderedPrintPageItem {
       blobUrl: string;
@@ -7644,7 +7661,11 @@ export default function App() {
     const renderedPages: RenderedPrintPageItem[] = [];
     let handedOffToIframe = false;
 
-    const recordPrintHistoryEntry = (firstPaperWIn: number, firstPaperHIn: number) => {
+    const recordPrintHistoryEntry = (
+      firstPaperWIn: number,
+      firstPaperHIn: number,
+      recordedScalePct: number
+    ) => {
       const printedAt = Date.now();
       const tabIdAtPrint = activeDocTabId;
       const paperSpec = getPaperSpecById(settings.paperSizeId, customPaperSizes);
@@ -7702,7 +7723,7 @@ export default function App() {
         paperLabel: paperSpec.shortLabel || paperSpec.label,
         paperWidthIn: Number(firstPaperWIn.toFixed(3)),
         paperHeightIn: Number(firstPaperHIn.toFixed(3)),
-        effectiveScalePct,
+        effectiveScalePct: recordedScalePct,
         settings: {
           ...settings,
           printRegion: settings.printRegion ? { ...settings.printRegion } : settings.printRegion,
@@ -7771,18 +7792,91 @@ export default function App() {
           paperWidthIn: Number(built.firstPaperWIn.toFixed(4)),
           paperHeightIn: Number(built.firstPaperHIn.toFixed(4)),
           landscape: built.firstPaperWIn > built.firstPaperHIn,
+          choosePaperSourceByPdfSize: Boolean(settings.choosePaperSourceByPdfSize),
           printAsImage: Boolean(settings.printAsImage || settings.blackAndWhite),
           printAsImageDpi: built.resolvedNumericDpi,
         });
 
         if (printResult?.dispatched === true) {
-          recordPrintHistoryEntry(built.firstPaperWIn, built.firstPaperHIn);
+          recordPrintHistoryEntry(
+            built.firstPaperWIn,
+            built.firstPaperHIn,
+            built.firstPageScalePct
+          );
           setPrintModalOpen(false);
           showToast(`Sent to ${settings.printerName}`);
         } else if (printResult?.error) {
           showToast(`Print failed: ${printResult.error}`);
         }
         return;
+      }
+
+      // Pre-scan target pages for largest-page sheet sizing and uniform consistent-scale calculation
+      const htmlRangeSamples: Array<{ widthIn: number; heightIn: number }> = [];
+      for (let i = 0; i < targetPages.length; i++) {
+        if (signal.aborted) break;
+        const pNum = targetPages[i];
+        let probePage: PDFPageProxy | null = null;
+        try {
+          probePage = await pdfDoc.getPage(pNum);
+          if (signal.aborted) break;
+          const probeVp = probePage.getViewport({ scale: 1 });
+          const baseWIn = Math.max(0.1, probeVp.width / 72);
+          const baseHIn = Math.max(0.1, probeVp.height / 72);
+          htmlRangeSamples.push({
+            widthIn:
+              isRegionMode && settings.printRegion
+                ? Math.max(0.05, baseWIn * settings.printRegion.width)
+                : baseWIn,
+            heightIn:
+              isRegionMode && settings.printRegion
+                ? Math.max(0.05, baseHIn * settings.printRegion.height)
+                : baseHIn,
+          });
+        } finally {
+          if (probePage) {
+            const win = virtualWindowRef.current;
+            if (pNum < win.start || pNum > win.end) {
+              try {
+                probePage.cleanup();
+              } catch {
+                // ignore cleanup errors
+              }
+            }
+          }
+        }
+      }
+      if (signal.aborted) {
+        revokeAllBlobUrls();
+        return;
+      }
+      const htmlLargestRangePageSizeIn = computeLargestRangePageSizeIn(
+        htmlRangeSamples,
+        settings.orientation,
+        settings.autoRotate
+      );
+      let htmlUniformFitScalePct: number | null = null;
+      if (isFitScaleMode && settings.consistentScaleAcrossPages && targetPages.length > 1) {
+        const uniformEntries = htmlRangeSamples.map((sample) => {
+          const sheet = resolveSheetDimensionsForPageIn(
+            sample.widthIn,
+            sample.heightIn,
+            settings,
+            customPaperSizes,
+            htmlLargestRangePageSizeIn
+          );
+          return {
+            docWIn: sample.widthIn,
+            docHIn: sample.heightIn,
+            paperWIn: sheet.paperWIn,
+            paperHIn: sheet.paperHIn,
+          };
+        });
+        htmlUniformFitScalePct = computeUniformFitScalePct(
+          uniformEntries,
+          marginIn,
+          settings.scaleMode === 'reduce-to-fit'
+        );
       }
 
       for (let i = 0; i < targetPages.length; i++) {
@@ -7877,14 +7971,25 @@ export default function App() {
           const cropWidthPt = Math.max(1, baseVp.width * normCrop.width);
           const cropHeightPt = Math.max(1, baseVp.height * normCrop.height);
 
-          const { paperWIn, paperHIn } = resolvePrintPaperDimensionsIn(
+          const { paperWIn, paperHIn } = resolveSheetDimensionsForPageIn(
             cropWIn,
             cropHIn,
-            settings.paperSizeId,
+            settings,
             customPaperSizes,
-            settings.orientation,
-            settings.autoRotate
+            htmlLargestRangePageSizeIn
           );
+          const pageScalePct = resolvePageEffectiveScalePct(
+            cropWIn,
+            cropHIn,
+            paperWIn,
+            paperHIn,
+            settings,
+            marginIn,
+            htmlUniformFitScalePct
+          );
+          if (renderedPages.length === 0) {
+            firstPageScalePct = pageScalePct;
+          }
 
           // Scale based on the cropped region so detail boxes on huge blueprints print at full 240-300 DPI
           const maxCropSidePt = Math.max(1, cropWidthPt, cropHeightPt);
@@ -7991,8 +8096,8 @@ export default function App() {
             ctx.restore();
           }
 
-          const scaledDocWIn = cropWIn * (effectiveScalePct / 100);
-          const scaledDocHIn = cropHIn * (effectiveScalePct / 100);
+          const scaledDocWIn = cropWIn * (pageScalePct / 100);
+          const scaledDocHIn = cropHIn * (pageScalePct / 100);
           const tileGrid = settings.tileLargePages
             ? computeTileGrid(
                 scaledDocWIn,
@@ -8227,17 +8332,17 @@ export default function App() {
         img.src = item.blobUrl;
         img.style.width = `${item.scaledDocWIn.toFixed(4)}in`;
         img.style.height = `${item.scaledDocHIn.toFixed(4)}in`;
-        if (item.isTile) {
-          img.style.left = `${marginIn.toFixed(4)}in`;
-          img.style.top = `${marginIn.toFixed(4)}in`;
-        } else if (settings.autoCenter) {
-          img.style.left = '50%';
-          img.style.top = '50%';
-          img.style.transform = 'translate(-50%, -50%)';
-        } else {
-          img.style.left = '0';
-          img.style.top = '0';
-        }
+        const placementOffset = item.isTile
+          ? { leftIn: marginIn, topIn: marginIn }
+          : computePagePlacementOffsetIn(
+              item.scaledDocWIn,
+              item.scaledDocHIn,
+              item.paperWIn,
+              item.paperHIn,
+              pagePlacement
+            );
+        img.style.left = `${placementOffset.leftIn.toFixed(4)}in`;
+        img.style.top = `${placementOffset.topIn.toFixed(4)}in`;
         wrapper.appendChild(img);
 
         if (item.isTile) {
@@ -8284,18 +8389,16 @@ export default function App() {
             wrapper.appendChild(lbl);
           }
         } else if (settings.bleedMarks) {
-          const insetX = settings.autoCenter
-            ? Math.max(0.15, (item.paperWIn - item.scaledDocWIn) / 2)
-            : 0.15;
-          const insetRight = settings.autoCenter
-            ? Math.max(0.15, (item.paperWIn - item.scaledDocWIn) / 2)
-            : Math.max(0.15, item.paperWIn - item.scaledDocWIn);
-          const insetY = settings.autoCenter
-            ? Math.max(0.15, (item.paperHIn - item.scaledDocHIn) / 2)
-            : 0.15;
-          const insetBottom = settings.autoCenter
-            ? Math.max(0.15, (item.paperHIn - item.scaledDocHIn) / 2)
-            : Math.max(0.15, item.paperHIn - item.scaledDocHIn);
+          const insetX = Math.max(0.15, Math.min(item.paperWIn - 0.18, placementOffset.leftIn));
+          const insetRight = Math.max(
+            0.15,
+            Math.min(item.paperWIn - 0.18, item.paperWIn - (placementOffset.leftIn + item.scaledDocWIn))
+          );
+          const insetY = Math.max(0.15, Math.min(item.paperHIn - 0.18, placementOffset.topIn));
+          const insetBottom = Math.max(
+            0.15,
+            Math.min(item.paperHIn - 0.18, item.paperHIn - (placementOffset.topIn + item.scaledDocHIn))
+          );
 
           const corners: Array<Record<string, string>> = [
             {
@@ -8355,7 +8458,7 @@ export default function App() {
       }
 
       // Record this print job into per-tab Print History (newest first, capped at 100, saved to IndexedDB & .hez)
-      recordPrintHistoryEntry(firstPage.paperWIn, firstPage.paperHIn);
+      recordPrintHistoryEntry(firstPage.paperWIn, firstPage.paperHIn, firstPageScalePct);
 
       setPrintModalOpen(false);
 
