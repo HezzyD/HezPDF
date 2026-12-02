@@ -1210,6 +1210,8 @@ pub fn run() {
         .plugin(desktop_bridge_plugin)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             app_minimize,
             app_toggle_maximize,

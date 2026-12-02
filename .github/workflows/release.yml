@@ -33,6 +33,7 @@ jobs:
         run: npm ci --legacy-peer-deps
 
       - name: Build and release with Tauri
+        id: tauri-build
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -41,7 +42,29 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: 'HezPDF v__VERSION__'
-          releaseBody: 'Download the Windows installer (`-setup.exe`) below to install or update HezPDF.'
+          releaseBody: 'Download the Windows installer (`HezSnap-Installer.exe`) below to install or update HezPDF.'
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
+
+      - name: Upload HezSnap-Installer.exe
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.tauri-build.outputs.releaseId }}
+          APP_VERSION: ${{ steps.tauri-build.outputs.appVersion }}
+        run: |
+          $installer = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $installer) {
+            throw "NSIS installer (*-setup.exe) not found in src-tauri/target/release/bundle/nsis/"
+          }
+          Copy-Item -Path $installer.FullName -Destination "HezSnap-Installer.exe" -Force
+          $tag = if ($env:RELEASE_ID) {
+            gh api "repos/$env:GITHUB_REPOSITORY/releases/$env:RELEASE_ID" --jq .tag_name
+          } else {
+            "v$env:APP_VERSION"
+          }
+          if (-not $tag) {
+            $tag = "v$env:APP_VERSION"
+          }
+          gh release upload "$tag" "HezSnap-Installer.exe" --clobber
