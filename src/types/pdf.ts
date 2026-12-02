@@ -903,6 +903,7 @@ export interface PdfDocumentTab {
   hasHezDistanceScale?: boolean;
   viewMode?: DocumentViewMode;
   viewModeUserOverridden?: boolean;
+  isLoading?: boolean;
   createdAt: number;
   updatedAt: number;
 }

@@ -91,6 +91,7 @@ export interface HezPdfDesktopBridge {
   openFilesInNewWindow?: (
     files: Array<{ name: string; bytes: Uint8Array; path?: string | null }>
   ) => Promise<boolean>;
+  setWindowCloseDisabled?: (disabled: boolean) => void;
 }
 
 declare global {
