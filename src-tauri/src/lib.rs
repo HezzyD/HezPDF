@@ -240,6 +240,9 @@ fn attach_close_guard(window: &WebviewWindow) {
                             console.error('Error in close request handler:', err);
                         }}
                     }}
+                    if (window.__HEZPDF_WINDOW_CLOSE_DISABLED__) {{
+                        return;
+                    }}
                     if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {{
                         window.__TAURI_INTERNALS__.invoke({is_dirty} ? 'desktop_prompt_native_close_fallback' : 'desktop_force_close');
                     }}
@@ -438,12 +441,8 @@ fn desktop_take_pending_open_files(
     files
         .into_iter()
         .map(|f| {
-            let bytes = if f.bytes.is_empty() {
-                if let Some(ref p) = f.path {
-                    std::fs::read(p).unwrap_or_default()
-                } else {
-                    f.bytes
-                }
+            let bytes = if f.path.is_some() {
+                Vec::new()
             } else {
                 f.bytes
             };
@@ -563,6 +562,14 @@ const TITLEBAR_SCRIPT: &str = r#"
         background: #e81123;
         color: #ffffff;
       }
+      .hezpdf-win-btn-close.hezpdf-win-btn-disabled {
+        opacity: 0.35;
+        cursor: not-allowed;
+      }
+      .hezpdf-win-btn-close.hezpdf-win-btn-disabled:hover {
+        background: transparent;
+        color: #e2e8f0;
+      }
     `;
     document.head.appendChild(style);
 
@@ -589,14 +596,31 @@ const TITLEBAR_SCRIPT: &str = r#"
     closeBtn.className = 'hezpdf-win-btn hezpdf-win-btn-close';
     closeBtn.title = 'Close';
     closeBtn.innerHTML = '<svg width="11" height="11" viewBox="0 0 11 11"><path d="M1.5 1.5l8 8M9.5 1.5l-8 8" stroke="currentColor" stroke-width="1.25"/></svg>';
-    closeBtn.onclick = () => invokeCmd('app_close');
+    closeBtn.onclick = () => {
+      if (window.__HEZPDF_WINDOW_CLOSE_DISABLED__) return;
+      invokeCmd('app_close');
+    };
 
     bar.appendChild(minBtn);
     bar.appendChild(maxBtn);
     bar.appendChild(closeBtn);
     document.body.appendChild(bar);
     syncMaximizeIcon();
+    syncCloseButtonState();
   }
+
+  function syncCloseButtonState() {
+    const closeBtn = document.querySelector('.hezpdf-win-btn-close');
+    if (!closeBtn) return;
+    const disabled = Boolean(window.__HEZPDF_WINDOW_CLOSE_DISABLED__);
+    closeBtn.classList.toggle('hezpdf-win-btn-disabled', disabled);
+    closeBtn.style.opacity = disabled ? '0.35' : '';
+    closeBtn.style.cursor = disabled ? 'not-allowed' : '';
+    closeBtn.title = disabled ? 'Close Print Studio first' : 'Close';
+    closeBtn.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+  }
+
+  window.__HEZPDF_SYNC_CLOSE_BUTTON__ = syncCloseButtonState;
 
   function isTopHeaderRect(rect) {
     return (
@@ -647,8 +671,13 @@ const TITLEBAR_SCRIPT: &str = r#"
     return null;
   }
 
+  let cachedHeaderEl = null;
+
   function enhanceTopHeader() {
-    const headerEl = findTopHeader();
+    if (!cachedHeaderEl || !cachedHeaderEl.isConnected) {
+      cachedHeaderEl = findTopHeader();
+    }
+    const headerEl = cachedHeaderEl;
     if (!headerEl || headerEl === document.body) return;
 
     const h = Math.max(32, Math.min(44, Math.round(headerEl.getBoundingClientRect().height)));
@@ -661,12 +690,20 @@ const TITLEBAR_SCRIPT: &str = r#"
       });
     }
 
-    headerEl.style.paddingRight = '146px';
-    headerEl.setAttribute('data-tauri-drag-region', '');
+    if (headerEl.style.paddingRight !== '146px') {
+      headerEl.style.paddingRight = '146px';
+    }
+    if (!headerEl.hasAttribute('data-tauri-drag-region')) {
+      headerEl.setAttribute('data-tauri-drag-region', '');
+    }
 
     headerEl.querySelectorAll('button, input, a, [role="tab"]').forEach((el) => {
-      el.setAttribute('data-tauri-drag-region', 'false');
-      el.style.webkitAppRegion = 'no-drag';
+      if (el.getAttribute('data-tauri-drag-region') !== 'false') {
+        el.setAttribute('data-tauri-drag-region', 'false');
+      }
+      if (el.style.webkitAppRegion !== 'no-drag') {
+        el.style.webkitAppRegion = 'no-drag';
+      }
     });
 
     if (!headerEl.__hezpdfDragWired) {
@@ -696,13 +733,26 @@ const TITLEBAR_SCRIPT: &str = r#"
     enhanceTopHeader();
   }
 
-  const observer = new MutationObserver(tick);
+  let tickTimer = null;
+  function scheduleTick() {
+    if (tickTimer !== null) {
+      clearTimeout(tickTimer);
+    }
+    tickTimer = setTimeout(() => {
+      tickTimer = null;
+      tick();
+    }, 150);
+  }
+
+  const observer = new MutationObserver(scheduleTick);
   if (document.documentElement) {
     observer.observe(document.documentElement, { childList: true, subtree: true });
   }
   window.addEventListener('DOMContentLoaded', tick);
-  window.addEventListener('resize', syncMaximizeIcon);
-  setInterval(tick, 500);
+  window.addEventListener('resize', () => {
+    syncMaximizeIcon();
+    scheduleTick();
+  });
 })();
 "#;
 
@@ -817,6 +867,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
       landscape: Boolean(p.landscape),
       printAsImage: Boolean(p.printAsImage),
       printAsImageDpi: Number(p.printAsImageDpi) || 300,
+      choosePaperSourceByPdfSize: Boolean(p.choosePaperSourceByPdfSize),
     };
     return await tauriInvoke('desktop_print_pdf_native', pdfBytes, {
       headers: {
@@ -879,6 +930,23 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     }).catch((err) => {
       console.error('Failed to update unsaved changes state:', err);
     });
+  }
+
+  function setWindowCloseDisabled(disabled) {
+    window.__HEZPDF_WINDOW_CLOSE_DISABLED__ = Boolean(disabled);
+    if (typeof window.__HEZPDF_SYNC_CLOSE_BUTTON__ === 'function') {
+      window.__HEZPDF_SYNC_CLOSE_BUTTON__();
+    } else {
+      const closeBtn = document.querySelector('.hezpdf-win-btn-close');
+      if (closeBtn) {
+        const isDisabled = Boolean(disabled);
+        closeBtn.classList.toggle('hezpdf-win-btn-disabled', isDisabled);
+        closeBtn.style.opacity = isDisabled ? '0.35' : '';
+        closeBtn.style.cursor = isDisabled ? 'not-allowed' : '';
+        closeBtn.title = isDisabled ? 'Close Print Studio first' : 'Close';
+        closeBtn.setAttribute('aria-disabled', isDisabled ? 'true' : 'false');
+      }
+    }
   }
 
   async function forceCloseWindow() {
@@ -961,8 +1029,45 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     }
     flushPendingFilesInFlight = true;
     tauriInvoke('desktop_take_pending_open_files')
-      .then((pending) => {
+      .then(async (pending) => {
         if (!Array.isArray(pending) || pending.length === 0) return;
+
+        const resolvedItems = await Promise.all(
+          pending.map(async (item) => {
+            if (!item) return null;
+            const path = typeof item.path === 'string' ? item.path : '';
+            const name = item.name || (path ? basename(path) : 'document.pdf');
+            let bytes =
+              item.bytes instanceof Uint8Array
+                ? item.bytes
+                : item.bytes instanceof ArrayBuffer
+                  ? new Uint8Array(item.bytes)
+                  : Array.isArray(item.bytes)
+                    ? new Uint8Array(item.bytes)
+                    : new Uint8Array(0);
+
+            if (path && bytes.length === 0) {
+              try {
+                const loaded = await readFileFromPath(path);
+                if (loaded && loaded.bytes) {
+                  bytes = loaded.bytes;
+                }
+              } catch (err) {
+                console.error('Failed to read pending file from path:', path, err);
+                return null;
+              }
+            }
+
+            return {
+              path,
+              name,
+              bytes,
+              targetCurrentWindow: Boolean(item.targetCurrentWindow),
+              sourceKind: item.sourceKind || 'os',
+              dropPosition: toCssDropCoords(item.dropPosition),
+            };
+          })
+        );
 
         let currentBatch = [];
         let currentTarget = null;
@@ -985,21 +1090,11 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
           currentBatch = [];
         }
 
-        for (const item of pending) {
+        for (const item of resolvedItems) {
           if (!item) continue;
-          const targetCurrent = Boolean(item.targetCurrentWindow);
-          const sourceKind = item.sourceKind || 'os';
-          const dropPosition = toCssDropCoords(item.dropPosition);
-          const bytes =
-            item.bytes instanceof Uint8Array
-              ? item.bytes
-              : item.bytes instanceof ArrayBuffer
-                ? new Uint8Array(item.bytes)
-                : Array.isArray(item.bytes)
-                  ? new Uint8Array(item.bytes)
-                  : new Uint8Array(0);
-          const path = typeof item.path === 'string' ? item.path : '';
-          const name = item.name || (path ? basename(path) : 'document.pdf');
+          const targetCurrent = item.targetCurrentWindow;
+          const sourceKind = item.sourceKind;
+          const dropPosition = item.dropPosition;
 
           if (
             (currentTarget !== null && currentTarget !== targetCurrent) ||
@@ -1011,7 +1106,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
           currentTarget = targetCurrent;
           currentSourceKind = sourceKind;
           currentDropPosition = dropPosition;
-          currentBatch.push({ path, name, bytes });
+          currentBatch.push({ path: item.path, name: item.name, bytes: item.bytes });
         }
         emitBatch();
       })
@@ -1108,6 +1203,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     openPrinterProperties,
     printPdfNative,
     setHasUnsavedChanges,
+    setWindowCloseDisabled,
     forceCloseWindow,
     onCloseRequested,
     openNewBlankWindow,

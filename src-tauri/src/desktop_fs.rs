@@ -72,14 +72,18 @@ pub fn desktop_open_file_dialog(
 
 /// Reads raw file bytes and returns them as a binary IPC response (`ArrayBuffer` in JS).
 #[tauri::command]
-pub fn desktop_read_file_bytes(path: String) -> Result<tauri::ipc::Response, String> {
-    let bytes = std::fs::read(&path).map_err(|e| format!("Failed to read file '{path}': {e}"))?;
+pub async fn desktop_read_file_bytes(path: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        std::fs::read(&path).map_err(|e| format!("Failed to read file '{path}': {e}"))
+    })
+    .await
+    .map_err(|e| format!("Failed to join read task: {e}"))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// Writes raw binary request body bytes to the percent-decoded `x-file-path` header target.
 #[tauri::command]
-pub fn desktop_write_file_bytes(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+pub async fn desktop_write_file_bytes(request: tauri::ipc::Request<'_>) -> Result<(), String> {
     let raw_header = request
         .headers()
         .get("x-file-path")
@@ -89,21 +93,26 @@ pub fn desktop_write_file_bytes(request: tauri::ipc::Request<'_>) -> Result<(), 
 
     let path_str = percent_decode(raw_header)?;
     let bytes = match request.body() {
-        tauri::ipc::InvokeBody::Raw(data) => data.as_slice(),
+        tauri::ipc::InvokeBody::Raw(data) => data.clone(),
         tauri::ipc::InvokeBody::Json(_) => {
             return Err("Expected raw binary body for desktop_write_file_bytes".to_string());
         }
     };
 
-    let path = Path::new(&path_str);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create parent directory: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&path_str);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create parent directory: {e}"))?;
+            }
         }
-    }
 
-    std::fs::write(path, bytes).map_err(|e| format!("Failed to write file '{path_str}': {e}"))
+        std::fs::write(path, &bytes)
+            .map_err(|e| format!("Failed to write file '{path_str}': {e}"))
+    })
+    .await
+    .map_err(|e| format!("Failed to join write task: {e}"))?
 }
 
 /// Opens a native Save As dialog for PDF documents.
