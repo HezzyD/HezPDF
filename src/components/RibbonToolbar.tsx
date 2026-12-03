@@ -6,7 +6,7 @@ import {
   Camera,
   Clipboard,
   Maximize2,
-  Minimize2,
+  Mail,
   FileText,
   MoveHorizontal,
   Scan,
@@ -258,7 +258,7 @@ interface RibbonToolbarProps {
   showTagInput?: boolean;
   isBlueprintMode?: boolean;
   onFutureButtonClick?: () => void;
-  onOpenCompressModal?: () => void;
+  onOpenEmailModal?: () => void;
   viewHistory?: ViewHistoryEntry[];
   viewHistoryIndex?: number;
   onPreviousView?: () => void;
@@ -972,7 +972,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   showTagInput = true,
   isBlueprintMode = false,
   onFutureButtonClick,
-  onOpenCompressModal,
+  onOpenEmailModal,
   viewHistory = [],
   viewHistoryIndex = -1,
   onPreviousView,
@@ -3845,11 +3845,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   onClick={onOpenClipboardPopover}
                 />
                 <SmallRibbonButton
-                  icon={<Minimize2 className="w-3.5 h-3.5" />}
-                  label="Compress"
-                  title="Compress PDF — Reduce file size with lossless or image compression"
+                  icon={<Mail className="w-3.5 h-3.5" />}
+                  label="Email PDF"
+                  title="Email & Compress PDF — Save, attach, compress, and copy or drag into email"
                   disabled={isBusy || numPages === 0}
-                  onClick={() => onOpenCompressModal?.()}
+                  onClick={() => onOpenEmailModal?.()}
                 />
               </div>
             </RibbonGroup>
