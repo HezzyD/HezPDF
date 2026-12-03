@@ -336,26 +336,133 @@ pub fn spawn_hezpdf_window(
     app: &tauri::AppHandle,
     source_window: Option<&WebviewWindow>,
     mut initial_files: Vec<PendingWindowFile>,
+    drop_at_cursor: bool,
 ) -> Result<WebviewWindow, String> {
     let state = app.state::<DesktopAppState>();
     let id = state.next_window_id.fetch_add(1, Ordering::Relaxed);
     let label = format!("hezpdf-win-{id}");
 
     let (width, height, position) = if let Some(src) = source_window {
-        let scale = src.scale_factor().unwrap_or(1.0);
-        let (w, h) = src
+        let src_scale = src.scale_factor().unwrap_or(1.0);
+        let (mut w, mut h) = src
             .inner_size()
             .ok()
             .map(|sz| {
-                let logical: LogicalSize<f64> = sz.to_logical(scale);
+                let logical: LogicalSize<f64> = sz.to_logical(src_scale);
                 (logical.width.max(320.0), logical.height.max(240.0))
             })
             .unwrap_or((1280.0, 800.0));
-        let pos = src.outer_position().ok().map(|p| {
-            let logical: LogicalPosition<f64> = p.to_logical(scale);
-            (logical.x + 28.0, logical.y + 28.0)
+        let src_pos = src.outer_position().ok().map(|p| {
+            let logical: LogicalPosition<f64> = p.to_logical(src_scale);
+            (logical.x, logical.y)
         });
-        (w, h, pos)
+        let src_monitor = src
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| src.primary_monitor().ok().flatten());
+
+        let cursor_phys = if drop_at_cursor {
+            app.cursor_position()
+                .ok()
+                .or_else(|| src.cursor_position().ok())
+        } else {
+            None
+        };
+
+        if let Some(cursor) = cursor_phys {
+            let target_monitor = app
+                .monitor_from_point(cursor.x, cursor.y)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    app.available_monitors().ok().and_then(|monitors| {
+                        monitors.into_iter().find(|m| {
+                            let mp = m.position();
+                            let ms = m.size();
+                            let x0 = mp.x as f64;
+                            let y0 = mp.y as f64;
+                            let x1 = x0 + ms.width as f64;
+                            let y1 = y0 + ms.height as f64;
+                            cursor.x >= x0 && cursor.x < x1 && cursor.y >= y0 && cursor.y < y1
+                        })
+                    })
+                })
+                .or_else(|| src_monitor.clone());
+
+            let is_different_monitor = match (&target_monitor, &src_monitor) {
+                (Some(tm), Some(sm)) => {
+                    tm.position() != sm.position() || tm.size() != sm.size()
+                }
+                _ => false,
+            };
+
+            let target_scale = target_monitor
+                .as_ref()
+                .map(|m| m.scale_factor())
+                .unwrap_or(src_scale);
+            let cursor_x = cursor.x / target_scale;
+            let cursor_y = cursor.y / target_scale;
+
+            let src_h = h;
+            let mut x = cursor_x - (w / 2.0);
+            let mut y = if is_different_monitor {
+                cursor_y - 20.0
+            } else if let Some((_, src_y)) = src_pos {
+                if cursor_y <= src_y - (src_h * 0.5) {
+                    cursor_y - 20.0
+                } else {
+                    src_y
+                }
+            } else {
+                cursor_y - 20.0
+            };
+
+            if let Some(m) = target_monitor {
+                let m_scale = m.scale_factor();
+                let work = m.work_area();
+                let work_x = work.position.x as f64 / m_scale;
+                let work_y = work.position.y as f64 / m_scale;
+                let work_w = work.size.width as f64 / m_scale;
+                let work_h = work.size.height as f64 / m_scale;
+
+                h = h.min(work_h).max(240.0);
+                x = x.clamp(work_x, (work_x + work_w - w).max(work_x));
+                y = y.clamp(work_y, (work_y + work_h - h).max(work_y));
+            }
+
+            (w, h, Some((x, y)))
+        } else {
+            let mut pos = src_pos.map(|(x, y)| (x + 36.0, y));
+
+            if let Some(m) = src_monitor {
+                let m_scale = m.scale_factor();
+                let work = m.work_area();
+                let work_x = work.position.x as f64 / m_scale;
+                let work_y = work.position.y as f64 / m_scale;
+                let work_w = work.size.width as f64 / m_scale;
+                let work_h = work.size.height as f64 / m_scale;
+
+                h = h.min(work_h).max(240.0);
+
+                if let Some((mut x, mut y)) = pos {
+                    y = y.max(work_y).min((work_y + work_h - h).max(work_y));
+
+                    if x + w > work_x + work_w {
+                        if src.is_maximized().unwrap_or(false) {
+                            w = (work_w - 36.0).max(320.0);
+                        }
+                        x = x.clamp(work_x, (work_x + work_w - w).max(work_x));
+                    } else {
+                        x = x.max(work_x);
+                    }
+
+                    pos = Some((x, y));
+                }
+            }
+
+            (w, h, pos)
+        }
     } else {
         (1280.0, 800.0, None)
     };
@@ -464,7 +571,7 @@ async fn desktop_open_new_blank_window(
     app: tauri::AppHandle,
     window: WebviewWindow,
 ) -> Result<(), String> {
-    spawn_hezpdf_window(&app, Some(&window), Vec::new())?;
+    spawn_hezpdf_window(&app, Some(&window), Vec::new(), false)?;
     Ok(())
 }
 
@@ -473,6 +580,7 @@ async fn desktop_open_files_in_new_window(
     app: tauri::AppHandle,
     window: WebviewWindow,
     files: Vec<IncomingNewWindowFile>,
+    drop_at_cursor: Option<bool>,
 ) -> Result<bool, String> {
     let mut initial_files = Vec::with_capacity(files.len());
     for file in files {
@@ -508,7 +616,12 @@ async fn desktop_open_files_in_new_window(
         });
     }
 
-    spawn_hezpdf_window(&app, Some(&window), initial_files)?;
+    spawn_hezpdf_window(
+        &app,
+        Some(&window),
+        initial_files,
+        drop_at_cursor.unwrap_or(false),
+    )?;
     Ok(true)
 }
 
@@ -719,6 +832,11 @@ const TITLEBAR_SCRIPT: &str = r#"
   }
 
   function findTopHeader() {
+    const explicitTitlebar = document.querySelector('[data-hezpdf-titlebar="true"]');
+    if (explicitTitlebar) {
+      return explicitTitlebar;
+    }
+
     const headers = Array.from(document.querySelectorAll('header'));
     for (const el of headers) {
       if (isTopHeaderRect(el.getBoundingClientRect())) {
@@ -836,6 +954,8 @@ const TITLEBAR_SCRIPT: &str = r#"
     observer.observe(document.documentElement, { childList: true, subtree: true });
   }
   window.addEventListener('DOMContentLoaded', tick);
+  window.addEventListener('load', tick);
+  window.requestAnimationFrame(tick);
   window.addEventListener('resize', () => {
     syncMaximizeIcon();
     scheduleTick();
@@ -1056,7 +1176,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     await tauriInvoke('desktop_open_new_blank_window');
   }
 
-  async function openFilesInNewWindow(files) {
+  async function openFilesInNewWindow(files, options) {
     if (!Array.isArray(files) || files.length === 0) return false;
     const payload = files.map((file) => {
       const path = file && typeof file.path === 'string' && file.path.trim() ? file.path : null;
@@ -1068,7 +1188,10 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
         bytesBase64,
       };
     });
-    return await tauriInvoke('desktop_open_files_in_new_window', { files: payload });
+    return await tauriInvoke('desktop_open_files_in_new_window', {
+      files: payload,
+      dropAtCursor: Boolean(options && options.dropAtCursor),
+    });
   }
 
   const openFileListeners = [];
@@ -1490,7 +1613,11 @@ pub fn run() {
         .plugin(window_controls_plugin)
         .plugin(desktop_bridge_plugin)
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_filter(|label| label == "main")
+                .build(),
+        )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
