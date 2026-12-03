@@ -89,6 +89,8 @@ export interface EmailCompressModalProps {
   ocrBlocks: OcrResultBlock[];
   onSaveInPlace: () => Promise<EmailSaveActionResult>;
   onSaveAs: () => Promise<EmailSaveActionResult>;
+  onSaveTabInPlace: (tabId: string) => Promise<EmailSaveActionResult>;
+  onSaveTabAs: (tabId: string) => Promise<EmailSaveActionResult>;
   onExtractCurrentPageSaveAs: (
     suggestedFileName: string
   ) => Promise<EmailSinglePageExtractResult | null>;
@@ -190,6 +192,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   ocrBlocks,
   onSaveInPlace,
   onSaveAs,
+  onSaveTabInPlace,
+  onSaveTabAs,
   onExtractCurrentPageSaveAs,
   onSaveCompressedCopy,
   onClose,
@@ -264,10 +268,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   const tabPickerRef = useRef<HTMLDivElement | null>(null);
   const otherFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Compression state
-  const [compressionMode, setCompressionMode] = useState<CompressionSelection>(() =>
-    sourcePdfBytes.byteLength > GMAIL_WARN_BYTES ? 'basic' : 'none'
-  );
+  // Compression state (default to Lossless Uneditable Copy)
+  const [compressionMode, setCompressionMode] = useState<CompressionSelection>('lossless');
   const [grayscale, setGrayscale] = useState<boolean>(false);
   const [removeEmbeddedAttachments, setRemoveEmbeddedAttachments] = useState<boolean>(true);
   const [embeddedInspection, setEmbeddedInspection] = useState<PdfAttachmentInspection>({
@@ -282,6 +284,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   const [hasRunCompressionForCurrentConfig, setHasRunCompressionForCurrentConfig] =
     useState<boolean>(false);
   const [isSavingCopy, setIsSavingCopy] = useState<boolean>(false);
+  const [savingAttachmentId, setSavingAttachmentId] = useState<string | null>(null);
 
   // Step 3 staging & delivery state
   const [isStaging, setIsStaging] = useState<boolean>(false);
@@ -291,11 +294,14 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   const [isDraggingOut, setIsDraggingOut] = useState<boolean>(false);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const dragGestureCleanupRef = useRef<(() => void) | null>(null);
 
-  // Abort any running compression on unmount
+  // Abort any running compression and clean up any active drag gesture listeners on unmount
   useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
+      dragGestureCleanupRef.current?.();
+      dragGestureCleanupRef.current = null;
     };
   }, []);
 
@@ -315,7 +321,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
-      if (step1Busy || isCompressing || isStaging || isSavingCopy) return;
+      if (step1Busy || isCompressing || isStaging || isSavingCopy || savingAttachmentId !== null) return;
       if (tabPickerOpen) {
         setTabPickerOpen(false);
         return;
@@ -326,7 +332,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [step1Busy, isCompressing, isStaging, isSavingCopy, tabPickerOpen, onClose]);
+  }, [step1Busy, isCompressing, isStaging, isSavingCopy, savingAttachmentId, tabPickerOpen, onClose]);
 
   // Inspect embedded PDF attachments across all in-memory PDF items
   const pdfInspectKey = useMemo(
@@ -499,21 +505,30 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     try {
       const res = await onExtractCurrentPageSaveAs(smartSinglePageFileName);
       if (res && res.saved) {
-        updatePrimaryAttachment({
-          name: res.fileName,
-          filePath: res.filePath ?? null,
-          tabDirty: false,
-          workingBytes: res.extractedWorkingBytes,
-          savedBytes: res.savedPdfBytes,
-          annotations: res.remappedAnnotations,
-          originalSizeBytes: res.savedPdfBytes.byteLength,
-          isSinglePageExtract: true,
-          extractedPageNumber: res.pageNumber,
-        });
-        if (res.savedPdfBytes.byteLength <= GMAIL_WARN_BYTES) {
-          setCompressionMode('none');
-        }
-        setStep(2);
+        const nextAttachments: EmailAttachmentItem[] = attachments.map((item) =>
+          item.isPrimary
+            ? {
+                ...item,
+                name: res.fileName,
+                filePath: res.filePath ?? null,
+                tabDirty: false,
+                workingBytes: res.extractedWorkingBytes,
+                savedBytes: res.savedPdfBytes,
+                annotations: res.remappedAnnotations,
+                originalSizeBytes: res.savedPdfBytes.byteLength,
+                compressedBytes: null,
+                compressedSizeBytes: null,
+                imagesEvaluated: undefined,
+                imagesCompressed: undefined,
+                isSinglePageExtract: true,
+                extractedPageNumber: res.pageNumber,
+              }
+            : item
+        );
+        setAttachments(nextAttachments);
+        setHasRunCompressionForCurrentConfig(false);
+        setCompressionError(null);
+        await stageAndProceedToStep3(nextAttachments, { autoCopyToClipboard: true });
       }
     } catch (err) {
       setStep1Error(
@@ -655,8 +670,60 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   };
 
   const handleRemoveAttachment = (id: string) => {
-    if (isCompressing || isStaging) return;
+    if (isCompressing || isStaging || savingAttachmentId !== null) return;
     setAttachments((prev) => prev.filter((item) => item.isPrimary || item.id !== id));
+  };
+
+  const handleInlineSaveOpenTab = async (
+    item: EmailAttachmentItem,
+    mode: 'in-place' | 'save-as'
+  ) => {
+    if (
+      !item.tabId ||
+      isCompressing ||
+      isStaging ||
+      isSavingCopy ||
+      savingAttachmentId !== null
+    ) {
+      return;
+    }
+    setSavingAttachmentId(item.id);
+    setCompressionError(null);
+    try {
+      const res =
+        mode === 'in-place'
+          ? await onSaveTabInPlace(item.tabId)
+          : await onSaveTabAs(item.tabId);
+      if (res.saved) {
+        setAttachments((prev) =>
+          prev.map((a) =>
+            a.id === item.id
+              ? {
+                  ...a,
+                  name: res.fileName || a.name,
+                  filePath: res.filePath !== undefined ? res.filePath : a.filePath,
+                  tabDirty: false,
+                  savedBytes: res.savedBytes ?? a.savedBytes,
+                  originalSizeBytes: res.savedBytes
+                    ? res.savedBytes.byteLength
+                    : a.originalSizeBytes,
+                  compressedBytes: null,
+                  compressedSizeBytes: null,
+                  imagesEvaluated: undefined,
+                  imagesCompressed: undefined,
+                }
+              : a
+          )
+        );
+        setHasRunCompressionForCurrentConfig(false);
+      }
+    } catch (err) {
+      setCompressionError(
+        err instanceof Error ? err.message : `Could not save ${item.name}.`
+      );
+    } finally {
+      setSavingAttachmentId(null);
+    }
   };
 
   // Combined size calculations
@@ -707,8 +774,11 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       ? 'warn'
       : 'normal';
 
+  const muteCompressionThreshold = attachments.length > 1 ? 20 * MB : 10 * MB;
+  const muteLossyCompressionCards = totalOriginalBytes < muteCompressionThreshold;
+
   const handleCompressionOptionChange = (updater: () => void) => {
-    if (isCompressing || isStaging || isSavingCopy) return;
+    if (isCompressing || isStaging || isSavingCopy || savingAttachmentId !== null) return;
     updater();
     clearCompressionOutputs();
   };
@@ -827,7 +897,10 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   };
 
   // Stage files for Step 3 (writes compressed/unsaved files into desktop temp email dir)
-  const stageAndProceedToStep3 = async (itemsToStage: EmailAttachmentItem[]) => {
+  const stageAndProceedToStep3 = async (
+    itemsToStage: EmailAttachmentItem[],
+    options?: { autoCopyToClipboard?: boolean }
+  ) => {
     setIsStaging(true);
     setStageError(null);
     setCopiedToClipboard(false);
@@ -929,6 +1002,21 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
       setStagedFiles(staged);
       setStep(3);
+
+      if (options?.autoCopyToClipboard && desktop?.copyFilesToClipboard) {
+        const pathsToCopy = staged.map((f) => f.path).filter((p): p is string => Boolean(p));
+        if (pathsToCopy.length > 0) {
+          try {
+            await desktop.copyFilesToClipboard(pathsToCopy);
+            setCopiedToClipboard(true);
+            onToast?.(
+              `Copied ${pathsToCopy.length} file${pathsToCopy.length === 1 ? '' : 's'} to clipboard — press Ctrl+V in your email.`
+            );
+          } catch (copyErr) {
+            console.warn('Auto copyFilesToClipboard warning:', copyErr);
+          }
+        }
+      }
     } catch (err) {
       console.error('Failed to prepare email attachments:', err);
       setStageError(
@@ -988,6 +1076,38 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     } finally {
       setIsDraggingOut(false);
     }
+  };
+
+  const handleDragBoxMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || isDraggingOut || !canDesktopDragFiles) return;
+    e.preventDefault();
+
+    dragGestureCleanupRef.current?.();
+    const startX = e.clientX;
+    const startY = e.clientY;
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      if (dragGestureCleanupRef.current === cleanup) {
+        dragGestureCleanupRef.current = null;
+      }
+    };
+
+    const onMouseMove = (mv: MouseEvent) => {
+      if (Math.hypot(mv.clientX - startX, mv.clientY - startY) >= 5) {
+        cleanup();
+        void handleStartFileDrag();
+      }
+    };
+
+    const onMouseUp = () => {
+      cleanup();
+    };
+
+    dragGestureCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
   };
 
   const handleDownloadStagedFiles = async () => {
@@ -1050,7 +1170,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   };
 
   const handleRequestClose = () => {
-    if (step1Busy || isStaging || isSavingCopy) return;
+    if (step1Busy || isStaging || isSavingCopy || savingAttachmentId !== null) return;
     if (isCompressing) {
       abortControllerRef.current?.abort();
     }
@@ -1462,6 +1582,10 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                               )
                             : 0;
 
+                        const isSavingThisRow = savingAttachmentId === item.id;
+                        const rowActionBusy =
+                          isCompressing || isStaging || isSavingCopy || savingAttachmentId !== null;
+
                         return (
                           <div
                             key={item.id}
@@ -1474,9 +1598,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                                 <FileIcon className="w-4 h-4 text-slate-400 shrink-0" />
                               )}
                               <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5 min-w-0">
+                                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                                   <span
-                                    className="font-medium text-slate-900 truncate"
+                                    className="font-medium text-slate-900 truncate max-w-full"
                                     title={item.filePath || item.name}
                                   >
                                     {item.name}
@@ -1493,12 +1617,47 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                                       Open tab
                                     </span>
                                   )}
+                                  {item.kind === 'tab-pdf' && item.tabDirty && item.tabId && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-semibold shrink-0">
+                                      Unsaved
+                                    </span>
+                                  )}
                                   {!item.isPdf && (
                                     <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px] font-medium shrink-0">
                                       Non-PDF
                                     </span>
                                   )}
                                 </div>
+                                {item.kind === 'tab-pdf' && item.tabDirty && item.tabId && (
+                                  <div className="mt-1 flex items-center gap-1.5">
+                                    {item.filePath && (
+                                      <button
+                                        type="button"
+                                        disabled={rowActionBusy}
+                                        onClick={() => void handleInlineSaveOpenTab(item, 'in-place')}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                                      >
+                                        {isSavingThisRow ? (
+                                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                        ) : (
+                                          <Save className="w-2.5 h-2.5" />
+                                        )}
+                                        <span>Save</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={rowActionBusy}
+                                      onClick={() => void handleInlineSaveOpenTab(item, 'save-as')}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[10px] font-medium transition-colors disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {isSavingThisRow && !item.filePath ? (
+                                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                      ) : null}
+                                      <span>Save As...</span>
+                                    </button>
+                                  </div>
+                                )}
                                 {!item.isPdf && compressionMode !== 'none' && (
                                   <div className="text-[10px] text-slate-400">
                                     Skipped by PDF compression (counted in total size)
@@ -1531,7 +1690,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                               {!item.isPrimary && (
                                 <button
                                   type="button"
-                                  disabled={isCompressing || isStaging}
+                                  disabled={rowActionBusy}
                                   onClick={() => handleRemoveAttachment(item.id)}
                                   title={`Remove ${item.name}`}
                                   aria-label={`Remove ${item.name}`}
@@ -1609,19 +1768,25 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                     <div className="space-y-1.5">
                       {compressionOptions.map((opt) => {
                         const selected = compressionMode === opt.id;
+                        const isMutedCard =
+                          muteLossyCompressionCards && (opt.id === 'basic' || opt.id === 'strong');
+                        const controlsDisabled =
+                          isCompressing || isStaging || isSavingCopy || savingAttachmentId !== null;
                         return (
                           <div
                             key={opt.id}
                             onClick={() =>
                               handleCompressionOptionChange(() => setCompressionMode(opt.id))
                             }
-                            className={`rounded-lg border p-2.5 transition-colors ${
-                              isCompressing || isStaging || isSavingCopy
+                            className={`rounded-lg border p-2.5 transition-all ${
+                              controlsDisabled
                                 ? 'opacity-70 cursor-not-allowed'
                                 : 'cursor-pointer'
                             } ${
                               selected
                                 ? 'border-blue-500 bg-blue-50/50'
+                                : isMutedCard
+                                ? 'border-slate-200 bg-slate-50/80 opacity-55 hover:opacity-75'
                                 : 'border-slate-200 bg-white hover:bg-slate-50'
                             }`}
                           >
@@ -1630,7 +1795,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                                 type="radio"
                                 name="hez-email-compress-level"
                                 checked={selected}
-                                disabled={isCompressing || isStaging || isSavingCopy}
+                                disabled={controlsDisabled}
                                 onChange={() =>
                                   handleCompressionOptionChange(() => setCompressionMode(opt.id))
                                 }
@@ -1857,11 +2022,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
                       {canDesktopDragFiles && (
                         <div
-                          draggable
-                          onDragStart={(e) => {
-                            e.preventDefault();
-                            void handleStartFileDrag();
-                          }}
+                          onMouseDown={handleDragBoxMouseDown}
                           className={`rounded-lg border-2 border-dashed p-4 text-center select-none transition-colors ${
                             isDraggingOut
                               ? 'border-blue-500 bg-blue-50/80 cursor-grabbing'
@@ -1997,7 +2158,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                 <>
                   <button
                     type="button"
-                    disabled={isCompressing || isStaging || isSavingCopy}
+                    disabled={isCompressing || isStaging || isSavingCopy || savingAttachmentId !== null}
                     onClick={() => setStep(1)}
                     className="flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200/70 rounded-md transition-colors disabled:opacity-40 cursor-pointer"
                   >
@@ -2019,7 +2180,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                           (!hasRunCompressionForCurrentConfig || hasUncompressedPdfs) && (
                             <button
                               type="button"
-                              disabled={isStaging || isSavingCopy}
+                              disabled={isStaging || isSavingCopy || savingAttachmentId !== null}
                               onClick={() => void handleRunCompression()}
                               className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors disabled:opacity-40 cursor-pointer"
                             >
@@ -2029,7 +2190,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                           )}
                         <button
                           type="button"
-                          disabled={isStaging || isSavingCopy}
+                          disabled={isStaging || isSavingCopy || savingAttachmentId !== null}
                           onClick={() => void handleProceedFromStep2()}
                           className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs transition-colors disabled:opacity-40 cursor-pointer"
                         >
