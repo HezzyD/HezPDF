@@ -1,4 +1,5 @@
-﻿mod desktop_fs;
+﻿mod desktop_email;
+mod desktop_fs;
 mod desktop_print;
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,8 @@ pub struct DesktopAppState {
     pub next_window_id: AtomicUsize,
     pub unsaved_windows: Mutex<HashSet<String>>,
     pub pending_files_by_window: Mutex<HashMap<String, Vec<PendingWindowFile>>>,
+    pub last_focused_window: Mutex<Option<String>>,
+    pub open_files_by_window: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl Default for DesktopAppState {
@@ -57,7 +60,81 @@ impl Default for DesktopAppState {
             next_window_id: AtomicUsize::new(2),
             unsaved_windows: Mutex::new(HashSet::new()),
             pending_files_by_window: Mutex::new(HashMap::new()),
+            last_focused_window: Mutex::new(None),
+            open_files_by_window: Mutex::new(HashMap::new()),
         }
+    }
+}
+
+fn normalize_tracked_path(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(trimmed.to_lowercase())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(trimmed.to_string())
+    }
+}
+
+fn broadcast_open_files_elsewhere(app: &tauri::AppHandle) {
+    let state = app.state::<DesktopAppState>();
+    let snapshot: HashMap<String, Vec<String>> = state
+        .open_files_by_window
+        .lock()
+        .map(|map| map.clone())
+        .unwrap_or_default();
+
+    for (label, wv) in app.webview_windows() {
+        let mut other_set: HashSet<String> = HashSet::new();
+        for (other_label, files) in &snapshot {
+            if other_label != &label {
+                for f in files {
+                    other_set.insert(f.clone());
+                }
+            }
+        }
+        let mut other_paths: Vec<String> = other_set.into_iter().collect();
+        other_paths.sort();
+        if let Ok(json) = serde_json::to_string(&other_paths) {
+            let _ = wv.eval(format!(
+                "window.__HEZPDF_OPEN_ELSEWHERE_EVENT__?.({json});"
+            ));
+        }
+    }
+}
+
+fn cleanup_window_state(app: &tauri::AppHandle, label: &str) {
+    let state = app.state::<DesktopAppState>();
+    if let Ok(mut set) = state.unsaved_windows.lock() {
+        set.remove(label);
+    }
+    if let Ok(mut map) = state.pending_files_by_window.lock() {
+        map.remove(label);
+    }
+    if let Ok(mut last_focused) = state.last_focused_window.lock() {
+        if last_focused.as_deref() == Some(label) {
+            *last_focused = None;
+        }
+    }
+    let removed_open_files = state
+        .open_files_by_window
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(label))
+        .is_some();
+
+    if removed_open_files {
+        broadcast_open_files_elsewhere(app);
+    }
+
+    let is_last_remaining = app.webview_windows().keys().all(|k| k == label);
+    if is_last_remaining {
+        desktop_email::clear_temp_email_dir_internal();
     }
 }
 
@@ -203,13 +280,7 @@ fn show_native_close_dialog(window: &WebviewWindow) {
         .parent(window)
         .show(move |confirmed| {
             if confirmed {
-                let state = win_for_dialog.state::<DesktopAppState>();
-                if let Ok(mut set) = state.unsaved_windows.lock() {
-                    set.remove(&label);
-                }
-                if let Ok(mut map) = state.pending_files_by_window.lock() {
-                    map.remove(&label);
-                }
+                cleanup_window_state(win_for_dialog.app_handle(), &label);
                 let _ = win_for_dialog.destroy();
             }
         });
@@ -253,12 +324,7 @@ fn attach_close_guard(window: &WebviewWindow) {
                 if is_dirty {
                     show_native_close_dialog(&win);
                 } else {
-                    if let Ok(mut set) = state.unsaved_windows.lock() {
-                        set.remove(&label);
-                    }
-                    if let Ok(mut map) = state.pending_files_by_window.lock() {
-                        map.remove(&label);
-                    }
+                    cleanup_window_state(win.app_handle(), &label);
                     let _ = win.destroy();
                 }
             }
@@ -353,18 +419,39 @@ fn desktop_set_has_unsaved_changes(
 }
 
 #[tauri::command]
-fn desktop_force_close(
+fn desktop_force_close(window: WebviewWindow) -> Result<(), String> {
+    let label = window.label().to_string();
+    cleanup_window_state(window.app_handle(), &label);
+    window.destroy().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn desktop_report_open_files(
+    app: tauri::AppHandle,
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
-) -> Result<(), String> {
-    let label = window.label();
-    if let Ok(mut set) = state.unsaved_windows.lock() {
-        set.remove(label);
+    paths: Vec<String>,
+) {
+    let label = window.label().to_string();
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for raw in paths {
+        if let Some(norm) = normalize_tracked_path(&raw) {
+            if seen.insert(norm.clone()) {
+                normalized.push(norm);
+            }
+        }
     }
-    if let Ok(mut map) = state.pending_files_by_window.lock() {
-        map.remove(label);
+
+    if let Ok(mut map) = state.open_files_by_window.lock() {
+        if normalized.is_empty() {
+            map.remove(&label);
+        } else {
+            map.insert(label, normalized);
+        }
     }
-    window.destroy().map_err(|e| e.to_string())
+
+    broadcast_open_files_elsewhere(&app);
 }
 
 #[tauri::command]
@@ -1185,6 +1272,80 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     };
   }
 
+  async function writeTempEmailFile(fileName, bytes) {
+    const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+    return await tauriInvoke('desktop_write_temp_email_file', payload, {
+      headers: {
+        'x-file-name': encodeURIComponent(String(fileName || 'document.pdf')),
+      },
+    });
+  }
+
+  async function clearTempEmailDir() {
+    await tauriInvoke('desktop_clear_temp_email_dir');
+  }
+
+  async function copyFilesToClipboard(paths) {
+    const list = Array.isArray(paths) ? paths.map(String) : [];
+    await tauriInvoke('desktop_copy_files_to_clipboard', { paths: list });
+  }
+
+  async function startFileDrag(paths) {
+    const list = Array.isArray(paths) ? paths.map(String) : [];
+    await tauriInvoke('desktop_start_file_drag', { paths: list });
+  }
+
+  async function pickAnyFilesDialog(options) {
+    const opts = options || {};
+    const files = await tauriInvoke('desktop_pick_any_files_dialog', {
+      defaultDir: opts.defaultDir || null,
+    });
+    return Array.isArray(files) ? files : [];
+  }
+
+  function reportOpenFiles(paths) {
+    const list = Array.isArray(paths) ? paths.map(String) : [];
+    return tauriInvoke('desktop_report_open_files', { paths: list }).catch((err) => {
+      console.error('Failed to report open files:', err);
+    });
+  }
+
+  const openElsewhereListeners = [];
+  let lastOpenElsewherePaths = [];
+
+  window.__HEZPDF_OPEN_ELSEWHERE_EVENT__ = function dispatchOpenElsewhereEvent(paths) {
+    const list = Array.isArray(paths) ? paths : [];
+    lastOpenElsewherePaths = list;
+    const listenersSnapshot = openElsewhereListeners.slice();
+    for (const listener of listenersSnapshot) {
+      try {
+        listener(list);
+      } catch (err) {
+        console.error('Error in onOpenFilesElsewhereChanged listener:', err);
+      }
+    }
+  };
+
+  function onOpenFilesElsewhereChanged(cb) {
+    if (typeof cb !== 'function') {
+      return function () {};
+    }
+    openElsewhereListeners.push(cb);
+    if (lastOpenElsewherePaths.length > 0) {
+      try {
+        cb(lastOpenElsewherePaths);
+      } catch (err) {
+        console.error('Error in onOpenFilesElsewhereChanged listener:', err);
+      }
+    }
+    return function unsubscribe() {
+      const idx = openElsewhereListeners.indexOf(cb);
+      if (idx !== -1) {
+        openElsewhereListeners.splice(idx, 1);
+      }
+    };
+  }
+
   const currentLabel = window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
 
   window.__HEZPDF_DESKTOP__ = Object.assign(window.__HEZPDF_DESKTOP__ || {}, {
@@ -1210,6 +1371,13 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     openFilesInNewWindow,
     onOpenFileRequest,
     onNativeFileDrag,
+    writeTempEmailFile,
+    clearTempEmailDir,
+    copyFilesToClipboard,
+    startFileDrag,
+    pickAnyFilesDialog,
+    reportOpenFiles,
+    onOpenFilesElsewhereChanged,
   });
 })();
 "#;
@@ -1227,70 +1395,87 @@ pub fn run() {
     tauri::Builder::default()
         .manage(DesktopAppState::default())
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::DragDrop(drag_event) = event {
-                let webview = window.app_handle().get_webview_window(window.label());
-                match drag_event {
-                    tauri::DragDropEvent::Enter { paths, position } => {
-                        let dp = make_drop_position(window, *position);
-                        let has_pdf = paths.iter().any(|p| is_supported_pdf_path(p));
-                        if let Some(wv) = webview {
-                            let _ = wv.eval(format!(
-                                "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({{ type: 'enter', x: {}, y: {}, physW: {}, physH: {}, scale: {}, hasPdf: {} }});",
-                                dp.x, dp.y, dp.phys_w, dp.phys_h, dp.scale, has_pdf
-                            ));
-                        }
-                    }
-                    tauri::DragDropEvent::Over { position } => {
-                        let dp = make_drop_position(window, *position);
-                        if let Some(wv) = webview {
-                            let _ = wv.eval(format!(
-                                "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({{ type: 'over', x: {}, y: {}, physW: {}, physH: {}, scale: {} }});",
-                                dp.x, dp.y, dp.phys_w, dp.phys_h, dp.scale
-                            ));
-                        }
-                    }
-                    tauri::DragDropEvent::Leave => {
-                        if let Some(wv) = webview {
-                            let _ = wv.eval(
-                                "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({ type: 'leave' });",
-                            );
-                        }
-                    }
-                    tauri::DragDropEvent::Drop { paths, position } => {
-                        let dp = make_drop_position(window, *position);
-                        if let Some(wv) = webview {
-                            let _ = wv.eval(
-                                "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({ type: 'leave' });",
-                            );
-                        }
-
-                        let valid_paths: Vec<String> = paths
-                            .iter()
-                            .filter(|p| is_supported_pdf_path(p))
-                            .filter_map(|p| p.to_str().map(|s| s.to_string()))
-                            .collect();
-
-                        if !valid_paths.is_empty() {
-                            queue_and_notify_window(
-                                window.app_handle(),
-                                window.label(),
-                                valid_paths,
-                                false,
-                                "drag-drop",
-                                Some(dp),
-                            );
-                        }
-                    }
-                    _ => {}
+            match event {
+                tauri::WindowEvent::Focused(true) => {
+                    let state = window.app_handle().state::<DesktopAppState>();
+                    if let Ok(mut last_focused) = state.last_focused_window.lock() {
+                        *last_focused = Some(window.label().to_string());
+                    };
                 }
+                tauri::WindowEvent::Destroyed => {
+                    cleanup_window_state(window.app_handle(), window.label());
+                }
+                tauri::WindowEvent::DragDrop(drag_event) => {
+                    let webview = window.app_handle().get_webview_window(window.label());
+                    match drag_event {
+                        tauri::DragDropEvent::Enter { paths, position } => {
+                            let dp = make_drop_position(window, *position);
+                            let has_pdf = paths.iter().any(|p| is_supported_pdf_path(p));
+                            if let Some(wv) = webview {
+                                let _ = wv.eval(format!(
+                                    "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({{ type: 'enter', x: {}, y: {}, physW: {}, physH: {}, scale: {}, hasPdf: {} }});",
+                                    dp.x, dp.y, dp.phys_w, dp.phys_h, dp.scale, has_pdf
+                                ));
+                            }
+                        }
+                        tauri::DragDropEvent::Over { position } => {
+                            let dp = make_drop_position(window, *position);
+                            if let Some(wv) = webview {
+                                let _ = wv.eval(format!(
+                                    "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({{ type: 'over', x: {}, y: {}, physW: {}, physH: {}, scale: {} }});",
+                                    dp.x, dp.y, dp.phys_w, dp.phys_h, dp.scale
+                                ));
+                            }
+                        }
+                        tauri::DragDropEvent::Leave => {
+                            if let Some(wv) = webview {
+                                let _ = wv.eval(
+                                    "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({ type: 'leave' });",
+                                );
+                            }
+                        }
+                        tauri::DragDropEvent::Drop { paths, position } => {
+                            let dp = make_drop_position(window, *position);
+                            if let Some(wv) = webview {
+                                let _ = wv.eval(
+                                    "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({ type: 'leave' });",
+                                );
+                            }
+
+                            let valid_paths: Vec<String> = paths
+                                .iter()
+                                .filter(|p| is_supported_pdf_path(p))
+                                .filter_map(|p| p.to_str().map(|s| s.to_string()))
+                                .collect();
+
+                            if !valid_paths.is_empty() {
+                                queue_and_notify_window(
+                                    window.app_handle(),
+                                    window.label(),
+                                    valid_paths,
+                                    false,
+                                    "drag-drop",
+                                    Some(dp),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
         })
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             let paths = extract_pdf_paths_from_args(&argv);
-            let target_window = app
-                .webview_windows()
-                .into_values()
-                .find(|w| w.is_focused().unwrap_or(false))
+            let last_focused = app
+                .state::<DesktopAppState>()
+                .last_focused_window
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+
+            let target_window = last_focused
+                .and_then(|label| app.get_webview_window(&label))
                 .or_else(|| app.get_webview_window("main"))
                 .or_else(|| app.webview_windows().into_values().next());
 
@@ -1316,6 +1501,7 @@ pub fn run() {
             app_start_dragging,
             desktop_set_has_unsaved_changes,
             desktop_force_close,
+            desktop_report_open_files,
             desktop_prompt_native_close_fallback,
             desktop_open_new_blank_window,
             desktop_open_files_in_new_window,
@@ -1328,9 +1514,16 @@ pub fn run() {
             desktop_fs::desktop_reveal_in_explorer,
             desktop_print::desktop_list_printers,
             desktop_print::desktop_open_printer_properties,
-            desktop_print::desktop_print_pdf_native
+            desktop_print::desktop_print_pdf_native,
+            desktop_email::desktop_write_temp_email_file,
+            desktop_email::desktop_clear_temp_email_dir,
+            desktop_email::desktop_copy_files_to_clipboard,
+            desktop_email::desktop_start_file_drag,
+            desktop_email::desktop_pick_any_files_dialog
         ])
         .setup(|app| {
+            desktop_email::clear_temp_email_dir_internal();
+
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
