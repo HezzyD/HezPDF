@@ -2110,80 +2110,253 @@ export const StraightenInspectionBar: React.FC<{
 // =========================================================================
 export const ClipboardModal: React.FC<{
   clipboard: ClipboardPayload | null;
+  history?: ClipboardPayload[];
   onClose: () => void;
   onPasteToPage: () => void;
   onClear: () => void;
-}> = ({ clipboard, onClose, onPasteToPage, onClear }) => (
-  <ModalShell title="Workspace Clipboard" onClose={onClose}>
-    {!clipboard ? (
-      <div className="py-6 text-center space-y-2">
-        <p className="text-xs font-medium text-slate-700">Clipboard is empty</p>
-        <p className="text-[11px] text-slate-500">
-          Use Select Text, Snapshot, or Duplicate Annotation to copy content here.
-        </p>
-      </div>
-    ) : (
-      <div className="space-y-3">
-        <div className="flex items-center justify-between text-xs text-slate-500">
-          <span>
-            Type: {clipboard.label}
-            {clipboard.pdfWidth && clipboard.pdfHeight
-              ? ` (${Math.round(clipboard.pdfWidth)} × ${Math.round(clipboard.pdfHeight)} pt · 1:1)`
-              : ''}
-          </span>
-          <span className="font-mono text-[11px]">
-            {new Date(clipboard.timestamp).toLocaleTimeString()}
-          </span>
-        </div>
+  onSelectHistoryItem?: (item: ClipboardPayload) => void;
+  onPasteHistoryItem?: (item: ClipboardPayload) => void;
+  onRemoveHistoryItem?: (item: ClipboardPayload) => void;
+  onClearHistory?: () => void;
+}> = ({
+  clipboard,
+  history = [],
+  onClose,
+  onPasteToPage,
+  onClear,
+  onSelectHistoryItem,
+  onPasteHistoryItem,
+  onRemoveHistoryItem,
+  onClearHistory,
+}) => {
+  const isSameClipItem = (a: ClipboardPayload | null, b: ClipboardPayload): boolean => {
+    if (!a) return false;
+    if (a.id && b.id) return a.id === b.id;
+    return a.timestamp === b.timestamp && a.kind === b.kind && a.label === b.label;
+  };
 
-        {clipboard.kind === 'image' && clipboard.imageDataUrl && (
-          <div className="border border-slate-200 rounded-md p-2 bg-slate-50 flex justify-center max-h-56 overflow-hidden">
-            <img
-              src={clipboard.imageDataUrl}
-              alt="Captured snapshot"
-              className="max-h-52 object-contain"
-            />
+  return (
+    <ModalShell title="Workspace Clipboard" onClose={onClose}>
+      <div className="space-y-4">
+        {!clipboard ? (
+          <div className="py-5 text-center space-y-1.5 bg-slate-50/70 border border-slate-200 rounded-md px-3">
+            <p className="text-xs font-medium text-slate-700">
+              {history.length > 0 ? 'No active clipboard item selected' : 'Clipboard is empty'}
+            </p>
+            <p className="text-[11px] text-slate-500">
+              {history.length > 0
+                ? 'Select an item from History below to preview or paste it onto the page.'
+                : 'Use Select Text, Snapshot, or Duplicate Annotation to copy content here.'}
+            </p>
           </div>
-        )}
+        ) : (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between text-xs text-slate-500">
+              <span className="font-medium text-slate-700 truncate pr-2">
+                {clipboard.label}
+                {clipboard.pdfWidth && clipboard.pdfHeight
+                  ? ` (${Math.round(clipboard.pdfWidth)} × ${Math.round(clipboard.pdfHeight)} pt · 1:1)`
+                  : ''}
+              </span>
+              <span className="font-mono text-[11px] shrink-0">
+                {new Date(clipboard.timestamp).toLocaleTimeString()}
+              </span>
+            </div>
 
-        {clipboard.kind === 'text' && clipboard.text && (
-          <div className="p-2.5 bg-slate-50 border border-slate-200 rounded text-xs text-slate-800 max-h-40 overflow-y-auto whitespace-pre-wrap">
-            {clipboard.text}
-          </div>
-        )}
-
-        <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-          <button
-            type="button"
-            onClick={onClear}
-            className="px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 rounded-md"
-          >
-            Clear
-          </button>
-          <div className="flex items-center gap-2">
             {clipboard.kind === 'image' && clipboard.imageDataUrl && (
-              <a
-                href={clipboard.imageDataUrl}
-                download={`snapshot-${Date.now()}.png`}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-md text-slate-700 hover:bg-slate-50"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Save PNG</span>
-              </a>
+              <div className="border border-slate-200 rounded-md p-2 bg-slate-50 flex justify-center max-h-52 overflow-hidden">
+                <img
+                  src={clipboard.imageDataUrl}
+                  alt="Captured snapshot"
+                  className="max-h-48 object-contain"
+                />
+              </div>
             )}
-            <button
-              type="button"
-              onClick={onPasteToPage}
-              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
-            >
-              Paste onto Page
-            </button>
+
+            {clipboard.kind === 'text' && clipboard.text && (
+              <div className="p-2.5 bg-slate-50 border border-slate-200 rounded text-xs text-slate-800 max-h-36 overflow-y-auto whitespace-pre-wrap">
+                {clipboard.text}
+              </div>
+            )}
+
+            {clipboard.kind === 'annotation' && (
+              <div className="p-2.5 bg-slate-50 border border-slate-200 rounded text-xs text-slate-700 flex items-center gap-2">
+                <Layers className="w-4 h-4 text-blue-600 shrink-0" />
+                <span className="truncate">
+                  {clipboard.annotations && clipboard.annotations.length > 1
+                    ? `${clipboard.annotations.length} copied markups ready to paste`
+                    : clipboard.annotation?.text
+                    ? clipboard.annotation.text
+                    : `${clipboard.label} ready to paste`}
+                </span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={onClear}
+                className="px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 rounded-md"
+              >
+                Clear
+              </button>
+              <div className="flex items-center gap-2">
+                {clipboard.kind === 'image' && clipboard.imageDataUrl && (
+                  <a
+                    href={clipboard.imageDataUrl}
+                    download={`snapshot-${Date.now()}.png`}
+                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-md text-slate-700 hover:bg-slate-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Save PNG</span>
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={onPasteToPage}
+                  className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+                >
+                  Paste onto Page
+                </button>
+              </div>
+            </div>
           </div>
-        </div>
+        )}
+
+        {/* Scrollable Clipboard History (up to 15 recent items) */}
+        {history.length > 0 && (
+          <div className="pt-3 border-t border-slate-200 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                History ({history.length})
+              </span>
+              <span className="text-[10px] text-slate-400">Last 15 items</span>
+            </div>
+
+            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-md bg-white">
+              {history.map((item, idx) => {
+                const isActive = isSameClipItem(clipboard, item);
+                const textSnippet =
+                  item.kind === 'text'
+                    ? (item.text || '').replace(/\s+/g, ' ').trim()
+                    : item.kind === 'annotation'
+                    ? item.annotations && item.annotations.length > 1
+                      ? `${item.annotations.length} markups`
+                      : (item.annotation?.text || '').replace(/\s+/g, ' ').trim()
+                    : item.pdfWidth && item.pdfHeight
+                    ? `${Math.round(item.pdfWidth)} × ${Math.round(item.pdfHeight)} pt`
+                    : '';
+
+                return (
+                  <div
+                    key={item.id || `${item.timestamp}-${idx}`}
+                    onClick={() => onSelectHistoryItem?.(item)}
+                    className={`flex items-center gap-2.5 px-2.5 py-2 cursor-pointer transition-colors ${
+                      isActive ? 'bg-blue-50/80' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    {/* Mini Thumbnail or Kind Icon */}
+                    {item.kind === 'image' && item.imageDataUrl ? (
+                      <div className="w-10 h-10 rounded border border-slate-200 bg-white overflow-hidden flex items-center justify-center shrink-0">
+                        <img
+                          src={item.imageDataUrl}
+                          alt={item.label}
+                          className="max-w-full max-h-full object-contain"
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        className={`w-8 h-8 rounded border flex items-center justify-center shrink-0 ${
+                          isActive
+                            ? 'bg-blue-100/80 border-blue-200 text-blue-700'
+                            : 'bg-slate-100 border-slate-200 text-slate-500'
+                        }`}
+                      >
+                        {item.kind === 'text' ? (
+                          <FileText className="w-4 h-4" />
+                        ) : (
+                          <Layers className="w-4 h-4" />
+                        )}
+                      </div>
+                    )}
+
+                    {/* Label, snippet, and timestamp */}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`text-xs font-medium truncate ${
+                            isActive ? 'text-blue-900' : 'text-slate-800'
+                          }`}
+                        >
+                          {item.label}
+                        </span>
+                        {isActive && (
+                          <span className="px-1 py-px text-[9px] font-semibold uppercase rounded bg-blue-600 text-white shrink-0">
+                            Active
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 text-[10px] text-slate-500 mt-0.5 min-w-0">
+                        {textSnippet && <span className="truncate">{textSnippet}</span>}
+                        <span className="font-mono text-slate-400 shrink-0 ml-auto">
+                          {new Date(item.timestamp).toLocaleTimeString()}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Inline Paste & Remove actions */}
+                    <div className="flex items-center gap-1 shrink-0">
+                      {onPasteHistoryItem && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPasteHistoryItem(item);
+                          }}
+                          title="Paste this item onto the page"
+                          className="px-2 py-1 text-[10px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-600 hover:text-white border border-blue-200 hover:border-blue-600 rounded transition-colors"
+                        >
+                          Paste
+                        </button>
+                      )}
+                      {onRemoveHistoryItem && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRemoveHistoryItem(item);
+                          }}
+                          title="Remove from clipboard history"
+                          aria-label={`Remove ${item.label} from clipboard history`}
+                          className="p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {onClearHistory && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={onClearHistory}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-red-600 hover:bg-red-50 rounded transition-colors"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Clear History</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
-    )}
-  </ModalShell>
-);
+    </ModalShell>
+  );
+};
 
 // =========================================================================
 // 7. GLOBAL SNAPPING PROXIMITY SETTINGS & INTERACTIVE DEBUG INSPECTOR
@@ -3302,381 +3475,453 @@ export const SnapSettingsModal: React.FC<{
   const tabBodyContent = (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
       {activeTab === 'general' ? (
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3.5">
-          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
-            <label className="flex items-start gap-2.5 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={generalSettings.showExportButton}
-                onChange={(e) =>
-                  onChangeGeneralSettings?.({
-                    ...generalSettings,
-                    showExportButton: e.target.checked,
-                  })
-                }
-                className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-              />
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-slate-900">
-                  Show Export PDF button in top bar
-                </div>
-                <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
-                  Hides the right-side Export PDF button when you prefer using Save and Save As in
-                  the top-left bar.
-                </div>
-              </div>
-            </label>
-
-            <div className="border-t border-slate-200/80 pt-3">
-              <label className="flex items-start gap-2.5 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={generalSettings.showTagInput}
-                  onChange={(e) =>
-                    onChangeGeneralSettings?.({
-                      ...generalSettings,
-                      showTagInput: e.target.checked,
-                    })
-                  }
-                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-slate-900">
-                    Show Quick Tag input in Home ribbon
-                  </div>
-                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
-                    Places the Quick Tag box below Signatures and Stamps. Turn off to hide it and
-                    give Signatures and Stamps taller stacked buttons.
-                  </div>
-                </div>
-              </label>
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-4">
+          {/* Section 1: Startup & Closing */}
+          <section className="space-y-2">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 px-0.5">
+              Startup &amp; Closing
             </div>
-          </div>
-
-          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
-            <div className="text-xs font-semibold text-slate-900">Default Output Filenames</div>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="hez-general-saveas-template"
-                  className="text-xs font-medium text-slate-700"
-                >
-                  Save As Filename Template
+            <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/80">
+              <div className="pb-3">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={generalSettings.restoreTabsOnStartup !== false}
+                    onChange={(e) =>
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        restoreTabsOnStartup: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Restore open tabs on startup
+                    </div>
+                    <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                      Reopens your last window&apos;s tabs and unsaved edits next time you launch
+                      HezPDF. When turned off, closing the last window opens blank next time.
+                    </div>
+                  </div>
                 </label>
-                <span
-                  title="Resolved filename preview"
-                  className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-mono text-slate-700 truncate max-w-[240px]"
-                >
-                  {resolveOutputPdfFilename(
-                    generalSettings.saveAsFilenameTemplate,
-                    sampleFileName || 'Document.pdf',
-                    '{name}'
-                  )}
-                </span>
               </div>
-              <input
-                id="hez-general-saveas-template"
-                type="text"
-                value={generalSettings.saveAsFilenameTemplate}
-                onChange={(e) =>
-                  onChangeGeneralSettings?.({
-                    ...generalSettings,
-                    saveAsFilenameTemplate: e.target.value,
-                  })
-                }
-                placeholder="{name}"
-                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
-              />
-            </div>
 
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="hez-general-export-template"
-                  className="text-xs font-medium text-slate-700"
-                >
-                  Export PDF Filename Template
+              <div className="pt-3">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={generalSettings.confirmCloseUnsavedTabs !== false}
+                    onChange={(e) =>
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        confirmCloseUnsavedTabs: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Ask to save before closing unsaved tabs
+                    </div>
+                    <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                      Show a Save / Don&apos;t Save prompt when closing a tab or window with unsaved
+                      changes. Turning this off discards unsaved edits immediately.
+                    </div>
+                  </div>
                 </label>
-                <span
-                  title="Resolved filename preview"
-                  className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-mono text-slate-700 truncate max-w-[240px]"
+              </div>
+            </div>
+          </section>
+
+          {/* Section 2: Windows & Drag-and-Drop */}
+          <section className="space-y-2 pt-1 border-t border-slate-200/70">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 px-0.5 pt-1">
+              Windows &amp; Drag-and-Drop
+            </div>
+            <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/80">
+              <div className="pb-3 space-y-2.5">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(generalSettings.openPdfsInNewWindow)}
+                    onChange={(e) =>
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        openPdfsInNewWindow: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Open PDFs in new windows (disable tabs)
+                    </div>
+                    <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                      Opens each PDF in its own window instead of adding a tab.
+                    </div>
+                  </div>
+                </label>
+
+                <label
+                  aria-disabled={!generalSettings.openPdfsInNewWindow}
+                  className={`pl-6 flex items-start gap-2.5 select-none ${
+                    generalSettings.openPdfsInNewWindow
+                      ? 'cursor-pointer'
+                      : 'opacity-50 cursor-not-allowed'
+                  }`}
                 >
-                  {resolveOutputPdfFilename(
-                    generalSettings.exportFilenameTemplate,
-                    sampleFileName || 'Document.pdf',
-                    '{name}_edited'
+                  <input
+                    type="checkbox"
+                    checked={Boolean(generalSettings.openDraggedImportedInNewWindow)}
+                    disabled={!generalSettings.openPdfsInNewWindow}
+                    onChange={(e) => {
+                      if (!generalSettings.openPdfsInNewWindow) return;
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        openDraggedImportedInNewWindow: e.target.checked,
+                      });
+                    }}
+                    className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 disabled:cursor-not-allowed"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-slate-800">
+                      Even if dragged or imported
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              <div className="py-3">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(generalSettings.permanentInsertionMode)}
+                    onChange={(e) =>
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        permanentInsertionMode: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Permanent insertion mode
+                    </div>
+                    <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                      Keeps PDF drop-to-insert active without the glowing border. If turned off, you
+                      can still toggle insertion mode anytime from the Insert menu.
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              <div className="py-3">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(generalSettings.tabWidthByFilename)}
+                    onChange={(e) =>
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        tabWidthByFilename: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Size tabs to filename
+                    </div>
+                    <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                      Off: Chrome-style equal-width tabs. On: fit tabs to filename within min/max
+                      bounds.
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              <div className="pt-3">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={generalSettings.showTagInput}
+                    onChange={(e) =>
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        showTagInput: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Show Quick Tag input in Home ribbon
+                    </div>
+                    <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                      Places the Quick Tag box below Signatures and Stamps. Turn off to hide it and
+                      give Signatures and Stamps taller stacked buttons.
+                    </div>
+                  </div>
+                </label>
+              </div>
+            </div>
+          </section>
+
+          {/* Section 3: Saving & Exporting */}
+          <section className="space-y-2 pt-1 border-t border-slate-200/70">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 px-0.5 pt-1">
+              Saving &amp; Exporting
+            </div>
+            <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/80">
+              <div className="pb-3">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={generalSettings.showExportButton}
+                    onChange={(e) =>
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        showExportButton: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Show &quot;Export PDF&quot; button
+                    </div>
+                    <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                      Shows the right-side Export PDF button in the top bar alongside Save and Save
+                      As.
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              <div className="py-3 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="hez-general-saveas-template"
+                    className="text-xs font-medium text-slate-700"
+                  >
+                    Save As filename template
+                  </label>
+                  <span
+                    title="Resolved filename preview"
+                    className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-mono text-slate-700 truncate max-w-[240px]"
+                  >
+                    {resolveOutputPdfFilename(
+                      generalSettings.saveAsFilenameTemplate,
+                      sampleFileName || 'Document.pdf',
+                      '{name}'
+                    )}
+                  </span>
+                </div>
+                <input
+                  id="hez-general-saveas-template"
+                  type="text"
+                  value={generalSettings.saveAsFilenameTemplate}
+                  onChange={(e) =>
+                    onChangeGeneralSettings?.({
+                      ...generalSettings,
+                      saveAsFilenameTemplate: e.target.value,
+                    })
+                  }
+                  placeholder="{name}"
+                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="pt-3 space-y-2">
+                <div className="space-y-1.5">
+                  <div
+                    className={`flex items-center justify-between gap-2 ${
+                      generalSettings.showExportButton ? '' : 'opacity-55'
+                    }`}
+                  >
+                    <label
+                      htmlFor="hez-general-export-template"
+                      className="text-xs font-medium text-slate-700"
+                    >
+                      Export filename template
+                    </label>
+                    <span
+                      title="Resolved filename preview"
+                      className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-mono text-slate-700 truncate max-w-[240px]"
+                    >
+                      {resolveOutputPdfFilename(
+                        generalSettings.exportFilenameTemplate,
+                        sampleFileName || 'Document.pdf',
+                        '{name}_edited'
+                      )}
+                    </span>
+                  </div>
+                  <input
+                    id="hez-general-export-template"
+                    type="text"
+                    disabled={!generalSettings.showExportButton}
+                    value={generalSettings.exportFilenameTemplate}
+                    onChange={(e) =>
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        exportFilenameTemplate: e.target.value,
+                      })
+                    }
+                    placeholder="{name}_edited"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
+                  />
+                  {!generalSettings.showExportButton && (
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
+                      <span>The Export PDF button is currently hidden.</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeGeneralSettings?.({
+                            ...generalSettings,
+                            showExportButton: true,
+                          })
+                        }
+                        className="font-medium text-blue-600 hover:text-blue-700 hover:underline cursor-pointer"
+                      >
+                        Turn on Export PDF button
+                      </button>
+                    </div>
                   )}
-                </span>
+                </div>
+
+                <p className="text-[11px] text-slate-500 leading-snug">
+                  Use <span className="font-mono text-slate-700">{'{name}'}</span> for the original
+                  file name and <span className="font-mono text-slate-700">{'{date}'}</span> for
+                  today&apos;s date (<span className="font-mono text-slate-700">.pdf</span> is added
+                  automatically).
+                </p>
               </div>
-              <input
-                id="hez-general-export-template"
-                type="text"
-                value={generalSettings.exportFilenameTemplate}
-                onChange={(e) =>
-                  onChangeGeneralSettings?.({
-                    ...generalSettings,
-                    exportFilenameTemplate: e.target.value,
-                  })
-                }
-                placeholder="{name}_edited"
-                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
-              />
             </div>
+          </section>
 
-            <p className="text-[11px] text-slate-500 leading-snug">
-              Use <span className="font-mono text-slate-700">{'{name}'}</span> for the original file
-              name and <span className="font-mono text-slate-700">{'{date}'}</span> for today&apos;s
-              date (<span className="font-mono text-slate-700">.pdf</span> is added automatically).
-            </p>
-          </div>
-
-          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
-            <div className="text-xs font-semibold text-slate-900">Tabs &amp; Windows</div>
-
-            <label className="flex items-start gap-2.5 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={Boolean(generalSettings.tabWidthByFilename)}
-                onChange={(e) =>
-                  onChangeGeneralSettings?.({
-                    ...generalSettings,
-                    tabWidthByFilename: e.target.checked,
-                  })
-                }
-                className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-              />
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-slate-900">
-                  Size tabs to filename
-                </div>
-                <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
-                  Off: Chrome-style equal-width tabs. On: fit tabs to filename within min/max
-                  bounds.
-                </div>
+          {/* Section 4: Updates */}
+          <section className="space-y-2 pt-1 border-t border-slate-200/70">
+            <div className="flex items-center justify-between gap-2 px-0.5 pt-1">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Updates
               </div>
-            </label>
-
-            <div className="border-t border-slate-200/80 pt-3 space-y-2.5">
-              <label className="flex items-start gap-2.5 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={Boolean(generalSettings.openPdfsInNewWindow)}
-                  onChange={(e) =>
-                    onChangeGeneralSettings?.({
-                      ...generalSettings,
-                      openPdfsInNewWindow: e.target.checked,
-                    })
-                  }
-                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-slate-900">
-                    Open PDFs in new windows (disable tabs)
-                  </div>
-                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
-                    Opens each PDF in its own window instead of adding a tab.
-                  </div>
-                </div>
-              </label>
-
-              <label
-                aria-disabled={!generalSettings.openPdfsInNewWindow}
-                className={`pl-6 flex items-start gap-2.5 select-none ${
-                  generalSettings.openPdfsInNewWindow
-                    ? 'cursor-pointer'
-                    : 'opacity-50 cursor-not-allowed'
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={Boolean(generalSettings.openDraggedImportedInNewWindow)}
-                  disabled={!generalSettings.openPdfsInNewWindow}
-                  onChange={(e) => {
-                    if (!generalSettings.openPdfsInNewWindow) return;
-                    onChangeGeneralSettings?.({
-                      ...generalSettings,
-                      openDraggedImportedInNewWindow: e.target.checked,
-                    });
-                  }}
-                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 disabled:cursor-not-allowed"
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-slate-800">
-                    Even if dragged or imported
-                  </div>
-                </div>
-              </label>
-            </div>
-
-            <div className="border-t border-slate-200/80 pt-3">
-              <label className="flex items-start gap-2.5 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={generalSettings.restoreTabsOnStartup !== false}
-                  onChange={(e) =>
-                    onChangeGeneralSettings?.({
-                      ...generalSettings,
-                      restoreTabsOnStartup: e.target.checked,
-                    })
-                  }
-                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-slate-900">
-                    Restore open tabs on startup
-                  </div>
-                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
-                    Reopens your last window&apos;s tabs and unsaved edits next time you launch
-                    HezPDF. When turned off, closing the last window prompts to save unsaved PDFs
-                    and opens blank next time.
-                  </div>
-                </div>
-              </label>
-            </div>
-          </div>
-
-          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-2">
-            <label className="flex items-start gap-2.5 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={Boolean(generalSettings.permanentInsertionMode)}
-                onChange={(e) =>
-                  onChangeGeneralSettings?.({
-                    ...generalSettings,
-                    permanentInsertionMode: e.target.checked,
-                  })
-                }
-                className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-              />
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-slate-900">
-                  Permanent insertion mode
-                </div>
-                <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
-                  Keeps PDF drop-to-insert active without the glowing border. If turned off, you can
-                  still toggle insertion mode anytime from the Insert menu.
-                </div>
-              </div>
-            </label>
-          </div>
-
-          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-xs font-semibold text-slate-900">Updates</div>
               {appUpdateState.currentVersion && (
                 <span className="text-[11px] font-mono text-slate-500">
                   v{appUpdateState.currentVersion}
                 </span>
               )}
             </div>
-
-            <label className="flex items-start gap-2.5 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={generalSettings.autoInstallUpdatesSilently !== false}
-                onChange={(e) =>
-                  onChangeGeneralSettings?.({
-                    ...generalSettings,
-                    autoInstallUpdatesSilently: e.target.checked,
-                  })
-                }
-                className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-              />
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-slate-900">
-                  Install updates silently in the background
-                </div>
-                <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
-                  Downloads updates quietly with no popups and applies them automatically when the
-                  last HezPDF window closes.
-                </div>
-              </div>
-            </label>
-
-            <div className="border-t border-slate-200/80 pt-3 space-y-2.5">
-              {appUpdateState.status === 'ready' ? (
-                <div className="space-y-2.5">
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-blue-50 border border-blue-200 text-[11px] font-medium text-blue-800 leading-snug">
-                    <span>
-                      Update v{appUpdateState.pendingVersion || 'latest'} pending restart —
-                      installs automatically when you close HezPDF
-                    </span>
+            <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/80">
+              <div className="pb-3">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={generalSettings.autoInstallUpdatesSilently !== false}
+                    onChange={(e) =>
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        autoInstallUpdatesSilently: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Install updates silently on exit
+                    </div>
+                    <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                      Downloads updates quietly with no popups and applies them automatically when
+                      the last HezPDF window closes.
+                    </div>
                   </div>
-                  <div>
+                </label>
+              </div>
+
+              <div className="pt-3 space-y-2.5">
+                {appUpdateState.status === 'ready' ? (
+                  <div className="space-y-2.5">
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-blue-50 border border-blue-200 text-[11px] font-medium text-blue-800 leading-snug">
+                      <span>
+                        Update v{appUpdateState.pendingVersion || 'latest'} pending restart —
+                        installs automatically when you close HezPDF
+                      </span>
+                    </div>
+                    <div>
+                      <button
+                        type="button"
+                        disabled={restartingForUpdate}
+                        onClick={() => {
+                          setRestartingForUpdate(true);
+                          void installStagedUpdateNow().finally(() => {
+                            setRestartingForUpdate(false);
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed rounded-md transition-colors"
+                      >
+                        {restartingForUpdate ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {restartingForUpdate ? 'Restarting...' : 'Restart & Update Now'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <button
                       type="button"
-                      disabled={restartingForUpdate}
+                      disabled={
+                        appUpdateState.status === 'checking' ||
+                        appUpdateState.status === 'downloading'
+                      }
                       onClick={() => {
-                        setRestartingForUpdate(true);
-                        void installStagedUpdateNow().finally(() => {
-                          setRestartingForUpdate(false);
-                        });
+                        void checkAndStageUpdateSilently({ manual: true });
                       }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed rounded-md transition-colors"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 disabled:opacity-60 disabled:cursor-not-allowed rounded-md transition-colors"
                     >
-                      {restartingForUpdate ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      {appUpdateState.status === 'checking' ||
+                      appUpdateState.status === 'downloading' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
                       ) : (
-                        <RefreshCw className="w-3.5 h-3.5" />
+                        <RefreshCw className="w-3.5 h-3.5 text-slate-500" />
                       )}
-                      <span>
-                        {restartingForUpdate ? 'Restarting...' : 'Restart & Update Now'}
-                      </span>
+                      <span>Check for Updates</span>
                     </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="button"
-                    disabled={
-                      appUpdateState.status === 'checking' ||
-                      appUpdateState.status === 'downloading'
-                    }
-                    onClick={() => {
-                      void checkAndStageUpdateSilently({ manual: true });
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 disabled:opacity-60 disabled:cursor-not-allowed rounded-md transition-colors"
-                  >
-                    {appUpdateState.status === 'checking' ||
-                    appUpdateState.status === 'downloading' ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
-                    ) : (
-                      <RefreshCw className="w-3.5 h-3.5 text-slate-500" />
+
+                    {appUpdateState.status === 'checking' && (
+                      <span className="text-[11px] text-slate-500">Checking...</span>
                     )}
-                    <span>Check for Updates</span>
-                  </button>
-
-                  {appUpdateState.status === 'checking' && (
-                    <span className="text-[11px] text-slate-500">Checking...</span>
-                  )}
-                  {appUpdateState.status === 'downloading' && (
-                    <span className="text-[11px] text-blue-700">
-                      Downloading in background...
-                    </span>
-                  )}
-                  {appUpdateState.status === 'up-to-date' && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
-                      <Check className="w-3.5 h-3.5" />
-                      <span>You&apos;re up to date</span>
-                    </span>
-                  )}
-                  {appUpdateState.status === 'error' && (
-                    <span className="text-[11px] text-slate-500">
-                      Unable to check for updates right now
-                    </span>
-                  )}
-                  {!appUpdateState.isTauri && appUpdateState.status === 'idle' && (
-                    <span className="text-[11px] text-slate-400">
-                      Desktop app updates only
-                    </span>
-                  )}
-                </div>
-              )}
+                    {appUpdateState.status === 'downloading' && (
+                      <span className="text-[11px] text-blue-700">
+                        Downloading in background...
+                      </span>
+                    )}
+                    {appUpdateState.status === 'up-to-date' && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                        <Check className="w-3.5 h-3.5" />
+                        <span>You&apos;re up to date</span>
+                      </span>
+                    )}
+                    {appUpdateState.status === 'error' && (
+                      <span className="text-[11px] text-slate-500">
+                        Unable to check for updates right now
+                      </span>
+                    )}
+                    {!appUpdateState.isTauri && appUpdateState.status === 'idle' && (
+                      <span className="text-[11px] text-slate-400">
+                        Desktop app updates only
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-
+          </section>
         </div>
       ) : activeTab === 'performance' ? (
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3.5">
@@ -3765,12 +4010,40 @@ export const SnapSettingsModal: React.FC<{
                       }}
                       className="w-full h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
                     />
-                    <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-500">
-                      <span>256 MB</span>
-                      <span>1 GB</span>
-                      <span>2 GB</span>
-                      <span>3 GB</span>
-                    </div>
+                    {(() => {
+                      const ramMin = 256;
+                      const ramMax = 3072;
+                      const ramTicks = [
+                        { value: 256, label: '256 MB' },
+                        { value: 1024, label: '1 GB' },
+                        { value: 2048, label: '2 GB' },
+                        { value: 3072, label: '3 GB' },
+                      ];
+                      return (
+                        <div className="relative h-4 text-[10px] font-mono tabular-nums text-slate-500 select-none">
+                          {ramTicks.map((tick) => {
+                            const pct = ((tick.value - ramMin) / (ramMax - ramMin)) * 100;
+                            const isFirst = tick.value === ramMin;
+                            const isLast = tick.value === ramMax;
+                            return (
+                              <span
+                                key={tick.value}
+                                className={`absolute top-0 whitespace-nowrap ${
+                                  isFirst ? 'left-0' : isLast ? 'right-0' : '-translate-x-1/2'
+                                }`}
+                                style={
+                                  isFirst || isLast
+                                    ? undefined
+                                    : { left: `calc(${pct}% + ${8 - (pct / 100) * 16}px)` }
+                                }
+                              >
+                                {tick.label}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
 

@@ -277,15 +277,18 @@ import {
   rotatePdfPages,
 } from './utils/pdfOperations';
 import {
+  collapseAutoSplitGroups,
   createPageGroupFromRange,
   normalizeImportedPageGroups,
   remapPageGroupsOnExtract,
   remapPageGroupsOnReorder,
   remapRecordOnPageMap,
+  sanitizeContiguousStacks,
   shiftPageGroupsOnDelete,
   shiftPageGroupsOnInsert,
   shiftRecordOnDelete,
   shiftRecordOnInsert,
+  splitPageGroupToSinglePages,
 } from './utils/pageGroups';
 import {
   applyStylePatchToRuns,
@@ -1153,6 +1156,7 @@ export default function App() {
   const [importedPageGroups, setImportedPageGroups] = useState<ImportedPageGroup[]>([]);
   const importedPageGroupsRef = useRef<ImportedPageGroup[]>(importedPageGroups);
   importedPageGroupsRef.current = importedPageGroups;
+  const pagesAutoSplitByTabRef = useRef<Record<string, boolean>>({});
   const [pageQueues, setPageQueues] = useState<PageQueue[]>([]);
   const pageQueuesRef = useRef<PageQueue[]>(pageQueues);
   pageQueuesRef.current = pageQueues;
@@ -1865,6 +1869,17 @@ export default function App() {
     return initial.find((s) => s.visible !== false) || initial[0] || null;
   });
   const [clipboard, setClipboard] = useState<ClipboardPayload | null>(null);
+  const [clipboardHistory, setClipboardHistory] = useState<ClipboardPayload[]>([]);
+  const pushClipboardItem = useCallback((payload: ClipboardPayload) => {
+    const withId: ClipboardPayload = {
+      ...payload,
+      id:
+        payload.id ||
+        `clip-${payload.timestamp || Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    };
+    setClipboard(withId);
+    setClipboardHistory((prev) => [withId, ...prev.filter((item) => item.id !== withId.id)].slice(0, 15));
+  }, []);
   const [pendingCursorPaste, setPendingCursorPaste] = useState<PendingCursorPaste | null>(null);
   const internalClipTrackRef = useRef<{
     kind: 'annotation' | 'snapshot';
@@ -1950,6 +1965,9 @@ export default function App() {
   const [ocrOptionsDefaultSpeedMode, setOcrOptionsDefaultSpeedMode] =
     useState<OcrSpeedMode>('accurate');
   const autoScanTriggeredTabsRef = useRef<Set<string>>(new Set());
+  const pendingDigitalAutoRotateTabsRef = useRef<Set<string>>(new Set());
+  const digitalAutoRotateTriggeredTabsRef = useRef<Set<string>>(new Set());
+  const runDigitalAutoRotateForTabRef = useRef<(tabId: string) => void>(() => {});
   const [autoScanRunningByTab, setAutoScanRunningByTab] = useState<Record<string, boolean>>({});
   const [floatingWindowResetNonce, setFloatingWindowResetNonce] = useState<number>(0);
   const pageTransformHistoryByTabRef = useRef<
@@ -3201,9 +3219,10 @@ export default function App() {
   useEffect(() => {
     const desktop = getDesktopBridge();
     if (!desktop?.setHasUnsavedChanges) return;
-    const hasAnyDirty = Object.values(dirtyTabIds).some(Boolean);
+    const shouldPrompt = generalSettings.confirmCloseUnsavedTabs !== false;
+    const hasAnyDirty = shouldPrompt && Object.values(dirtyTabIds).some(Boolean);
     desktop.setHasUnsavedChanges(hasAnyDirty);
-  }, [dirtyTabIds]);
+  }, [dirtyTabIds, generalSettings.confirmCloseUnsavedTabs]);
 
   const finalizeDesktopWindowClose = async (hintIsLastWindow?: boolean) => {
     try {
@@ -3242,9 +3261,10 @@ export default function App() {
       }
 
       // Case 2: Non-last window OR "Restore open tabs on startup" OFF -> check for dirty tabs
-      const dirtyTabs = snapshotTabs.filter(
-        (t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes)
-      );
+      const shouldPromptUnsaved = generalSettingsRef.current.confirmCloseUnsavedTabs !== false;
+      const dirtyTabs = shouldPromptUnsaved
+        ? snapshotTabs.filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
+        : [];
       if (dirtyTabs.length === 0) {
         if (isLastWindow && !generalSettingsRef.current.restoreTabsOnStartup) {
           try {
@@ -3952,6 +3972,17 @@ export default function App() {
     (pageNumber: number, completedScale: number) => {
       if (pendingJumpTargetRef.current === pageNumber) {
         runJumpExpandStep1(pageNumber, numPagesRef.current);
+      }
+      const activeTabId = activeDocTabIdRef.current;
+      if (
+        pageNumber === 1 &&
+        activeTabId &&
+        pendingDigitalAutoRotateTabsRef.current.has(activeTabId) &&
+        !digitalAutoRotateTriggeredTabsRef.current.has(activeTabId)
+      ) {
+        pendingDigitalAutoRotateTabsRef.current.delete(activeTabId);
+        digitalAutoRotateTriggeredTabsRef.current.add(activeTabId);
+        runDigitalAutoRotateForTabRef.current(activeTabId);
       }
       if (pageNumber !== currentPageRef.current) return;
       if (Math.abs(completedScale - scaleRef.current) > 0.005) return;
@@ -5759,6 +5790,8 @@ export default function App() {
         delete cleanBaselineByTabRef.current[tabId];
         deletePersistedTabFilePath(tabId);
         autoScanTriggeredTabsRef.current.delete(tabId);
+        pendingDigitalAutoRotateTabsRef.current.delete(tabId);
+        digitalAutoRotateTriggeredTabsRef.current.delete(tabId);
         void deletePersistedTab(tabId);
       }
 
@@ -5962,7 +5995,11 @@ export default function App() {
     (tabId: string) => {
       const target = docTabsRef.current.find((t) => t.id === tabId);
       if (!target) return;
-      if (Boolean(dirtyTabIdsRef.current[target.id]) && Boolean(target.pdfBytes)) {
+      if (
+        generalSettingsRef.current.confirmCloseUnsavedTabs !== false &&
+        Boolean(dirtyTabIdsRef.current[target.id]) &&
+        Boolean(target.pdfBytes)
+      ) {
         setPendingCloseAction({
           kind: 'tabs',
           mode: 'single',
@@ -5982,18 +6019,20 @@ export default function App() {
       const anchorIdx = currentList.findIndex((t) => t.id === anchorTabId);
       if (anchorIdx === -1 || anchorIdx >= currentList.length - 1) return;
 
-      const tabsToClose = currentList.slice(anchorIdx + 1);
-      const dirtyIds = tabsToClose
-        .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
-        .map((t) => t.id);
-      if (dirtyIds.length > 0) {
-        setPendingCloseAction({
-          kind: 'tabs',
-          mode: 'right',
-          targetTabId: anchorTabId,
-          dirtyTabIds: dirtyIds,
-        });
-        return;
+      if (generalSettingsRef.current.confirmCloseUnsavedTabs !== false) {
+        const tabsToClose = currentList.slice(anchorIdx + 1);
+        const dirtyIds = tabsToClose
+          .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
+          .map((t) => t.id);
+        if (dirtyIds.length > 0) {
+          setPendingCloseAction({
+            kind: 'tabs',
+            mode: 'right',
+            targetTabId: anchorTabId,
+            dirtyTabIds: dirtyIds,
+          });
+          return;
+        }
       }
       executeCloseTabsToRight(anchorTabId);
     },
@@ -6008,17 +6047,19 @@ export default function App() {
 
       const tabsToClose = currentList.filter((t) => t.id !== keepTabId);
       if (tabsToClose.length === 0) return;
-      const dirtyIds = tabsToClose
-        .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
-        .map((t) => t.id);
-      if (dirtyIds.length > 0) {
-        setPendingCloseAction({
-          kind: 'tabs',
-          mode: 'other',
-          targetTabId: keepTabId,
-          dirtyTabIds: dirtyIds,
-        });
-        return;
+      if (generalSettingsRef.current.confirmCloseUnsavedTabs !== false) {
+        const dirtyIds = tabsToClose
+          .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
+          .map((t) => t.id);
+        if (dirtyIds.length > 0) {
+          setPendingCloseAction({
+            kind: 'tabs',
+            mode: 'other',
+            targetTabId: keepTabId,
+            dirtyTabIds: dirtyIds,
+          });
+          return;
+        }
       }
       executeCloseOtherTabs(keepTabId);
     },
@@ -6030,16 +6071,18 @@ export default function App() {
     if (currentList.length === 0) return;
     if (currentList.length === 1 && !currentList[0]?.pdfBytes) return;
 
-    const dirtyIds = currentList
-      .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
-      .map((t) => t.id);
-    if (dirtyIds.length > 0) {
-      setPendingCloseAction({
-        kind: 'tabs',
-        mode: 'all',
-        dirtyTabIds: dirtyIds,
-      });
-      return;
+    if (generalSettingsRef.current.confirmCloseUnsavedTabs !== false) {
+      const dirtyIds = currentList
+        .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
+        .map((t) => t.id);
+      if (dirtyIds.length > 0) {
+        setPendingCloseAction({
+          kind: 'tabs',
+          mode: 'all',
+          dirtyTabIds: dirtyIds,
+        });
+        return;
+      }
     }
     executeCloseAllTabs();
   }, [executeCloseAllTabs]);
@@ -6128,17 +6171,35 @@ export default function App() {
             return merged;
           };
 
+          const isActiveTab = activeDocTabIdRef.current === tabId;
+          const existingBaseline = cleanBaselineByTabRef.current[tabId];
+          const hasPendingActiveEdits =
+            isActiveTab &&
+            Boolean(existingBaseline) &&
+            (existingBaseline.pdfBytes !== pdfBytesRef.current ||
+              existingBaseline.annotations !== annotationsRef.current ||
+              existingBaseline.ocrBlocks !== ocrBlocksRef.current ||
+              existingBaseline.pageQueuesKey !== JSON.stringify(pageQueuesRef.current || []));
+          const wasAlreadyDirty = Boolean(dirtyTabIdsRef.current[tabId]) || hasPendingActiveEdits;
+          const nextActiveAnnotations =
+            isActiveTab && hasIngestedAnnots
+              ? mergeIngestedAnnotations(annotationsRef.current)
+              : null;
+
           const updatedTabs = docTabsRef.current.map((t) => {
             if (t.id !== tabId) return t;
             const nextOrig =
               !isHezProject || t.originalRawPdfBytes === sourceBytes
                 ? sanitizedBytes
                 : t.originalRawPdfBytes;
+            const nextAnnotations = hasIngestedAnnots
+              ? nextActiveAnnotations ?? mergeIngestedAnnotations(t.annotations)
+              : t.annotations;
             return {
               ...t,
               pdfBytes: workingBytes,
               originalRawPdfBytes: nextOrig,
-              annotations: hasIngestedAnnots ? mergeIngestedAnnotations(t.annotations) : t.annotations,
+              annotations: nextAnnotations,
               updatedAt: Date.now(),
             };
           });
@@ -6146,6 +6207,19 @@ export default function App() {
           setDocTabs(updatedTabs);
 
           const updatedTab = updatedTabs.find((t) => t.id === tabId);
+          // Re-baseline clean tabs after background sanitization/ingestion so freshly opened PDFs stay clean
+          if (!wasAlreadyDirty) {
+            const nextBaselineAnnotations = isActiveTab
+              ? nextActiveAnnotations ?? annotationsRef.current
+              : updatedTab?.annotations ?? existingBaseline?.annotations ?? [];
+            cleanBaselineByTabRef.current[tabId] = {
+              pdfBytes: workingBytes,
+              annotations: nextBaselineAnnotations,
+              ocrBlocks: existingBaseline?.ocrBlocks ?? updatedTab?.ocrBlocks ?? [],
+              pageQueuesKey:
+                existingBaseline?.pageQueuesKey ?? JSON.stringify(updatedTab?.pageQueues || []),
+            };
+          }
           void savePersistedTabBinary(
             tabId,
             updatedTab?.originalRawPdfBytes || sanitizedBytes,
@@ -6161,14 +6235,14 @@ export default function App() {
             pageRenderCache.updateTabBytesRefSilently(tabId, workingBytes);
           }
 
-          if (activeDocTabIdRef.current === tabId) {
+          if (isActiveTab) {
             pdfBytesRef.current = workingBytes;
             if (!isHezProject || originalRawPdfBytesRef.current === sourceBytes) {
               originalRawPdfBytesRef.current = sanitizedBytes;
               setOriginalRawPdfBytes(sanitizedBytes);
             }
             if (hasIngestedAnnots) {
-              setAnnotations((prev) => mergeIngestedAnnotations(prev));
+              setAnnotations(nextActiveAnnotations ?? mergeIngestedAnnotations(annotationsRef.current));
               setPdfBytes(workingBytes);
               showToast(
                 `Loaded ${ingestedAnnotations.length} editable PDF annotation${
@@ -6458,6 +6532,341 @@ export default function App() {
         return next;
       });
     }
+  };
+
+  // Lightweight digital (non-scan) PDF auto-rotation based on PDF.js text transform matrices.
+  // Skips blueprint mode and any large-format page (> 17" on either side).
+  const LARGE_FORMAT_MAX_SIDE_PT = 17 * 72; // 1224 pt
+
+  const detectDigitalPageRotationDelta = async (
+    page: PDFPageProxy
+  ): Promise<0 | 90 | 180 | 270> => {
+    const vp = page.getViewport({ scale: 1 });
+    if (vp.width > LARGE_FORMAT_MAX_SIDE_PT || vp.height > LARGE_FORMAT_MAX_SIDE_PT) {
+      return 0;
+    }
+    const textContent = await page.getTextContent();
+    let totalChars = 0;
+    const bucketChars: Record<0 | 90 | 180 | 270, number> = {
+      0: 0,
+      90: 0,
+      180: 0,
+      270: 0,
+    };
+    for (const item of textContent.items) {
+      if (
+        !('str' in item) ||
+        typeof item.str !== 'string' ||
+        !Array.isArray(item.transform) ||
+        item.transform.length < 6
+      ) {
+        continue;
+      }
+      const charCount = item.str.replace(/\s+/g, '').length;
+      if (charCount === 0) continue;
+      const tx = pdfjsLib.Util.transform(vp.transform, item.transform);
+      const mag = Math.hypot(tx[0], tx[1]);
+      if (!Number.isFinite(mag) || mag <= 0.001) continue;
+      totalChars += charCount;
+      const angleDeg = (Math.atan2(tx[1], tx[0]) * 180) / Math.PI;
+      const nearestCardinal = ((((Math.round(angleDeg / 90) * 90) % 360) + 360) % 360) as
+        | 0
+        | 90
+        | 180
+        | 270;
+      const angularDiff = Math.abs((((angleDeg - nearestCardinal) + 540) % 360) - 180);
+      if (angularDiff <= 15) {
+        bucketChars[nearestCardinal] += charCount;
+      }
+    }
+    if (totalChars < 40) return 0;
+    // Screen-space angle -> clockwise PDF /Rotate delta to make text upright (left-to-right):
+    // 90° (reads downward) -> -90° (270° CW), 180° (upside down) -> 180°, 270° (reads upward) -> +90° CW
+    if (bucketChars[90] / totalChars >= 0.85) return 270;
+    if (bucketChars[180] / totalChars >= 0.85) return 180;
+    if (bucketChars[270] / totalChars >= 0.85) return 90;
+    return 0;
+  };
+
+  const isTabBlueprintForDigitalAutoRotate = (tabId: string): boolean => {
+    const tab = docTabsRef.current.find((t) => t.id === tabId);
+    if (!tab) return true;
+    if (activeDocTabIdRef.current === tabId && viewModeRef.current === 'blueprint') {
+      return true;
+    }
+    if (tab.viewMode === 'blueprint') return true;
+    if (!tab.viewModeUserOverridden && hasBlueprintPageDimensions(tab.pageDimensions)) {
+      return true;
+    }
+    return false;
+  };
+
+  const applyDigitalAutoRotationsForTab = async (
+    tabId: string,
+    deltasByPage: Record<number, 90 | 180 | 270>
+  ): Promise<void> => {
+    const entries = Object.entries(deltasByPage)
+      .map(([pStr, delta]) => ({ pageNumber: Number(pStr), delta }))
+      .filter((e) => Number.isInteger(e.pageNumber) && e.pageNumber >= 1)
+      .sort((a, b) => a.pageNumber - b.pageNumber);
+    if (entries.length === 0) return;
+
+    // Wait for any in-flight background sanitization first so clean baseline is established
+    // before we rotate, keeping the tab dirty to prompt saving the upright result.
+    const pendingSanitize = bgSanitizePromisesRef.current[tabId];
+    if (pendingSanitize) {
+      await pendingSanitize;
+    }
+    if (!docTabsRef.current.some((t) => t.id === tabId)) return;
+    if (isTabBlueprintForDigitalAutoRotate(tabId)) return;
+
+    const rotatedPages = entries.map((e) => e.pageNumber);
+    const rotatedSet = new Set(rotatedPages);
+
+    await runWithDeskewPdfLock(tabId, async () => {
+      const currentTab = docTabsRef.current.find((t) => t.id === tabId);
+      if (!currentTab) return;
+      const isActive = activeDocTabIdRef.current === tabId;
+      const startBytes = isActive ? pdfBytesRef.current ?? currentTab.pdfBytes : currentTab.pdfBytes;
+      if (!startBytes) return;
+
+      const pagesByDelta: Record<number, number[]> = {};
+      for (const { pageNumber, delta } of entries) {
+        (pagesByDelta[delta] ??= []).push(pageNumber);
+      }
+
+      let nextBytes = startBytes;
+      for (const [deltaStr, pages] of Object.entries(pagesByDelta)) {
+        const delta = Number(deltaStr);
+        if (delta !== 0 && pages.length > 0) {
+          nextBytes = await rotatePdfPages(nextBytes, pages, delta);
+        }
+      }
+
+      if (!docTabsRef.current.some((t) => t.id === tabId)) return;
+
+      const reloadedDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, nextBytes);
+      await pageRenderCache.applyStructuralCacheTransform(
+        tabId,
+        { kind: 'rotate', pages: rotatedPages },
+        'forward'
+      );
+      const nextRev = pageRenderCache.getTabRevision(tabId);
+      clearPageDataHubRevision(tabId, nextRev);
+      invalidateDocSnapTargets(tabId);
+      const freshDims = await readFreshPageDimensionsFromDoc(reloadedDoc, rotatedPages);
+
+      const rotateAnnotList = (
+        list: PdfAnnotation[],
+        dimsMap: Record<number, PageDimension>,
+        ms: MeasureSettings
+      ): PdfAnnotation[] => {
+        if (list.length === 0) return list;
+        let updated = list;
+        for (const [deltaStr, pages] of Object.entries(pagesByDelta)) {
+          const delta = Number(deltaStr);
+          if (delta !== 0 && pages.length > 0) {
+            updated = rotateAnnotationsForPages(updated, pages, delta, {
+              recalculateMeasureText: ms.recalculateOnRotate,
+              defaultMeasureSettings: ms,
+              pageDimensions: dimsMap,
+            });
+          }
+        }
+        return updated;
+      };
+
+      const mergeRotatedDims = (
+        prev: Record<number, PageDimension>
+      ): Record<number, PageDimension> => {
+        const nextDims = { ...prev };
+        for (const { pageNumber, delta } of entries) {
+          if (freshDims[pageNumber]) {
+            nextDims[pageNumber] = freshDims[pageNumber];
+            continue;
+          }
+          const existing = nextDims[pageNumber];
+          if (!existing) continue;
+          const swapsAxes = delta === 90 || delta === 270;
+          nextDims[pageNumber] = {
+            ...existing,
+            width: swapsAxes ? existing.height : existing.width,
+            height: swapsAxes ? existing.width : existing.height,
+            rotation: (((existing.rotation + delta) % 360) + 360) % 360,
+          };
+        }
+        return nextDims;
+      };
+
+      const tabHist = (pageTransformHistoryByTabRef.current[tabId] ??= {});
+      for (const { pageNumber, delta } of entries) {
+        const prevHist = tabHist[pageNumber] || { coarseDeg: 0, manualDeg: 0, isDeskewed: false };
+        tabHist[pageNumber] = {
+          ...prevHist,
+          coarseDeg: (((prevHist.coarseDeg + delta) % 360) + 360) % 360,
+        };
+      }
+      setPageTransformRevision((n) => n + 1);
+
+      const liveActive = activeDocTabIdRef.current === tabId;
+      if (liveActive) {
+        const nextAnnots = rotateAnnotList(
+          annotationsRef.current,
+          pageDimensionsRef.current,
+          measureSettings
+        );
+        if (nextAnnots !== annotationsRef.current) {
+          setAnnotations(nextAnnots);
+        }
+        setOcrBlocks((prev) => prev.filter((b) => !rotatedSet.has(b.pageNumber)));
+        setOcrPageMeta((prev) => {
+          const copy = { ...prev };
+          rotatedPages.forEach((p) => delete copy[p]);
+          return copy;
+        });
+        setDetectedLinesByPage((prev) => {
+          const copy = { ...prev };
+          rotatedPages.forEach((p) => delete copy[p]);
+          return copy;
+        });
+        setSearchMatches([]);
+        setPageDimensions(mergeRotatedDims);
+        pdfDocForBytesRef.current = nextBytes;
+        pdfBytesRef.current = nextBytes;
+        setPdfDoc(reloadedDoc);
+        setPdfDocRevision(nextRev);
+        setPdfBytes(nextBytes);
+      }
+
+      const nextTabs = docTabsRef.current.map((t) => {
+        if (t.id !== tabId) return t;
+        const nextDims = mergeRotatedDims(t.pageDimensions || {});
+        const nextAnnots = liveActive
+          ? annotationsRef.current
+          : rotateAnnotList(t.annotations || [], t.pageDimensions || {}, t.measureSettings);
+        const nextOcrMeta = { ...(t.ocrPageMeta || {}) };
+        rotatedPages.forEach((p) => delete nextOcrMeta[p]);
+        const nextLines = { ...(t.detectedLinesByPage || {}) };
+        rotatedPages.forEach((p) => delete nextLines[p]);
+        return {
+          ...t,
+          pdfBytes: nextBytes,
+          annotations: nextAnnots,
+          pageDimensions: nextDims,
+          ocrBlocks: (t.ocrBlocks || []).filter((b) => !rotatedSet.has(b.pageNumber)),
+          ocrPageMeta: nextOcrMeta,
+          detectedLinesByPage: nextLines,
+          updatedAt: Date.now(),
+        };
+      });
+      docTabsRef.current = nextTabs;
+      setDocTabs(nextTabs);
+
+      setDirtyTabIds((prev) => (prev[tabId] ? prev : { ...prev, [tabId]: true }));
+
+      const updatedTab = nextTabs.find((t) => t.id === tabId);
+      void savePersistedTabBinary(
+        tabId,
+        updatedTab?.originalRawPdfBytes || nextBytes,
+        nextBytes
+      );
+
+      if (liveActive) {
+        if (rotatedPages.length === 1) {
+          showToast(`Auto-rotated Page ${rotatedPages[0]} upright`);
+        } else {
+          showToast(`Auto-rotated ${rotatedPages.length} pages upright`);
+        }
+      }
+    });
+  };
+
+  const runDigitalAutoRotateForTab = async (tabId: string) => {
+    const initialTab = docTabsRef.current.find((t) => t.id === tabId);
+    if (!initialTab || initialTab.hasEmbeddedHez || !initialTab.pdfBytes) return;
+    if (isTabBlueprintForDigitalAutoRotate(tabId)) return;
+
+    const yieldToBrowser = () =>
+      new Promise<void>((resolve) => {
+        const ric = (
+          globalThis as {
+            requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void;
+          }
+        ).requestIdleCallback;
+        if (typeof ric === 'function') {
+          ric(() => resolve(), { timeout: 120 });
+        } else {
+          globalThis.setTimeout(resolve, 0);
+        }
+      });
+
+    try {
+      const getTabPdfDoc = async (): Promise<PDFDocumentProxy | null> => {
+        const latest = docTabsRef.current.find((t) => t.id === tabId);
+        if (!latest?.pdfBytes) return null;
+        if (activeDocTabIdRef.current === tabId && pdfDocRef.current) {
+          return pdfDocRef.current;
+        }
+        const cached = pageRenderCache.getCachedTabPdfDoc(tabId, latest.pdfBytes);
+        if (cached) return cached;
+        return pageRenderCache.getOrLoadTabPdfDoc(tabId, latest.pdfBytes);
+      };
+
+      const doc1 = await getTabPdfDoc();
+      if (!doc1 || doc1.numPages <= 0) return;
+      if (!docTabsRef.current.some((t) => t.id === tabId)) return;
+      if (isTabBlueprintForDigitalAutoRotate(tabId)) return;
+
+      // 1. Check Page 1 immediately after it renders
+      try {
+        const page1 = await doc1.getPage(1);
+        const delta1 = await detectDigitalPageRotationDelta(page1);
+        if (delta1 !== 0 && docTabsRef.current.some((t) => t.id === tabId)) {
+          await applyDigitalAutoRotationsForTab(tabId, { 1: delta1 });
+        }
+      } catch (err) {
+        console.warn('Digital auto-rotate Page 1 check skipped:', err);
+      }
+
+      const totalPages = doc1.numPages;
+      if (totalPages <= 1) return;
+
+      // 2. Queue remaining pages (2..N) in the background so startup speed is unaffected
+      await yieldToBrowser();
+      if (!docTabsRef.current.some((t) => t.id === tabId)) return;
+      if (isTabBlueprintForDigitalAutoRotate(tabId)) return;
+
+      const docBg = await getTabPdfDoc();
+      if (!docBg) return;
+
+      const bgDeltas: Record<number, 90 | 180 | 270> = {};
+      for (let pNum = 2; pNum <= docBg.numPages; pNum++) {
+        if (!docTabsRef.current.some((t) => t.id === tabId)) return;
+        if (isTabBlueprintForDigitalAutoRotate(tabId)) return;
+        if (deskewJobsByTabRef.current[tabId]) return;
+        try {
+          const page = await docBg.getPage(pNum);
+          const delta = await detectDigitalPageRotationDelta(page);
+          if (delta !== 0) {
+            bgDeltas[pNum] = delta;
+          }
+        } catch {
+          // Ignore individual page inspection errors
+        }
+        if (pNum % 4 === 0) {
+          await yieldToBrowser();
+        }
+      }
+
+      if (Object.keys(bgDeltas).length > 0 && docTabsRef.current.some((t) => t.id === tabId)) {
+        await applyDigitalAutoRotationsForTab(tabId, bgDeltas);
+      }
+    } catch (err) {
+      console.warn('Digital auto-rotate skipped:', err);
+    }
+  };
+  runDigitalAutoRotateForTabRef.current = (tabId: string) => {
+    void runDigitalAutoRotateForTab(tabId);
   };
 
   // Shared pipeline for opening one or multiple PDF / .hez sources (browser FileList or desktop bridge)
@@ -6891,6 +7300,12 @@ export default function App() {
             restoredHezCount > 0 ? ` (${restoredHezCount} .hez project restored)` : ''
           }${repairNote}`
         );
+      }
+
+      for (const tab of newlyCreatedTabs) {
+        if (!tab.hasEmbeddedHez && Boolean(tab.pdfBytes)) {
+          pendingDigitalAutoRotateTabsRef.current.add(tab.id);
+        }
       }
 
       const candidateTabs = newlyCreatedTabs.filter(
@@ -8901,6 +9316,171 @@ export default function App() {
   // Rotate current page AND transform all overlays/annotations on that page
   const handleRotateCurrent = async (delta: number) => {
     await rotatePagesInternal([currentPage], delta);
+  };
+
+  // Revert any auto-applied rotation (scanned coarse auto-rotate or digital text-angle auto-rotate)
+  const handleRevertAutoRotate = async () => {
+    const targetTabId = activeDocTabIdRef.current;
+    const preBytes = pdfBytesRef.current;
+    if (!targetTabId || !preBytes) return;
+    const tabHist = pageTransformHistoryByTabRef.current[targetTabId] || {};
+    const revertEntries = Object.entries(tabHist)
+      .map(([pStr, entry]) => {
+        const normCoarse = (((entry.coarseDeg || 0) % 360) + 360) % 360;
+        return {
+          pageNumber: Number(pStr),
+          revDelta: normCoarse === 0 ? 0 : (360 - normCoarse) % 360,
+        };
+      })
+      .filter((e) => Number.isInteger(e.pageNumber) && e.pageNumber >= 1 && e.revDelta !== 0)
+      .sort((a, b) => a.pageNumber - b.pageNumber);
+    if (revertEntries.length === 0) return;
+
+    const targetPages = revertEntries.map((e) => e.pageNumber);
+    const targetSet = new Set(targetPages);
+    cancelOcrJobForTab(targetTabId);
+    getOcrGeometryEngine().clearDocCache(targetTabId);
+    setIsBusy(true);
+    let pushedUndo: StructuralUndoPayload | null = null;
+    try {
+      const freshBytes = await awaitTabSanitizationIfPending(
+        targetTabId,
+        'reverting auto-rotation'
+      );
+      if (!freshBytes) return;
+      pushedUndo = await pushStructuralUndoPoint({
+        tabId: targetTabId,
+        label: 'Revert Auto-Rotate',
+        preBytes: freshBytes,
+        cacheOp: { kind: 'rotate', pages: [...targetPages] },
+        preAnnotations: annotationsRef.current,
+        prePageQueues: pageQueuesRef.current,
+        preActiveQueueId: activePageQueueIdRef.current,
+        focusPage: targetPages[0] ?? currentPageRef.current,
+        prePageDimensions: pageDimensionsRef.current,
+        preImportedPageGroups: importedPageGroupsRef.current,
+        preOcrBlocks: ocrBlocksRef.current,
+        preOcrPageMeta: ocrPageMetaRef.current,
+        preDetectedLinesByPage: detectedLinesByPageRef.current,
+      });
+
+      const pagesByRevDelta: Record<number, number[]> = {};
+      for (const { pageNumber, revDelta } of revertEntries) {
+        (pagesByRevDelta[revDelta] ??= []).push(pageNumber);
+      }
+
+      let nextBytes = freshBytes;
+      await runWithDeskewPdfLock(targetTabId, async () => {
+        for (const [deltaStr, pages] of Object.entries(pagesByRevDelta)) {
+          const delta = Number(deltaStr);
+          if (delta !== 0 && pages.length > 0) {
+            nextBytes = await rotatePdfPages(nextBytes, pages, delta);
+          }
+        }
+        const liveHist = (pageTransformHistoryByTabRef.current[targetTabId] ??= {});
+        for (const p of targetPages) {
+          const prevHist = liveHist[p] || { coarseDeg: 0, manualDeg: 0, isDeskewed: false };
+          liveHist[p] = { ...prevHist, coarseDeg: 0 };
+        }
+      });
+
+      let nextAnnots = annotationsRef.current;
+      for (const [deltaStr, pages] of Object.entries(pagesByRevDelta)) {
+        const delta = Number(deltaStr);
+        if (delta !== 0 && pages.length > 0) {
+          nextAnnots = rotateAnnotationsForPages(nextAnnots, pages, delta, {
+            recalculateMeasureText: measureSettings.recalculateOnRotate,
+            defaultMeasureSettings: measureSettings,
+            pageDimensions: pageDimensionsRef.current,
+          });
+        }
+      }
+      setAnnotations(nextAnnots);
+      setOcrBlocks((prev) => prev.filter((b) => !targetSet.has(b.pageNumber)));
+      setOcrPageMeta((prev) => {
+        const copy = { ...prev };
+        targetPages.forEach((p) => delete copy[p]);
+        return copy;
+      });
+      setDetectedLinesByPage((prev) => {
+        const copy = { ...prev };
+        targetPages.forEach((p) => delete copy[p]);
+        return copy;
+      });
+      setSearchMatches([]);
+
+      const reloadedDoc = await pageRenderCache.getOrLoadTabPdfDoc(targetTabId, nextBytes);
+      await pageRenderCache.applyStructuralCacheTransform(
+        targetTabId,
+        { kind: 'rotate', pages: targetPages },
+        'forward'
+      );
+      const nextRev = pageRenderCache.getTabRevision(targetTabId);
+      clearPageDataHubRevision(targetTabId, nextRev);
+      invalidateDocSnapTargets(targetTabId);
+      const freshDims = await readFreshPageDimensionsFromDoc(reloadedDoc, targetPages);
+
+      setPageDimensions((prev) => {
+        const nextDims = { ...prev };
+        for (const { pageNumber, revDelta } of revertEntries) {
+          if (freshDims[pageNumber]) {
+            nextDims[pageNumber] = freshDims[pageNumber];
+            continue;
+          }
+          const existing = nextDims[pageNumber];
+          if (!existing) continue;
+          const swapsAxes = revDelta === 90 || revDelta === 270;
+          nextDims[pageNumber] = {
+            ...existing,
+            width: swapsAxes ? existing.height : existing.width,
+            height: swapsAxes ? existing.width : existing.height,
+            rotation: (((existing.rotation + revDelta) % 360) + 360) % 360,
+          };
+        }
+        return nextDims;
+      });
+
+      pdfDocForBytesRef.current = nextBytes;
+      pdfBytesRef.current = nextBytes;
+      setPdfDoc(reloadedDoc);
+      setPdfDocRevision(nextRev);
+      setPdfBytes(nextBytes);
+
+      setDeskewDiagnosticsByTab((prev) => {
+        const existingTab = prev[targetTabId];
+        if (!existingTab) return prev;
+        const nextTab = { ...existingTab };
+        for (const p of targetPages) {
+          const d = nextTab[p];
+          if (!d) continue;
+          nextTab[p] = {
+            ...d,
+            coarseRotationAppliedDeg: 0,
+            timestamp: Date.now(),
+          };
+        }
+        return { ...prev, [targetTabId]: nextTab };
+      });
+      setStraightenInspectionByTab((prev) => ({ ...prev, [targetTabId]: null }));
+      setPageTransformRevision((n) => n + 1);
+      void savePersistedTabBinary(
+        targetTabId,
+        originalRawPdfBytesRef.current || nextBytes,
+        nextBytes
+      );
+
+      if (targetPages.length === 1) {
+        showToast(`Reverted auto-rotation on Page ${targetPages[0]}`);
+      } else {
+        showToast(`Reverted auto-rotation on ${targetPages.length} pages`);
+      }
+    } catch (err) {
+      rollbackStructuralUndoPoint(targetTabId, pushedUndo?.blobKey ?? null);
+      console.error('Revert auto-rotate failed:', err);
+      showToast('Could not revert auto-rotation.');
+    } finally {
+      setIsBusy(false);
+    }
   };
 
   const runWithDeskewPdfLock = useCallback(
@@ -11500,15 +12080,23 @@ export default function App() {
         }
         return shifted;
       });
-      setImportedPageGroups((prev) =>
-        shiftPageGroupsOnInsert(
-          prev,
+      const isStartOrEndMerge = shiftFrom === 1 || shiftFrom === prevTotal + 1;
+      setImportedPageGroups((prev) => {
+        let basePrev = prev;
+        if (activeDocTabId && pagesAutoSplitByTabRef.current[activeDocTabId]) {
+          if (isStartOrEndMerge) {
+            basePrev = collapseAutoSplitGroups(prev, fileName || 'Document.pdf');
+          }
+          pagesAutoSplitByTabRef.current[activeDocTabId] = false;
+        }
+        return shiftPageGroupsOnInsert(
+          basePrev,
           shiftFrom,
           [{ fileName: file.name, pageCount: insertedCount, insertedAt: Date.now() }],
           fileName || 'Document.pdf',
           prevTotal
-        )
-      );
+        );
+      });
       setPageQueues((prev) => shiftPageQueuesOnInsert(prev, shiftFrom, insertedCount));
       shiftAuxiliaryMetadataOnInsert(activeDocTabId, shiftFrom, insertedCount);
 
@@ -11747,15 +12335,23 @@ export default function App() {
         })),
         ...accumulatedDims,
       }));
-      setImportedPageGroups((prev) =>
-        shiftPageGroupsOnInsert(
-          prev,
+      const isStartOrEndInsert = insertAtPage === 1 || insertAtPage === prevTotal + 1;
+      setImportedPageGroups((prev) => {
+        let basePrev = prev;
+        if (activeDocTabId && pagesAutoSplitByTabRef.current[activeDocTabId]) {
+          if (isStartOrEndInsert) {
+            basePrev = collapseAutoSplitGroups(prev, fileName || 'Document.pdf');
+          }
+          pagesAutoSplitByTabRef.current[activeDocTabId] = false;
+        }
+        return shiftPageGroupsOnInsert(
+          basePrev,
           insertAtPage,
           newGroupBatches,
           fileName || 'Document.pdf',
           prevTotal
-        )
-      );
+        );
+      });
       setPageQueues((prev) => shiftPageQueuesOnInsert(prev, insertAtPage, totalInserted));
       shiftAuxiliaryMetadataOnInsert(activeDocTabId, insertAtPage, totalInserted);
 
@@ -12480,32 +13076,13 @@ export default function App() {
     await handleDeletePages(group.pageNumbers.join(','));
   };
 
-  const handleReorderPageGroups = async (fromIdx: number, toIdx: number) => {
+  const applyReorderedGroupsPipeline = async (
+    currentGroups: ImportedPageGroup[],
+    reorderedGroups: ImportedPageGroup[],
+    toastMessage: (nextGroups: ImportedPageGroup[]) => string
+  ) => {
     if (!pdfBytes) return;
-    if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
-      showToast('Wait for active scan deskew to finish before reordering pages.');
-      return;
-    }
     const prevTotal = Math.max(1, numPages);
-    const currentGroups = normalizeImportedPageGroups(
-      importedPageGroups,
-      prevTotal,
-      fileName || 'Document.pdf'
-    );
-    if (
-      fromIdx < 0 ||
-      fromIdx >= currentGroups.length ||
-      toIdx < 0 ||
-      toIdx >= currentGroups.length ||
-      fromIdx === toIdx
-    ) {
-      return;
-    }
-
-    const reorderedGroups = [...currentGroups];
-    const [movedGroup] = reorderedGroups.splice(fromIdx, 1);
-    reorderedGroups.splice(toIdx, 0, movedGroup);
-
     const newOrderOldPages: number[] = [];
     const seenPages = new Set<number>();
     for (const grp of reorderedGroups) {
@@ -12525,7 +13102,12 @@ export default function App() {
     }
 
     const isIdentity = newOrderOldPages.every((oldP, idx) => oldP === idx + 1);
-    if (isIdentity) return;
+    if (isIdentity) {
+      const sanitized = sanitizeContiguousStacks(reorderedGroups);
+      setImportedPageGroups(sanitized);
+      showToast(toastMessage(sanitized));
+      return;
+    }
 
     cancelOcrJobForTab(activeDocTabId);
     if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
@@ -12588,7 +13170,7 @@ export default function App() {
       );
 
       const nextGroups = remapPageGroupsOnReorder(
-        currentGroups,
+        reorderedGroups,
         newOrderOldPages,
         fileName || 'Document.pdf',
         prevTotal
@@ -12616,13 +13198,7 @@ export default function App() {
         void savePersistedTabBinary(activeDocTabId, nextOriginal, nextBytes);
       }
 
-      const updatedMoved = nextGroups.find((g) => g.id === movedGroup.id);
-      const movedStart = updatedMoved?.startPage ?? 1;
-      showToast(
-        `Moved "${movedGroup.fileName}" (${movedGroup.pageCount} page${
-          movedGroup.pageCount === 1 ? '' : 's'
-        }) to Page ${movedStart}.`
-      );
+      showToast(toastMessage(nextGroups));
     } catch (err) {
       rollbackStructuralUndoPoint(activeDocTabId, pushedUndo?.blobKey ?? null);
       console.error('Reorder page groups failed:', err);
@@ -12631,6 +13207,202 @@ export default function App() {
       setIsBusy(false);
     }
   };
+
+  const handleReorderGroupBlock = async (
+    fromStartIdx: number,
+    count: number,
+    insertBeforeGroupIdx: number
+  ) => {
+    if (!pdfBytes) return;
+    if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
+      showToast('Wait for active scan deskew to finish before reordering pages.');
+      return;
+    }
+    const prevTotal = Math.max(1, numPages);
+    const currentGroups = normalizeImportedPageGroups(
+      importedPageGroups,
+      prevTotal,
+      fileName || 'Document.pdf'
+    );
+    const safeCount = Math.max(1, Math.floor(count));
+    if (
+      fromStartIdx < 0 ||
+      fromStartIdx + safeCount > currentGroups.length ||
+      insertBeforeGroupIdx < 0 ||
+      insertBeforeGroupIdx > currentGroups.length
+    ) {
+      return;
+    }
+    if (
+      insertBeforeGroupIdx >= fromStartIdx &&
+      insertBeforeGroupIdx <= fromStartIdx + safeCount
+    ) {
+      return;
+    }
+
+    if (activeDocTabId) {
+      pagesAutoSplitByTabRef.current[activeDocTabId] = false;
+    }
+
+    const reorderedGroups = [...currentGroups];
+    const movedBlock = reorderedGroups.splice(fromStartIdx, safeCount);
+    const adjustedInsertIdx =
+      insertBeforeGroupIdx > fromStartIdx
+        ? insertBeforeGroupIdx - safeCount
+        : insertBeforeGroupIdx;
+    reorderedGroups.splice(adjustedInsertIdx, 0, ...movedBlock);
+
+    const movedLead = movedBlock[0];
+    const movedTotalPages = movedBlock.reduce((sum, g) => sum + g.pageCount, 0);
+    await applyReorderedGroupsPipeline(currentGroups, reorderedGroups, (nextGroups) => {
+      const updatedLead = nextGroups.find((g) => g.id === movedLead.id);
+      const movedStart = updatedLead?.startPage ?? 1;
+      if (movedBlock.length > 1) {
+        return `Moved stack (${movedBlock.length} items · ${movedTotalPages} page${
+          movedTotalPages === 1 ? '' : 's'
+        }) to Page ${movedStart}.`;
+      }
+      return `Moved "${movedLead.fileName}" (${movedLead.pageCount} page${
+        movedLead.pageCount === 1 ? '' : 's'
+      }) to Page ${movedStart}.`;
+    });
+  };
+
+  const handleReorderPageGroups = async (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx) return;
+    const insertBeforeIdx = toIdx > fromIdx ? toIdx + 1 : toIdx;
+    await handleReorderGroupBlock(fromIdx, 1, insertBeforeIdx);
+  };
+
+  const handleAutoSplitSingleGroup = useCallback(() => {
+    const current = importedPageGroupsRef.current;
+    if (current.length !== 1 || current[0].pageCount <= 1) return;
+    const split = splitPageGroupToSinglePages(current[0]);
+    if (activeDocTabIdRef.current) {
+      pagesAutoSplitByTabRef.current[activeDocTabIdRef.current] = true;
+    }
+    setImportedPageGroups(split);
+  }, []);
+
+  const handleSplitPageGroup = useCallback((groupId: string) => {
+    if (activeDocTabIdRef.current) {
+      pagesAutoSplitByTabRef.current[activeDocTabIdRef.current] = false;
+    }
+    setImportedPageGroups((prev) =>
+      sanitizeContiguousStacks(
+        prev.flatMap((g) => (g.id === groupId && g.pageCount > 1 ? splitPageGroupToSinglePages(g) : [g]))
+      )
+    );
+  }, []);
+
+  const handleSplitAllPageGroups = useCallback(() => {
+    if (activeDocTabIdRef.current) {
+      pagesAutoSplitByTabRef.current[activeDocTabIdRef.current] = false;
+    }
+    setImportedPageGroups((prev) =>
+      sanitizeContiguousStacks(
+        prev.flatMap((g) => (g.pageCount > 1 ? splitPageGroupToSinglePages(g) : [g]))
+      )
+    );
+  }, []);
+
+  const handleLinkPageGroups = async (groupIds: string[]) => {
+    if (!pdfBytes || groupIds.length < 2) return;
+    if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
+      showToast('Wait for active scan deskew to finish before stacking pages.');
+      return;
+    }
+    const prevTotal = Math.max(1, numPages);
+    const currentGroups = normalizeImportedPageGroups(
+      importedPageGroupsRef.current,
+      prevTotal,
+      fileName || 'Document.pdf'
+    );
+    const idSet = new Set(groupIds);
+    const selectedIndices: number[] = [];
+    currentGroups.forEach((g, idx) => {
+      if (idSet.has(g.id)) selectedIndices.push(idx);
+    });
+    if (selectedIndices.length < 2) return;
+
+    if (activeDocTabId) {
+      pagesAutoSplitByTabRef.current[activeDocTabId] = false;
+    }
+
+    const existingStackId = selectedIndices
+      .map((idx) => currentGroups[idx].stackId)
+      .find((sid): sid is string => Boolean(sid));
+    const stackId =
+      existingStackId || `stack-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    const minIdx = selectedIndices[0];
+    const maxIdx = selectedIndices[selectedIndices.length - 1];
+    const isContiguous = maxIdx - minIdx + 1 === selectedIndices.length;
+
+    if (isContiguous) {
+      const updated = sanitizeContiguousStacks(
+        currentGroups.map((g) => (idSet.has(g.id) ? { ...g, stackId } : g))
+      );
+      setImportedPageGroups(updated);
+      const totalPages = selectedIndices.reduce((sum, idx) => sum + currentGroups[idx].pageCount, 0);
+      showToast(`Linked ${selectedIndices.length} items (${totalPages}p) into a stack.`);
+      return;
+    }
+
+    // Non-contiguous multi-select: bring selected items together at the earliest selected slot
+    const stackedBlock = selectedIndices.map((idx) => ({
+      ...currentGroups[idx],
+      stackId,
+    }));
+    const remaining: ImportedPageGroup[] = [];
+    let insertAt = 0;
+    currentGroups.forEach((g, idx) => {
+      if (idSet.has(g.id)) return;
+      if (idx < minIdx) insertAt += 1;
+      remaining.push(g);
+    });
+    const reorderedGroups = [
+      ...remaining.slice(0, insertAt),
+      ...stackedBlock,
+      ...remaining.slice(insertAt),
+    ];
+    const totalPages = stackedBlock.reduce((sum, g) => sum + g.pageCount, 0);
+    await applyReorderedGroupsPipeline(currentGroups, reorderedGroups, () =>
+      `Linked ${stackedBlock.length} items (${totalPages}p) into a stack.`
+    );
+  };
+
+  const handleUnstackStack = useCallback((stackId: string) => {
+    if (activeDocTabIdRef.current) {
+      pagesAutoSplitByTabRef.current[activeDocTabIdRef.current] = false;
+    }
+    setImportedPageGroups((prev) =>
+      sanitizeContiguousStacks(
+        prev.map((g) => {
+          if (g.stackId !== stackId) return g;
+          const next = { ...g };
+          delete next.stackId;
+          return next;
+        })
+      )
+    );
+  }, []);
+
+  const handleUnlinkGroupFromStack = useCallback((groupId: string) => {
+    if (activeDocTabIdRef.current) {
+      pagesAutoSplitByTabRef.current[activeDocTabIdRef.current] = false;
+    }
+    setImportedPageGroups((prev) =>
+      sanitizeContiguousStacks(
+        prev.map((g) => {
+          if (g.id !== groupId) return g;
+          const next = { ...g };
+          delete next.stackId;
+          return next;
+        })
+      )
+    );
+  }, []);
 
   // Flatten all annotations into PDF binary
   const handleFlattenDocument = async () => {
@@ -14038,7 +14810,7 @@ export default function App() {
         wroteSysClipboard: false,
         windowBlurredSinceCopy: false,
       };
-      setClipboard({
+      pushClipboardItem({
         kind: 'image',
         imageDataUrl: dataUrl,
         pdfWidth,
@@ -14049,13 +14821,13 @@ export default function App() {
       setClipboardModalOpen(true);
       showToast('Snapshot captured at 1:1 scale.');
     },
-    [showToast]
+    [pushClipboardItem, showToast]
   );
 
   const handleCanvasTextCopied = useCallback(
     (txt: string) => {
       internalClipTrackRef.current = null;
-      setClipboard({
+      pushClipboardItem({
         kind: 'text',
         text: txt,
         label: 'Selected Text',
@@ -14063,7 +14835,7 @@ export default function App() {
       });
       showToast('Copied selected text to clipboard.');
     },
-    [showToast]
+    [pushClipboardItem, showToast]
   );
 
   const handleCanvasRenderError = useCallback(
@@ -15005,7 +15777,7 @@ export default function App() {
     recordHistory();
     setAnnotations((prev) => [...prev, ...clones]);
     setSelectedAnnotationIds(clones.map((c) => c.id));
-    setClipboard({
+    pushClipboardItem({
       kind: 'annotation',
       annotation: clones[0],
       annotations: clones,
@@ -15091,7 +15863,7 @@ export default function App() {
       const normalizedText = extractNormalizedTextLayerSelection(sel);
       const winSel = normalizedText ?? sel?.toString() ?? '';
       if (!isCut && winSel.trim().length > 0 && selectedAnnotations.length === 0) {
-        setClipboard({
+        pushClipboardItem({
           kind: 'text',
           text: winSel,
           label: 'Selected Text',
@@ -15163,7 +15935,7 @@ export default function App() {
         );
       }
 
-      setClipboard({
+      pushClipboardItem({
         kind: 'annotation',
         annotation: clones[0],
         annotations: clones,
@@ -15193,39 +15965,41 @@ export default function App() {
       selectedAnnotationIds,
       lockedTool,
       handleDeleteAnnotations,
+      pushClipboardItem,
       showToast,
     ]
   );
 
   const executeInternalClipboardPaste = useCallback(
-    (forceCursor: boolean): boolean => {
-      if (!clipboard) return false;
+    (forceCursor: boolean, overridePayload?: ClipboardPayload | null): boolean => {
+      const activeClip = overridePayload !== undefined ? overridePayload : clipboard;
+      if (!activeClip) return false;
 
-      if (clipboard.kind === 'text' && clipboard.text) {
-        armExternalPlainTextTypewriter(clipboard.text);
+      if (activeClip.kind === 'text' && activeClip.text) {
+        armExternalPlainTextTypewriter(activeClip.text);
         return true;
       }
 
-      if (clipboard.kind === 'image' && clipboard.imageDataUrl) {
+      if (activeClip.kind === 'image' && activeClip.imageDataUrl) {
         const dim = pageDimensions[currentPage] || { width: 612, height: 792 };
         setPendingTypewriterText(null);
         setSelectedAnnotationIds([]);
         setPendingCursorPaste({
           kind: 'external-image',
-          imageDataUrl: clipboard.imageDataUrl,
-          widthPt: clipboard.pdfWidth || Math.round(dim.width * 0.25),
-          heightPt: clipboard.pdfHeight || Math.round(dim.height * 0.16),
+          imageDataUrl: activeClip.imageDataUrl,
+          widthPt: activeClip.pdfWidth || Math.round(dim.width * 0.25),
+          heightPt: activeClip.pdfHeight || Math.round(dim.height * 0.16),
         });
         showToast('Snapshot ready — click anywhere on a page to place.');
         return true;
       }
 
-      if (clipboard.kind === 'annotation') {
+      if (activeClip.kind === 'annotation') {
         const itemsToPaste =
-          clipboard.annotations && clipboard.annotations.length > 0
-            ? clipboard.annotations
-            : clipboard.annotation
-            ? [clipboard.annotation]
+          activeClip.annotations && activeClip.annotations.length > 0
+            ? activeClip.annotations
+            : activeClip.annotation
+            ? [activeClip.annotation]
             : [];
         if (itemsToPaste.length === 0) return false;
 
@@ -15423,6 +16197,61 @@ export default function App() {
   const handlePasteClipboard = () => {
     setClipboardModalOpen(false);
     executeInternalClipboardPaste(false);
+  };
+
+  const handleSelectClipboardHistoryItem = (item: ClipboardPayload) => {
+    setClipboard(item);
+    if (item.kind === 'image') {
+      internalClipTrackRef.current = {
+        kind: 'snapshot',
+        sysText: '\u200B',
+        wroteSysClipboard: false,
+        windowBlurredSinceCopy: false,
+      };
+    } else if (item.kind === 'annotation') {
+      const items = item.annotations?.length ? item.annotations : item.annotation ? [item.annotation] : [];
+      const sysText =
+        items
+          .map((a) => (a.text || '').trim())
+          .filter(Boolean)
+          .join('\n') || '\u200B';
+      internalClipTrackRef.current = {
+        kind: 'annotation',
+        sysText,
+        wroteSysClipboard: false,
+        windowBlurredSinceCopy: false,
+      };
+    } else {
+      internalClipTrackRef.current = null;
+    }
+  };
+
+  const handlePasteClipboardHistoryItem = (item: ClipboardPayload) => {
+    handleSelectClipboardHistoryItem(item);
+    setClipboardModalOpen(false);
+    executeInternalClipboardPaste(false, item);
+  };
+
+  const handleRemoveClipboardHistoryItem = (itemToRemove: ClipboardPayload) => {
+    setClipboardHistory((prev) => {
+      const next = prev.filter((item) =>
+        itemToRemove.id ? item.id !== itemToRemove.id : item.timestamp !== itemToRemove.timestamp
+      );
+      if (
+        clipboard &&
+        (itemToRemove.id
+          ? clipboard.id === itemToRemove.id
+          : clipboard.timestamp === itemToRemove.timestamp)
+      ) {
+        setClipboard(next[0] ?? null);
+      }
+      return next;
+    });
+  };
+
+  const handleClearClipboardHistory = () => {
+    setClipboardHistory([]);
+    setClipboard(null);
   };
 
   // Close right-click context menu on outside click or scroll
@@ -15666,7 +16495,7 @@ export default function App() {
     }
 
     internalClipTrackRef.current = null;
-    setClipboard({
+    pushClipboardItem({
       kind: 'text',
       text: combined,
       label: `Document Text (${numPages} pages)`,
@@ -15685,6 +16514,7 @@ export default function App() {
     ocrBlocks,
     pageDimensions,
     pdfDocRevision,
+    pushClipboardItem,
     showToast,
     textSelectIncludeTextAnnots,
   ]);
@@ -17153,7 +17983,7 @@ export default function App() {
         }
       }
       internalClipTrackRef.current = null;
-      setClipboard({
+      pushClipboardItem({
         kind: 'text',
         text: normalized,
         label: 'Selected Text',
@@ -17163,7 +17993,7 @@ export default function App() {
     };
     document.addEventListener('copy', onDocumentCopy);
     return () => document.removeEventListener('copy', onDocumentCopy);
-  }, [activeDocTabId, pdfDocRevision, showToast, textSelectCopyFormat]);
+  }, [activeDocTabId, pdfDocRevision, pushClipboardItem, showToast, textSelectCopyFormat]);
 
   const clearAllDragHoverState = useCallback(() => {
     lastDragClientYRef.current = null;
@@ -18422,6 +19252,16 @@ export default function App() {
           if (!pdfBytes) return;
           setRotateModalOpen(true);
         }}
+        canRevertAutoRotate={Boolean(
+          pageTransformRevision >= 0 &&
+            activeDocTabId &&
+            Object.values(pageTransformHistoryByTabRef.current[activeDocTabId] || {}).some(
+              (entry) => (((entry.coarseDeg || 0) % 360) + 360) % 360 !== 0
+            )
+        )}
+        onRevertAutoRotate={() => {
+          void handleRevertAutoRotate();
+        }}
         onOpenInsertModal={() => {
           if (!pdfBytes) return;
           setPageModalMode('insert');
@@ -19577,12 +20417,19 @@ export default function App() {
       {clipboardModalOpen && (
         <ClipboardModal
           clipboard={clipboard}
+          history={clipboardHistory}
           onClose={() => setClipboardModalOpen(false)}
           onPasteToPage={handlePasteClipboard}
           onClear={() => {
             setClipboard(null);
-            setClipboardModalOpen(false);
+            if (clipboardHistory.length === 0) {
+              setClipboardModalOpen(false);
+            }
           }}
+          onSelectHistoryItem={handleSelectClipboardHistoryItem}
+          onPasteHistoryItem={handlePasteClipboardHistoryItem}
+          onRemoveHistoryItem={handleRemoveClipboardHistoryItem}
+          onClearHistory={handleClearClipboardHistory}
         />
       )}
 
@@ -19930,6 +20777,15 @@ export default function App() {
             jumpToPage(pageNum, { historyLabel });
           }}
           onReorderGroups={(fromIdx, toIdx) => void handleReorderPageGroups(fromIdx, toIdx)}
+          onReorderGroupBlock={(fromStartIdx, count, insertBeforeGroupIdx) =>
+            void handleReorderGroupBlock(fromStartIdx, count, insertBeforeGroupIdx)
+          }
+          onAutoSplitSingleGroup={handleAutoSplitSingleGroup}
+          onSplitGroup={handleSplitPageGroup}
+          onSplitAllGroups={handleSplitAllPageGroups}
+          onLinkGroupIds={(groupIds) => void handleLinkPageGroups(groupIds)}
+          onUnstackStack={handleUnstackStack}
+          onUnlinkGroupFromStack={handleUnlinkGroupFromStack}
           isBlueprintMode={viewMode === 'blueprint'}
           numPages={numPages}
           virtualWindow={virtualWindow}

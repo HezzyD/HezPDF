@@ -26,6 +26,8 @@ import {
   Square,
   ArrowUpRight,
   Minus,
+  ZoomIn,
+  ZoomOut,
   Circle,
   Cloud,
   MessageSquare,
@@ -38,8 +40,6 @@ import {
   Palette,
   ChevronLeft,
   ChevronRight,
-  ZoomIn,
-  ZoomOut,
   Move,
   ArrowUpToLine,
   ArrowUp,
@@ -166,6 +166,8 @@ interface RibbonToolbarProps {
   onSetZoomScale: (scale: number) => void;
   onRotateCurrent: (delta: number) => void;
   onOpenRotateModal: () => void;
+  canRevertAutoRotate?: boolean;
+  onRevertAutoRotate?: () => void;
   onOpenInsertModal: () => void;
   onOpenDeleteModal: () => void;
   onOpenExtractModal: () => void;
@@ -328,6 +330,8 @@ interface SmallButtonProps {
   active?: boolean;
   locked?: boolean;
   dangerGlow?: boolean;
+  indicatorDot?: boolean;
+  indicatorDotTitle?: string;
   disabled?: boolean;
   title?: string;
   onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
@@ -340,6 +344,8 @@ const SmallRibbonButton: React.FC<SmallButtonProps> = ({
   active,
   locked,
   dangerGlow,
+  indicatorDot,
+  indicatorDotTitle,
   disabled,
   title,
   onClick,
@@ -363,7 +369,15 @@ const SmallRibbonButton: React.FC<SmallButtonProps> = ({
         : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
     }`}
   >
-    <span className="flex items-center justify-center w-3.5 h-3.5 shrink-0">{icon}</span>
+    <span className="relative flex items-center justify-center w-3.5 h-3.5 shrink-0">
+      {icon}
+      {indicatorDot && (
+        <span
+          title={indicatorDotTitle}
+          className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-blue-600 ring-1 ring-white"
+        />
+      )}
+    </span>
     <span>{label}</span>
     {locked && (
       <Lock
@@ -558,7 +572,7 @@ const CapAlignIcon: React.FC<{ align: LineCapAlign }> = ({ align }) => {
 
 /** Overlapping-pages + left-arrow icon for Previous View */
 const PreviousViewIcon: React.FC = () => (
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" className="shrink-0">
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" className="w-4 h-4 shrink-0">
     <rect
       x="2"
       y="2"
@@ -596,7 +610,7 @@ const PreviousViewIcon: React.FC = () => (
 
 /** Overlapping-pages + right-arrow icon for Next View */
 const NextViewIcon: React.FC = () => (
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" className="shrink-0">
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" className="w-4 h-4 shrink-0">
     <rect
       x="2.5"
       y="2"
@@ -869,6 +883,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onSetZoomScale,
   onRotateCurrent,
   onOpenRotateModal,
+  canRevertAutoRotate = false,
+  onRevertAutoRotate,
   onOpenInsertModal,
   onOpenDeleteModal,
   onOpenExtractModal,
@@ -1025,7 +1041,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   );
 
   const [pageDraft, setPageDraft] = useState(String(currentPage));
+  const [customZoomDraft, setCustomZoomDraft] = useState<string>('');
 
+  const pageCounterRef = useRef<HTMLDivElement | null>(null);
   const nudgeWrapRef = useRef<HTMLDivElement | null>(null);
   const nudgeMenuRef = useRef<HTMLDivElement | null>(null);
   const prevViewWrapRef = useRef<HTMLDivElement | null>(null);
@@ -2492,7 +2510,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       className="relative bg-white border-b border-slate-200 select-none shrink-0"
     >
       {/* Ribbon Category Tabs — Home, Tool Format, and Arrange / Align are ALWAYS visible */}
-      <div className="flex items-center justify-between px-3 h-8 bg-slate-50 border-b border-slate-200/80">
+      <div className="flex items-center justify-between px-1.5 h-8 bg-slate-50 border-b border-slate-200/80">
         <div className="flex items-center gap-1">
           <button
             type="button"
@@ -2529,7 +2547,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2.5 text-[11px] text-slate-600 whitespace-nowrap shrink-0">
+        <div className="flex items-center gap-0.5 text-[11px] text-slate-600 whitespace-nowrap shrink-0">
           {/* Previous View / Next View Split Buttons */}
           <div className="flex items-center bg-white border border-slate-200 rounded h-6 overflow-hidden">
             <div ref={prevViewWrapRef} className="flex items-center h-full">
@@ -2543,7 +2561,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   setNextViewMenuOpen(false);
                   onPreviousView?.();
                 }}
-                className="flex items-center justify-center px-1.5 h-full text-slate-700 hover:bg-slate-100 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
+                className="flex items-center justify-center w-6 h-6 p-0 text-slate-700 hover:bg-slate-100 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
               >
                 <PreviousViewIcon />
               </button>
@@ -2562,7 +2580,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   setNextViewMenuOpen(false);
                   setPrevViewMenuOpen((v) => !v);
                 }}
-                className={`flex items-center justify-center px-0.5 h-full border-l border-slate-100 transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent ${
+                className={`flex items-center justify-center w-3.5 h-6 p-0 border-l border-slate-100 transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent ${
                   prevViewMenuOpen
                     ? 'bg-blue-50 text-blue-700'
                     : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
@@ -2641,7 +2659,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   setNextViewMenuOpen(false);
                   onNextView?.();
                 }}
-                className="flex items-center justify-center px-1.5 h-full text-slate-700 hover:bg-slate-100 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
+                className="flex items-center justify-center w-6 h-6 p-0 text-slate-700 hover:bg-slate-100 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
               >
                 <NextViewIcon />
               </button>
@@ -2660,7 +2678,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   setPrevViewMenuOpen(false);
                   setNextViewMenuOpen((v) => !v);
                 }}
-                className={`flex items-center justify-center px-0.5 h-full border-l border-slate-100 transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent ${
+                className={`flex items-center justify-center w-3.5 h-6 p-0 border-l border-slate-100 transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent ${
                   nextViewMenuOpen
                     ? 'bg-blue-50 text-blue-700'
                     : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
@@ -2730,18 +2748,21 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             </div>
           </div>
 
-          {/* Page Selector */}
-          <div className="flex items-center gap-0.5 font-mono tabular-nums bg-white border border-slate-200 rounded px-1 h-6">
+          {/* Page Selector with Pages Panel popdown caret */}
+          <div
+            ref={pageCounterRef}
+            className="flex items-center gap-0 font-mono tabular-nums bg-white border border-slate-200 rounded px-0.5 h-6"
+          >
             <button
               type="button"
               disabled={currentPage <= 1}
               onClick={() => onJumpToPage(currentPage - 1)}
-              className="p-0.5 rounded hover:bg-slate-100 disabled:opacity-30 text-slate-700"
+              className="flex items-center justify-center w-4 h-6 p-0 rounded hover:bg-slate-100 disabled:opacity-30 text-slate-700"
               title="Previous Page"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
             </button>
-            <span className="text-[11px] text-slate-500 pl-1">Page</span>
+            <span className="text-[11px] text-slate-500 px-0.5">Page</span>
             <input
               type="text"
               inputMode="numeric"
@@ -2769,27 +2790,77 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               }}
               className="w-7 text-center text-[11px] font-semibold text-slate-800 bg-transparent focus:outline-none focus:bg-blue-50 rounded"
             />
-            <span className="text-[11px] text-slate-400 pr-1">/ {numPages || 1}</span>
+            <span className="text-[11px] text-slate-400 pr-0.5">/ {numPages || 1}</span>
+            <button
+              type="button"
+              data-pages-panel-trigger="true"
+              disabled={numPages === 0}
+              aria-expanded={pagesPanelOpen}
+              title="Toggle floating Pages panel"
+              aria-label="Toggle floating Pages panel"
+              onClick={(e) => {
+                const rect = (pageCounterRef.current || e.currentTarget).getBoundingClientRect();
+                const panelWidth = 312;
+                const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
+                const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
+                onTogglePagesPanel?.({ left, top });
+              }}
+              className={`flex items-center justify-center w-4 h-6 p-0 rounded transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
+                pagesPanelOpen
+                  ? 'bg-blue-100 text-blue-700'
+                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+              }`}
+            >
+              <ChevronDown className="w-3 h-3" />
+            </button>
             <button
               type="button"
               disabled={currentPage >= numPages}
               onClick={() => onJumpToPage(currentPage + 1)}
-              className="p-0.5 rounded hover:bg-slate-100 disabled:opacity-30 text-slate-700"
+              className="flex items-center justify-center w-4 h-6 p-0 rounded hover:bg-slate-100 disabled:opacity-30 text-slate-700"
               title="Next Page"
             >
               <ChevronRight className="w-3.5 h-3.5" />
             </button>
           </div>
 
+          {/* Compact Queue Button right next to Page Counter */}
+          <button
+            type="button"
+            data-page-queue-trigger="true"
+            disabled={numPages === 0}
+            aria-pressed={pageQueueModeActive}
+            title="Page Queue — Counts pages; useful for printing, extracting, deleting, rotating, or handing off sheet sets"
+            onClick={() => onTogglePageQueueMode?.()}
+            className={`flex items-center gap-1 px-1.5 h-6 rounded border text-[11px] font-medium leading-none transition-colors whitespace-nowrap shrink-0 ${
+              numPages === 0
+                ? 'cursor-not-allowed border-slate-200 bg-white text-slate-400 opacity-40'
+                : pageQueueModeActive
+                ? 'bg-red-600 text-white border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700'
+                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <span>Queue</span>
+            {!pageQueueModeActive && pageQueueCount > 0 && (
+              <span
+                title={`${pageQueueCount} saved page ${pageQueueCount === 1 ? 'queue' : 'queues'} on this PDF`}
+                className="inline-flex items-center justify-center min-w-[14px] h-[14px] px-1 rounded-full bg-slate-600 text-white text-[9px] font-bold leading-none tabular-nums"
+              >
+                {pageQueueCount}
+              </span>
+            )}
+          </button>
+
           {/* Zoom Controls with Dropdown */}
           <div ref={zoomWrapRef} className="relative">
-            <div className="flex items-center gap-0.5 font-mono tabular-nums bg-white border border-slate-200 rounded px-1 h-6">
+            <div className="flex items-center gap-0 font-mono tabular-nums bg-white border border-slate-200 rounded px-0 h-6 overflow-hidden">
               <button
                 type="button"
                 disabled={scale <= minScale + 0.001}
                 onClick={() => onZoomStep(-0.15)}
-                className="p-0.5 rounded hover:bg-slate-100 text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
+                className="flex items-center justify-center w-5 h-6 p-0 hover:bg-slate-100 text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
                 title="Zoom Out"
+                aria-label="Zoom Out"
               >
                 <ZoomOut className="w-3.5 h-3.5" />
               </button>
@@ -2800,6 +2871,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     setZoomMenuPos(
                       computeFixedRightPos(zoomWrapRef.current || e.currentTarget, 192)
                     );
+                    setCustomZoomDraft(String(Math.round(scale * 100)));
                   }
                   setZoomMenuOpen((v) => !v);
                 }}
@@ -2810,20 +2882,21 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   onZoomAction('fit-width');
                 }}
                 title="Zoom & Fit Options (Double-click for Fit Width)"
-                className={`flex items-center gap-0.5 px-1.5 text-[11px] font-semibold rounded min-w-[58px] justify-center transition-colors ${
+                className={`flex items-center gap-0.5 px-1 h-full text-[11px] font-semibold justify-center transition-colors ${
                   zoomMenuOpen
                     ? 'bg-blue-50 text-blue-700'
                     : 'hover:bg-slate-100 text-slate-800'
                 }`}
               >
                 <span className="font-mono tabular-nums">{Math.round(scale * 100)}%</span>
-                <ChevronDown className="w-3 h-3 text-slate-400" />
+                <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
               </button>
               <button
                 type="button"
                 onClick={() => onZoomStep(0.15)}
-                className="p-0.5 rounded hover:bg-slate-100 text-slate-700"
+                className="flex items-center justify-center w-5 h-6 p-0 hover:bg-slate-100 text-slate-700 transition-colors"
                 title="Zoom In"
+                aria-label="Zoom In"
               >
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
@@ -2917,12 +2990,54 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     </button>
                   ))}
                 </div>
+
+                <div className="my-1 border-t border-slate-100" />
+                <div className="px-2 pt-0.5 pb-1">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 mb-1">
+                    Custom %
+                  </div>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const cleaned = customZoomDraft.trim().replace(/%$/, '');
+                      const parsed = parseFloat(cleaned);
+                      if (!Number.isFinite(parsed) || parsed <= 0) return;
+                      const clampedPct = Math.max(1, Math.min(3200, parsed));
+                      onSetZoomScale(clampedPct / 100);
+                      setZoomMenuOpen(false);
+                    }}
+                    className="flex items-center gap-1"
+                  >
+                    <div className="relative flex-1 min-w-0">
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        aria-label="Custom zoom percentage"
+                        value={customZoomDraft}
+                        onChange={(e) => setCustomZoomDraft(e.target.value)}
+                        onFocus={(e) => e.currentTarget.select()}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        placeholder="135"
+                        className="w-full pl-2 pr-5 py-1 text-[11px] font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+                      />
+                      <span className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-[10px] font-mono text-slate-400">
+                        %
+                      </span>
+                    </div>
+                    <button
+                      type="submit"
+                      className="px-2 py-1 text-[11px] font-medium bg-blue-600 text-white rounded hover:bg-blue-700 transition-colors shrink-0"
+                    >
+                      Apply
+                    </button>
+                  </form>
+                </div>
               </div>
               )}
             </OverlayPortal>
           </div>
 
-          {/* Rotate Dropdown Button (moved right next to zoom controls) */}
+          {/* Rotate Dropdown Button (icon + chevron only) */}
           <div ref={rotateWrapRef} className="relative">
             <button
               type="button"
@@ -2934,15 +3049,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 setRotateMenuOpen((v) => !v);
               }}
               title="Rotate Page Options"
-              className={`flex items-center gap-1 px-2 h-6 rounded border text-[11px] font-medium transition-colors disabled:opacity-40 ${
+              aria-label="Rotate Page Options"
+              className={`flex items-center gap-0.5 px-1 h-6 rounded border text-[11px] font-medium transition-colors disabled:opacity-40 ${
                 rotateMenuOpen
                   ? 'bg-blue-50 border-blue-400 text-blue-700'
                   : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
               }`}
             >
               <RotateCw className="w-3.5 h-3.5" />
-              <span>Rotate</span>
-              <ChevronDown className="w-3 h-3 text-slate-400" />
+              <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
             </button>
 
             <OverlayPortal id="ribbon-rotate-menu" open={rotateMenuOpen}>
@@ -2992,6 +3107,23 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                   <span>Rotate More...</span>
                 </button>
+                {canRevertAutoRotate && onRevertAutoRotate && (
+                  <>
+                    <div className="my-1 border-t border-slate-100" />
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => {
+                        onRevertAutoRotate();
+                        setRotateMenuOpen(false);
+                      }}
+                      className="w-full px-2.5 py-1.5 flex items-center gap-2 text-amber-700 hover:bg-amber-50 hover:text-amber-800 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                      <span>Revert Auto-Rotate</span>
+                    </button>
+                  </>
+                )}
               </div>
               )}
             </OverlayPortal>
@@ -3003,41 +3135,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             onClick={onOpenSnapSettings}
             title="Document Page Groups, Snapping & Diagnostics Settings"
             aria-label="Document Page Groups, Snapping and Diagnostics Settings"
-            className="flex items-center justify-center w-6 h-6 rounded border bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors shrink-0"
+            className="flex items-center justify-center w-6 h-6 p-0 rounded border bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors shrink-0"
           >
-            <Settings className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Snapshot & Clipboard Buttons (Icons only) */}
-          <button
-            type="button"
-            onClick={() => onSelectTool('snapshot')}
-            title="Snapshot Tool — Drag region to capture 1:1 PNG"
-            aria-label="Snapshot Tool"
-            className={`flex items-center justify-center w-6 h-6 rounded border transition-colors ${
-              activeTool === 'snapshot'
-                ? 'bg-blue-50 border-blue-400 text-blue-700'
-                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <Camera className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenClipboardPopover}
-            title={clipboard ? "Clipboard Controls — Has items (View, copy, or paste)" : "Clipboard Controls — View, copy, or paste items"}
-            aria-label="Clipboard Controls"
-            className={`relative flex items-center justify-center w-6 h-6 rounded border transition-colors ${
-              clipboard
-                ? 'bg-blue-50/70 border-blue-300 text-blue-800 hover:bg-blue-100/70'
-                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <Clipboard className="w-3.5 h-3.5" />
-            {clipboard && (
-              <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-blue-600 rounded-full" title="Clipboard has items" />
-            )}
+            <Settings className="w-4 h-4" />
           </button>
 
           {/* Nudge Settings Popover Button */}
@@ -3051,7 +3151,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 setNudgeOpen((v) => !v);
               }}
               title={`Nudge Step Settings (Current: ${nudgeStepPt} pt)`}
-              className={`flex items-center gap-1 px-1.5 h-6 rounded border text-[11px] font-medium transition-colors ${
+              className={`flex items-center gap-0.5 px-1 h-6 rounded border text-[11px] font-medium transition-colors ${
                 nudgeOpen
                   ? 'bg-blue-50 border-blue-400 text-blue-700'
                   : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -3717,6 +3817,36 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     </span>
                   )}
                 </button>
+              </div>
+              <div className="flex flex-col justify-center gap-0.5 pl-0.5">
+                <SmallRibbonButton
+                  icon={<Camera className="w-3.5 h-3.5" />}
+                  label="Snapshot"
+                  title="Snapshot Tool — Drag region to capture 1:1 PNG (double-click to lock)"
+                  active={activeTool === 'snapshot'}
+                  locked={lockedTool === 'snapshot'}
+                  onClick={(e) => onSelectTool('snapshot', e.detail >= 2)}
+                  onDoubleClick={() => onLockTool('snapshot')}
+                />
+                <SmallRibbonButton
+                  icon={<Clipboard className="w-3.5 h-3.5" />}
+                  label="Clipboard"
+                  title={
+                    clipboard
+                      ? 'Clipboard Controls — Has items (View history, copy, or paste)'
+                      : 'Clipboard Controls — View history, copy, or paste items'
+                  }
+                  active={Boolean(clipboard)}
+                  indicatorDot={Boolean(clipboard)}
+                  indicatorDotTitle="Clipboard has items"
+                  onClick={onOpenClipboardPopover}
+                />
+                <SmallRibbonButton
+                  icon={<Sparkles className="w-3.5 h-3.5" />}
+                  label="Future"
+                  title="Reserved slot for a future feature"
+                  onClick={() => onFutureButtonClick?.()}
+                />
               </div>
             </RibbonGroup>
 

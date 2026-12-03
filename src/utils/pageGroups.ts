@@ -136,6 +136,7 @@ export function normalizeImportedPageGroups(
           insertedAt: typeof raw.insertedAt === 'number' ? raw.insertedAt : fallbackTimestamp,
           isPinned: Boolean(raw.isPinned),
           isBaseDocument: Boolean(raw.isBaseDocument),
+          ...(raw.stackId ? { stackId: raw.stackId } : {}),
         })
       );
     }
@@ -179,7 +180,111 @@ export function normalizeImportedPageGroups(
     return a.insertedAt - b.insertedAt;
   });
 
-  return normalized;
+  return sanitizeContiguousStacks(normalized);
+}
+
+/**
+ * Ensures every stackId spans a contiguous run of >= 2 groups.
+ * Non-contiguous runs sharing an old stackId are split into distinct IDs,
+ * and singleton runs have stackId removed.
+ */
+export function sanitizeContiguousStacks(groups: ImportedPageGroup[]): ImportedPageGroup[] {
+  if (groups.length === 0) return groups;
+  const seenStackIds = new Set<string>();
+  const result = groups.map((g) => ({ ...g }));
+  let i = 0;
+  while (i < result.length) {
+    const sid = result[i].stackId;
+    if (!sid) {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < result.length && result[j].stackId === sid) {
+      j += 1;
+    }
+    const runLen = j - i;
+    if (runLen < 2) {
+      delete result[i].stackId;
+    } else if (seenStackIds.has(sid)) {
+      const freshId = makeGroupId('stack');
+      seenStackIds.add(freshId);
+      for (let k = i; k < j; k++) {
+        result[k].stackId = freshId;
+      }
+    } else {
+      seenStackIds.add(sid);
+    }
+    i = j;
+  }
+  return result;
+}
+
+/**
+ * Splits a multi-page ImportedPageGroup into individual 1-page ImportedPageGroup
+ * entries while preserving fileName, pageIds, metadata, and exact page order.
+ */
+export function splitPageGroupToSinglePages(
+  group: ImportedPageGroup
+): ImportedPageGroup[] {
+  const normalized = finalizePageGroup(group);
+  if (normalized.pageNumbers.length <= 1) {
+    return [normalized];
+  }
+  return normalized.pageNumbers.map((pageNum, idx) => {
+    const id = `${normalized.id}-sp-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+    const pageId = normalized.pageIds?.[idx] || makePageId(id, 0);
+    return finalizePageGroup({
+      id,
+      fileName: normalized.fileName,
+      pageCount: 1,
+      startPage: pageNum,
+      endPage: pageNum,
+      pageNumbers: [pageNum],
+      pageIds: [pageId],
+      insertedAt: normalized.insertedAt + idx * 0.001,
+      isPinned: normalized.isPinned,
+      isBaseDocument: normalized.isBaseDocument,
+      ...(normalized.stackId ? { stackId: normalized.stackId } : {}),
+    });
+  });
+}
+
+/**
+ * Re-collapses an auto-split single-document group list back into one base group
+ * while preserving all pageNumbers and stable pageIds in page order.
+ */
+export function collapseAutoSplitGroups(
+  groups: ImportedPageGroup[],
+  fallbackFileName: string
+): ImportedPageGroup[] {
+  if (groups.length <= 1) return groups;
+  const paired: Array<{ pageNumber: number; pageId: string }> = [];
+  for (const g of groups) {
+    g.pageNumbers.forEach((p, idx) => {
+      paired.push({
+        pageNumber: p,
+        pageId: g.pageIds?.[idx] || makePageId(g.id, idx),
+      });
+    });
+  }
+  paired.sort((a, b) => a.pageNumber - b.pageNumber);
+  const first = groups[0];
+  const baseId = makeGroupId('base');
+  return [
+    finalizePageGroup({
+      id: baseId,
+      fileName: first?.fileName || fallbackFileName || 'Document.pdf',
+      pageCount: paired.length,
+      startPage: paired[0]?.pageNumber ?? 0,
+      endPage: paired[paired.length - 1]?.pageNumber ?? 0,
+      pageNumbers: paired.map((p) => p.pageNumber),
+      pageIds: paired.map((p) => p.pageId),
+      insertedAt: first?.insertedAt ?? Date.now(),
+      isPinned: Boolean(first?.isPinned),
+      isBaseDocument: true,
+    }),
+  ];
 }
 
 export function shiftPageGroupsOnInsert(
@@ -229,10 +334,12 @@ export function shiftPageGroupsOnInsert(
     return grp;
   });
 
-  return [...shiftedExisting, ...newGroups].sort((a, b) => {
-    if (a.startPage !== b.startPage) return a.startPage - b.startPage;
-    return a.insertedAt - b.insertedAt;
-  });
+  return sanitizeContiguousStacks(
+    [...shiftedExisting, ...newGroups].sort((a, b) => {
+      if (a.startPage !== b.startPage) return a.startPage - b.startPage;
+      return a.insertedAt - b.insertedAt;
+    })
+  );
 }
 
 export function shiftPageGroupsOnDelete(
@@ -270,7 +377,7 @@ export function shiftPageGroupsOnDelete(
     }
   }
 
-  return nextGroups.sort((a, b) => a.startPage - b.startPage);
+  return sanitizeContiguousStacks(nextGroups.sort((a, b) => a.startPage - b.startPage));
 }
 
 export function remapPageGroupsOnExtract(
@@ -319,7 +426,7 @@ export function remapPageGroupsOnExtract(
     ];
   }
 
-  return remapped.sort((a, b) => a.startPage - b.startPage);
+  return sanitizeContiguousStacks(remapped.sort((a, b) => a.startPage - b.startPage));
 }
 
 export function remapPageGroupsOnReorder(
@@ -360,7 +467,7 @@ export function remapPageGroupsOnReorder(
     }
   }
 
-  return nextGroups.sort((a, b) => a.startPage - b.startPage);
+  return sanitizeContiguousStacks(nextGroups.sort((a, b) => a.startPage - b.startPage));
 }
 
 export function formatPageGroupRanges(pageNumbers: number[]): string {
