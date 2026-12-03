@@ -69,7 +69,7 @@ echo ==================================================
 set /p "PUBLISH=Publish v%NEW_VER% to all HezPDF installs? (Y/N) [N]: "
 if /i not "%PUBLISH%"=="Y" (
     echo.
-    echo Done! Backup complete (no live update published).
+    echo Done! Backup complete - no live update published.
     pause
     exit /b 0
 )
