@@ -1001,7 +1001,7 @@ export async function exportPdfWithHezProject(params: {
   const hezStreamRef = outDoc.context.register(hezStream);
   outDoc.catalog.set(PDFName.of(HEZ_CATALOG_KEY), hezStreamRef);
 
-  const finalBytes = await outDoc.save({ useObjectStreams: false });
+  const finalBytes = await outDoc.save({ useObjectStreams: true });
   console.debug(`[HezPDF] Saved .hez project (${sanitizedAnnotations.length} annotations)`);
   return finalBytes;
 }

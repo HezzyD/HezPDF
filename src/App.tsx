@@ -329,6 +329,7 @@ import {
   type SplitExportEntry,
   type SplitExportProgress,
   type SplitExportResult,
+  buildSmartExtractFilename,
   exportIndividualPdfs,
 } from './utils/splitPdfExport';
 import {
@@ -373,6 +374,7 @@ import { buildNativePrintPdfBytes } from './utils/nativePrintPdf';
 import {
   AdjustSnapModal,
   ClipboardModal,
+  CompressPdfModal,
   DeskewProgressCard,
   ExportDiagnosticModal,
   ExportSanitizationModal,
@@ -1623,6 +1625,7 @@ export default function App() {
 
   // Modals (no side panels)
   const [rotateModalOpen, setRotateModalOpen] = useState<boolean>(false);
+  const [compressModalOpen, setCompressModalOpen] = useState<boolean>(false);
   const [pageModalMode, setPageModalMode] = useState<'insert' | 'delete' | 'extract' | null>(null);
   const [exportIndividualModalState, setExportIndividualModalState] = useState<{
     open: boolean;
@@ -8153,6 +8156,77 @@ export default function App() {
     }
   };
 
+  const handleOpenCompressModal = useCallback(async () => {
+    if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) return;
+    const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'compressing');
+    if (!freshBytes) return;
+    setCompressModalOpen(true);
+  }, [pdfBytes, activeDocTabId, isBusy, deskewJobsByTab]);
+
+  // Non-destructive Save As for compressed PDF copy (never overwrites master tab filePath or pdfBytes)
+  const handleSaveCompressedCopy = useCallback(
+    async (compressedBytes: Uint8Array, suggestedFileName: string): Promise<boolean> => {
+      const desktop = getDesktopBridge();
+      const activeTab = activeDocTabId
+        ? docTabsRef.current.find((t) => t.id === activeDocTabId)
+        : undefined;
+
+      try {
+        if (desktop?.saveFileAsDialog) {
+          const savedResult = await desktop.saveFileAsDialog({
+            defaultName: suggestedFileName,
+            defaultDir: dirnameFromPath(activeTab?.filePath),
+            bytes: compressedBytes,
+          });
+          if (!savedResult) {
+            return false;
+          }
+          showToast(`Saved compressed copy: ${savedResult.name || suggestedFileName}`);
+          return true;
+        }
+
+        const picker = (window as WindowWithFileSavePicker).showSaveFilePicker;
+        if (typeof picker === 'function') {
+          try {
+            const pickedHandle = await picker({
+              suggestedName: suggestedFileName,
+              types: [
+                {
+                  description: 'PDF Document',
+                  accept: { 'application/pdf': ['.pdf'] },
+                },
+              ],
+            });
+            const copy = new Uint8Array(compressedBytes.byteLength);
+            copy.set(compressedBytes);
+            const writable = await pickedHandle.createWritable();
+            await writable.write(copy);
+            await writable.close();
+            showToast(`Saved compressed copy: ${pickedHandle.name || suggestedFileName}`);
+            return true;
+          } catch (err) {
+            const errName = err instanceof Error ? err.name : '';
+            if (errName === 'AbortError') {
+              return false;
+            }
+            if (errName !== 'SecurityError' && errName !== 'NotAllowedError') {
+              console.warn('Save compressed copy picker failed, falling back to download:', err);
+            }
+          }
+        }
+
+        triggerDownload(compressedBytes, suggestedFileName);
+        showToast(`Saved compressed copy: ${suggestedFileName}`);
+        return true;
+      } catch (err) {
+        console.error('Failed to save compressed PDF copy:', err);
+        showToast('Failed to save compressed PDF copy.');
+        return false;
+      }
+    },
+    [activeDocTabId]
+  );
+
   // Save PDF (overwrites native filePath or cached browser handle silently, otherwise opens Save As)
   const handleSavePdf = async () => {
     if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) return;
@@ -13020,19 +13094,92 @@ export default function App() {
 
   const handleExtractPages = async (
     rangeStr: string,
-    destination: 'new-tab' | 'export'
+    destination: 'new-tab' | 'export' | 'overwrite'
   ) => {
     if (!pdfBytes) return;
+    if (destination === 'overwrite' && activeDocTabId && deskewJobsByTab[activeDocTabId]) {
+      showToast('Wait for active scan deskew to finish before overwriting the original file.');
+      return;
+    }
+
     const rawTargets = parsePageRange(rangeStr, numPages);
     const targets = Array.from(new Set(rawTargets)).sort((a, b) => a - b);
     if (targets.length === 0) {
       showToast('Enter a valid page number or range to extract.');
       return;
     }
+
+    const desktop = getDesktopBridge();
+    const activeTab = activeDocTabId
+      ? docTabsRef.current.find((t) => t.id === activeDocTabId)
+      : undefined;
+    const browserSaveHandle = activeDocTabId
+      ? savedFileHandleByTabRef.current[activeDocTabId]
+      : undefined;
+
+    if (destination === 'overwrite') {
+      if (targets.length >= numPages) {
+        showToast('Select a subset of pages to overwrite the original file.');
+        return;
+      }
+      if (!(desktop?.saveFileInPlace && activeTab?.filePath) && !browserSaveHandle) {
+        showToast('Cannot overwrite original file — no saved file path is linked to this tab.');
+        return;
+      }
+    }
+
+    const base = fileName.replace(/(_edited)?\.pdf$/i, '') || 'document';
+    const suggestedName =
+      destination === 'export'
+        ? buildSmartExtractFilename({
+            pages: targets,
+            totalPages: numPages,
+            isBlueprintMode: viewMode === 'blueprint',
+            sourceFileName: fileName,
+            sheetMetaByPage: getCachedBlueprintSheetMeta(
+              activeDocTabId || 'default',
+              pdfDocRevision
+            ),
+            tabId: activeDocTabId,
+            revision: pdfDocRevision,
+            ocrBlocks,
+          })
+        : destination === 'overwrite'
+        ? activeTab?.fileName || fileName || 'Document.pdf'
+        : `${base}_pages_${targets.join('-')}.pdf`;
+
+    // For browser Save As, invoke showSaveFilePicker before async work so user activation stays valid
+    let pickedExportHandle: BrowserFileSystemFileHandle | null = null;
+    if (destination === 'export' && !desktop?.saveFileAsDialog) {
+      const picker = (window as WindowWithFileSavePicker).showSaveFilePicker;
+      if (typeof picker === 'function') {
+        try {
+          pickedExportHandle = await picker({
+            suggestedName,
+            types: [
+              {
+                description: 'PDF Document',
+                accept: { 'application/pdf': ['.pdf'] },
+              },
+            ],
+          });
+        } catch (err) {
+          const errName = err instanceof Error ? err.name : '';
+          if (errName === 'AbortError') {
+            return;
+          }
+          if (errName !== 'SecurityError' && errName !== 'NotAllowedError') {
+            console.warn('Extract Save As picker failed, falling back to browser download:', err);
+          }
+          pickedExportHandle = null;
+        }
+      }
+    }
+
+    const outName = pickedExportHandle?.name || suggestedName;
+
     setIsBusy(true);
     const stepLogs: string[] = [];
-    const base = fileName.replace(/(_edited)?\.pdf$/i, '') || 'document';
-    const outName = `${base}_pages_${targets.join('-')}.pdf`;
 
     const pageMap = new Map<number, number>();
     targets.forEach((oldPage, idx) => {
@@ -13075,9 +13222,209 @@ export default function App() {
         ? activePageQueueId
         : remappedQueues[0]?.id ?? null;
 
+    let pushedUndo: StructuralUndoPayload | null = null;
+
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'extracting pages');
       if (!freshBytes) return;
+
+      if (destination === 'overwrite') {
+        const targetSet = new Set(targets);
+        const removedPages: number[] = [];
+        for (let p = 1; p <= numPages; p++) {
+          if (!targetSet.has(p)) removedPages.push(p);
+        }
+
+        cancelOcrJobForTab(activeDocTabId);
+        if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
+
+        if (activeDocTabId) {
+          pushedUndo = await pushStructuralUndoPoint({
+            tabId: activeDocTabId,
+            label:
+              targets.length === 1
+                ? 'Extract & Overwrite (1 Page)'
+                : `Extract & Overwrite (${targets.length} Pages)`,
+            preBytes: freshBytes,
+            cacheOp: { kind: 'delete', deletedPages: removedPages },
+            preAnnotations: annotationsRef.current,
+            prePageQueues: pageQueuesRef.current,
+            preActiveQueueId: activePageQueueIdRef.current,
+            focusPage: targets[0] ?? currentPageRef.current,
+            prePageDimensions: pageDimensionsRef.current,
+            preImportedPageGroups: importedPageGroupsRef.current,
+            preOcrBlocks: ocrBlocksRef.current,
+            preOcrPageMeta: ocrPageMetaRef.current,
+            preDetectedLinesByPage: detectedLinesByPageRef.current,
+          });
+        }
+
+        stepLogs.push(
+          `[${new Date().toISOString()}] Extracting pages [${targets.join(', ')}] to overwrite "${outName}"`
+        );
+        const extractedBaseBytes = await extractPdfPages(freshBytes, targets);
+        let nextOriginal = extractedBaseBytes;
+        const curOrigBytes = originalRawPdfBytesRef.current;
+        if (curOrigBytes && curOrigBytes !== freshBytes) {
+          try {
+            nextOriginal = await extractPdfPages(curOrigBytes, targets);
+          } catch {
+            nextOriginal = extractedBaseBytes;
+          }
+        }
+
+        const overwriteSanitizationSummary: ExportSanitizationSummary = {
+          operation: 'extract-export',
+          fileName: outName,
+          totalAffectedAnnotations: 0,
+          allStrippedOutliers: [],
+          allDiacriticFallbacks: [],
+          totalStrippedControls: 0,
+          totalTypographicNormalized: 0,
+          entries: [],
+          layoutWarnings: [],
+        };
+
+        const outBytes = await exportPdfWithHezProject({
+          originalRawPdfBytes: nextOriginal,
+          workingPdfBytes: extractedBaseBytes,
+          fileName: outName,
+          annotations: remappedAnnotations,
+          ocrBlocks: remappedOcrBlocks,
+          ocrPageMeta: remappedOcrPageMeta,
+          detectedLinesByPage: remappedDetectedLines,
+          importedPageGroups: remappedGroups,
+          pageQueues: remappedQueues,
+          activePageQueueId: remappedActiveQueueId,
+          printHistory,
+          userModifications: {
+            currentPage: 1,
+            scale,
+            fitMode,
+            zoomMode,
+            scrollLeft: 0,
+            scrollTop: 0,
+            pageDimensions: remappedPageDimensions,
+            distanceScale,
+            measureSettings,
+            importedPageGroups: remappedGroups,
+            pageQueues: remappedQueues,
+            activePageQueueId: remappedActiveQueueId,
+            printHistory,
+            viewMode,
+            viewModeUserOverridden,
+            modifiedAt: Date.now(),
+          },
+          stepLogs,
+          exportSanitizationOut: overwriteSanitizationSummary,
+        });
+
+        // Write directly over the original file on disk before committing in-memory tab state
+        if (desktop?.saveFileInPlace && activeTab?.filePath) {
+          await desktop.saveFileInPlace(activeTab.filePath, outBytes);
+        } else if (browserSaveHandle) {
+          const copy = new Uint8Array(outBytes.byteLength);
+          copy.set(outBytes);
+          const writable = await browserSaveHandle.createWritable();
+          await writable.write(copy);
+          await writable.close();
+        }
+
+        // Reload extracted bytes into the active tab and clear stale caches
+        if (activeDocTabId) {
+          const reloadedDoc = await pageRenderCache.getOrLoadTabPdfDoc(
+            activeDocTabId,
+            extractedBaseBytes
+          );
+          await pageRenderCache.applyStructuralCacheTransform(
+            activeDocTabId,
+            { kind: 'delete', deletedPages: removedPages },
+            'forward'
+          );
+          const nextRev = pageRenderCache.getTabRevision(activeDocTabId);
+          clearBlueprintSheetMetaCache(activeDocTabId);
+          clearPageDataHubRevision(activeDocTabId, nextRev);
+          invalidateDocSnapTargets(activeDocTabId);
+          getOcrGeometryEngine().clearDocCache(activeDocTabId);
+
+          pdfDocForBytesRef.current = extractedBaseBytes;
+          pdfBytesRef.current = extractedBaseBytes;
+          originalRawPdfBytesRef.current = nextOriginal;
+          setPdfDoc(reloadedDoc);
+          setPdfDocRevision(nextRev);
+          setNumPages(reloadedDoc.numPages);
+          setCurrentPage(1);
+          setVirtualWindow({
+            start: 1,
+            end: Math.min(reloadedDoc.numPages, 3),
+          });
+        }
+
+        setAnnotations(remappedAnnotations);
+        setSelectedAnnotationIds([]);
+        setSearchMatches([]);
+        setOcrBlocks(remappedOcrBlocks);
+        setOcrPageMeta(remappedOcrPageMeta);
+        setDetectedLinesByPage(remappedDetectedLines);
+        setPageDimensions(remappedPageDimensions);
+        setImportedPageGroups(remappedGroups);
+        setPageQueues(remappedQueues);
+        setActivePageQueueId(remappedActiveQueueId);
+        shiftAuxiliaryMetadataOnDelete(activeDocTabId, removedPages);
+        setOriginalRawPdfBytes(nextOriginal);
+        setPdfBytes(extractedBaseBytes);
+
+        if (activeDocTabId) {
+          const now = Date.now();
+          await savePersistedTabBinary(activeDocTabId, nextOriginal, extractedBaseBytes);
+          setDocTabs((prevTabs) => {
+            const nextTabs = prevTabs.map((t) => {
+              if (t.id !== activeDocTabId) return t;
+              const updated: PdfDocumentTab = {
+                ...t,
+                originalRawPdfBytes: nextOriginal,
+                pdfBytes: extractedBaseBytes,
+                annotations: remappedAnnotations,
+                ocrBlocks: remappedOcrBlocks,
+                ocrPageMeta: remappedOcrPageMeta,
+                detectedLinesByPage: remappedDetectedLines,
+                pageDimensions: remappedPageDimensions,
+                importedPageGroups: remappedGroups,
+                pageQueues: remappedQueues,
+                activePageQueueId: remappedActiveQueueId,
+                currentPage: 1,
+                scrollLeft: 0,
+                scrollTop: 0,
+                updatedAt: now,
+              };
+              void savePersistedTabState(extractTabStateForStorage(updated));
+              return updated;
+            });
+            docTabsRef.current = nextTabs;
+            return nextTabs;
+          });
+          markTabClean(activeDocTabId, {
+            pdfBytes: extractedBaseBytes,
+            annotations: remappedAnnotations,
+            ocrBlocks: remappedOcrBlocks,
+            pageQueues: remappedQueues,
+          });
+        }
+
+        setPageModalMode(null);
+        if (
+          overwriteSanitizationSummary.allStrippedOutliers.length > 0 ||
+          overwriteSanitizationSummary.allDiacriticFallbacks.length > 0 ||
+          overwriteSanitizationSummary.totalStrippedControls > 0
+        ) {
+          setExportSanitizationNotice(overwriteSanitizationSummary);
+        }
+        showToast(
+          `Overwrote ${outName} with ${targets.length} extracted page(s). Press Ctrl+Z to undo.`
+        );
+        return;
+      }
+
       stepLogs.push(
         `[${new Date().toISOString()}] Extracting pages [${targets.join(', ')}] from "${fileName}"`
       );
@@ -13181,7 +13528,33 @@ export default function App() {
         stepLogs,
         exportSanitizationOut: extractSanitizationSummary,
       });
-      triggerDownload(outBytes, outName);
+
+      let finalSavedName = outName;
+      if (desktop?.saveFileAsDialog) {
+        stepLogs.push(`[${new Date().toISOString()}] Opening native Save As dialog (${outName})`);
+        const savedResult = await desktop.saveFileAsDialog({
+          defaultName: outName,
+          defaultDir: dirnameFromPath(activeTab?.filePath),
+          bytes: outBytes,
+        });
+        if (!savedResult) {
+          return;
+        }
+        finalSavedName = savedResult.name || outName;
+      } else if (pickedExportHandle) {
+        stepLogs.push(
+          `[${new Date().toISOString()}] Writing extracted PDF directly to picked file handle (${outName})`
+        );
+        const copy = new Uint8Array(outBytes.byteLength);
+        copy.set(outBytes);
+        const writable = await pickedExportHandle.createWritable();
+        await writable.write(copy);
+        await writable.close();
+        finalSavedName = pickedExportHandle.name || outName;
+      } else {
+        triggerDownload(outBytes, outName);
+      }
+
       setPageModalMode(null);
       if (
         extractSanitizationSummary.allStrippedOutliers.length > 0 ||
@@ -13193,18 +13566,21 @@ export default function App() {
       const extractWarnCount = extractSanitizationSummary.layoutWarnings?.length ?? 0;
       if (extractWarnCount > 0) {
         showToast(
-          `Exported ${targets.length} page(s) as ${outName} — all text preserved (${extractWarnCount} box/page overflow notice${
+          `Exported ${targets.length} page(s) as ${finalSavedName} — all text preserved (${extractWarnCount} box/page overflow notice${
             extractWarnCount === 1 ? '' : 's'
           }).`
         );
       } else {
         showToast(
-          `Exported ${targets.length} page(s) as ${outName} with all markups preserved.`
+          `Exported ${targets.length} page(s) as ${finalSavedName} with all markups preserved.`
         );
       }
     } catch (err) {
+      if (pushedUndo) {
+        rollbackStructuralUndoPoint(activeDocTabId, pushedUndo.blobKey);
+      }
       console.error('Extract pages failed:', err);
-      if (destination === 'export') {
+      if (destination === 'export' || destination === 'overwrite') {
         setExportDiagnostic(
           buildExportDiagnosticReport('extract-export', err, stepLogs, {
             fileName: outName,
@@ -13214,7 +13590,11 @@ export default function App() {
           })
         );
       }
-      showToast('Failed to extract selected pages.');
+      showToast(
+        destination === 'overwrite'
+          ? 'Failed to overwrite original file with extracted pages.'
+          : 'Failed to extract selected pages.'
+      );
     } finally {
       setIsBusy(false);
     }
@@ -19651,6 +20031,7 @@ export default function App() {
         onCreateQuickTag={handleCreateQuickTag}
         showTagInput={generalSettings.showTagInput}
         onFutureButtonClick={() => showToast('Your future is bright')}
+        onOpenCompressModal={() => void handleOpenCompressModal()}
       />
 
       {generalSettings.permanentInsertionMode &&
@@ -20463,11 +20844,29 @@ export default function App() {
         />
       )}
 
+      {compressModalOpen && pdfBytes && numPages > 0 && (
+        <CompressPdfModal
+          key={activeDocTabId || 'compress-pdf'}
+          sourcePdfBytes={pdfBytes}
+          fileName={fileName || 'Document.pdf'}
+          annotations={annotations}
+          defaultMeasureSettings={measureSettings}
+          onClose={() => setCompressModalOpen(false)}
+          onSaveCompressedCopy={handleSaveCompressedCopy}
+        />
+      )}
+
       {pageModalMode && (
         <PageActionModal
           mode={pageModalMode}
           currentPage={currentPage}
           numPages={numPages}
+          canOverwriteOriginal={Boolean(
+            (activeDocTabId &&
+              docTabs.find((t) => t.id === activeDocTabId)?.filePath) ||
+              (activeDocTabId && savedFileHandleByTabRef.current[activeDocTabId])
+          )}
+          sourceFileName={fileName}
           onClose={() => setPageModalMode(null)}
           onInsertBlank={handleInsertBlank}
           onMergePdf={handleMergeExternalPdf}

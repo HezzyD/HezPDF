@@ -51,6 +51,8 @@ import {
   Gauge,
   Activity,
   FolderOutput,
+  Minimize2,
+  Paperclip,
 } from 'lucide-react';
 import {
   AnnotationStyle,
@@ -67,6 +69,7 @@ import {
   ImportedPageGroup,
   LineCapListConfig,
   LineCapStyle,
+  MeasureSettings,
   MemoryBreakdownSnapshot,
   LineStyle,
   OcrJobState,
@@ -99,6 +102,14 @@ import { getOcrModelConfig, inspectOcrAssetCache } from '../utils/ocrModelConfig
 import { buildNormalizedOcrTextLayout } from '../utils/ocrTextLayout';
 import { formatPageGroupRanges } from '../utils/pageGroups';
 import { computeScaledDistanceLabel, parsePageRange } from '../utils/pdfOperations';
+import {
+  type CompressPdfResult,
+  type PdfAttachmentInspection,
+  type PdfCompressionLevel,
+  type PdfCompressionProgress,
+  compressPdfDocument,
+  inspectPdfAttachments,
+} from '../utils/pdfCompression';
 import {
   DEFAULT_SNAP_OFFSET_SETTINGS,
   DEFAULT_SNAP_PROXIMITY,
@@ -310,17 +321,21 @@ export const PageActionModal: React.FC<{
   mode: 'insert' | 'delete' | 'extract';
   currentPage: number;
   numPages: number;
+  canOverwriteOriginal?: boolean;
+  sourceFileName?: string;
   onClose: () => void;
   onInsertBlank: (position: 'before' | 'after') => void;
   onMergePdf: (file: File, position: 'before' | 'after') => void;
   onStartInsertionMode?: () => void;
   onDeletePages: (range: string) => void;
-  onExtractPages: (range: string, destination: 'new-tab' | 'export') => void;
+  onExtractPages: (range: string, destination: 'new-tab' | 'export' | 'overwrite') => void;
   onExtractPerPage?: (rangeStr: string) => void;
 }> = ({
   mode,
   currentPage,
   numPages,
+  canOverwriteOriginal = false,
+  sourceFileName,
   onClose,
   onInsertBlank,
   onMergePdf,
@@ -332,6 +347,16 @@ export const PageActionModal: React.FC<{
   const [position, setPosition] = useState<'before' | 'after'>('after');
   const [range, setRange] = useState<string>(`${currentPage}`);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const parsedExtractPages = useMemo(
+    () => (mode === 'extract' ? parsePageRange(range, numPages) : []),
+    [mode, range, numPages]
+  );
+  const showOverwriteOriginal =
+    mode === 'extract' &&
+    Boolean(canOverwriteOriginal) &&
+    parsedExtractPages.length >= 1 &&
+    parsedExtractPages.length < numPages;
 
   const titles = {
     insert: 'Insert Pages',
@@ -483,6 +508,22 @@ export const PageActionModal: React.FC<{
                   <FolderOutput className="w-3.5 h-3.5 shrink-0" />
                   <span>Split / Batch Export...</span>
                 </button>
+              )}
+              {showOverwriteOriginal && (
+                <div className="pt-1.5 border-t border-slate-100 space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => onExtractPages(range, 'overwrite')}
+                    className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 text-xs font-semibold text-amber-900 rounded-md border border-amber-300 bg-amber-50/80 hover:bg-amber-100 hover:border-amber-400 transition-colors cursor-pointer"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                    <span>Overwrite Original File</span>
+                  </button>
+                  <p className="text-[11px] text-amber-800/90 text-center leading-snug px-1">
+                    Replaces {sourceFileName || 'original file'} on disk — unextracted pages will be
+                    removed
+                  </p>
+                </div>
               )}
               <div className="flex justify-end">
                 <button
@@ -11217,5 +11258,419 @@ export const PrintPagesModal: React.FC<{
     </ModalShell>
   );
 };
+
+// =========================================================================
+// COMPRESS PDF MODAL
+// =========================================================================
+function formatCompactFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatAttachmentSizeMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0.00';
+  const mb = bytes / (1024 * 1024);
+  if (mb < 0.01) return '<0.01';
+  return mb >= 10 ? mb.toFixed(1) : mb.toFixed(2);
+}
+
+function buildCompressedCopyFileName(fileName: string): string {
+  const trimmed = (fileName || 'document.pdf').trim() || 'document.pdf';
+  const base = trimmed.replace(/\.pdf$/i, '') || 'document';
+  return `${base}_compressed.pdf`;
+}
+
+export const CompressPdfModal: React.FC<{
+  sourcePdfBytes: Uint8Array;
+  fileName: string;
+  annotations: PdfAnnotation[];
+  defaultMeasureSettings?: MeasureSettings;
+  onClose: () => void;
+  onSaveCompressedCopy: (compressedBytes: Uint8Array, suggestedFileName: string) => Promise<boolean>;
+}> = ({
+  sourcePdfBytes,
+  fileName,
+  annotations,
+  defaultMeasureSettings,
+  onClose,
+  onSaveCompressedCopy,
+}) => {
+  const [level, setLevel] = useState<PdfCompressionLevel>('basic');
+  const [grayscale, setGrayscale] = useState<boolean>(false);
+  const [attachments, setAttachments] = useState<PdfAttachmentInspection>({
+    count: 0,
+    totalBytes: 0,
+  });
+  const [removeAttachments, setRemoveAttachments] = useState<boolean>(true);
+  const [isCompressing, setIsCompressing] = useState<boolean>(false);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [progress, setProgress] = useState<PdfCompressionProgress | null>(null);
+  const [result, setResult] = useState<CompressPdfResult | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Inspect embedded non-.hez attachments whenever the working PDF changes
+  useEffect(() => {
+    let cancelled = false;
+    void inspectPdfAttachments(sourcePdfBytes).then((info) => {
+      if (!cancelled) {
+        setAttachments(info);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sourcePdfBytes]);
+
+  // Abort any running compression if modal closes/unmounts
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  const handleOptionChange = (updater: () => void) => {
+    if (isCompressing || isSaving) return;
+    updater();
+    setResult(null);
+    setErrorMessage(null);
+  };
+
+  const handleRunCompression = async () => {
+    if (isCompressing || isSaving) return;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setIsCompressing(true);
+    setErrorMessage(null);
+    setResult(null);
+    setProgress({ current: 0, total: 100, stage: 'Preparing document...' });
+
+    try {
+      // Always compress from original working PDF bytes (never re-compress previous output)
+      const res = await compressPdfDocument({
+        pdfBytes: sourcePdfBytes,
+        level,
+        annotations,
+        defaultMeasureSettings,
+        grayscale: level === 'strong' ? grayscale : false,
+        removeAttachments: attachments.count > 0 ? removeAttachments : false,
+        onProgress: (p) => setProgress(p),
+        signal: controller.signal,
+      });
+      setResult(res);
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        setProgress(null);
+      } else {
+        console.error('PDF compression failed:', err);
+        setErrorMessage(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Could not compress this PDF document.'
+        );
+      }
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      setIsCompressing(false);
+    }
+  };
+
+  const handleCancelCompression = () => {
+    abortControllerRef.current?.abort();
+  };
+
+  const handleSaveCopy = async () => {
+    if (!result || isCompressing || isSaving) return;
+    setIsSaving(true);
+    try {
+      const suggestedName = buildCompressedCopyFileName(fileName);
+      await onSaveCompressedCopy(result.compressedBytes, suggestedName);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleRequestClose = () => {
+    if (isSaving) return;
+    if (isCompressing) {
+      abortControllerRef.current?.abort();
+    }
+    onClose();
+  };
+
+  const progressPct =
+    progress && progress.total > 0
+      ? Math.max(0, Math.min(100, Math.round((progress.current / progress.total) * 100)))
+      : 0;
+
+  const savedPct = useMemo(() => {
+    if (!result || result.originalSize <= 0) return 0;
+    const raw = ((result.originalSize - result.compressedSize) / result.originalSize) * 100;
+    return Math.max(0, Math.round(raw));
+  }, [result]);
+
+  const compressionOptions: Array<{
+    id: PdfCompressionLevel;
+    title: string;
+    badge: string;
+    description: string;
+  }> = [
+    {
+      id: 'lossless',
+      title: 'Lossless (Uneditable Copy)',
+      badge: '0% visual loss',
+      description:
+        'Flattens annotations & form fields, strips editable .hez project data, thumbnails & private app data.',
+    },
+    {
+      id: 'basic',
+      title: 'Basic Compression',
+      badge: 'Recommended',
+      description:
+        'Downsamples images above 190 ppi to 175 ppi (High JPEG); best for emailing.',
+    },
+    {
+      id: 'strong',
+      title: 'Strong Compression',
+      badge: 'Smallest file',
+      description:
+        'Downsamples images above 150 ppi to 125 ppi (Medium JPEG) for smaller files.',
+    },
+  ];
+
+  return (
+    <ModalShell
+      title="Compress PDF"
+      onClose={handleRequestClose}
+      maxWidth="max-w-lg"
+      overlayId="compress-pdf-modal"
+    >
+      <div className="space-y-4">
+        <div className="flex items-center justify-between text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-3 py-2">
+          <span className="truncate font-medium text-slate-800" title={fileName}>
+            {fileName || 'Document.pdf'}
+          </span>
+          <span className="font-mono tabular-nums text-[11px] text-slate-500 shrink-0 ml-3">
+            Original: {formatCompactFileSize(sourcePdfBytes.byteLength)}
+          </span>
+        </div>
+
+        {/* Compression Level Selector */}
+        <div className="space-y-2">
+          <label className="block text-xs font-semibold text-slate-700">
+            Compression Level
+          </label>
+          <div className="space-y-2">
+            {compressionOptions.map((opt) => {
+              const selected = level === opt.id;
+              return (
+                <div
+                  key={opt.id}
+                  onClick={() => handleOptionChange(() => setLevel(opt.id))}
+                  className={`rounded-lg border p-2.5 transition-colors ${
+                    isCompressing || isSaving ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'
+                  } ${
+                    selected
+                      ? 'border-blue-500 bg-blue-50/50'
+                      : 'border-slate-200 bg-white hover:bg-slate-50'
+                  }`}
+                >
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="hez-compress-level"
+                      checked={selected}
+                      disabled={isCompressing || isSaving}
+                      onChange={() => handleOptionChange(() => setLevel(opt.id))}
+                      className="mt-0.5 accent-blue-600 shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900">{opt.title}</span>
+                        <span
+                          className={`text-[10px] font-medium px-1.5 py-0.5 rounded shrink-0 ${
+                            selected
+                              ? 'bg-blue-100 text-blue-800'
+                              : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {opt.badge}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
+                        {opt.description}
+                      </p>
+                    </div>
+                  </label>
+
+                  {opt.id === 'strong' && selected && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="mt-2 pt-2 pl-6 border-t border-blue-200/70"
+                    >
+                      <label className="flex items-center gap-2 text-xs text-slate-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={grayscale}
+                          disabled={isCompressing || isSaving}
+                          onChange={(e) =>
+                            handleOptionChange(() => setGrayscale(e.target.checked))
+                          }
+                          className="accent-blue-600"
+                        />
+                        <span className="font-medium">Convert images to Grayscale</span>
+                      </label>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Conditional Embedded Attachments Removal Checkbox */}
+        {attachments.count > 0 && (
+          <div className="p-2.5 rounded-md border border-slate-200 bg-slate-50/70">
+            <label className="flex items-center gap-2 text-xs text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={removeAttachments}
+                disabled={isCompressing || isSaving}
+                onChange={(e) =>
+                  handleOptionChange(() => setRemoveAttachments(e.target.checked))
+                }
+                className="accent-blue-600 shrink-0"
+              />
+              <Paperclip className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span className="font-medium">
+                Remove embedded file attachments ({attachments.count} file(s) ·{' '}
+                {formatAttachmentSizeMb(attachments.totalBytes)} MB)
+              </span>
+            </label>
+          </div>
+        )}
+
+        {/* Error Display */}
+        {errorMessage && (
+          <div className="flex items-start gap-2 p-2.5 rounded-md border border-red-200 bg-red-50 text-xs text-red-800">
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+            <span>{errorMessage}</span>
+          </div>
+        )}
+
+        {/* Progress Bar */}
+        {isCompressing && (
+          <div className="p-3 rounded-md border border-blue-200 bg-blue-50/50 space-y-2">
+            <div className="flex items-center justify-between text-xs text-slate-700">
+              <span className="flex items-center gap-1.5 font-medium truncate">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                <span className="truncate">{progress?.stage || 'Compressing PDF...'}</span>
+              </span>
+              <span className="font-mono tabular-nums text-[11px] text-slate-500 ml-2 shrink-0">
+                {progressPct}%
+              </span>
+            </div>
+            <div className="w-full h-1.5 bg-blue-100 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-blue-600 rounded-full transition-all duration-150"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Before -> After Readout */}
+        {result && !isCompressing && (
+          <div className="p-3 rounded-lg border border-emerald-200 bg-emerald-50/70 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-semibold text-emerald-900">
+                <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>Compression Complete</span>
+              </span>
+              <span className="text-xs font-mono font-semibold tabular-nums text-emerald-800">
+                {formatCompactFileSize(result.originalSize)} →{' '}
+                {formatCompactFileSize(result.compressedSize)} (Saved {savedPct}%)
+              </span>
+            </div>
+            {(level === 'basic' || level === 'strong') && result.imagesCompressed === 0 ? (
+              <p className="text-[11px] text-emerald-800">
+                No large images found — structural cleanup saved {savedPct}%.
+              </p>
+            ) : result.imagesCompressed > 0 ? (
+              <p className="text-[11px] text-emerald-800">
+                Optimized {result.imagesCompressed} of {result.imagesEvaluated} evaluated image
+                {result.imagesEvaluated === 1 ? '' : 's'}. Transparent stamps and logos were preserved.
+              </p>
+            ) : (
+              <p className="text-[11px] text-emerald-800">
+                Uneditable lossless copy ready. Your original working file remains unchanged.
+              </p>
+            )}
+          </div>
+        )}
+
+        {/* Footer Actions */}
+        <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-200">
+          <span className="text-[11px] text-slate-500">
+            Saves as a separate copy without overwriting your master PDF.
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            {isCompressing ? (
+              <button
+                type="button"
+                onClick={handleCancelCompression}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+              >
+                Cancel
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={handleRequestClose}
+                  className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md cursor-pointer disabled:opacity-40"
+                >
+                  Close
+                </button>
+                {result ? (
+                  <button
+                    type="button"
+                    disabled={isSaving}
+                    onClick={() => void handleSaveCopy()}
+                    className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-md shadow-xs cursor-pointer disabled:opacity-40"
+                  >
+                    {isSaving ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isSaving ? 'Saving...' : 'Save Compressed Copy...'}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleRunCompression()}
+                    className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs cursor-pointer"
+                  >
+                    <Minimize2 className="w-3.5 h-3.5" />
+                    <span>Compress</span>
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
 
 
