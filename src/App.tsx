@@ -1149,16 +1149,30 @@ export default function App() {
   const tabStripContainerRef = useRef<HTMLDivElement | null>(null);
   const tabElementRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [tabStripWidth, setTabStripWidth] = useState<number>(0);
-  const [tabDragVisual, setTabDragVisual] = useState<{ tabId: string; offsetX: number } | null>(
-    null
-  );
+  const [tabDragVisual, setTabDragVisual] = useState<{
+    tabId: string;
+    offsetX: number;
+    isDetaching?: boolean;
+  } | null>(null);
+  const [tabDetachPreview, setTabDetachPreview] = useState<{
+    tabId: string;
+    fileName: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const detachTabToNewWindowRef = useRef<((tabId: string) => Promise<void>) | null>(null);
   const tabPointerDragRef = useRef<{
     tabId: string;
+    fileName: string;
     pointerId: number;
     startClientX: number;
+    startClientY: number;
     originClientX: number;
     isDragging: boolean;
     didReorder: boolean;
+    canDetach: boolean;
+    isDetaching: boolean;
+    stripRect: { left: number; right: number; top: number; bottom: number } | null;
     tabWidth: number;
     gapPx: number;
     stripMinLeft: number;
@@ -1947,6 +1961,149 @@ export default function App() {
       }
     }
   }, [stamps, activeSignature, activeStamp]);
+
+  // Cross-window settings sync: reload persisted settings whenever another HezPDF window updates localStorage
+  useEffect(() => {
+    const syncGeneralSettings = () => {
+      const nextGeneral = loadInitialGeneralAppSettings();
+      setGeneralSettings(nextGeneral);
+      if (nextGeneral.permanentInsertionMode) {
+        setInsertionMode(false);
+        setInsertionModalOpen(false);
+      }
+    };
+
+    const syncToolStyles = () => {
+      const loadedStyles = loadToolStyles(INITIAL_TOOL_STYLES);
+      defaultDistanceStyleRef.current =
+        loadedStyles.distance || INITIAL_TOOL_STYLES.distance || DEFAULT_STYLE;
+      if (viewModeRef.current === 'blueprint') {
+        setToolStyles({
+          ...loadedStyles,
+          distance: loadBlueprintDistanceToolStyle(defaultDistanceStyleRef.current),
+        });
+      } else {
+        setToolStyles(loadedStyles);
+      }
+    };
+
+    const handleStorage = (e: StorageEvent) => {
+      const key = e.key;
+      const syncAll = key === null;
+
+      if (syncAll || key === 'hezpdf.generalSettings.v1' || key === RAM_TARGET_STORAGE_KEY) {
+        syncGeneralSettings();
+      }
+      if (syncAll || key === 'hezpdf.toolSnapSettings.v1') {
+        setToolSnapSettings(loadToolSnapSettings());
+      }
+      if (syncAll || key === 'hezpdf.globalSnapEnabled.v1') {
+        setGlobalSnapEnabled(loadGlobalSnapEnabled());
+      }
+      if (syncAll || key === 'hezpdf.snapProximity.v1') {
+        setSnapProximity(loadSnapProximity());
+      }
+      if (syncAll || key === 'hezpdf.snapOffsets.v1') {
+        setSnapOffsetSettings(loadSnapOffsetSettings());
+      }
+      if (syncAll || key === 'hezpdf.toolStyles.v1') {
+        syncToolStyles();
+      }
+      if (syncAll || key === 'hezpdf.blueprintDistanceToolStyle.v1') {
+        if (viewModeRef.current === 'blueprint') {
+          const nextBpDist = loadBlueprintDistanceToolStyle(defaultDistanceStyleRef.current);
+          setToolStyles((prev) => ({ ...prev, distance: nextBpDist }));
+        }
+      }
+      if (syncAll || key === 'hezpdf.nudgeStepPt.v1') {
+        setNudgeStepPt(loadNudgeStepPt(2));
+      }
+      if (syncAll || key === 'hezpdf.distanceScale.v1') {
+        if (viewModeRef.current !== 'blueprint') {
+          setDistanceScale(loadDistanceScale(DEFAULT_DISTANCE_SCALE));
+        }
+      }
+      if (syncAll || key === 'hezpdf.blueprintDistanceScale.v1') {
+        if (viewModeRef.current === 'blueprint') {
+          setDistanceScale(loadBlueprintDistanceScale(DEFAULT_BLUEPRINT_DISTANCE_SCALE));
+        }
+      }
+      if (syncAll || key === 'hezpdf.measureSettings.v1') {
+        if (viewModeRef.current !== 'blueprint') {
+          setMeasureSettings(loadMeasureSettings(DEFAULT_MEASURE_SETTINGS));
+        }
+      }
+      if (syncAll || key === 'hezpdf.blueprintMeasureSettings.v1') {
+        if (viewModeRef.current === 'blueprint') {
+          setMeasureSettings(loadBlueprintMeasureSettings(DEFAULT_MEASURE_SETTINGS));
+        }
+      }
+      if (syncAll || key === 'hezpdf.toolPresets.v1') {
+        setToolPresets(loadToolPresets(DEFAULT_TOOL_PRESETS));
+      }
+      if (syncAll || key === 'hezpdf.toolActivePresets.v1') {
+        setToolActivePresets(loadToolActivePresets());
+      }
+      if (syncAll || key === 'hezpdf.toolCapLinkSettings.v1') {
+        setToolCapLinkSettings(loadToolCapLinkSettings(INITIAL_TOOL_CAP_LINK_SETTINGS));
+      }
+      if (syncAll || key === 'hezpdf.symbolAlignments.v1') {
+        setSymbolAlignments(loadSymbolAlignments(DEFAULT_SYMBOL_ALIGNMENTS));
+      }
+      if (syncAll || key === 'hezpdf.toolLineCapLists.v1') {
+        setToolLineCapLists(loadToolLineCapLists());
+      }
+      if (syncAll || key === 'hezpdf.savedTextEntries.v1') {
+        setSavedTextEntries(loadSavedTextEntries());
+      }
+      if (syncAll || key === 'hezpdf.savedTextPins.v1') {
+        setSavedTextPins(loadSavedTextPins());
+      }
+      if (syncAll || key === 'hezpdf.pagesPanel.v1') {
+        setPagesPanelState(loadPagesPanelState());
+      }
+      if (syncAll || key === 'hezpdf.quickTagSettings.v1') {
+        setQuickTagSettings(loadQuickTagSettings());
+      }
+      if (syncAll || key === 'hezpdf.pageQueueHotkeys.v1') {
+        setPageQueueHotkeys(loadPageQueueHotkeys());
+      }
+      if (syncAll || key === 'hezpdf.stamps.v1') {
+        setStamps(loadStamps(DEFAULT_STAMPS));
+      }
+      if (syncAll || key === 'hezpdf_show_unsnapped_crosshairs') {
+        try {
+          const saved = syncAll ? localStorage.getItem('hezpdf_show_unsnapped_crosshairs') : e.newValue;
+          setShowUnsnappedCrosshairs(saved === null ? true : saved !== 'false');
+        } catch {
+          setShowUnsnappedCrosshairs(true);
+        }
+      }
+      if (syncAll || key === 'hezpdf_text_select_include_text_annots') {
+        try {
+          const saved = syncAll
+            ? localStorage.getItem('hezpdf_text_select_include_text_annots')
+            : e.newValue;
+          setTextSelectIncludeTextAnnots(saved === 'true');
+        } catch {
+          setTextSelectIncludeTextAnnots(false);
+        }
+      }
+      if (syncAll || key === 'hezpdf_text_select_copy_format') {
+        try {
+          const saved = syncAll
+            ? localStorage.getItem('hezpdf_text_select_copy_format')
+            : e.newValue;
+          setTextSelectCopyFormat(saved === 'rich' ? 'rich' : 'plain');
+        } catch {
+          setTextSelectCopyFormat('plain');
+        }
+      }
+    };
+
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, []);
 
   // Search & Highlight
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
@@ -5587,7 +5744,7 @@ export default function App() {
     };
   }, []);
 
-  // Chrome-style pointer-event live dragging to reorder open document tabs (avoids HTML5 DnD conflicts on WebView2)
+  // Chrome-style pointer-event live dragging to reorder open document tabs & Drop-to-Detach (avoids HTML5 DnD conflicts on WebView2)
   const handleTabPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>, tabId: string) => {
       if (e.button !== 0) return;
@@ -5597,13 +5754,22 @@ export default function App() {
       tabPointerCleanupRef.current?.();
       tabPointerCleanupRef.current = null;
 
+      const draggedTab = docTabsRef.current.find((t) => t.id === tabId);
+      const canDetach =
+        docTabsRef.current.length >= 2 && Boolean(getDesktopBridge()?.openFilesInNewWindow);
+
       const dragState = {
         tabId,
+        fileName: draggedTab?.fileName || 'Document.pdf',
         pointerId: e.pointerId,
         startClientX: e.clientX,
+        startClientY: e.clientY,
         originClientX: e.clientX,
         isDragging: false,
         didReorder: false,
+        canDetach,
+        isDetaching: false,
+        stripRect: null as { left: number; right: number; top: number; bottom: number } | null,
         tabWidth: 0,
         gapPx: 4,
         stripMinLeft: 0,
@@ -5618,7 +5784,13 @@ export default function App() {
         if (!drag || moveEvent.pointerId !== drag.pointerId) return;
 
         if (!drag.isDragging) {
-          if (Math.abs(moveEvent.clientX - drag.startClientX) < 5) {
+          const moveDist = drag.canDetach
+            ? Math.hypot(
+                moveEvent.clientX - drag.startClientX,
+                moveEvent.clientY - drag.startClientY
+              )
+            : Math.abs(moveEvent.clientX - drag.startClientX);
+          if (moveDist < 5) {
             return;
           }
           const tabs = docTabsRef.current;
@@ -5651,6 +5823,15 @@ export default function App() {
             return;
           }
 
+          const rawStripRect = tabStripContainerRef.current?.getBoundingClientRect();
+          drag.stripRect = rawStripRect
+            ? {
+                left: rawStripRect.left,
+                right: rawStripRect.right,
+                top: rawStripRect.top,
+                bottom: rawStripRect.bottom,
+              }
+            : null;
           drag.isDragging = true;
           drag.tabWidth = draggedWidth;
           drag.gapPx = measuredGap ?? 4;
@@ -5661,6 +5842,31 @@ export default function App() {
           document.body.style.userSelect = 'none';
           setTabModeMenu(null);
           setTabContextMenu(null);
+        }
+
+        // Check Drop-to-Detach thresholds when dragging with >= 2 tabs on desktop
+        if (drag.canDetach && drag.stripRect && docTabsRef.current.length >= 2) {
+          const pastDown = moveEvent.clientY > drag.stripRect.bottom + 36;
+          const pastLeft = moveEvent.clientX < drag.stripRect.left - 48;
+          const pastRight = moveEvent.clientX > drag.stripRect.right + 48;
+          const shouldDetach = pastDown || pastLeft || pastRight;
+
+          if (shouldDetach) {
+            drag.isDetaching = true;
+            setTabDragVisual({ tabId: drag.tabId, offsetX: 0, isDetaching: true });
+            setTabDetachPreview({
+              tabId: drag.tabId,
+              fileName: drag.fileName,
+              x: moveEvent.clientX,
+              y: moveEvent.clientY,
+            });
+            return;
+          }
+
+          if (drag.isDetaching) {
+            drag.isDetaching = false;
+            setTabDetachPreview(null);
+          }
         }
 
         const currentTabs = docTabsRef.current;
@@ -5753,10 +5959,10 @@ export default function App() {
           setDocTabs(workingTabs);
         }
 
-        setTabDragVisual({ tabId: drag.tabId, offsetX: clampedDeltaX });
+        setTabDragVisual({ tabId: drag.tabId, offsetX: clampedDeltaX, isDetaching: false });
       };
 
-      const finishDrag = (endEvent?: PointerEvent) => {
+      const finishDrag = (endEvent?: PointerEvent, cancelled = false) => {
         const drag = tabPointerDragRef.current;
         if (!drag) return;
         if (endEvent && endEvent.pointerId !== drag.pointerId) return;
@@ -5764,16 +5970,23 @@ export default function App() {
         window.removeEventListener('pointermove', onPointerMove);
         window.removeEventListener('pointerup', onPointerUp);
         window.removeEventListener('pointercancel', onPointerCancel);
+        window.removeEventListener('keydown', onKeyDown, true);
         tabPointerCleanupRef.current = null;
         tabPointerDragRef.current = null;
 
         if (drag.isDragging) {
           document.body.style.userSelect = drag.prevBodyUserSelect;
           setTabDragVisual(null);
+          setTabDetachPreview(null);
           suppressNextTabClickRef.current = true;
           window.setTimeout(() => {
             suppressNextTabClickRef.current = false;
           }, 0);
+
+          if (!cancelled && drag.isDetaching) {
+            void detachTabToNewWindowRef.current?.(drag.tabId);
+            return;
+          }
 
           if (drag.didReorder) {
             const finalTabs = docTabsRef.current;
@@ -5787,13 +6000,22 @@ export default function App() {
         }
       };
 
-      const onPointerUp = (upEvent: PointerEvent) => finishDrag(upEvent);
-      const onPointerCancel = (cancelEvent: PointerEvent) => finishDrag(cancelEvent);
+      const onPointerUp = (upEvent: PointerEvent) => finishDrag(upEvent, false);
+      const onPointerCancel = (cancelEvent: PointerEvent) => finishDrag(cancelEvent, true);
+      const onKeyDown = (keyEvent: KeyboardEvent) => {
+        if (keyEvent.key !== 'Escape') return;
+        const drag = tabPointerDragRef.current;
+        if (!drag || !drag.isDragging) return;
+        keyEvent.preventDefault();
+        keyEvent.stopPropagation();
+        finishDrag(undefined, true);
+      };
 
       window.addEventListener('pointermove', onPointerMove);
       window.addEventListener('pointerup', onPointerUp);
       window.addEventListener('pointercancel', onPointerCancel);
-      tabPointerCleanupRef.current = () => finishDrag();
+      window.addEventListener('keydown', onKeyDown, true);
+      tabPointerCleanupRef.current = () => finishDrag(undefined, true);
     },
     [buildActiveTabSnapshot]
   );
@@ -5963,6 +6185,20 @@ export default function App() {
             persistedIds
           );
           hydrateTabToWorkspace(nextTab);
+        } else if (generalSettingsRef.current.openPdfsInNewWindow && isTauriRuntime()) {
+          void (async () => {
+            try {
+              const lastWindow = await isLastTauriWindow();
+              const desktop = getDesktopBridge();
+              if (!lastWindow && desktop?.forceCloseWindow) {
+                await desktop.forceCloseWindow();
+                return;
+              }
+            } catch (err) {
+              console.warn('Failed to close empty HezPDF window:', err);
+            }
+            resetWorkspaceToCleanEmpty();
+          })();
         } else {
           resetWorkspaceToCleanEmpty();
         }
@@ -7801,6 +8037,57 @@ export default function App() {
     return { outBytes, sanitizationSummary };
   };
 
+  // Detach a dragged tab into a new HezPDF desktop window while preserving unsaved editable .hez state
+  const handleDetachTabToNewWindow = async (tabId: string): Promise<void> => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.openFilesInNewWindow) return;
+
+    const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
+    if (snapshotTabs.length < 2) return;
+    const tab = snapshotTabs.find((t) => t.id === tabId);
+    if (!tab) return;
+
+    try {
+      const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
+      const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+      if (!workingBytes) return;
+
+      const isDirty = Boolean(dirtyTabIdsRef.current[tab.id]);
+      const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
+      const outName = tab.fileName || 'Document.pdf';
+      let bytesToSend: Uint8Array = workingBytes;
+      let pathToSend: string | null = hasSavedPath ? tab.filePath! : null;
+
+      if (isDirty || !hasSavedPath) {
+        const stepLogs: string[] = [];
+        const { outBytes } = await buildExportPdfBytesForTab(
+          tab,
+          outName,
+          stepLogs,
+          workingBytes
+        );
+        bytesToSend = outBytes;
+        if (isDirty) {
+          pathToSend = null;
+        }
+      }
+
+      const opened = await desktop.openFilesInNewWindow(
+        [{ name: outName, bytes: bytesToSend, path: pathToSend }],
+        { dropAtCursor: true }
+      );
+      if (opened) {
+        executeCloseDocTab(tab.id);
+      } else {
+        showToast('Could not open tab in a new window.');
+      }
+    } catch (err) {
+      console.error(`Failed to detach tab "${tab.fileName}" into a new window:`, err);
+      showToast('Could not detach tab into a new window.');
+    }
+  };
+  detachTabToNewWindowRef.current = handleDetachTabToNewWindow;
+
   // Save a single dirty tab during desktop window-close confirmation (returns false if cancelled or failed)
   const saveDirtyTabForClose = async (tab: PdfDocumentTab): Promise<boolean> => {
     const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
@@ -8566,6 +8853,274 @@ export default function App() {
         })
       );
       showToast('Failed to save PDF — opened diagnostic report.');
+      return { saved: false };
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  // Save As for any open tab by ID (used for inline saving dirty open tabs in Email & Compress modal)
+  const handleSaveTabAsById = async (tabId: string): Promise<EmailSaveActionResult> => {
+    if (tabId === activeDocTabIdRef.current) {
+      return handleSaveAsPdf();
+    }
+    const tab = docTabsRef.current.find((t) => t.id === tabId);
+    if (!tab || isBusy || Boolean(deskewJobsByTab[tabId])) {
+      return { saved: false };
+    }
+
+    const desktop = getDesktopBridge();
+    const stepLogs: string[] = [];
+    setIsBusy(true);
+    try {
+      const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
+      const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+      if (!workingBytes) return { saved: false };
+
+      const suggestedName = resolveOutputPdfFilename(
+        generalSettingsRef.current.saveAsFilenameTemplate,
+        tab.fileName,
+        '{name}'
+      );
+      const cleanSnapshot = {
+        pdfBytes: workingBytes,
+        annotations: tab.annotations || [],
+        ocrBlocks: tab.ocrBlocks || [],
+        pageQueues: tab.pageQueues || [],
+      };
+
+      if (desktop?.saveFileAsDialog) {
+        const { outBytes, sanitizationSummary } = await buildExportPdfBytesForTab(
+          tab,
+          suggestedName,
+          stepLogs,
+          workingBytes
+        );
+        const savedResult = await desktop.saveFileAsDialog({
+          defaultName: suggestedName,
+          defaultDir: dirnameFromPath(tab.filePath),
+          bytes: outBytes,
+        });
+        if (!savedResult) {
+          return { saved: false };
+        }
+        const nextName = savedResult.name || suggestedName;
+        const now = Date.now();
+        persistTabFilePath(tab.id, savedResult.path);
+        setDocTabs((prevTabs) => {
+          const nextTabs = prevTabs.map((t) => {
+            if (t.id !== tab.id) return t;
+            const updated: PdfDocumentTab = {
+              ...t,
+              fileName: nextName,
+              filePath: savedResult.path,
+              updatedAt: now,
+            };
+            void savePersistedTabState(extractTabStateForStorage(updated));
+            return updated;
+          });
+          docTabsRef.current = nextTabs;
+          return nextTabs;
+        });
+        markTabClean(tab.id, cleanSnapshot);
+        notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary);
+        return {
+          saved: true,
+          fileName: nextName,
+          filePath: savedResult.path,
+          savedBytes: outBytes,
+        };
+      }
+
+      const picker = (window as WindowWithFileSavePicker).showSaveFilePicker;
+      let pickedHandle: BrowserFileSystemFileHandle | null = null;
+      if (typeof picker === 'function') {
+        try {
+          pickedHandle = await picker({
+            suggestedName,
+            types: [
+              {
+                description: 'PDF Document',
+                accept: { 'application/pdf': ['.pdf'] },
+              },
+            ],
+          });
+        } catch (err) {
+          const errName = err instanceof Error ? err.name : '';
+          if (errName === 'AbortError') {
+            return { saved: false };
+          }
+          pickedHandle = null;
+        }
+      }
+
+      const outName = pickedHandle?.name || suggestedName;
+      const { outBytes, sanitizationSummary } = await buildExportPdfBytesForTab(
+        tab,
+        outName,
+        stepLogs,
+        workingBytes
+      );
+      if (pickedHandle) {
+        const copy = new Uint8Array(outBytes.byteLength);
+        copy.set(outBytes);
+        const writable = await pickedHandle.createWritable();
+        await writable.write(copy);
+        await writable.close();
+        savedFileHandleByTabRef.current[tab.id] = pickedHandle;
+      } else {
+        triggerDownload(outBytes, outName);
+      }
+
+      const now = Date.now();
+      setDocTabs((prevTabs) => {
+        const nextTabs = prevTabs.map((t) => {
+          if (t.id !== tab.id) return t;
+          const updated: PdfDocumentTab = {
+            ...t,
+            fileName: outName,
+            updatedAt: now,
+          };
+          void savePersistedTabState(extractTabStateForStorage(updated));
+          return updated;
+        });
+        docTabsRef.current = nextTabs;
+        return nextTabs;
+      });
+      markTabClean(tab.id, cleanSnapshot);
+      notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+      return {
+        saved: true,
+        fileName: outName,
+        filePath: null,
+        savedBytes: outBytes,
+      };
+    } catch (err) {
+      console.error(`Failed to Save As tab "${tab.fileName}":`, err);
+      setExportDiagnostic(
+        buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+          fileName: tab.fileName || 'document.pdf',
+          pageCount: Math.max(1, Object.keys(tab.pageDimensions || {}).length),
+          pdfByteLength: tab.pdfBytes?.byteLength ?? 0,
+          annotations: tab.annotations || [],
+        })
+      );
+      showToast(`Failed to save ${tab.fileName || 'document.pdf'} — opened diagnostic report.`);
+      return { saved: false };
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  // In-place Save for any open tab by ID (used for inline saving dirty open tabs in Email & Compress modal)
+  const handleSaveTabInPlaceById = async (tabId: string): Promise<EmailSaveActionResult> => {
+    if (tabId === activeDocTabIdRef.current) {
+      return handleSavePdf();
+    }
+    const tab = docTabsRef.current.find((t) => t.id === tabId);
+    if (!tab || isBusy || Boolean(deskewJobsByTab[tabId])) {
+      return { saved: false };
+    }
+
+    const desktop = getDesktopBridge();
+    const existingHandle = savedFileHandleByTabRef.current[tab.id];
+    const canOverwriteDesktop = Boolean(desktop?.saveFileInPlace && tab.filePath);
+
+    if (!canOverwriteDesktop && !existingHandle) {
+      return handleSaveTabAsById(tabId);
+    }
+
+    const stepLogs: string[] = [];
+    setIsBusy(true);
+    try {
+      const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
+      const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+      if (!workingBytes) return { saved: false };
+
+      const cleanSnapshot = {
+        pdfBytes: workingBytes,
+        annotations: tab.annotations || [],
+        ocrBlocks: tab.ocrBlocks || [],
+        pageQueues: tab.pageQueues || [],
+      };
+
+      if (canOverwriteDesktop && desktop?.saveFileInPlace && tab.filePath) {
+        const outName =
+          tab.fileName ||
+          resolveOutputPdfFilename(
+            generalSettingsRef.current.saveAsFilenameTemplate,
+            tab.fileName,
+            '{name}'
+          );
+        const { outBytes, sanitizationSummary } = await buildExportPdfBytesForTab(
+          tab,
+          outName,
+          stepLogs,
+          workingBytes
+        );
+        await desktop.saveFileInPlace(tab.filePath, outBytes);
+        markTabClean(tab.id, cleanSnapshot);
+        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+        return {
+          saved: true,
+          fileName: outName,
+          filePath: tab.filePath,
+          savedBytes: outBytes,
+        };
+      }
+
+      if (existingHandle) {
+        const outName =
+          existingHandle.name ||
+          tab.fileName ||
+          resolveOutputPdfFilename(
+            generalSettingsRef.current.saveAsFilenameTemplate,
+            tab.fileName,
+            '{name}'
+          );
+        const { outBytes, sanitizationSummary } = await buildExportPdfBytesForTab(
+          tab,
+          outName,
+          stepLogs,
+          workingBytes
+        );
+        const copy = new Uint8Array(outBytes.byteLength);
+        copy.set(outBytes);
+        try {
+          const writable = await existingHandle.createWritable();
+          await writable.write(copy);
+          await writable.close();
+        } catch (writeErr) {
+          const errName = writeErr instanceof Error ? writeErr.name : '';
+          if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+            delete savedFileHandleByTabRef.current[tab.id];
+            triggerDownload(outBytes, outName);
+          } else {
+            throw writeErr;
+          }
+        }
+        markTabClean(tab.id, cleanSnapshot);
+        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+        return {
+          saved: true,
+          fileName: outName,
+          filePath: null,
+          savedBytes: outBytes,
+        };
+      }
+
+      return { saved: false };
+    } catch (err) {
+      console.error(`Failed to save tab "${tab.fileName}":`, err);
+      setExportDiagnostic(
+        buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+          fileName: tab.fileName || 'document.pdf',
+          pageCount: Math.max(1, Object.keys(tab.pageDimensions || {}).length),
+          pdfByteLength: tab.pdfBytes?.byteLength ?? 0,
+          annotations: tab.annotations || [],
+        })
+      );
+      showToast(`Failed to save ${tab.fileName || 'document.pdf'} — opened diagnostic report.`);
       return { saved: false };
     } finally {
       setIsBusy(false);
@@ -19456,6 +20011,7 @@ export default function App() {
       <div ref={topRibbonDropZoneRef} className="relative shrink-0">
       {/* 1. TOP BAR WITH QUICK ACCESS TOOLBAR & MULTI-PDF TAB STRIP */}
       <header
+        data-hezpdf-titlebar="true"
         style={{ zIndex: TOOLBAR_TIER_Z.HEADER }}
         className="relative h-[36px] px-2 bg-slate-900 text-white flex items-stretch justify-between gap-1.5 shrink-0 border-b border-slate-800"
       >
@@ -19582,6 +20138,7 @@ export default function App() {
               const isCompactTab = tabWidthPx >= 44 && tabWidthPx < 64;
               const showFullElsewhereBadge = isOpenElsewhere && tabWidthPx >= 175;
               const isDraggingThis = tabDragVisual?.tabId === tab.id;
+              const isDetachingThis = isDraggingThis && Boolean(tabDragVisual?.isDetaching);
               const dragOffsetX = isDraggingThis ? tabDragVisual.offsetX : 0;
               const tooltipBase = tab.filePath ? `${tab.fileName}\n${tab.filePath}` : tab.fileName;
               const tabTooltip = isOpenElsewhere
@@ -19670,7 +20227,9 @@ export default function App() {
                   title={tabTooltip}
                   className={`relative group h-full pt-1 flex items-end select-none shrink-0 ${
                     isDraggingThis
-                      ? 'z-30 cursor-grabbing will-change-transform'
+                      ? isDetachingThis
+                        ? 'z-30 cursor-grabbing opacity-45'
+                        : 'z-30 cursor-grabbing will-change-transform'
                       : 'cursor-pointer'
                   }`}
                 >
@@ -21188,6 +21747,8 @@ export default function App() {
             ocrBlocks={ocrBlocks}
             onSaveInPlace={handleSavePdf}
             onSaveAs={handleSaveAsPdf}
+            onSaveTabInPlace={handleSaveTabInPlaceById}
+            onSaveTabAs={handleSaveTabAsById}
             onExtractCurrentPageSaveAs={handleExtractCurrentPageForEmail}
             onSaveCompressedCopy={handleSaveCompressedCopy}
             onClose={() => setEmailModalOpen(false)}
@@ -21913,6 +22474,60 @@ export default function App() {
                   >
                     {closeConfirmSaving ? 'Saving...' : 'Save'}
                   </button>
+                </div>
+              </div>
+            </div>
+          );
+        }}
+      </OverlayPortal>
+
+      {/* Drop-to-Detach Mini HezPDF Window Preview Pill */}
+      <OverlayPortal id="tab-detach-preview-pill" open={Boolean(tabDetachPreview)}>
+        {() => {
+          if (!tabDetachPreview) return null;
+          const cardWidth = 240;
+          const cardHeight = 84;
+          const left = Math.max(
+            8,
+            Math.min(tabDetachPreview.x + 14, window.innerWidth - cardWidth - 8)
+          );
+          const top = Math.max(
+            8,
+            Math.min(tabDetachPreview.y + 14, window.innerHeight - cardHeight - 8)
+          );
+          return (
+            <div
+              style={{
+                left: `${left}px`,
+                top: `${top}px`,
+                zIndex: OVERLAY_TIER_Z.TOAST + 120,
+              }}
+              className="fixed w-[240px] rounded-lg overflow-hidden border border-slate-700/60 bg-white shadow-2xl pointer-events-none select-none"
+            >
+              {/* Miniature dark slate HezPDF titlebar */}
+              <div className="h-6 px-2 bg-slate-900 flex items-center justify-between gap-2">
+                <div className="mt-1 h-5 max-w-[162px] px-2 rounded-t bg-slate-50 text-slate-900 flex items-center gap-1 min-w-0">
+                  <FileText className="w-2.5 h-2.5 text-blue-600 shrink-0" />
+                  <span className="text-[10px] font-semibold truncate">
+                    {tabDetachPreview.fileName}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0" aria-hidden="true">
+                  <span className="w-1.5 h-1.5 rounded-full bg-slate-500/80" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-slate-500/80" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-slate-400/90" />
+                </div>
+              </div>
+              {/* Crisp light preview body */}
+              <div className="px-2.5 py-2 bg-white space-y-1">
+                <div className="text-[11px] font-semibold text-slate-800 truncate">
+                  {tabDetachPreview.fileName}
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-blue-600 truncate">
+                    Release to open in new window
+                  </span>
+                  <span className="text-[9px] text-slate-400 shrink-0">Esc to cancel</span>
                 </div>
               </div>
             </div>
