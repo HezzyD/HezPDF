@@ -447,6 +447,8 @@ export interface SkewEstimateResult {
   ocrBlockCountUsed: number;
 }
 
+export type ScanColorMode = 'none' | 'auto-clean' | 'whiten-background' | 'grayscale';
+
 export interface DeskewRunDiagnostics {
   pageNumber: number;
   detectedAngleDeg: number;
@@ -461,6 +463,7 @@ export interface DeskewRunDiagnostics {
   source: 'lines' | 'text-geometry' | 'none';
   outcome: 'straightened' | 'skipped-deadband' | 'reverted' | 'auto-rotated-only';
   reverted: boolean;
+  colorModeApplied?: ScanColorMode;
   classification: 'none' | 'mild' | 'significant';
   confidence: number;
   lineCountUsed: number;
@@ -544,6 +547,8 @@ export interface StraightenInspectionItem {
   postLineAngleDeg: number | null;
   postTextAngleDeg: number | null;
   notice: string;
+  colorCleaned?: boolean;
+  colorModeApplied?: ScanColorMode;
   previousPageAnnotations: PdfAnnotation[];
   previousPageDimension?: PageDimension;
   previousDetectedLines: VectorLineSnapTarget[];

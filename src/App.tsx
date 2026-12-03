@@ -74,6 +74,7 @@ import {
   PrintSettings,
   RichTextSelectionRange,
   SavedTextEntry,
+  ScanColorMode,
   SearchMatch,
   SnapOffsetSettings,
   SnapProximitySettings,
@@ -1067,6 +1068,18 @@ export default function App() {
   const [isRestoringWorkspace, setIsRestoringWorkspace] = useState<boolean>(
     () => !isSecondaryWindow && loadGeneralAppSettings().restoreTabsOnStartup
   );
+  const isRestoringWorkspaceRef = useRef<boolean>(isRestoringWorkspace);
+  isRestoringWorkspaceRef.current = isRestoringWorkspace;
+  const pendingStartupOpenFilesRef = useRef<
+    Array<{
+      files: DesktopOpenedFile[];
+      options?: {
+        targetCurrentWindow?: boolean;
+        sourceKind?: 'os' | 'drag-drop';
+        dropPosition?: { x: number; y: number };
+      };
+    }>
+  >([]);
   const [isDropZoneActive, setIsDropZoneActive] = useState<boolean>(false);
 
   // Core active PDF state
@@ -1971,7 +1984,13 @@ export default function App() {
   const [autoScanRunningByTab, setAutoScanRunningByTab] = useState<Record<string, boolean>>({});
   const [floatingWindowResetNonce, setFloatingWindowResetNonce] = useState<number>(0);
   const pageTransformHistoryByTabRef = useRef<
-    Record<string, Record<number, { coarseDeg: number; manualDeg: number; isDeskewed: boolean }>>
+    Record<
+      string,
+      Record<
+        number,
+        { coarseDeg: number; manualDeg: number; isDeskewed: boolean; isColorCleaned: boolean }
+      >
+    >
   >({});
   const [pageTransformRevision, setPageTransformRevision] = useState<number>(0);
   const [ocrBlocks, setOcrBlocks] = useState<OcrResultBlock[]>([]);
@@ -2816,6 +2835,8 @@ export default function App() {
   );
 
   const handleUndo = useCallback(() => handleUndoSteps(1), [handleUndoSteps]);
+  const handleUndoRef = useRef(handleUndo);
+  handleUndoRef.current = handleUndo;
   const handleRedo = useCallback(() => handleRedoSteps(1), [handleRedoSteps]);
 
   const undoStackForControls = useMemo<PdfAnnotation[][]>(
@@ -3133,7 +3154,14 @@ export default function App() {
   // Restore persisted IndexedDB workspace tabs on startup (skip in secondary windows or when restoreTabsOnStartup is off)
   useEffect(() => {
     if (isSecondaryWindow || !generalSettingsRef.current.restoreTabsOnStartup) {
+      isRestoringWorkspaceRef.current = false;
       setIsRestoringWorkspace(false);
+      if (pendingStartupOpenFilesRef.current.length > 0) {
+        const queued = pendingStartupOpenFilesRef.current.splice(0);
+        for (const item of queued) {
+          handleDesktopOpenFileRequestRef.current(item.files, item.options);
+        }
+      }
       return;
     }
     let cancelled = false;
@@ -3141,6 +3169,7 @@ export default function App() {
       try {
         const snapshot = await loadPersistedWorkspace();
         if (cancelled) return;
+        let activeTabListForSweep = docTabsRef.current;
         if (snapshot.tabs.length > 0) {
           const restoredBlueprintMeta = snapshot.blueprintSheetMetaByTab || {};
           const savedFilePaths = loadPersistedTabFilePaths();
@@ -3169,18 +3198,44 @@ export default function App() {
             }
             return restoredFilePath ? { ...t, filePath: restoredFilePath } : t;
           });
-          setDocTabs(normalizedTabs);
-          const initialActive =
-            normalizedTabs.find((t) => t.id === snapshot.activeTabId) || normalizedTabs[0];
-          if (initialActive) {
-            hydrateTabToWorkspace(initialActive);
+          const existingTabs = docTabsRef.current;
+          const existingIds = new Set(existingTabs.map((t) => t.id));
+          const existingPaths = new Set(
+            existingTabs
+              .map((t) => t.filePath?.trim())
+              .filter((p): p is string => Boolean(p))
+          );
+          const restoredToAdd = normalizedTabs.filter((t) => {
+            if (existingIds.has(t.id)) return false;
+            const normPath = t.filePath?.trim();
+            if (normPath && existingPaths.has(normPath)) return false;
+            return true;
+          });
+          const mergedTabs =
+            existingTabs.length > 0 ? [...restoredToAdd, ...existingTabs] : normalizedTabs;
+          docTabsRef.current = mergedTabs;
+          activeTabListForSweep = mergedTabs;
+          setDocTabs(mergedTabs);
+          if (!activeDocTabIdRef.current) {
+            const initialActive =
+              mergedTabs.find((t) => t.id === snapshot.activeTabId) || mergedTabs[0];
+            if (initialActive) {
+              hydrateTabToWorkspace(initialActive);
+            }
           }
         }
         // Sweep orphaned structural undo blobs left behind by prior crashes or closed tabs
-        void sweepStaleUndoBlobs(snapshot.tabs.map((t) => t.id));
+        void sweepStaleUndoBlobs(activeTabListForSweep.map((t) => t.id));
       } finally {
         if (!cancelled) {
+          isRestoringWorkspaceRef.current = false;
           setIsRestoringWorkspace(false);
+          if (pendingStartupOpenFilesRef.current.length > 0) {
+            const queued = pendingStartupOpenFilesRef.current.splice(0);
+            for (const item of queued) {
+              handleDesktopOpenFileRequestRef.current(item.files, item.options);
+            }
+          }
         }
       }
     })();
@@ -6498,6 +6553,7 @@ export default function App() {
       const allPages = Array.from({ length: assessment.numPages }, (_, i) => i + 1);
       const res = await estimateAndStraightenPages(allPages, {
         detectCoarseFirst: true,
+        colorMode: 'auto-clean',
         explicitContext: {
           tabId: tab.id,
           initialBytes: workingInitialBytes,
@@ -6700,7 +6756,12 @@ export default function App() {
 
       const tabHist = (pageTransformHistoryByTabRef.current[tabId] ??= {});
       for (const { pageNumber, delta } of entries) {
-        const prevHist = tabHist[pageNumber] || { coarseDeg: 0, manualDeg: 0, isDeskewed: false };
+        const prevHist = tabHist[pageNumber] || {
+          coarseDeg: 0,
+          manualDeg: 0,
+          isDeskewed: false,
+          isColorCleaned: false,
+        };
         tabHist[pageNumber] = {
           ...prevHist,
           coarseDeg: (((prevHist.coarseDeg + delta) % 360) + 360) % 360,
@@ -9281,7 +9342,12 @@ export default function App() {
         const tabHist = (pageTransformHistoryByTabRef.current[activeDocTabId] ??= {});
         const normManual = (((Math.round(delta / 90) * 90) % 360) + 360) % 360;
         targetPages.forEach((p) => {
-          const prevHist = tabHist[p] || { coarseDeg: 0, manualDeg: 0, isDeskewed: false };
+          const prevHist = tabHist[p] || {
+            coarseDeg: 0,
+            manualDeg: 0,
+            isDeskewed: false,
+            isColorCleaned: false,
+          };
           tabHist[p] = {
             ...prevHist,
             manualDeg: (((prevHist.manualDeg + normManual) % 360) + 360) % 360,
@@ -9379,7 +9445,12 @@ export default function App() {
         }
         const liveHist = (pageTransformHistoryByTabRef.current[targetTabId] ??= {});
         for (const p of targetPages) {
-          const prevHist = liveHist[p] || { coarseDeg: 0, manualDeg: 0, isDeskewed: false };
+          const prevHist = liveHist[p] || {
+            coarseDeg: 0,
+            manualDeg: 0,
+            isDeskewed: false,
+            isColorCleaned: false,
+          };
           liveHist[p] = { ...prevHist, coarseDeg: 0 };
         }
       });
@@ -9507,6 +9578,7 @@ export default function App() {
     options: {
       detectCoarseFirst?: boolean;
       skipFineDeskew?: boolean;
+      colorMode?: ScanColorMode;
       explicitContext?: {
         tabId: string;
         initialBytes: Uint8Array;
@@ -9524,8 +9596,10 @@ export default function App() {
     evaluatedCount: number;
     straightenedCount: number;
     coarseRotatedCount: number;
+    colorCleanedCount: number;
     cancelled: boolean;
   } | null> => {
+    const effectiveColorMode: ScanColorMode = options.colorMode ?? 'auto-clean';
     const tabId = options.explicitContext?.tabId ?? activeDocTabId;
     const initialBytes = options.explicitContext?.initialBytes ?? pdfBytes;
     if (!initialBytes || !tabId || targetPages.length === 0) return null;
@@ -9615,6 +9689,8 @@ export default function App() {
     let workingDetectedLines = { ...batchPreDetectedLines };
     let coarseRotatedCount = 0;
     let liveStraightenedCount = 0;
+    let colorCleanedCount = 0;
+    let colorCleanedOnlyCount = 0;
     let evaluatedCount = 0;
     let skippedDeadbandCount = 0;
     let autoRotatedOnlyCount = 0;
@@ -9947,6 +10023,35 @@ export default function App() {
             !finalSkew ||
             Math.abs(finalSkew.angleDeg) < SKEW_DEADBAND_DEG
           ) {
+            let pageColorCleaned = false;
+            if (effectiveColorMode !== 'none') {
+              const docForColor = await ensureWorkingPdfDoc();
+              await syncMidBatchRevertsIntoWorkingDoc(docForColor, pNum);
+              const tColorStart = performance.now();
+              const colorRes = await straightenPdfPage(workingBytes, transient.page, 0, {
+                pageNumber: pNum,
+                existingPdfDoc: docForColor,
+                colorMode: effectiveColorMode,
+              });
+              straightenMs = Math.round(performance.now() - tColorStart);
+              straightenRenderMs = colorRes.renderMs;
+              straightenCanvasMs = colorRes.canvasMs;
+              straightenPdfMs = colorRes.pdfSaveMs;
+              if (abortCtrl.signal.aborted) break;
+              if (colorRes.colorCleaned) {
+                pageColorCleaned = true;
+                colorCleanedCount++;
+                colorCleanedOnlyCount++;
+                workingBytes = colorRes.nextPdfBytes;
+                workingDimensions[pNum] = {
+                  pageNumber: pNum,
+                  width: colorRes.pageWidthPt,
+                  height: colorRes.pageHeightPt,
+                  rotation: 0,
+                };
+              }
+            }
+
             const nextLines = linesBefore.length > 0 ? linesBefore : workingDetectedLines[pNum];
             if (nextLines && nextLines.length > 0) {
               workingDetectedLines[pNum] = nextLines;
@@ -9973,14 +10078,22 @@ export default function App() {
               };
             }
 
-            if (coarseDelta !== 0 || (nextLines && nextLines.length > 0) || (fallbackDraftBlocks && fallbackDraftBlocks.length > 0)) {
+            const bytesMutated = coarseDelta !== 0 || pageColorCleaned;
+            if (
+              bytesMutated ||
+              (nextLines && nextLines.length > 0) ||
+              (fallbackDraftBlocks && fallbackDraftBlocks.length > 0)
+            ) {
               await runWithDeskewPdfLock(tabId, async () => {
                 if (abortCtrl.signal.aborted) return;
-                if (coarseDelta !== 0) {
+                if (bytesMutated) {
                   await ensureDeskewUndoPoint(pNum);
                   const doc = await ensureWorkingPdfDoc();
-                  await syncMidBatchRevertsIntoWorkingDoc(doc, pNum);
-                  const commitBytes = await doc.save({ useObjectStreams: false });
+                  const hadNewReverts = await syncMidBatchRevertsIntoWorkingDoc(doc, pNum);
+                  const commitBytes =
+                    pageColorCleaned && !hadNewReverts
+                      ? workingBytes
+                      : await doc.save({ useObjectStreams: false });
                   workingBytes = commitBytes;
                   pendingBinaryPersistBytes = commitBytes;
                   const nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, commitBytes);
@@ -10011,13 +10124,13 @@ export default function App() {
                       ...prev.filter((a) => a.pageNumber !== pNum),
                       ...nextPageAnnots,
                     ]);
-                    if (workingDimensions[pNum]) {
-                      setPageDimensions((prev) => ({
-                        ...prev,
-                        [pNum]: workingDimensions[pNum],
-                      }));
-                    }
                     setSearchMatches([]);
+                  }
+                  if (bytesMutated && workingDimensions[pNum]) {
+                    setPageDimensions((prev) => ({
+                      ...prev,
+                      [pNum]: workingDimensions[pNum],
+                    }));
                   }
                   if (nextLines && nextLines.length > 0) {
                     setDetectedLinesByPage((prev) => ({ ...prev, [pNum]: nextLines }));
@@ -10043,7 +10156,7 @@ export default function App() {
                           ]
                         : t.annotations;
                     const nextDims =
-                      coarseDelta !== 0 && workingDimensions[pNum]
+                      bytesMutated && workingDimensions[pNum]
                         ? { ...t.pageDimensions, [pNum]: workingDimensions[pNum] }
                         : t.pageDimensions;
                     const nextTabLines =
@@ -10062,7 +10175,7 @@ export default function App() {
                       : t.ocrPageMeta;
                     const updatedTab: PdfDocumentTab = {
                       ...t,
-                      pdfBytes: coarseDelta !== 0 ? workingBytes : t.pdfBytes,
+                      pdfBytes: bytesMutated ? workingBytes : t.pdfBytes,
                       annotations: nextAnnots,
                       pageDimensions: nextDims,
                       detectedLinesByPage: nextTabLines,
@@ -10079,10 +10192,15 @@ export default function App() {
 
             const verifyMs = verifyPreTextMs;
             const totalMs = Math.round(performance.now() - tPageStart);
-            const renderMs = lineRenderMs + textSkewRenderMs;
+            const renderMs = lineRenderMs + textSkewRenderMs + straightenRenderMs;
             const textSkewMs = fallbackDetectMs + verifyPreTextMs;
             const accountedMs =
-              pageLoadMs + coarseOrientMs + lineDetectMs + fallbackDetectMs + verifyMs;
+              pageLoadMs +
+              coarseOrientMs +
+              lineDetectMs +
+              fallbackDetectMs +
+              straightenMs +
+              verifyMs;
             const unaccountedMs = Math.max(0, totalMs - accountedMs);
 
             const diag: DeskewRunDiagnostics = {
@@ -10105,6 +10223,7 @@ export default function App() {
               source: finalSkew?.source ?? 'none',
               outcome: coarseDelta !== 0 ? 'auto-rotated-only' : 'skipped-deadband',
               reverted: false,
+              colorModeApplied: pageColorCleaned ? effectiveColorMode : undefined,
               classification: 'none',
               confidence: finalSkew?.confidence ?? 0,
               lineCountUsed: finalSkew?.lineCountUsed ?? 0,
@@ -10119,10 +10238,10 @@ export default function App() {
               textSkewMs,
               textSkewRenderMs,
               textSkewDetMs,
-              straightenMs: 0,
-              straightenRenderMs: 0,
-              straightenCanvasMs: 0,
-              straightenPdfMs: 0,
+              straightenMs,
+              straightenRenderMs,
+              straightenCanvasMs,
+              straightenPdfMs,
               verifyMs,
               verifyPreTextMs,
               verifyPostLineMs: 0,
@@ -10137,16 +10256,21 @@ export default function App() {
             if (coarseDelta !== 0) autoRotatedOnlyCount++;
             else skippedDeadbandCount++;
 
-            if (coarseDelta !== 0) {
+            if (coarseDelta !== 0 || pageColorCleaned) {
               const tabHist = (pageTransformHistoryByTabRef.current[tabId] ??= {});
               const prevHist = tabHist[pNum] || {
                 coarseDeg: 0,
                 manualDeg: 0,
                 isDeskewed: false,
+                isColorCleaned: false,
               };
               tabHist[pNum] = {
                 ...prevHist,
-                coarseDeg: (((prevHist.coarseDeg + coarseDelta) % 360) + 360) % 360,
+                coarseDeg:
+                  coarseDelta !== 0
+                    ? (((prevHist.coarseDeg + coarseDelta) % 360) + 360) % 360
+                    : prevHist.coarseDeg,
+                isColorCleaned: prevHist.isColorCleaned || pageColorCleaned,
               };
               setPageTransformRevision((n) => n + 1);
             }
@@ -10167,7 +10291,12 @@ export default function App() {
               pageNumber: pNum,
               existingPdfDoc: docForStraighten,
               returnCanvas: true,
+              colorMode: effectiveColorMode,
             });
+            const pageColorCleaned = Boolean(res.colorCleaned);
+            if (pageColorCleaned) {
+              colorCleanedCount++;
+            }
             straightenMs = Math.round(performance.now() - tStraightenStart);
             straightenRenderMs = res.renderMs;
             straightenCanvasMs = res.canvasMs;
@@ -10315,6 +10444,7 @@ export default function App() {
                 source: resolvedSource,
                 outcome: 'straightened',
                 reverted: false,
+                colorModeApplied: pageColorCleaned ? effectiveColorMode : undefined,
                 classification: finalSkew.classification,
                 confidence: finalSkew.confidence,
                 lineCountUsed: finalSkew.lineCountUsed,
@@ -10359,6 +10489,8 @@ export default function App() {
                 postLineAngleDeg,
                 postTextAngleDeg,
                 notice,
+                colorCleaned: pageColorCleaned,
+                colorModeApplied: pageColorCleaned ? effectiveColorMode : undefined,
                 previousPageAnnotations: prePageAnnotations,
                 previousPageDimension: prePageDimension,
                 previousDetectedLines: prePageDetectedLines,
@@ -10504,6 +10636,7 @@ export default function App() {
                   coarseDeg: 0,
                   manualDeg: 0,
                   isDeskewed: false,
+                  isColorCleaned: false,
                 };
                 tabHist[pNum] = {
                   ...prevHist,
@@ -10512,6 +10645,7 @@ export default function App() {
                       ? (((prevHist.coarseDeg + coarseDelta) % 360) + 360) % 360
                       : prevHist.coarseDeg,
                   isDeskewed: true,
+                  isColorCleaned: prevHist.isColorCleaned || pageColorCleaned,
                 };
                 setPageTransformRevision((n) => n + 1);
               }
@@ -10628,6 +10762,23 @@ export default function App() {
         showToast(
           `Straightened ${liveStraightenedCount} of ${sortedPages.length} pages. Use the inspection bar to review.`
         );
+      } else if (colorCleanedOnlyCount > 0) {
+        const colorToastMsg =
+          effectiveColorMode === 'whiten-background'
+            ? `Whitened scan background on ${colorCleanedOnlyCount} page${
+                colorCleanedOnlyCount === 1 ? '' : 's'
+              }`
+            : effectiveColorMode === 'grayscale'
+            ? `Converted ${colorCleanedOnlyCount} page${
+                colorCleanedOnlyCount === 1 ? '' : 's'
+              } to grayscale`
+            : coarseRotatedCount > 0
+            ? `Auto-rotated ${coarseRotatedCount} page(s) & auto-cleaned scan tint`
+            : 'Auto-cleaned scan tint';
+        showToast(colorToastMsg, {
+          label: 'Undo',
+          onClick: () => handleUndoRef.current(),
+        });
       } else if (coarseRotatedCount > 0) {
         showToast(
           options.skipFineDeskew
@@ -10635,7 +10786,11 @@ export default function App() {
             : `Auto-rotated ${coarseRotatedCount} page(s); fine skew was below ${SKEW_DEADBAND_DEG}°.`
         );
       } else if (options.skipFineDeskew) {
-        showToast('Page orientation already appears upright.');
+        showToast(
+          effectiveColorMode !== 'none'
+            ? 'Pages already appear clean and upright.'
+            : 'Page orientation already appears upright.'
+        );
       } else {
         showToast(
           options.detectCoarseFirst
@@ -10652,6 +10807,7 @@ export default function App() {
         evaluatedCount,
         straightenedCount: liveStraightenedCount,
         coarseRotatedCount,
+        colorCleanedCount,
         cancelled: wasCancelled,
       };
     } catch (err) {
@@ -10923,6 +11079,7 @@ export default function App() {
               (((tabHist[pNum].coarseDeg - item.coarseRotationAppliedDeg) % 360) + 360) % 360,
             manualDeg: tabHist[pNum].manualDeg,
             isDeskewed: false,
+            isColorCleaned: item.colorCleaned ? false : tabHist[pNum].isColorCleaned,
           };
           setPageTransformRevision((n) => n + 1);
         }
@@ -10944,6 +11101,7 @@ export default function App() {
               postTextAngleDeg: null,
               outcome: 'reverted',
               reverted: true,
+              colorModeApplied: undefined,
               timestamp: Date.now(),
             },
           },
@@ -11137,6 +11295,7 @@ export default function App() {
             postTextAngleDeg: null,
             outcome: 'reverted',
             reverted: true,
+            colorModeApplied: undefined,
             timestamp: now,
           };
         }
@@ -11156,6 +11315,7 @@ export default function App() {
                 coarseDeg: (((entry.coarseDeg - it.coarseRotationAppliedDeg) % 360) + 360) % 360,
                 manualDeg: entry.manualDeg,
                 isDeskewed: false,
+                isColorCleaned: it.colorCleaned ? false : entry.isColorCleaned,
               };
             }
           }
@@ -11223,11 +11383,13 @@ export default function App() {
     }
   };
 
-  // Manual Fix Scan runner (orientation -> deskew -> standalone detect lines -> OCR) for selected pages
+  // Manual Fix Scan runner (orientation -> deskew -> color cleanup -> standalone detect lines -> OCR) for selected pages
   const handleRunFixScan = async (params: {
     pages: number[];
     runOrientation: boolean;
     runDeskew: boolean;
+    runColorClean: boolean;
+    colorMode: ScanColorMode;
     runDetectLines: boolean;
     runOcr: boolean;
     ocrSpeedMode: OcrSpeedMode;
@@ -11239,9 +11401,11 @@ export default function App() {
       showToast('No valid pages selected.');
       return;
     }
+    const effectiveColorMode: ScanColorMode = params.runColorClean ? params.colorMode : 'none';
     if (
       !params.runOrientation &&
       !params.runDeskew &&
+      effectiveColorMode === 'none' &&
       !params.runDetectLines &&
       !params.runOcr
     ) {
@@ -11260,10 +11424,11 @@ export default function App() {
     setFixScanModalOpen(false);
     let latestBytes = pdfBytesRef.current ?? pdfBytes;
 
-    if (params.runOrientation || params.runDeskew) {
+    if (params.runOrientation || params.runDeskew || effectiveColorMode !== 'none') {
       const res = await estimateAndStraightenPages(targetPages, {
         detectCoarseFirst: params.runOrientation,
         skipFineDeskew: !params.runDeskew,
+        colorMode: effectiveColorMode,
       });
       if (!res || res.cancelled) return;
       if (!docTabsRef.current.some((t) => t.id === targetTabId)) return;
@@ -11316,11 +11481,12 @@ export default function App() {
     }
   };
 
-  // Selective Fix Scan revert (rotation / deskew / OCR / detected lines) for all or selected pages
+  // Selective Fix Scan revert (rotation / deskew / color clean / OCR / detected lines) for all or selected pages
   const handleRevertScanFix = async (params: {
     pages: number[];
     revertRotation: boolean;
     revertDeskew: boolean;
+    revertColorClean: boolean;
     revertOcr: boolean;
     revertDetectedLines: boolean;
   }) => {
@@ -11334,6 +11500,7 @@ export default function App() {
     if (
       !params.revertRotation &&
       !params.revertDeskew &&
+      !params.revertColorClean &&
       !params.revertOcr &&
       !params.revertDetectedLines
     ) {
@@ -11347,9 +11514,10 @@ export default function App() {
 
     const activeTabObj = docTabsRef.current.find((t) => t.id === targetTabId);
     const origBytes = originalRawPdfBytes || activeTabObj?.originalRawPdfBytes;
-    const geometryRevertRequested = params.revertRotation || params.revertDeskew;
+    const revertRaster = params.revertDeskew || params.revertColorClean;
+    const geometryRevertRequested = params.revertRotation || revertRaster;
     if (geometryRevertRequested && !origBytes) {
-      showToast('Original PDF snapshot is unavailable for geometry revert.');
+      showToast('Original PDF snapshot is unavailable for restoring original pages.');
       return;
     }
 
@@ -11372,7 +11540,7 @@ export default function App() {
           const tabHist = (pageTransformHistoryByTabRef.current[targetTabId] ??= {});
           const tabDiag = deskewDiagnosticsByTab[targetTabId] || {};
 
-          if (params.revertRotation && params.revertDeskew) {
+          if (params.revertRotation && revertRaster) {
             nextBytes = await restorePdfPagesFromSnapshot(curBytes, origBytes, targetPages);
             geometryChanged = true;
             for (const p of targetPages) {
@@ -11386,9 +11554,14 @@ export default function App() {
               if (totalRot !== 0) {
                 rotationDeltaByPage[p] = (360 - totalRot) % 360;
               }
-              tabHist[p] = { coarseDeg: 0, manualDeg: 0, isDeskewed: false };
+              tabHist[p] = {
+                coarseDeg: 0,
+                manualDeg: 0,
+                isDeskewed: false,
+                isColorCleaned: false,
+              };
             }
-          } else if (params.revertDeskew && !params.revertRotation) {
+          } else if (revertRaster && !params.revertRotation) {
             nextBytes = await restorePdfPagesFromSnapshot(curBytes, origBytes, targetPages);
             geometryChanged = true;
             const pagesByRot: Record<number, number[]> = {};
@@ -11403,7 +11576,12 @@ export default function App() {
               if (totalRot !== 0) {
                 (pagesByRot[totalRot] ??= []).push(p);
               }
-              tabHist[p] = { coarseDeg, manualDeg, isDeskewed: false };
+              tabHist[p] = {
+                coarseDeg,
+                manualDeg,
+                isDeskewed: false,
+                isColorCleaned: false,
+              };
             }
             for (const [rotStr, rotPages] of Object.entries(pagesByRot)) {
               const rot = Number(rotStr);
@@ -11411,7 +11589,7 @@ export default function App() {
                 nextBytes = await rotatePdfPages(nextBytes, rotPages, rot);
               }
             }
-          } else if (params.revertRotation && !params.revertDeskew) {
+          } else if (params.revertRotation && !revertRaster) {
             const restoreRawPages: number[] = [];
             const rotateBackByAngle: Record<number, number[]> = {};
             for (const p of targetPages) {
@@ -11424,16 +11602,18 @@ export default function App() {
               const isDeskewed =
                 histEntry?.isDeskewed ??
                 Boolean(diagEntry && diagEntry.outcome === 'straightened' && !diagEntry.reverted);
+              const isColorCleaned =
+                histEntry?.isColorCleaned ?? Boolean(diagEntry?.colorModeApplied);
               const totalRot = (((coarseDeg + manualDeg) % 360) + 360) % 360;
               if (totalRot === 0) continue;
               const revAngle = (360 - totalRot) % 360;
               rotationDeltaByPage[p] = revAngle;
-              if (!isDeskewed) {
+              if (!isDeskewed && !isColorCleaned) {
                 restoreRawPages.push(p);
               } else {
                 (rotateBackByAngle[revAngle] ??= []).push(p);
               }
-              tabHist[p] = { coarseDeg: 0, manualDeg: 0, isDeskewed };
+              tabHist[p] = { coarseDeg: 0, manualDeg: 0, isDeskewed, isColorCleaned };
             }
             if (restoreRawPages.length > 0) {
               nextBytes = await restorePdfPagesFromSnapshot(curBytes, origBytes, restoreRawPages);
@@ -11548,11 +11728,12 @@ export default function App() {
             nextTab[p] = {
               ...d,
               coarseRotationAppliedDeg: params.revertRotation ? 0 : d.coarseRotationAppliedDeg,
-              appliedAngleDeg: params.revertDeskew ? 0 : d.appliedAngleDeg,
+              appliedAngleDeg: revertRaster ? 0 : d.appliedAngleDeg,
               postLineAngleDeg: null,
               postTextAngleDeg: null,
-              outcome: params.revertDeskew ? 'reverted' : d.outcome,
-              reverted: params.revertDeskew ? true : d.reverted,
+              outcome: revertRaster ? 'reverted' : d.outcome,
+              reverted: revertRaster ? true : d.reverted,
+              colorModeApplied: revertRaster ? undefined : d.colorModeApplied,
               timestamp: Date.now(),
             };
           }
@@ -11667,6 +11848,7 @@ export default function App() {
       const labels: string[] = [];
       if (params.revertRotation) labels.push('rotation');
       if (params.revertDeskew) labels.push('deskew');
+      if (params.revertColorClean) labels.push('color clean');
       if (params.revertOcr) labels.push('OCR');
       if (params.revertDetectedLines) labels.push('detected lines');
       showToast(`Reverted ${labels.join(', ')} on ${targetPages.length} page(s).`);
@@ -18375,6 +18557,10 @@ export default function App() {
   };
 
   handleDesktopOpenFileRequestRef.current = (files, options) => {
+    if (isRestoringWorkspaceRef.current) {
+      pendingStartupOpenFilesRef.current.push({ files, options });
+      return;
+    }
     const prevHoveredZoneId = hoveredInsertZoneRef.current;
     const prevTopRibbonHovered = isTopRibbonDropHoveredRef.current;
     const isDragDrop = options?.sourceKind === 'drag-drop';
@@ -18640,7 +18826,7 @@ export default function App() {
       {/* 1. TOP BAR WITH QUICK ACCESS TOOLBAR & MULTI-PDF TAB STRIP */}
       <header
         style={{ zIndex: TOOLBAR_TIER_Z.HEADER }}
-        className="relative h-[36px] px-2 bg-slate-900 text-white flex items-center justify-between gap-1.5 shrink-0 border-b border-slate-800"
+        className="relative h-[36px] px-2 bg-slate-900 text-white flex items-stretch justify-between gap-1.5 shrink-0 border-b border-slate-800"
       >
         {/* Far-Left Compact Quick Access Toolbar (Save through Print) */}
         <div className="flex items-center gap-0.5 shrink-0">
@@ -18719,7 +18905,7 @@ export default function App() {
         {/* Middle + Right Tab Strip with Coverable Far-Right HezPDF Branding */}
         <div
           ref={tabStripContainerRef}
-          className="relative flex items-end min-w-0 flex-1 h-full overflow-hidden"
+          className="relative flex items-stretch min-w-0 flex-1 h-full overflow-hidden"
         >
           <div
             aria-hidden="true"
@@ -18733,16 +18919,18 @@ export default function App() {
           <div
             role="tablist"
             aria-label="Open PDF Documents"
-            className="relative z-10 flex items-end gap-1 min-w-0 flex-1 overflow-x-auto h-full"
+            className="relative z-10 flex items-stretch gap-1 min-w-0 flex-1 overflow-x-auto h-full"
           >
             <button
               type="button"
               onClick={() => void handleOpenNewBlankWindow()}
               title="New Blank Window"
               aria-label="New Blank Window"
-              className="flex items-center justify-center w-[26px] h-[28px] mb-[2px] p-0.5 bg-slate-900/90 text-slate-300 hover:text-white hover:bg-slate-800 rounded transition-colors shrink-0"
+              className="group h-full pt-1 flex items-end w-[26px] shrink-0 cursor-pointer"
             >
-              <SquarePlus className="w-[17px] h-[17px]" />
+              <span className="flex items-center justify-center w-full h-[28px] mb-[2px] p-0.5 bg-slate-900/90 text-slate-300 group-hover:text-white group-hover:bg-slate-800 rounded transition-colors">
+                <SquarePlus className="w-[17px] h-[17px]" />
+              </span>
             </button>
 
             {docTabs.map((tab) => {
@@ -18841,24 +19029,31 @@ export default function App() {
                     }
                   }}
                   title={tabTooltip}
-                  className={`relative group flex items-center h-[32px] ${
-                    isMicroTab
-                      ? 'justify-center px-0.5'
-                      : isCompactTab
-                      ? 'gap-1 px-1'
-                      : 'gap-1.5 pl-2 pr-1.5'
-                  } text-xs rounded-t-md select-none shrink-0 ${
+                  className={`relative group h-full pt-1 flex items-end select-none shrink-0 ${
                     isDraggingThis
-                      ? 'z-30 shadow-md ring-1 ring-slate-400/50 cursor-grabbing will-change-transform'
-                      : 'cursor-pointer transition-colors'
-                  } ${
-                    isActive
-                      ? isBlueprintTab
-                        ? 'bg-sky-100 text-slate-900 font-semibold border-t border-x border-sky-300'
-                        : 'bg-slate-50 text-slate-900 font-semibold border-t border-x border-slate-300/40'
-                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white border-t border-x border-slate-700/80'
+                      ? 'z-30 cursor-grabbing will-change-transform'
+                      : 'cursor-pointer'
                   }`}
                 >
+                  <div
+                    className={`relative flex items-center w-full h-full ${
+                      isMicroTab
+                        ? 'justify-center px-0.5'
+                        : isCompactTab
+                        ? 'gap-1 px-1'
+                        : 'gap-1.5 pl-2 pr-1.5'
+                    } text-xs rounded-t-md ${
+                      isDraggingThis
+                        ? 'shadow-md ring-1 ring-slate-400/50'
+                        : 'transition-colors'
+                    } ${
+                      isActive
+                        ? isBlueprintTab
+                          ? 'bg-sky-100 text-slate-900 font-semibold border-t border-x border-sky-300'
+                          : 'bg-slate-50 text-slate-900 font-semibold border-t border-x border-slate-300/40'
+                        : 'bg-slate-800 text-slate-300 group-hover:bg-slate-700 group-hover:text-white border-t border-x border-slate-700/80'
+                    }`}
+                  >
                   {isMicroTab ? (
                     <>
                       {isDirty && (
@@ -18959,6 +19154,7 @@ export default function App() {
                       </button>
                     </>
                   )}
+                  </div>
                 </div>
               );
             })}
@@ -19165,9 +19361,11 @@ export default function App() {
                 onClick={handleCreateEmptyTab}
                 title="New Tab"
                 aria-label="New Tab"
-                className="flex items-center justify-center w-[26px] h-[28px] mb-[2px] p-0.5 bg-slate-900 text-slate-300 hover:text-white hover:bg-slate-800 rounded transition-colors shrink-0"
+                className="group h-full pt-1 flex items-end w-[26px] shrink-0 cursor-pointer"
               >
-                <Plus className="w-4 h-4" />
+                <span className="flex items-center justify-center w-full h-[28px] mb-[2px] p-0.5 bg-slate-900 text-slate-300 group-hover:text-white group-hover:bg-slate-800 rounded transition-colors">
+                  <Plus className="w-4 h-4" />
+                </span>
               </button>
             )}
           </div>
@@ -20451,6 +20649,9 @@ export default function App() {
         const rotatedPages = Object.entries(tabHist)
           .filter(([, entry]) => (((entry.coarseDeg + entry.manualDeg) % 360) + 360) % 360 !== 0)
           .map(([pStr]) => Number(pStr));
+        const colorCleanedPages = Object.entries(tabHist)
+          .filter(([, entry]) => Boolean(entry.isColorCleaned))
+          .map(([pStr]) => Number(pStr));
         return (
           <FixScanModal
             currentPage={currentPage}
@@ -20458,6 +20659,7 @@ export default function App() {
             ocrPageMeta={ocrPageMeta}
             deskewDiagnostics={deskewDiagnosticsByTab[activeDocTabId] || {}}
             rotatedPages={rotatedPages}
+            colorCleanedPages={colorCleanedPages}
             hasOriginalBytes={Boolean(originalRawPdfBytes)}
             isBusy={isBusy || Boolean(deskewJobsByTab[activeDocTabId])}
             onClose={() => setFixScanModalOpen(false)}

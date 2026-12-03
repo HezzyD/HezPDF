@@ -4,6 +4,7 @@ import type {
   OcrResultBlock,
   OcrSpeedMode,
   PdfAnnotation,
+  ScanColorMode,
   SkewEstimateResult,
   SkewLineCandidate,
 } from '../types/pdf';
@@ -614,9 +615,284 @@ export function transformAnnotationsForArbitraryRotation(
   });
 }
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const denom = edge1 - edge0;
+  if (denom === 0) return x < edge0 ? 0 : 1;
+  const t = Math.max(0, Math.min(1, (x - edge0) / denom));
+  return t * t * (3 - 2 * t);
+}
+
+function histogramPercentile(hist: Int32Array, total: number, pct: number): number {
+  if (total <= 0) return 255;
+  const target = Math.max(1, Math.min(total, Math.ceil(total * pct)));
+  let accum = 0;
+  for (let i = 0; i < 256; i++) {
+    accum += hist[i];
+    if (accum >= target) return i;
+  }
+  return 255;
+}
+
 /**
- * Straightens (deskews) a single 1-indexed PDF page by rendering cleanly at high DPI,
- * rotating around page center by `correctionDeg = -skewDeg` onto crisp white paper,
+ * Applies color-safe, anti-aliasing-preserving scan cleanup directly on a rendered page canvas.
+ * Uses smooth curves (zero hard binary thresholds) so glyph edges, colored ink, stamps,
+ * and embedded photos remain crisp and faithful.
+ */
+export function applyScanColorCorrection(
+  canvas: HTMLCanvasElement,
+  mode: ScanColorMode
+): { applied: boolean; reason?: string } {
+  if (mode === 'none') {
+    return { applied: false };
+  }
+  const width = canvas.width;
+  const height = canvas.height;
+  if (width <= 0 || height <= 0) {
+    return { applied: false, reason: 'empty-canvas' };
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return { applied: false, reason: 'no-context' };
+  }
+
+  const imgData = ctx.getImageData(0, 0, width, height);
+  const data = imgData.data;
+
+  // Sample inner 86% of the page so deskew corner fills do not distort paper estimation.
+  const useInnerMargin = width >= 48 && height >= 48;
+  const startX = useInnerMargin ? Math.floor(width * 0.07) : 0;
+  const endX = useInnerMargin ? Math.ceil(width * 0.93) : width;
+  const startY = useInnerMargin ? Math.floor(height * 0.07) : 0;
+  const endY = useInnerMargin ? Math.ceil(height * 0.93) : height;
+  const sampleW = Math.max(1, endX - startX);
+  const sampleH = Math.max(1, endY - startY);
+  const stride = Math.max(1, Math.floor(Math.sqrt((sampleW * sampleH) / 25000)));
+
+  // 16x16x16 quantized RGB histogram to locate the dominant flat paper background cluster.
+  const binCounts = new Int32Array(4096);
+  const binSumR = new Float64Array(4096);
+  const binSumG = new Float64Array(4096);
+  const binSumB = new Float64Array(4096);
+  const lumaHist = new Int32Array(256);
+
+  let totalSamples = 0;
+  let darkPixels = 0;
+  let tintedDarkPixels = 0;
+
+  for (let y = startY; y < endY; y += stride) {
+    const rowOff = y * width;
+    for (let x = startX; x < endX; x += stride) {
+      const idx = (rowOff + x) * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+      const lBin = gray < 0 ? 0 : gray > 255 ? 255 : Math.round(gray);
+      lumaHist[lBin]++;
+
+      const maxC = r >= g ? (r >= b ? r : b) : g >= b ? g : b;
+      const minC = r <= g ? (r <= b ? r : b) : g <= b ? g : b;
+      const chroma = maxC - minC;
+      if (gray < 140) {
+        darkPixels++;
+        const sat = maxC > 0 ? chroma / maxC : 0;
+        if (chroma >= 12 && sat <= 0.45) {
+          tintedDarkPixels++;
+        }
+      }
+
+      const bIdx = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+      binCounts[bIdx]++;
+      binSumR[bIdx] += r;
+      binSumG[bIdx] += g;
+      binSumB[bIdx] += b;
+      totalSamples++;
+    }
+  }
+
+  if (totalSamples === 0) {
+    return { applied: false, reason: 'no-samples' };
+  }
+
+  // Locate dominant bright/paper color bin (luma >= 115), falling back to global peak bin.
+  let peakBin = -1;
+  let peakCount = -1;
+  let fallbackPeakBin = 0;
+  let fallbackPeakCount = -1;
+  for (let i = 0; i < 4096; i++) {
+    const c = binCounts[i];
+    if (c <= 0) continue;
+    if (c > fallbackPeakCount) {
+      fallbackPeakCount = c;
+      fallbackPeakBin = i;
+    }
+    const avgR = binSumR[i] / c;
+    const avgG = binSumG[i] / c;
+    const avgB = binSumB[i] / c;
+    const avgLuma = 0.299 * avgR + 0.587 * avgG + 0.114 * avgB;
+    if (avgLuma >= 115 && c > peakCount) {
+      peakCount = c;
+      peakBin = i;
+    }
+  }
+  if (peakBin < 0) {
+    peakBin = fallbackPeakBin;
+  }
+
+  const peakN = Math.max(1, binCounts[peakBin]);
+  const peakR = binSumR[peakBin] / peakN;
+  const peakG = binSumG[peakBin] / peakN;
+  const peakB = binSumB[peakBin] / peakN;
+
+  // Measure how much of the page clusters around that flat paper color (RGB distance <= 42)
+  // and compute the 90th-percentile brightest channels inside that paper cluster.
+  const CLUSTER_RADIUS_SQ = 42 * 42;
+  const clusterHistR = new Int32Array(256);
+  const clusterHistG = new Int32Array(256);
+  const clusterHistB = new Int32Array(256);
+  let clusterCount = 0;
+
+  for (let y = startY; y < endY; y += stride) {
+    const rowOff = y * width;
+    for (let x = startX; x < endX; x += stride) {
+      const idx = (rowOff + x) * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      const dr = r - peakR;
+      const dg = g - peakG;
+      const db = b - peakB;
+      if (dr * dr + dg * dg + db * db <= CLUSTER_RADIUS_SQ) {
+        clusterHistR[r]++;
+        clusterHistG[g]++;
+        clusterHistB[b]++;
+        clusterCount++;
+      }
+    }
+  }
+
+  const clusterRatio = clusterCount / totalSamples;
+  const bgR = clusterCount > 0 ? histogramPercentile(clusterHistR, clusterCount, 0.9) : Math.round(peakR);
+  const bgG = clusterCount > 0 ? histogramPercentile(clusterHistG, clusterCount, 0.9) : Math.round(peakG);
+  const bgB = clusterCount > 0 ? histogramPercentile(clusterHistB, clusterCount, 0.9) : Math.round(peakB);
+  const bgMax = Math.max(bgR, bgG, bgB);
+  const bgMin = Math.min(bgR, bgG, bgB);
+  const bgChroma = bgMax - bgMin;
+  const bgSat = bgMax > 0 ? bgChroma / bgMax : 0;
+  const bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
+
+  if (mode === 'grayscale') {
+    const p90Luma = histogramPercentile(lumaHist, totalSamples, 0.9);
+    const p02Luma = histogramPercentile(lumaHist, totalSamples, 0.02);
+    const wp = Math.max(175, Math.min(255, Math.max(bgLuma, p90Luma)));
+    const bp = Math.min(20, Math.max(0, p02Luma - 6));
+    const invSpan = 1 / Math.max(1, wp - bp);
+
+    for (let i = 0; i < data.length; i += 4) {
+      const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      const t = Math.max(0, Math.min(1, (gray - bp) * invSpan));
+      // Strictly monotonic smooth S-curve: deepens text & brightens paper without hard edges.
+      const curved = t - 0.04 * Math.sin(2 * Math.PI * t);
+      const out = curved <= 0 ? 0 : curved >= 1 ? 255 : Math.round(curved * 255);
+      data[i] = out;
+      data[i + 1] = out;
+      data[i + 2] = out;
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+    return { applied: true };
+  }
+
+  // Photo Guard (for 'auto-clean'): require >= 60% of sampled pixels to cluster around flat paper.
+  if (mode === 'auto-clean' && (clusterRatio < 0.6 || bgLuma < 135)) {
+    return { applied: false, reason: 'photo-skipped' };
+  }
+
+  const isStronglyColoredPaper = bgSat > 0.16 || bgChroma > 36;
+  const hasMildBackgroundCast =
+    !isStronglyColoredPaper && bgLuma >= 165 && (bgMin < 246 || bgChroma >= 6);
+  const hasTintedDarkText = darkPixels >= 20 && tintedDarkPixels / darkPixels >= 0.15;
+
+  if (mode === 'auto-clean' && !hasMildBackgroundCast && !hasTintedDarkText) {
+    return { applied: false, reason: 'already-clean' };
+  }
+
+  const applyWhiteBalance =
+    mode === 'whiten-background'
+      ? bgMax >= 80 && (bgMin < 252 || bgChroma >= 4)
+      : hasMildBackgroundCast;
+  const minWpFloor = mode === 'whiten-background' ? 110 : 165;
+  const wpR = Math.max(minWpFloor, Math.min(255, bgR));
+  const wpG = Math.max(minWpFloor, Math.min(255, bgG));
+  const wpB = Math.max(minWpFloor, Math.min(255, bgB));
+  const gainR = applyWhiteBalance ? 255 / wpR : 1;
+  const gainG = applyWhiteBalance ? 255 / wpG : 1;
+  const gainB = applyWhiteBalance ? 255 / wpB : 1;
+  const isWhitenMode = mode === 'whiten-background';
+
+  for (let i = 0; i < data.length; i += 4) {
+    const r0 = data[i];
+    const g0 = data[i + 1];
+    const b0 = data[i + 2];
+
+    let r1 = applyWhiteBalance ? Math.min(255, r0 * gainR) : r0;
+    let g1 = applyWhiteBalance ? Math.min(255, g0 * gainG) : g0;
+    let b1 = applyWhiteBalance ? Math.min(255, b0 * gainB) : b0;
+
+    // For 'whiten-background', smoothly melt minor uneven paper shading near the dominant paper
+    // color toward #FFFFFF while preserving colored ink, stamps, and embedded photos.
+    if (isWhitenMode && applyWhiteBalance) {
+      const dr = r0 - bgR;
+      const dg = g0 - bgG;
+      const db = b0 - bgB;
+      const distBg = Math.sqrt(dr * dr + dg * dg + db * db);
+      if (distBg < 44) {
+        const luma1 = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
+        if (luma1 > 215) {
+          const lift = (1 - smoothstep(14, 44, distBg)) * smoothstep(215, 248, luma1) * 0.85;
+          if (lift > 0.001) {
+            r1 += (255 - r1) * lift;
+            g1 += (255 - g1) * lift;
+            b1 += (255 - b1) * lift;
+          }
+        }
+      }
+    }
+
+    // Smooth Text Neutralization: neutralize low-to-moderate saturation dark pixels toward their
+    // existing luminance without crushing luminance, leaving colored ink/stamps/photos untouched.
+    const gray = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
+    if (gray < 195) {
+      const maxC = r1 >= g1 ? (r1 >= b1 ? r1 : b1) : g1 >= b1 ? g1 : b1;
+      const minC = r1 <= g1 ? (r1 <= b1 ? r1 : b1) : g1 <= b1 ? g1 : b1;
+      const chroma = maxC - minC;
+      if (chroma > 1) {
+        const sat = maxC > 0 ? chroma / maxC : 0;
+        const darkW = 1 - smoothstep(95, 195, gray);
+        const satW = 1 - smoothstep(0.24, 0.46, sat);
+        const chromaW = 1 - smoothstep(42, 78, chroma);
+        const alpha = darkW * satW * chromaW * 0.88;
+        if (alpha > 0.001) {
+          r1 += (gray - r1) * alpha;
+          g1 += (gray - g1) * alpha;
+          b1 += (gray - b1) * alpha;
+        }
+      }
+    }
+
+    data[i] = r1 <= 0 ? 0 : r1 >= 255 ? 255 : Math.round(r1);
+    data[i + 1] = g1 <= 0 ? 0 : g1 >= 255 ? 255 : Math.round(g1);
+    data[i + 2] = b1 <= 0 ? 0 : b1 >= 255 ? 255 : Math.round(b1);
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+  return { applied: true };
+}
+
+/**
+ * Straightens (deskews) and/or color-cleans a single 1-indexed PDF page by rendering cleanly
+ * at high DPI, rotating around page center by `correctionDeg = -skewDeg` onto crisp white paper,
+ * optionally applying smooth color-safe cleanup before encoding (zero double-compression),
  * and replacing that PDF page with an upright embedded raster page of identical point dimensions.
  */
 export async function straightenPdfPage(
@@ -631,16 +907,19 @@ export async function straightenPdfPage(
     skipPdfSave?: boolean;
     returnCanvas?: boolean;
     jpegQuality?: number;
+    colorMode?: ScanColorMode;
   }
 ): Promise<{
   nextPdfBytes: Uint8Array;
-  pdfDoc: PDFDocument;
+  pdfDoc?: PDFDocument;
   correctionDeg: number;
   pageWidthPt: number;
   pageHeightPt: number;
   renderMs: number;
   canvasMs: number;
   pdfSaveMs: number;
+  colorCleaned: boolean;
+  colorCleanReason?: string;
   canvas?: HTMLCanvasElement;
 }> {
   const tRenderStart = performance.now();
@@ -669,27 +948,66 @@ export async function straightenPdfPage(
   const renderMs = Math.round(performance.now() - tRenderStart);
 
   const tCanvasStart = performance.now();
-  const correctionDeg = Number((-skewDeg).toFixed(4));
-  const dstCanvas = document.createElement('canvas');
-  dstCanvas.width = width;
-  dstCanvas.height = height;
-  const dstCtx = dstCanvas.getContext('2d', { alpha: false });
-  if (!dstCtx) {
+  const isZeroSkew = Math.abs(skewDeg) < 0.0001;
+  const correctionDeg = isZeroSkew ? 0 : Number((-skewDeg).toFixed(4));
+  let dstCanvas: HTMLCanvasElement;
+
+  if (isZeroSkew) {
+    // Reuse source canvas directly when page is already straight (avoids redundant resampling).
+    dstCanvas = srcCanvas;
+  } else {
+    dstCanvas = document.createElement('canvas');
+    dstCanvas.width = width;
+    dstCanvas.height = height;
+    const dstCtx = dstCanvas.getContext('2d', { alpha: false });
+    if (!dstCtx) {
+      srcCanvas.width = 0;
+      srcCanvas.height = 0;
+      throw new Error('Could not create destination canvas for scan straightening.');
+    }
+    dstCtx.fillStyle = '#FFFFFF';
+    dstCtx.fillRect(0, 0, width, height);
+    dstCtx.imageSmoothingEnabled = true;
+    dstCtx.imageSmoothingQuality = 'high';
+    dstCtx.save();
+    dstCtx.translate(width * 0.5, height * 0.5);
+    dstCtx.rotate((correctionDeg * Math.PI) / 180);
+    dstCtx.drawImage(srcCanvas, -width * 0.5, -height * 0.5, width, height);
+    dstCtx.restore();
     srcCanvas.width = 0;
     srcCanvas.height = 0;
-    throw new Error('Could not create destination canvas for scan straightening.');
   }
-  dstCtx.fillStyle = '#FFFFFF';
-  dstCtx.fillRect(0, 0, width, height);
-  dstCtx.imageSmoothingEnabled = true;
-  dstCtx.imageSmoothingQuality = 'high';
-  dstCtx.save();
-  dstCtx.translate(width * 0.5, height * 0.5);
-  dstCtx.rotate((correctionDeg * Math.PI) / 180);
-  dstCtx.drawImage(srcCanvas, -width * 0.5, -height * 0.5, width, height);
-  dstCtx.restore();
-  srcCanvas.width = 0;
-  srcCanvas.height = 0;
+
+  let colorCleaned = false;
+  let colorCleanReason: string | undefined;
+  const colorMode = options?.colorMode ?? 'none';
+  if (colorMode !== 'none') {
+    const colorRes = applyScanColorCorrection(dstCanvas, colorMode);
+    colorCleaned = colorRes.applied;
+    colorCleanReason = colorRes.reason;
+  }
+
+  // If page is already straight and color correction made no changes, skip re-encoding/replacing.
+  if (isZeroSkew && !colorCleaned) {
+    const canvasMs = Math.round(performance.now() - tCanvasStart);
+    if (!options?.returnCanvas) {
+      dstCanvas.width = 0;
+      dstCanvas.height = 0;
+    }
+    return {
+      nextPdfBytes: pdfBytes,
+      pdfDoc: options?.existingPdfDoc,
+      correctionDeg: 0,
+      pageWidthPt: baseVp.width,
+      pageHeightPt: baseVp.height,
+      renderMs,
+      canvasMs,
+      pdfSaveMs: 0,
+      colorCleaned: false,
+      colorCleanReason,
+      ...(options?.returnCanvas ? { canvas: dstCanvas } : {}),
+    };
+  }
 
   const jpegQuality = Math.max(0.85, Math.min(0.98, options?.jpegQuality ?? 0.94));
   let encodedKind: 'jpeg' | 'png' = 'jpeg';
@@ -756,6 +1074,8 @@ export async function straightenPdfPage(
     renderMs,
     canvasMs,
     pdfSaveMs,
+    colorCleaned,
+    colorCleanReason,
     ...(options?.returnCanvas ? { canvas: dstCanvas } : {}),
   };
 }

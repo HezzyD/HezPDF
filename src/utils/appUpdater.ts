@@ -22,7 +22,7 @@ interface TauriUpdateHandle {
   date?: string;
   body?: string;
   download: (onEvent?: (event: unknown) => void) => Promise<void>;
-  install: (...args: unknown[]) => Promise<void>;
+  install: (options?: { restartAfterInstall?: boolean }) => Promise<void>;
   close?: () => Promise<void>;
 }
 
@@ -180,7 +180,7 @@ async function checkForTauriUpdate(): Promise<TauriUpdateHandle | null> {
         const bytesRid = await invoke<number>('plugin:updater|download', payload);
         downloadedBytesRid = typeof bytesRid === 'number' ? bytesRid : null;
       },
-      async install(): Promise<void> {
+      async install(options?: { restartAfterInstall?: boolean }): Promise<void> {
         if (downloadedBytesRid == null) {
           throw new Error('Staged update has not been downloaded yet.');
         }
@@ -189,6 +189,7 @@ async function checkForTauriUpdate(): Promise<TauriUpdateHandle | null> {
         await invoke('plugin:updater|install', {
           rid: metadata.rid,
           bytesRid,
+          ...(options ? { options } : {}),
         });
       },
     };
@@ -424,7 +425,7 @@ export async function installStagedUpdateNow(): Promise<boolean> {
   const update = stagedUpdate;
 
   try {
-    await update.install();
+    await update.install({ restartAfterInstall: true });
     stagedUpdate = null;
 
     // On Windows NSIS, install() exits and runs the installer automatically.
@@ -459,7 +460,7 @@ export async function installStagedUpdateOnExit(): Promise<boolean> {
 
   try {
     try {
-      await update.install({ restart: false } as unknown);
+      await update.install({ restartAfterInstall: false });
     } catch {
       await update.install();
     }
