@@ -92,6 +92,15 @@ export interface HezPdfDesktopBridge {
     files: Array<{ name: string; bytes: Uint8Array; path?: string | null }>
   ) => Promise<boolean>;
   setWindowCloseDisabled?: (disabled: boolean) => void;
+  writeTempEmailFile?: (fileName: string, bytes: Uint8Array) => Promise<string>;
+  clearTempEmailDir?: () => Promise<void>;
+  copyFilesToClipboard?: (paths: string[]) => Promise<void>;
+  startFileDrag?: (paths: string[]) => Promise<void>;
+  pickAnyFilesDialog?: (options?: {
+    defaultDir?: string;
+  }) => Promise<Array<{ path: string; name: string; sizeBytes: number }> | null>;
+  reportOpenFiles?: (paths: string[]) => Promise<void>;
+  onOpenFilesElsewhereChanged?: (cb: (otherWindowPaths: string[]) => void) => () => void;
 }
 
 declare global {
