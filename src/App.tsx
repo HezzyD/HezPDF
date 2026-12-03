@@ -1149,16 +1149,30 @@ export default function App() {
   const tabStripContainerRef = useRef<HTMLDivElement | null>(null);
   const tabElementRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [tabStripWidth, setTabStripWidth] = useState<number>(0);
-  const [tabDragVisual, setTabDragVisual] = useState<{ tabId: string; offsetX: number } | null>(
-    null
-  );
+  const [tabDragVisual, setTabDragVisual] = useState<{
+    tabId: string;
+    offsetX: number;
+    isDetaching?: boolean;
+  } | null>(null);
+  const [tabDetachPreview, setTabDetachPreview] = useState<{
+    tabId: string;
+    fileName: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const detachTabToNewWindowRef = useRef<((tabId: string) => Promise<void>) | null>(null);
   const tabPointerDragRef = useRef<{
     tabId: string;
+    fileName: string;
     pointerId: number;
     startClientX: number;
+    startClientY: number;
     originClientX: number;
     isDragging: boolean;
     didReorder: boolean;
+    canDetach: boolean;
+    isDetaching: boolean;
+    stripRect: { left: number; right: number; top: number; bottom: number } | null;
     tabWidth: number;
     gapPx: number;
     stripMinLeft: number;
@@ -5730,7 +5744,7 @@ export default function App() {
     };
   }, []);
 
-  // Chrome-style pointer-event live dragging to reorder open document tabs (avoids HTML5 DnD conflicts on WebView2)
+  // Chrome-style pointer-event live dragging to reorder open document tabs & Drop-to-Detach (avoids HTML5 DnD conflicts on WebView2)
   const handleTabPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>, tabId: string) => {
       if (e.button !== 0) return;
@@ -5740,13 +5754,22 @@ export default function App() {
       tabPointerCleanupRef.current?.();
       tabPointerCleanupRef.current = null;
 
+      const draggedTab = docTabsRef.current.find((t) => t.id === tabId);
+      const canDetach =
+        docTabsRef.current.length >= 2 && Boolean(getDesktopBridge()?.openFilesInNewWindow);
+
       const dragState = {
         tabId,
+        fileName: draggedTab?.fileName || 'Document.pdf',
         pointerId: e.pointerId,
         startClientX: e.clientX,
+        startClientY: e.clientY,
         originClientX: e.clientX,
         isDragging: false,
         didReorder: false,
+        canDetach,
+        isDetaching: false,
+        stripRect: null as { left: number; right: number; top: number; bottom: number } | null,
         tabWidth: 0,
         gapPx: 4,
         stripMinLeft: 0,
@@ -5761,7 +5784,13 @@ export default function App() {
         if (!drag || moveEvent.pointerId !== drag.pointerId) return;
 
         if (!drag.isDragging) {
-          if (Math.abs(moveEvent.clientX - drag.startClientX) < 5) {
+          const moveDist = drag.canDetach
+            ? Math.hypot(
+                moveEvent.clientX - drag.startClientX,
+                moveEvent.clientY - drag.startClientY
+              )
+            : Math.abs(moveEvent.clientX - drag.startClientX);
+          if (moveDist < 5) {
             return;
           }
           const tabs = docTabsRef.current;
@@ -5794,6 +5823,15 @@ export default function App() {
             return;
           }
 
+          const rawStripRect = tabStripContainerRef.current?.getBoundingClientRect();
+          drag.stripRect = rawStripRect
+            ? {
+                left: rawStripRect.left,
+                right: rawStripRect.right,
+                top: rawStripRect.top,
+                bottom: rawStripRect.bottom,
+              }
+            : null;
           drag.isDragging = true;
           drag.tabWidth = draggedWidth;
           drag.gapPx = measuredGap ?? 4;
@@ -5804,6 +5842,31 @@ export default function App() {
           document.body.style.userSelect = 'none';
           setTabModeMenu(null);
           setTabContextMenu(null);
+        }
+
+        // Check Drop-to-Detach thresholds when dragging with >= 2 tabs on desktop
+        if (drag.canDetach && drag.stripRect && docTabsRef.current.length >= 2) {
+          const pastDown = moveEvent.clientY > drag.stripRect.bottom + 36;
+          const pastLeft = moveEvent.clientX < drag.stripRect.left - 48;
+          const pastRight = moveEvent.clientX > drag.stripRect.right + 48;
+          const shouldDetach = pastDown || pastLeft || pastRight;
+
+          if (shouldDetach) {
+            drag.isDetaching = true;
+            setTabDragVisual({ tabId: drag.tabId, offsetX: 0, isDetaching: true });
+            setTabDetachPreview({
+              tabId: drag.tabId,
+              fileName: drag.fileName,
+              x: moveEvent.clientX,
+              y: moveEvent.clientY,
+            });
+            return;
+          }
+
+          if (drag.isDetaching) {
+            drag.isDetaching = false;
+            setTabDetachPreview(null);
+          }
         }
 
         const currentTabs = docTabsRef.current;
@@ -5896,10 +5959,10 @@ export default function App() {
           setDocTabs(workingTabs);
         }
 
-        setTabDragVisual({ tabId: drag.tabId, offsetX: clampedDeltaX });
+        setTabDragVisual({ tabId: drag.tabId, offsetX: clampedDeltaX, isDetaching: false });
       };
 
-      const finishDrag = (endEvent?: PointerEvent) => {
+      const finishDrag = (endEvent?: PointerEvent, cancelled = false) => {
         const drag = tabPointerDragRef.current;
         if (!drag) return;
         if (endEvent && endEvent.pointerId !== drag.pointerId) return;
@@ -5907,16 +5970,23 @@ export default function App() {
         window.removeEventListener('pointermove', onPointerMove);
         window.removeEventListener('pointerup', onPointerUp);
         window.removeEventListener('pointercancel', onPointerCancel);
+        window.removeEventListener('keydown', onKeyDown, true);
         tabPointerCleanupRef.current = null;
         tabPointerDragRef.current = null;
 
         if (drag.isDragging) {
           document.body.style.userSelect = drag.prevBodyUserSelect;
           setTabDragVisual(null);
+          setTabDetachPreview(null);
           suppressNextTabClickRef.current = true;
           window.setTimeout(() => {
             suppressNextTabClickRef.current = false;
           }, 0);
+
+          if (!cancelled && drag.isDetaching) {
+            void detachTabToNewWindowRef.current?.(drag.tabId);
+            return;
+          }
 
           if (drag.didReorder) {
             const finalTabs = docTabsRef.current;
@@ -5930,13 +6000,22 @@ export default function App() {
         }
       };
 
-      const onPointerUp = (upEvent: PointerEvent) => finishDrag(upEvent);
-      const onPointerCancel = (cancelEvent: PointerEvent) => finishDrag(cancelEvent);
+      const onPointerUp = (upEvent: PointerEvent) => finishDrag(upEvent, false);
+      const onPointerCancel = (cancelEvent: PointerEvent) => finishDrag(cancelEvent, true);
+      const onKeyDown = (keyEvent: KeyboardEvent) => {
+        if (keyEvent.key !== 'Escape') return;
+        const drag = tabPointerDragRef.current;
+        if (!drag || !drag.isDragging) return;
+        keyEvent.preventDefault();
+        keyEvent.stopPropagation();
+        finishDrag(undefined, true);
+      };
 
       window.addEventListener('pointermove', onPointerMove);
       window.addEventListener('pointerup', onPointerUp);
       window.addEventListener('pointercancel', onPointerCancel);
-      tabPointerCleanupRef.current = () => finishDrag();
+      window.addEventListener('keydown', onKeyDown, true);
+      tabPointerCleanupRef.current = () => finishDrag(undefined, true);
     },
     [buildActiveTabSnapshot]
   );
@@ -7957,6 +8036,57 @@ export default function App() {
     });
     return { outBytes, sanitizationSummary };
   };
+
+  // Detach a dragged tab into a new HezPDF desktop window while preserving unsaved editable .hez state
+  const handleDetachTabToNewWindow = async (tabId: string): Promise<void> => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.openFilesInNewWindow) return;
+
+    const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
+    if (snapshotTabs.length < 2) return;
+    const tab = snapshotTabs.find((t) => t.id === tabId);
+    if (!tab) return;
+
+    try {
+      const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
+      const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+      if (!workingBytes) return;
+
+      const isDirty = Boolean(dirtyTabIdsRef.current[tab.id]);
+      const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
+      const outName = tab.fileName || 'Document.pdf';
+      let bytesToSend: Uint8Array = workingBytes;
+      let pathToSend: string | null = hasSavedPath ? tab.filePath! : null;
+
+      if (isDirty || !hasSavedPath) {
+        const stepLogs: string[] = [];
+        const { outBytes } = await buildExportPdfBytesForTab(
+          tab,
+          outName,
+          stepLogs,
+          workingBytes
+        );
+        bytesToSend = outBytes;
+        if (isDirty) {
+          pathToSend = null;
+        }
+      }
+
+      const opened = await desktop.openFilesInNewWindow(
+        [{ name: outName, bytes: bytesToSend, path: pathToSend }],
+        { dropAtCursor: true }
+      );
+      if (opened) {
+        executeCloseDocTab(tab.id);
+      } else {
+        showToast('Could not open tab in a new window.');
+      }
+    } catch (err) {
+      console.error(`Failed to detach tab "${tab.fileName}" into a new window:`, err);
+      showToast('Could not detach tab into a new window.');
+    }
+  };
+  detachTabToNewWindowRef.current = handleDetachTabToNewWindow;
 
   // Save a single dirty tab during desktop window-close confirmation (returns false if cancelled or failed)
   const saveDirtyTabForClose = async (tab: PdfDocumentTab): Promise<boolean> => {
@@ -20008,6 +20138,7 @@ export default function App() {
               const isCompactTab = tabWidthPx >= 44 && tabWidthPx < 64;
               const showFullElsewhereBadge = isOpenElsewhere && tabWidthPx >= 175;
               const isDraggingThis = tabDragVisual?.tabId === tab.id;
+              const isDetachingThis = isDraggingThis && Boolean(tabDragVisual?.isDetaching);
               const dragOffsetX = isDraggingThis ? tabDragVisual.offsetX : 0;
               const tooltipBase = tab.filePath ? `${tab.fileName}\n${tab.filePath}` : tab.fileName;
               const tabTooltip = isOpenElsewhere
@@ -20096,7 +20227,9 @@ export default function App() {
                   title={tabTooltip}
                   className={`relative group h-full pt-1 flex items-end select-none shrink-0 ${
                     isDraggingThis
-                      ? 'z-30 cursor-grabbing will-change-transform'
+                      ? isDetachingThis
+                        ? 'z-30 cursor-grabbing opacity-45'
+                        : 'z-30 cursor-grabbing will-change-transform'
                       : 'cursor-pointer'
                   }`}
                 >
@@ -22341,6 +22474,60 @@ export default function App() {
                   >
                     {closeConfirmSaving ? 'Saving...' : 'Save'}
                   </button>
+                </div>
+              </div>
+            </div>
+          );
+        }}
+      </OverlayPortal>
+
+      {/* Drop-to-Detach Mini HezPDF Window Preview Pill */}
+      <OverlayPortal id="tab-detach-preview-pill" open={Boolean(tabDetachPreview)}>
+        {() => {
+          if (!tabDetachPreview) return null;
+          const cardWidth = 240;
+          const cardHeight = 84;
+          const left = Math.max(
+            8,
+            Math.min(tabDetachPreview.x + 14, window.innerWidth - cardWidth - 8)
+          );
+          const top = Math.max(
+            8,
+            Math.min(tabDetachPreview.y + 14, window.innerHeight - cardHeight - 8)
+          );
+          return (
+            <div
+              style={{
+                left: `${left}px`,
+                top: `${top}px`,
+                zIndex: OVERLAY_TIER_Z.TOAST + 120,
+              }}
+              className="fixed w-[240px] rounded-lg overflow-hidden border border-slate-700/60 bg-white shadow-2xl pointer-events-none select-none"
+            >
+              {/* Miniature dark slate HezPDF titlebar */}
+              <div className="h-6 px-2 bg-slate-900 flex items-center justify-between gap-2">
+                <div className="mt-1 h-5 max-w-[162px] px-2 rounded-t bg-slate-50 text-slate-900 flex items-center gap-1 min-w-0">
+                  <FileText className="w-2.5 h-2.5 text-blue-600 shrink-0" />
+                  <span className="text-[10px] font-semibold truncate">
+                    {tabDetachPreview.fileName}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0" aria-hidden="true">
+                  <span className="w-1.5 h-1.5 rounded-full bg-slate-500/80" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-slate-500/80" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-slate-400/90" />
+                </div>
+              </div>
+              {/* Crisp light preview body */}
+              <div className="px-2.5 py-2 bg-white space-y-1">
+                <div className="text-[11px] font-semibold text-slate-800 truncate">
+                  {tabDetachPreview.fileName}
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-blue-600 truncate">
+                    Release to open in new window
+                  </span>
+                  <span className="text-[9px] text-slate-400 shrink-0">Esc to cancel</span>
                 </div>
               </div>
             </div>

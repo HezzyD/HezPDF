@@ -89,7 +89,8 @@ export interface HezPdfDesktopBridge {
   printPdfNative?: (payload: DesktopNativePrintPayload) => Promise<DesktopNativePrintResult>;
   openNewBlankWindow?: () => Promise<void>;
   openFilesInNewWindow?: (
-    files: Array<{ name: string; bytes: Uint8Array; path?: string | null }>
+    files: Array<{ name: string; bytes: Uint8Array; path?: string | null }>,
+    options?: { dropAtCursor?: boolean }
   ) => Promise<boolean>;
   setWindowCloseDisabled?: (disabled: boolean) => void;
   writeTempEmailFile?: (fileName: string, bytes: Uint8Array) => Promise<string>;
