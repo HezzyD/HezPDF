@@ -663,7 +663,7 @@ export async function extractPdfPages(pdfBytes: Uint8Array, pageNumbers: number[
   const outDoc = await PDFDocument.create({ updateMetadata: false });
   const copied = await outDoc.copyPages(sourceDoc, validIndices);
   copied.forEach((p) => outDoc.addPage(p));
-  return outDoc.save({ useObjectStreams: false });
+  return outDoc.save({ useObjectStreams: true });
 }
 
 /**

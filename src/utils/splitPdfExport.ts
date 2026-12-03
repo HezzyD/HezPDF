@@ -118,6 +118,30 @@ export const DEFAULT_SPLIT_FILLER_WORDS: string[] = [
   'exported',
 ];
 
+const SPLIT_FILLER_WORDS_STORAGE_KEY = 'hezpdf_split_filler_words';
+
+/**
+ * Loads user-configured split/extract filler words from localStorage,
+ * falling back to `DEFAULT_SPLIT_FILLER_WORDS` when unset or unavailable.
+ */
+export function loadSavedSplitFillerWords(): string[] {
+  if (typeof window === 'undefined') {
+    return [...DEFAULT_SPLIT_FILLER_WORDS];
+  }
+  try {
+    const saved = window.localStorage.getItem(SPLIT_FILLER_WORDS_STORAGE_KEY);
+    if (typeof saved === 'string') {
+      return saved
+        .split(/[,\n]+/)
+        .map((w) => w.trim())
+        .filter((w) => w.length > 0);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return [...DEFAULT_SPLIT_FILLER_WORDS];
+}
+
 const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 const PAGE_STAMP_RE = /^(?:page|pg\.?|p\.?)\s*\d+(?:\s*(?:of|\/)\s*\d+)?$/i;
 const FRACTION_PAGE_RE = /^\d+\s*(?:of|\/)\s*\d+$/i;
@@ -934,6 +958,79 @@ export function buildSplitExportEntries(
   }
 
   return results;
+}
+
+export interface BuildSmartExtractFilenameParams {
+  pages: number[];
+  totalPages: number;
+  isBlueprintMode?: boolean;
+  sourceFileName?: string;
+  fillerWords?: string[];
+  sheetMetaByPage?:
+    | Map<number, BlueprintSheetMeta>
+    | Record<number, BlueprintSheetMeta>
+    | null;
+  tabId?: string | null;
+  revision?: number;
+  ocrBlocks?: OcrResultBlock[];
+}
+
+/**
+ * Generates a smart filename for single-file Extract Pages exports by wrapping
+ * `buildSplitExportEntries` with a single `SplitPageGroup` (`outputMode: 'per-group'`).
+ */
+export function buildSmartExtractFilename(
+  params: BuildSmartExtractFilenameParams
+): string {
+  const {
+    pages,
+    totalPages,
+    isBlueprintMode = false,
+    sourceFileName = 'Document.pdf',
+    fillerWords = loadSavedSplitFillerWords(),
+    sheetMetaByPage,
+    tabId,
+    revision,
+    ocrBlocks,
+  } = params;
+
+  const normalizedPages = Array.from(
+    new Set(
+      pages
+        .filter((p) => typeof p === 'number' && Number.isFinite(p) && p >= 1)
+        .map((p) => Math.floor(p))
+    )
+  ).sort((a, b) => a - b);
+
+  const pageTag = formatPageTag(normalizedPages);
+  const cleanedBase = cleanSourceBaseName(sourceFileName, fillerWords);
+
+  if (normalizedPages.length === 0) {
+    return `${cleanedBase} - ${pageTag}.pdf`;
+  }
+
+  const group: SplitPageGroup = {
+    id: `extract-${normalizedPages.join('-')}`,
+    pages: normalizedPages,
+    rawToken: formatCompactPageList(normalizedPages),
+    isRange: normalizedPages.length > 1,
+  };
+
+  const entries = buildSplitExportEntries({
+    groups: [group],
+    outputMode: 'per-group',
+    totalPages: Math.max(1, totalPages),
+    namingMode: isBlueprintMode ? 'page-order' : 'smart',
+    isBlueprintMode,
+    sourceFileName,
+    fillerWords,
+    sheetMetaByPage,
+    tabId,
+    revision,
+    ocrBlocks,
+  });
+
+  return entries[0]?.fileName || `${cleanedBase} - ${pageTag}.pdf`;
 }
 
 // ---------------------------------------------------------------------------
