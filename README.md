@@ -1,7 +1,7 @@
 # HezPDF Studio
 
 > [![Download for Windows](https://img.shields.io/badge/Download_for_Windows-2563EB?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/HezzyD/HezPDF/releases/latest/download/HezSnap-Installer.exe)<br/>
-> Click the button above, scroll to **Assets**, and click the **`...-setup.exe`** file.<br/>
+> Click the button above to download the latest HezPDF installer. <br/>
 > *(When Windows shows "Windows protected your PC," click **More info → Run anyway**.)*
 
 A fast, offline-first desktop PDF viewer, annotator, and data-extraction tool.  
