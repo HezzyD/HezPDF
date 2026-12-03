@@ -83,6 +83,7 @@ import {
   SavedTextDateConfig,
   SavedTextDateFormat,
   SavedTextEntry,
+  ScanColorMode,
   SearchMatch,
   SnapOffsetSettings,
   SnapProximitySettings,
@@ -849,6 +850,7 @@ export const FixScanModal: React.FC<{
   ocrPageMeta: Record<number, OcrPageState>;
   deskewDiagnostics: Record<number, DeskewRunDiagnostics>;
   rotatedPages?: number[];
+  colorCleanedPages?: number[];
   hasOriginalBytes: boolean;
   isBusy?: boolean;
   onClose: () => void;
@@ -856,6 +858,8 @@ export const FixScanModal: React.FC<{
     pages: number[];
     runOrientation: boolean;
     runDeskew: boolean;
+    runColorClean: boolean;
+    colorMode: ScanColorMode;
     runDetectLines: boolean;
     runOcr: boolean;
     ocrSpeedMode: OcrSpeedMode;
@@ -864,6 +868,7 @@ export const FixScanModal: React.FC<{
     pages: number[];
     revertRotation: boolean;
     revertDeskew: boolean;
+    revertColorClean: boolean;
     revertOcr: boolean;
     revertDetectedLines: boolean;
   }) => void;
@@ -873,6 +878,7 @@ export const FixScanModal: React.FC<{
   ocrPageMeta,
   deskewDiagnostics,
   rotatedPages = [],
+  colorCleanedPages = [],
   hasOriginalBytes,
   isBusy = false,
   onClose,
@@ -885,12 +891,15 @@ export const FixScanModal: React.FC<{
 
   const [runOrientation, setRunOrientation] = useState<boolean>(true);
   const [runDeskew, setRunDeskew] = useState<boolean>(true);
+  const [runColorClean, setRunColorClean] = useState<boolean>(true);
+  const [colorMode, setColorMode] = useState<Exclude<ScanColorMode, 'none'>>('auto-clean');
   const [runDetectLines, setRunDetectLines] = useState<boolean>(false);
   const [runOcr, setRunOcr] = useState<boolean>(true);
   const [ocrSpeedMode, setOcrSpeedMode] = useState<OcrSpeedMode>('fast');
 
   const [revertRotation, setRevertRotation] = useState<boolean>(true);
   const [revertDeskew, setRevertDeskew] = useState<boolean>(true);
+  const [revertColorClean, setRevertColorClean] = useState<boolean>(true);
   const [revertOcr, setRevertOcr] = useState<boolean>(true);
   const [revertDetectedLines, setRevertDetectedLines] = useState<boolean>(true);
 
@@ -901,11 +910,13 @@ export const FixScanModal: React.FC<{
   }, [scope, customRange, currentPage, numPages]);
 
   const rotatedSet = useMemo(() => new Set(rotatedPages), [rotatedPages]);
+  const colorCleanedSet = useMemo(() => new Set(colorCleanedPages), [colorCleanedPages]);
 
   const statusSummary = useMemo(() => {
     let ocrCount = 0;
     let deskewCount = 0;
     let rotCount = 0;
+    let colorCleanCount = 0;
     for (const p of resolvedPages) {
       if (ocrPageMeta[p]?.ocrCompleted) ocrCount++;
       const d = deskewDiagnostics[p];
@@ -913,299 +924,377 @@ export const FixScanModal: React.FC<{
       if ((d && d.coarseRotationAppliedDeg !== 0 && !d.reverted) || rotatedSet.has(p)) {
         rotCount++;
       }
+      if ((d && d.colorModeApplied && d.colorModeApplied !== 'none' && !d.reverted) || colorCleanedSet.has(p)) {
+        colorCleanCount++;
+      }
     }
-    return { ocrCount, deskewCount, rotCount };
-  }, [resolvedPages, ocrPageMeta, deskewDiagnostics, rotatedSet]);
+    return { ocrCount, deskewCount, rotCount, colorCleanCount };
+  }, [resolvedPages, ocrPageMeta, deskewDiagnostics, rotatedSet, colorCleanedSet]);
 
   const effectiveRunDetectLines = runDeskew || runDetectLines;
   const canRun =
     resolvedPages.length > 0 &&
-    (runOrientation || runDeskew || runDetectLines || runOcr) &&
+    (runOrientation || runDeskew || runColorClean || runDetectLines || runOcr) &&
     !isBusy;
   const canRevert =
     resolvedPages.length > 0 &&
-    (revertRotation || revertDeskew || revertOcr || revertDetectedLines) &&
-    (!(revertRotation || revertDeskew) || hasOriginalBytes) &&
+    (revertRotation || revertDeskew || revertColorClean || revertOcr || revertDetectedLines) &&
+    (!(revertRotation || revertDeskew || revertColorClean) || hasOriginalBytes) &&
     !isBusy;
 
   return (
     <ModalShell title="Fix Scan" onClose={onClose} maxWidth="max-w-lg" overlayId="fix-scan-modal">
       <div className="space-y-4">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
-          <button
-            type="button"
-            onClick={() => setActiveMode('run')}
-            className={`flex-1 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-              activeMode === 'run'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Run Scan Fixes
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveMode('revert')}
-            className={`flex-1 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-              activeMode === 'revert'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Revert Changes
-          </button>
-        </div>
-
-        <div className="space-y-2">
-          <label className="block text-xs font-semibold text-slate-700">
-            Target Pages
-          </label>
-          <div className="space-y-2 text-xs text-slate-700">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="radio"
-                checked={scope === 'all'}
-                onChange={() => setScope('all')}
-                className="accent-blue-600"
-              />
-              <span className="tabular-nums">All pages (1–{numPages})</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="radio"
-                checked={scope === 'current'}
-                onChange={() => setScope('current')}
-                className="accent-blue-600"
-              />
-              <span className="tabular-nums">Current page (Page {currentPage})</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="radio"
-                checked={scope === 'custom'}
-                onChange={() => setScope('custom')}
-                className="accent-blue-600"
-              />
-              <span className="shrink-0">Selected pages:</span>
-              <input
-                type="text"
-                value={customRange}
-                onFocus={() => setScope('custom')}
-                onChange={(e) => setCustomRange(e.target.value)}
-                placeholder="e.g. 1, 3-5"
-                className="flex-1 px-2 py-1 border border-slate-300 rounded font-mono text-xs focus:outline-none focus:border-blue-500"
-              />
-            </label>
+        <div className="max-h-[calc(85vh-9rem)] overflow-y-auto space-y-4 pr-0.5">
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+            <button
+              type="button"
+              onClick={() => setActiveMode('run')}
+              className={`flex-1 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                activeMode === 'run'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Run Scan Fixes
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveMode('revert')}
+              className={`flex-1 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                activeMode === 'revert'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Revert Changes
+            </button>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 tabular-nums">
-            <span>
-              {resolvedPages.length} page{resolvedPages.length === 1 ? '' : 's'} selected
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>{statusSummary.rotCount} rotated</span>
-            <span aria-hidden="true">·</span>
-            <span>{statusSummary.deskewCount} straightened</span>
-            <span aria-hidden="true">·</span>
-            <span>{statusSummary.ocrCount} OCR</span>
-          </div>
-        </div>
 
-        {activeMode === 'run' ? (
-          <div className="space-y-3 pt-2 border-t border-slate-100">
+          <div className="space-y-2">
             <label className="block text-xs font-semibold text-slate-700">
-              Steps to Run (Sequential)
+              Target Pages
             </label>
-            <div className="space-y-2 text-xs text-slate-800">
-              <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
+            <div className="space-y-2 text-xs text-slate-700">
+              <label className="flex items-center gap-2 cursor-pointer">
                 <input
-                  type="checkbox"
-                  checked={runOrientation}
-                  onChange={(e) => setRunOrientation(e.target.checked)}
-                  className="mt-0.5 accent-blue-600"
+                  type="radio"
+                  checked={scope === 'all'}
+                  onChange={() => setScope('all')}
+                  className="accent-blue-600"
                 />
-                <div>
-                  <div className="font-semibold text-slate-900">
-                    Detect &amp; Fix Orientation (90° / 180° / 270°)
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    Turns sideways or upside-down pages upright before skew or OCR.
-                  </div>
-                </div>
+                <span className="tabular-nums">All pages (1–{numPages})</span>
               </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="radio"
+                  checked={scope === 'current'}
+                  onChange={() => setScope('current')}
+                  className="accent-blue-600"
+                />
+                <span className="tabular-nums">Current page (Page {currentPage})</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="radio"
+                  checked={scope === 'custom'}
+                  onChange={() => setScope('custom')}
+                  className="accent-blue-600"
+                />
+                <span className="shrink-0">Selected pages:</span>
+                <input
+                  type="text"
+                  value={customRange}
+                  onFocus={() => setScope('custom')}
+                  onChange={(e) => setCustomRange(e.target.value)}
+                  placeholder="e.g. 1, 3-5"
+                  className="flex-1 px-2 py-1 border border-slate-300 rounded font-mono text-xs focus:outline-none focus:border-blue-500"
+                />
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 tabular-nums">
+              <span>
+                {resolvedPages.length} page{resolvedPages.length === 1 ? '' : 's'} selected
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{statusSummary.rotCount} rotated</span>
+              <span aria-hidden="true">·</span>
+              <span>{statusSummary.deskewCount} straightened</span>
+              <span aria-hidden="true">·</span>
+              <span>{statusSummary.colorCleanCount} cleaned</span>
+              <span aria-hidden="true">·</span>
+              <span>{statusSummary.ocrCount} OCR</span>
+            </div>
+          </div>
 
-              <div className="p-2 rounded-md border border-slate-200 space-y-2">
-                <label className="flex items-start gap-2.5 cursor-pointer">
+          {activeMode === 'run' ? (
+            <div className="space-y-3 pt-2 border-t border-slate-100">
+              <label className="block text-xs font-semibold text-slate-700">
+                Steps to Run (Sequential)
+              </label>
+              <div className="space-y-2 text-xs text-slate-800">
+                <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={runDeskew}
-                    onChange={(e) => setRunDeskew(e.target.checked)}
-                    className="mt-0.5 accent-blue-600"
-                  />
-                  <div>
-                    <div className="font-semibold text-slate-900">Straighten Skew (Deskew)</div>
-                    <div className="text-[11px] text-slate-500">
-                      Levels tilted scans using detected lines with text-geometry fallback.
-                    </div>
-                  </div>
-                </label>
-
-                <label
-                  className={`flex items-start gap-2.5 pt-2 border-t border-slate-100 pl-6 ${
-                    runDeskew ? 'cursor-not-allowed opacity-75' : 'cursor-pointer'
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={effectiveRunDetectLines}
-                    disabled={runDeskew}
-                    onChange={(e) => setRunDetectLines(e.target.checked)}
+                    checked={runOrientation}
+                    onChange={(e) => setRunOrientation(e.target.checked)}
                     className="mt-0.5 accent-blue-600"
                   />
                   <div>
                     <div className="font-semibold text-slate-900">
-                      Detect Lines (for snapping &amp; form fields)
+                      Detect &amp; Fix Orientation (90° / 180° / 270°)
                     </div>
                     <div className="text-[11px] text-slate-500">
-                      {runDeskew
-                        ? 'Included automatically with Deskew'
-                        : 'Detects horizontal and vertical raster lines without running deskew.'}
+                      Turns sideways or upside-down pages upright before skew or OCR.
                     </div>
                   </div>
                 </label>
-              </div>
 
-              <div className="p-2 rounded-md border border-slate-200 space-y-2">
-                <label className="flex items-start gap-2.5 cursor-pointer">
+                <div className="p-2 rounded-md border border-slate-200 space-y-2">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={runDeskew}
+                      onChange={(e) => setRunDeskew(e.target.checked)}
+                      className="mt-0.5 accent-blue-600"
+                    />
+                    <div>
+                      <div className="font-semibold text-slate-900">Straighten Skew (Deskew)</div>
+                      <div className="text-[11px] text-slate-500">
+                        Levels tilted scans using detected lines with text-geometry fallback.
+                      </div>
+                    </div>
+                  </label>
+
+                  <label
+                    className={`flex items-start gap-2.5 pt-2 border-t border-slate-100 pl-6 ${
+                      runDeskew ? 'cursor-not-allowed opacity-75' : 'cursor-pointer'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={effectiveRunDetectLines}
+                      disabled={runDeskew}
+                      onChange={(e) => setRunDetectLines(e.target.checked)}
+                      className="mt-0.5 accent-blue-600"
+                    />
+                    <div>
+                      <div className="font-semibold text-slate-900">
+                        Detect Lines (for snapping &amp; form fields)
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {runDeskew
+                          ? 'Included automatically with Deskew'
+                          : 'Detects horizontal and vertical raster lines without running deskew.'}
+                      </div>
+                    </div>
+                  </label>
+                </div>
+
+                <div className="p-2 rounded-md border border-slate-200 space-y-2">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={runColorClean}
+                      onChange={(e) => setRunColorClean(e.target.checked)}
+                      className="mt-0.5 accent-blue-600"
+                    />
+                    <div>
+                      <div className="font-semibold text-slate-900">Color Cleanup</div>
+                      <div className="text-[11px] text-slate-500">
+                        Smoothly removes scanner tints and muddy text casts without harsh thresholds.
+                      </div>
+                    </div>
+                  </label>
+                  {runColorClean && (
+                    <div className="space-y-1.5 pl-6">
+                      {(
+                        [
+                          {
+                            id: 'auto-clean' as const,
+                            title: 'Auto-Clean (Default)',
+                            desc: 'Removes mild scanner tints and neutralizes tinted black text while preserving photos and colored paper.',
+                          },
+                          {
+                            id: 'whiten-background' as const,
+                            title: 'Whiten Background (Keep Color Ink)',
+                            desc: 'Turns colored or shaded paper pure white while keeping colored stamps, ink, and photos.',
+                          },
+                          {
+                            id: 'grayscale' as const,
+                            title: 'Convert to Grayscale (B&W Page)',
+                            desc: 'Forces the entire page to clean black-and-white grayscale—best for monochrome text pages with heavy color bleed or uneven tint.',
+                          },
+                        ]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setColorMode(opt.id)}
+                          className={`w-full p-2 rounded border text-left transition-colors ${
+                            colorMode === opt.id
+                              ? 'bg-blue-50 border-blue-500 text-blue-900'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold leading-tight">{opt.title}</div>
+                          <div className="text-[10px] text-slate-500 mt-0.5 leading-snug">
+                            {opt.desc}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-2 rounded-md border border-slate-200 space-y-2">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={runOcr}
+                      onChange={(e) => setRunOcr(e.target.checked)}
+                      className="mt-0.5 accent-blue-600"
+                    />
+                    <div>
+                      <div className="font-semibold text-slate-900">Recognize Text (OCR)</div>
+                      <div className="text-[11px] text-slate-500">
+                        Makes scanned text selectable and searchable in the background.
+                      </div>
+                    </div>
+                  </label>
+                  {runOcr && (
+                    <div className="grid grid-cols-2 gap-2 pl-6">
+                      {(
+                        [
+                          {
+                            id: 'fast' as const,
+                            title: 'Fast (120 DPI)',
+                            desc: '~2–2.5s/page · readable multi-page scan',
+                          },
+                          {
+                            id: 'accurate' as const,
+                            title: 'Accurate (240 DPI)',
+                            desc: 'Full resolution for dense or small text',
+                          },
+                        ]
+                      ).map((tier) => (
+                        <button
+                          key={tier.id}
+                          type="button"
+                          onClick={() => setOcrSpeedMode(tier.id)}
+                          className={`p-2 rounded border text-left transition-colors ${
+                            ocrSpeedMode === tier.id
+                              ? 'bg-blue-50 border-blue-500 text-blue-900'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold leading-tight">{tier.title}</div>
+                          <div className="text-[10px] text-slate-500 mt-0.5 leading-snug">
+                            {tier.desc}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3 pt-2 border-t border-slate-100">
+              <label className="block text-xs font-semibold text-slate-700">
+                Changes to Revert on Selected Pages
+              </label>
+              <div className="space-y-2 text-xs text-slate-800">
+                <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={runOcr}
-                    onChange={(e) => setRunOcr(e.target.checked)}
+                    checked={revertRotation}
+                    onChange={(e) => setRevertRotation(e.target.checked)}
                     className="mt-0.5 accent-blue-600"
                   />
                   <div>
-                    <div className="font-semibold text-slate-900">Recognize Text (OCR)</div>
+                    <div className="font-semibold text-slate-900">Revert Rotation</div>
                     <div className="text-[11px] text-slate-500">
-                      Makes scanned text selectable and searchable in the background.
+                      Restores auto-oriented or manually rotated pages back to original angle.
                     </div>
                   </div>
                 </label>
-                {runOcr && (
-                  <div className="grid grid-cols-2 gap-2 pl-6">
-                    {(
-                      [
-                        {
-                          id: 'fast' as const,
-                          title: 'Fast (120 DPI)',
-                          desc: '~2–2.5s/page · readable multi-page scan',
-                        },
-                        {
-                          id: 'accurate' as const,
-                          title: 'Accurate (240 DPI)',
-                          desc: 'Full resolution for dense or small text',
-                        },
-                      ]
-                    ).map((tier) => (
-                      <button
-                        key={tier.id}
-                        type="button"
-                        onClick={() => setOcrSpeedMode(tier.id)}
-                        className={`p-2 rounded border text-left transition-colors ${
-                          ocrSpeedMode === tier.id
-                            ? 'bg-blue-50 border-blue-500 text-blue-900'
-                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        <div className="text-xs font-semibold leading-tight">{tier.title}</div>
-                        <div className="text-[10px] text-slate-500 mt-0.5 leading-snug">
-                          {tier.desc}
-                        </div>
-                      </button>
-                    ))}
+
+                <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={revertDeskew}
+                    onChange={(e) => setRevertDeskew(e.target.checked)}
+                    className="mt-0.5 accent-blue-600"
+                  />
+                  <div>
+                    <div className="font-semibold text-slate-900">Revert Deskew</div>
+                    <div className="text-[11px] text-slate-500">
+                      Restores un-straightened page raster/vectors for selected pages.
+                    </div>
                   </div>
+                </label>
+
+                <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={revertColorClean}
+                    onChange={(e) => setRevertColorClean(e.target.checked)}
+                    className="mt-0.5 accent-blue-600"
+                  />
+                  <div>
+                    <div className="font-semibold text-slate-900">Revert Color Clean</div>
+                    <div className="text-[11px] text-slate-500">
+                      Restores original scan colors and paper tint for selected pages.
+                    </div>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={revertOcr}
+                    onChange={(e) => setRevertOcr(e.target.checked)}
+                    className="mt-0.5 accent-blue-600"
+                  />
+                  <div>
+                    <div className="font-semibold text-slate-900">Revert OCR Text</div>
+                    <div className="text-[11px] text-slate-500">
+                      Clears recognized OCR text layers and OCR metadata on selected pages.
+                    </div>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={revertDetectedLines}
+                    onChange={(e) => setRevertDetectedLines(e.target.checked)}
+                    className="mt-0.5 accent-blue-600"
+                  />
+                  <div>
+                    <div className="font-semibold text-slate-900">Clear Detected Lines</div>
+                    <div className="text-[11px] text-slate-500">
+                      Clears cached raster lines detected on selected pages.
+                    </div>
+                  </div>
+                </label>
+
+                {(revertRotation || revertDeskew || revertColorClean) && !hasOriginalBytes && (
+                  <p className="text-[11px] text-amber-700">
+                    Original PDF snapshot is unavailable for restoring original page geometry or colors on this document.
+                  </p>
+                )}
+                {(revertRotation || revertDeskew || revertColorClean) && !revertOcr && (
+                  <p className="text-[11px] text-slate-500">
+                    Note: Restoring original page snapshots also clears stale OCR and line overlays on those
+                    pages so alignment stays accurate.
+                  </p>
                 )}
               </div>
             </div>
-          </div>
-        ) : (
-          <div className="space-y-3 pt-2 border-t border-slate-100">
-            <label className="block text-xs font-semibold text-slate-700">
-              Changes to Revert on Selected Pages
-            </label>
-            <div className="space-y-2 text-xs text-slate-800">
-              <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={revertRotation}
-                  onChange={(e) => setRevertRotation(e.target.checked)}
-                  className="mt-0.5 accent-blue-600"
-                />
-                <div>
-                  <div className="font-semibold text-slate-900">Revert Rotation</div>
-                  <div className="text-[11px] text-slate-500">
-                    Restores auto-oriented or manually rotated pages back to original angle.
-                  </div>
-                </div>
-              </label>
-
-              <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={revertDeskew}
-                  onChange={(e) => setRevertDeskew(e.target.checked)}
-                  className="mt-0.5 accent-blue-600"
-                />
-                <div>
-                  <div className="font-semibold text-slate-900">Revert Deskew</div>
-                  <div className="text-[11px] text-slate-500">
-                    Restores un-straightened page raster/vectors for selected pages.
-                  </div>
-                </div>
-              </label>
-
-              <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={revertOcr}
-                  onChange={(e) => setRevertOcr(e.target.checked)}
-                  className="mt-0.5 accent-blue-600"
-                />
-                <div>
-                  <div className="font-semibold text-slate-900">Revert OCR Text</div>
-                  <div className="text-[11px] text-slate-500">
-                    Clears recognized OCR text layers and OCR metadata on selected pages.
-                  </div>
-                </div>
-              </label>
-
-              <label className="flex items-start gap-2.5 p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={revertDetectedLines}
-                  onChange={(e) => setRevertDetectedLines(e.target.checked)}
-                  className="mt-0.5 accent-blue-600"
-                />
-                <div>
-                  <div className="font-semibold text-slate-900">Clear Detected Lines</div>
-                  <div className="text-[11px] text-slate-500">
-                    Clears cached raster lines detected on selected pages.
-                  </div>
-                </div>
-              </label>
-
-              {(revertRotation || revertDeskew) && !hasOriginalBytes && (
-                <p className="text-[11px] text-amber-700">
-                  Original PDF snapshot is unavailable for geometry revert on this document.
-                </p>
-              )}
-              {(revertRotation || revertDeskew) && !revertOcr && (
-                <p className="text-[11px] text-slate-500">
-                  Note: Changing page geometry also clears stale OCR and line overlays on those
-                  pages so alignment stays accurate.
-                </p>
-              )}
-            </div>
-          </div>
-        )}
+          )}
+        </div>
 
         <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
           <button
@@ -1224,6 +1313,8 @@ export const FixScanModal: React.FC<{
                   pages: resolvedPages,
                   runOrientation,
                   runDeskew,
+                  runColorClean,
+                  colorMode: runColorClean ? colorMode : 'none',
                   runDetectLines: effectiveRunDetectLines,
                   runOcr,
                   ocrSpeedMode,
@@ -1243,6 +1334,7 @@ export const FixScanModal: React.FC<{
                   pages: resolvedPages,
                   revertRotation,
                   revertDeskew,
+                  revertColorClean,
                   revertOcr,
                   revertDetectedLines,
                 })
@@ -1956,7 +2048,7 @@ export const StraightenInspectionBar: React.FC<{
           <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
           <Scan className="w-3.5 h-3.5 text-blue-600 shrink-0" />
           <span className="font-semibold text-slate-900 truncate">
-            Page {item.pageNumber} Straightened
+            Page {item.pageNumber} {item.colorCleaned ? 'Straightened & Cleaned' : 'Straightened'}
           </span>
         </div>
 
@@ -2000,6 +2092,13 @@ export const StraightenInspectionBar: React.FC<{
             ? ` · +${item.coarseRotationAppliedDeg}° orient`
             : ''}
           {postDeg !== null ? ` · residual ${postDeg.toFixed(1)}°` : ''}
+          {item.colorCleaned
+            ? item.colorModeApplied === 'grayscale'
+              ? ' · grayscale'
+              : item.colorModeApplied === 'whiten-background'
+              ? ' · whitened'
+              : ' · auto-cleaned'
+            : ''}
         </div>
         <div className="truncate">
           {isMild
