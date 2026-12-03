@@ -55,6 +55,12 @@ for /f "tokens=1,2 delims=|" %%a in ('powershell -NoProfile -Command "$j = Get-C
     set "NEW_VER=%%b"
 )
 
+if "%NEW_VER%"=="" (
+    echo ERROR: Could not read version from src-tauri\tauri.conf.json.
+    pause
+    exit /b 1
+)
+
 echo.
 echo ==================================================
 echo   [3/3] Publish Live Auto-Update?
@@ -68,11 +74,8 @@ if /i not "%PUBLISH%"=="Y" (
     exit /b 0
 )
 
-REM Update tauri.conf.json and ONLY the [package] version in Cargo.toml
-powershell -NoProfile -Command ^
-    "$conf = Get-Content 'src-tauri\tauri.conf.json' -Raw; $conf = [regex]::Replace($conf, '\"version\"\s*:\s*\"[^\"]+\"', '\"version\": \"%NEW_VER%\"', 1); Set-Content 'src-tauri\tauri.conf.json' $conf -NoNewline;" ^
-    "$cargo = Get-Content 'src-tauri\Cargo.toml' -Raw; $cargo = [regex]::Replace($cargo, '(?m)^version\s*=\s*\"[^\"]+\"', 'version = \"%NEW_VER%\"', 1); Set-Content 'src-tauri\Cargo.toml' $cargo -NoNewline;"
-
+REM Update tauri.conf.json and ONLY the [package] version in Cargo.toml (no nested quotes)
+powershell -NoProfile -Command "$q=[char]34; $v=$env:NEW_VER; $conf=Get-Content 'src-tauri\tauri.conf.json' -Raw; $conf=[regex]::Replace($conf, ($q+'version'+$q+'\s*:\s*'+$q+'[^'+$q+']+'+$q), ($q+'version'+$q+': '+$q+$v+$q), 1); Set-Content 'src-tauri\tauri.conf.json' $conf -NoNewline; $cargo=Get-Content 'src-tauri\Cargo.toml' -Raw; $cargo=[regex]::Replace($cargo, ('(?m)^version\s*=\s*'+$q+'[^'+$q+']+'+$q), ('version = '+$q+$v+$q), 1); Set-Content 'src-tauri\Cargo.toml' $cargo -NoNewline"
 if errorlevel 1 (
     echo ERROR: Failed to update version files.
     pause
@@ -81,11 +84,29 @@ if errorlevel 1 (
 
 git add src-tauri/tauri.conf.json src-tauri/Cargo.toml
 git commit -m "Release v%NEW_VER%"
+if errorlevel 1 (
+    echo ERROR: Git commit for release failed.
+    pause
+    exit /b 1
+)
+
 git push
+if errorlevel 1 (
+    echo ERROR: Git push failed.
+    pause
+    exit /b 1
+)
+
 git tag v%NEW_VER%
+if errorlevel 1 (
+    echo ERROR: Creating tag v%NEW_VER% failed.
+    pause
+    exit /b 1
+)
+
 git push origin v%NEW_VER%
 if errorlevel 1 (
-    echo ERROR: Failed to push release tag v%NEW_VER%.
+    echo ERROR: Pushing tag v%NEW_VER% failed.
     pause
     exit /b 1
 )
