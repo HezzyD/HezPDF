@@ -1197,6 +1197,7 @@ export const DEFAULT_GENERAL_APP_SETTINGS: GeneralAppSettings = {
   openDraggedImportedInNewWindow: true,
   permanentInsertionMode: true,
   restoreTabsOnStartup: true,
+  confirmCloseUnsavedTabs: true,
   autoInstallUpdatesSilently: true,
 };
 
@@ -1248,6 +1249,10 @@ export function loadGeneralAppSettings(): GeneralAppSettings {
       typeof saved.restoreTabsOnStartup === 'boolean'
         ? saved.restoreTabsOnStartup
         : DEFAULT_GENERAL_APP_SETTINGS.restoreTabsOnStartup,
+    confirmCloseUnsavedTabs:
+      typeof saved.confirmCloseUnsavedTabs === 'boolean'
+        ? saved.confirmCloseUnsavedTabs
+        : DEFAULT_GENERAL_APP_SETTINGS.confirmCloseUnsavedTabs,
     autoInstallUpdatesSilently:
       typeof saved.autoInstallUpdatesSilently === 'boolean'
         ? saved.autoInstallUpdatesSilently

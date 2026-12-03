@@ -351,6 +351,7 @@ export interface PdfAnnotation {
 }
 
 export interface ClipboardPayload {
+  id?: string;
   kind: 'text' | 'image' | 'annotation';
   text?: string;
   imageDataUrl?: string;
@@ -829,6 +830,8 @@ export interface ImportedPageGroup {
   insertedAt: number;
   isPinned?: boolean;
   isBaseDocument?: boolean;
+  /** Optional shared identifier linking contiguous groups/pages into a movable Stack. */
+  stackId?: string;
 }
 
 export interface PageQueue {
@@ -927,6 +930,7 @@ export interface GeneralAppSettings {
   openDraggedImportedInNewWindow: boolean;
   permanentInsertionMode: boolean;
   restoreTabsOnStartup: boolean;
+  confirmCloseUnsavedTabs: boolean;
   autoInstallUpdatesSilently: boolean;
 }
 

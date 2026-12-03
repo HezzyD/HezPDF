@@ -24,7 +24,7 @@ function syncPdfJsAssets(rootDir: string): void {
     path.join(publicPdfjsDir, 'wasm/jbig2.wasm'),
     path.join(publicPdfjsDir, 'wasm/openjpeg.wasm'),
     path.join(publicPdfjsDir, 'wasm/qcms_bg.wasm'),
-    path.join(publicPdfjsDir, 'cmaps/Identity-H.bcmap'),
+    path.join(publicPdfjsDir, 'cmaps/Adobe-CNS1-0.bcmap'),
     path.join(publicPdfjsDir, 'standard_fonts/FoxitSerif.pfb'),
   ];
 
@@ -35,15 +35,18 @@ function syncPdfJsAssets(rootDir: string): void {
 
   if (isUpToDate) return;
 
-  fs.mkdirSync(publicPdfjsDir, {recursive: true});
-  for (const folder of ['wasm', 'cmaps', 'standard_fonts'] as const) {
-    const srcDir = path.join(pdfjsPkgDir, folder);
-    const destDir = path.join(publicPdfjsDir, folder);
-    if (!fs.existsSync(srcDir)) continue;
-    fs.rmSync(destDir, {recursive: true, force: true});
-    fs.cpSync(srcDir, destDir, {recursive: true});
+  try {
+    fs.mkdirSync(publicPdfjsDir, {recursive: true});
+    for (const folder of ['wasm', 'cmaps', 'standard_fonts'] as const) {
+      const srcDir = path.join(pdfjsPkgDir, folder);
+      const destDir = path.join(publicPdfjsDir, folder);
+      if (!fs.existsSync(srcDir)) continue;
+      fs.cpSync(srcDir, destDir, {recursive: true, force: true});
+    }
+    fs.writeFileSync(versionStampPath, pkgVersion, 'utf-8');
+  } catch (err) {
+    console.warn('[hezpdf-pdfjs-assets] Skipped pdfjs asset sync due to filesystem error:', err);
   }
-  fs.writeFileSync(versionStampPath, pkgVersion, 'utf-8');
 }
 
 function syncOrtAssets(rootDir: string): void {
@@ -77,39 +80,47 @@ function syncOrtAssets(rootDir: string): void {
 
   if (isUpToDate) return;
 
-  fs.mkdirSync(publicOrtDir, {recursive: true});
-  for (const stale of staleFiles) {
-    const stalePath = path.join(publicOrtDir, stale);
-    if (fs.existsSync(stalePath)) {
-      fs.rmSync(stalePath, {force: true});
+  try {
+    fs.mkdirSync(publicOrtDir, {recursive: true});
+    for (const stale of staleFiles) {
+      const stalePath = path.join(publicOrtDir, stale);
+      if (fs.existsSync(stalePath)) {
+        fs.rmSync(stalePath, {force: true});
+      }
     }
-  }
-  for (const f of filesToCopy) {
-    const src = path.join(ortDistDir, f);
-    const dest = path.join(publicOrtDir, f);
-    if (fs.existsSync(src)) {
-      fs.copyFileSync(src, dest);
+    for (const f of filesToCopy) {
+      const src = path.join(ortDistDir, f);
+      const dest = path.join(publicOrtDir, f);
+      if (fs.existsSync(src)) {
+        fs.copyFileSync(src, dest);
+      }
     }
+    fs.writeFileSync(versionStampPath, stampTarget, 'utf-8');
+  } catch (err) {
+    console.warn('[hezpdf-pdfjs-assets] Skipped ort asset sync due to filesystem error:', err);
   }
-  fs.writeFileSync(versionStampPath, stampTarget, 'utf-8');
 }
 
 function pdfjsAssetsPlugin(): Plugin {
   let rootDir = process.cwd();
+  let synced = false;
+  const ensureSynced = () => {
+    if (synced) return;
+    synced = true;
+    syncPdfJsAssets(rootDir);
+    syncOrtAssets(rootDir);
+  };
   return {
     name: 'hezpdf-pdfjs-assets',
     configResolved(config) {
       rootDir = config.root || process.cwd();
-      syncPdfJsAssets(rootDir);
-      syncOrtAssets(rootDir);
+      ensureSynced();
     },
     buildStart() {
-      syncPdfJsAssets(rootDir);
-      syncOrtAssets(rootDir);
+      ensureSynced();
     },
     configureServer(server) {
-      syncPdfJsAssets(rootDir);
-      syncOrtAssets(rootDir);
+      ensureSynced();
       server.middlewares.use((req, res, next) => {
         const rawUrl = req.url?.split('?')[0] || '';
         if (rawUrl.startsWith('/pdfjs/') || rawUrl.startsWith('/ort/')) {

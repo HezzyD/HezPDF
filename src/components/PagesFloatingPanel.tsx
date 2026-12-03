@@ -3,19 +3,24 @@ import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
 import {
   ArrowUpDown,
   Check,
+  ChevronDown,
+  ChevronRight,
   Eye,
   EyeOff,
   FileOutput,
   FolderOutput,
   GripHorizontal,
   GripVertical,
+  Link2,
   ListPlus,
   Pin,
   PinOff,
   Printer,
   RotateCcw,
   RotateCw,
+  Scissors,
   Trash2,
+  Unlink,
   X,
 } from 'lucide-react';
 import {
@@ -88,6 +93,13 @@ interface PagesFloatingPanelProps {
   onClose: () => void;
   onJumpToPage: (pageNumber: number) => void;
   onReorderGroups: (fromIdx: number, toIdx: number) => void;
+  onReorderGroupBlock?: (fromStartIdx: number, count: number, insertBeforeGroupIdx: number) => void;
+  onAutoSplitSingleGroup?: () => void;
+  onSplitGroup?: (groupId: string) => void;
+  onSplitAllGroups?: () => void;
+  onLinkGroupIds?: (groupIds: string[]) => void;
+  onUnstackStack?: (stackId: string) => void;
+  onUnlinkGroupFromStack?: (groupId: string) => void;
   isBlueprintMode?: boolean;
   numPages?: number;
   virtualWindow?: { start: number; end: number };
@@ -242,6 +254,13 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   onClose,
   onJumpToPage,
   onReorderGroups,
+  onReorderGroupBlock,
+  onAutoSplitSingleGroup,
+  onSplitGroup,
+  onSplitAllGroups,
+  onLinkGroupIds,
+  onUnstackStack,
+  onUnlinkGroupFromStack,
   isBlueprintMode = false,
   numPages,
   virtualWindow,
@@ -264,6 +283,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const visualItemRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const blueprintCardRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const headerDragRef = useRef<{
     startX: number;
@@ -453,10 +473,14 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     };
   }, [contextMenu]);
 
-  // Pointer-based drag-and-drop state for reordering group cards
+  // Pointer-based drag-and-drop state for reordering group cards and stacks
   const [dragState, setDragState] = useState<{
-    fromIdx: number;
-    groupId: string;
+    fromVisualIdx: number;
+    fromStartGroupIdx: number;
+    fromGroupCount: number;
+    itemId: string;
+    label: string;
+    totalPages: number;
     pointerX: number;
     pointerY: number;
     dropGapIdx: number;
@@ -464,13 +488,22 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
 
   const pendingPressRef = useRef<{
     pointerId: number;
-    fromIdx: number;
-    groupId: string;
+    fromVisualIdx: number;
+    fromStartGroupIdx: number;
+    fromGroupCount: number;
+    itemId: string;
+    label: string;
+    totalPages: number;
     firstPage: number | null;
     startX: number;
     startY: number;
     didDrag: boolean;
   } | null>(null);
+
+  // Expanded stacks (collapsed by default) & multi-select state in Default Mode
+  const [expandedStackIds, setExpandedStackIds] = useState<Set<string>>(() => new Set());
+  const [selectedVisualIds, setSelectedVisualIds] = useState<Set<string>>(() => new Set());
+  const lastSelectedVisualIdxRef = useRef<number | null>(null);
 
   const dragStateRef = useRef(dragState);
   dragStateRef.current = dragState;
@@ -480,8 +513,26 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   onJumpToPageRef.current = onJumpToPage;
   const onReorderGroupsRef = useRef(onReorderGroups);
   onReorderGroupsRef.current = onReorderGroups;
+  const onReorderGroupBlockRef = useRef(onReorderGroupBlock);
+  onReorderGroupBlockRef.current = onReorderGroupBlock;
+  const onAutoSplitSingleGroupRef = useRef(onAutoSplitSingleGroup);
+  onAutoSplitSingleGroupRef.current = onAutoSplitSingleGroup;
 
   const lastThumbByBaseKeyRef = useRef<Record<string, CachedGroupThumbnail>>({});
+
+  // Auto-split single multi-page group ONLY when Pages panel opens in Default Mode
+  useEffect(() => {
+    if (!open || isCollapsed || isBlueprintMode || isBusy) return;
+    if (groups.length === 1 && groups[0].pageCount > 1) {
+      onAutoSplitSingleGroupRef.current?.();
+    }
+  }, [open, isCollapsed, isBlueprintMode, isBusy, activeDocTabId, groups]);
+
+  // Clear multi-select on tab/mode change or close
+  useEffect(() => {
+    setSelectedVisualIds(new Set());
+    lastSelectedVisualIdxRef.current = null;
+  }, [activeDocTabId, isBlueprintMode, open]);
 
   const annotationsByPage = useMemo(() => {
     const map = new Map<number, PdfAnnotation[]>();
@@ -495,7 +546,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
 
   const cardMetaList = useMemo(
     () =>
-      groups.map((group) => {
+      groups.map((group, groupIdx) => {
         const firstPage = group.pageNumbers.length > 0 ? group.pageNumbers[0] : null;
         const dim = firstPage !== null ? pageDimensions[firstPage] : undefined;
         const pageAnnots = firstPage !== null ? annotationsByPage.get(firstPage) || [] : [];
@@ -518,6 +569,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
             : null;
         return {
           group,
+          groupIdx,
           firstPage,
           dim,
           pageAnnots,
@@ -542,6 +594,155 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
       item.group.pageNumbers.some((p) => (matchCountByPage.get(p) || 0) > 0)
     );
   }, [cardMetaList, showMatchesOnly, matchCountByPage]);
+
+  type CardMetaItem = (typeof cardMetaList)[number];
+  type VisualDefaultItem =
+    | {
+        kind: 'group';
+        id: string;
+        startGroupIdx: number;
+        groupCount: number;
+        groupIds: string[];
+        pageNumbers: number[];
+        totalPages: number;
+        firstPage: number | null;
+        label: string;
+        meta: CardMetaItem;
+      }
+    | {
+        kind: 'stack';
+        id: string;
+        stackId: string;
+        startGroupIdx: number;
+        groupCount: number;
+        groupIds: string[];
+        pageNumbers: number[];
+        totalPages: number;
+        firstPage: number | null;
+        label: string;
+        items: CardMetaItem[];
+      };
+
+  const visualDefaultItems = useMemo<VisualDefaultItem[]>(() => {
+    const out: VisualDefaultItem[] = [];
+    let i = 0;
+    while (i < displayedCardMetaList.length) {
+      const curr = displayedCardMetaList[i];
+      const sid = curr.group.stackId;
+      if (sid && !showMatchesOnly) {
+        let j = i + 1;
+        while (j < displayedCardMetaList.length && displayedCardMetaList[j].group.stackId === sid) {
+          j += 1;
+        }
+        const run = displayedCardMetaList.slice(i, j);
+        if (run.length >= 2) {
+          const allPages = run.flatMap((m) => m.group.pageNumbers);
+          const totalPages = run.reduce((sum, m) => sum + m.group.pageCount, 0);
+          out.push({
+            kind: 'stack',
+            id: `stack:${sid}`,
+            stackId: sid,
+            startGroupIdx: run[0].groupIdx,
+            groupCount: run.length,
+            groupIds: run.map((m) => m.group.id),
+            pageNumbers: allPages,
+            totalPages,
+            firstPage: run[0].firstPage,
+            label: `Stack (${run.length} items)`,
+            items: run,
+          });
+          i = j;
+          continue;
+        }
+      }
+      out.push({
+        kind: 'group',
+        id: curr.group.id,
+        startGroupIdx: curr.groupIdx,
+        groupCount: 1,
+        groupIds: [curr.group.id],
+        pageNumbers: curr.group.pageNumbers,
+        totalPages: curr.group.pageCount,
+        firstPage: curr.firstPage,
+        label: curr.group.fileName,
+        meta: curr,
+      });
+      i += 1;
+    }
+    return out;
+  }, [displayedCardMetaList, showMatchesOnly]);
+
+  const visualDefaultItemsRef = useRef<VisualDefaultItem[]>(visualDefaultItems);
+  visualDefaultItemsRef.current = visualDefaultItems;
+
+  // Prune stale selected/expanded IDs when visual items change
+  useEffect(() => {
+    const validIds = new Set(visualDefaultItems.map((it) => it.id));
+    setSelectedVisualIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    const validStackIds = new Set(
+      visualDefaultItems.filter((it) => it.kind === 'stack').map((it) => it.stackId)
+    );
+    setExpandedStackIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const sid of prev) {
+        if (validStackIds.has(sid)) next.add(sid);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [visualDefaultItems]);
+
+  // Clear multi-select on Escape
+  useEffect(() => {
+    if (!open || isCollapsed || selectedVisualIds.size === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !dragStateRef.current && !contextMenu) {
+        setSelectedVisualIds(new Set());
+        lastSelectedVisualIdxRef.current = null;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, isCollapsed, selectedVisualIds.size, contextMenu]);
+
+  const hasMultiPageGroup = useMemo(
+    () => !isBlueprintMode && groups.some((g) => g.pageCount > 1),
+    [isBlueprintMode, groups]
+  );
+
+  const handleToggleStackExpand = (stackId: string) => {
+    setExpandedStackIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(stackId)) next.delete(stackId);
+      else next.add(stackId);
+      return next;
+    });
+  };
+
+  const handleStackSelectedItems = () => {
+    if (selectedVisualIds.size < 2 || !onLinkGroupIds) return;
+    const groupIdsToLink: string[] = [];
+    for (const item of visualDefaultItems) {
+      if (selectedVisualIds.has(item.id)) {
+        groupIdsToLink.push(...item.groupIds);
+      }
+    }
+    if (groupIdsToLink.length < 2) return;
+    setSelectedVisualIds(new Set());
+    lastSelectedVisualIdxRef.current = null;
+    onLinkGroupIds(groupIdsToLink);
+  };
 
   // Track viewport bounds and clamp undocked panel position when window resizes
   useEffect(() => {
@@ -1206,7 +1407,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     }
   }, [open, isCollapsed]);
 
-  // Global pointer tracking for click-to-jump vs drag-to-reorder
+  // Global pointer tracking for click-to-jump vs drag-to-reorder (supports single groups & collapsed/expanded stacks)
   const [isTrackingPointer, setIsTrackingPointer] = useState(false);
 
   useEffect(() => {
@@ -1215,9 +1416,9 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     let rafId = 0;
 
     const computeDropGap = (clientY: number): number => {
-      const list = groupsRef.current;
+      const list = visualDefaultItemsRef.current;
       for (let i = 0; i < list.length; i++) {
-        const el = cardRefs.current[list[i].id];
+        const el = visualItemRefs.current[list[i].id];
         if (!el) continue;
         const rect = el.getBoundingClientRect();
         const midY = rect.top + rect.height / 2;
@@ -1256,7 +1457,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
       if (!press || e.pointerId !== press.pointerId) return;
 
       if (!press.didDrag) {
-        if (groupsRef.current.length <= 1 || isBusy) {
+        if (visualDefaultItemsRef.current.length <= 1 || isBusy) {
           return;
         }
         const dist = Math.hypot(e.clientX - press.startX, e.clientY - press.startY);
@@ -1266,8 +1467,12 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
 
       const nextGap = computeDropGap(e.clientY);
       setDragState({
-        fromIdx: press.fromIdx,
-        groupId: press.groupId,
+        fromVisualIdx: press.fromVisualIdx,
+        fromStartGroupIdx: press.fromStartGroupIdx,
+        fromGroupCount: press.fromGroupCount,
+        itemId: press.itemId,
+        label: press.label,
+        totalPages: press.totalPages,
         pointerX: e.clientX,
         pointerY: e.clientY,
         dropGapIdx: nextGap,
@@ -1291,9 +1496,28 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
       }
 
       if (ds) {
-        const targetIdx = ds.dropGapIdx > ds.fromIdx ? ds.dropGapIdx - 1 : ds.dropGapIdx;
-        if (targetIdx !== ds.fromIdx) {
-          onReorderGroupsRef.current(ds.fromIdx, targetIdx);
+        if (ds.dropGapIdx === ds.fromVisualIdx || ds.dropGapIdx === ds.fromVisualIdx + 1) {
+          return;
+        }
+        const visualList = visualDefaultItemsRef.current;
+        const insertBeforeGroupIdx =
+          ds.dropGapIdx < visualList.length
+            ? visualList[ds.dropGapIdx].startGroupIdx
+            : groupsRef.current.length;
+        if (onReorderGroupBlockRef.current) {
+          onReorderGroupBlockRef.current(
+            ds.fromStartGroupIdx,
+            ds.fromGroupCount,
+            insertBeforeGroupIdx
+          );
+        } else if (ds.fromGroupCount === 1) {
+          const targetIdx =
+            insertBeforeGroupIdx > ds.fromStartGroupIdx
+              ? insertBeforeGroupIdx - 1
+              : insertBeforeGroupIdx;
+          if (targetIdx !== ds.fromStartGroupIdx) {
+            onReorderGroupsRef.current(ds.fromStartGroupIdx, targetIdx);
+          }
         }
       }
     };
@@ -1490,11 +1714,10 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     }
   };
 
-  const draggedGroup = dragState ? groups[dragState.fromIdx] : null;
   const activeDropGap =
     dragState &&
-    dragState.dropGapIdx !== dragState.fromIdx &&
-    dragState.dropGapIdx !== dragState.fromIdx + 1
+    dragState.dropGapIdx !== dragState.fromVisualIdx &&
+    dragState.dropGapIdx !== dragState.fromVisualIdx + 1
       ? dragState.dropGapIdx
       : null;
 
@@ -1703,6 +1926,32 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
+              {!isBlueprintMode && !isCollapsed && selectedVisualIds.size >= 2 && onLinkGroupIds && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={handleStackSelectedItems}
+                  title={`Combine ${selectedVisualIds.size} selected items into one movable Stack`}
+                  aria-label="Combine selected items into a Stack"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded border bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-700 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                >
+                  <Link2 className="w-3 h-3" />
+                  <span>Stack ({selectedVisualIds.size})</span>
+                </button>
+              )}
+              {!isBlueprintMode && !isCollapsed && hasMultiPageGroup && onSplitAllGroups && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={onSplitAllGroups}
+                  title="Split all multi-page groups into individual page cards"
+                  aria-label="Split all multi-page groups"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border bg-white text-slate-700 border-slate-300 hover:text-blue-700 hover:border-blue-300 hover:bg-blue-50 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                >
+                  <Scissors className="w-3 h-3" />
+                  <span>Split All</span>
+                </button>
+              )}
               {onOpenExportIndividualPdfs && (
                 <button
                   type="button"
@@ -2120,167 +2369,284 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                       );
                     })
                   )
-                ) : displayedCardMetaList.length === 0 ? (
+                ) : visualDefaultItems.length === 0 ? (
                   <div className="py-6 text-center text-xs text-slate-400">
                     {showMatchesOnly ? 'No matching page groups.' : 'No document pages loaded.'}
                   </div>
                 ) : (
-                  displayedCardMetaList.map(({ group, firstPage, dim, baseFallbackKey, cacheKey }, idx) => {
-                    const exactThumb = cacheKey ? thumbnailCache.get(cacheKey) : undefined;
-                    if (exactThumb) {
-                      lastThumbByBaseKeyRef.current[baseFallbackKey] = exactThumb;
-                    }
-                    const thumb = exactThumb ?? lastThumbByBaseKeyRef.current[baseFallbackKey];
-                    const hasPages = group.pageNumbers.length > 0 && firstPage !== null;
-                    const containsCurrentPage = group.pageNumbers.includes(currentPage);
-                    const groupHitCount = group.pageNumbers.reduce(
-                      (sum, p) => sum + (matchCountByPage.get(p) || 0),
-                      0
-                    );
-                    const isDragged = dragState?.groupId === group.id;
-                    const allowDrag = !showMatchesOnly && groups.length > 1 && !isBusy;
-
-                    const rangeText = !hasPages
-                      ? 'No pages left'
-                      : group.pageNumbers.length === 1
-                      ? `Page ${group.pageNumbers[0]}`
-                      : `Pages ${formatPageGroupRanges(group.pageNumbers)}`;
-
-                    const countText =
-                      group.pageCount === 1 ? '1 page' : `${group.pageCount} pages`;
-
-                    const showIndicatorBefore = !showMatchesOnly && activeDropGap === idx;
+                  visualDefaultItems.map((visualItem, visualIdx) => {
+                    const allowDrag = !showMatchesOnly && visualDefaultItems.length > 1 && !isBusy;
+                    const isDragged = dragState?.itemId === visualItem.id;
+                    const isSelected = selectedVisualIds.has(visualItem.id);
+                    const showIndicatorBefore = !showMatchesOnly && activeDropGap === visualIdx;
                     const showIndicatorAfter =
                       !showMatchesOnly &&
-                      idx === displayedCardMetaList.length - 1 &&
-                      activeDropGap === displayedCardMetaList.length;
+                      visualIdx === visualDefaultItems.length - 1 &&
+                      activeDropGap === visualDefaultItems.length;
+                    const nextVisualItem =
+                      visualIdx < visualDefaultItems.length - 1
+                        ? visualDefaultItems[visualIdx + 1]
+                        : null;
 
-                    const aspectRatioStr = thumb
-                      ? `${thumb.width} / ${Math.max(1, thumb.height * 0.25)}`
-                      : dim
-                      ? `${dim.width} / ${Math.max(1, dim.height * 0.25)}`
-                      : '34 / 11';
-
-                    const groupStateClass = isDragged
-                      ? 'border-blue-400 bg-blue-50/40 opacity-45 ring-1 ring-blue-300'
-                      : groupHitCount > 0 && containsCurrentPage
-                      ? 'border-amber-400 ring-2 ring-orange-500 bg-amber-100/90'
-                      : groupHitCount > 0
-                      ? 'border-amber-400 bg-amber-50/95 hover:bg-amber-100/80'
-                      : containsCurrentPage
-                      ? 'border-blue-400 bg-blue-50/50 hover:bg-blue-50/80'
-                      : 'border-slate-200 bg-slate-50/60 hover:border-slate-300 hover:bg-slate-50';
-
-                    const groupQueuedCount = pageQueueModeActive
-                      ? group.pageNumbers.reduce(
-                          (acc, p) => acc + (activeQueuePageSet.has(p) ? 1 : 0),
-                          0
-                        )
-                      : 0;
-                    const groupAllQueued =
-                      hasPages && groupQueuedCount === group.pageNumbers.length;
-                    const groupPartiallyQueued =
-                      hasPages && groupQueuedCount > 0 && groupQueuedCount < group.pageNumbers.length;
-
-                    let groupLastPrintedEntry: PrintHistoryEntry | undefined;
-                    for (const p of group.pageNumbers) {
-                      const candidate = lastPrintedByPage.get(p);
+                    const handleItemPointerDown = (
+                      e: React.PointerEvent<HTMLDivElement>,
+                      jumpPage: number | null
+                    ) => {
+                      if (e.button !== 0) return;
                       if (
-                        candidate &&
-                        (!groupLastPrintedEntry ||
-                          candidate.printedAt > groupLastPrintedEntry.printedAt)
+                        (e.target as HTMLElement).closest(
+                          '[data-queue-toggle-btn="true"], [data-card-action-btn="true"]'
+                        )
                       ) {
-                        groupLastPrintedEntry = candidate;
+                        return;
                       }
-                    }
+                      if (!showMatchesOnly && (e.ctrlKey || e.metaKey || e.shiftKey)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (e.shiftKey) {
+                          const anchor =
+                            lastSelectedVisualIdxRef.current !== null
+                              ? lastSelectedVisualIdxRef.current
+                              : visualIdx;
+                          const lo = Math.min(anchor, visualIdx);
+                          const hi = Math.max(anchor, visualIdx);
+                          setSelectedVisualIds((prev) => {
+                            const next = new Set(prev);
+                            for (let k = lo; k <= hi; k++) {
+                              const target = visualDefaultItems[k];
+                              if (target) next.add(target.id);
+                            }
+                            return next;
+                          });
+                        } else {
+                          setSelectedVisualIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(visualItem.id)) next.delete(visualItem.id);
+                            else next.add(visualItem.id);
+                            return next;
+                          });
+                          lastSelectedVisualIdxRef.current = visualIdx;
+                        }
+                        return;
+                      }
 
-                    return (
-                      <React.Fragment key={group.id}>
-                        {showIndicatorBefore && (
-                          <div
-                            aria-hidden="true"
-                            className="relative flex items-center py-0.5 pointer-events-none"
-                          >
-                            <div className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
-                            <div className="flex-1 h-0.5 bg-blue-600" />
-                            <div className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
-                          </div>
-                        )}
+                      e.preventDefault();
+                      if (selectedVisualIds.size > 0) {
+                        setSelectedVisualIds(new Set());
+                      }
+                      lastSelectedVisualIdxRef.current = visualIdx;
 
+                      if (!allowDrag) {
+                        if (jumpPage !== null && jumpPage >= 1) {
+                          onJumpToPageRef.current(jumpPage);
+                        }
+                        return;
+                      }
+                      pendingPressRef.current = {
+                        pointerId: e.pointerId,
+                        fromVisualIdx: visualIdx,
+                        fromStartGroupIdx: visualItem.startGroupIdx,
+                        fromGroupCount: visualItem.groupCount,
+                        itemId: visualItem.id,
+                        label: visualItem.label,
+                        totalPages: visualItem.totalPages,
+                        firstPage: jumpPage,
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        didDrag: false,
+                      };
+                      setIsTrackingPointer(true);
+                    };
+
+                    const openPageContextMenu = (
+                      e: React.MouseEvent<HTMLDivElement>,
+                      targetPage: number | null
+                    ) => {
+                      if (targetPage === null || targetPage < 1) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const menuW = 228;
+                      const extraQueueH =
+                        effectiveQueues.length > 1
+                          ? Math.min(180, 56 + (effectiveQueues.length - 1) * 28)
+                          : 42;
+                      const menuH = 224 + extraQueueH;
+                      const clampedX = Math.max(
+                        8,
+                        Math.min(e.clientX, window.innerWidth - menuW - 8)
+                      );
+                      const clampedY = Math.max(
+                        8,
+                        Math.min(e.clientY, window.innerHeight - menuH - 8)
+                      );
+                      setContextMenu({ pageNum: targetPage, x: clampedX, y: clampedY });
+                    };
+
+                    const renderSingleGroupCard = (
+                      meta: CardMetaItem,
+                      opts: {
+                        inExpandedStack?: boolean;
+                        topLevel?: boolean;
+                      }
+                    ) => {
+                      const { group, firstPage, dim, baseFallbackKey, cacheKey } = meta;
+                      const exactThumb = cacheKey ? thumbnailCache.get(cacheKey) : undefined;
+                      if (exactThumb) {
+                        lastThumbByBaseKeyRef.current[baseFallbackKey] = exactThumb;
+                      }
+                      const thumb = exactThumb ?? lastThumbByBaseKeyRef.current[baseFallbackKey];
+                      const hasPages = group.pageNumbers.length > 0 && firstPage !== null;
+                      const containsCurrentPage = group.pageNumbers.includes(currentPage);
+                      const groupHitCount = group.pageNumbers.reduce(
+                        (sum, p) => sum + (matchCountByPage.get(p) || 0),
+                        0
+                      );
+
+                      const rangeText = !hasPages
+                        ? 'No pages left'
+                        : group.pageNumbers.length === 1
+                        ? `Page ${group.pageNumbers[0]}`
+                        : `Pages ${formatPageGroupRanges(group.pageNumbers)}`;
+
+                      const countText =
+                        group.pageCount === 1 ? '1 page' : `${group.pageCount} pages`;
+
+                      const aspectRatioStr = thumb
+                        ? `${thumb.width} / ${Math.max(1, thumb.height * 0.25)}`
+                        : dim
+                        ? `${dim.width} / ${Math.max(1, dim.height * 0.25)}`
+                        : '34 / 11';
+
+                      const cardStateClass =
+                        opts.topLevel && isDragged
+                          ? 'border-blue-400 bg-blue-50/40 opacity-45 ring-1 ring-blue-300'
+                          : opts.topLevel && isSelected
+                          ? 'border-indigo-500 ring-2 ring-indigo-500/80 bg-indigo-50/75'
+                          : groupHitCount > 0 && containsCurrentPage
+                          ? 'border-amber-400 ring-2 ring-orange-500 bg-amber-100/90'
+                          : groupHitCount > 0
+                          ? 'border-amber-400 bg-amber-50/95 hover:bg-amber-100/80'
+                          : containsCurrentPage
+                          ? 'border-blue-400 bg-blue-50/50 hover:bg-blue-50/80'
+                          : opts.inExpandedStack
+                          ? 'border-slate-200 bg-white hover:border-indigo-300 hover:bg-indigo-50/30'
+                          : 'border-slate-200 bg-slate-50/60 hover:border-slate-300 hover:bg-slate-50';
+
+                      const groupQueuedCount = pageQueueModeActive
+                        ? group.pageNumbers.reduce(
+                            (acc, p) => acc + (activeQueuePageSet.has(p) ? 1 : 0),
+                            0
+                          )
+                        : 0;
+                      const groupAllQueued =
+                        hasPages && groupQueuedCount === group.pageNumbers.length;
+                      const groupPartiallyQueued =
+                        hasPages &&
+                        groupQueuedCount > 0 &&
+                        groupQueuedCount < group.pageNumbers.length;
+
+                      let groupLastPrintedEntry: PrintHistoryEntry | undefined;
+                      for (const p of group.pageNumbers) {
+                        const candidate = lastPrintedByPage.get(p);
+                        if (
+                          candidate &&
+                          (!groupLastPrintedEntry ||
+                            candidate.printedAt > groupLastPrintedEntry.printedAt)
+                        ) {
+                          groupLastPrintedEntry = candidate;
+                        }
+                      }
+
+                      return (
                         <div
+                          key={group.id}
                           ref={(el) => {
                             cardRefs.current[group.id] = el;
+                            if (opts.topLevel) {
+                              visualItemRefs.current[visualItem.id] = el;
+                            }
                           }}
                           data-pages-group-card={group.id}
-                          onContextMenu={(e) => {
-                            if (!hasPages || firstPage === null) return;
-                            e.preventDefault();
-                            e.stopPropagation();
-                            const menuW = 228;
-                            const extraQueueH =
-                              effectiveQueues.length > 1
-                                ? Math.min(180, 56 + (effectiveQueues.length - 1) * 28)
-                                : 42;
-                            const menuH = 224 + extraQueueH;
-                            const clampedX = Math.max(
-                              8,
-                              Math.min(e.clientX, window.innerWidth - menuW - 8)
-                            );
-                            const clampedY = Math.max(
-                              8,
-                              Math.min(e.clientY, window.innerHeight - menuH - 8)
-                            );
-                            setContextMenu({ pageNum: firstPage, x: clampedX, y: clampedY });
-                          }}
+                          onContextMenu={(e) => openPageContextMenu(e, firstPage)}
                           onPointerDown={(e) => {
-                            if (e.button !== 0) return;
-                            if ((e.target as HTMLElement).closest('[data-queue-toggle-btn="true"]')) {
-                              return;
-                            }
-                            e.preventDefault();
-                            if (!allowDrag) {
+                            if (opts.topLevel) {
+                              handleItemPointerDown(e, firstPage);
+                            } else {
+                              if (e.button !== 0) return;
+                              if (
+                                (e.target as HTMLElement).closest(
+                                  '[data-queue-toggle-btn="true"], [data-card-action-btn="true"]'
+                                )
+                              ) {
+                                return;
+                              }
+                              e.stopPropagation();
                               if (firstPage !== null && firstPage >= 1) {
                                 onJumpToPageRef.current(firstPage);
                               }
-                              return;
                             }
-                            pendingPressRef.current = {
-                              pointerId: e.pointerId,
-                              fromIdx: idx,
-                              groupId: group.id,
-                              firstPage,
-                              startX: e.clientX,
-                              startY: e.clientY,
-                              didDrag: false,
-                            };
-                            setIsTrackingPointer(true);
                           }}
                           title={
                             hasPages
-                              ? allowDrag
-                                ? `Click to jump to Page ${firstPage} · Drag to reorder group · Right-click for page actions`
+                              ? opts.topLevel && allowDrag
+                                ? `Click to jump to Page ${firstPage} · Drag to reorder · Ctrl/Shift+Click to multi-select · Right-click for page actions`
                                 : `Click to jump to Page ${firstPage} · Right-click for page actions`
                               : 'No pages left in this group'
                           }
                           className={`group rounded-md border p-2 transition-colors ${
-                            allowDrag
+                            opts.topLevel && allowDrag
                               ? 'cursor-pointer active:cursor-grabbing'
                               : hasPages
                               ? 'cursor-pointer'
                               : 'cursor-default opacity-65'
-                          } ${groupStateClass}`}
+                          } ${cardStateClass}`}
                         >
                           {/* Header metadata row */}
-                          <div className="flex items-start justify-between gap-2 mb-1.5">
+                          <div className="flex items-start justify-between gap-1.5 mb-1.5">
                             <div className="flex items-center gap-1.5 min-w-0">
-                              {allowDrag && (
+                              {opts.topLevel && allowDrag && (
                                 <GripVertical className="w-3.5 h-3.5 text-slate-400 group-hover:text-slate-600 shrink-0" />
                               )}
                               <span className="text-xs font-semibold text-slate-800 truncate">
                                 {group.fileName}
                               </span>
                             </div>
-                            <div className="flex items-start gap-1.5 shrink-0">
+                            <div className="flex items-start gap-1 shrink-0">
+                              {group.pageCount > 1 && onSplitGroup && (
+                                <button
+                                  type="button"
+                                  data-card-action-btn="true"
+                                  disabled={isBusy}
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onSplitGroup(group.id);
+                                  }}
+                                  title="Split this group into individual page cards"
+                                  aria-label={`Split ${group.fileName} into individual pages`}
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-slate-200 bg-white text-[10px] font-medium text-slate-600 hover:text-blue-700 hover:border-blue-300 hover:bg-blue-50 disabled:opacity-40 transition-colors shrink-0"
+                                >
+                                  <Scissors className="w-2.5 h-2.5" />
+                                  <span>Split</span>
+                                </button>
+                              )}
+                              {opts.inExpandedStack && onUnlinkGroupFromStack && (
+                                <button
+                                  type="button"
+                                  data-card-action-btn="true"
+                                  disabled={isBusy}
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onUnlinkGroupFromStack(group.id);
+                                  }}
+                                  title="Unlink item from this stack"
+                                  aria-label={`Unlink ${group.fileName} from stack`}
+                                  className="inline-flex items-center justify-center p-0.5 rounded border border-slate-200 bg-white text-slate-500 hover:text-indigo-700 hover:border-indigo-300 hover:bg-indigo-50 disabled:opacity-40 transition-colors shrink-0"
+                                >
+                                  <Unlink className="w-3 h-3" />
+                                </button>
+                              )}
                               {groupLastPrintedEntry && (
                                 <span
                                   title={formatPrintedBadgeTooltip(groupLastPrintedEntry)}
@@ -2370,6 +2736,359 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                             </div>
                           )}
                         </div>
+                      );
+                    };
+
+                    const renderGapLink = () => {
+                      if (
+                        showMatchesOnly ||
+                        isBusy ||
+                        dragState ||
+                        !nextVisualItem ||
+                        !onLinkGroupIds
+                      ) {
+                        return null;
+                      }
+                      return (
+                        <div
+                          className="group/gap relative h-3 -my-1 flex items-center justify-center z-10"
+                          onPointerDown={(e) => e.stopPropagation()}
+                        >
+                          <div className="absolute inset-x-2 h-px bg-indigo-300/0 group-hover/gap:bg-indigo-300/80 transition-colors pointer-events-none" />
+                          <button
+                            type="button"
+                            data-card-action-btn="true"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedVisualIds(new Set());
+                              onLinkGroupIds([...visualItem.groupIds, ...nextVisualItem.groupIds]);
+                            }}
+                            title="Link adjacent items into a movable Stack"
+                            aria-label="Link adjacent items into a Stack"
+                            className="relative opacity-0 group-hover/gap:opacity-100 focus:opacity-100 inline-flex items-center gap-0.5 px-1.5 h-[18px] rounded-full bg-white border border-indigo-300 text-indigo-600 hover:bg-indigo-600 hover:text-white hover:border-indigo-600 shadow-xs text-[10px] font-medium transition-all"
+                          >
+                            <Link2 className="w-2.5 h-2.5" />
+                            <span>Link</span>
+                          </button>
+                        </div>
+                      );
+                    };
+
+                    if (visualItem.kind === 'group') {
+                      return (
+                        <React.Fragment key={visualItem.id}>
+                          {showIndicatorBefore && (
+                            <div
+                              aria-hidden="true"
+                              className="relative flex items-center py-0.5 pointer-events-none"
+                            >
+                              <div className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
+                              <div className="flex-1 h-0.5 bg-blue-600" />
+                              <div className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
+                            </div>
+                          )}
+
+                          {renderSingleGroupCard(visualItem.meta, { topLevel: true })}
+
+                          {renderGapLink()}
+
+                          {showIndicatorAfter && (
+                            <div
+                              aria-hidden="true"
+                              className="relative flex items-center py-0.5 pointer-events-none"
+                            >
+                              <div className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
+                              <div className="flex-1 h-0.5 bg-blue-600" />
+                              <div className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
+                            </div>
+                          )}
+                        </React.Fragment>
+                      );
+                    }
+
+                    // Stack visual item (collapsed by default with peeking bottom offset edges, or expanded inline)
+                    const isExpanded = expandedStackIds.has(visualItem.stackId);
+                    const topMeta = visualItem.items[0];
+                    const topThumb = topMeta.cacheKey
+                      ? thumbnailCache.get(topMeta.cacheKey) ??
+                        lastThumbByBaseKeyRef.current[topMeta.baseFallbackKey]
+                      : lastThumbByBaseKeyRef.current[topMeta.baseFallbackKey];
+                    if (topMeta.cacheKey && thumbnailCache.has(topMeta.cacheKey)) {
+                      lastThumbByBaseKeyRef.current[topMeta.baseFallbackKey] = thumbnailCache.get(
+                        topMeta.cacheKey
+                      )!;
+                    }
+                    const stackContainsCurrent = visualItem.pageNumbers.includes(currentPage);
+                    const stackHitCount = visualItem.pageNumbers.reduce(
+                      (sum, p) => sum + (matchCountByPage.get(p) || 0),
+                      0
+                    );
+                    const stackRangeText =
+                      visualItem.pageNumbers.length === 1
+                        ? `Page ${visualItem.pageNumbers[0]}`
+                        : `Pages ${formatPageGroupRanges(visualItem.pageNumbers)}`;
+                    const stackQueuedCount = pageQueueModeActive
+                      ? visualItem.pageNumbers.reduce(
+                          (acc, p) => acc + (activeQueuePageSet.has(p) ? 1 : 0),
+                          0
+                        )
+                      : 0;
+                    const stackAllQueued =
+                      visualItem.pageNumbers.length > 0 &&
+                      stackQueuedCount === visualItem.pageNumbers.length;
+                    const stackPartiallyQueued =
+                      stackQueuedCount > 0 && stackQueuedCount < visualItem.pageNumbers.length;
+                    const topAspectRatioStr = topThumb
+                      ? `${topThumb.width} / ${Math.max(1, topThumb.height * 0.25)}`
+                      : topMeta.dim
+                      ? `${topMeta.dim.width} / ${Math.max(1, topMeta.dim.height * 0.25)}`
+                      : '34 / 11';
+                    const peekCount = Math.min(5, Math.max(0, visualItem.items.length - 1));
+
+                    const collapsedStackClass = isDragged
+                      ? 'border-blue-400 bg-blue-50/40 opacity-45 ring-1 ring-blue-300'
+                      : isSelected
+                      ? 'border-indigo-500 ring-2 ring-indigo-500/80 bg-indigo-50/75'
+                      : stackHitCount > 0 && stackContainsCurrent
+                      ? 'border-amber-400 ring-2 ring-orange-500 bg-amber-100/90'
+                      : stackHitCount > 0
+                      ? 'border-amber-400 bg-amber-50/95 hover:bg-amber-100/80'
+                      : stackContainsCurrent
+                      ? 'border-blue-400 bg-blue-50/60 hover:bg-blue-50/90'
+                      : 'border-indigo-200/90 bg-white hover:border-indigo-300 hover:bg-indigo-50/25';
+
+                    return (
+                      <React.Fragment key={visualItem.id}>
+                        {showIndicatorBefore && (
+                          <div
+                            aria-hidden="true"
+                            className="relative flex items-center py-0.5 pointer-events-none"
+                          >
+                            <div className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
+                            <div className="flex-1 h-0.5 bg-blue-600" />
+                            <div className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
+                          </div>
+                        )}
+
+                        {!isExpanded ? (
+                          <div
+                            ref={(el) => {
+                              visualItemRefs.current[visualItem.id] = el;
+                              for (const sub of visualItem.items) {
+                                cardRefs.current[sub.group.id] = el;
+                              }
+                            }}
+                            data-pages-stack-card={visualItem.stackId}
+                            className="relative"
+                          >
+                            {/* Top visible card of collapsed stack */}
+                            <div
+                              onContextMenu={(e) => openPageContextMenu(e, visualItem.firstPage)}
+                              onPointerDown={(e) => handleItemPointerDown(e, visualItem.firstPage)}
+                              title={`Stack (${visualItem.items.length} items · ${visualItem.totalPages}p) · Click to jump to Page ${visualItem.firstPage ?? 1} · Drag to move entire stack · Ctrl/Shift+Click to select`}
+                              className={`group relative z-10 rounded-md border p-2 transition-colors ${
+                                allowDrag
+                                  ? 'cursor-pointer active:cursor-grabbing'
+                                  : 'cursor-pointer'
+                              } ${collapsedStackClass}`}
+                            >
+                              <div className="flex items-start justify-between gap-1.5 mb-1.5">
+                                <div className="flex items-center gap-1 min-w-0">
+                                  {allowDrag && (
+                                    <GripVertical className="w-3.5 h-3.5 text-slate-400 group-hover:text-slate-600 shrink-0" />
+                                  )}
+                                  <button
+                                    type="button"
+                                    data-card-action-btn="true"
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleToggleStackExpand(visualItem.stackId);
+                                    }}
+                                    title="Expand stack to view individual items"
+                                    aria-label="Expand stack"
+                                    aria-expanded={false}
+                                    className="inline-flex items-center justify-center w-4 h-4 rounded hover:bg-indigo-100 text-indigo-600 shrink-0 transition-colors"
+                                  >
+                                    <ChevronRight className="w-3.5 h-3.5" />
+                                  </button>
+                                  <span className="text-xs font-semibold text-slate-800 truncate">
+                                    {topMeta.group.fileName}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-semibold tabular-nums whitespace-nowrap leading-none">
+                                    {visualItem.items.length} items · {visualItem.totalPages}p
+                                  </span>
+                                  {stackHitCount > 0 && (
+                                    <span className="bg-amber-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums leading-none shrink-0">
+                                      {stackHitCount}
+                                    </span>
+                                  )}
+                                  {pageQueueModeActive && visualItem.pageNumbers.length > 0 && (
+                                    <button
+                                      type="button"
+                                      data-queue-toggle-btn="true"
+                                      disabled={!activePageQueue}
+                                      onPointerDown={(e) => e.stopPropagation()}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onToggleQueuePagesGroup?.(visualItem.pageNumbers);
+                                      }}
+                                      title={
+                                        !activePageQueue
+                                          ? 'Create a Page Queue first'
+                                          : stackAllQueued
+                                          ? `All ${visualItem.pageNumbers.length} page(s) in stack queued — Click to remove`
+                                          : `Add all ${visualItem.pageNumbers.length} page(s) in stack to "${activePageQueue.name}"`
+                                      }
+                                      aria-pressed={stackAllQueued}
+                                      className={`h-5 min-w-[20px] px-1 rounded border flex items-center justify-center text-[10px] font-bold tabular-nums transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+                                        stackAllQueued
+                                          ? 'bg-emerald-500 border-emerald-600 text-white hover:bg-emerald-600'
+                                          : stackPartiallyQueued
+                                          ? 'bg-emerald-100 border-emerald-400 text-emerald-800 hover:bg-emerald-200'
+                                          : 'bg-rose-50/90 border-rose-300 text-rose-500 hover:bg-rose-100 hover:border-rose-400'
+                                      }`}
+                                    >
+                                      {stackAllQueued ? (
+                                        <Check className="w-3.5 h-3.5 stroke-[2.75]" />
+                                      ) : stackPartiallyQueued ? (
+                                        <span>
+                                          {stackQueuedCount}/{visualItem.pageNumbers.length}
+                                        </span>
+                                      ) : null}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* Top ~25% Thumbnail Crop + page range footer strip */}
+                              <div
+                                style={{ aspectRatio: topAspectRatioStr }}
+                                className="w-full max-h-24 overflow-hidden rounded border border-slate-200 bg-white relative"
+                              >
+                                {topThumb ? (
+                                  <img
+                                    src={topThumb.dataUrl}
+                                    alt={`${topMeta.group.fileName} stack preview`}
+                                    draggable={false}
+                                    className="w-full h-auto block pointer-events-none select-none"
+                                  />
+                                ) : (
+                                  <div className="w-full h-full bg-slate-100 animate-pulse" />
+                                )}
+                                <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[9px] font-medium tabular-nums">
+                                  {stackRangeText}
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Peeking bottom offset borders — 1 per additional item in stack, capped at 5 */}
+                            {Array.from({ length: peekCount }, (_, k) => (
+                              <div
+                                key={k}
+                                aria-hidden="true"
+                                style={{
+                                  marginLeft: (k + 1) * 4,
+                                  marginRight: (k + 1) * 4,
+                                }}
+                                className={`h-[4px] rounded-b-md border-x border-b transition-colors ${
+                                  isSelected
+                                    ? 'border-indigo-400 bg-indigo-50/80'
+                                    : stackContainsCurrent
+                                    ? 'border-blue-300 bg-blue-50/70'
+                                    : 'border-slate-300 bg-slate-50'
+                                }`}
+                              />
+                            ))}
+                          </div>
+                        ) : (
+                          /* Expanded Stack Container */
+                          <div
+                            ref={(el) => {
+                              visualItemRefs.current[visualItem.id] = el;
+                            }}
+                            data-pages-stack-expanded={visualItem.stackId}
+                            className={`rounded-lg border p-1.5 space-y-1.5 transition-colors ${
+                              isDragged
+                                ? 'border-blue-400 bg-blue-50/40 opacity-45 ring-1 ring-blue-300'
+                                : isSelected
+                                ? 'border-indigo-500 ring-2 ring-indigo-500/80 bg-indigo-50/70'
+                                : 'border-indigo-200 bg-indigo-50/45'
+                            }`}
+                          >
+                            {/* Expanded Stack Header (draggable to move entire stack) */}
+                            <div
+                              onPointerDown={(e) => handleItemPointerDown(e, visualItem.firstPage)}
+                              title="Drag stack header to reorder entire stack · Click chevron to collapse"
+                              className={`flex items-center justify-between gap-1.5 px-1 py-0.5 rounded ${
+                                allowDrag
+                                  ? 'cursor-grab active:cursor-grabbing hover:bg-indigo-100/60'
+                                  : ''
+                              }`}
+                            >
+                              <div className="flex items-center gap-1 min-w-0">
+                                {allowDrag && (
+                                  <GripVertical className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                                )}
+                                <button
+                                  type="button"
+                                  data-card-action-btn="true"
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleToggleStackExpand(visualItem.stackId);
+                                  }}
+                                  title="Collapse stack"
+                                  aria-label="Collapse stack"
+                                  aria-expanded={true}
+                                  className="inline-flex items-center justify-center w-4 h-4 rounded hover:bg-indigo-200/70 text-indigo-700 shrink-0 transition-colors"
+                                >
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                </button>
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-semibold tabular-nums whitespace-nowrap">
+                                  {visualItem.items.length} items · {visualItem.totalPages}p
+                                </span>
+                                <span className="text-[10px] text-indigo-700/80 tabular-nums truncate">
+                                  {stackRangeText}
+                                </span>
+                              </div>
+                              {onUnstackStack && (
+                                <button
+                                  type="button"
+                                  data-card-action-btn="true"
+                                  disabled={isBusy}
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setExpandedStackIds((prev) => {
+                                      const next = new Set(prev);
+                                      next.delete(visualItem.stackId);
+                                      return next;
+                                    });
+                                    onUnstackStack(visualItem.stackId);
+                                  }}
+                                  title="Unstack all items back into independent cards"
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-indigo-200 bg-white text-[10px] font-medium text-indigo-700 hover:bg-indigo-600 hover:text-white hover:border-indigo-600 disabled:opacity-40 transition-colors shrink-0"
+                                >
+                                  <Unlink className="w-2.5 h-2.5" />
+                                  <span>Unstack</span>
+                                </button>
+                              )}
+                            </div>
+
+                            {/* Contained stack items */}
+                            <div className="space-y-1.5">
+                              {visualItem.items.map((subMeta) =>
+                                renderSingleGroupCard(subMeta, { inExpandedStack: true })
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {renderGapLink()}
 
                         {showIndicatorAfter && (
                           <div
@@ -2650,8 +3369,8 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
             </>
           )}
 
-          {/* Floating drag ghost indicator while dragging a group card */}
-          {dragState && draggedGroup && (
+          {/* Floating drag ghost indicator while dragging a group card or stack */}
+          {dragState && (
             <div
               style={{
                 left: dragState.pointerX + 12,
@@ -2661,9 +3380,9 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
               className="fixed pointer-events-none px-2.5 py-1.5 rounded-md bg-slate-900/90 text-white shadow-xl text-[11px] font-medium flex items-center gap-2 max-w-[240px]"
             >
               <GripVertical className="w-3 h-3 text-slate-300 shrink-0" />
-              <span className="truncate">{draggedGroup.fileName}</span>
+              <span className="truncate">{dragState.label}</span>
               <span className="text-slate-300 tabular-nums shrink-0">
-                ({draggedGroup.pageCount}p)
+                ({dragState.totalPages}p)
               </span>
             </div>
           )}
