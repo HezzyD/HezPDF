@@ -1,5 +1,6 @@
 ﻿mod desktop_email;
 mod desktop_fs;
+mod desktop_hw;
 mod desktop_print;
 
 use serde::{Deserialize, Serialize};
@@ -622,19 +623,8 @@ async fn desktop_open_files_in_new_window(
     let mut initial_files = Vec::with_capacity(files.len());
     for file in files {
         let normalized_path = file.path.filter(|p| !p.trim().is_empty());
-        let bytes = if let Some(ref p) = normalized_path {
-            match std::fs::read(p) {
-                Ok(data) => data,
-                Err(err) => {
-                    if let Some(ref b64) = file.bytes_base64 {
-                        decode_base64(b64)?
-                    } else if let Some(raw) = file.bytes {
-                        raw
-                    } else {
-                        return Err(format!("Failed to read file '{p}': {err}"));
-                    }
-                }
-            }
+        let bytes = if normalized_path.is_some() {
+            Vec::new()
         } else if let Some(ref b64) = file.bytes_base64 {
             decode_base64(b64)?
         } else if let Some(raw) = file.bytes {
@@ -1078,12 +1068,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     });
     if (!Array.isArray(paths) || paths.length === 0) return null;
 
-    const files = [];
-    for (const p of paths) {
-      const file = await readFileFromPath(p);
-      if (file) files.push(file);
-    }
-    return files.length > 0 ? files : null;
+    return paths.map((p) => ({ path: p, name: basename(p) }));
   }
 
   async function saveFileInPlace(path, bytes) {
@@ -1195,6 +1180,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     const normalized = [];
     for (const item of rawFiles) {
       if (!item) continue;
+      const path = typeof item.path === 'string' ? item.path : '';
       let bytes;
       if (item.bytes instanceof Uint8Array) {
         bytes = item.bytes;
@@ -1207,9 +1193,8 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
       } else if (typeof item.bytes_base64 === 'string') {
         bytes = base64ToUint8(item.bytes_base64);
       } else {
-        bytes = new Uint8Array(0);
+        bytes = path ? undefined : new Uint8Array(0);
       }
-      const path = typeof item.path === 'string' ? item.path : '';
       const name = item.name || (path ? basename(path) : 'document.pdf');
       normalized.push({ path, name, bytes });
     }
@@ -1326,45 +1311,37 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     }
     flushPendingFilesInFlight = true;
     tauriInvoke('desktop_take_pending_open_files')
-      .then(async (pending) => {
+      .then((pending) => {
         if (!Array.isArray(pending) || pending.length === 0) return;
 
-        const resolvedItems = await Promise.all(
-          pending.map(async (item) => {
-            if (!item) return null;
-            const path = typeof item.path === 'string' ? item.path : '';
-            const name = item.name || (path ? basename(path) : 'document.pdf');
-            let bytes =
-              item.bytes instanceof Uint8Array
-                ? item.bytes
-                : item.bytes instanceof ArrayBuffer
+        const resolvedItems = pending.map((item) => {
+          if (!item) return null;
+          const path = typeof item.path === 'string' ? item.path : '';
+          const name = item.name || (path ? basename(path) : 'document.pdf');
+          let bytes =
+            item.bytes instanceof Uint8Array
+              ? item.bytes
+              : item.bytes instanceof ArrayBuffer
+                ? new Uint8Array(item.bytes)
+                : Array.isArray(item.bytes)
                   ? new Uint8Array(item.bytes)
-                  : Array.isArray(item.bytes)
-                    ? new Uint8Array(item.bytes)
-                    : new Uint8Array(0);
+                  : undefined;
 
-            if (path && bytes.length === 0) {
-              try {
-                const loaded = await readFileFromPath(path);
-                if (loaded && loaded.bytes) {
-                  bytes = loaded.bytes;
-                }
-              } catch (err) {
-                console.error('Failed to read pending file from path:', path, err);
-                return null;
-              }
-            }
+          if (path && (!bytes || bytes.length === 0)) {
+            bytes = undefined;
+          } else if (!path && !bytes) {
+            bytes = new Uint8Array(0);
+          }
 
-            return {
-              path,
-              name,
-              bytes,
-              targetCurrentWindow: Boolean(item.targetCurrentWindow),
-              sourceKind: item.sourceKind || 'os',
-              dropPosition: toCssDropCoords(item.dropPosition),
-            };
-          })
-        );
+          return {
+            path,
+            name,
+            bytes,
+            targetCurrentWindow: Boolean(item.targetCurrentWindow),
+            sourceKind: item.sourceKind || 'os',
+            dropPosition: toCssDropCoords(item.dropPosition),
+          };
+        });
 
         let currentBatch = [];
         let currentTarget = null;
@@ -1620,6 +1597,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     pickAnyFilesDialog,
     reportOpenFiles,
     onOpenFilesElsewhereChanged,
+    getHardwareInfo: () => tauriInvoke('desktop_get_hardware_info'),
   });
 })();
 "#;
@@ -1812,7 +1790,8 @@ pub fn run() {
             desktop_email::desktop_clear_temp_email_dir,
             desktop_email::desktop_copy_files_to_clipboard,
             desktop_email::desktop_start_file_drag,
-            desktop_email::desktop_pick_any_files_dialog
+            desktop_email::desktop_pick_any_files_dialog,
+            desktop_hw::desktop_get_hardware_info
         ])
         .setup(|app| {
             desktop_email::clear_temp_email_dir_internal();
