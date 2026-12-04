@@ -930,6 +930,7 @@ export interface GeneralAppSettings {
   saveAsFilenameTemplate: string;
   exportFilenameTemplate: string;
   pageCacheBudgetMb: number;
+  ramBudgetMode?: 'auto' | 'manual';
   tabWidthByFilename: boolean;
   openPdfsInNewWindow: boolean;
   openDraggedImportedInNewWindow: boolean;
@@ -1003,6 +1004,32 @@ export interface RuntimeMemoryLimitsOverride {
   mode?: 'browser-cap' | 'tauri-auto';
   vramCapBytes?: number;
   l2MaxDimensionPx?: number;
+}
+
+export interface LastOpenedPdfTiming {
+  tabId: string;
+  fileName: string;
+  fileSizeBytes: number;
+  pageCount: number;
+  totalMs: number;
+  diskReadMs: number;
+  hezInspectMs: number;
+  pdfJsLoadMs: number;
+  firstPagePaintMs: number | null;
+  openedAt: number;
+}
+
+export interface ZoomTileDiagnosticsSnapshot {
+  gpuTileHits: number;
+  warmTileRecoveries: number;
+  tileRenders: number;
+  tileEvictions: number;
+  avgTileRenderMs: number;
+}
+
+export interface PerformanceDiagnosticsSnapshot {
+  lastOpenedPdf: LastOpenedPdfTiming | null;
+  tiles: ZoomTileDiagnosticsSnapshot;
 }
 
 export type PrintScopeMode = 'current' | 'all' | 'queue' | 'custom' | 'region';

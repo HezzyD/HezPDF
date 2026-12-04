@@ -1,7 +1,24 @@
 export interface DesktopOpenedFile {
   path: string;
   name: string;
-  bytes: Uint8Array;
+  bytes?: Uint8Array;
+}
+
+export interface DesktopHardwareInfo {
+  cpuLogicalCores: number;
+  totalRamBytes: number;
+  availRamBytes: number;
+  ramLoadPct: number;
+  gpuName: string;
+  dedicatedVramBytes: number;
+  sharedSystemMemoryBytes: number;
+  vramUsageBytes: number;
+  vramBudgetBytes: number;
+  isIntegratedGpu: boolean;
+  isSoftwareRenderer: boolean;
+  onBattery: boolean;
+  batteryPct: number | null;
+  tempFreeBytes: number;
 }
 
 export interface DesktopPrinterPaperSize {
@@ -106,6 +123,7 @@ export interface HezPdfDesktopBridge {
   onDesktopRawDrop?: (
     cb: (items: Array<{ path: string; isDir: boolean; name: string }>) => boolean | void
   ) => () => void;
+  getHardwareInfo?: () => Promise<DesktopHardwareInfo | null>;
 }
 
 declare global {

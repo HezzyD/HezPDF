@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -62,6 +62,15 @@ const SMART_FIT_LIMIT_BYTES = 24 * MB;
 const PROBABLE_LIMIT_BYTES = 25 * MB;
 const NON_PDF_DOMINANT_PDF_CAP_BYTES = 5 * MB;
 const FAST_LOSSLESS_THRESHOLD_MS = 450;
+const DEFAULT_TITLEBAR_BOTTOM_PX = 36;
+
+function measureTitlebarBottomPx(): number {
+  if (typeof document === 'undefined') return DEFAULT_TITLEBAR_BOTTOM_PX;
+  const titlebar = document.querySelector<HTMLElement>('[data-hezpdf-titlebar="true"]');
+  if (!titlebar) return DEFAULT_TITLEBAR_BOTTOM_PX;
+  const bottom = titlebar.getBoundingClientRect().bottom;
+  return Number.isFinite(bottom) && bottom > 0 ? bottom : DEFAULT_TITLEBAR_BOTTOM_PX;
+}
 
 type WizardStep = 1 | 2 | 3 | 4 | 'final';
 type ScopeKind = 'all' | 'current' | 'queue' | 'custom';
@@ -1058,6 +1067,31 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       destroyPreviewCachedDoc();
     };
   }, [destroyPreviewCachedDoc]);
+
+  // Dynamically align modal backdrop flush with bottom of the top tab bar
+  const [backdropTopPx, setBackdropTopPx] = useState<number>(() => measureTitlebarBottomPx());
+
+  useLayoutEffect(() => {
+    if (!isVisible) return;
+    const updateTop = () => {
+      setBackdropTopPx(measureTitlebarBottomPx());
+    };
+    updateTop();
+    const titlebar =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('[data-hezpdf-titlebar="true"]')
+        : null;
+    let ro: ResizeObserver | null = null;
+    if (titlebar && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateTop);
+      ro.observe(titlebar);
+    }
+    window.addEventListener('resize', updateTop);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', updateTop);
+    };
+  }, [isVisible]);
 
   // Also release any cached preview document if modal becomes hidden
   useEffect(() => {
@@ -5051,8 +5085,11 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             }
           }}
           onDrop={(e) => void handleBrowserDroppedFiles(e)}
-          style={{ zIndex: Math.max(zIndex, OVERLAY_TIER_Z.BASE) }}
-          className={`fixed top-[44px] inset-x-0 bottom-0 bg-slate-900/45 backdrop-blur-[1px] flex items-center justify-center p-4 ${
+          style={{
+            top: `${backdropTopPx}px`,
+            zIndex: Math.max(zIndex, OVERLAY_TIER_Z.BASE),
+          }}
+          className={`fixed inset-x-0 bottom-0 bg-slate-900/45 backdrop-blur-[1px] flex items-center justify-center p-4 ${
             isVisible ? '' : 'hidden'
           }`}
         >
@@ -5060,7 +5097,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             role="dialog"
             aria-modal="true"
             aria-labelledby={`hez-email-compress-title-${activeTabId}`}
-            className={`relative w-full max-w-xl max-h-[calc(100vh-76px)] bg-white rounded-xl shadow-2xl flex flex-col overflow-hidden transition-all ${
+            className={`relative w-full max-w-xl max-h-full bg-white rounded-xl shadow-2xl flex flex-col overflow-hidden transition-all ${
               isModalDragHovering
                 ? step === 2 && !showAllSettings
                   ? 'border-2 border-amber-400 ring-4 ring-amber-400/25'

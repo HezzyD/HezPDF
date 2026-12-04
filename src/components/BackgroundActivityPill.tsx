@@ -6,6 +6,7 @@ import {
   BackgroundSnapIndexProgress,
   MemoryBreakdownSnapshot,
 } from '../types/pdf';
+import type { DesktopHardwareInfo } from '../utils/desktopBridge';
 
 export interface BackgroundActivityPillProps {
   sanitizeProgress: BackgroundSanitizeProgress | null;
@@ -18,6 +19,9 @@ export interface BackgroundActivityPillProps {
   onToggleCachePaused?: () => void;
   manualOpen?: boolean;
   onDismissManual?: () => void;
+  hardwareInfo?: DesktopHardwareInfo | null;
+  ramBudgetMode?: 'auto' | 'manual';
+  onPopoverOpenChange?: (open: boolean) => void;
 }
 
 const DRAG_THRESHOLD_PX = 5;
@@ -92,8 +96,20 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
     onToggleCachePaused,
     manualOpen = false,
     onDismissManual,
+    hardwareInfo = null,
+    ramBudgetMode,
+    onPopoverOpenChange,
   }) => {
     const [popoverOpen, setPopoverOpen] = useState(false);
+
+    useEffect(() => {
+      onPopoverOpenChange?.(popoverOpen);
+      return () => {
+        if (popoverOpen) {
+          onPopoverOpenChange?.(false);
+        }
+      };
+    }, [popoverOpen, onPopoverOpenChange]);
     const [nowMs, setNowMs] = useState<number>(() => Date.now());
     const [autoVisible, setAutoVisible] = useState<boolean>(hasDocument);
     const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
@@ -521,6 +537,11 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
                     <span className="text-[11px] font-semibold text-slate-800 truncate">
                       Tab RAM &amp; Cache
                     </span>
+                    {ramBudgetMode === 'auto' && (
+                      <span className="px-1 py-0.2 rounded bg-blue-50 border border-blue-200 text-[9px] font-medium text-blue-700 shrink-0">
+                        Auto
+                      </span>
+                    )}
                     {onToggleCachePaused && (
                       <button
                         type="button"
@@ -610,6 +631,23 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
                         {gpuUsedMb} MB / {gpuCapMb} MB
                       </span>
                     </div>
+                    {hardwareInfo && (
+                      <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 tabular-nums">
+                        <span className="truncate" title={hardwareInfo.gpuName}>
+                          {hardwareInfo.gpuName}
+                        </span>
+                        <span className="font-mono shrink-0">
+                          {formatMbNumber(hardwareInfo.vramUsageBytes)} /{' '}
+                          {formatMbNumber(
+                            hardwareInfo.vramBudgetBytes ||
+                              (hardwareInfo.isIntegratedGpu
+                                ? hardwareInfo.sharedSystemMemoryBytes
+                                : hardwareInfo.dedicatedVramBytes)
+                          )}{' '}
+                          MB
+                        </span>
+                      </div>
+                    )}
                     {gpuCrashCutActive && (
                       <div className="flex items-center justify-between gap-1.5 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] text-amber-800">
                         <span className="truncate">

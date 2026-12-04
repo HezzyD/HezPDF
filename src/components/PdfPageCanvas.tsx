@@ -3888,6 +3888,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             canvas.height = cachedL1.height;
             displayCtx.drawImage(cachedL1, 0, 0);
             reportLiveDisplayCanvasGpuBytes();
+            if (isPrimaryPageRef.current) {
+              pageRenderCache.recordFirstPagePaint(docKey);
+            }
           }
           hasPaintedPageKeyRef.current = pageKey;
           hasPaintedDocRef.current = pdfDoc;
@@ -4052,6 +4055,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         canvas.height = scratchCanvas.height;
         displayCtx.drawImage(scratchCanvas, 0, 0);
         reportLiveDisplayCanvasGpuBytes();
+        if (isPrimaryPageRef.current) {
+          pageRenderCache.recordFirstPagePaint(docKey);
+        }
         hasPaintedPageKeyRef.current = pageKey;
         hasPaintedDocRef.current = pdfDoc;
         lastBaseRenderedScaleRef.current = safeRenderScale;
@@ -4448,6 +4454,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const victim = cache.get(oldestKey);
         cache.delete(oldestKey);
         if (victim) {
+          pageRenderCache.recordZoomTileEviction(1);
           totalBytes = Math.max(0, totalBytes - victim.byteSize);
           if (victim.bitmap.width > 0 && victim.bitmap.height > 0) {
             // Handoff ownership of victim.bitmap to warm CPU WebP / OPFS cache (which always closes it in finally)
@@ -4644,6 +4651,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
 
       // 2. Draw freshly rendered current-zoom tiles on top
+      if (hitEntries.length > 0) {
+        pageRenderCache.recordZoomTileGpuHit(hitEntries.length);
+      }
       for (let i = 0; i < hitEntries.length; i++) {
         const entry = hitEntries[i];
         entry.lastUsedAt = nowTs;
@@ -4988,6 +4998,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               scratchCtx.fillStyle = '#FFFFFF';
               scratchCtx.fillRect(0, 0, tileW, tileH);
 
+              const tileRenderStart = performance.now();
               const task = page.render({
                 canvas: scratchCanvas,
                 canvasContext: scratchCtx,
@@ -4999,6 +5010,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 activeTileTask = null;
               }
               if (isCancelled()) return;
+              pageRenderCache.recordZoomTileRender(performance.now() - tileRenderStart);
 
               const scopeStillValid =
                 !effectDisposed &&
@@ -5171,6 +5183,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           offCtx.fillStyle = '#FFFFFF';
           offCtx.fillRect(0, 0, tileW, tileH);
 
+          const fallbackTileRenderStart = performance.now();
           const task = page.render({
             canvas: scratchCanvas,
             canvasContext: offCtx,
@@ -5182,6 +5195,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             activeTileTask = null;
           }
           if (isCancelled()) return;
+          pageRenderCache.recordZoomTileRender(performance.now() - fallbackTileRenderStart);
 
           const displayCtx = tileCanvas.getContext('2d');
           if (!displayCtx) return;

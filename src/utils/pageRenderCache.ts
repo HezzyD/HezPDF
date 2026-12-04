@@ -2,7 +2,9 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type * as pdfjsLib from 'pdfjs-dist';
 import type {
   BackgroundPageCacheProgress,
+  LastOpenedPdfTiming,
   MemoryBreakdownSnapshot,
+  PerformanceDiagnosticsSnapshot,
   RuntimeMemoryLimitsOverride,
   StructuralCacheOp,
 } from '../types/pdf';
@@ -285,6 +287,29 @@ class PageRenderCacheManager {
   private lastEmitAt = 0;
   private pendingEmitTabId: string | null = null;
   private pendingEmitTimer: number | null = null;
+
+  // Real import & zoom/pan tile diagnostics
+  private lastOpenedPdfTiming: LastOpenedPdfTiming | null = null;
+  private pendingOpenTimingsByTab = new Map<
+    string,
+    {
+      openStartAt: number;
+      fileName: string;
+      fileSizeBytes: number;
+      pageCount: number;
+      diskReadMs: number;
+      hezInspectMs: number;
+      probePdfJsMs: number;
+      pdfJsLoadMs: number;
+      pdfJsLoadEndAt: number | null;
+      openedAt: number;
+    }
+  >();
+  private tileDiagGpuHits = 0;
+  private tileDiagWarmRecoveries = 0;
+  private tileDiagRenders = 0;
+  private tileDiagEvictions = 0;
+  private tileDiagTotalRenderMs = 0;
 
   // ---------------------------------------------------------------------------
   // Live Tab PDFDocumentProxy Cache
@@ -1214,7 +1239,9 @@ class PageRenderCacheManager {
     if (warm) {
       warm.lastUsedAt = Date.now();
       try {
-        return await createImageBitmap(warm.blob);
+        const bmp = await createImageBitmap(warm.blob);
+        this.tileDiagWarmRecoveries += 1;
+        return bmp;
       } catch {
         return null;
       }
@@ -1256,6 +1283,7 @@ class PageRenderCacheManager {
       });
       this.warmTileBytesTotal += byteSize;
       this.enforceBudget();
+      this.tileDiagWarmRecoveries += 1;
       return bitmap;
     } catch {
       return null;
@@ -2467,6 +2495,146 @@ class PageRenderCacheManager {
         crashCutActive: this.gpuCrashCutCount > 0,
         crashCutCount: this.gpuCrashCutCount,
         l2MaxDimensionPx: this.l2MaxDimensionPx,
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Real Import & Zoom/Pan Tile Timing Diagnostics
+  // ---------------------------------------------------------------------------
+
+  public beginPdfOpenTiming(params: {
+    tabId: string;
+    openStartAt: number;
+    fileName: string;
+    fileSizeBytes: number;
+    pageCount: number;
+    diskReadMs: number;
+    hezInspectMs: number;
+    probePdfJsMs: number;
+  }): void {
+    const openedAt = Date.now();
+    const safeDiskRead = Math.max(0, Math.round(params.diskReadMs));
+    const safeHezInspect = Math.max(0, Math.round(params.hezInspectMs));
+    const safeProbePdfJs = Math.max(0, Math.round(params.probePdfJsMs));
+    const nowPerf = performance.now();
+
+    this.pendingOpenTimingsByTab.set(params.tabId, {
+      openStartAt: params.openStartAt,
+      fileName: params.fileName,
+      fileSizeBytes: Math.max(0, Math.round(params.fileSizeBytes)),
+      pageCount: Math.max(0, Math.round(params.pageCount)),
+      diskReadMs: safeDiskRead,
+      hezInspectMs: safeHezInspect,
+      probePdfJsMs: safeProbePdfJs,
+      pdfJsLoadMs: safeProbePdfJs,
+      pdfJsLoadEndAt: null,
+      openedAt,
+    });
+
+    this.lastOpenedPdfTiming = {
+      tabId: params.tabId,
+      fileName: params.fileName,
+      fileSizeBytes: Math.max(0, Math.round(params.fileSizeBytes)),
+      pageCount: Math.max(0, Math.round(params.pageCount)),
+      totalMs: Math.max(0, Math.round(nowPerf - params.openStartAt)),
+      diskReadMs: safeDiskRead,
+      hezInspectMs: safeHezInspect,
+      pdfJsLoadMs: safeProbePdfJs,
+      firstPagePaintMs: null,
+      openedAt,
+    };
+  }
+
+  public recordPdfJsLoadComplete(tabId: string, mainPdfJsMs: number): void {
+    const pending = this.pendingOpenTimingsByTab.get(tabId);
+    if (!pending || pending.pdfJsLoadEndAt !== null) return;
+    const nowPerf = performance.now();
+    const safeMainMs = Math.max(0, Math.round(mainPdfJsMs));
+    pending.pdfJsLoadMs = pending.probePdfJsMs + safeMainMs;
+    pending.pdfJsLoadEndAt = nowPerf;
+    this.lastOpenedPdfTiming = {
+      tabId,
+      fileName: pending.fileName,
+      fileSizeBytes: pending.fileSizeBytes,
+      pageCount: pending.pageCount,
+      totalMs: Math.max(0, Math.round(nowPerf - pending.openStartAt)),
+      diskReadMs: pending.diskReadMs,
+      hezInspectMs: pending.hezInspectMs,
+      pdfJsLoadMs: pending.pdfJsLoadMs,
+      firstPagePaintMs: null,
+      openedAt: pending.openedAt,
+    };
+  }
+
+  public recordFirstPagePaint(tabId: string): void {
+    const pending = this.pendingOpenTimingsByTab.get(tabId);
+    if (!pending) return;
+    const nowPerf = performance.now();
+    const paintMs =
+      pending.pdfJsLoadEndAt !== null
+        ? Math.max(0, Math.round(nowPerf - pending.pdfJsLoadEndAt))
+        : Math.max(0, Math.round(nowPerf - pending.openStartAt));
+    const totalMs = Math.max(0, Math.round(nowPerf - pending.openStartAt));
+    this.lastOpenedPdfTiming = {
+      tabId,
+      fileName: pending.fileName,
+      fileSizeBytes: pending.fileSizeBytes,
+      pageCount: pending.pageCount,
+      totalMs,
+      diskReadMs: pending.diskReadMs,
+      hezInspectMs: pending.hezInspectMs,
+      pdfJsLoadMs: pending.pdfJsLoadMs,
+      firstPagePaintMs: paintMs,
+      openedAt: pending.openedAt,
+    };
+    this.pendingOpenTimingsByTab.delete(tabId);
+  }
+
+  public recordZoomTileGpuHit(count = 1): void {
+    if (count > 0) {
+      this.tileDiagGpuHits += Math.round(count);
+    }
+  }
+
+  public recordZoomTileWarmRecovery(count = 1): void {
+    if (count > 0) {
+      this.tileDiagWarmRecoveries += Math.round(count);
+    }
+  }
+
+  public recordZoomTileRender(elapsedMs: number): void {
+    if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+    this.tileDiagRenders += 1;
+    this.tileDiagTotalRenderMs += elapsedMs;
+  }
+
+  public recordZoomTileEviction(count = 1): void {
+    if (count > 0) {
+      this.tileDiagEvictions += Math.round(count);
+    }
+  }
+
+  public resetZoomTileDiagnostics(): void {
+    this.tileDiagGpuHits = 0;
+    this.tileDiagWarmRecoveries = 0;
+    this.tileDiagRenders = 0;
+    this.tileDiagEvictions = 0;
+    this.tileDiagTotalRenderMs = 0;
+  }
+
+  public getPerformanceDiagnostics(): PerformanceDiagnosticsSnapshot {
+    return {
+      lastOpenedPdf: this.lastOpenedPdfTiming ? { ...this.lastOpenedPdfTiming } : null,
+      tiles: {
+        gpuTileHits: this.tileDiagGpuHits,
+        warmTileRecoveries: this.tileDiagWarmRecoveries,
+        tileRenders: this.tileDiagRenders,
+        tileEvictions: this.tileDiagEvictions,
+        avgTileRenderMs:
+          this.tileDiagRenders > 0
+            ? Math.round((this.tileDiagTotalRenderMs / this.tileDiagRenders) * 10) / 10
+            : 0,
       },
     };
   }

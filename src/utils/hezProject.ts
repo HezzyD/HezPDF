@@ -132,6 +132,10 @@ export interface ExtractedHezProject {
   userModifications?: Partial<HezUserModifications>;
   sanitization?: SanitizedPdfResult;
   needsBackgroundSanitization?: boolean;
+  timings?: {
+    hezInspectMs: number;
+    probePdfJsMs: number;
+  };
 }
 
 const MAX_PRINT_HISTORY_ENTRIES = 100;
@@ -1034,10 +1038,20 @@ export async function loadPdfOrHezProject(
   let effectivePasswordPrompt: PdfPasswordPromptFn | undefined = options?.onPasswordPrompt;
 
   // ALWAYS inspect opened PDF/HEZ bytes directly with pdf-lib first (never skip based on extension or deferSanitization)
+  const hezInspectStart = performance.now();
   const restoredHez = await inspectAndRestoreHezProject(incomingBytes, effectivePasswordPrompt);
+  const hezInspectMs = Math.max(0, performance.now() - hezInspectStart);
   if (restoredHez) {
-    return restoredHez;
+    return {
+      ...restoredHez,
+      timings: {
+        hezInspectMs,
+        probePdfJsMs: 0,
+      },
+    };
   }
+
+  let probePdfJsMs = 0;
 
   // Non-.hez PDF fast-open path: probe with PDF.js and defer sanitization + native /Annots ingestion to background
   if (options?.deferSanitization) {
@@ -1052,6 +1066,7 @@ export async function loadPdfOrHezProject(
         }
       : undefined;
 
+    const probeStart = performance.now();
     await ensurePdfJsWorkerConfigured();
     const loadingTask = createPdfJsLoadingTask(incomingBytes, probePasswordPrompt);
     let probeDoc: Awaited<typeof loadingTask.promise> | null = null;
@@ -1066,6 +1081,7 @@ export async function loadPdfOrHezProject(
         }
         fallBackToSync = true;
       }
+      probePdfJsMs = Math.max(0, performance.now() - probeStart);
 
       if (!fallBackToSync && probeDoc) {
         if (probeDoc.isPureXfa || probeDoc.numPages <= 0) {
@@ -1104,6 +1120,10 @@ export async function loadPdfOrHezProject(
             userModifications: undefined,
             sanitization: undefined,
             needsBackgroundSanitization: true,
+            timings: {
+              hezInspectMs,
+              probePdfJsMs,
+            },
           };
         }
       }
@@ -1152,5 +1172,9 @@ export async function loadPdfOrHezProject(
     printHistory: [],
     sanitization: sanitized,
     needsBackgroundSanitization: false,
+    timings: {
+      hezInspectMs,
+      probePdfJsMs,
+    },
   };
 }
