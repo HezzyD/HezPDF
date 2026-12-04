@@ -827,7 +827,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             if (e.target === e.currentTarget) onClose();
           }}
           style={{ zIndex }}
-          className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4"
+          className="fixed top-[44px] inset-x-0 bottom-0 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4"
         >
       <div
         className={`bg-white rounded-lg border border-slate-200 shadow-2xl overflow-hidden flex transition-all ${

@@ -102,6 +102,10 @@ export interface HezPdfDesktopBridge {
   }) => Promise<Array<{ path: string; name: string; sizeBytes: number }> | null>;
   reportOpenFiles?: (paths: string[]) => Promise<void>;
   onOpenFilesElsewhereChanged?: (cb: (otherWindowPaths: string[]) => void) => () => void;
+  renameFile?: (oldPath: string, newPath: string) => Promise<void>;
+  onDesktopRawDrop?: (
+    cb: (items: Array<{ path: string; isDir: boolean; name: string }>) => void
+  ) => () => void;
 }
 
 declare global {
