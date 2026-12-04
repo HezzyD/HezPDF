@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use tauri::{LogicalPosition, LogicalSize, Manager, State, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DropPositionDto {
     pub x: f64,
@@ -17,6 +17,14 @@ pub struct DropPositionDto {
     pub phys_w: f64,
     pub phys_h: f64,
     pub scale: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDropItemDto {
+    path: String,
+    is_dir: bool,
+    name: String,
 }
 
 fn make_drop_position(
@@ -570,9 +578,38 @@ fn desktop_prompt_native_close_fallback(window: WebviewWindow) {
 async fn desktop_open_new_blank_window(
     app: tauri::AppHandle,
     window: WebviewWindow,
+    drop_at_cursor: Option<bool>,
 ) -> Result<(), String> {
-    spawn_hezpdf_window(&app, Some(&window), Vec::new(), false)?;
+    spawn_hezpdf_window(
+        &app,
+        Some(&window),
+        Vec::new(),
+        drop_at_cursor.unwrap_or(false),
+    )?;
     Ok(())
+}
+
+#[tauri::command]
+fn desktop_queue_dropped_pdfs(
+    window: WebviewWindow,
+    paths: Vec<String>,
+    drop_position: DropPositionDto,
+) {
+    let valid_paths: Vec<String> = paths
+        .into_iter()
+        .filter(|p| is_supported_pdf_path(std::path::Path::new(p)))
+        .collect();
+
+    if !valid_paths.is_empty() {
+        queue_and_notify_window(
+            window.app_handle(),
+            window.label(),
+            valid_paths,
+            false,
+            "drag-drop",
+            Some(drop_position),
+        );
+    }
 }
 
 #[tauri::command]
@@ -1051,6 +1088,10 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     await tauriInvoke('desktop_reveal_in_explorer', { path });
   }
 
+  async function renameFile(oldPath, newPath) {
+    await tauriInvoke('desktop_rename_file', { oldPath, newPath });
+  }
+
   async function listPrinters() {
     return await tauriInvoke('desktop_list_printers');
   }
@@ -1172,8 +1213,10 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     };
   }
 
-  async function openNewBlankWindow() {
-    await tauriInvoke('desktop_open_new_blank_window');
+  async function openNewBlankWindow(options) {
+    await tauriInvoke('desktop_open_new_blank_window', {
+      dropAtCursor: Boolean(options && options.dropAtCursor),
+    });
   }
 
   async function openFilesInNewWindow(files, options) {
@@ -1395,6 +1438,36 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     };
   }
 
+  const rawDropListeners = [];
+
+  window.__HEZPDF_RAW_DROP_EVENT__ = function dispatchRawDropEvent(items) {
+    const list = Array.isArray(items) ? items : [];
+    const listenersSnapshot = rawDropListeners.slice();
+    for (const listener of listenersSnapshot) {
+      try {
+        if (listener(list) === true) {
+          return true;
+        }
+      } catch (err) {
+        console.error('Error in onDesktopRawDrop listener:', err);
+      }
+    }
+    return false;
+  };
+
+  function onDesktopRawDrop(cb) {
+    if (typeof cb !== 'function') {
+      return function () {};
+    }
+    rawDropListeners.push(cb);
+    return function unsubscribe() {
+      const idx = rawDropListeners.indexOf(cb);
+      if (idx !== -1) {
+        rawDropListeners.splice(idx, 1);
+      }
+    };
+  }
+
   async function writeTempEmailFile(fileName, bytes) {
     const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
     return await tauriInvoke('desktop_write_temp_email_file', payload, {
@@ -1483,6 +1556,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     pickFolderDialog,
     writeFilesToFolder,
     revealInExplorer,
+    renameFile,
     listPrinters,
     openPrinterProperties,
     printPdfNative,
@@ -1494,6 +1568,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     openFilesInNewWindow,
     onOpenFileRequest,
     onNativeFileDrag,
+    onDesktopRawDrop,
     writeTempEmailFile,
     clearTempEmailDir,
     copyFilesToClipboard,
@@ -1559,11 +1634,22 @@ pub fn run() {
                         }
                         tauri::DragDropEvent::Drop { paths, position } => {
                             let dp = make_drop_position(window, *position);
-                            if let Some(wv) = webview {
-                                let _ = wv.eval(
-                                    "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({ type: 'leave' });",
-                                );
-                            }
+                            let raw_items: Vec<RawDropItemDto> = paths
+                                .iter()
+                                .map(|p| {
+                                    let path_str = p.to_string_lossy().into_owned();
+                                    let name = p
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| path_str.clone());
+                                    RawDropItemDto {
+                                        path: path_str,
+                                        is_dir: p.is_dir(),
+                                        name,
+                                    }
+                                })
+                                .collect();
 
                             let valid_paths: Vec<String> = paths
                                 .iter()
@@ -1571,7 +1657,41 @@ pub fn run() {
                                 .filter_map(|p| p.to_str().map(|s| s.to_string()))
                                 .collect();
 
-                            if !valid_paths.is_empty() {
+                            let dispatched_via_js = if let Some(wv) = webview {
+                                let raw_items_json = serde_json::to_string(&raw_items)
+                                    .unwrap_or_else(|_| "[]".to_string());
+                                let fallback_snippet = if !valid_paths.is_empty() {
+                                    match (
+                                        serde_json::to_string(&valid_paths),
+                                        serde_json::to_string(&dp),
+                                    ) {
+                                        (Ok(paths_json), Ok(dp_json)) => format!(
+                                            "if (!consumed) {{ window.__TAURI_INTERNALS__?.invoke('desktop_queue_dropped_pdfs', {{ paths: {paths_json}, dropPosition: {dp_json} }}); }}"
+                                        ),
+                                        _ => String::new(),
+                                    }
+                                } else {
+                                    String::new()
+                                };
+
+                                let script = format!(
+                                    r#"(function () {{
+                                        window.__HEZPDF_NATIVE_DRAG_EVENT__?.({{ type: 'leave' }});
+                                        let consumed = false;
+                                        try {{
+                                            consumed = window.__HEZPDF_RAW_DROP_EVENT__?.({raw_items_json}) === true;
+                                        }} catch (err) {{
+                                            console.error('Error in raw drop dispatcher:', err);
+                                        }}
+                                        {fallback_snippet}
+                                    }})();"#,
+                                );
+                                wv.eval(script).is_ok()
+                            } else {
+                                false
+                            };
+
+                            if !dispatched_via_js && !valid_paths.is_empty() {
                                 queue_and_notify_window(
                                     window.app_handle(),
                                     window.label(),
@@ -1631,6 +1751,7 @@ pub fn run() {
             desktop_report_open_files,
             desktop_prompt_native_close_fallback,
             desktop_open_new_blank_window,
+            desktop_queue_dropped_pdfs,
             desktop_open_files_in_new_window,
             desktop_take_pending_open_files,
             desktop_fs::desktop_open_file_dialog,
@@ -1639,6 +1760,7 @@ pub fn run() {
             desktop_fs::desktop_save_file_as_dialog,
             desktop_fs::desktop_pick_folder_dialog,
             desktop_fs::desktop_reveal_in_explorer,
+            desktop_fs::desktop_rename_file,
             desktop_print::desktop_list_printers,
             desktop_print::desktop_open_printer_properties,
             desktop_print::desktop_print_pdf_native,

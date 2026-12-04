@@ -221,8 +221,8 @@ pub fn desktop_copy_files_to_clipboard(paths: Vec<String>) -> Result<(), String>
     }
 }
 
-/// Triggers a native Windows OLE file drag (`SHCreateDataObject` + `SHDoDragDrop`
-/// with `DROPEFFECT_COPY`) for one or more existing file paths.
+/// Triggers a native Windows OLE file drag (`SHCreateShellItemArrayFromIDLists` +
+/// `BHID_DataObject` + `SHDoDragDrop` with `DROPEFFECT_COPY`) for one or more existing file paths.
 #[tauri::command]
 pub async fn desktop_start_file_drag(
     window: tauri::WebviewWindow,
@@ -392,7 +392,9 @@ fn start_file_drag_windows(hwnd_raw: Option<isize>, paths: &[String]) -> Result<
     use windows::Win32::System::Com::IDataObject;
     use windows::Win32::System::Ole::{DROPEFFECT_COPY, OleInitialize, OleUninitialize};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHCreateDataObject, SHDoDragDrop};
+    use windows::Win32::UI::Shell::{
+        BHID_DataObject, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
+    };
 
     struct OleGuard(bool);
     impl Drop for OleGuard {
@@ -435,8 +437,11 @@ fn start_file_drag_windows(hwnd_raw: Option<isize>, paths: &[String]) -> Result<
         let const_ptrs: Vec<*const ITEMIDLIST> =
             pidls.0.iter().map(|&p| p as *const ITEMIDLIST).collect();
 
-        let data_object: IDataObject = SHCreateDataObject(None, Some(&const_ptrs), None)
-            .map_err(|e| format!("SHCreateDataObject failed: {e}"))?;
+        let item_array = SHCreateShellItemArrayFromIDLists(&const_ptrs)
+            .map_err(|e| format!("SHCreateShellItemArrayFromIDLists failed: {e}"))?;
+        let data_object: IDataObject = item_array
+            .BindToHandler::<_, IDataObject>(None, &BHID_DataObject)
+            .map_err(|e| format!("IShellItemArray::BindToHandler(BHID_DataObject) failed: {e}"))?;
 
         let hwnd = hwnd_raw.map(|raw| HWND(raw as *mut std::ffi::c_void));
         let _effect = SHDoDragDrop(hwnd, Some(&data_object), None, DROPEFFECT_COPY)

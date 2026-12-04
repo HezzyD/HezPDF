@@ -209,3 +209,29 @@ pub fn desktop_reveal_in_explorer(path: String) -> Result<(), String> {
         return Ok(());
     }
 }
+
+/// Renames a file on disk using `std::fs::rename`, refusing to overwrite an existing destination.
+#[tauri::command]
+pub fn desktop_rename_file(old_path: String, new_path: String) -> Result<(), String> {
+    let src = Path::new(&old_path);
+    let dst = Path::new(&new_path);
+
+    if !src.exists() {
+        return Err(format!("Source file does not exist: {old_path}"));
+    }
+
+    if old_path == new_path {
+        return Ok(());
+    }
+
+    let is_case_only_rename = cfg!(target_os = "windows")
+        && old_path.eq_ignore_ascii_case(&new_path)
+        && old_path != new_path;
+
+    if dst.exists() && !is_case_only_rename {
+        return Err(format!("Destination file already exists: {new_path}"));
+    }
+
+    std::fs::rename(src, dst)
+        .map_err(|e| format!("Failed to rename '{old_path}' to '{new_path}': {e}"))
+}
