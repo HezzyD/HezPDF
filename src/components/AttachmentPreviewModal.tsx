@@ -99,6 +99,15 @@ const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 8.0;
 const MAX_CANVAS_SIDE_PX = 8192;
 const MAX_CANVAS_AREA_PX = 24_000_000;
+const DEFAULT_TITLEBAR_BOTTOM_PX = 36;
+
+function measureTitlebarBottomPx(): number {
+  if (typeof document === 'undefined') return DEFAULT_TITLEBAR_BOTTOM_PX;
+  const titlebar = document.querySelector<HTMLElement>('[data-hezpdf-titlebar="true"]');
+  if (!titlebar) return DEFAULT_TITLEBAR_BOTTOM_PX;
+  const bottom = titlebar.getBoundingClientRect().bottom;
+  return Number.isFinite(bottom) && bottom > 0 ? bottom : DEFAULT_TITLEBAR_BOTTOM_PX;
+}
 
 function formatPreviewMb(bytes?: number | null): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—';
@@ -283,8 +292,8 @@ const PreviewPdfPage: React.FC<PreviewPdfPageProps> = React.memo(
             canvas.width = pixelW;
             canvas.height = pixelH;
           }
-          canvas.style.width = `${cssViewport.width}px`;
-          canvas.style.height = `${cssViewport.height}px`;
+          canvas.style.width = '100%';
+          canvas.style.height = '100%';
 
           const ctx = canvas.getContext('2d');
           if (!ctx || cancelled) return;
@@ -331,7 +340,7 @@ const PreviewPdfPage: React.FC<PreviewPdfPageProps> = React.memo(
         className="relative bg-white shadow-md border border-slate-300/80 shrink-0 flex items-center justify-center overflow-hidden"
       >
         {isNearViewport ? (
-          <canvas ref={canvasRef} className="block" />
+          <canvas ref={canvasRef} className="block w-full h-full select-none" />
         ) : (
           <div className="text-xs text-slate-400 select-none">Page {pageNumber}</div>
         )}
@@ -400,6 +409,31 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
   const [textPreview, setTextPreview] = useState<{ content: string; truncated: boolean } | null>(null);
   const [resolvedByteSize, setResolvedByteSize] = useState<number | null>(null);
 
+  // Dynamically align modal backdrop flush with bottom of the top tab bar
+  const [backdropTopPx, setBackdropTopPx] = useState<number>(() => measureTitlebarBottomPx());
+
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    const updateTop = () => {
+      setBackdropTopPx(measureTitlebarBottomPx());
+    };
+    updateTop();
+    const titlebar =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('[data-hezpdf-titlebar="true"]')
+        : null;
+    let ro: ResizeObserver | null = null;
+    if (titlebar && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateTop);
+      ro.observe(titlebar);
+    }
+    window.addEventListener('resize', updateTop);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', updateTop);
+    };
+  }, [isOpen]);
+
   // Preserve scroll/page when switching compression tiers on the same item
   const pendingScrollRestoreRef = useRef<{
     itemId: string;
@@ -409,6 +443,31 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
   } | null>(null);
   const prevItemIdRef = useRef<string | null>(null);
   const activeUrlRef = useRef<string | null>(null);
+  const imageElRef = useRef<HTMLImageElement | null>(null);
+
+  // Mouse-centered Ctrl+Wheel zoom anchor & hand-pan refs (ported from App.tsx)
+  const effectiveZoomRef = useRef<number>(1.0);
+  const pendingZoomAnchorRef = useRef<{
+    targetKind: 'pdf' | 'image' | 'fallback';
+    pageNum: number;
+    relX: number;
+    relY: number;
+    mouseXInVp: number;
+    mouseYInVp: number;
+    fallbackScrollLeft: number;
+    fallbackScrollTop: number;
+  } | null>(null);
+  const panStateRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
+  const panPendingPosRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const panRafRef = useRef<number | null>(null);
+  const [isPanning, setIsPanning] = useState(false);
 
   // Sync initial selection whenever preview opens
   useEffect(() => {
@@ -425,6 +484,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
     setPageInput('1');
     setShowZoomDropdown(false);
     pendingScrollRestoreRef.current = null;
+    pendingZoomAnchorRef.current = null;
   }, [isOpen, initialItemId, initialTier, source]);
 
   // Keep activeItemId valid if items array updates
@@ -498,10 +558,16 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
     onClose();
   }, [applyCloseCachePolicy, onClose]);
 
-  // Ensure blob URL is always revoked on unmount
+  // Ensure blob URL and pan RAF are always cleaned up on unmount
   useEffect(() => {
     return () => {
       revokeActiveBlobUrl();
+      if (panRafRef.current !== null) {
+        window.cancelAnimationFrame(panRafRef.current);
+        panRafRef.current = null;
+      }
+      panStateRef.current = null;
+      panPendingPosRef.current = null;
     };
   }, [revokeActiveBlobUrl]);
 
@@ -614,37 +680,251 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
     return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, computed));
   }, [zoomMode, customZoom, viewportSize, baseReferenceSize]);
 
-  const handleZoomStep = useCallback(
-    (direction: 'in' | 'out') => {
-      const current = effectiveZoom;
-      const next =
-        direction === 'in'
-          ? Math.min(MAX_ZOOM, Math.round((current * 1.2) * 100) / 100)
-          : Math.max(MIN_ZOOM, Math.round((current / 1.2) * 100) / 100);
-      setZoomMode('custom');
-      setCustomZoom(next);
+  effectiveZoomRef.current = effectiveZoom;
+
+  const captureZoomAnchor = useCallback(
+    (clientX: number, clientY: number, oldScale: number, nextScale: number) => {
+      const vp = scrollContainerRef.current;
+      if (!vp) return;
+      const rect = vp.getBoundingClientRect();
+      const mouseX = clientX - rect.left;
+      const mouseY = clientY - rect.top;
+      const pointX = (mouseX + vp.scrollLeft) / oldScale;
+      const pointY = (mouseY + vp.scrollTop) / oldScale;
+      const fallbackScrollLeft = pointX * nextScale - mouseX;
+      const fallbackScrollTop = pointY * nextScale - mouseY;
+
+      if (activeKind === 'pdf') {
+        let targetPage = -1;
+        let bestDist = Infinity;
+        for (const [pageNum, el] of pageElsRef.current.entries()) {
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          if (clientY >= r.top && clientY <= r.bottom) {
+            targetPage = pageNum;
+            bestDist = 0;
+            break;
+          }
+          const dist = clientY < r.top ? r.top - clientY : clientY - r.bottom;
+          if (dist < bestDist) {
+            bestDist = dist;
+            targetPage = pageNum;
+          }
+        }
+
+        const targetEl = targetPage > 0 ? pageElsRef.current.get(targetPage) ?? null : null;
+        if (targetEl) {
+          const pRect = targetEl.getBoundingClientRect();
+          pendingZoomAnchorRef.current = {
+            targetKind: 'pdf',
+            pageNum: targetPage,
+            relX: (clientX - pRect.left) / Math.max(1, pRect.width),
+            relY: (clientY - pRect.top) / Math.max(1, pRect.height),
+            mouseXInVp: mouseX,
+            mouseYInVp: mouseY,
+            fallbackScrollLeft,
+            fallbackScrollTop,
+          };
+          return;
+        }
+      } else if (activeKind === 'image' && imageElRef.current) {
+        const iRect = imageElRef.current.getBoundingClientRect();
+        pendingZoomAnchorRef.current = {
+          targetKind: 'image',
+          pageNum: -1,
+          relX: (clientX - iRect.left) / Math.max(1, iRect.width),
+          relY: (clientY - iRect.top) / Math.max(1, iRect.height),
+          mouseXInVp: mouseX,
+          mouseYInVp: mouseY,
+          fallbackScrollLeft,
+          fallbackScrollTop,
+        };
+        return;
+      }
+
+      pendingZoomAnchorRef.current = {
+        targetKind: 'fallback',
+        pageNum: -1,
+        relX: 0,
+        relY: 0,
+        mouseXInVp: mouseX,
+        mouseYInVp: mouseY,
+        fallbackScrollLeft,
+        fallbackScrollTop,
+      };
     },
-    [effectiveZoom]
+    [activeKind]
   );
 
-  // Ctrl/Cmd + Wheel zoom inside viewport
+  const applyCustomZoomAnchoredToCenter = useCallback(
+    (nextScaleRaw: number) => {
+      const oldScale = effectiveZoomRef.current;
+      const nextScale = Number(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nextScaleRaw)).toFixed(3));
+      if (Math.abs(nextScale - oldScale) >= 0.0005) {
+        const vp = scrollContainerRef.current;
+        if (vp) {
+          const rect = vp.getBoundingClientRect();
+          captureZoomAnchor(
+            rect.left + vp.clientWidth / 2,
+            rect.top + vp.clientHeight / 2,
+            oldScale,
+            nextScale
+          );
+        }
+      }
+      effectiveZoomRef.current = nextScale;
+      setZoomMode('custom');
+      setCustomZoom(nextScale);
+    },
+    [captureZoomAnchor]
+  );
+
+  const handleZoomStep = useCallback(
+    (direction: 'in' | 'out') => {
+      const current = effectiveZoomRef.current;
+      const next =
+        direction === 'in'
+          ? Math.min(MAX_ZOOM, Math.round(current * 1.2 * 100) / 100)
+          : Math.max(MIN_ZOOM, Math.round((current / 1.2) * 100) / 100);
+      applyCustomZoomAnchoredToCenter(next);
+    },
+    [applyCustomZoomAnchoredToCenter]
+  );
+
+  // Mouse-centered Ctrl/Cmd + Wheel zoom inside viewport (ported from App.tsx)
   useEffect(() => {
-    const el = scrollRootEl;
-    if (!el || !isOpen) return;
+    const vp = scrollRootEl;
+    if (!vp || !isOpen) return;
     if (activeKind !== 'pdf' && activeKind !== 'image') return;
-    const onWheel = (e: WheelEvent) => {
+
+    const handleWheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+
+      const oldScale = effectiveZoomRef.current;
+      const rawFactor = Math.exp(-e.deltaY * 0.0022);
+      const factor = Math.max(0.75, Math.min(1.35, rawFactor));
+      const nextScale = Number(
+        Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, oldScale * factor)).toFixed(3)
+      );
+      if (Math.abs(nextScale - oldScale) < 0.0005) return;
+
+      captureZoomAnchor(e.clientX, e.clientY, oldScale, nextScale);
+      effectiveZoomRef.current = nextScale;
       setZoomMode('custom');
-      setCustomZoom((prev) => {
-        const base = zoomMode === 'custom' ? prev : effectiveZoom;
-        return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(base * factor * 100) / 100));
-      });
+      setCustomZoom(nextScale);
     };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
-  }, [scrollRootEl, isOpen, activeKind, zoomMode, effectiveZoom]);
+
+    vp.addEventListener('wheel', handleWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', handleWheel);
+  }, [scrollRootEl, isOpen, activeKind, captureZoomAnchor]);
+
+  // Synchronize scroll offset right after zoom layout commits (ported from App.tsx)
+  useLayoutEffect(() => {
+    const anchor = pendingZoomAnchorRef.current;
+    const vp = scrollContainerRef.current;
+    if (!anchor || !vp) return;
+    pendingZoomAnchorRef.current = null;
+
+    const targetEl =
+      anchor.targetKind === 'pdf' && anchor.pageNum > 0
+        ? pageElsRef.current.get(anchor.pageNum) ?? null
+        : anchor.targetKind === 'image'
+        ? imageElRef.current
+        : null;
+
+    if (targetEl) {
+      const vpRect = vp.getBoundingClientRect();
+      const tRect = targetEl.getBoundingClientRect();
+      const currClientX = tRect.left + anchor.relX * tRect.width;
+      const currClientY = tRect.top + anchor.relY * tRect.height;
+      const targetClientX = vpRect.left + anchor.mouseXInVp;
+      const targetClientY = vpRect.top + anchor.mouseYInVp;
+      vp.scrollLeft = vp.scrollLeft + (currClientX - targetClientX);
+      vp.scrollTop = vp.scrollTop + (currClientY - targetClientY);
+    } else {
+      vp.scrollLeft = anchor.fallbackScrollLeft;
+      vp.scrollTop = anchor.fallbackScrollTop;
+    }
+  }, [effectiveZoom]);
+
+  // Left-click drag-to-pan (hand panning ported from App.tsx)
+  const stopViewportPan = useCallback(() => {
+    const activePan = panStateRef.current;
+    const vp = scrollContainerRef.current;
+    if (activePan && vp) {
+      try {
+        if (vp.hasPointerCapture(activePan.pointerId)) {
+          vp.releasePointerCapture(activePan.pointerId);
+        }
+      } catch {
+        // ignore pointer capture errors
+      }
+    }
+    panStateRef.current = null;
+    panPendingPosRef.current = null;
+    if (panRafRef.current !== null) {
+      window.cancelAnimationFrame(panRafRef.current);
+      panRafRef.current = null;
+    }
+    setIsPanning(false);
+  }, []);
+
+  const handleViewportPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (activeKind !== 'pdf' && activeKind !== 'image') return;
+      if (e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, input, textarea, select, a')) return;
+
+      const vp = scrollContainerRef.current;
+      if (!vp) return;
+
+      // Do not hijack drags starting on the native scrollbars
+      const rect = vp.getBoundingClientRect();
+      if (e.clientX - rect.left > vp.clientWidth || e.clientY - rect.top > vp.clientHeight) {
+        return;
+      }
+
+      panStateRef.current = {
+        active: true,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        scrollLeft: vp.scrollLeft,
+        scrollTop: vp.scrollTop,
+      };
+      setIsPanning(true);
+      try {
+        vp.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore pointer capture errors
+      }
+    },
+    [activeKind]
+  );
+
+  const handleViewportPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const pan = panStateRef.current;
+    if (!pan?.active) return;
+    panPendingPosRef.current = { clientX: e.clientX, clientY: e.clientY };
+    if (panRafRef.current !== null) return;
+    panRafRef.current = window.requestAnimationFrame(() => {
+      panRafRef.current = null;
+      const activePan = panStateRef.current;
+      const pending = panPendingPosRef.current;
+      const vp = scrollContainerRef.current;
+      if (!activePan?.active || !pending || !vp) return;
+      vp.scrollLeft = activePan.scrollLeft - (pending.clientX - activePan.startX);
+      vp.scrollTop = activePan.scrollTop - (pending.clientY - activePan.startY);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) {
+      stopViewportPan();
+    }
+  }, [isOpen, stopViewportPan]);
 
   // Register PDF page elements for scroll tracking and jumping
   const registerPageEl = useCallback((pageNumber: number, el: HTMLDivElement | null) => {
@@ -707,6 +987,8 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
     (nextId: string) => {
       if (nextId === activeItemId) return;
       pendingScrollRestoreRef.current = null;
+      pendingZoomAnchorRef.current = null;
+      stopViewportPan();
       setCurrentPage(1);
       setPageInput('1');
       if (scrollContainerRef.current) {
@@ -715,7 +997,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
       }
       setActiveItemId(nextId);
     },
-    [activeItemId]
+    [activeItemId, stopViewportPan]
   );
 
   // Handle switching compression tier in Step 4 preview (preserves page, scroll, and zoom!)
@@ -828,7 +1110,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
             doc = cachedDocRef.current.doc;
           } else {
             destroyCachedDocNow();
-            ensurePdfJsWorkerConfigured();
+            await ensurePdfJsWorkerConfigured();
             // Always pass a fresh Uint8Array copy so PDF.js worker does not detach the source buffer
             const task = createPdfJsLoadingTask(new Uint8Array(bytes));
             doc = await task.promise;
@@ -1039,10 +1321,10 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
     <OverlayPortal id="attachment-preview-modal" open={isOpen}>
       {({ zIndex, bringToFront }) => (
         <div
-          style={{ zIndex }}
+          style={{ top: `${backdropTopPx}px`, zIndex }}
           onMouseDown={bringToFront}
           onClick={handleClose}
-          className="fixed top-[44px] inset-x-0 bottom-0 p-4 bg-slate-900/50 backdrop-blur-[1px] flex flex-col items-center justify-center"
+          className="fixed inset-x-0 bottom-0 p-4 bg-slate-900/50 backdrop-blur-[1px] flex flex-col items-center justify-center"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -1235,8 +1517,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
                           <button
                             type="button"
                             onClick={() => {
-                              setZoomMode('custom');
-                              setCustomZoom(1.0);
+                              applyCustomZoomAnchoredToCenter(1.0);
                               setShowZoomDropdown(false);
                             }}
                             className={`w-full text-left px-3 py-1.5 hover:bg-slate-100 flex items-center justify-between ${
@@ -1296,8 +1577,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
                                 key={preset}
                                 type="button"
                                 onClick={() => {
-                                  setZoomMode('custom');
-                                  setCustomZoom(preset);
+                                  applyCustomZoomAnchoredToCenter(preset);
                                   setShowZoomDropdown(false);
                                 }}
                                 className={`w-full text-left px-3 py-1 hover:bg-slate-100 flex items-center justify-between ${
@@ -1326,8 +1606,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
                                 if (e.key === 'Enter') {
                                   const val = parseFloat(customZoomInput);
                                   if (!Number.isNaN(val) && val >= 25 && val <= 800) {
-                                    setZoomMode('custom');
-                                    setCustomZoom(val / 100);
+                                    applyCustomZoomAnchoredToCenter(val / 100);
                                     setCustomZoomInput('');
                                     setShowZoomDropdown(false);
                                   }
@@ -1340,8 +1619,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
                               onClick={() => {
                                 const val = parseFloat(customZoomInput);
                                 if (!Number.isNaN(val) && val >= 25 && val <= 800) {
-                                  setZoomMode('custom');
-                                  setCustomZoom(val / 100);
+                                  applyCustomZoomAnchoredToCenter(val / 100);
                                   setCustomZoomInput('');
                                   setShowZoomDropdown(false);
                                 }
@@ -1423,11 +1701,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
             )}
 
             {/* Main Preview Viewport */}
-            <div
-              ref={setScrollContainerRef}
-              onScroll={handleScroll}
-              className="flex-1 overflow-auto bg-slate-200/75 relative"
-            >
+            <div className="relative flex-1 min-h-0 flex flex-col">
               {isLoadingContent && (
                 <div className="absolute inset-0 z-10 flex items-center justify-center bg-slate-200/60 backdrop-blur-[1px]">
                   <div className="px-4 py-2.5 rounded-lg bg-white border border-slate-200 shadow-md flex items-center gap-2.5 text-sm text-slate-700">
@@ -1441,61 +1715,79 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
                 </div>
               )}
 
-              {loadError && !isLoadingContent && (
-                <div className="h-full flex items-center justify-center p-6">
-                  <div className="max-w-md bg-white border border-slate-200 rounded-xl p-6 text-center shadow-sm">
-                    <FileIcon className="w-9 h-9 text-slate-400 mx-auto mb-2.5" />
-                    <div className="text-sm font-semibold text-slate-800">{activeFileName}</div>
-                    <p className="text-xs text-slate-500 mt-1.5">{loadError}</p>
+              <div
+                ref={setScrollContainerRef}
+                onScroll={handleScroll}
+                onPointerDown={handleViewportPointerDown}
+                onPointerMove={handleViewportPointerMove}
+                onPointerUp={stopViewportPan}
+                onPointerCancel={stopViewportPan}
+                onLostPointerCapture={stopViewportPan}
+                className={`flex-1 overflow-auto bg-slate-200/75 relative ${
+                  activeKind === 'pdf' || activeKind === 'image'
+                    ? isPanning
+                      ? 'cursor-grabbing select-none'
+                      : 'cursor-grab'
+                    : ''
+                }`}
+              >
+                {loadError && !isLoadingContent && (
+                  <div className="h-full flex items-center justify-center p-6">
+                    <div className="max-w-md bg-white border border-slate-200 rounded-xl p-6 text-center shadow-sm">
+                      <FileIcon className="w-9 h-9 text-slate-400 mx-auto mb-2.5" />
+                      <div className="text-sm font-semibold text-slate-800">{activeFileName}</div>
+                      <p className="text-xs text-slate-500 mt-1.5">{loadError}</p>
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
 
-              {/* PDF Renderer */}
-              {activeKind === 'pdf' && !loadError && pdfDoc && pageBaseSizes.length > 0 && (
-                <div className="min-w-full min-h-full py-5 px-6 flex flex-col items-center gap-4">
-                  {pageBaseSizes.map((baseSize, idx) => (
-                    <PreviewPdfPage
-                      key={`${activeItem.id}-${effectiveTier}-${idx + 1}`}
-                      doc={pdfDoc}
-                      pageNumber={idx + 1}
-                      widthPx={baseSize.width * effectiveZoom}
-                      heightPx={baseSize.height * effectiveZoom}
-                      scale={effectiveZoom}
-                      scrollRoot={scrollRootEl}
-                      registerPageEl={registerPageEl}
-                    />
-                  ))}
-                </div>
-              )}
+                {/* PDF Renderer */}
+                {activeKind === 'pdf' && !loadError && pdfDoc && pageBaseSizes.length > 0 && (
+                  <div className="w-fit min-w-full mx-auto min-h-full py-5 px-6 flex flex-col items-center gap-4">
+                    {pageBaseSizes.map((baseSize, idx) => (
+                      <PreviewPdfPage
+                        key={`${activeItem.id}-${effectiveTier}-${idx + 1}`}
+                        doc={pdfDoc}
+                        pageNumber={idx + 1}
+                        widthPx={baseSize.width * effectiveZoom}
+                        heightPx={baseSize.height * effectiveZoom}
+                        scale={effectiveZoom}
+                        scrollRoot={scrollRootEl}
+                        registerPageEl={registerPageEl}
+                      />
+                    ))}
+                  </div>
+                )}
 
-              {/* Image Renderer */}
-              {activeKind === 'image' && !loadError && imageObjectUrl && (
-                <div className="min-w-full min-h-full p-6 flex items-center justify-center">
-                  <img
-                    src={imageObjectUrl}
-                    alt={activeFileName}
-                    onLoad={(e) => {
-                      const img = e.currentTarget;
-                      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                        setImageNaturalSize({
-                          width: img.naturalWidth,
-                          height: img.naturalHeight,
-                        });
+                {/* Image Renderer */}
+                {activeKind === 'image' && !loadError && imageObjectUrl && (
+                  <div className="w-fit min-w-full h-fit min-h-full mx-auto p-6 flex items-center justify-center">
+                    <img
+                      ref={imageElRef}
+                      src={imageObjectUrl}
+                      alt={activeFileName}
+                      draggable={false}
+                      onLoad={(e) => {
+                        const img = e.currentTarget;
+                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                          setImageNaturalSize({
+                            width: img.naturalWidth,
+                            height: img.naturalHeight,
+                          });
+                        }
+                      }}
+                      style={
+                        imageNaturalSize
+                          ? {
+                              width: `${Math.max(1, Math.round(imageNaturalSize.width * effectiveZoom))}px`,
+                              height: `${Math.max(1, Math.round(imageNaturalSize.height * effectiveZoom))}px`,
+                            }
+                          : { maxWidth: '100%', maxHeight: '100%' }
                       }
-                    }}
-                    style={
-                      imageNaturalSize
-                        ? {
-                            width: `${Math.max(1, Math.round(imageNaturalSize.width * effectiveZoom))}px`,
-                            height: `${Math.max(1, Math.round(imageNaturalSize.height * effectiveZoom))}px`,
-                          }
-                        : { maxWidth: '100%', maxHeight: '100%' }
-                    }
-                    className="block bg-white shadow-md border border-slate-300/80 object-contain shrink-0"
-                  />
-                </div>
-              )}
+                      className="block bg-white shadow-md border border-slate-300/80 object-contain shrink-0 select-none"
+                    />
+                  </div>
+                )}
 
               {/* Plain Text / Data Renderer */}
               {activeKind === 'text' && !loadError && textPreview && (
@@ -1576,6 +1868,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
                   </div>
                 </div>
               )}
+              </div>
             </div>
           </div>
         </div>

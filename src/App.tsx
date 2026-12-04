@@ -93,6 +93,7 @@ import {
   ToolSnapSettings,
   ToolSnapSettingsMap,
   ToolStyleMap,
+  PerformanceDiagnosticsSnapshot,
   UndoHistoryEntry,
   VectorLineSnapTarget,
   ViewHistoryEntry,
@@ -365,6 +366,7 @@ import {
 import { loadImageElement } from './utils/signatureCleanup';
 import { drawAnnotationsOnThumbnailCanvas } from './utils/thumbnailAnnotations';
 import {
+  type DesktopHardwareInfo,
   type DesktopOpenedFile,
   dirnameFromPath,
   getDesktopBridge,
@@ -486,23 +488,38 @@ function clampRamTargetMb(mb: number): number {
   return Math.max(MIN_RAM_TARGET_MB, Math.min(MAX_RAM_TARGET_MB, Math.round(mb)));
 }
 
+function computeAutoRamTargetMb(hw: DesktopHardwareInfo): number {
+  const ratio = hw.isIntegratedGpu ? 0.25 : 0.35;
+  const availMb = Math.max(0, hw.availRamBytes || 0) / (1024 * 1024);
+  const rawMb = Math.round(availMb * ratio);
+  return Math.max(512, Math.min(3072, rawMb));
+}
+
 function loadInitialGeneralAppSettings(): GeneralAppSettings {
   const base = loadGeneralAppSettings();
+  const defaultRamBudgetMode: 'auto' | 'manual' = getDesktopBridge()?.getHardwareInfo
+    ? 'auto'
+    : 'manual';
+  const ramBudgetMode = base.ramBudgetMode ?? defaultRamBudgetMode;
   try {
     const savedRaw = localStorage.getItem(RAM_TARGET_STORAGE_KEY);
     if (savedRaw !== null) {
       const parsed = Number(savedRaw);
       if (Number.isFinite(parsed) && parsed >= MIN_RAM_TARGET_MB) {
-        return { ...base, pageCacheBudgetMb: clampRamTargetMb(parsed) };
+        return { ...base, ramBudgetMode, pageCacheBudgetMb: clampRamTargetMb(parsed) };
       }
     }
   } catch {
     // ignore storage read errors
   }
   if (base.pageCacheBudgetMb !== 512) {
-    return { ...base, pageCacheBudgetMb: clampRamTargetMb(base.pageCacheBudgetMb) };
+    return {
+      ...base,
+      ramBudgetMode,
+      pageCacheBudgetMb: clampRamTargetMb(base.pageCacheBudgetMb),
+    };
   }
-  return { ...base, pageCacheBudgetMb: DEFAULT_RAM_TARGET_MB };
+  return { ...base, ramBudgetMode, pageCacheBudgetMb: DEFAULT_RAM_TARGET_MB };
 }
 
 interface PdfPageErrorBoundaryProps {
@@ -778,6 +795,9 @@ interface BackgroundActivityPillHostProps {
   onResetGpuCrashCap?: () => void;
   manualOpen?: boolean;
   onDismissManual?: () => void;
+  hardwareInfo?: DesktopHardwareInfo | null;
+  ramBudgetMode?: 'auto' | 'manual';
+  onPopoverOpenChange?: (open: boolean) => void;
 }
 
 const BackgroundActivityPillHost: React.FC<BackgroundActivityPillHostProps> = React.memo(
@@ -792,6 +812,9 @@ const BackgroundActivityPillHost: React.FC<BackgroundActivityPillHostProps> = Re
     onResetGpuCrashCap,
     manualOpen = false,
     onDismissManual,
+    hardwareInfo = null,
+    ramBudgetMode,
+    onPopoverOpenChange,
   }) => {
     const tabKey = activeTabId || 'default';
     const [cacheProgress, setCacheProgress] = useState<BackgroundPageCacheProgress | null>(() =>
@@ -871,6 +894,9 @@ const BackgroundActivityPillHost: React.FC<BackgroundActivityPillHostProps> = Re
           onToggleCachePaused={onToggleCachePaused}
           manualOpen={manualOpen}
           onDismissManual={onDismissManual}
+          hardwareInfo={hardwareInfo}
+          ramBudgetMode={ramBudgetMode}
+          onPopoverOpenChange={onPopoverOpenChange}
         />
       </div>
     );
@@ -1683,11 +1709,52 @@ export default function App() {
     });
   }, []);
 
+  const hasDesktopHardwareTelemetry = Boolean(getDesktopBridge()?.getHardwareInfo);
+  const [desktopHardwareInfo, setDesktopHardwareInfo] = useState<DesktopHardwareInfo | null>(null);
+  const [activityPillPopoverOpen, setActivityPillPopoverOpen] = useState<boolean>(false);
+
+  const refreshDesktopHardwareInfo = useCallback(async () => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.getHardwareInfo) return;
+    try {
+      const hw = await desktop.getHardwareInfo();
+      if (!hw) return;
+      setDesktopHardwareInfo(hw);
+      const vramCapBytes = hw.isIntegratedGpu
+        ? Math.min(hw.vramBudgetBytes || hw.sharedSystemMemoryBytes, 512 * 1024 * 1024)
+        : hw.vramBudgetBytes || hw.dedicatedVramBytes;
+      if (vramCapBytes > 0) {
+        pageRenderCache.configureRuntimeMemoryLimits({
+          mode: 'tauri-auto',
+          vramCapBytes,
+        });
+      }
+    } catch (err) {
+      console.warn('[HezPDF] Failed to query desktop hardware info:', err);
+    }
+  }, []);
+
   useEffect(() => {
-    const mb = clampRamTargetMb(generalSettings.pageCacheBudgetMb);
-    pageRenderCache.setBudgetMb(mb);
-    setSnapTargetRamPageCap(mb <= 512 ? 6 : mb <= 1024 ? 12 : 24);
-  }, [generalSettings.pageCacheBudgetMb]);
+    if (!getDesktopBridge()?.getHardwareInfo) return;
+    void refreshDesktopHardwareInfo();
+  }, [refreshDesktopHardwareInfo]);
+
+  const effectiveRamBudgetMode: 'auto' | 'manual' =
+    generalSettings.ramBudgetMode ?? (hasDesktopHardwareTelemetry ? 'auto' : 'manual');
+  const computedAutoRamTargetMb = desktopHardwareInfo
+    ? computeAutoRamTargetMb(desktopHardwareInfo)
+    : null;
+  const effectiveRamBudgetMb =
+    effectiveRamBudgetMode === 'auto' && computedAutoRamTargetMb !== null
+      ? computedAutoRamTargetMb
+      : clampRamTargetMb(generalSettings.pageCacheBudgetMb);
+
+  useEffect(() => {
+    pageRenderCache.setBudgetMb(effectiveRamBudgetMb);
+    setSnapTargetRamPageCap(
+      effectiveRamBudgetMb <= 512 ? 6 : effectiveRamBudgetMb <= 1024 ? 12 : 24
+    );
+  }, [effectiveRamBudgetMb]);
 
   useEffect(() => {
     const tabBytesMap: Record<string, number> = {};
@@ -1726,6 +1793,15 @@ export default function App() {
       snapCachedPages: snapStats.cachedPages,
       snapSpilledPages: snapStats.spilledPages,
     });
+  }, []);
+
+  const getLivePerformanceDiagnostics = useCallback(
+    (): PerformanceDiagnosticsSnapshot => pageRenderCache.getPerformanceDiagnostics(),
+    []
+  );
+
+  const handleResetTileDiagnostics = useCallback(() => {
+    pageRenderCache.resetZoomTileDiagnostics();
   }, []);
 
   const handleResetGpuCrashCap = useCallback(() => {
@@ -1805,6 +1881,21 @@ export default function App() {
   const handleDismissActivityMonitor = useCallback(() => {
     setActivityMonitorManualOpen(false);
   }, []);
+
+  const isHardwareTelemetryWatchOpen =
+    (snapSettingsOpen && snapModalTab === 'performance') ||
+    activityPillPopoverOpen ||
+    activityMonitorManualOpen;
+
+  useEffect(() => {
+    if (!isHardwareTelemetryWatchOpen) return;
+    if (!getDesktopBridge()?.getHardwareInfo) return;
+    void refreshDesktopHardwareInfo();
+    const id = window.setInterval(() => {
+      void refreshDesktopHardwareInfo();
+    }, 3000);
+    return () => window.clearInterval(id);
+  }, [isHardwareTelemetryWatchOpen, refreshDesktopHardwareInfo]);
   const [adjustSnapModalState, setAdjustSnapModalState] = useState<{
     open: boolean;
     initialTool: 'typewriter' | 'signature';
@@ -4034,7 +4125,9 @@ export default function App() {
 
     async function loadDoc() {
       try {
+        const pdfJsLoadStart = performance.now();
         const doc = await pageRenderCache.getOrLoadTabPdfDoc(tabIdAtStart, targetBytes);
+        pageRenderCache.recordPdfJsLoadComplete(tabIdAtStart, performance.now() - pdfJsLoadStart);
         if (cancelled || activeDocTabIdRef.current !== tabIdAtStart) {
           return;
         }
@@ -4305,6 +4398,9 @@ export default function App() {
         runJumpExpandStep1(pageNumber, numPagesRef.current);
       }
       const activeTabId = activeDocTabIdRef.current;
+      if (activeTabId) {
+        pageRenderCache.recordFirstPagePaint(activeTabId);
+      }
       if (
         pageNumber === 1 &&
         activeTabId &&
@@ -7322,8 +7418,11 @@ export default function App() {
               incomingSources.map(async (src) => ({
                 name: src.name,
                 bytes:
-                  src.bytes ??
-                  (src.readBytes ? await src.readBytes() : new Uint8Array()),
+                  src.bytes && src.bytes.byteLength > 0
+                    ? src.bytes
+                    : src.readBytes
+                    ? await src.readBytes()
+                    : new Uint8Array(),
                 path: src.filePath ?? null,
               }))
             );
@@ -7508,20 +7607,36 @@ export default function App() {
       let tier3FlattenedCount = 0;
       let cancelledCount = 0;
 
-      for (const { source, tabId } of pendingEntries) {
+      const openBatchStartAt = performance.now();
+
+      for (let entryIdx = 0; entryIdx < pendingEntries.length; entryIdx++) {
+        const { source, tabId } = pendingEntries[entryIdx];
         // Skip if the user already closed the placeholder tab while earlier files were loading
         if (!docTabsRef.current.some((t) => t.id === tabId)) {
           continue;
         }
+        const fileOpenStartAt = entryIdx === 0 ? openBatchStartAt : performance.now();
         let loaded;
+        let diskReadMs = 0;
+        let fileSizeBytes = 0;
+        let fallbackInspectMs = 0;
         try {
+          const diskReadStart = performance.now();
           const rawBytes =
-            source.bytes ??
-            (source.readBytes ? await source.readBytes() : new Uint8Array());
+            source.bytes && source.bytes.byteLength > 0
+              ? source.bytes
+              : source.readBytes
+              ? await source.readBytes()
+              : new Uint8Array();
+          diskReadMs = Math.max(0, performance.now() - diskReadStart);
+          fileSizeBytes = rawBytes.byteLength;
+
+          const inspectStart = performance.now();
           loaded = await loadPdfOrHezProject(rawBytes, {
             onPasswordPrompt: requestPdfPassword(source.name),
             deferSanitization: true,
           });
+          fallbackInspectMs = Math.max(0, performance.now() - inspectStart);
         } catch (fileErr) {
           if (fileErr instanceof PdfPasswordCancelledError) {
             cancelledCount += 1;
@@ -7530,6 +7645,17 @@ export default function App() {
           }
           throw fileErr;
         }
+
+        pageRenderCache.beginPdfOpenTiming({
+          tabId,
+          openStartAt: fileOpenStartAt,
+          fileName: source.name,
+          fileSizeBytes,
+          pageCount: loaded.pageCount,
+          diskReadMs,
+          hezInspectMs: loaded.timings?.hezInspectMs ?? fallbackInspectMs,
+          probePdfJsMs: loaded.timings?.probePdfJsMs ?? 0,
+        });
 
         // Verify the placeholder tab wasn't closed during parsing
         if (!docTabsRef.current.some((t) => t.id === tabId)) {
@@ -7796,16 +7922,31 @@ export default function App() {
     sourceKind: 'os' | 'drag-drop' | 'import' = 'os',
     forceCurrentWindow = false
   ) => {
+    const desktop = getDesktopBridge();
     const validSources = files
       .filter((f) => {
         const lower = (f.name || f.path || '').toLowerCase();
         return lower.endsWith('.pdf') || lower.endsWith('.hez');
       })
-      .map((f) => ({
-        name: f.name || f.path.split(/[\\/]/).pop() || 'Document.pdf',
-        bytes: f.bytes,
-        filePath: f.path,
-      }));
+      .map((f) => {
+        const hasPreloadedBytes = Boolean(f.bytes && f.bytes.byteLength > 0);
+        const trimmedPath = f.path?.trim() || '';
+        return {
+          name: f.name || f.path.split(/[\\/]/).pop() || 'Document.pdf',
+          bytes: hasPreloadedBytes ? f.bytes : undefined,
+          readBytes:
+            !hasPreloadedBytes && trimmedPath && desktop?.readFileFromPath
+              ? async () => {
+                  const loaded = await desktop.readFileFromPath!(trimmedPath);
+                  if (!loaded?.bytes || loaded.bytes.byteLength === 0) {
+                    throw new Error(`Failed to read desktop file: ${trimmedPath}`);
+                  }
+                  return loaded.bytes;
+                }
+              : undefined,
+          filePath: f.path,
+        };
+      });
     if (validSources.length === 0) {
       return;
     }
@@ -14001,15 +14142,29 @@ export default function App() {
     placement: 'start' | 'after-current' | 'after-page' | 'end',
     explicitAfterPage?: number
   ) => {
-    const validSources = files
-      .filter((f) => {
-        const lower = (f.name || f.path || '').toLowerCase();
-        return lower.endsWith('.pdf') || lower.endsWith('.hez');
-      })
-      .map((f) => ({
-        name: f.name || f.path.split(/[\\/]/).pop() || 'Document.pdf',
-        bytes: f.bytes,
-      }));
+    const desktop = getDesktopBridge();
+    const candidates = files.filter((f) => {
+      const lower = (f.name || f.path || '').toLowerCase();
+      return lower.endsWith('.pdf') || lower.endsWith('.hez');
+    });
+    const validSources: Array<{ name: string; bytes: Uint8Array }> = [];
+    for (const f of candidates) {
+      const name = f.name || f.path.split(/[\\/]/).pop() || 'Document.pdf';
+      let bytes = f.bytes && f.bytes.byteLength > 0 ? f.bytes : undefined;
+      if (!bytes && f.path?.trim() && desktop?.readFileFromPath) {
+        try {
+          const loaded = await desktop.readFileFromPath(f.path.trim());
+          if (loaded?.bytes && loaded.bytes.byteLength > 0) {
+            bytes = loaded.bytes;
+          }
+        } catch (err) {
+          console.error('Failed to read desktop file for insertion:', f.path, err);
+        }
+      }
+      if (bytes && bytes.byteLength > 0) {
+        validSources.push({ name, bytes });
+      }
+    }
     if (validSources.length === 0) {
       return;
     }
@@ -22082,6 +22237,9 @@ export default function App() {
               onResetGpuCrashCap={handleResetGpuCrashCap}
               manualOpen={activityMonitorManualOpen}
               onDismissManual={handleDismissActivityMonitor}
+              hardwareInfo={desktopHardwareInfo}
+              ramBudgetMode={effectiveRamBudgetMode}
+              onPopoverOpenChange={setActivityPillPopoverOpen}
             />
           </div>
 
@@ -22339,7 +22497,7 @@ export default function App() {
             onSaveAllPages={handleSaveEmailAllPages}
             onSaveExtractedPages={handleSaveEmailExtractedPages}
             onSaveCompressedCopy={handleSaveCompressedCopy}
-            pageCacheBudgetMb={generalSettings.pageCacheBudgetMb}
+            pageCacheBudgetMb={effectiveRamBudgetMb}
             onClose={() => setEmailModalOpenForTab(tab.id, false)}
             onToast={showToast}
           />
@@ -22586,6 +22744,7 @@ export default function App() {
           onResetGeneralSettings={() =>
             handleUpdateGeneralSettings({
               ...DEFAULT_GENERAL_APP_SETTINGS,
+              ramBudgetMode: hasDesktopHardwareTelemetry ? 'auto' : 'manual',
               pageCacheBudgetMb: DEFAULT_RAM_TARGET_MB,
             })
           }
@@ -22594,6 +22753,11 @@ export default function App() {
           onResetGpuCrashCap={handleResetGpuCrashCap}
           activityMonitorManualOpen={activityMonitorManualOpen}
           onToggleActivityMonitor={handleToggleActivityMonitor}
+          hardwareInfo={desktopHardwareInfo}
+          hasDesktopHardwareTelemetry={hasDesktopHardwareTelemetry}
+          computedAutoRamTargetMb={computedAutoRamTargetMb}
+          getPerformanceDiagnostics={getLivePerformanceDiagnostics}
+          onResetTileDiagnostics={handleResetTileDiagnostics}
           importedPageGroups={importedPageGroups}
           onJumpToPage={(pageNum) => jumpToPage(pageNum)}
           onTogglePinPageGroup={handleTogglePinPageGroup}

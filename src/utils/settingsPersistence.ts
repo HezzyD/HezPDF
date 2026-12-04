@@ -1229,6 +1229,10 @@ export function loadGeneralAppSettings(): GeneralAppSettings {
         ? saved.exportFilenameTemplate
         : DEFAULT_GENERAL_APP_SETTINGS.exportFilenameTemplate,
     pageCacheBudgetMb: savedBudget,
+    ramBudgetMode:
+      saved.ramBudgetMode === 'auto' || saved.ramBudgetMode === 'manual'
+        ? saved.ramBudgetMode
+        : undefined,
     tabWidthByFilename:
       typeof saved.tabWidthByFilename === 'boolean'
         ? saved.tabWidthByFilename

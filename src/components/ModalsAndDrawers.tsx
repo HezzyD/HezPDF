@@ -53,6 +53,11 @@ import {
   FolderOutput,
   Minimize2,
   Paperclip,
+  Cpu,
+  HardDrive,
+  Battery,
+  Plug,
+  Timer,
 } from 'lucide-react';
 import {
   AnnotationStyle,
@@ -82,6 +87,7 @@ import {
   PageQueue,
   PageSnapTargets,
   PdfAnnotation,
+  PerformanceDiagnosticsSnapshot,
   PredefinedStamp,
   SavedTextDateConfig,
   SavedTextDateFormat,
@@ -97,6 +103,7 @@ import {
   ToolLineCapListMap,
   VectorLineSnapTarget,
 } from '../types/pdf';
+import type { DesktopHardwareInfo } from '../utils/desktopBridge';
 import { getOcrGeometryEngine } from '../utils/ocrEngine';
 import { getOcrModelConfig, inspectOcrAssetCache } from '../utils/ocrModelConfig';
 import { buildNormalizedOcrTextLayout } from '../utils/ocrTextLayout';
@@ -2602,6 +2609,11 @@ export const SnapSettingsModal: React.FC<{
   onResetGpuCrashCap?: () => void;
   activityMonitorManualOpen?: boolean;
   onToggleActivityMonitor?: () => void;
+  hardwareInfo?: DesktopHardwareInfo | null;
+  hasDesktopHardwareTelemetry?: boolean;
+  computedAutoRamTargetMb?: number | null;
+  getPerformanceDiagnostics?: () => PerformanceDiagnosticsSnapshot;
+  onResetTileDiagnostics?: () => void;
   currentScale?: number;
   distanceScale?: DistanceScale;
   showUnsnappedCrosshairs?: boolean;
@@ -2647,6 +2659,11 @@ export const SnapSettingsModal: React.FC<{
   onResetGpuCrashCap,
   activityMonitorManualOpen = false,
   onToggleActivityMonitor,
+  hardwareInfo = null,
+  hasDesktopHardwareTelemetry = false,
+  computedAutoRamTargetMb = null,
+  getPerformanceDiagnostics,
+  onResetTileDiagnostics,
   currentScale = 1,
   distanceScale,
   showUnsnappedCrosshairs = true,
@@ -2670,6 +2687,9 @@ export const SnapSettingsModal: React.FC<{
   const [memoryBreakdown, setMemoryBreakdown] = useState<MemoryBreakdownSnapshot | null>(() =>
     getMemoryBreakdown ? getMemoryBreakdown() : null
   );
+  const [perfDiagnostics, setPerfDiagnostics] = useState<PerformanceDiagnosticsSnapshot | null>(
+    () => (getPerformanceDiagnostics ? getPerformanceDiagnostics() : null)
+  );
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateState>(() => getAppUpdateState());
   const [restartingForUpdate, setRestartingForUpdate] = useState<boolean>(false);
 
@@ -2687,12 +2707,26 @@ export const SnapSettingsModal: React.FC<{
   }, [activeTab]);
 
   useEffect(() => {
-    if (activeTab !== 'performance' || !getMemoryBreakdown) return;
-    const refresh = () => setMemoryBreakdown(getMemoryBreakdown());
+    if (activeTab !== 'performance') return;
+    const refresh = () => {
+      if (getMemoryBreakdown) {
+        setMemoryBreakdown(getMemoryBreakdown());
+      }
+      if (getPerformanceDiagnostics) {
+        setPerfDiagnostics(getPerformanceDiagnostics());
+      }
+    };
     refresh();
     const id = window.setInterval(refresh, 1200);
     return () => window.clearInterval(id);
-  }, [activeTab, getMemoryBreakdown, generalSettings.pageCacheBudgetMb]);
+  }, [
+    activeTab,
+    getMemoryBreakdown,
+    getPerformanceDiagnostics,
+    generalSettings.pageCacheBudgetMb,
+    generalSettings.ramBudgetMode,
+    computedAutoRamTargetMb,
+  ]);
 
   // Unified floating window geometry (session-only; resets on full reload)
   const [windowRect, setWindowRect] = useState<SettingsWindowRect>(() =>
@@ -4066,10 +4100,18 @@ export const SnapSettingsModal: React.FC<{
       ) : activeTab === 'performance' ? (
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3.5">
           {(() => {
-            const targetMb = Math.max(
+            const canUseAutoRam = Boolean(hasDesktopHardwareTelemetry || hardwareInfo);
+            const ramMode: 'auto' | 'manual' =
+              generalSettings.ramBudgetMode ?? (canUseAutoRam ? 'auto' : 'manual');
+            const isAutoRam = ramMode === 'auto' && canUseAutoRam;
+            const manualTargetMb = Math.max(
               256,
               Math.min(3072, Math.round(generalSettings.pageCacheBudgetMb || 1024))
             );
+            const targetMb =
+              isAutoRam && computedAutoRamTargetMb !== null
+                ? computedAutoRamTargetMb
+                : manualTargetMb;
             const formatTargetLabel = (mb: number) =>
               mb >= 1024
                 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 1 : 2).replace(/\.00$/, '.0')} GB`
@@ -4078,6 +4120,16 @@ export const SnapSettingsModal: React.FC<{
             const toMbExact = (bytes: number) => {
               const mb = Math.max(0, bytes / (1024 * 1024));
               return mb >= 10 ? `${Math.round(mb)} MB` : mb >= 0.1 ? `${mb.toFixed(1)} MB` : '0 MB';
+            };
+            const formatBytesCompact = (bytes: number) => {
+              const safe = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+              const gib = safe / (1024 * 1024 * 1024);
+              if (gib >= 10) return `${gib.toFixed(1)} GB`;
+              if (gib >= 1) return `${gib.toFixed(2)} GB`;
+              const mib = safe / (1024 * 1024);
+              if (mib >= 1) return `${Math.round(mib)} MB`;
+              const kib = safe / 1024;
+              return kib >= 1 ? `${Math.round(kib)} KB` : `${Math.round(safe)} B`;
             };
 
             const mb = memoryBreakdown;
@@ -4111,84 +4163,274 @@ export const SnapSettingsModal: React.FC<{
                 ? Math.round((1 - gpu.capBytes / gpu.baseCapBytes) * 100)
                 : 0;
 
-            return (
-              <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
-                {/* Single User Control: Total Tab RAM Target */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor="hez-general-ram-target"
-                      className="text-xs font-semibold text-slate-900"
-                    >
-                      Total Tab RAM Target
-                    </label>
-                    <span className="text-xs font-mono font-semibold tabular-nums text-blue-700">
-                      {formatTargetLabel(targetMb)}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-500 leading-snug">
-                    HezPDF automatically budgets caches and spills overflow to disk to stay within
-                    your target.
-                  </p>
-                  <div className="pt-1 space-y-1">
-                    <input
-                      id="hez-general-ram-target"
-                      type="range"
-                      min={256}
-                      max={3072}
-                      step={128}
-                      value={targetMb}
-                      onChange={(e) => {
-                        const nextMb = Math.max(
-                          256,
-                          Math.min(3072, Number(e.target.value) || 1024)
-                        );
-                        onChangeGeneralSettings?.({
-                          ...generalSettings,
-                          pageCacheBudgetMb: nextMb,
-                        });
-                      }}
-                      className="w-full h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
-                    />
-                    {(() => {
-                      const ramMin = 256;
-                      const ramMax = 3072;
-                      const ramTicks = [
-                        { value: 256, label: '256 MB' },
-                        { value: 1024, label: '1 GB' },
-                        { value: 2048, label: '2 GB' },
-                        { value: 3072, label: '3 GB' },
-                      ];
-                      return (
-                        <div className="relative h-4 text-[10px] font-mono tabular-nums text-slate-500 select-none">
-                          {ramTicks.map((tick) => {
-                            const pct = ((tick.value - ramMin) / (ramMax - ramMin)) * 100;
-                            const isFirst = tick.value === ramMin;
-                            const isLast = tick.value === ramMax;
-                            return (
-                              <span
-                                key={tick.value}
-                                className={`absolute top-0 whitespace-nowrap ${
-                                  isFirst ? 'left-0' : isLast ? 'right-0' : '-translate-x-1/2'
-                                }`}
-                                style={
-                                  isFirst || isLast
-                                    ? undefined
-                                    : { left: `calc(${pct}% + ${8 - (pct / 100) * 16}px)` }
-                                }
-                              >
-                                {tick.label}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      );
-                    })()}
-                  </div>
-                </div>
+            const hw = hardwareInfo;
+            const hwVramBudget = hw
+              ? hw.vramBudgetBytes ||
+                (hw.isIntegratedGpu ? hw.sharedSystemMemoryBytes : hw.dedicatedVramBytes)
+              : 0;
+            const hwVramPct =
+              hw && hwVramBudget > 0
+                ? Math.min(100, Math.round((hw.vramUsageBytes / hwVramBudget) * 100))
+                : 0;
+            const hwGpuBadge = hw
+              ? hw.isSoftwareRenderer
+                ? {
+                    label: 'Software',
+                    cls: 'bg-amber-50 text-amber-800 border-amber-200',
+                  }
+                : hw.isIntegratedGpu
+                ? {
+                    label: 'Integrated',
+                    cls: 'bg-sky-50 text-sky-700 border-sky-200',
+                  }
+                : {
+                    label: 'Discrete',
+                    cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+                  }
+              : null;
 
-                {/* Read-Only Memory & GPU Breakdown */}
-                {mb && (
+            return (
+              <div className="space-y-3.5">
+                {hw && hwGpuBadge && (
+                  <div className="p-3 rounded-md border border-slate-200 bg-white space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Cpu className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                        <span className="text-xs font-semibold text-slate-900">
+                          System Hardware (Live)
+                        </span>
+                      </div>
+                      <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-700 shrink-0">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                        DXGI / OS
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="text-[11px] font-medium text-slate-800 truncate"
+                        title={hw.gpuName}
+                      >
+                        {hw.gpuName || 'Unknown GPU'}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-medium shrink-0 ${hwGpuBadge.cls}`}
+                      >
+                        {hwGpuBadge.label}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                        <span className="text-slate-500">Live VRAM</span>
+                        <span className="font-mono text-slate-800">
+                          {formatBytesCompact(hw.vramUsageBytes)} /{' '}
+                          {formatBytesCompact(hwVramBudget)}
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-300 ${
+                            hwVramPct >= 88 ? 'bg-amber-500' : 'bg-blue-500'
+                          }`}
+                          style={{ width: `${hwVramPct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 pt-1 border-t border-slate-100 text-[11px] tabular-nums">
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <span className="text-slate-500 shrink-0">System RAM</span>
+                        <span className="font-mono text-slate-800 truncate">
+                          {formatBytesCompact(hw.availRamBytes)} /{' '}
+                          {formatBytesCompact(hw.totalRamBytes)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <span className="text-slate-500 shrink-0">CPU</span>
+                        <span className="font-mono text-slate-800 truncate">
+                          {hw.cpuLogicalCores} threads
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <span className="inline-flex items-center gap-1 text-slate-500 shrink-0">
+                          {hw.onBattery ? (
+                            <Battery className="w-3 h-3 text-amber-600" />
+                          ) : (
+                            <Plug className="w-3 h-3 text-emerald-600" />
+                          )}
+                          <span>Power</span>
+                        </span>
+                        <span className="font-mono text-slate-800 truncate">
+                          {!hw.onBattery
+                            ? 'Plugged in'
+                            : hw.batteryPct !== null && Number.isFinite(hw.batteryPct)
+                            ? `Battery ${Math.round(hw.batteryPct)}%`
+                            : 'On Battery'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <span className="inline-flex items-center gap-1 text-slate-500 shrink-0">
+                          <HardDrive className="w-3 h-3 text-slate-400" />
+                          <span>%TEMP% Free</span>
+                        </span>
+                        <span className="font-mono text-slate-800 truncate">
+                          {formatBytesCompact(hw.tempFreeBytes)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
+                  {/* Single User Control: Total Tab RAM Target + Auto/Manual toggle */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <label
+                          htmlFor="hez-general-ram-target"
+                          className="text-xs font-semibold text-slate-900 truncate"
+                        >
+                          Total Tab RAM Target
+                        </label>
+                        <div
+                          role="group"
+                          aria-label="RAM Target Mode"
+                          className="inline-flex rounded border border-slate-200 bg-white p-0.5 text-[10px] font-medium shrink-0"
+                        >
+                          <button
+                            type="button"
+                            disabled={!canUseAutoRam}
+                            title={
+                              canUseAutoRam
+                                ? 'Automatically size tab RAM from live available system memory'
+                                : 'Auto RAM sizing requires the desktop app'
+                            }
+                            onClick={() => {
+                              onChangeGeneralSettings?.({
+                                ...generalSettings,
+                                ramBudgetMode: 'auto',
+                              });
+                            }}
+                            className={`px-1.5 py-0.5 rounded-xs transition-colors ${
+                              !canUseAutoRam
+                                ? 'text-slate-300 cursor-not-allowed'
+                                : isAutoRam
+                                ? 'bg-blue-600 text-white cursor-pointer'
+                                : 'text-slate-600 hover:text-slate-900 cursor-pointer'
+                            }`}
+                          >
+                            Auto
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onChangeGeneralSettings?.({
+                                ...generalSettings,
+                                ramBudgetMode: 'manual',
+                                pageCacheBudgetMb:
+                                  isAutoRam && computedAutoRamTargetMb !== null
+                                    ? Math.max(
+                                        256,
+                                        Math.min(
+                                          3072,
+                                          Math.round(computedAutoRamTargetMb / 128) * 128
+                                        )
+                                      )
+                                    : manualTargetMb,
+                              });
+                            }}
+                            className={`px-1.5 py-0.5 rounded-xs transition-colors cursor-pointer ${
+                              !isAutoRam
+                                ? 'bg-slate-800 text-white'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Manual
+                          </button>
+                        </div>
+                      </div>
+                      <span className="text-xs font-mono font-semibold tabular-nums text-blue-700 shrink-0">
+                        {formatTargetLabel(targetMb)}
+                        {isAutoRam && (
+                          <span className="ml-1 text-[10px] font-sans font-medium text-slate-500">
+                            (Auto)
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 leading-snug">
+                      {isAutoRam
+                        ? hw
+                          ? `Auto-sized from available RAM (${
+                              hw.isIntegratedGpu ? '25% iGPU' : '35% discrete GPU'
+                            }, clamped 512 MB–3 GB). Overflow spills to disk automatically.`
+                          : 'Auto-sizing from live desktop system RAM. Overflow spills to disk automatically.'
+                        : 'HezPDF automatically budgets caches and spills overflow to disk to stay within your target.'}
+                    </p>
+                    <div className="pt-1 space-y-1">
+                      <input
+                        id="hez-general-ram-target"
+                        type="range"
+                        min={256}
+                        max={3072}
+                        step={128}
+                        disabled={isAutoRam}
+                        value={targetMb}
+                        onChange={(e) => {
+                          const nextMb = Math.max(
+                            256,
+                            Math.min(3072, Number(e.target.value) || 1024)
+                          );
+                          onChangeGeneralSettings?.({
+                            ...generalSettings,
+                            ramBudgetMode: 'manual',
+                            pageCacheBudgetMb: nextMb,
+                          });
+                        }}
+                        className={`w-full h-1.5 bg-slate-200 rounded-lg appearance-none accent-blue-600 ${
+                          isAutoRam ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                        }`}
+                      />
+                      {(() => {
+                        const ramMin = 256;
+                        const ramMax = 3072;
+                        const ramTicks = [
+                          { value: 256, label: '256 MB' },
+                          { value: 1024, label: '1 GB' },
+                          { value: 2048, label: '2 GB' },
+                          { value: 3072, label: '3 GB' },
+                        ];
+                        return (
+                          <div className="relative h-4 text-[10px] font-mono tabular-nums text-slate-500 select-none">
+                            {ramTicks.map((tick) => {
+                              const pct = ((tick.value - ramMin) / (ramMax - ramMin)) * 100;
+                              const isFirst = tick.value === ramMin;
+                              const isLast = tick.value === ramMax;
+                              return (
+                                <span
+                                  key={tick.value}
+                                  className={`absolute top-0 whitespace-nowrap ${
+                                    isFirst ? 'left-0' : isLast ? 'right-0' : '-translate-x-1/2'
+                                  }`}
+                                  style={
+                                    isFirst || isLast
+                                      ? undefined
+                                      : { left: `calc(${pct}% + ${8 - (pct / 100) * 16}px)` }
+                                  }
+                                >
+                                  {tick.label}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  </div>
+
+                  {/* Read-Only Memory & GPU Breakdown */}
+                  {mb && (
                   <div className="p-2.5 rounded-md border border-slate-200 bg-white space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-semibold text-slate-800">
@@ -4392,6 +4634,7 @@ export const SnapSettingsModal: React.FC<{
                     )}
                   </div>
                 )}
+                </div>
               </div>
             );
           })()}
@@ -4431,6 +4674,148 @@ export const SnapSettingsModal: React.FC<{
                 {activityMonitorManualOpen ? 'Hide Activity Monitor' : 'Show Activity Monitor'}
               </span>
             </button>
+          </div>
+
+          {/* Live Import & Zoom/Pan Tile Timing Diagnostics */}
+          <div className="p-3 rounded-md border border-slate-200 bg-white space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Timer className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <span className="text-xs font-semibold text-slate-900">Live Diagnostics</span>
+              </div>
+              {onResetTileDiagnostics && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onResetTileDiagnostics();
+                    if (getPerformanceDiagnostics) {
+                      setPerfDiagnostics(getPerformanceDiagnostics());
+                    }
+                  }}
+                  className="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px] font-medium text-slate-600 hover:text-slate-900 transition-colors cursor-pointer shrink-0"
+                >
+                  Reset Tile Counters
+                </button>
+              )}
+            </div>
+
+            {(() => {
+              const lastOpen = perfDiagnostics?.lastOpenedPdf ?? null;
+              const tiles = perfDiagnostics?.tiles ?? {
+                gpuTileHits: 0,
+                warmTileRecoveries: 0,
+                tileRenders: 0,
+                tileEvictions: 0,
+                avgTileRenderMs: 0,
+              };
+              const fmtMs = (v: number | null | undefined) =>
+                typeof v === 'number' && Number.isFinite(v) ? `${Math.round(v)} ms` : '—';
+              const fmtFileMb = (bytes: number) => {
+                const mbVal = bytes / (1024 * 1024);
+                return mbVal >= 1 ? `${mbVal.toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+              };
+              return (
+                <div className="space-y-2.5">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-700">
+                        Last Opened PDF
+                      </span>
+                      {lastOpen ? (
+                        <span className="text-[10px] font-mono font-semibold tabular-nums text-blue-700 shrink-0">
+                          Total {fmtMs(lastOpen.totalMs)}
+                        </span>
+                      ) : (
+                        <span className="text-[10px] text-slate-400">No PDF opened yet</span>
+                      )}
+                    </div>
+                    {lastOpen ? (
+                      <>
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                          <span className="truncate font-medium text-slate-700" title={lastOpen.fileName}>
+                            {lastOpen.fileName}
+                          </span>
+                          <span className="font-mono tabular-nums shrink-0">
+                            {fmtFileMb(lastOpen.fileSizeBytes)} · {lastOpen.pageCount}{' '}
+                            {lastOpen.pageCount === 1 ? 'pg' : 'pgs'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-1.5 pt-0.5">
+                          <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100">
+                            <div className="text-[9px] text-slate-500 truncate">Disk Read</div>
+                            <div className="text-[11px] font-mono font-semibold tabular-nums text-slate-800">
+                              {fmtMs(lastOpen.diskReadMs)}
+                            </div>
+                          </div>
+                          <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100">
+                            <div className="text-[9px] text-slate-500 truncate">HEZ Inspect</div>
+                            <div className="text-[11px] font-mono font-semibold tabular-nums text-slate-800">
+                              {fmtMs(lastOpen.hezInspectMs)}
+                            </div>
+                          </div>
+                          <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100">
+                            <div className="text-[9px] text-slate-500 truncate">PDF.js Load</div>
+                            <div className="text-[11px] font-mono font-semibold tabular-nums text-slate-800">
+                              {fmtMs(lastOpen.pdfJsLoadMs)}
+                            </div>
+                          </div>
+                          <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100">
+                            <div className="text-[9px] text-slate-500 truncate">1st Paint</div>
+                            <div className="text-[11px] font-mono font-semibold tabular-nums text-slate-800">
+                              {fmtMs(lastOpen.firstPagePaintMs)}
+                            </div>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <p className="text-[10px] text-slate-400">
+                        Open a PDF to measure disk read, HEZ inspect, PDF.js load, and first-page paint.
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-700">
+                        Zoom &amp; Pan Tiles
+                      </span>
+                      <span className="text-[10px] font-mono tabular-nums text-slate-500">
+                        Avg render:{' '}
+                        <span className="font-semibold text-slate-800">
+                          {tiles.tileRenders > 0 ? `${tiles.avgTileRenderMs.toFixed(1)} ms` : '—'}
+                        </span>
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100">
+                        <div className="text-[9px] text-slate-500 truncate">GPU Hits</div>
+                        <div className="text-[11px] font-mono font-semibold tabular-nums text-slate-800">
+                          {tiles.gpuTileHits}
+                        </div>
+                      </div>
+                      <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100">
+                        <div className="text-[9px] text-slate-500 truncate">Warm Recov.</div>
+                        <div className="text-[11px] font-mono font-semibold tabular-nums text-slate-800">
+                          {tiles.warmTileRecoveries}
+                        </div>
+                      </div>
+                      <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100">
+                        <div className="text-[9px] text-slate-500 truncate">Renders</div>
+                        <div className="text-[11px] font-mono font-semibold tabular-nums text-slate-800">
+                          {tiles.tileRenders}
+                        </div>
+                      </div>
+                      <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100">
+                        <div className="text-[9px] text-slate-500 truncate">Evictions</div>
+                        <div className="text-[11px] font-mono font-semibold tabular-nums text-slate-800">
+                          {tiles.tileEvictions}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </div>
       ) : activeTab === 'groups' ? (
@@ -5708,13 +6093,18 @@ export const SnapSettingsModal: React.FC<{
             onClick={() =>
               onChangeGeneralSettings?.({
                 ...generalSettings,
+                ramBudgetMode: hasDesktopHardwareTelemetry || hardwareInfo ? 'auto' : 'manual',
                 pageCacheBudgetMb: 1024,
               })
             }
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            <span>Reset Target (1 GB)</span>
+            <span>
+              {hasDesktopHardwareTelemetry || hardwareInfo
+                ? 'Reset to Auto'
+                : 'Reset Target (1 GB)'}
+            </span>
           </button>
           <button
             type="button"
