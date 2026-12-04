@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom';
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import { degrees, PDFDocument } from 'pdf-lib';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   AlertTriangle,
   ArrowDown,
@@ -225,7 +224,7 @@ import {
   sanitizePrintHistory,
 } from './utils/hezProject';
 import { ingestPdfAnnotations } from './utils/pdfIngestion';
-import { createPdfJsLoadingTask } from './utils/pdfJsConfig';
+import { createPdfJsLoadingTask, ensurePdfJsWorkerConfigured } from './utils/pdfJsConfig';
 import { PdfPasswordCancelledError, sanitizeAndNormalizePdf } from './utils/pdfSanitizer';
 import {
   checkAndStageUpdateSilently,
@@ -408,7 +407,7 @@ import {
   TOOLBAR_TIER_Z,
 } from './utils/uiStacking';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+void ensurePdfJsWorkerConfigured();
 
 // PORTABILITY-AUDIT [Linux, macOS]: File System Access API types for direct Save/Save As in Chromium browsers; unsupported browsers fall back to browser download.
 interface BrowserFileSystemWritable {

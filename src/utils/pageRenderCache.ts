@@ -6,7 +6,7 @@ import type {
   RuntimeMemoryLimitsOverride,
   StructuralCacheOp,
 } from '../types/pdf';
-import { createPdfJsLoadingTask } from './pdfJsConfig';
+import { createPdfJsLoadingTask, ensurePdfJsWorkerConfigured } from './pdfJsConfig';
 
 const DEFAULT_BUDGET_MB = 1024;
 const ALLOWED_BUDGET_MB_MIN = 256;
@@ -318,6 +318,19 @@ class PageRenderCacheManager {
     const inFlight = this.inFlightDocLoads.get(tabId);
     if (inFlight && inFlight.bytes === bytes) {
       return inFlight.promise;
+    }
+
+    await ensurePdfJsWorkerConfigured();
+
+    const existingAfterWorker = this.tabDocs.get(tabId);
+    if (existingAfterWorker && existingAfterWorker.bytes === bytes) {
+      existingAfterWorker.lastUsedAt = Date.now();
+      return existingAfterWorker.doc;
+    }
+
+    const inFlightAfterWorker = this.inFlightDocLoads.get(tabId);
+    if (inFlightAfterWorker && inFlightAfterWorker.bytes === bytes) {
+      return inFlightAfterWorker.promise;
     }
 
     const loadingTask = createPdfJsLoadingTask(bytes);

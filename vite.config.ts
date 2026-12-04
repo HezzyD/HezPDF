@@ -140,6 +140,9 @@ function pdfjsAssetsPlugin(): Plugin {
 export default defineConfig(() => {
   return {
     plugins: [react(), tailwindcss(), pdfjsAssetsPlugin()],
+    build: {
+      chunkSizeWarningLimit: 4000,
+    },
     optimizeDeps: {
       exclude: ['onnxruntime-web', 'onnxruntime-web/wasm'],
     },
