@@ -22340,6 +22340,7 @@ export default function App() {
             onSaveAllPages={handleSaveEmailAllPages}
             onSaveExtractedPages={handleSaveEmailExtractedPages}
             onSaveCompressedCopy={handleSaveCompressedCopy}
+            pageCacheBudgetMb={generalSettings.pageCacheBudgetMb}
             onClose={() => setEmailModalOpenForTab(tab.id, false)}
             onToast={showToast}
           />

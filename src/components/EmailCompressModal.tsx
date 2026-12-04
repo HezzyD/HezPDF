@@ -10,6 +10,7 @@ import {
   ChevronUp,
   Copy,
   Download,
+  Eye,
   FastForward,
   File as FileIcon,
   FileText,
@@ -45,10 +46,19 @@ import {
 import { parsePageRange } from '../utils/pdfOperations';
 import { buildSmartExtractFilename } from '../utils/splitPdfExport';
 import { OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
+import {
+  AttachmentPreviewModal,
+  destroyPreviewPdfDoc,
+  type PreviewAttachmentItem,
+  type PreviewCachedDocSlot,
+  type PreviewCompressionTier,
+  type PreviewSourceContext,
+} from './AttachmentPreviewModal';
 
 const MB = 1024 * 1024;
 const TINY_FILE_THRESHOLD_BYTES = 5 * 1024; // 5 KB
 const OVER_LIMIT_BYTES = 20 * MB;
+const SMART_FIT_LIMIT_BYTES = 24 * MB;
 const PROBABLE_LIMIT_BYTES = 25 * MB;
 const NON_PDF_DOMINANT_PDF_CAP_BYTES = 5 * MB;
 const FAST_LOSSLESS_THRESHOLD_MS = 450;
@@ -148,6 +158,7 @@ export interface EmailCompressModalProps {
     suggestedFileName: string,
     defaultDir?: string
   ) => Promise<boolean>;
+  pageCacheBudgetMb?: number;
   onClose: () => void;
   onToast?: (message: string) => void;
 }
@@ -190,6 +201,8 @@ interface ConfiguredAttachment {
   savedPath: string | null;
   /** Optional saved folder if known */
   savedDir: string | null;
+  /** True only when this attachment actually has a saved file on disk */
+  isSavedToDisk?: boolean;
   scope?: ScopeSelection;
   workingBytes?: Uint8Array | null;
   savedBytes?: Uint8Array | null;
@@ -210,7 +223,9 @@ interface StagedEmailFile {
   id: string;
   name: string;
   displayPath: string;
+  savedPath: string | null;
   savedDir: string | null;
+  isSavedToDisk: boolean;
   sizeBytes: number;
   actualPath: string | null;
   isPdf: boolean;
@@ -288,6 +303,32 @@ function ensurePdfExt(name: string): string {
   const trimmed = name.trim();
   if (!trimmed) return 'Document.pdf';
   return /\.pdf$/i.test(trimmed) ? trimmed : `${trimmed}.pdf`;
+}
+
+function toCompressedImageFileName(fileName: string): string {
+  const trimmed = (fileName || 'image.jpg').trim() || 'image.jpg';
+  if (/\.(png|webp|bmp)$/i.test(trimmed)) {
+    return trimmed.replace(/\.(png|webp|bmp)$/i, '.jpg');
+  }
+  return trimmed;
+}
+
+/**
+ * Rename-safe content signature for an attachment.
+ * Excludes filename, folder, and saved path so renaming or saving in Step 2
+ * never invalidates or restarts background compression.
+ */
+function getAttachmentContentSig(att: ConfiguredAttachment): string {
+  if (att.kind === 'primary-pdf' || att.kind === 'tab-pdf') {
+    const scopePart = att.scope
+      ? att.scope.pages === 'all'
+        ? 'all'
+        : att.scope.pages.join(',')
+      : 'all';
+    const annotCount = att.annotations?.length ?? 0;
+    return `tab::${att.id}::${att.tabId ?? ''}::${scopePart}::${annotCount}`;
+  }
+  return `ext::${att.id}::${att.isPdf ? 'pdf' : 'file'}::${att.originalSizeBytes}`;
 }
 
 function normalizePathForCompare(p?: string | null): string {
@@ -455,18 +496,21 @@ function getEmailFitBadge(totalBytes: number): {
 function aggregateSpecs(
   resultsByAttachmentId: Record<string, PdfCompressionResult>,
   fallbackLevel: 'basic' | 'strong',
-  fallbackGrayscale: boolean
+  fallbackGrayscale: boolean,
+  attachments: ConfiguredAttachment[]
 ): AggregatedSpecs {
   const emptyBreakdown: PdfSizeBreakdown = {
     vectorAndContentBytes: 0,
     imageBytesTotal: 0,
     skippedImageCount: 0,
     skippedImageBytes: 0,
+    skippedImageReasons: {},
     fontBytes: 0,
     otherBytes: 0,
+    otherTopCategories: [],
   };
-  const list = Object.values(resultsByAttachmentId);
-  if (list.length === 0) {
+  const entries = Object.entries(resultsByAttachmentId);
+  if (entries.length === 0) {
     return {
       maxInputPpi: 0,
       targetPpi: fallbackLevel === 'basic' ? 175 : 125,
@@ -485,6 +529,11 @@ function aggregateSpecs(
     };
   }
 
+  const attachmentsById = new Map<string, ConfiguredAttachment>();
+  for (const att of attachments) {
+    attachmentsById.set(att.id, att);
+  }
+
   let maxInputPpi = 0;
   let targetPpi: number | null = fallbackLevel === 'basic' ? 175 : 125;
   let jpegQuality: number | null = fallbackLevel === 'basic' ? 0.82 : 0.7;
@@ -498,16 +547,37 @@ function aggregateSpecs(
   let attachmentsRemovedCount = 0;
   let attachmentsRemovedBytes = 0;
   let compressedPdfBytesTotal = 0;
-  const sizeBreakdown: PdfSizeBreakdown = { ...emptyBreakdown };
+  const skippedImageReasons: Record<string, { count: number; bytes: number }> = {};
+  const otherCategoryTotals = new Map<string, { count: number; bytes: number }>();
+  const sizeBreakdown: PdfSizeBreakdown = {
+    vectorAndContentBytes: 0,
+    imageBytesTotal: 0,
+    skippedImageCount: 0,
+    skippedImageBytes: 0,
+    skippedImageReasons,
+    fontBytes: 0,
+    otherBytes: 0,
+    otherTopCategories: [],
+  };
 
-  for (const r of list) {
+  for (const [attId, r] of entries) {
     if (r.maxInputPpi > maxInputPpi) maxInputPpi = r.maxInputPpi;
     if (r.targetPpi !== null) targetPpi = r.targetPpi;
     if (r.jpegQuality !== null) jpegQuality = r.jpegQuality;
     if (r.grayscaleApplied) grayscaleApplied = true;
     imagesEvaluated += r.imagesEvaluated;
     imagesCompressed += r.imagesCompressed;
-    hezProjectBytesRemoved += r.hezProjectBytesRemoved;
+    let hezRemoved = r.hezProjectBytesRemoved;
+    if (hezRemoved === 0) {
+      const att = attachmentsById.get(attId);
+      if (att && att.isPdf && (att.savedBytes || (att.annotations?.length ?? 0) > 0)) {
+        hezRemoved = Math.max(
+          0,
+          (att.savedBytes?.byteLength ?? 0) - (att.workingBytes?.byteLength ?? 0)
+        );
+      }
+    }
+    hezProjectBytesRemoved += hezRemoved;
     for (const m of r.metadataRemoved) metaSet.add(m);
     attachmentsCountBefore += r.attachmentsCountBefore;
     attachmentsBytesBefore += r.attachmentsBytesBefore;
@@ -521,8 +591,35 @@ function aggregateSpecs(
       sizeBreakdown.skippedImageBytes += r.sizeBreakdown.skippedImageBytes;
       sizeBreakdown.fontBytes += r.sizeBreakdown.fontBytes;
       sizeBreakdown.otherBytes += r.sizeBreakdown.otherBytes;
+      if (r.sizeBreakdown.skippedImageReasons) {
+        for (const [reason, stats] of Object.entries(r.sizeBreakdown.skippedImageReasons)) {
+          const prev = skippedImageReasons[reason];
+          if (prev) {
+            prev.count += stats.count;
+            prev.bytes += stats.bytes;
+          } else {
+            skippedImageReasons[reason] = { count: stats.count, bytes: stats.bytes };
+          }
+        }
+      }
+      if (r.sizeBreakdown.otherTopCategories) {
+        for (const cat of r.sizeBreakdown.otherTopCategories) {
+          const prev = otherCategoryTotals.get(cat.label);
+          if (prev) {
+            prev.count += cat.count;
+            prev.bytes += cat.bytes;
+          } else {
+            otherCategoryTotals.set(cat.label, { count: cat.count, bytes: cat.bytes });
+          }
+        }
+      }
     }
   }
+
+  sizeBreakdown.otherTopCategories = Array.from(otherCategoryTotals.entries())
+    .map(([label, stats]) => ({ label, count: stats.count, bytes: stats.bytes }))
+    .sort((a, b) => b.bytes - a.bytes)
+    .slice(0, 5);
 
   return {
     maxInputPpi,
@@ -664,6 +761,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   onSaveAllPages,
   onSaveExtractedPages,
   onSaveCompressedCopy,
+  pageCacheBudgetMb = 512,
   onClose,
   onToast,
 }) => {
@@ -782,6 +880,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     pages: 'all',
     label: `All pages (${Math.max(1, numPages)})`,
   }));
+  const [step1HasPreselection, setStep1HasPreselection] = useState<boolean>(false);
   const [customRangeInput, setCustomRangeInput] = useState<string>('');
   const [step1Error, setStep1Error] = useState<string | null>(null);
 
@@ -815,7 +914,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       tabId: activeTabId,
       name: fileName || 'Document.pdf',
       savedPath: filePath ?? null,
-      savedDir: dirnameFromPath(filePath) ?? null,
+      savedDir: filePath ? dirnameFromPath(filePath) ?? null : null,
+      isSavedToDisk: Boolean(filePath),
       scope: { kind: 'all', pages: 'all', label: `All pages (${Math.max(1, numPages)})` },
       workingBytes: sourcePdfBytes,
       savedBytes: null,
@@ -873,14 +973,78 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   const [copiedToClipboard, setCopiedToClipboard] = useState<boolean>(false);
   const [isDraggingOut, setIsDraggingOut] = useState<boolean>(false);
   const [isSavingCompressedCopy, setIsSavingCompressedCopy] = useState<boolean>(false);
+  const [isStagingFinalAdditions, setIsStagingFinalAdditions] = useState<boolean>(false);
   const [finalError, setFinalError] = useState<string | null>(null);
+
+  // Attachment Preview modal state + single-slot RAM cache ref
+  const [previewState, setPreviewState] = useState<{
+    source: PreviewSourceContext;
+    initialItemId: string | null;
+    initialTier: PreviewCompressionTier;
+  } | null>(null);
+  const previewDocCacheRef = useRef<PreviewCachedDocSlot | null>(null);
+  const stagedFilesRef = useRef<StagedEmailFile[]>(stagedFiles);
+  stagedFilesRef.current = stagedFiles;
+
+  // Step 1 silent drop queue (files dropped on Step 1 wait silently until Step 3)
+  const [step1QueuedAttachments, setStep1QueuedAttachments] = useState<ConfiguredAttachment[]>([]);
+  const [step1QueuedOpenTabs, setStep1QueuedOpenTabs] = useState<TargetDocDescriptor[]>([]);
+  const step1QueuedAttachmentsRef = useRef<ConfiguredAttachment[]>(step1QueuedAttachments);
+  step1QueuedAttachmentsRef.current = step1QueuedAttachments;
+  const step1QueuedOpenTabsRef = useRef<TargetDocDescriptor[]>(step1QueuedOpenTabs);
+  step1QueuedOpenTabsRef.current = step1QueuedOpenTabs;
+  const totalStep1Queued = step1QueuedAttachments.length + step1QueuedOpenTabs.length;
 
   const losslessAbortRef = useRef<AbortController | null>(null);
   const bgCompressionAbortRef = useRef<AbortController | null>(null);
   const strongGrayAbortRef = useRef<AbortController | null>(null);
+  const scopeBuildAbortRef = useRef<AbortController | null>(null);
   const dragGestureCleanupRef = useRef<(() => void) | null>(null);
   const step3AttachmentsRef = useRef<ConfiguredAttachment[]>(attachments);
   step3AttachmentsRef.current = attachments;
+  const losslessStateRef = useRef<CompressionVariantRecord>(losslessState);
+  losslessStateRef.current = losslessState;
+  const basicStateRef = useRef<CompressionVariantRecord>(basicState);
+  basicStateRef.current = basicState;
+  const strongColorStateRef = useRef<CompressionVariantRecord>(strongColorState);
+  strongColorStateRef.current = strongColorState;
+  const strongGrayStateRef = useRef<CompressionVariantRecord>(strongGrayState);
+  strongGrayStateRef.current = strongGrayState;
+
+  // Rename-safe per-attachment pre-compression cache keyed by content signature
+  const precompCacheRef = useRef<
+    Map<
+      string,
+      {
+        losslessPdf?: PdfCompressionResult;
+        basicPdf?: PdfCompressionResult;
+        strongColorPdf?: PdfCompressionResult;
+        strongGrayPdf?: PdfCompressionResult;
+        basicImg?: CompressStandaloneImageResult;
+        strongColorImg?: CompressStandaloneImageResult;
+        strongGrayImg?: CompressStandaloneImageResult;
+      }
+    >
+  >(new Map());
+  const lastPrecompListSigRef = useRef<string>('');
+  const hasChosenPrimaryScopeRef = useRef<boolean>(numPages <= 1);
+  const builtScopeCacheRef = useRef<{ key: string; built: EmailScopeBytesResult } | null>(null);
+  const inFlightLosslessPromiseRef = useRef<Promise<{
+    listSig: string;
+    pdfResults: Record<string, PdfCompressionResult>;
+    imageResults: Record<string, CompressStandaloneImageResult>;
+    beforeTotal: number;
+    afterTotal: number;
+  } | null> | null>(null);
+  const userPickedCompressionRef = useRef<boolean>(false);
+
+  const destroyPreviewCachedDoc = useCallback(() => {
+    const slot = previewDocCacheRef.current;
+    if (slot) {
+      previewDocCacheRef.current = null;
+      destroyPreviewPdfDoc(slot);
+    }
+  }, []);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -888,19 +1052,35 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       losslessAbortRef.current?.abort();
       bgCompressionAbortRef.current?.abort();
       strongGrayAbortRef.current?.abort();
+      scopeBuildAbortRef.current?.abort();
       dragGestureCleanupRef.current?.();
       dragGestureCleanupRef.current = null;
+      destroyPreviewCachedDoc();
     };
-  }, []);
+  }, [destroyPreviewCachedDoc]);
+
+  // Also release any cached preview document if modal becomes hidden
+  useEffect(() => {
+    if (!isVisible) {
+      setPreviewState(null);
+      destroyPreviewCachedDoc();
+    }
+  }, [isVisible, destroyPreviewCachedDoc]);
 
   const isAnyBlockingWork =
-    step2Busy || step3Busy || step4Busy || isFastTracking || isSavingCompressedCopy;
+    step2Busy ||
+    step3Busy ||
+    step4Busy ||
+    isFastTracking ||
+    isSavingCompressedCopy ||
+    isStagingFinalAdditions;
 
-  // Escape closes when visible & idle
+  // Escape closes when visible & idle (never while Preview modal is open)
   useEffect(() => {
     if (!isVisible) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (previewState) return;
       if (isAnyBlockingWork) return;
       if (showExplorerHelp) {
         setShowExplorerHelp(false);
@@ -912,11 +1092,20 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       }
       e.preventDefault();
       e.stopPropagation();
+      destroyPreviewCachedDoc();
       onClose();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isVisible, isAnyBlockingWork, showExplorerHelp, showAllSettings, onClose]);
+  }, [
+    isVisible,
+    previewState,
+    isAnyBlockingWork,
+    showExplorerHelp,
+    showAllSettings,
+    destroyPreviewCachedDoc,
+    onClose,
+  ]);
 
   // Helper: initialize Step 2 fields for a chosen target & scope
   const prepareStep2ForTarget = useCallback(
@@ -951,6 +1140,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       }
 
       setActiveScope(scope);
+      setStep1HasPreselection(false);
       setStep2FileName(suggested);
       setStep2Folder(folder);
       setStep2EditMode('rename');
@@ -963,8 +1153,89 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       setOverwriteTargetPath(null);
       setShowExplorerHelp(false);
       setStep(2);
+
+      // Early background pre-compression for primary PDF as soon as scope is chosen in Step 1
+      if (target.isPrimary) {
+        hasChosenPrimaryScopeRef.current = true;
+        scopeBuildAbortRef.current?.abort();
+        const scopeBuildCtrl = new AbortController();
+        scopeBuildAbortRef.current = scopeBuildCtrl;
+
+        const outName = ensurePdfExt(suggested);
+        if (scope.kind === 'all') {
+          setAttachments((prev) => {
+            const existingPrimary = prev.find((a) => a.isPrimary);
+            const others = prev.filter((a) => !a.isPrimary);
+            const resolvedSavedPath = existingPrimary?.savedPath ?? target.originalFilePath;
+            const resolvedIsSaved = Boolean(existingPrimary?.isSavedToDisk ?? resolvedSavedPath);
+            const nextPrimary: ConfiguredAttachment = {
+              id: 'primary',
+              isPrimary: true,
+              isPdf: true,
+              kind: 'primary-pdf',
+              tabId: target.tabId,
+              name: existingPrimary?.name || outName,
+              savedPath: resolvedSavedPath,
+              savedDir: resolvedIsSaved
+                ? existingPrimary?.savedDir ?? dirnameFromPath(resolvedSavedPath) ?? folder
+                : null,
+              isSavedToDisk: resolvedIsSaved,
+              scope,
+              workingBytes: target.pdfBytes,
+              savedBytes: existingPrimary?.savedBytes ?? null,
+              annotations: target.annotations,
+              defaultMeasureSettings: target.defaultMeasureSettings,
+              originalSizeBytes: target.pdfBytes.byteLength,
+            };
+            return [nextPrimary, ...others];
+          });
+        } else if (Array.isArray(scope.pages) && scope.pages.length > 0) {
+          const scopeKey = `${target.tabId}::${scope.pages.join(',')}::${target.annotations.length}`;
+          void (async () => {
+            try {
+              const cached =
+                builtScopeCacheRef.current?.key === scopeKey
+                  ? builtScopeCacheRef.current.built
+                  : null;
+              const built =
+                cached ??
+                (await onBuildScopeBytes({
+                  tabId: target.tabId,
+                  pages: scope.pages as number[],
+                  outFileName: outName,
+                }));
+              if (scopeBuildCtrl.signal.aborted || !built) return;
+              builtScopeCacheRef.current = { key: scopeKey, built };
+              setAttachments((prev) => {
+                const others = prev.filter((a) => !a.isPrimary);
+                const nextPrimary: ConfiguredAttachment = {
+                  id: 'primary',
+                  isPrimary: true,
+                  isPdf: true,
+                  kind: 'primary-pdf',
+                  tabId: target.tabId,
+                  name: outName,
+                  savedPath: null,
+                  savedDir: null,
+                  isSavedToDisk: false,
+                  scope,
+                  workingBytes: built.workingBytes,
+                  savedBytes: built.exportBytes,
+                  annotations: built.remappedAnnotations,
+                  defaultMeasureSettings:
+                    built.defaultMeasureSettings ?? target.defaultMeasureSettings,
+                  originalSizeBytes: built.exportBytes.byteLength,
+                };
+                return [nextPrimary, ...others];
+              });
+            } catch {
+              // Step 2 save/continue will build scope bytes on demand if background build failed
+            }
+          })();
+        }
+      }
     },
-    [editingAttachmentId]
+    [editingAttachmentId, onBuildScopeBytes]
   );
 
   // Start configuring an extra open tab (Step 1 -> Step 2 mini-pipeline; auto-skip Step 1 if 1 page)
@@ -975,6 +1246,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       editInitialRef.current = null;
       setConfiguringExtraTab(target);
       setRoutedOpenTabNotice(notice ?? null);
+      setStep1HasPreselection(false);
       setCustomRangeInput('');
       setStep1Error(null);
       setStep3Notice(null);
@@ -992,20 +1264,6 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     },
     [prepareStep2ForTarget]
   );
-
-  // Reset compression cache whenever attachments list changes
-  const invalidateCompressionRuns = useCallback(() => {
-    losslessAbortRef.current?.abort();
-    bgCompressionAbortRef.current?.abort();
-    strongGrayAbortRef.current?.abort();
-    setLosslessState({ status: 'idle', resultsByAttachmentId: {}, imageResultsByAttachmentId: {} });
-    setBasicState({ status: 'idle', resultsByAttachmentId: {}, imageResultsByAttachmentId: {} });
-    setStrongColorState({ status: 'idle', resultsByAttachmentId: {}, imageResultsByAttachmentId: {} });
-    setStrongGrayState({ status: 'idle', resultsByAttachmentId: {}, imageResultsByAttachmentId: {} });
-    setStrongKeepColor(null);
-    setOpenSpecsFor(null);
-    setStep4Error(null);
-  }, []);
 
   // =========================================================================
   // STEP 1: WHAT ARE YOU SENDING?
@@ -1078,6 +1336,17 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     });
   };
 
+  const handleStep1ContinuePreselected = () => {
+    if (activeScope.kind === 'custom') {
+      if (customRangeInput.trim()) {
+        handleSelectScopeCustom();
+        return;
+      }
+    }
+    setStep1Error(null);
+    prepareStep2ForTarget(activeTarget, activeScope);
+  };
+
   // =========================================================================
   // STEP 2: NAME, LOCATION & SAVE (WITH CRUMBS, DROP ZONE, RENAME VS COPY)
   // =========================================================================
@@ -1105,16 +1374,81 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     !isFolderChanged &&
     !overwriteTargetPath;
 
+  const isExtractedOrUntitled =
+    !isAllPagesScope ||
+    !hasExistingFileOnDisk ||
+    (activeTarget.isPrimary && primaryDocUntitled);
+
   // (Raw drop and native drag listeners are registered below so they have access to all steps & open-tab routing.)
 
   // Finalize Step 2 attachment and move to Step 3 (or next queued open tab)
+  // Note: Rename-safe — does NOT invalidate cached compression when only name/folder/save-path changed.
   const commitConfiguredAttachmentAndAdvance = useCallback(
     (configured: ConfiguredAttachment) => {
-      invalidateCompressionRuns();
+      // Flush any files/open tabs silently queued on Step 1 across ALL Step 2 completion paths
+      const queuedFiles = step1QueuedAttachmentsRef.current;
+      const queuedTabs = step1QueuedOpenTabsRef.current;
+      if (queuedFiles.length > 0) {
+        step1QueuedAttachmentsRef.current = [];
+        setStep1QueuedAttachments([]);
+      }
+      if (queuedTabs.length > 0) {
+        step1QueuedOpenTabsRef.current = [];
+        setStep1QueuedOpenTabs([]);
+      }
+
+      const mergeQueuedFiles = (baseList: ConfiguredAttachment[]): ConfiguredAttachment[] => {
+        if (queuedFiles.length === 0) return baseList;
+        const existingPaths = new Set(
+          baseList.map((a) => normalizePathForCompare(a.savedPath)).filter(Boolean)
+        );
+        const existingNameSizes = new Set(
+          baseList.map((a) => `${a.name.trim().toLowerCase()}::${a.originalSizeBytes}`)
+        );
+        const dedupedQueued = queuedFiles.filter((q) => {
+          const norm = normalizePathForCompare(q.savedPath);
+          const nameKey = `${q.name.trim().toLowerCase()}::${q.originalSizeBytes}`;
+          if ((norm && existingPaths.has(norm)) || (!norm && existingNameSizes.has(nameKey))) {
+            return false;
+          }
+          if (norm) existingPaths.add(norm);
+          existingNameSizes.add(nameKey);
+          return true;
+        });
+        return [...baseList, ...dedupedQueued];
+      };
+
+      const startNextQueuedTabOrStep3 = (existingTabIds: Set<string>) => {
+        const combinedQueue: TargetDocDescriptor[] = [];
+        const seenTabs = new Set<string>(existingTabIds);
+        for (const t of [...pendingTabQueue, ...queuedTabs]) {
+          if (seenTabs.has(t.tabId)) continue;
+          seenTabs.add(t.tabId);
+          combinedQueue.push(t);
+        }
+        if (combinedQueue.length > 0) {
+          const [nextTab, ...restTabs] = combinedQueue;
+          setPendingTabQueue(restTabs);
+          beginExtraTabPipeline(
+            nextTab,
+            `"${nextTab.originalFileName}" is already open in HezPDF — choose pages, name & folder below.`
+          );
+          return;
+        }
+        setPendingTabQueue([]);
+        setStep(3);
+      };
+
+      const currentAttachedTabIds = new Set<string>(
+        step3AttachmentsRef.current
+          .map((a) => a.tabId)
+          .filter((id): id is string => Boolean(id))
+      );
+      if (configured.tabId) currentAttachedTabIds.add(configured.tabId);
 
       if (editingAttachmentId) {
-        setAttachments((prev) =>
-          prev.map((a) =>
+        setAttachments((prev) => {
+          const updated = prev.map((a) =>
             a.id === editingAttachmentId
               ? {
                   ...configured,
@@ -1122,41 +1456,34 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                   isPrimary: a.isPrimary,
                 }
               : a
-          )
-        );
+          );
+          return mergeQueuedFiles(updated);
+        });
         setEditingAttachmentId(null);
         setEditingExternalAttachment(null);
         setConfiguringExtraTab(null);
         setRoutedOpenTabNotice(null);
         editInitialRef.current = null;
-        setStep(3);
+        startNextQueuedTabOrStep3(currentAttachedTabIds);
         return;
       }
 
       if (configuringExtraTab) {
-        setAttachments((prev) => [...prev, configured]);
+        setAttachments((prev) => mergeQueuedFiles([...prev, configured]));
         setConfiguringExtraTab(null);
         setRoutedOpenTabNotice(null);
-
-        if (pendingTabQueue.length > 0) {
-          const [nextTab, ...rest] = pendingTabQueue;
-          setPendingTabQueue(rest);
-          beginExtraTabPipeline(
-            nextTab,
-            `"${nextTab.originalFileName}" is already open in HezPDF — choose pages & save options below.`
-          );
-          return;
-        }
-        setStep(3);
-      } else {
-        setAttachments((prev) => {
-          const others = prev.filter((a) => !a.isPrimary);
-          return [{ ...configured, id: 'primary', isPrimary: true }, ...others];
-        });
-        setStep(3);
+        startNextQueuedTabOrStep3(currentAttachedTabIds);
+        return;
       }
+
+      // Primary PDF completed Step 2
+      setAttachments((prev) => {
+        const others = prev.filter((a) => !a.isPrimary);
+        return mergeQueuedFiles([{ ...configured, id: 'primary', isPrimary: true }, ...others]);
+      });
+      startNextQueuedTabOrStep3(currentAttachedTabIds);
     },
-    [editingAttachmentId, configuringExtraTab, pendingTabQueue, beginExtraTabPipeline, invalidateCompressionRuns]
+    [editingAttachmentId, configuringExtraTab, pendingTabQueue, beginExtraTabPipeline]
   );
 
   // Save edited attachment filename for an external PC file in Step 2 (updates row in place)
@@ -1217,6 +1544,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           name: savedName,
           savedPath,
           savedDir,
+          isSavedToDisk: Boolean(savedPath || savedDir),
           scope: activeScope,
           workingBytes: activeTarget.pdfBytes,
           savedBytes: res.savedBytes ?? null,
@@ -1267,6 +1595,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           name: savedName,
           savedPath,
           savedDir,
+          isSavedToDisk: Boolean(savedPath || savedDir),
           scope: activeScope,
           workingBytes: res.extractedWorkingBytes,
           savedBytes: res.savedPdfBytes,
@@ -1377,6 +1706,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           name: savedName,
           savedPath,
           savedDir,
+          isSavedToDisk: Boolean(savedPath || savedDir),
           scope: activeScope,
           workingBytes: activeTarget.pdfBytes,
           savedBytes: res.savedBytes ?? null,
@@ -1436,6 +1766,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           name: savedName,
           savedPath,
           savedDir,
+          isSavedToDisk: Boolean(savedPath || savedDir),
           scope: activeScope,
           workingBytes: res.extractedWorkingBytes,
           savedBytes: res.savedPdfBytes,
@@ -1483,6 +1814,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     const outName = ensurePdfExt(step2FileName);
     try {
       if (isAllPagesScope) {
+        const hasDiskOriginal = Boolean(activeTarget.originalFilePath);
         commitConfiguredAttachmentAndAdvance({
           id: activeTarget.isPrimary ? 'primary' : `tab-${activeTarget.tabId}-${Date.now()}`,
           isPrimary: activeTarget.isPrimary,
@@ -1490,8 +1822,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           kind: activeTarget.isPrimary ? 'primary-pdf' : 'tab-pdf',
           tabId: activeTarget.tabId,
           name: outName,
-          savedPath: activeTarget.originalFilePath,
-          savedDir: step2Folder ?? dirnameFromPath(activeTarget.originalFilePath) ?? null,
+          savedPath: hasDiskOriginal ? activeTarget.originalFilePath : null,
+          savedDir: hasDiskOriginal ? dirnameFromPath(activeTarget.originalFilePath) ?? null : null,
+          isSavedToDisk: hasDiskOriginal,
           scope: activeScope,
           workingBytes: activeTarget.pdfBytes,
           savedBytes: null,
@@ -1501,15 +1834,20 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
         });
       } else {
         const pages = Array.isArray(activeScope.pages) ? activeScope.pages : [activeTarget.currentPage];
-        const built = await onBuildScopeBytes({
-          tabId: activeTarget.tabId,
-          pages,
-          outFileName: outName,
-        });
+        const scopeKey = `${activeTarget.tabId}::${pages.join(',')}::${activeTarget.annotations.length}`;
+        const built =
+          builtScopeCacheRef.current?.key === scopeKey
+            ? builtScopeCacheRef.current.built
+            : await onBuildScopeBytes({
+                tabId: activeTarget.tabId,
+                pages,
+                outFileName: outName,
+              });
         if (!built) {
           setStep2Error('Could not prepare extracted pages.');
           return;
         }
+        builtScopeCacheRef.current = { key: scopeKey, built };
         commitConfiguredAttachmentAndAdvance({
           id: activeTarget.isPrimary ? 'primary' : `tab-${activeTarget.tabId}-${Date.now()}`,
           isPrimary: activeTarget.isPrimary,
@@ -1518,7 +1856,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           tabId: activeTarget.tabId,
           name: outName,
           savedPath: null,
-          savedDir: step2Folder ?? null,
+          savedDir: null,
+          isSavedToDisk: false,
           scope: activeScope,
           workingBytes: built.workingBytes,
           savedBytes: built.exportBytes,
@@ -1572,7 +1911,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   const handleRemoveAttachment = (id: string) => {
     if (isAnyBlockingWork) return;
     setStep3Notice(null);
-    invalidateCompressionRuns();
+    userPickedCompressionRef.current = false;
     setAttachments((prev) => prev.filter((a) => a.isPrimary || a.id !== id));
   };
 
@@ -1639,8 +1978,10 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       };
 
       if (options?.startAtStep2 || targetDesc.numPages <= 1) {
+        setStep1HasPreselection(false);
         setStep(2);
       } else {
+        setStep1HasPreselection(true);
         setStep(1);
       }
       return;
@@ -1717,6 +2058,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             name: file.name,
             savedPath: file.path,
             savedDir: dirnameFromPath(file.path) ?? null,
+            isSavedToDisk: Boolean(file.path),
             originalSizeBytes: Math.max(0, file.sizeBytes || 0),
           });
         }
@@ -1730,7 +2072,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
         }
 
         if (directAdditions.length > 0) {
-          invalidateCompressionRuns();
+          userPickedCompressionRef.current = false;
           setAttachments((prev) => [...prev, ...directAdditions]);
         }
 
@@ -1777,8 +2119,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       existingKeys.add(key);
 
       const isPdf = f.name.toLowerCase().endsWith('.pdf') || f.type === 'application/pdf';
+      const isImg = !isPdf && isCompressibleImageFileName(f.name);
       let bytes: Uint8Array | null = null;
-      if (isPdf) {
+      if (isPdf || isImg) {
         try {
           bytes = new Uint8Array(await f.arrayBuffer());
         } catch {
@@ -1793,6 +2136,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
         name: f.name,
         savedPath: null,
         savedDir: null,
+        isSavedToDisk: false,
         workingBytes: bytes,
         originalSizeBytes: f.size,
         browserFile: f,
@@ -1808,7 +2152,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     }
 
     if (additions.length > 0) {
-      invalidateCompressionRuns();
+      userPickedCompressionRef.current = false;
       setAttachments((prev) => [...prev, ...additions]);
       setShowAddSourceChoices(false);
     }
@@ -1833,12 +2177,18 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       }
 
       const currentList = step3AttachmentsRef.current;
-      const existingPaths = new Set(
-        currentList.map((a) => normalizePathForCompare(a.savedPath)).filter(Boolean)
-      );
-      const existingTabIds = new Set(
-        currentList.map((a) => a.tabId).filter((id): id is string => Boolean(id))
-      );
+      const queuedFiles = step1QueuedAttachmentsRef.current;
+      const queuedTabs = step1QueuedOpenTabsRef.current;
+
+      const existingPaths = new Set([
+        ...currentList.map((a) => normalizePathForCompare(a.savedPath)).filter(Boolean),
+        ...queuedFiles.map((a) => normalizePathForCompare(a.savedPath)).filter(Boolean),
+        ...queuedTabs.map((t) => normalizePathForCompare(t.originalFilePath)).filter(Boolean),
+      ]);
+      const existingTabIds = new Set([
+        ...currentList.map((a) => a.tabId).filter((id): id is string => Boolean(id)),
+        ...queuedTabs.map((t) => t.tabId),
+      ]);
 
       const matchedOpenTabs: TargetDocDescriptor[] = [];
       const directAdditions: ConfiguredAttachment[] = [];
@@ -1889,6 +2239,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           name: file.name,
           savedPath: file.path,
           savedDir: dirnameFromPath(file.path) ?? null,
+          isSavedToDisk: Boolean(file.path),
           workingBytes: cachedBytes,
           originalSizeBytes: sizeBytes,
         });
@@ -1904,14 +2255,26 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
       const combinedNotice = notices.length > 0 ? notices.join(' ') : null;
 
-      if (directAdditions.length > 0 || matchedOpenTabs.length > 0) {
-        invalidateCompressionRuns();
-
+      // Step 1 Silent Queue: stay on Step 1 and queue dropped files
+      if (step === 1 && !showAllSettings) {
         if (directAdditions.length > 0) {
-          setAttachments((prev) => [...prev, ...directAdditions]);
+          setStep1QueuedAttachments((prev) => [...prev, ...directAdditions]);
         }
-
         if (matchedOpenTabs.length > 0) {
+          setStep1QueuedOpenTabs((prev) => [...prev, ...matchedOpenTabs]);
+        }
+        if (combinedNotice) {
+          setModalDropNotice(combinedNotice);
+        }
+        return;
+      }
+
+      if (directAdditions.length > 0 || matchedOpenTabs.length > 0) {
+        if (matchedOpenTabs.length > 0) {
+          userPickedCompressionRef.current = false;
+          if (directAdditions.length > 0) {
+            setAttachments((prev) => [...prev, ...directAdditions]);
+          }
           const [firstTab, ...restTabs] = matchedOpenTabs;
           setPendingTabQueue(restTabs);
           setShowAllSettings(false);
@@ -1924,6 +2287,24 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           return;
         }
 
+        // Step 4 incremental drag-and-drop: stay on Step 4 & incrementally compress only newly added file(s)
+        if (step === 4 && !showAllSettings) {
+          const nextItems = [...step3AttachmentsRef.current, ...directAdditions];
+          step3AttachmentsRef.current = nextItems;
+          setAttachments(nextItems);
+          setModalDropNotice(combinedNotice);
+          void ensurePrecompressionRunningRef.current?.(nextItems, { forceLossyTiers: true });
+          return;
+        }
+
+        // Final Step incremental drag-and-drop: stay on Final Step, run Lossless only & append to stagedFiles
+        if (step === 'final' && !showAllSettings) {
+          await appendNewAttachmentsOnFinalStepRef.current?.(directAdditions, combinedNotice);
+          return;
+        }
+
+        userPickedCompressionRef.current = false;
+        setAttachments((prev) => [...prev, ...directAdditions]);
         setEditingAttachmentId(null);
         setEditingExternalAttachment(null);
         setConfiguringExtraTab(null);
@@ -1953,7 +2334,6 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       isAnyBlockingWork,
       allOpenTabDescriptorsByPath,
       desktop,
-      invalidateCompressionRuns,
       beginExtraTabPipeline,
       step,
       showAllSettings,
@@ -2005,9 +2385,11 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       }
 
       const currentList = step3AttachmentsRef.current;
-      const existingKeys = new Set(
-        currentList.map((a) => `${a.name.trim().toLowerCase()}::${a.originalSizeBytes}`)
-      );
+      const queuedFiles = step1QueuedAttachmentsRef.current;
+      const existingKeys = new Set([
+        ...currentList.map((a) => `${a.name.trim().toLowerCase()}::${a.originalSizeBytes}`),
+        ...queuedFiles.map((a) => `${a.name.trim().toLowerCase()}::${a.originalSizeBytes}`),
+      ]);
       const additions: ConfiguredAttachment[] = [];
       const duplicateNames: string[] = [];
 
@@ -2037,6 +2419,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           name: f.name,
           savedPath: null,
           savedDir: null,
+          isSavedToDisk: false,
           workingBytes: bytes,
           originalSizeBytes: f.size,
           browserFile: f,
@@ -2053,8 +2436,35 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
       const combinedNotice = notices.length > 0 ? notices.join(' ') : null;
 
+      // Step 1 Silent Queue: stay on Step 1 and queue dropped files
+      if (step === 1 && !showAllSettings) {
+        if (additions.length > 0) {
+          setStep1QueuedAttachments((prev) => [...prev, ...additions]);
+        }
+        if (combinedNotice) {
+          setModalDropNotice(combinedNotice);
+        }
+        return;
+      }
+
       if (additions.length > 0) {
-        invalidateCompressionRuns();
+        // Step 4 incremental drag-and-drop: stay on Step 4 & incrementally compress only newly added file(s)
+        if (step === 4 && !showAllSettings) {
+          const nextItems = [...step3AttachmentsRef.current, ...additions];
+          step3AttachmentsRef.current = nextItems;
+          setAttachments(nextItems);
+          setModalDropNotice(combinedNotice);
+          void ensurePrecompressionRunningRef.current?.(nextItems, { forceLossyTiers: true });
+          return;
+        }
+
+        // Final Step incremental drag-and-drop: stay on Final Step, run Lossless only & append to stagedFiles
+        if (step === 'final' && !showAllSettings) {
+          await appendNewAttachmentsOnFinalStepRef.current?.(additions, combinedNotice);
+          return;
+        }
+
+        userPickedCompressionRef.current = false;
         setAttachments((prev) => [...prev, ...additions]);
         setEditingAttachmentId(null);
         setEditingExternalAttachment(null);
@@ -2080,7 +2490,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
         }
       }
     },
-    [isAnyBlockingWork, desktop, step, showAllSettings, invalidateCompressionRuns]
+    [isAnyBlockingWork, desktop, step, showAllSettings]
   );
 
   // Subscribe to desktop.onNativeFileDrag while modal is visible for step-aware highlight banner
@@ -2183,11 +2593,27 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       const pdfResults: Record<string, PdfCompressionResult> = {};
       const imageResults: Record<string, CompressStandaloneImageResult> = {};
       const pdfItems = items.filter((a) => a.isPdf);
+      const cache = precompCacheRef.current;
 
       for (const item of pdfItems) {
         if (signal.aborted) {
           throw new DOMException('Aborted', 'AbortError');
         }
+        const sig = getAttachmentContentSig(item);
+        const cached = cache.get(sig);
+        const hit =
+          level === 'lossless'
+            ? cached?.losslessPdf
+            : level === 'basic'
+            ? cached?.basicPdf
+            : grayscale
+            ? cached?.strongGrayPdf
+            : cached?.strongColorPdf;
+        if (hit) {
+          pdfResults[item.id] = hit;
+          continue;
+        }
+
         let srcBytes = item.workingBytes ?? item.savedBytes ?? null;
         if (!srcBytes && item.savedPath && desktop?.readFileFromPath) {
           const loaded = await desktop.readFileFromPath(item.savedPath);
@@ -2210,6 +2636,13 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           signal,
         });
         pdfResults[item.id] = res;
+
+        const entry = cache.get(sig) ?? {};
+        if (level === 'lossless') entry.losslessPdf = res;
+        else if (level === 'basic') entry.basicPdf = res;
+        else if (grayscale) entry.strongGrayPdf = res;
+        else entry.strongColorPdf = res;
+        cache.set(sig, entry);
       }
 
       // Standalone compressible pictures (JPG, PNG, WebP, BMP) during Basic / Strong runs
@@ -2219,6 +2652,21 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           if (signal.aborted) {
             throw new DOMException('Aborted', 'AbortError');
           }
+          const sig = getAttachmentContentSig(item);
+          const cached = cache.get(sig);
+          const hit =
+            level === 'basic'
+              ? cached?.basicImg
+              : grayscale
+              ? cached?.strongGrayImg
+              : cached?.strongColorImg;
+          if (hit) {
+            imageResults[item.id] = hit.wasCompressed
+              ? { ...hit, outputFileName: toCompressedImageFileName(item.name) }
+              : { ...hit, outputFileName: item.name };
+            continue;
+          }
+
           let srcBytes = item.workingBytes ?? item.savedBytes ?? null;
           if (!srcBytes && item.savedPath && desktop?.readFileFromPath) {
             const loaded = await desktop.readFileFromPath(item.savedPath);
@@ -2239,6 +2687,12 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             signal,
           });
           imageResults[item.id] = imgRes;
+
+          const entry = cache.get(sig) ?? {};
+          if (level === 'basic') entry.basicImg = imgRes;
+          else if (grayscale) entry.strongGrayImg = imgRes;
+          else entry.strongColorImg = imgRes;
+          cache.set(sig, entry);
         }
       }
 
@@ -2285,6 +2739,18 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     []
   );
 
+  const isAttachmentDirty = useCallback(
+    (item: ConfiguredAttachment): boolean => {
+      if (item.isPrimary) return primaryDocDirty || primaryDocUntitled;
+      if (item.tabId) {
+        const matched = openTabs.find((t) => t.id === item.tabId);
+        if (matched) return matched.isDirty;
+      }
+      return false;
+    },
+    [primaryDocDirty, primaryDocUntitled, openTabs]
+  );
+
   // Stage files into temp (never exposing temp path in UI) & navigate to Final Step
   const stageAndEnterFinalStep = useCallback(
     async (params: {
@@ -2314,8 +2780,23 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
         return Boolean(base && item.name.trim().toLowerCase() !== base.trim().toLowerCase());
       };
 
+      const canUseDirectCloudPath = (
+        item: ConfiguredAttachment,
+        compRes?: PdfCompressionResult
+      ): boolean => {
+        if (choice !== 'cloud') return false;
+        if (!item.savedPath) return false;
+        if (isRenamedFromDiskPath(item)) return false;
+        if (isAttachmentDirty(item)) return false;
+        if ((item.annotations?.length ?? 0) > 0) return false;
+        if (item.isPdf && compRes && compRes.hezProjectBytesRemoved !== 0) return false;
+        return true;
+      };
+
       const needsTemp = items.some((item) => {
-        if (item.isPdf && resultsById?.[item.id]) return true;
+        const compRes = item.isPdf ? resultsById?.[item.id] : undefined;
+        if (canUseDirectCloudPath(item, compRes)) return false;
+        if (item.isPdf && compRes) return true;
         if (!item.isPdf && imageResultsById?.[item.id]?.wasCompressed) return true;
         if (!item.savedPath) return true;
         if (isRenamedFromDiskPath(item)) return true;
@@ -2354,10 +2835,40 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       for (const item of items) {
         const compRes = item.isPdf ? resultsById?.[item.id] : undefined;
         const imgCompRes = !item.isPdf ? imageResultsById?.[item.id] : undefined;
+        const hasDiskSave = Boolean(item.isSavedToDisk ?? item.savedPath);
+        const effectiveSavedPath = hasDiskSave ? item.savedPath : null;
+        const effectiveSavedDir = hasDiskSave
+          ? item.savedDir || dirnameFromPath(item.savedPath) || null
+          : null;
+
+        // Instant Cloud Upload bypass: reuse existing clean disk file directly without copying 100+ MB to %TEMP%
+        if (canUseDirectCloudPath(item, compRes) && item.savedPath) {
+          makeUniqueName(item.name);
+          const displayPath = hasDiskSave
+            ? formatTrimmedDisplayFilePath(effectiveSavedPath, effectiveSavedDir, item.name)
+            : item.name;
+          staged.push({
+            id: item.id,
+            name: item.name,
+            displayPath,
+            savedPath: effectiveSavedPath,
+            savedDir: effectiveSavedDir,
+            isSavedToDisk: hasDiskSave,
+            sizeBytes: item.originalSizeBytes || compRes?.originalSize || 0,
+            actualPath: item.savedPath,
+            isPdf: item.isPdf,
+            isLossyCompressed: false,
+            bytes: item.savedBytes ?? item.workingBytes ?? null,
+            browserFile: item.browserFile,
+          });
+          continue;
+        }
 
         if (compRes) {
           const outName = makeUniqueName(item.name);
-          const displayPath = formatTrimmedDisplayFilePath(item.savedPath, item.savedDir, item.name);
+          const displayPath = hasDiskSave
+            ? formatTrimmedDisplayFilePath(effectiveSavedPath, effectiveSavedDir, item.name)
+            : item.name;
           let tempPath: string | null = null;
           if (desktop?.writeTempEmailFile) {
             tempPath = await desktop.writeTempEmailFile(outName, compRes.compressedBytes);
@@ -2366,7 +2877,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             id: item.id,
             name: item.name,
             displayPath,
-            savedDir: item.savedDir || dirnameFromPath(item.savedPath) || null,
+            savedPath: effectiveSavedPath,
+            savedDir: effectiveSavedDir,
+            isSavedToDisk: hasDiskSave,
             sizeBytes: compRes.compressedSize,
             actualPath: tempPath || item.savedPath,
             isPdf: true,
@@ -2375,21 +2888,26 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           });
         } else if (imgCompRes && imgCompRes.wasCompressed) {
           // Stage compressed standalone pictures ONLY in %TEMP%\HezPDF-Email\ (never touch original on disk)
-          const outImgName = makeUniqueName(imgCompRes.outputFileName);
-          const displayPath = formatTrimmedDisplayFilePath(
-            item.savedPath,
-            item.savedDir,
-            imgCompRes.outputFileName
-          );
+          const effectiveOutputName = toCompressedImageFileName(item.name);
+          const outImgName = makeUniqueName(effectiveOutputName);
+          const displayPath = hasDiskSave
+            ? formatTrimmedDisplayFilePath(
+                effectiveSavedPath,
+                effectiveSavedDir,
+                effectiveOutputName
+              )
+            : effectiveOutputName;
           let tempPath: string | null = null;
           if (desktop?.writeTempEmailFile) {
             tempPath = await desktop.writeTempEmailFile(outImgName, imgCompRes.compressedBytes);
           }
           staged.push({
             id: item.id,
-            name: imgCompRes.outputFileName,
+            name: effectiveOutputName,
             displayPath,
-            savedDir: item.savedDir || dirnameFromPath(item.savedPath) || null,
+            savedPath: effectiveSavedPath,
+            savedDir: effectiveSavedDir,
+            isSavedToDisk: hasDiskSave,
             sizeBytes: imgCompRes.compressedSize,
             actualPath: tempPath || item.savedPath,
             isPdf: false,
@@ -2398,7 +2916,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           });
         } else if (item.savedPath) {
           const outName = makeUniqueName(item.name);
-          const displayPath = formatTrimmedDisplayFilePath(item.savedPath, item.savedDir, item.name);
+          const displayPath = hasDiskSave
+            ? formatTrimmedDisplayFilePath(effectiveSavedPath, effectiveSavedDir, item.name)
+            : item.name;
           let actualPath = item.savedPath;
           let stagedBytes = item.savedBytes ?? item.workingBytes ?? null;
           if (isRenamedFromDiskPath(item) && desktop?.writeTempEmailFile) {
@@ -2418,7 +2938,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             id: item.id,
             name: item.name,
             displayPath,
-            savedDir: item.savedDir || dirnameFromPath(item.savedPath) || null,
+            savedPath: effectiveSavedPath,
+            savedDir: effectiveSavedDir,
+            isSavedToDisk: hasDiskSave,
             sizeBytes: stagedBytes ? stagedBytes.byteLength : item.originalSizeBytes,
             actualPath,
             isPdf: item.isPdf,
@@ -2428,7 +2950,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           });
         } else {
           const outName = makeUniqueName(item.name);
-          const displayPath = formatTrimmedDisplayFilePath(item.savedPath, item.savedDir, item.name);
+          const displayPath = hasDiskSave
+            ? formatTrimmedDisplayFilePath(effectiveSavedPath, effectiveSavedDir, item.name)
+            : item.name;
           let rawBytes = item.savedBytes ?? item.workingBytes ?? null;
           if (!rawBytes && item.browserFile) {
             rawBytes = new Uint8Array(await item.browserFile.arrayBuffer());
@@ -2441,7 +2965,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             id: item.id,
             name: item.name,
             displayPath,
-            savedDir: item.savedDir,
+            savedPath: effectiveSavedPath,
+            savedDir: effectiveSavedDir,
+            isSavedToDisk: hasDiskSave,
             sizeBytes: rawBytes ? rawBytes.byteLength : item.originalSizeBytes,
             actualPath: tempPath,
             isPdf: item.isPdf,
@@ -2471,103 +2997,205 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
         }
       }
     },
-    [desktop]
+    [desktop, isAttachmentDirty]
   );
 
-  // Background runner for Basic -> Strong (color) -> Strong (grayscale) when Step 4 is over 20 MB
+  // Hydrate any already-completed per-attachment compression results from precompCacheRef
+  const hydrateVariantFromCache = useCallback(
+    (
+      items: ConfiguredAttachment[],
+      level: PdfCompressionLevel,
+      grayscale: boolean
+    ): {
+      pdfResults: Record<string, PdfCompressionResult>;
+      imageResults: Record<string, CompressStandaloneImageResult>;
+      missingCount: number;
+    } => {
+      const cache = precompCacheRef.current;
+      const pdfResults: Record<string, PdfCompressionResult> = {};
+      const imageResults: Record<string, CompressStandaloneImageResult> = {};
+      let missingCount = 0;
+
+      for (const item of items) {
+        const sig = getAttachmentContentSig(item);
+        const cached = cache.get(sig);
+        if (item.isPdf) {
+          const hit =
+            level === 'lossless'
+              ? cached?.losslessPdf
+              : level === 'basic'
+              ? cached?.basicPdf
+              : grayscale
+              ? cached?.strongGrayPdf
+              : cached?.strongColorPdf;
+          if (hit) {
+            pdfResults[item.id] = hit;
+          } else {
+            missingCount++;
+          }
+        } else if (
+          (level === 'basic' || level === 'strong') &&
+          isCompressibleImageFileName(item.name)
+        ) {
+          const hit =
+            level === 'basic'
+              ? cached?.basicImg
+              : grayscale
+              ? cached?.strongGrayImg
+              : cached?.strongColorImg;
+          if (hit) {
+            imageResults[item.id] = hit.wasCompressed
+              ? { ...hit, outputFileName: toCompressedImageFileName(item.name) }
+              : { ...hit, outputFileName: item.name };
+          } else {
+            missingCount++;
+          }
+        }
+      }
+
+      return { pdfResults, imageResults, missingCount };
+    },
+    []
+  );
+
+  // Incremental background runner for Basic / Strong (color) / Strong (grayscale):
+  // Preserves all cached results immediately and compresses ONLY missing items, prioritizing priorityTier if provided.
   const startBackgroundBasicAndStrong = useCallback(
-    (items: ConfiguredAttachment[]) => {
+    (
+      items: ConfiguredAttachment[],
+      priorityTier?: 'basic' | 'strong-color' | 'strong-gray'
+    ) => {
       bgCompressionAbortRef.current?.abort();
       strongGrayAbortRef.current?.abort();
       const controller = new AbortController();
       bgCompressionAbortRef.current = controller;
 
-      setBasicState({ status: 'running', resultsByAttachmentId: {}, imageResultsByAttachmentId: {} });
+      const basicHydrated = hydrateVariantFromCache(items, 'basic', false);
+      const strongColorHydrated = hydrateVariantFromCache(items, 'strong', false);
+      const strongGrayHydrated = hydrateVariantFromCache(items, 'strong', true);
+
+      setBasicState({
+        status: basicHydrated.missingCount === 0 ? 'done' : 'running',
+        resultsByAttachmentId: basicHydrated.pdfResults,
+        imageResultsByAttachmentId: basicHydrated.imageResults,
+      });
       setStrongColorState({
-        status: 'running',
-        resultsByAttachmentId: {},
-        imageResultsByAttachmentId: {},
+        status: strongColorHydrated.missingCount === 0 ? 'done' : 'running',
+        resultsByAttachmentId: strongColorHydrated.pdfResults,
+        imageResultsByAttachmentId: strongColorHydrated.imageResults,
       });
       setStrongGrayState({
-        status: 'running',
-        resultsByAttachmentId: {},
-        imageResultsByAttachmentId: {},
+        status: strongGrayHydrated.missingCount === 0 ? 'done' : 'running',
+        resultsByAttachmentId: strongGrayHydrated.pdfResults,
+        imageResultsByAttachmentId: strongGrayHydrated.imageResults,
       });
+
+      if (
+        basicHydrated.missingCount === 0 &&
+        strongColorHydrated.missingCount === 0 &&
+        strongGrayHydrated.missingCount === 0
+      ) {
+        return;
+      }
+
+      const defaultOrder: Array<'basic' | 'strong-color' | 'strong-gray'> = [
+        'basic',
+        'strong-color',
+        'strong-gray',
+      ];
+      const runOrder = priorityTier
+        ? [priorityTier, ...defaultOrder.filter((t) => t !== priorityTier)]
+        : defaultOrder;
 
       void (async () => {
         try {
-          const basicRun = await runCompressionForAllAttachments(
-            items,
-            'basic',
-            false,
-            controller.signal
-          );
-          if (controller.signal.aborted) return;
-          setBasicState({
-            status: 'done',
-            resultsByAttachmentId: basicRun.pdfResults,
-            imageResultsByAttachmentId: basicRun.imageResults,
-          });
-
-          const strongRun = await runCompressionForAllAttachments(
-            items,
-            'strong',
-            false,
-            controller.signal
-          );
-          if (controller.signal.aborted) return;
-          setStrongColorState({
-            status: 'done',
-            resultsByAttachmentId: strongRun.pdfResults,
-            imageResultsByAttachmentId: strongRun.imageResults,
-          });
-
-          const strongGrayRun = await runCompressionForAllAttachments(
-            items,
-            'strong',
-            true,
-            controller.signal
-          );
-          if (controller.signal.aborted) return;
-          setStrongGrayState({
-            status: 'done',
-            resultsByAttachmentId: strongGrayRun.pdfResults,
-            imageResultsByAttachmentId: strongGrayRun.imageResults,
-          });
+          for (const tier of runOrder) {
+            if (controller.signal.aborted) return;
+            if (tier === 'basic' && basicHydrated.missingCount > 0) {
+              const basicRun = await runCompressionForAllAttachments(
+                items,
+                'basic',
+                false,
+                controller.signal
+              );
+              if (controller.signal.aborted) return;
+              setBasicState({
+                status: 'done',
+                resultsByAttachmentId: basicRun.pdfResults,
+                imageResultsByAttachmentId: basicRun.imageResults,
+              });
+            } else if (tier === 'strong-color' && strongColorHydrated.missingCount > 0) {
+              const strongRun = await runCompressionForAllAttachments(
+                items,
+                'strong',
+                false,
+                controller.signal
+              );
+              if (controller.signal.aborted) return;
+              setStrongColorState({
+                status: 'done',
+                resultsByAttachmentId: strongRun.pdfResults,
+                imageResultsByAttachmentId: strongRun.imageResults,
+              });
+            } else if (tier === 'strong-gray' && strongGrayHydrated.missingCount > 0) {
+              const strongGrayRun = await runCompressionForAllAttachments(
+                items,
+                'strong',
+                true,
+                controller.signal
+              );
+              if (controller.signal.aborted) return;
+              setStrongGrayState({
+                status: 'done',
+                resultsByAttachmentId: strongGrayRun.pdfResults,
+                imageResultsByAttachmentId: strongGrayRun.imageResults,
+              });
+            }
+          }
         } catch (err) {
           if (err instanceof Error && err.name === 'AbortError') return;
           const msg = err instanceof Error ? err.message : 'Compression failed.';
           setBasicState((prev) =>
             prev.status === 'running'
-              ? { status: 'error', resultsByAttachmentId: {}, imageResultsByAttachmentId: {}, error: msg }
+              ? { ...prev, status: 'error', error: msg }
               : prev
           );
           setStrongColorState((prev) =>
             prev.status === 'running'
-              ? { status: 'error', resultsByAttachmentId: {}, imageResultsByAttachmentId: {}, error: msg }
+              ? { ...prev, status: 'error', error: msg }
               : prev
           );
           setStrongGrayState((prev) =>
             prev.status === 'running'
-              ? { status: 'error', resultsByAttachmentId: {}, imageResultsByAttachmentId: {}, error: msg }
+              ? { ...prev, status: 'error', error: msg }
               : prev
           );
         }
       })();
     },
-    [runCompressionForAllAttachments]
+    [hydrateVariantFromCache, runCompressionForAllAttachments]
   );
 
   // Trigger Strong Grayscale when user selects Strong -> "No" (don't keep color)
   const triggerStrongGrayscale = useCallback(
     (items: ConfiguredAttachment[]) => {
+      const hydrated = hydrateVariantFromCache(items, 'strong', true);
+      if (hydrated.missingCount === 0) {
+        setStrongGrayState({
+          status: 'done',
+          resultsByAttachmentId: hydrated.pdfResults,
+          imageResultsByAttachmentId: hydrated.imageResults,
+        });
+        return;
+      }
+
       strongGrayAbortRef.current?.abort();
       const controller = new AbortController();
       strongGrayAbortRef.current = controller;
       setStrongGrayState({
         status: 'running',
-        resultsByAttachmentId: {},
-        imageResultsByAttachmentId: {},
+        resultsByAttachmentId: hydrated.pdfResults,
+        imageResultsByAttachmentId: hydrated.imageResults,
       });
 
       void (async () => {
@@ -2581,19 +3209,343 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           });
         } catch (err) {
           if (err instanceof Error && err.name === 'AbortError') return;
-          setStrongGrayState({
+          setStrongGrayState((prev) => ({
+            ...prev,
             status: 'error',
-            resultsByAttachmentId: {},
-            imageResultsByAttachmentId: {},
             error: err instanceof Error ? err.message : 'Grayscale compression failed.',
-          });
+          }));
         }
       })();
     },
-    [runCompressionForAllAttachments]
+    [hydrateVariantFromCache, runCompressionForAllAttachments]
   );
 
-  // Finish Step 3 -> Lossless auto-run + progressive Step 4 / Final Step routing
+  // Rename-safe & incremental background pre-compression orchestrator:
+  // Preserves all already-compressed per-file results from precompCacheRef and compresses ONLY missing files.
+  const ensurePrecompressionRunning = useCallback(
+    (
+      items: ConfiguredAttachment[],
+      options?: {
+        priorityTier?: 'basic' | 'strong-color' | 'strong-gray';
+        forceLossyTiers?: boolean;
+      }
+    ) => {
+      const listSig = items.map(getAttachmentContentSig).join('|');
+      const losslessHydrated = hydrateVariantFromCache(items, 'lossless', false);
+      const basicHydrated = hydrateVariantFromCache(items, 'basic', false);
+      const strongColorHydrated = hydrateVariantFromCache(items, 'strong', false);
+      const strongGrayHydrated = hydrateVariantFromCache(items, 'strong', true);
+
+      const allLossyMissing =
+        basicHydrated.missingCount > 0 ||
+        strongColorHydrated.missingCount > 0 ||
+        strongGrayHydrated.missingCount > 0;
+
+      if (
+        !options?.forceLossyTiers &&
+        !options?.priorityTier &&
+        lastPrecompListSigRef.current === listSig &&
+        inFlightLosslessPromiseRef.current &&
+        (losslessStateRef.current.status === 'running' || losslessStateRef.current.status === 'done')
+      ) {
+        return inFlightLosslessPromiseRef.current;
+      }
+
+      lastPrecompListSigRef.current = listSig;
+      losslessAbortRef.current?.abort();
+      bgCompressionAbortRef.current?.abort();
+      strongGrayAbortRef.current?.abort();
+
+      const beforeTotal = computeTotalBytesWithResults(items);
+      setLosslessSummaryBeforeBytes(beforeTotal);
+      setStep4Error(null);
+
+      // Hydrate all tiers immediately from cache so existing results stay visible with zero wipe/flicker
+      setBasicState({
+        status:
+          basicHydrated.missingCount === 0 && Object.keys(basicHydrated.pdfResults).length + Object.keys(basicHydrated.imageResults).length > 0
+            ? 'done'
+            : 'idle',
+        resultsByAttachmentId: basicHydrated.pdfResults,
+        imageResultsByAttachmentId: basicHydrated.imageResults,
+      });
+      setStrongColorState({
+        status:
+          strongColorHydrated.missingCount === 0 && Object.keys(strongColorHydrated.pdfResults).length + Object.keys(strongColorHydrated.imageResults).length > 0
+            ? 'done'
+            : 'idle',
+        resultsByAttachmentId: strongColorHydrated.pdfResults,
+        imageResultsByAttachmentId: strongColorHydrated.imageResults,
+      });
+      setStrongGrayState({
+        status:
+          strongGrayHydrated.missingCount === 0 && Object.keys(strongGrayHydrated.pdfResults).length + Object.keys(strongGrayHydrated.imageResults).length > 0
+            ? 'done'
+            : 'idle',
+        resultsByAttachmentId: strongGrayHydrated.pdfResults,
+        imageResultsByAttachmentId: strongGrayHydrated.imageResults,
+      });
+
+      // Fast incremental path: Lossless already cached for every item!
+      if (losslessHydrated.missingCount === 0) {
+        const afterTotal = computeTotalBytesWithResults(
+          items,
+          losslessHydrated.pdfResults,
+          losslessHydrated.imageResults
+        );
+        setLosslessSummaryAfterBytes(afterTotal);
+        setLosslessState({
+          status: 'done',
+          resultsByAttachmentId: losslessHydrated.pdfResults,
+          imageResultsByAttachmentId: losslessHydrated.imageResults,
+        });
+
+        if (afterTotal >= OVER_LIMIT_BYTES || (options?.forceLossyTiers && allLossyMissing)) {
+          startBackgroundBasicAndStrong(items, options?.priorityTier);
+        }
+
+        const resolved = Promise.resolve({
+          listSig,
+          pdfResults: losslessHydrated.pdfResults,
+          imageResults: losslessHydrated.imageResults,
+          beforeTotal,
+          afterTotal,
+        });
+        inFlightLosslessPromiseRef.current = resolved;
+        return resolved;
+      }
+
+      const controller = new AbortController();
+      losslessAbortRef.current = controller;
+
+      setLosslessState({
+        status: 'running',
+        resultsByAttachmentId: losslessHydrated.pdfResults,
+        imageResultsByAttachmentId: losslessHydrated.imageResults,
+      });
+
+      const promise = (async () => {
+        try {
+          const losslessRun = await runCompressionForAllAttachments(
+            items,
+            'lossless',
+            false,
+            controller.signal
+          );
+          if (controller.signal.aborted) return null;
+
+          const afterTotal = computeTotalBytesWithResults(
+            items,
+            losslessRun.pdfResults,
+            losslessRun.imageResults
+          );
+          setLosslessSummaryAfterBytes(afterTotal);
+          setLosslessState({
+            status: 'done',
+            resultsByAttachmentId: losslessRun.pdfResults,
+            imageResultsByAttachmentId: losslessRun.imageResults,
+          });
+
+          if (afterTotal >= OVER_LIMIT_BYTES || options?.forceLossyTiers) {
+            startBackgroundBasicAndStrong(items, options?.priorityTier);
+          }
+
+          return {
+            listSig,
+            pdfResults: losslessRun.pdfResults,
+            imageResults: losslessRun.imageResults,
+            beforeTotal,
+            afterTotal,
+          };
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') return null;
+          const msg = err instanceof Error ? err.message : 'Could not prepare PDF attachments.';
+          setLosslessState((prev) => ({
+            ...prev,
+            status: 'error',
+            error: msg,
+          }));
+          throw err;
+        }
+      })();
+
+      void promise.catch(() => {});
+      inFlightLosslessPromiseRef.current = promise;
+      return promise;
+    },
+    [
+      computeTotalBytesWithResults,
+      hydrateVariantFromCache,
+      runCompressionForAllAttachments,
+      startBackgroundBasicAndStrong,
+    ]
+  );
+
+  // Incremental Final Step drag-and-drop: stay on Final Step, run ONLY Lossless on new files,
+  // stage them to temp without clearing existing staged files, append to stagedFiles, and reset clipboard state.
+  const appendNewAttachmentsOnFinalStep = useCallback(
+    async (newItems: ConfiguredAttachment[], notice?: string | null) => {
+      if (newItems.length === 0) return;
+      setIsStagingFinalAdditions(true);
+      setFinalError(null);
+      setModalDropNotice(notice ?? null);
+
+      const nextAllItems = [...step3AttachmentsRef.current, ...newItems];
+      step3AttachmentsRef.current = nextAllItems;
+      setAttachments(nextAllItems);
+
+      try {
+        const ctrl = new AbortController();
+        const losslessRun = await runCompressionForAllAttachments(newItems, 'lossless', false, ctrl.signal);
+
+        // Merge new lossless results into losslessState & update summaries (preserving existing results)
+        const mergedPdfResults = {
+          ...losslessStateRef.current.resultsByAttachmentId,
+          ...losslessRun.pdfResults,
+        };
+        const mergedImgResults = {
+          ...losslessStateRef.current.imageResultsByAttachmentId,
+          ...losslessRun.imageResults,
+        };
+        lastPrecompListSigRef.current = nextAllItems.map(getAttachmentContentSig).join('|');
+        setLosslessState({
+          status: 'done',
+          resultsByAttachmentId: mergedPdfResults,
+          imageResultsByAttachmentId: mergedImgResults,
+        });
+        setLosslessSummaryBeforeBytes(computeTotalBytesWithResults(nextAllItems));
+        setLosslessSummaryAfterBytes(
+          computeTotalBytesWithResults(nextAllItems, mergedPdfResults, mergedImgResults)
+        );
+
+        // Stage ONLY the newly added files to temp without clearing existing staged files
+        const usedNames = new Set(stagedFilesRef.current.map((f) => f.name.toLowerCase()));
+        const makeUniqueName = (baseName: string): string => {
+          const lower = baseName.toLowerCase();
+          if (!usedNames.has(lower)) {
+            usedNames.add(lower);
+            return baseName;
+          }
+          const dotIdx = baseName.lastIndexOf('.');
+          const stem = dotIdx > 0 ? baseName.slice(0, dotIdx) : baseName;
+          const ext = dotIdx > 0 ? baseName.slice(dotIdx) : '';
+          let suffix = 2;
+          while (usedNames.has(`${stem} (${suffix})${ext}`.toLowerCase())) {
+            suffix++;
+          }
+          const candidate = `${stem} (${suffix})${ext}`;
+          usedNames.add(candidate.toLowerCase());
+          return candidate;
+        };
+
+        const newlyStaged: StagedEmailFile[] = [];
+        for (const item of newItems) {
+          const compRes = item.isPdf ? losslessRun.pdfResults[item.id] : undefined;
+          const hasDiskSave = Boolean(item.isSavedToDisk ?? item.savedPath);
+          const effectiveSavedPath = hasDiskSave ? item.savedPath : null;
+          const effectiveSavedDir = hasDiskSave
+            ? item.savedDir || dirnameFromPath(item.savedPath) || null
+            : null;
+          const outName = makeUniqueName(item.name);
+          const displayPath = hasDiskSave
+            ? formatTrimmedDisplayFilePath(effectiveSavedPath, effectiveSavedDir, item.name)
+            : item.name;
+
+          if (compRes) {
+            let tempPath: string | null = null;
+            if (desktop?.writeTempEmailFile) {
+              tempPath = await desktop.writeTempEmailFile(outName, compRes.compressedBytes);
+            }
+            newlyStaged.push({
+              id: item.id,
+              name: item.name,
+              displayPath,
+              savedPath: effectiveSavedPath,
+              savedDir: effectiveSavedDir,
+              isSavedToDisk: hasDiskSave,
+              sizeBytes: compRes.compressedSize,
+              actualPath: tempPath || item.savedPath,
+              isPdf: true,
+              isLossyCompressed: false,
+              bytes: compRes.compressedBytes,
+            });
+          } else if (item.savedPath) {
+            const stagedBytes = item.savedBytes ?? item.workingBytes ?? null;
+            newlyStaged.push({
+              id: item.id,
+              name: item.name,
+              displayPath,
+              savedPath: effectiveSavedPath,
+              savedDir: effectiveSavedDir,
+              isSavedToDisk: hasDiskSave,
+              sizeBytes: stagedBytes ? stagedBytes.byteLength : item.originalSizeBytes,
+              actualPath: item.savedPath,
+              isPdf: item.isPdf,
+              isLossyCompressed: false,
+              bytes: stagedBytes,
+              browserFile: item.browserFile,
+            });
+          } else {
+            let rawBytes = item.savedBytes ?? item.workingBytes ?? null;
+            if (!rawBytes && item.browserFile) {
+              rawBytes = new Uint8Array(await item.browserFile.arrayBuffer());
+            }
+            let tempPath: string | null = null;
+            if (rawBytes && desktop?.writeTempEmailFile) {
+              tempPath = await desktop.writeTempEmailFile(outName, rawBytes);
+            }
+            newlyStaged.push({
+              id: item.id,
+              name: item.name,
+              displayPath,
+              savedPath: effectiveSavedPath,
+              savedDir: effectiveSavedDir,
+              isSavedToDisk: hasDiskSave,
+              sizeBytes: rawBytes ? rawBytes.byteLength : item.originalSizeBytes,
+              actualPath: tempPath,
+              isPdf: item.isPdf,
+              isLossyCompressed: false,
+              bytes: rawBytes,
+              browserFile: item.browserFile,
+            });
+          }
+        }
+
+        setStagedFiles((prev) => [...prev, ...newlyStaged]);
+        setCopiedToClipboard(false);
+        setFinalStepEntrySource('normal');
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        setFinalError(err instanceof Error ? err.message : 'Could not add dropped file(s).');
+      } finally {
+        setIsStagingFinalAdditions(false);
+      }
+    },
+    [computeTotalBytesWithResults, desktop, runCompressionForAllAttachments]
+  );
+
+  const ensurePrecompressionRunningRef = useRef(ensurePrecompressionRunning);
+  ensurePrecompressionRunningRef.current = ensurePrecompressionRunning;
+  const appendNewAttachmentsOnFinalStepRef = useRef(appendNewAttachmentsOnFinalStep);
+  appendNewAttachmentsOnFinalStepRef.current = appendNewAttachmentsOnFinalStep;
+
+  // Trigger early background pre-compression:
+  // - 1-page primary PDF: immediately on open
+  // - Multi-page primary PDF: as soon as user picks scope in Step 1 (and whenever attachments change in Step 3)
+  // - Rename-safe: depends ONLY on content signatures (excludes filename/folder/save-path)
+  const attachmentsContentSig = useMemo(
+    () => attachments.map(getAttachmentContentSig).join('|'),
+    [attachments]
+  );
+
+  useEffect(() => {
+    if (!isVisible) return;
+    if (!hasChosenPrimaryScopeRef.current && step === 1) return;
+    if (step === 'final') return;
+    void ensurePrecompressionRunning(step3AttachmentsRef.current);
+  }, [isVisible, attachmentsContentSig, step, ensurePrecompressionRunning]);
+
+  // Finish Step 3 -> reuse early pre-compressed Lossless (or await in-flight) + progressive Step 4 / Final Step routing
   const handleFinishStep3 = async () => {
     if (step3Busy) return;
     setStep3Busy(true);
@@ -2602,17 +3554,61 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     setModalDropNotice(null);
 
     const currentItems = step3AttachmentsRef.current;
-    const beforeTotal = computeTotalBytesWithResults(currentItems);
-    setLosslessSummaryBeforeBytes(beforeTotal);
-    setLosslessState({ status: 'running', resultsByAttachmentId: {}, imageResultsByAttachmentId: {} });
+    const currentListSig = currentItems.map(getAttachmentContentSig).join('|');
 
-    losslessAbortRef.current?.abort();
-    const controller = new AbortController();
-    losslessAbortRef.current = controller;
+    // Fast path: Lossless already completed in the background!
+    if (
+      lastPrecompListSigRef.current === currentListSig &&
+      losslessStateRef.current.status === 'done'
+    ) {
+      try {
+        const losslessPdfResults = losslessStateRef.current.resultsByAttachmentId;
+        const losslessImageResults = losslessStateRef.current.imageResultsByAttachmentId;
+        const afterTotal = computeTotalBytesWithResults(
+          currentItems,
+          losslessPdfResults,
+          losslessImageResults
+        );
+        setLosslessSummaryBeforeBytes(computeTotalBytesWithResults(currentItems));
+        setLosslessSummaryAfterBytes(afterTotal);
 
+        if (afterTotal < OVER_LIMIT_BYTES) {
+          setDidEnterStep4(false);
+          await stageAndEnterFinalStep({
+            items: currentItems,
+            choice: 'lossless',
+            resultsById: losslessPdfResults,
+            imageResultsById: losslessImageResults,
+            entrySource: 'normal',
+            autoCopyToClipboard: false,
+          });
+          return;
+        }
+
+        setDidEnterStep4(true);
+        setStep(4);
+        if (
+          basicStateRef.current.status === 'idle' ||
+          strongColorStateRef.current.status === 'idle' ||
+          strongGrayStateRef.current.status === 'idle' ||
+          basicStateRef.current.status === 'error'
+        ) {
+          startBackgroundBasicAndStrong(currentItems);
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        const msg = err instanceof Error ? err.message : 'Could not prepare PDF attachments.';
+        setStep3Error(msg);
+      } finally {
+        setStep3Busy(false);
+      }
+      return;
+    }
+
+    const activePromise = ensurePrecompressionRunning(currentItems);
     let enteredStep4Progressively = false;
     const slowTimer = window.setTimeout(() => {
-      if (!controller.signal.aborted) {
+      if (lastPrecompListSigRef.current === currentListSig && losslessStateRef.current.status === 'running') {
         enteredStep4Progressively = true;
         setDidEnterStep4(true);
         setStep(4);
@@ -2620,56 +3616,36 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     }, FAST_LOSSLESS_THRESHOLD_MS);
 
     try {
-      const losslessRun = await runCompressionForAllAttachments(
-        currentItems,
-        'lossless',
-        false,
-        controller.signal
-      );
+      const outcome = await activePromise;
       window.clearTimeout(slowTimer);
-      if (controller.signal.aborted) return;
+      if (!outcome || lastPrecompListSigRef.current !== currentListSig) return;
 
-      const afterTotal = computeTotalBytesWithResults(
-        currentItems,
-        losslessRun.pdfResults,
-        losslessRun.imageResults
-      );
-      setLosslessSummaryAfterBytes(afterTotal);
-      setLosslessState({
-        status: 'done',
-        resultsByAttachmentId: losslessRun.pdfResults,
-        imageResultsByAttachmentId: losslessRun.imageResults,
-      });
-
-      if (afterTotal < OVER_LIMIT_BYTES) {
+      if (outcome.afterTotal < OVER_LIMIT_BYTES) {
         setDidEnterStep4(enteredStep4Progressively);
         await stageAndEnterFinalStep({
           items: currentItems,
           choice: 'lossless',
-          resultsById: losslessRun.pdfResults,
-          imageResultsById: losslessRun.imageResults,
+          resultsById: outcome.pdfResults,
+          imageResultsById: outcome.imageResults,
           entrySource: 'normal',
           autoCopyToClipboard: false,
         });
         return;
       }
 
-      // Over 20 MB -> stay in Step 4 and run Basic & Strong in the background
       setDidEnterStep4(true);
-      setSelectedCompression('basic');
-      setStrongKeepColor(null);
       setStep(4);
-      startBackgroundBasicAndStrong(currentItems);
+      if (
+        basicStateRef.current.status === 'idle' ||
+        strongColorStateRef.current.status === 'idle' ||
+        strongGrayStateRef.current.status === 'idle'
+      ) {
+        startBackgroundBasicAndStrong(currentItems);
+      }
     } catch (err) {
       window.clearTimeout(slowTimer);
       if (err instanceof Error && err.name === 'AbortError') return;
       const msg = err instanceof Error ? err.message : 'Could not prepare PDF attachments.';
-      setLosslessState({
-        status: 'error',
-        resultsByAttachmentId: {},
-        imageResultsByAttachmentId: {},
-        error: msg,
-      });
       if (enteredStep4Progressively) {
         setStep4Error(msg);
       } else {
@@ -2689,6 +3665,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     setFinalError(null);
     setModalDropNotice(null);
 
+    bgCompressionAbortRef.current?.abort();
+    strongGrayAbortRef.current?.abort();
     const controller = new AbortController();
     losslessAbortRef.current?.abort();
     losslessAbortRef.current = controller;
@@ -2696,8 +3674,21 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     try {
       // Make sure primary attachment reflects current Step 2 filename/scope if user hasn't committed yet
       let itemsToUse = step3AttachmentsRef.current;
+      const queuedFiles = step1QueuedAttachmentsRef.current;
+      if (queuedFiles.length > 0) {
+        setStep1QueuedAttachments([]);
+        itemsToUse = [...itemsToUse, ...queuedFiles];
+      }
+
       if (step === 1 || (step === 2 && !configuringExtraTab && !editingExternalAttachment)) {
-        const primaryScope = step === 1 ? { kind: 'all' as const, pages: 'all' as const, label: `All pages (${primaryTargetDescriptor.numPages})` } : activeScope;
+        const primaryScope =
+          step === 1
+            ? {
+                kind: 'all' as const,
+                pages: 'all' as const,
+                label: `All pages (${primaryTargetDescriptor.numPages})`,
+              }
+            : activeScope;
         const primaryName = step === 1 ? primaryDocName : ensurePdfExt(step2FileName);
         if (primaryScope.kind === 'all') {
           itemsToUse = [
@@ -2709,7 +3700,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
               tabId: activeTabId,
               name: primaryName,
               savedPath: primaryDocPath,
-              savedDir: (step === 2 ? step2Folder : dirnameFromPath(primaryDocPath)) ?? null,
+              savedDir: primaryDocPath ? dirnameFromPath(primaryDocPath) ?? null : null,
+              isSavedToDisk: Boolean(primaryDocPath),
               scope: primaryScope,
               workingBytes: sourcePdfBytes,
               savedBytes: null,
@@ -2735,7 +3727,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                 tabId: activeTabId,
                 name: primaryName,
                 savedPath: null,
-                savedDir: step2Folder ?? dirnameFromPath(primaryDocPath) ?? null,
+                savedDir: null,
+                isSavedToDisk: false,
                 scope: primaryScope,
                 workingBytes: built.workingBytes,
                 savedBytes: built.exportBytes,
@@ -2758,6 +3751,11 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       );
       if (controller.signal.aborted) return;
 
+      lastPrecompListSigRef.current = itemsToUse.map(getAttachmentContentSig).join('|');
+      setLosslessSummaryBeforeBytes(computeTotalBytesWithResults(itemsToUse));
+      setLosslessSummaryAfterBytes(
+        computeTotalBytesWithResults(itemsToUse, losslessRun.pdfResults, losslessRun.imageResults)
+      );
       setLosslessState({
         status: 'done',
         resultsByAttachmentId: losslessRun.pdfResults,
@@ -2789,20 +3787,35 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     strongKeepColor === false ? strongGrayState : strongColorState;
 
   const activePreviewResults = useMemo<Record<string, PdfCompressionResult>>(() => {
-    if (selectedCompression === 'basic' && basicState.status === 'done') {
+    if (
+      selectedCompression === 'basic' &&
+      (basicState.status === 'done' || Object.keys(basicState.resultsByAttachmentId).length > 0)
+    ) {
       return basicState.resultsByAttachmentId;
     }
-    if (selectedCompression === 'strong' && activeStrongVariant.status === 'done') {
+    if (
+      selectedCompression === 'strong' &&
+      (activeStrongVariant.status === 'done' ||
+        Object.keys(activeStrongVariant.resultsByAttachmentId).length > 0)
+    ) {
       return activeStrongVariant.resultsByAttachmentId;
     }
     return losslessState.resultsByAttachmentId;
   }, [selectedCompression, basicState, activeStrongVariant, losslessState]);
 
   const activePreviewImageResults = useMemo<Record<string, CompressStandaloneImageResult>>(() => {
-    if (selectedCompression === 'basic' && basicState.status === 'done') {
+    if (
+      selectedCompression === 'basic' &&
+      (basicState.status === 'done' ||
+        Object.keys(basicState.imageResultsByAttachmentId).length > 0)
+    ) {
       return basicState.imageResultsByAttachmentId;
     }
-    if (selectedCompression === 'strong' && activeStrongVariant.status === 'done') {
+    if (
+      selectedCompression === 'strong' &&
+      (activeStrongVariant.status === 'done' ||
+        Object.keys(activeStrongVariant.imageResultsByAttachmentId).length > 0)
+    ) {
       return activeStrongVariant.imageResultsByAttachmentId;
     }
     return {};
@@ -2858,6 +3871,18 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     [attachments, basicState, computeTotalBytesWithResults]
   );
 
+  const strongColorTotalBytes = useMemo(
+    () =>
+      strongColorState.status === 'done'
+        ? computeTotalBytesWithResults(
+            attachments,
+            strongColorState.resultsByAttachmentId,
+            strongColorState.imageResultsByAttachmentId
+          )
+        : null,
+    [attachments, strongColorState, computeTotalBytesWithResults]
+  );
+
   const strongTotalBytes = useMemo(
     () =>
       activeStrongVariant.status === 'done'
@@ -2882,6 +3907,45 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     [attachments, strongGrayState, computeTotalBytesWithResults]
   );
 
+  // Smart default selection on Step 4 as background results finish (unless user manually picked)
+  useEffect(() => {
+    if (userPickedCompressionRef.current) return;
+    if (losslessState.status !== 'done') return;
+
+    if (basicState.status === 'done' && basicTotalBytes !== null) {
+      if (basicTotalBytes < SMART_FIT_LIMIT_BYTES) {
+        setSelectedCompression('basic');
+        return;
+      }
+      if (strongColorState.status === 'done' && strongColorTotalBytes !== null) {
+        if (strongColorTotalBytes < SMART_FIT_LIMIT_BYTES) {
+          setSelectedCompression('strong');
+          setStrongKeepColor(true);
+          return;
+        }
+        if (strongGrayState.status === 'done' && strongGrayTotalBytes !== null) {
+          if (strongGrayTotalBytes < SMART_FIT_LIMIT_BYTES) {
+            setSelectedCompression('strong');
+            setStrongKeepColor(false);
+          } else if (strongGrayTotalBytes > PROBABLE_LIMIT_BYTES) {
+            setSelectedCompression('cloud');
+          } else {
+            setSelectedCompression('strong');
+            setStrongKeepColor(false);
+          }
+        }
+      }
+    }
+  }, [
+    losslessState.status,
+    basicState.status,
+    basicTotalBytes,
+    strongColorState.status,
+    strongColorTotalBytes,
+    strongGrayState.status,
+    strongGrayTotalBytes,
+  ]);
+
   const recommendCloudUpload =
     strongGrayState.status === 'done' &&
     strongGrayTotalBytes !== null &&
@@ -2893,8 +3957,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   );
 
   const basicSpecs = useMemo(
-    () => aggregateSpecs(basicState.resultsByAttachmentId, 'basic', false),
-    [basicState.resultsByAttachmentId]
+    () => aggregateSpecs(basicState.resultsByAttachmentId, 'basic', false, attachments),
+    [basicState.resultsByAttachmentId, attachments]
   );
 
   const strongSpecs = useMemo(
@@ -2902,12 +3966,14 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       aggregateSpecs(
         activeStrongVariant.resultsByAttachmentId,
         'strong',
-        strongKeepColor === false
+        strongKeepColor === false,
+        attachments
       ),
-    [activeStrongVariant.resultsByAttachmentId, strongKeepColor]
+    [activeStrongVariant.resultsByAttachmentId, strongKeepColor, attachments]
   );
 
   const handleSelectStrongColorAnswer = (keepColor: boolean) => {
+    userPickedCompressionRef.current = true;
     setStrongKeepColor(keepColor);
     if (!keepColor) {
       if (strongGrayState.status === 'idle' || strongGrayState.status === 'error') {
@@ -2918,6 +3984,13 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
   const handleProceedFromStep4 = async (overrideChoice?: CompressionChoice) => {
     if (step4Busy) return;
+    // Immediately stop any background compression workers so Step 4 -> Final Step is instant
+    bgCompressionAbortRef.current?.abort();
+    strongGrayAbortRef.current?.abort();
+    setBasicState((prev) => (prev.status === 'running' ? { ...prev, status: 'idle' } : prev));
+    setStrongColorState((prev) => (prev.status === 'running' ? { ...prev, status: 'idle' } : prev));
+    setStrongGrayState((prev) => (prev.status === 'running' ? { ...prev, status: 'idle' } : prev));
+
     const choice = overrideChoice ?? selectedCompression;
     setStep4Busy(true);
     setStep4Error(null);
@@ -3126,7 +4199,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
         await onSaveCompressedCopy(
           f.bytes,
           buildCompressedCopyFileName(f.name),
-          f.savedDir ?? undefined
+          f.savedDir ?? dirnameFromPath(primaryDocPath) ?? undefined
         );
       }
     } finally {
@@ -3137,6 +4210,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   const hasLossyCompressedOutput =
     (finalCompressionUsed === 'basic' || finalCompressionUsed === 'strong') &&
     stagedFiles.some((f) => f.isPdf && f.isLossyCompressed && Boolean(f.bytes));
+  const lossyOutputHasSavedLocation = stagedFiles.some(
+    (f) => f.isPdf && f.isLossyCompressed && f.isSavedToDisk
+  );
 
   // =========================================================================
   // BACK BUTTON LOGIC (EVERY STEP PAST ENTRY STEP)
@@ -3144,13 +4220,25 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
   const showBackButton = useMemo(() => {
     if (showAllSettings) return false;
-    if (configuringExtraTab || editingAttachmentId || editingExternalAttachment) {
-      // Inside Step 3's open-tab mini-pipeline or row edit mode, Back is always available
+    // Never show Back on Step 1 (even when adding/editing an open tab)
+    if (step === 1) return false;
+    if (editingExternalAttachment) return true;
+    if (step === 2) {
+      // Only show Back on Step 2 when Step 2 had a Step 1 (multi-page PDF)
+      return activeTarget.numPages > 1;
+    }
+    if (configuringExtraTab || editingAttachmentId) {
       return true;
     }
-    if (step === primaryEntryStep) return false;
     return true;
-  }, [showAllSettings, configuringExtraTab, editingAttachmentId, editingExternalAttachment, step, primaryEntryStep]);
+  }, [
+    showAllSettings,
+    step,
+    editingExternalAttachment,
+    activeTarget.numPages,
+    configuringExtraTab,
+    editingAttachmentId,
+  ]);
 
   const handleBack = () => {
     if (isAnyBlockingWork) return;
@@ -3172,6 +4260,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
     if (editingAttachmentId) {
       if (step === 2 && activeTarget.numPages > 1) {
+        setStep1HasPreselection(true);
         setStep(1);
         return;
       }
@@ -3185,6 +4274,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
     if (configuringExtraTab) {
       if (step === 2 && configuringExtraTab.numPages > 1) {
+        setStep1HasPreselection(true);
         setStep(1);
         return;
       }
@@ -3197,8 +4287,19 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     }
 
     if (step === 'final') {
-      if (didEnterStep4 && losslessTotalBytes >= OVER_LIMIT_BYTES) {
+      if (didEnterStep4 || losslessTotalBytes >= OVER_LIMIT_BYTES) {
+        const priorityTier: 'basic' | 'strong-color' | 'strong-gray' =
+          selectedCompression === 'strong'
+            ? strongKeepColor === false
+              ? 'strong-gray'
+              : 'strong-color'
+            : 'basic';
+        setDidEnterStep4(true);
         setStep(4);
+        void ensurePrecompressionRunning(step3AttachmentsRef.current, {
+          priorityTier,
+          forceLossyTiers: true,
+        });
       } else {
         setStep(3);
       }
@@ -3208,6 +4309,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       losslessAbortRef.current?.abort();
       bgCompressionAbortRef.current?.abort();
       strongGrayAbortRef.current?.abort();
+      setBasicState((prev) => (prev.status === 'running' ? { ...prev, status: 'idle' } : prev));
+      setStrongColorState((prev) => (prev.status === 'running' ? { ...prev, status: 'idle' } : prev));
+      setStrongGrayState((prev) => (prev.status === 'running' ? { ...prev, status: 'idle' } : prev));
       setStep(3);
       return;
     }
@@ -3222,6 +4326,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       return;
     }
     if (step === 2 && primaryTargetDescriptor.numPages > 1) {
+      setStep1HasPreselection(true);
       setStep(1);
     }
   };
@@ -3231,6 +4336,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     losslessAbortRef.current?.abort();
     bgCompressionAbortRef.current?.abort();
     strongGrayAbortRef.current?.abort();
+    setPreviewState(null);
+    destroyPreviewCachedDoc();
     onClose();
   };
 
@@ -3251,6 +4358,254 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     }
     return `Copy ${fileCount} ${fileCount === 1 ? 'File' : 'Files'} to Clipboard (Ctrl+V pastes ${fileCount} ${fileCount === 1 ? 'attachment' : 'attachments'} in Email)`;
   }, [finalStepEntrySource, finalCompressionUsed, copiedToClipboard, fileCount]);
+
+  // =========================================================================
+  // ATTACHMENT PREVIEW MODAL DATA & HANDLERS
+  // =========================================================================
+
+  const openAttachmentPreview = useCallback(
+    (
+      source: PreviewSourceContext,
+      initialItemId?: string | null,
+      initialTier: PreviewCompressionTier = 'original'
+    ) => {
+      setPreviewState({
+        source,
+        initialItemId: initialItemId ?? null,
+        initialTier,
+      });
+    },
+    []
+  );
+
+  const mapVariantStatus = (
+    status: CompressionVariantRecord['status']
+  ): 'ready' | 'running' | 'idle' | 'error' => {
+    if (status === 'done') return 'ready';
+    return status;
+  };
+
+  const previewItems = useMemo<PreviewAttachmentItem[]>(() => {
+    if (!previewState) return [];
+
+    if (previewState.source === 'final') {
+      return stagedFiles.map((f) => ({
+        id: f.id,
+        name: f.name,
+        isPdf: f.isPdf,
+        savedPath: f.savedPath,
+        savedDir: f.savedDir,
+        displayFolder: f.isSavedToDisk
+          ? formatTrimmedDisplayFilePath(f.savedPath, f.savedDir, '').replace(/[\\/]+$/, '') || f.savedDir
+          : null,
+        originalSizeBytes: f.sizeBytes,
+        bytes: f.bytes ?? null,
+        resolveBytes: async () => {
+          if (f.bytes) return f.bytes;
+          const readPath = f.actualPath || f.savedPath;
+          if (readPath && desktop?.readFileFromPath) {
+            try {
+              const loaded = await desktop.readFileFromPath(readPath);
+              if (loaded?.bytes) return loaded.bytes;
+            } catch {
+              // ignore read error
+            }
+          }
+          if (f.browserFile) {
+            try {
+              return new Uint8Array(await f.browserFile.arrayBuffer());
+            } catch {
+              // ignore read error
+            }
+          }
+          return null;
+        },
+      }));
+    }
+
+    const sourceList = previewState.source === 'step4' ? sortedStep4Attachments : attachments;
+    return sourceList.map((att) => {
+      const losslessPdf = att.isPdf ? losslessState.resultsByAttachmentId[att.id] : undefined;
+      const basicPdf = att.isPdf ? basicState.resultsByAttachmentId[att.id] : undefined;
+      const strongColorPdf = att.isPdf ? strongColorState.resultsByAttachmentId[att.id] : undefined;
+      const strongGrayPdf = att.isPdf ? strongGrayState.resultsByAttachmentId[att.id] : undefined;
+
+      const isPic = !att.isPdf && isCompressibleImageFileName(att.name);
+      const basicImg = isPic ? basicState.imageResultsByAttachmentId[att.id] : undefined;
+      const strongColorImg = isPic ? strongColorState.imageResultsByAttachmentId[att.id] : undefined;
+      const strongGrayImg = isPic ? strongGrayState.imageResultsByAttachmentId[att.id] : undefined;
+
+      const baseBytes = att.savedBytes ?? att.workingBytes ?? null;
+      const hasDiskSave = Boolean(att.isSavedToDisk ?? att.savedPath);
+      const effectiveSavedDir = hasDiskSave
+        ? att.savedDir || dirnameFromPath(att.savedPath) || null
+        : null;
+
+      const resolveBytes = async (): Promise<Uint8Array | null> => {
+        if (baseBytes) return baseBytes;
+        if (att.savedPath && desktop?.readFileFromPath) {
+          try {
+            const loaded = await desktop.readFileFromPath(att.savedPath);
+            if (loaded?.bytes) return loaded.bytes;
+          } catch {
+            // ignore read error
+          }
+        }
+        if (att.browserFile) {
+          try {
+            return new Uint8Array(await att.browserFile.arrayBuffer());
+          } catch {
+            // ignore read error
+          }
+        }
+        return null;
+      };
+
+      const item: PreviewAttachmentItem = {
+        id: att.id,
+        name: att.name,
+        isPdf: att.isPdf,
+        savedPath: hasDiskSave ? att.savedPath : null,
+        savedDir: effectiveSavedDir,
+        displayFolder: effectiveSavedDir
+          ? formatTrimmedDisplayFilePath(att.savedPath, effectiveSavedDir, '').replace(/[\\/]+$/, '') ||
+            effectiveSavedDir
+          : null,
+        originalSizeBytes: att.originalSizeBytes,
+        bytes: losslessPdf?.compressedBytes ?? baseBytes,
+        resolveBytes,
+      };
+
+      if (previewState.source === 'step4') {
+        item.tiers = {
+          original: {
+            bytes: losslessPdf?.compressedBytes ?? baseBytes,
+            fileName: att.name,
+            sizeBytes: losslessPdf?.compressedSize ?? att.originalSizeBytes,
+            status: att.isPdf ? mapVariantStatus(losslessState.status) : 'ready',
+          },
+          basic: {
+            bytes: basicPdf?.compressedBytes ?? (basicImg?.wasCompressed ? basicImg.compressedBytes : baseBytes),
+            fileName: basicImg?.wasCompressed ? basicImg.outputFileName : att.name,
+            sizeBytes:
+              basicPdf?.compressedSize ??
+              (basicImg ? basicImg.compressedSize : att.originalSizeBytes),
+            status:
+              att.isPdf || isPic
+                ? basicPdf || basicImg
+                  ? 'ready'
+                  : mapVariantStatus(basicState.status)
+                : 'ready',
+          },
+          'strong-color': {
+            bytes:
+              strongColorPdf?.compressedBytes ??
+              (strongColorImg?.wasCompressed ? strongColorImg.compressedBytes : baseBytes),
+            fileName: strongColorImg?.wasCompressed ? strongColorImg.outputFileName : att.name,
+            sizeBytes:
+              strongColorPdf?.compressedSize ??
+              (strongColorImg ? strongColorImg.compressedSize : att.originalSizeBytes),
+            status:
+              att.isPdf || isPic
+                ? strongColorPdf || strongColorImg
+                  ? 'ready'
+                  : mapVariantStatus(strongColorState.status)
+                : 'ready',
+          },
+          'strong-gray': {
+            bytes:
+              strongGrayPdf?.compressedBytes ??
+              (strongGrayImg?.wasCompressed ? strongGrayImg.compressedBytes : baseBytes),
+            fileName: strongGrayImg?.wasCompressed ? strongGrayImg.outputFileName : att.name,
+            sizeBytes:
+              strongGrayPdf?.compressedSize ??
+              (strongGrayImg ? strongGrayImg.compressedSize : att.originalSizeBytes),
+            status:
+              att.isPdf || isPic
+                ? strongGrayPdf || strongGrayImg
+                  ? 'ready'
+                  : mapVariantStatus(strongGrayState.status)
+                : 'ready',
+          },
+        };
+      }
+
+      return item;
+    });
+  }, [
+    previewState,
+    stagedFiles,
+    sortedStep4Attachments,
+    attachments,
+    losslessState,
+    basicState,
+    strongColorState,
+    strongGrayState,
+    desktop,
+  ]);
+
+  const previewTierTotals = useMemo(
+    () => ({
+      original: {
+        totalBytes: losslessTotalBytes,
+        status: mapVariantStatus(losslessState.status),
+      },
+      basic: {
+        totalBytes: basicTotalBytes,
+        status: mapVariantStatus(basicState.status),
+      },
+      'strong-color': {
+        totalBytes: strongColorTotalBytes,
+        status: mapVariantStatus(strongColorState.status),
+      },
+      'strong-gray': {
+        totalBytes: strongGrayTotalBytes,
+        status: mapVariantStatus(strongGrayState.status),
+      },
+    }),
+    [
+      losslessTotalBytes,
+      losslessState.status,
+      basicTotalBytes,
+      basicState.status,
+      strongColorTotalBytes,
+      strongColorState.status,
+      strongGrayTotalBytes,
+      strongGrayState.status,
+    ]
+  );
+
+  const handleRequestPreviewTierCompute = useCallback(
+    (tier: PreviewCompressionTier) => {
+      if (tier === 'strong-gray') {
+        triggerStrongGrayscale(step3AttachmentsRef.current);
+      } else if (tier === 'basic' || tier === 'strong-color') {
+        startBackgroundBasicAndStrong(step3AttachmentsRef.current, tier);
+      }
+    },
+    [startBackgroundBasicAndStrong, triggerStrongGrayscale]
+  );
+
+  const handleUsePreviewCompressionTier = useCallback(
+    (tier: PreviewCompressionTier) => {
+      userPickedCompressionRef.current = true;
+      if (tier === 'original') {
+        setSelectedCompression('cloud');
+      } else if (tier === 'basic') {
+        setSelectedCompression('basic');
+      } else if (tier === 'strong-color') {
+        setSelectedCompression('strong');
+        setStrongKeepColor(true);
+      } else if (tier === 'strong-gray') {
+        setSelectedCompression('strong');
+        setStrongKeepColor(false);
+        if (strongGrayStateRef.current.status === 'idle' || strongGrayStateRef.current.status === 'error') {
+          triggerStrongGrayscale(step3AttachmentsRef.current);
+        }
+      }
+    },
+    [triggerStrongGrayscale]
+  );
 
   // =========================================================================
   // SPECS PANEL RENDERER (BASIC & STRONG)
@@ -3332,6 +4687,20 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                   {specs.sizeBreakdown.skippedImageCount} (
                   {formatMb(specs.sizeBreakdown.skippedImageBytes)})
                 </span>
+                {Object.keys(specs.sizeBreakdown.skippedImageReasons).length > 0 && (
+                  <div className="col-span-2 pl-3 -mt-0.5 space-y-0.5 text-[10px] text-slate-600">
+                    {Object.entries(specs.sizeBreakdown.skippedImageReasons)
+                      .sort((a, b) => b[1].bytes - a[1].bytes)
+                      .map(([reason, stats]) => (
+                        <div key={reason} className="flex items-center justify-between gap-2">
+                          <span className="truncate">· {reason}</span>
+                          <span className="font-mono tabular-nums shrink-0 text-slate-700">
+                            {stats.count} ({formatMb(stats.bytes)})
+                          </span>
+                        </div>
+                      ))}
+                  </div>
+                )}
               </>
             )}
 
@@ -3344,6 +4713,18 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             <span className="font-mono tabular-nums text-slate-900">
               {formatMb(specs.sizeBreakdown.otherBytes)}
             </span>
+            {specs.sizeBreakdown.otherTopCategories.length > 0 && (
+              <div className="col-span-2 pl-3 -mt-0.5 space-y-0.5 text-[10px] text-slate-600">
+                {specs.sizeBreakdown.otherTopCategories.map((cat) => (
+                  <div key={cat.label} className="flex items-center justify-between gap-2">
+                    <span className="truncate">· {cat.label}</span>
+                    <span className="font-mono tabular-nums shrink-0 text-slate-700">
+                      {cat.count} ({formatMb(cat.bytes)})
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {isVectorDominant && (
@@ -3353,10 +4734,13 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           )}
         </div>
 
-        <p className="pt-1.5 mt-1 border-t border-slate-200 text-[11px] text-slate-600 leading-snug">
-          HezPDF editing will be removed for size ({formatMb(specs.hezProjectBytesRemoved)}), but
-          you will not have to save it that way.
-        </p>
+        {(specs.hezProjectBytesRemoved > 0 ||
+          attachments.some((a) => a.isPdf && (a.annotations?.length ?? 0) > 0)) && (
+          <p className="pt-1.5 mt-1 border-t border-slate-200 text-[11px] text-slate-600 leading-snug">
+            HezPDF editing will be removed for size ({formatMb(specs.hezProjectBytesRemoved)}), but
+            you will not have to save it that way.
+          </p>
+        )}
       </div>
     );
   };
@@ -3567,7 +4951,10 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             <button
               type="button"
               disabled={!compressionRelevant}
-              onClick={() => setSelectedCompression('basic')}
+              onClick={() => {
+                userPickedCompressionRef.current = true;
+                setSelectedCompression('basic');
+              }}
               className={`px-2.5 py-1.5 rounded border text-left ${
                 !compressionRelevant
                   ? 'border-slate-200 bg-slate-50 text-slate-400 opacity-50 cursor-not-allowed'
@@ -3581,7 +4968,10 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             <button
               type="button"
               disabled={!compressionRelevant}
-              onClick={() => setSelectedCompression('strong')}
+              onClick={() => {
+                userPickedCompressionRef.current = true;
+                setSelectedCompression('strong');
+              }}
               className={`px-2.5 py-1.5 rounded border text-left ${
                 !compressionRelevant
                   ? 'border-slate-200 bg-slate-50 text-slate-400 opacity-50 cursor-not-allowed'
@@ -3609,7 +4999,10 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             <button
               type="button"
               disabled={!compressionRelevant}
-              onClick={() => setSelectedCompression('cloud')}
+              onClick={() => {
+                userPickedCompressionRef.current = true;
+                setSelectedCompression('cloud');
+              }}
               className={`px-2.5 py-1.5 rounded border text-left ${
                 !compressionRelevant
                   ? 'border-slate-200 bg-slate-50 text-slate-400 opacity-50 cursor-not-allowed'
@@ -3631,6 +5024,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   // =========================================================================
 
   return (
+    <>
     <OverlayPortal id={`email-compress-modal-${activeTabId}`}>
       {({ zIndex, bringToFront }) => (
         <div
@@ -3666,12 +5060,61 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             role="dialog"
             aria-modal="true"
             aria-labelledby={`hez-email-compress-title-${activeTabId}`}
-            className={`w-full max-w-xl max-h-[calc(100vh-76px)] bg-white rounded-xl shadow-2xl flex flex-col overflow-hidden transition-all ${
+            className={`relative w-full max-w-xl max-h-[calc(100vh-76px)] bg-white rounded-xl shadow-2xl flex flex-col overflow-hidden transition-all ${
               isModalDragHovering
-                ? 'border-2 border-blue-500 ring-4 ring-blue-500/25'
+                ? step === 2 && !showAllSettings
+                  ? 'border-2 border-amber-400 ring-4 ring-amber-400/25'
+                  : 'border-2 border-blue-500 ring-4 ring-blue-500/25'
                 : 'border border-slate-200'
             }`}
           >
+            {/* FULL-MODAL STEP-AWARE DRAG OVERLAY */}
+            {isModalDragHovering && (
+              <div
+                className={`pointer-events-none absolute inset-0 z-30 flex items-center justify-center p-6 backdrop-blur-[2px] ${
+                  step === 2 && !showAllSettings ? 'bg-amber-50/90' : 'bg-blue-50/90'
+                }`}
+              >
+                <div
+                  className={`w-full max-w-md rounded-2xl border-2 border-dashed px-6 py-8 text-center shadow-lg ${
+                    step === 2 && !showAllSettings
+                      ? 'border-amber-400 bg-white/90 text-amber-950'
+                      : 'border-blue-400 bg-white/90 text-blue-950'
+                  }`}
+                >
+                  <div
+                    className={`mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full ${
+                      step === 2 && !showAllSettings
+                        ? 'bg-amber-100 text-amber-700'
+                        : 'bg-blue-100 text-blue-700'
+                    }`}
+                  >
+                    {step === 2 && !showAllSettings ? (
+                      <FolderOpen className="w-6 h-6" />
+                    ) : (
+                      <Upload className="w-6 h-6" />
+                    )}
+                  </div>
+                  <div className="text-sm font-bold">
+                    {step === 2 && !showAllSettings
+                      ? 'Drop a destination folder here'
+                      : 'Drop files here to add as attachments'}
+                  </div>
+                  <div
+                    className={`mt-1 text-xs ${
+                      step === 2 && !showAllSettings ? 'text-amber-800/90' : 'text-blue-800/90'
+                    }`}
+                  >
+                    {step === 2 && !showAllSettings
+                      ? 'Sets where your file will be saved'
+                      : step === 1 && !showAllSettings
+                      ? 'Open tabs will ask for pages & save options next; other files queue for Step 3'
+                      : 'PDFs, images, and any other files'}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* PERSISTENT TOP HEADER (EVERY STEP) */}
             <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200 bg-slate-50">
               <div className="flex items-center gap-2 min-w-0">
@@ -3739,18 +5182,6 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
               </div>
             </div>
 
-            {/* STEP-AWARE DRAG HIGHLIGHT BANNER */}
-            {isModalDragHovering && (
-              <div className="shrink-0 flex items-center justify-center gap-2 px-4 py-2 bg-blue-600 text-white text-xs font-semibold">
-                <Upload className="w-3.5 h-3.5 shrink-0" />
-                <span>
-                  {step === 2 && !showAllSettings
-                    ? 'Drop a folder here to set the save location'
-                    : 'Drop files here to add as attachments'}
-                </span>
-              </div>
-            )}
-
             {/* SCROLLABLE BODY */}
             <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
               {modalDropNotice && (
@@ -3805,7 +5236,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                           type="button"
                           onClick={handleSelectScopeAll}
                           className={`w-full flex items-center justify-between gap-3 px-3.5 py-3 rounded-lg border text-left transition-colors cursor-pointer group ${
-                            editingAttachmentId && activeScope.kind === 'all'
+                            (step1HasPreselection || Boolean(editingAttachmentId)) &&
+                            activeScope.kind === 'all'
                               ? 'border-blue-400 bg-blue-50/40 hover:bg-blue-50/70'
                               : 'border-slate-200 bg-white hover:border-blue-400 hover:bg-blue-50/50'
                           }`}
@@ -3826,7 +5258,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                           type="button"
                           onClick={handleSelectScopeCurrent}
                           className={`w-full flex items-center justify-between gap-3 px-3.5 py-3 rounded-lg border text-left transition-colors cursor-pointer group ${
-                            editingAttachmentId && activeScope.kind === 'current'
+                            (step1HasPreselection || Boolean(editingAttachmentId)) &&
+                            activeScope.kind === 'current'
                               ? 'border-blue-400 bg-blue-50/40 hover:bg-blue-50/70'
                               : 'border-slate-200 bg-white hover:border-blue-400 hover:bg-blue-50/50'
                           }`}
@@ -3849,7 +5282,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                             type="button"
                             onClick={() => handleSelectScopeQueue(q)}
                             className={`w-full flex items-center justify-between gap-3 px-3.5 py-3 rounded-lg border text-left transition-colors cursor-pointer group ${
-                              editingAttachmentId &&
+                              (step1HasPreselection || Boolean(editingAttachmentId)) &&
                               activeScope.kind === 'queue' &&
                               activeScope.queueName === q.name
                                 ? 'border-blue-400 bg-blue-50/40 hover:bg-blue-50/70'
@@ -3872,7 +5305,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                         {/* These pages: inline range input + Enter/arrow trigger */}
                         <div
                           className={`rounded-lg border px-3.5 py-3 space-y-2 ${
-                            editingAttachmentId && activeScope.kind === 'custom'
+                            (step1HasPreselection || Boolean(editingAttachmentId)) &&
+                            activeScope.kind === 'custom'
                               ? 'border-blue-400 bg-blue-50/40'
                               : 'border-slate-200 bg-white'
                           }`}
@@ -3913,6 +5347,29 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                           {step1Error}
                         </div>
                       )}
+
+                      {totalStep1Queued > 0 && (
+                        <div className="inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-[11px] font-medium text-blue-800">
+                          <Paperclip className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                          <span>
+                            {step1QueuedOpenTabs.length > 0 && step1QueuedAttachments.length === 0
+                              ? `${step1QueuedOpenTabs.length} open ${
+                                  step1QueuedOpenTabs.length === 1 ? 'tab' : 'tabs'
+                                } queued — will ask for pages, name & folder next`
+                              : step1QueuedOpenTabs.length > 0 && step1QueuedAttachments.length > 0
+                              ? `${step1QueuedOpenTabs.length} open ${
+                                  step1QueuedOpenTabs.length === 1 ? 'tab' : 'tabs'
+                                } queued (pages, name & folder next) + ${
+                                  step1QueuedAttachments.length
+                                } extra ${
+                                  step1QueuedAttachments.length === 1 ? 'file' : 'files'
+                                } queued for Step 3`
+                              : `${step1QueuedAttachments.length} extra ${
+                                  step1QueuedAttachments.length === 1 ? 'file' : 'files'
+                                } queued — will appear in Step 3`}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -3921,18 +5378,13 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                   {/* ============================================================ */}
                   {step === 2 && editingExternalAttachment && (
                     <div className="space-y-4">
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <h4 className="text-sm font-semibold text-slate-900">
-                            Edit Attachment Filename
-                          </h4>
-                          <p className="text-[11px] text-slate-500">
-                            External file · Updates how this file is named when attached
-                          </p>
-                        </div>
-                        <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
-                          {formatMb(editingExternalAttachment.originalSizeBytes)}
-                        </span>
+                      <div>
+                        <h4 className="text-sm font-semibold text-slate-900">
+                          Edit Attachment Filename
+                        </h4>
+                        <p className="text-[11px] text-slate-500">
+                          External file · Updates how this file is named when attached
+                        </p>
                       </div>
 
                       <div className="space-y-1">
@@ -3942,22 +5394,25 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                         >
                           Attachment Filename
                         </label>
-                        <input
-                          id={`hez-email-ext-filename-${activeTabId}`}
-                          type="text"
-                          value={step2FileName}
-                          onChange={(e) => {
-                            setStep2FileName(e.target.value);
-                            if (step2Error) setStep2Error(null);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              handleStep2SaveExternalEdit();
-                            }
-                          }}
-                          className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:border-blue-500"
-                        />
+                        <div className="relative">
+                          <input
+                            id={`hez-email-ext-filename-${activeTabId}`}
+                            type="text"
+                            value={step2FileName}
+                            onChange={(e) => {
+                              setStep2FileName(e.target.value);
+                              if (step2Error) setStep2Error(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleStep2SaveExternalEdit();
+                              }
+                            }}
+                            className="w-full pl-3 pr-8 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:border-blue-500"
+                          />
+                          <Pencil className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
+                        </div>
                       </div>
 
                       {editingExternalAttachment.savedPath && (
@@ -3974,35 +5429,16 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                           {step2Error}
                         </div>
                       )}
-
-                      <div className="flex items-center gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={handleStep2SaveExternalEdit}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                          <span>Save Changes</span>
-                        </button>
-                      </div>
                     </div>
                   )}
 
                   {step === 2 && !editingExternalAttachment && (
                     <div className="space-y-4">
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <h4 className="text-sm font-semibold text-slate-900">
-                            Name, Location &amp; Save
-                          </h4>
-                          <p className="text-[11px] text-slate-500">
-                            {activeScope.label}
-                            {!isAllPagesScope ? ' · Saves as a new copy (open tab unchanged)' : ''}
-                          </p>
-                        </div>
-                        <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
-                          {formatMb(activeTarget.pdfBytes.byteLength)}
-                        </span>
+                      <div>
+                        <h4 className="text-sm font-semibold text-slate-900">
+                          {activeScope.label}
+                          {!isAllPagesScope ? ' · Saves as a new copy (open tab unchanged)' : ''}
+                        </h4>
                       </div>
 
                       {/* Mismatched Save As filename warning banner */}
@@ -4021,18 +5457,21 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                         >
                           Filename
                         </label>
-                        <input
-                          id={`hez-email-filename-${activeTabId}`}
-                          type="text"
-                          value={step2FileName}
-                          disabled={step2Busy}
-                          onChange={(e) => {
-                            setStep2FileName(e.target.value);
-                            setOverwriteTargetPath(null);
-                            if (step2Error) setStep2Error(null);
-                          }}
-                          className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:border-blue-500 disabled:opacity-50"
-                        />
+                        <div className="relative">
+                          <input
+                            id={`hez-email-filename-${activeTabId}`}
+                            type="text"
+                            value={step2FileName}
+                            disabled={step2Busy}
+                            onChange={(e) => {
+                              setStep2FileName(e.target.value);
+                              setOverwriteTargetPath(null);
+                              if (step2Error) setStep2Error(null);
+                            }}
+                            className="w-full pl-3 pr-8 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:border-blue-500 disabled:opacity-50"
+                          />
+                          <Pencil className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
+                        </div>
                       </div>
 
                       {/* Rename vs Save a Copy branch (only for All pages + existing file + edited filename) */}
@@ -4078,18 +5517,14 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
                       {/* Folder Crumbs */}
                       <div className="space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold text-slate-700">Folder</span>
-                          <span className="text-[11px] text-slate-400">
-                            Click any folder to Save As there
-                          </span>
-                        </div>
+                        <span className="block text-xs font-semibold text-slate-700">Folder</span>
 
                         <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-2.5">
                           {folderCrumbs.length > 0 ? (
                             <div className="flex flex-wrap items-center gap-1 text-xs">
                               {folderCrumbs.map((crumb, idx) => {
                                 const isLast = idx === folderCrumbs.length - 1;
+                                const isDownloads = crumb.label.trim().toLowerCase() === 'downloads';
                                 return (
                                   <React.Fragment key={`${crumb.fullPath}-${idx}`}>
                                     {idx > 0 && (
@@ -4098,11 +5533,15 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                                     <button
                                       type="button"
                                       disabled={step2Busy}
-                                      title={`Save As in ${crumb.fullPath}`}
+                                      title="Click to save to this folder"
                                       onClick={() => void handleStep2SaveAsInDir(crumb.fullPath)}
                                       className={`transition-colors cursor-pointer disabled:opacity-50 ${
                                         isLast
-                                          ? 'px-2.5 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-blue-800 font-bold hover:bg-blue-100'
+                                          ? isDownloads
+                                            ? 'px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-300 text-amber-800 font-bold hover:bg-amber-100'
+                                            : 'px-2.5 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-blue-800 font-bold hover:bg-blue-100'
+                                          : isDownloads
+                                          ? 'px-1.5 py-0.5 rounded text-amber-700 hover:bg-amber-50 hover:text-amber-900 font-semibold'
                                           : 'px-1.5 py-0.5 rounded text-slate-700 hover:bg-slate-200/70 hover:text-slate-900 font-medium'
                                       }`}
                                     >
@@ -4193,88 +5632,6 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                             {step2Error}
                           </div>
                         )}
-
-                        {/* Action buttons under crumbs */}
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          <button
-                            type="button"
-                            disabled={step2Busy}
-                            onClick={() => void handleStep2SaveAsInDir()}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
-                          >
-                            <FolderOpen className="w-3.5 h-3.5 text-slate-600" />
-                            <span>Pick Folder</span>
-                          </button>
-
-                          {step2SavedReadyToContinue ? (
-                            <button
-                              type="button"
-                              disabled={step2Busy}
-                              onClick={() => void handleStep2Save()}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
-                            >
-                              <span>Continue</span>
-                              <ArrowRight className="w-3.5 h-3.5" />
-                            </button>
-                          ) : isCleanSavedAllPages ? (
-                            <>
-                              <button
-                                type="button"
-                                disabled={step2Busy}
-                                onClick={() => void handleStep2ContinueWithoutSaving()}
-                                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
-                              >
-                                <span>Continue</span>
-                                <ArrowRight className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={step2Busy}
-                                onClick={() => void handleStep2Save()}
-                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
-                              >
-                                <Save className="w-3.5 h-3.5" />
-                                <span>Save</span>
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={step2Busy}
-                              onClick={() => void handleStep2Save()}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
-                            >
-                              {step2Busy ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <Save className="w-3.5 h-3.5" />
-                              )}
-                              <span>
-                                {overwriteTargetPath
-                                  ? 'Overwrite & Continue'
-                                  : showRenameVsCopyChoice && step2EditMode === 'rename'
-                                  ? 'Rename & Continue'
-                                  : showRenameVsCopyChoice && step2EditMode === 'save-copy'
-                                  ? 'Save a Copy'
-                                  : 'Save'}
-                              </span>
-                            </button>
-                          )}
-                        </div>
-
-                        {/* Subtle skip link for dirty / extracted / untitled files */}
-                        {!isCleanSavedAllPages && !step2SavedReadyToContinue && (
-                          <div className="pt-0.5">
-                            <button
-                              type="button"
-                              disabled={step2Busy}
-                              onClick={() => void handleStep2ContinueWithoutSaving()}
-                              className="text-[11px] text-slate-500 hover:text-slate-800 underline underline-offset-2 cursor-pointer disabled:opacity-40"
-                            >
-                              Continue without saving to disk
-                            </button>
-                          </div>
-                        )}
                       </div>
                     </div>
                   )}
@@ -4322,6 +5679,16 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                               <span className="text-[11px] font-mono tabular-nums text-slate-600 mr-1">
                                 {formatMb(att.originalSizeBytes)}
                               </span>
+                              <button
+                                type="button"
+                                disabled={step3Busy}
+                                onClick={() => openAttachmentPreview('step3', att.id)}
+                                title="Preview"
+                                aria-label={`Preview ${att.name}`}
+                                className="p-1 text-slate-500 hover:text-blue-700 rounded border border-slate-200 bg-white hover:bg-blue-50 hover:border-blue-200 transition-colors cursor-pointer disabled:opacity-40"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                              </button>
                               <button
                                 type="button"
                                 disabled={step3Busy}
@@ -4607,51 +5974,85 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                                   : 0;
                               return (
                                 <div
-                                  onClick={() => setSelectedCompression('basic')}
+                                  onClick={() => {
+                                    userPickedCompressionRef.current = true;
+                                    setSelectedCompression('basic');
+                                  }}
                                   className={`rounded-lg border p-3 transition-colors cursor-pointer ${
                                     isSelected
-                                      ? 'border-blue-500 bg-blue-50/40 ring-1 ring-blue-500/30'
+                                      ? 'border-blue-500 bg-blue-50/45 ring-2 ring-blue-500/25'
                                       : 'border-slate-200 bg-white hover:border-slate-300'
                                   }`}
                                 >
                                   <div className="flex items-start justify-between gap-2">
-                                    <div className="space-y-0.5">
-                                      <div className="flex items-center gap-2 flex-wrap">
-                                        <span className="text-xs font-semibold text-slate-900">
-                                          Basic Compression
-                                        </span>
-                                        {fit && (
-                                          <span
-                                            className={`px-2 py-0.5 text-[10px] font-semibold rounded-full border ${fit.className}`}
-                                          >
-                                            {fit.label}
-                                          </span>
+                                    <div className="flex items-start gap-2.5 min-w-0">
+                                      <span
+                                        aria-hidden="true"
+                                        className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-2 transition-colors ${
+                                          isSelected
+                                            ? 'border-blue-600 bg-blue-600'
+                                            : 'border-slate-300 bg-white'
+                                        }`}
+                                      >
+                                        {isSelected && (
+                                          <span className="h-1.5 w-1.5 rounded-full bg-white" />
                                         )}
+                                      </span>
+                                      <div className="space-y-0.5 min-w-0">
+                                        <div className="flex items-center gap-2 flex-wrap">
+                                          <span className="text-xs font-semibold text-slate-900">
+                                            Basic Compression
+                                          </span>
+                                          {fit && (
+                                            <span
+                                              className={`px-2 py-0.5 text-[10px] font-semibold rounded-full border ${fit.className}`}
+                                            >
+                                              {fit.label}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <p className="text-[11px] text-slate-600">
+                                          Usually this is not noticeable.
+                                        </p>
                                       </div>
-                                      <p className="text-[11px] text-slate-600">
-                                        Usually this is not noticeable.
-                                      </p>
                                     </div>
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setOpenSpecsFor((prev) =>
-                                          prev === 'basic' ? null : 'basic'
-                                        );
-                                      }}
-                                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer shrink-0"
-                                    >
-                                      <span>Specs</span>
-                                      {openSpecsFor === 'basic' ? (
-                                        <ChevronUp className="w-3 h-3" />
-                                      ) : (
-                                        <ChevronDown className="w-3 h-3" />
-                                      )}
-                                    </button>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openAttachmentPreview(
+                                            'step4',
+                                            sortedStep4Attachments[0]?.id ?? null,
+                                            'basic'
+                                          );
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 text-[11px] font-medium text-slate-700 cursor-pointer shrink-0"
+                                      >
+                                        <Eye className="w-3 h-3" />
+                                        <span>Preview</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setOpenSpecsFor((prev) =>
+                                            prev === 'basic' ? null : 'basic'
+                                          );
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer shrink-0"
+                                      >
+                                        <span>Specs</span>
+                                        {openSpecsFor === 'basic' ? (
+                                          <ChevronUp className="w-3 h-3" />
+                                        ) : (
+                                          <ChevronDown className="w-3 h-3" />
+                                        )}
+                                      </button>
+                                    </div>
                                   </div>
 
-                                  <div className="mt-2 flex items-center justify-between text-[11px] font-mono tabular-nums">
+                                  <div className="mt-2 pl-6.5 flex items-center justify-between text-[11px] font-mono tabular-nums">
                                     {basicState.status === 'running' ? (
                                       <span className="inline-flex items-center gap-1.5 text-blue-600 font-sans">
                                         <Loader2 className="w-3 h-3 animate-spin" />
@@ -4696,56 +6097,92 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                                   : 0;
                               return (
                                 <div
-                                  onClick={() => setSelectedCompression('strong')}
+                                  onClick={() => {
+                                    userPickedCompressionRef.current = true;
+                                    setSelectedCompression('strong');
+                                  }}
                                   className={`rounded-lg border p-3 transition-colors cursor-pointer ${
                                     isSelected
-                                      ? 'border-blue-500 bg-blue-50/40 ring-1 ring-blue-500/30'
+                                      ? 'border-blue-500 bg-blue-50/45 ring-2 ring-blue-500/25'
                                       : 'border-slate-200 bg-white hover:border-slate-300'
                                   }`}
                                 >
                                   <div className="flex items-start justify-between gap-2">
-                                    <div className="space-y-0.5">
-                                      <div className="flex items-center gap-2 flex-wrap">
-                                        <span className="text-xs font-semibold text-slate-900">
-                                          Strong Compression
-                                        </span>
-                                        {fit && (
-                                          <span
-                                            className={`px-2 py-0.5 text-[10px] font-semibold rounded-full border ${fit.className}`}
-                                          >
-                                            {fit.label}
-                                          </span>
+                                    <div className="flex items-start gap-2.5 min-w-0">
+                                      <span
+                                        aria-hidden="true"
+                                        className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-2 transition-colors ${
+                                          isSelected
+                                            ? 'border-blue-600 bg-blue-600'
+                                            : 'border-slate-300 bg-white'
+                                        }`}
+                                      >
+                                        {isSelected && (
+                                          <span className="h-1.5 w-1.5 rounded-full bg-white" />
                                         )}
-                                        {strongKeepColor === false && (
-                                          <span className="px-2 py-0.5 text-[10px] font-semibold rounded-full border border-slate-300 bg-slate-100 text-slate-800">
-                                            Grayscale mode on
+                                      </span>
+                                      <div className="space-y-0.5 min-w-0">
+                                        <div className="flex items-center gap-2 flex-wrap">
+                                          <span className="text-xs font-semibold text-slate-900">
+                                            Strong Compression
                                           </span>
-                                        )}
+                                          {fit && (
+                                            <span
+                                              className={`px-2 py-0.5 text-[10px] font-semibold rounded-full border ${fit.className}`}
+                                            >
+                                              {fit.label}
+                                            </span>
+                                          )}
+                                          {strongKeepColor === false && (
+                                            <span className="px-2 py-0.5 text-[10px] font-semibold rounded-full border border-slate-300 bg-slate-100 text-slate-800">
+                                              Grayscale mode on
+                                            </span>
+                                          )}
+                                        </div>
+                                        <p className="text-[11px] text-slate-600">
+                                          This is noticeably low quality, but very small file size.
+                                        </p>
                                       </div>
-                                      <p className="text-[11px] text-slate-600">
-                                        This is noticeably low quality, but very small file size.
-                                      </p>
                                     </div>
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setOpenSpecsFor((prev) =>
-                                          prev === 'strong' ? null : 'strong'
-                                        );
-                                      }}
-                                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer shrink-0"
-                                    >
-                                      <span>Specs</span>
-                                      {openSpecsFor === 'strong' ? (
-                                        <ChevronUp className="w-3 h-3" />
-                                      ) : (
-                                        <ChevronDown className="w-3 h-3" />
-                                      )}
-                                    </button>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openAttachmentPreview(
+                                            'step4',
+                                            sortedStep4Attachments[0]?.id ?? null,
+                                            strongKeepColor === false
+                                              ? 'strong-gray'
+                                              : 'strong-color'
+                                          );
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 text-[11px] font-medium text-slate-700 cursor-pointer shrink-0"
+                                      >
+                                        <Eye className="w-3 h-3" />
+                                        <span>Preview</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setOpenSpecsFor((prev) =>
+                                            prev === 'strong' ? null : 'strong'
+                                          );
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer shrink-0"
+                                      >
+                                        <span>Specs</span>
+                                        {openSpecsFor === 'strong' ? (
+                                          <ChevronUp className="w-3 h-3" />
+                                        ) : (
+                                          <ChevronDown className="w-3 h-3" />
+                                        )}
+                                      </button>
+                                    </div>
                                   </div>
 
-                                  <div className="mt-2 flex items-center justify-between text-[11px] font-mono tabular-nums">
+                                  <div className="mt-2 pl-6.5 flex items-center justify-between text-[11px] font-mono tabular-nums">
                                     {activeStrongVariant.status === 'running' ? (
                                       <span className="inline-flex items-center gap-1.5 text-blue-600 font-sans">
                                         <Loader2 className="w-3 h-3 animate-spin" />
@@ -4820,31 +6257,69 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                               const isSelected = selectedCompression === 'cloud';
                               return (
                                 <div
-                                  onClick={() => setSelectedCompression('cloud')}
+                                  onClick={() => {
+                                    userPickedCompressionRef.current = true;
+                                    setSelectedCompression('cloud');
+                                  }}
                                   className={`rounded-lg border p-3 transition-colors cursor-pointer ${
                                     isSelected
-                                      ? 'border-blue-500 bg-blue-50/40 ring-1 ring-blue-500/30'
+                                      ? 'border-blue-500 bg-blue-50/45 ring-2 ring-blue-500/25'
                                       : recommendCloudUpload
-                                      ? 'border-blue-400 bg-blue-50/50 ring-1 ring-blue-400/25 hover:border-blue-500'
+                                      ? 'border-amber-300 bg-amber-50/35 hover:border-amber-400'
                                       : 'border-slate-200 bg-white hover:border-slate-300'
                                   }`}
                                 >
                                   <div className="flex items-start justify-between gap-2">
-                                    <div className="space-y-0.5">
-                                      <div className="flex items-center gap-2 flex-wrap">
-                                        <span className="text-xs font-semibold text-slate-900">
-                                          Don&apos;t compress — I will upload to the cloud
-                                        </span>
-                                        {recommendCloudUpload && (
-                                          <span className="px-2 py-0.5 text-[10px] font-semibold rounded-full border border-blue-200 bg-blue-100 text-blue-800">
-                                            Recommended — file is over 25.00 MB
-                                          </span>
+                                    <div className="flex items-start gap-2.5 min-w-0">
+                                      <span
+                                        aria-hidden="true"
+                                        className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-2 transition-colors ${
+                                          isSelected
+                                            ? 'border-blue-600 bg-blue-600'
+                                            : 'border-slate-300 bg-white'
+                                        }`}
+                                      >
+                                        {isSelected && (
+                                          <span className="h-1.5 w-1.5 rounded-full bg-white" />
                                         )}
+                                      </span>
+                                      <div className="space-y-0.5 min-w-0">
+                                        <div className="flex items-center gap-2 flex-wrap">
+                                          <span className="text-xs font-semibold text-slate-900">
+                                            Don&apos;t compress — I will upload to the cloud
+                                          </span>
+                                          {recommendCloudUpload && (
+                                            <span
+                                              className={`px-2 py-0.5 text-[10px] font-semibold rounded-full border ${
+                                                isSelected
+                                                  ? 'border-amber-300 bg-amber-100/90 text-amber-900'
+                                                  : 'border-amber-300 bg-amber-100/80 text-amber-900'
+                                              }`}
+                                            >
+                                              Recommended — file is over 25.00 MB
+                                            </span>
+                                          )}
+                                        </div>
+                                        <p className="text-[11px] text-slate-600">
+                                          Keeps lossless quality ({formatMb(losslessTotalBytes)})
+                                        </p>
                                       </div>
-                                      <p className="text-[11px] text-slate-600">
-                                        Keeps lossless quality ({formatMb(losslessTotalBytes)})
-                                      </p>
                                     </div>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openAttachmentPreview(
+                                          'step4',
+                                          sortedStep4Attachments[0]?.id ?? null,
+                                          'original'
+                                        );
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 text-[11px] font-medium text-slate-700 cursor-pointer shrink-0"
+                                    >
+                                      <Eye className="w-3 h-3" />
+                                      <span>Preview</span>
+                                    </button>
                                   </div>
                                 </div>
                               );
@@ -4868,34 +6343,66 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                     <div className="space-y-4">
                       {/* Header */}
                       <div className="flex items-center justify-between gap-2">
-                        <h4 className="text-sm font-semibold text-slate-900">
-                          {isCloudUploadFinal
-                            ? `Ready to Upload (${fileCount} ${fileCount === 1 ? 'file' : 'files'})`
-                            : `Ready to Attach (${fileCount} ${fileCount === 1 ? 'file' : 'files'})`}
-                        </h4>
-                        {fileCount >= 2 && (
-                          <span className="text-xs font-mono tabular-nums font-semibold text-slate-700">
-                            Total: {formatMb(stagedTotalBytes)}
-                          </span>
-                        )}
+                        <div className="flex items-center gap-2 min-w-0">
+                          <h4 className="text-sm font-semibold text-slate-900 truncate">
+                            {isCloudUploadFinal
+                              ? `Ready to Upload (${fileCount} ${fileCount === 1 ? 'file' : 'files'})`
+                              : `Ready to Attach (${fileCount} ${fileCount === 1 ? 'file' : 'files'})`}
+                          </h4>
+                          {isStagingFinalAdditions && (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-blue-600 font-medium shrink-0">
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              Adding...
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {fileCount >= 2 && (
+                            <span className="text-xs font-mono tabular-nums font-semibold text-slate-700">
+                              Total: {formatMb(stagedTotalBytes)}
+                            </span>
+                          )}
+                          {stagedFiles.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={isStagingFinalAdditions}
+                              onClick={() => openAttachmentPreview('final', stagedFiles[0]?.id ?? null)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 text-[11px] font-medium text-slate-700 transition-colors cursor-pointer disabled:opacity-40"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>Preview</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
 
-                      {/* Compact Monospace File Row(s) — trimmed saved path + MB, NO Compressed pill */}
+                      {/* Compact Monospace File Row(s) — plaintext trimmed folder + filename + MB */}
                       <div className="rounded-lg border border-slate-200 bg-slate-50 divide-y divide-slate-200/80 overflow-hidden">
                         {stagedFiles.map((f) => (
                           <div
                             key={f.id}
-                            className="flex items-center justify-between gap-3 px-3 py-2 font-mono text-[11px]"
+                            className="flex items-center justify-between gap-2.5 px-3 py-2 font-mono text-[11px]"
                           >
                             <span
-                              className="text-slate-800 truncate select-all"
+                              className="text-slate-800 truncate select-all min-w-0"
                               title={f.displayPath}
                             >
                               {f.displayPath}
                             </span>
-                            <span className="text-slate-600 tabular-nums shrink-0">
-                              {formatMb(f.sizeBytes)}
-                            </span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-slate-600 tabular-nums">
+                                {formatMb(f.sizeBytes)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => openAttachmentPreview('final', f.id)}
+                                title="Preview"
+                                aria-label={`Preview ${f.name}`}
+                                className="p-1 text-slate-500 hover:text-blue-700 rounded border border-slate-200 bg-white hover:bg-blue-50 hover:border-blue-200 transition-colors cursor-pointer font-sans"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -4973,8 +6480,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                       {hasLossyCompressedOutput && (
                         <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 flex items-center justify-between gap-3">
                           <p className="text-[11px] text-slate-700 leading-snug">
-                            The uncompressed file is saved at the location above; if you&apos;d like
-                            the compressed (uneditable) file saved, click here before closing.
+                            {lossyOutputHasSavedLocation
+                              ? "The uncompressed file is saved at the location above; if you'd like the compressed (uneditable) file saved, click here before closing."
+                              : "The uncompressed file has not been saved to disk; if you'd like the compressed (uneditable) file saved, click here before closing."}
                           </p>
                           <button
                             type="button"
@@ -5005,17 +6513,19 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
             {/* FOOTER */}
             {(showBackButton ||
+              (step === 1 && step1HasPreselection && !showAllSettings) ||
+              step === 2 ||
               step === 'final' ||
               (step === 4 && losslessState.status === 'done') ||
               showAllSettings) && (
               <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2.5 border-t border-slate-200 bg-slate-50">
-                <div>
+                <div className="shrink-0">
                   {showBackButton && (
                     <button
                       type="button"
                       disabled={isAnyBlockingWork}
                       onClick={handleBack}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium text-slate-700 hover:bg-slate-200/70 transition-colors cursor-pointer disabled:opacity-40"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium text-slate-700 hover:bg-slate-200/70 transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
                     >
                       <ArrowLeft className="w-3.5 h-3.5" />
                       <span>Back</span>
@@ -5023,15 +6533,154 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                   )}
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap justify-end">
                   {showAllSettings && (
                     <button
                       type="button"
                       onClick={() => setShowAllSettings(false)}
-                      className="px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer"
+                      className="px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
                     >
                       Done Reviewing
                     </button>
+                  )}
+
+                  {!showAllSettings && step === 1 && step1HasPreselection && (
+                    <button
+                      type="button"
+                      onClick={handleStep1ContinuePreselected}
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <span>Continue</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+
+                  {!showAllSettings && step === 2 && editingExternalAttachment && (
+                    <button
+                      type="button"
+                      onClick={handleStep2SaveExternalEdit}
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Save Changes</span>
+                    </button>
+                  )}
+
+                  {!showAllSettings && step === 2 && !editingExternalAttachment && (
+                    <>
+                      {!isCleanSavedAllPages && !step2SavedReadyToContinue && (
+                        <button
+                          type="button"
+                          disabled={step2Busy}
+                          onClick={() => void handleStep2ContinueWithoutSaving()}
+                          className="text-[11px] text-slate-500 hover:text-slate-800 underline underline-offset-2 cursor-pointer disabled:opacity-40 whitespace-nowrap mr-1"
+                        >
+                          Continue without saving to disk
+                        </button>
+                      )}
+
+                      {step2SavedReadyToContinue ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={step2Busy}
+                            onClick={() => void handleStep2SaveAsInDir()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 text-slate-600" />
+                            <span>Pick Folder</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={step2Busy}
+                            onClick={() => void handleStep2Save()}
+                            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                          >
+                            <span>Continue</span>
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      ) : isCleanSavedAllPages ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={step2Busy}
+                            onClick={() => void handleStep2SaveAsInDir()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 text-slate-600" />
+                            <span>Pick Folder</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={step2Busy}
+                            onClick={() => void handleStep2ContinueWithoutSaving()}
+                            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                          >
+                            <span>Continue</span>
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      ) : isExtractedOrUntitled && !overwriteTargetPath ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={step2Busy}
+                            onClick={() => void handleStep2Save()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                          >
+                            {step2Busy ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Save className="w-3.5 h-3.5 text-slate-600" />
+                            )}
+                            <span>Save</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={step2Busy}
+                            onClick={() => void handleStep2SaveAsInDir()}
+                            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                            <span>Pick Name &amp; Folder</span>
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={step2Busy}
+                            onClick={() => void handleStep2SaveAsInDir()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 text-slate-600" />
+                            <span>Pick Folder</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={step2Busy}
+                            onClick={() => void handleStep2Save()}
+                            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                          >
+                            {step2Busy ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Save className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {overwriteTargetPath
+                                ? 'Overwrite & Continue'
+                                : showRenameVsCopyChoice && step2EditMode === 'rename'
+                                ? 'Rename & Continue'
+                                : showRenameVsCopyChoice && step2EditMode === 'save-copy'
+                                ? 'Save a Copy'
+                                : 'Save'}
+                            </span>
+                          </button>
+                        </>
+                      )}
+                    </>
                   )}
 
                   {!showAllSettings && step === 4 && losslessState.status === 'done' && (
@@ -5044,7 +6693,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                           activeStrongVariant.status === 'running')
                       }
                       onClick={() => void handleProceedFromStep4()}
-                      className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40"
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
                     >
                       {step4Busy ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -5059,7 +6708,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                       type="button"
                       disabled={isAnyBlockingWork}
                       onClick={handleRequestClose}
-                      className="px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40"
+                      className="px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
                     >
                       Done
                     </button>
@@ -5071,5 +6720,23 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
         </div>
       )}
     </OverlayPortal>
+    {previewState && (
+      <AttachmentPreviewModal
+        isOpen={Boolean(previewState)}
+        source={previewState.source}
+        items={previewItems}
+        initialItemId={previewState.initialItemId}
+        initialTier={previewState.initialTier}
+        tierTotals={previewState.source === 'step4' ? previewTierTotals : undefined}
+        pageCacheBudgetMb={pageCacheBudgetMb}
+        cachedDocRef={previewDocCacheRef}
+        onRequestTierCompute={handleRequestPreviewTierCompute}
+        onUseCompressionTier={
+          previewState.source === 'step4' ? handleUsePreviewCompressionTier : undefined
+        }
+        onClose={() => setPreviewState(null)}
+      />
+    )}
+    </>
   );
 };
