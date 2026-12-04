@@ -30,6 +30,7 @@ import {
 import { normalizeImportedPageGroups } from './pageGroups';
 import { sanitizePageQueues } from './pageQueues';
 import { ingestPdfAnnotations } from './pdfIngestion';
+import { pruneUnreferencedObjects } from './pdfCompression';
 import { flattenAnnotationsToPdf } from './pdfOperations';
 import {
   createPdfJsLoadingTask,
@@ -1000,6 +1001,25 @@ export async function exportPdfWithHezProject(params: {
   const hezStream = outDoc.context.flateStream(jsonBytes);
   const hezStreamRef = outDoc.context.register(hezStream);
   outDoc.catalog.set(PDFName.of(HEZ_CATALOG_KEY), hezStreamRef);
+
+  // Safe lossless cleanup on normal save: strip embedded page thumbnails and private app bloat
+  // while preserving /HezProject, /HezOverlay, annotations/forms, outlines, tags, user attachments, and metadata/XMP.
+  outDoc.catalog.delete(PDFName.of('PieceInfo'));
+  outDoc.catalog.delete(PDFName.of('SpiderInfo'));
+  for (const page of outDoc.getPages()) {
+    page.node.delete(PDFName.of('Thumb'));
+    page.node.delete(PDFName.of('PieceInfo'));
+    page.node.delete(PDFName.of('SpiderInfo'));
+  }
+  for (const [, obj] of outDoc.context.enumerateIndirectObjects()) {
+    if (!(obj instanceof PDFStream)) continue;
+    const subtype = resolvePdfObj(outDoc, obj.dict.get(PDFName.of('Subtype')));
+    if (subtype instanceof PDFName && subtype.decodeText() === 'Form') {
+      obj.dict.delete(PDFName.of('PieceInfo'));
+      obj.dict.delete(PDFName.of('SpiderInfo'));
+    }
+  }
+  pruneUnreferencedObjects(outDoc);
 
   const finalBytes = await outDoc.save({ useObjectStreams: true });
   console.debug(`[HezPDF] Saved .hez project (${sanitizedAnnotations.length} annotations)`);

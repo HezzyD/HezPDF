@@ -8146,7 +8146,7 @@ export default function App() {
   // Detach a dragged tab into a new HezPDF desktop window while preserving unsaved editable .hez state
   const handleDetachTabToNewWindow = async (tabId: string): Promise<void> => {
     const desktop = getDesktopBridge();
-    if (!desktop?.openFilesInNewWindow) return;
+    if (!desktop) return;
 
     const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
     if (snapshotTabs.length < 2) return;
@@ -8156,7 +8156,13 @@ export default function App() {
     try {
       const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
       const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
-      if (!workingBytes) return;
+      if (!workingBytes || workingBytes.byteLength === 0) {
+        await desktop.openNewBlankWindow?.({ dropAtCursor: true });
+        executeCloseDocTab(tab.id);
+        return;
+      }
+
+      if (!desktop.openFilesInNewWindow) return;
 
       const isDirty = Boolean(dirtyTabIdsRef.current[tab.id]);
       const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
@@ -20184,10 +20190,23 @@ export default function App() {
   updateDragHoverFromPointRef.current = updateDragHoverFromPoint;
   const effectiveInsertionModeRef = useRef<boolean>(false);
   effectiveInsertionModeRef.current = effectiveInsertionMode;
+  const emailModalOpenRef = useRef<boolean>(false);
+  emailModalOpenRef.current = emailModalOpen;
+
+  useEffect(() => {
+    if (emailModalOpen) {
+      nativeDragRejectedRef.current = false;
+      clearAllDragHoverState();
+    }
+  }, [emailModalOpen, clearAllDragHoverState]);
 
   // Capture window-level HTML5 file drags even when a portaled modal (e.g. Print Studio) is under the pointer
   useEffect(() => {
     const onWindowDragOver = (e: DragEvent) => {
+      if (emailModalOpenRef.current) {
+        clearAllDragHoverState();
+        return;
+      }
       if (!e.dataTransfer?.types?.includes('Files')) return;
       e.preventDefault();
       setIsDropZoneActive(true);
@@ -20217,6 +20236,11 @@ export default function App() {
   }, [clearAllDragHoverState]);
 
   handleNativeFileDragRef.current = (evt) => {
+    if (emailModalOpen) {
+      nativeDragRejectedRef.current = false;
+      clearAllDragHoverState();
+      return;
+    }
     if (evt.type === 'leave') {
       nativeDragRejectedRef.current = false;
       clearAllDragHoverState();
@@ -20468,6 +20492,11 @@ export default function App() {
       <div
         className="h-screen w-screen flex flex-col bg-slate-100 text-slate-900 overflow-hidden"
       onDragOver={(e) => {
+        if (emailModalOpen) {
+          e.preventDefault();
+          clearAllDragHoverState();
+          return;
+        }
         e.preventDefault();
         if (e.dataTransfer.types.includes('Files')) {
           setIsDropZoneActive(true);
@@ -20488,6 +20517,11 @@ export default function App() {
         }
       }}
       onDrop={(e) => {
+        if (emailModalOpen) {
+          e.preventDefault();
+          clearAllDragHoverState();
+          return;
+        }
         e.preventDefault();
         const dropX = e.clientX;
         const dropY = e.clientY;

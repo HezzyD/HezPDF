@@ -87,7 +87,7 @@ export interface HezPdfDesktopBridge {
   listPrinters?: () => Promise<DesktopPrinterInfo[]>;
   openPrinterProperties?: (printerName: string) => Promise<void>;
   printPdfNative?: (payload: DesktopNativePrintPayload) => Promise<DesktopNativePrintResult>;
-  openNewBlankWindow?: () => Promise<void>;
+  openNewBlankWindow?: (options?: { dropAtCursor?: boolean }) => Promise<void>;
   openFilesInNewWindow?: (
     files: Array<{ name: string; bytes: Uint8Array; path?: string | null }>,
     options?: { dropAtCursor?: boolean }
@@ -104,7 +104,7 @@ export interface HezPdfDesktopBridge {
   onOpenFilesElsewhereChanged?: (cb: (otherWindowPaths: string[]) => void) => () => void;
   renameFile?: (oldPath: string, newPath: string) => Promise<void>;
   onDesktopRawDrop?: (
-    cb: (items: Array<{ path: string; isDir: boolean; name: string }>) => void
+    cb: (items: Array<{ path: string; isDir: boolean; name: string }>) => boolean | void
   ) => () => void;
 }
 
