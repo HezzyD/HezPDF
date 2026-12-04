@@ -47,6 +47,15 @@ export interface CompressPdfParams {
   signal?: AbortSignal;
 }
 
+export interface PdfSizeBreakdown {
+  vectorAndContentBytes: number;
+  imageBytesTotal: number;
+  skippedImageCount: number;
+  skippedImageBytes: number;
+  fontBytes: number;
+  otherBytes: number;
+}
+
 export interface CompressPdfResult {
   compressedBytes: Uint8Array;
   originalSize: number;
@@ -63,6 +72,27 @@ export interface CompressPdfResult {
   attachmentsBytesBefore: number;
   attachmentsRemovedCount: number;
   attachmentsRemovedBytes: number;
+  sizeBreakdown: PdfSizeBreakdown;
+}
+
+export interface CompressStandaloneImageParams {
+  bytes: Uint8Array;
+  fileName: string;
+  level: PdfCompressionLevel;
+  grayscale?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface CompressStandaloneImageResult {
+  compressedBytes: Uint8Array;
+  outputFileName: string;
+  originalSize: number;
+  compressedSize: number;
+  wasCompressed: boolean;
+  originalWidth: number;
+  originalHeight: number;
+  outputWidth: number;
+  outputHeight: number;
 }
 
 export type PdfCompressionResult = CompressPdfResult;
@@ -641,7 +671,7 @@ function stripStructuralBloat(doc: PDFDocument, level: PdfCompressionLevel): str
  * and deletes any unreachable orphaned objects from `pdfDoc.context` so stripped attachments,
  * thumbnails, `.hez` streams, `PieceInfo`, bookmarks, and tags are genuinely reclaimed from disk.
  */
-function pruneUnreferencedObjects(doc: PDFDocument): void {
+export function pruneUnreferencedObjects(doc: PDFDocument): void {
   const visited = new Set<string>();
   const stack: PDFObject[] = [];
 
@@ -1481,6 +1511,175 @@ async function resampleAndEncodeJpeg(
   }
 }
 
+function computePdfSizeBreakdown(
+  doc: PDFDocument,
+  totalSavedBytes?: number
+): PdfSizeBreakdown {
+  const pageContentRefs = new Set<string>();
+  const fontStreamRefs = new Set<string>();
+  const maskRefs = new Set<string>();
+
+  // 1. Collect all page /Contents stream refs
+  const pages = doc.getPages();
+  for (const page of pages) {
+    const rawContents = page.node.get(PDFName.of('Contents'));
+    if (!rawContents) continue;
+    if (rawContents instanceof PDFRef) {
+      const resolved = doc.context.lookup(rawContents);
+      if (resolved instanceof PDFArray) {
+        for (let i = 0; i < resolved.size(); i++) {
+          const entry = resolved.get(i);
+          if (entry instanceof PDFRef) pageContentRefs.add(entry.toString());
+        }
+      } else {
+        pageContentRefs.add(rawContents.toString());
+      }
+    } else if (rawContents instanceof PDFArray) {
+      for (let i = 0; i < rawContents.size(); i++) {
+        const entry = rawContents.get(i);
+        if (entry instanceof PDFRef) pageContentRefs.add(entry.toString());
+      }
+    }
+  }
+
+  // 2. Collect embedded font stream refs (/FontFile, /FontFile2, /FontFile3) and image mask refs
+  const fontKeys = [PDFName.of('FontFile'), PDFName.of('FontFile2'), PDFName.of('FontFile3')];
+  const allObjects = doc.context.enumerateIndirectObjects();
+
+  const scanDictForFontRefs = (dict: PDFDict) => {
+    for (const key of fontKeys) {
+      const val = dict.get(key);
+      if (val instanceof PDFRef) {
+        fontStreamRefs.add(val.toString());
+      }
+    }
+    const fontDesc = dict.get(PDFName.of('FontDescriptor'));
+    if (fontDesc instanceof PDFDict) {
+      for (const key of fontKeys) {
+        const val = fontDesc.get(key);
+        if (val instanceof PDFRef) {
+          fontStreamRefs.add(val.toString());
+        }
+      }
+    }
+  };
+
+  for (const [, obj] of allObjects) {
+    if (obj instanceof PDFDict) {
+      scanDictForFontRefs(obj);
+    } else if (obj instanceof PDFStream) {
+      scanDictForFontRefs(obj.dict);
+      const subtype = resolvePdfObj(doc, obj.dict.get(PDFName.of('Subtype')));
+      if (subtype instanceof PDFName && subtype.decodeText() === 'Image') {
+        const smask = obj.dict.get(PDFName.of('SMask'));
+        if (smask instanceof PDFRef) maskRefs.add(smask.toString());
+        const mask = obj.dict.get(PDFName.of('Mask'));
+        if (mask instanceof PDFRef) maskRefs.add(mask.toString());
+      }
+    }
+  }
+
+  // 3. Sum stream byte sizes by category across all remaining indirect objects
+  let vectorAndContentBytes = 0;
+  let imageBytesTotal = 0;
+  let skippedImageCount = 0;
+  let skippedImageBytes = 0;
+  let fontBytes = 0;
+  let otherStreamBytes = 0;
+
+  for (const [ref, obj] of allObjects) {
+    if (!(obj instanceof PDFStream)) continue;
+    const streamLen = obj.getContents().byteLength;
+    const refKey = ref.toString();
+
+    if (pageContentRefs.has(refKey)) {
+      vectorAndContentBytes += streamLen;
+      continue;
+    }
+
+    const subtype = resolvePdfObj(doc, obj.dict.get(PDFName.of('Subtype')));
+    const subtypeName = subtype instanceof PDFName ? subtype.decodeText() : '';
+
+    if (subtypeName === 'Form') {
+      vectorAndContentBytes += streamLen;
+      continue;
+    }
+
+    if (subtypeName === 'Image') {
+      imageBytesTotal += streamLen;
+
+      const smaskInData = resolvePdfObj(doc, obj.dict.get(PDFName.of('SMaskInData')));
+      const imageMask = resolvePdfObj(doc, obj.dict.get(PDFName.of('ImageMask')));
+      const isMaskOrTransparent =
+        maskRefs.has(refKey) ||
+        obj.dict.has(PDFName.of('SMask')) ||
+        obj.dict.has(PDFName.of('Mask')) ||
+        (smaskInData instanceof PDFNumber && smaskInData.asNumber() > 0) ||
+        imageMask === PDFBool.True ||
+        (imageMask instanceof PDFBool && imageMask.asBoolean());
+
+      const bpcObj = resolvePdfObj(doc, obj.dict.get(PDFName.of('BitsPerComponent')));
+      const bpc = bpcObj instanceof PDFNumber ? bpcObj.asNumber() : 8;
+      const isNon8Bit = bpc !== 8;
+
+      const csObj = resolvePdfObj(doc, obj.dict.get(PDFName.of('ColorSpace')));
+      const csName =
+        csObj instanceof PDFName
+          ? csObj.decodeText()
+          : csObj instanceof PDFArray && csObj.size() > 0
+          ? (() => {
+              const first = resolvePdfObj(doc, csObj.get(0));
+              return first instanceof PDFName ? first.decodeText() : '';
+            })()
+          : '';
+      const isUnsupportedColorSpace =
+        csName === 'DeviceCMYK' ||
+        csName === 'CMYK' ||
+        csName === 'Indexed' ||
+        csName === 'I' ||
+        resolveSimpleColorSpaceComponents(doc, obj.dict) === null;
+
+      const filters = getFilterList(doc, obj.dict);
+      const hasJpxDecode = filters.some(
+        (f) => f === 'JPXDecode' || f === 'JBIG2Decode' || f === 'CCITTFaxDecode' || f === 'CCF'
+      );
+
+      if (isMaskOrTransparent || isNon8Bit || isUnsupportedColorSpace || hasJpxDecode) {
+        skippedImageCount += 1;
+        skippedImageBytes += streamLen;
+      }
+      continue;
+    }
+
+    if (
+      fontStreamRefs.has(refKey) ||
+      subtypeName === 'Type1C' ||
+      subtypeName === 'CIDFontType0C' ||
+      subtypeName === 'OpenType'
+    ) {
+      fontBytes += streamLen;
+      continue;
+    }
+
+    otherStreamBytes += streamLen;
+  }
+
+  const accountedBytes = vectorAndContentBytes + imageBytesTotal + fontBytes;
+  const otherBytes =
+    typeof totalSavedBytes === 'number'
+      ? Math.max(otherStreamBytes, totalSavedBytes - accountedBytes)
+      : otherStreamBytes;
+
+  return {
+    vectorAndContentBytes,
+    imageBytesTotal,
+    skippedImageCount,
+    skippedImageBytes,
+    fontBytes,
+    otherBytes,
+  };
+}
+
 /**
  * Compresses a PDF document from its original working bytes according to the selected level:
  * - `'lossless'`: Flattens annotations & form fields, strips `.hez` project data, strips embedded
@@ -1766,6 +1965,8 @@ export async function compressPdfDocument(
     updateFieldAppearances: false,
   });
 
+  const sizeBreakdown = computePdfSizeBreakdown(pdfDoc, compressedBytes.byteLength);
+
   throwIfAborted(signal);
   onProgress?.({ current: 100, total: 100, stage: 'Compression complete' });
 
@@ -1785,5 +1986,179 @@ export async function compressPdfDocument(
     attachmentsBytesBefore,
     attachmentsRemovedCount,
     attachmentsRemovedBytes,
+    sizeBreakdown,
   };
+}
+
+// =========================================================================
+// STANDALONE PICTURE COMPRESSION (JPG / PNG / WEBP / BMP)
+// =========================================================================
+
+export function isCompressibleImageFileName(name: string): boolean {
+  return /\.(jpe?g|png|webp|bmp)$/i.test((name || '').trim());
+}
+
+function guessImageMimeFromFileName(fileName: string): string {
+  const lower = (fileName || '').trim().toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  return 'application/octet-stream';
+}
+
+function toJpegOutputFileName(fileName: string): string {
+  const trimmed = (fileName || 'image.jpg').trim() || 'image.jpg';
+  if (/\.(png|webp|bmp)$/i.test(trimmed)) {
+    return trimmed.replace(/\.(png|webp|bmp)$/i, '.jpg');
+  }
+  return trimmed;
+}
+
+async function decodeStandaloneImageBytesToCanvas(
+  bytes: Uint8Array,
+  mimeType: string
+): Promise<HTMLCanvasElement | null> {
+  const safeCopy = new Uint8Array(bytes.byteLength);
+  safeCopy.set(bytes);
+  const blob = new Blob([safeCopy], { type: mimeType });
+
+  if (typeof createImageBitmap === 'function') {
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = await createImageBitmap(blob);
+      if (bitmap.width <= 0 || bitmap.height <= 0) return null;
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) {
+        canvas.width = 0;
+        canvas.height = 0;
+        return null;
+      }
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(bitmap, 0, 0);
+      return canvas;
+    } catch {
+      // Fall through to HTMLImageElement decoder
+    } finally {
+      bitmap?.close();
+    }
+  }
+
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode standalone image'));
+      el.src = url;
+    });
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+    if (width <= 0 || height <= 0) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) {
+      canvas.width = 0;
+      canvas.height = 0;
+      return null;
+    }
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0);
+    return canvas;
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+export async function compressStandaloneImage(
+  params: CompressStandaloneImageParams
+): Promise<CompressStandaloneImageResult> {
+  const { bytes, fileName, level, grayscale = false, signal } = params;
+  throwIfAborted(signal);
+
+  const originalSize = bytes.byteLength;
+  const unchanged = (w = 0, h = 0): CompressStandaloneImageResult => ({
+    compressedBytes: bytes,
+    outputFileName: fileName,
+    originalSize,
+    compressedSize: originalSize,
+    wasCompressed: false,
+    originalWidth: w,
+    originalHeight: h,
+    outputWidth: w,
+    outputHeight: h,
+  });
+
+  if (level === 'lossless' || originalSize === 0) {
+    return unchanged();
+  }
+
+  await yieldToMainThread();
+  throwIfAborted(signal);
+
+  const mimeType = guessImageMimeFromFileName(fileName);
+  const srcCanvas = await decodeStandaloneImageBytesToCanvas(bytes, mimeType);
+  if (!srcCanvas) {
+    return unchanged();
+  }
+
+  const originalWidth = srcCanvas.width;
+  const originalHeight = srcCanvas.height;
+  const longestEdge = Math.max(originalWidth, originalHeight);
+
+  const edgeThreshold = level === 'basic' ? 2000 : 1400;
+  const maxTargetEdge = level === 'basic' ? 1920 : 1280;
+  const jpegQuality = level === 'basic' ? 0.82 : 0.7;
+  const applyGrayscale = level === 'strong' && Boolean(grayscale);
+
+  let outputWidth = originalWidth;
+  let outputHeight = originalHeight;
+  if (longestEdge > edgeThreshold) {
+    const scale = maxTargetEdge / longestEdge;
+    outputWidth = Math.max(1, Math.round(originalWidth * scale));
+    outputHeight = Math.max(1, Math.round(originalHeight * scale));
+  }
+
+  let encodedBytes: Uint8Array | null = null;
+  try {
+    throwIfAborted(signal);
+    encodedBytes = await resampleAndEncodeJpeg(
+      srcCanvas,
+      outputWidth,
+      outputHeight,
+      jpegQuality,
+      applyGrayscale
+    );
+  } finally {
+    srcCanvas.width = 0;
+    srcCanvas.height = 0;
+  }
+
+  throwIfAborted(signal);
+
+  // 10% Safeguard: only keep compressed output if at least 10% smaller than original
+  if (encodedBytes && encodedBytes.byteLength <= originalSize * 0.9) {
+    return {
+      compressedBytes: encodedBytes,
+      outputFileName: toJpegOutputFileName(fileName),
+      originalSize,
+      compressedSize: encodedBytes.byteLength,
+      wasCompressed: true,
+      originalWidth,
+      originalHeight,
+      outputWidth,
+      outputHeight,
+    };
+  }
+
+  return unchanged(originalWidth, originalHeight);
 }
