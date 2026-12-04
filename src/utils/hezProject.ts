@@ -30,7 +30,7 @@ import {
 import { normalizeImportedPageGroups } from './pageGroups';
 import { sanitizePageQueues } from './pageQueues';
 import { ingestPdfAnnotations } from './pdfIngestion';
-import { pruneUnreferencedObjects } from './pdfCompression';
+import { deduplicateIccProfiles, pruneUnreferencedObjects } from './pdfCompression';
 import { flattenAnnotationsToPdf } from './pdfOperations';
 import {
   createPdfJsLoadingTask,
@@ -1019,6 +1019,7 @@ export async function exportPdfWithHezProject(params: {
       obj.dict.delete(PDFName.of('SpiderInfo'));
     }
   }
+  deduplicateIccProfiles(outDoc);
   pruneUnreferencedObjects(outDoc);
 
   const finalBytes = await outDoc.save({ useObjectStreams: true });
