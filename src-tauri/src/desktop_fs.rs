@@ -49,25 +49,29 @@ fn percent_decode(input: &str) -> Result<String, String> {
 
 /// Opens a native file picker filtered to PDF and HezPDF files.
 #[tauri::command]
-pub fn desktop_open_file_dialog(
+pub async fn desktop_open_file_dialog(
     app: tauri::AppHandle,
     multiple: bool,
     default_dir: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let builder = apply_default_dir(app.dialog().file(), default_dir)
-        .add_filter("PDF & HezPDF Files", &["pdf", "hez"]);
+    tauri::async_runtime::spawn_blocking(move || {
+        let builder = apply_default_dir(app.dialog().file(), default_dir)
+            .add_filter("PDF & HezPDF Files", &["pdf", "hez"]);
 
-    if multiple {
-        match builder.blocking_pick_files() {
-            Some(paths) => paths.into_iter().map(file_path_to_string).collect(),
-            None => Ok(Vec::new()),
+        if multiple {
+            match builder.blocking_pick_files() {
+                Some(paths) => paths.into_iter().map(file_path_to_string).collect(),
+                None => Ok(Vec::new()),
+            }
+        } else {
+            match builder.blocking_pick_file() {
+                Some(path) => Ok(vec![file_path_to_string(path)?]),
+                None => Ok(Vec::new()),
+            }
         }
-    } else {
-        match builder.blocking_pick_file() {
-            Some(path) => Ok(vec![file_path_to_string(path)?]),
-            None => Ok(Vec::new()),
-        }
-    }
+    })
+    .await
+    .map_err(|e| format!("Failed to join open file dialog task: {e}"))?
 }
 
 /// Reads raw file bytes and returns them as a binary IPC response (`ArrayBuffer` in JS).
@@ -117,37 +121,45 @@ pub async fn desktop_write_file_bytes(request: tauri::ipc::Request<'_>) -> Resul
 
 /// Opens a native Save As dialog for PDF documents.
 #[tauri::command]
-pub fn desktop_save_file_as_dialog(
+pub async fn desktop_save_file_as_dialog(
     app: tauri::AppHandle,
     default_name: String,
     default_dir: Option<String>,
 ) -> Result<Option<String>, String> {
-    let builder = apply_default_dir(app.dialog().file(), default_dir)
-        .add_filter("PDF Document", &["pdf"])
-        .set_file_name(&default_name);
+    tauri::async_runtime::spawn_blocking(move || {
+        let builder = apply_default_dir(app.dialog().file(), default_dir)
+            .add_filter("PDF Document", &["pdf"])
+            .set_file_name(&default_name);
 
-    match builder.blocking_save_file() {
-        Some(path) => Ok(Some(file_path_to_string(path)?)),
-        None => Ok(None),
-    }
+        match builder.blocking_save_file() {
+            Some(path) => Ok(Some(file_path_to_string(path)?)),
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|e| format!("Failed to join save file dialog task: {e}"))?
 }
 
 /// Opens a native folder picker dialog.
 #[tauri::command]
-pub fn desktop_pick_folder_dialog(
+pub async fn desktop_pick_folder_dialog(
     app: tauri::AppHandle,
     default_dir: Option<String>,
     title: Option<String>,
 ) -> Result<Option<String>, String> {
-    let mut builder = apply_default_dir(app.dialog().file(), default_dir);
-    if let Some(t) = title {
-        builder = builder.set_title(&t);
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = apply_default_dir(app.dialog().file(), default_dir);
+        if let Some(t) = title {
+            builder = builder.set_title(&t);
+        }
 
-    match builder.blocking_pick_folder() {
-        Some(path) => Ok(Some(file_path_to_string(path)?)),
-        None => Ok(None),
-    }
+        match builder.blocking_pick_folder() {
+            Some(path) => Ok(Some(file_path_to_string(path)?)),
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|e| format!("Failed to join folder picker dialog task: {e}"))?
 }
 
 /// Reveals a file or directory in the OS file manager.

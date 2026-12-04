@@ -260,34 +260,38 @@ pub async fn desktop_start_file_drag(
 /// Opens a native multi-select file dialog with no PDF-only filter and returns
 /// `{ path, name, sizeBytes }` entries for all chosen files.
 #[tauri::command]
-pub fn desktop_pick_any_files_dialog(
+pub async fn desktop_pick_any_files_dialog(
     app: tauri::AppHandle,
     default_dir: Option<String>,
 ) -> Result<Vec<PickedFileInfo>, String> {
-    let builder = apply_default_dir(app.dialog().file(), default_dir);
+    tauri::async_runtime::spawn_blocking(move || {
+        let builder = apply_default_dir(app.dialog().file(), default_dir);
 
-    match builder.blocking_pick_files() {
-        Some(paths) => {
-            let mut results = Vec::with_capacity(paths.len());
-            for fp in paths {
-                let pb = file_path_to_pathbuf(fp)?;
-                let path_str = pb.to_string_lossy().into_owned();
-                let name = pb
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| path_str.clone());
-                let size_bytes = std::fs::metadata(&pb).map(|m| m.len()).unwrap_or(0);
-                results.push(PickedFileInfo {
-                    path: path_str,
-                    name,
-                    size_bytes,
-                });
+        match builder.blocking_pick_files() {
+            Some(paths) => {
+                let mut results = Vec::with_capacity(paths.len());
+                for fp in paths {
+                    let pb = file_path_to_pathbuf(fp)?;
+                    let path_str = pb.to_string_lossy().into_owned();
+                    let name = pb
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| path_str.clone());
+                    let size_bytes = std::fs::metadata(&pb).map(|m| m.len()).unwrap_or(0);
+                    results.push(PickedFileInfo {
+                        path: path_str,
+                        name,
+                        size_bytes,
+                    });
+                }
+                Ok(results)
             }
-            Ok(results)
+            None => Ok(Vec::new()),
         }
-        None => Ok(Vec::new()),
-    }
+    })
+    .await
+    .map_err(|e| format!("Failed to join pick files dialog task: {e}"))?
 }
 
 #[cfg(target_os = "windows")]

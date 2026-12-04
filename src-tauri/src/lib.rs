@@ -807,6 +807,9 @@ const TITLEBAR_SCRIPT: &str = r#"
         background: transparent;
         color: #e2e8f0;
       }
+      [data-hezpdf-titlebar="true"] {
+        padding-right: 146px !important;
+      }
     `;
     document.head.appendChild(style);
 
@@ -913,10 +916,49 @@ const TITLEBAR_SCRIPT: &str = r#"
     return null;
   }
 
+  const INTERACTIVE_TITLEBAR_SELECTOR =
+    'button, input, a, [role="tab"], [data-tauri-drag-region="false"]';
+
+  function getEventElement(e) {
+    if (!e || !e.target) return null;
+    if (typeof e.target.closest === 'function') return e.target;
+    if (e.target.parentElement && typeof e.target.parentElement.closest === 'function') {
+      return e.target.parentElement;
+    }
+    return null;
+  }
+
+  function wireDelegatedTitlebarListeners() {
+    if (document.__hezpdfTitlebarDelegated) return;
+    document.__hezpdfTitlebarDelegated = true;
+
+    document.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      const target = getEventElement(e);
+      if (!target) return;
+      if (!target.closest('[data-hezpdf-titlebar="true"]')) return;
+      if (target.closest(INTERACTIVE_TITLEBAR_SELECTOR)) return;
+      invokeCmd('app_start_dragging');
+    });
+
+    document.addEventListener('dblclick', (e) => {
+      const target = getEventElement(e);
+      if (!target) return;
+      if (!target.closest('[data-hezpdf-titlebar="true"]')) return;
+      if (target.closest(INTERACTIVE_TITLEBAR_SELECTOR)) return;
+      Promise.resolve(invokeCmd('app_toggle_maximize')).finally(syncMaximizeIcon);
+    });
+  }
+
+  wireDelegatedTitlebarListeners();
+
   let cachedHeaderEl = null;
 
   function enhanceTopHeader() {
-    if (!cachedHeaderEl || !cachedHeaderEl.isConnected) {
+    const explicitTitlebar = document.querySelector('[data-hezpdf-titlebar="true"]');
+    if (explicitTitlebar) {
+      cachedHeaderEl = explicitTitlebar;
+    } else if (!cachedHeaderEl || !cachedHeaderEl.isConnected) {
       cachedHeaderEl = findTopHeader();
     }
     const headerEl = cachedHeaderEl;
@@ -930,6 +972,10 @@ const TITLEBAR_SCRIPT: &str = r#"
       controls.querySelectorAll('.hezpdf-win-btn').forEach((btn) => {
         btn.style.height = hPx;
       });
+    }
+
+    if (headerEl.getAttribute('data-hezpdf-titlebar') === 'true') {
+      return;
     }
 
     if (headerEl.style.paddingRight !== '146px') {
@@ -952,17 +998,15 @@ const TITLEBAR_SCRIPT: &str = r#"
       headerEl.__hezpdfDragWired = true;
       headerEl.addEventListener('mousedown', (e) => {
         if (e.button !== 0) return;
-        const interactive = e.target && e.target.closest
-          ? e.target.closest('button, input, a, [role="tab"], [data-tauri-drag-region="false"]')
-          : null;
+        const target = getEventElement(e);
+        const interactive = target ? target.closest(INTERACTIVE_TITLEBAR_SELECTOR) : null;
         if (!interactive) {
           invokeCmd('app_start_dragging');
         }
       });
       headerEl.addEventListener('dblclick', (e) => {
-        const interactive = e.target && e.target.closest
-          ? e.target.closest('button, input, a, [role="tab"], [data-tauri-drag-region="false"]')
-          : null;
+        const target = getEventElement(e);
+        const interactive = target ? target.closest(INTERACTIVE_TITLEBAR_SELECTOR) : null;
         if (!interactive) {
           Promise.resolve(invokeCmd('app_toggle_maximize')).finally(syncMaximizeIcon);
         }
