@@ -51,9 +51,21 @@ export interface CompressPdfResult {
   compressedBytes: Uint8Array;
   originalSize: number;
   compressedSize: number;
+  maxInputPpi: number;
+  targetPpi: number | null;
+  jpegQuality: number | null;
+  grayscaleApplied: boolean;
   imagesEvaluated: number;
   imagesCompressed: number;
+  hezProjectBytesRemoved: number;
+  metadataRemoved: string[];
+  attachmentsCountBefore: number;
+  attachmentsBytesBefore: number;
+  attachmentsRemovedCount: number;
+  attachmentsRemovedBytes: number;
 }
+
+export type PdfCompressionResult = CompressPdfResult;
 
 export class PdfCompressionCancelledError extends Error {
   constructor(message = 'PDF compression cancelled.') {
@@ -326,12 +338,115 @@ function stripEmbeddedAttachments(doc: PDFDocument, removeUserAttachments: boole
   }
 }
 
+interface DocAttachmentAndHezAudit {
+  hezProjectBytes: number;
+  hasHezData: boolean;
+  userAttachmentsCount: number;
+  userAttachmentsBytes: number;
+}
+
+function inspectDocAttachmentsAndHez(doc: PDFDocument): DocAttachmentAndHezAudit {
+  const seenSpecRefs = new Set<string>();
+  const seenSpecDicts = new Set<PDFDict>();
+  let hezProjectBytes = 0;
+  let hasHezData = doc.catalog.has(PDFName.of(HEZ_CATALOG_KEY));
+  let userAttachmentsCount = 0;
+  let userAttachmentsBytes = 0;
+
+  const registerCandidate = (keyName: string, rawVal: unknown) => {
+    const refKey = rawVal instanceof PDFRef ? rawVal.toString() : null;
+    if (refKey && seenSpecRefs.has(refKey)) return;
+
+    const spec = resolvePdfObj(doc, rawVal);
+    if (!(spec instanceof PDFDict)) return;
+    if (seenSpecDicts.has(spec)) return;
+
+    if (refKey) seenSpecRefs.add(refKey);
+    seenSpecDicts.add(spec);
+
+    const specName = getFileSpecName(doc, spec);
+    const embeddedSize = getFileSpecEmbeddedSize(doc, spec);
+    if (isHezManagedAttachmentName(keyName) || isHezManagedAttachmentName(specName)) {
+      hasHezData = true;
+      hezProjectBytes += embeddedSize;
+      return;
+    }
+
+    userAttachmentsCount += 1;
+    userAttachmentsBytes += embeddedSize;
+  };
+
+  const walkNameTree = (nodeObj: unknown) => {
+    const node = resolvePdfObj(doc, nodeObj);
+    if (!(node instanceof PDFDict)) return;
+
+    const namesArr = resolvePdfObj(doc, node.get(PDFName.of('Names')));
+    if (namesArr instanceof PDFArray) {
+      for (let i = 0; i + 1 < namesArr.size(); i += 2) {
+        const keyStr = decodePdfStringObj(resolvePdfObj(doc, namesArr.get(i)));
+        registerCandidate(keyStr, namesArr.get(i + 1));
+      }
+    }
+
+    const kidsArr = resolvePdfObj(doc, node.get(PDFName.of('Kids')));
+    if (kidsArr instanceof PDFArray) {
+      for (let i = 0; i < kidsArr.size(); i++) {
+        walkNameTree(kidsArr.get(i));
+      }
+    }
+  };
+
+  const namesDict = resolvePdfObj(doc, doc.catalog.get(PDFName.of('Names')));
+  if (namesDict instanceof PDFDict) {
+    const embeddedFiles = namesDict.get(PDFName.of('EmbeddedFiles'));
+    if (embeddedFiles) {
+      walkNameTree(embeddedFiles);
+    }
+  }
+
+  const afArr = resolvePdfObj(doc, doc.catalog.get(PDFName.of('AF')));
+  if (afArr instanceof PDFArray) {
+    for (let i = 0; i < afArr.size(); i++) {
+      registerCandidate('', afArr.get(i));
+    }
+  }
+
+  // Also check FileAttachment page annotations not already registered in EmbeddedFiles
+  const pages = doc.getPages();
+  for (const page of pages) {
+    const annotsObj = resolvePdfObj(doc, page.node.get(PDFName.of('Annots')));
+    if (!(annotsObj instanceof PDFArray)) continue;
+    for (let i = 0; i < annotsObj.size(); i++) {
+      const annotDict = resolvePdfObj(doc, annotsObj.get(i));
+      if (!(annotDict instanceof PDFDict)) continue;
+      const subtype = resolvePdfObj(doc, annotDict.get(PDFName.of('Subtype')));
+      if (subtype instanceof PDFName && subtype.decodeText() === 'FileAttachment') {
+        const fsRaw = annotDict.get(PDFName.of('FS'));
+        if (fsRaw) {
+          registerCandidate('', fsRaw);
+        }
+      }
+    }
+  }
+
+  return {
+    hezProjectBytes,
+    hasHezData,
+    userAttachmentsCount,
+    userAttachmentsBytes,
+  };
+}
+
 /**
  * Strips `/HezOverlay` tags from content stream dicts while keeping their rendered visual content,
  * and deletes `/HezProject` from the catalog so the exported file is a standalone uneditable copy.
  */
-function stripHezProjectMetadata(doc: PDFDocument): void {
-  doc.catalog.delete(PDFName.of(HEZ_CATALOG_KEY));
+function stripHezProjectMetadata(doc: PDFDocument): boolean {
+  let strippedAny = false;
+  if (doc.catalog.has(PDFName.of(HEZ_CATALOG_KEY))) {
+    doc.catalog.delete(PDFName.of(HEZ_CATALOG_KEY));
+    strippedAny = true;
+  }
 
   const pages = doc.getPages();
   for (const page of pages) {
@@ -341,31 +456,39 @@ function stripHezProjectMetadata(doc: PDFDocument): void {
     if (resolved instanceof PDFArray) {
       for (let i = 0; i < resolved.size(); i++) {
         const stream = resolvePdfObj(doc, resolved.get(i));
-        if (stream instanceof PDFStream) {
+        if (stream instanceof PDFStream && stream.dict.has(PDFName.of(HEZ_OVERLAY_KEY))) {
           stream.dict.delete(PDFName.of(HEZ_OVERLAY_KEY));
+          strippedAny = true;
         }
       }
-    } else if (resolved instanceof PDFStream) {
+    } else if (resolved instanceof PDFStream && resolved.dict.has(PDFName.of(HEZ_OVERLAY_KEY))) {
       resolved.dict.delete(PDFName.of(HEZ_OVERLAY_KEY));
+      strippedAny = true;
     }
   }
+  return strippedAny;
 }
 
 /**
  * Flattens AcroForm fields and strips interactive/non-Link native annotations cleanly
  * (preserving hyperlinks while ensuring form fields and markups are non-editable).
  */
-function flattenNativeFormsAndAnnotations(doc: PDFDocument, removeAttachments: boolean): void {
+function flattenNativeFormsAndAnnotations(doc: PDFDocument, removeAttachments: boolean): boolean {
+  let removedAny = false;
   try {
     const form = doc.getForm();
     if (form.getFields().length > 0) {
       form.flatten();
+      removedAny = true;
     }
   } catch {
     // Some PDFs carry malformed AcroForms; continue cleanly and strip AcroForm below.
   }
 
-  doc.catalog.delete(PDFName.of('AcroForm'));
+  if (doc.catalog.has(PDFName.of('AcroForm'))) {
+    doc.catalog.delete(PDFName.of('AcroForm'));
+    removedAny = true;
+  }
 
   const pages = doc.getPages();
   for (const page of pages) {
@@ -385,6 +508,8 @@ function flattenNativeFormsAndAnnotations(doc: PDFDocument, removeAttachments: b
         keptAnnots.push(entry);
       } else if (subtypeName === 'FileAttachment' && !removeAttachments) {
         keptAnnots.push(entry);
+      } else {
+        removedAny = true;
       }
     }
 
@@ -394,59 +519,121 @@ function flattenNativeFormsAndAnnotations(doc: PDFDocument, removeAttachments: b
       page.node.set(PDFName.of('Annots'), doc.context.obj(keptAnnots));
     }
   }
+  return removedAny;
 }
 
 /**
  * Strips embedded page thumbnails, private application data (`/PieceInfo`, `/SpiderInfo`),
  * and in `'strong'` mode also strips bookmarks (`/Outlines`), document tags (`/StructTreeRoot`),
- * and XMP / Info metadata.
+ * and XMP / Info metadata. Returns the list of stripped categories.
  */
-function stripStructuralBloat(doc: PDFDocument, level: PdfCompressionLevel): void {
+function stripStructuralBloat(doc: PDFDocument, level: PdfCompressionLevel): string[] {
+  let strippedThumbnails = false;
+  let strippedPrivateAppData = false;
+  let strippedBookmarks = false;
+  let strippedTags = false;
+  let strippedDocInfoXmp = false;
+
   // Always strip document-level private app data & additional actions
-  doc.catalog.delete(PDFName.of('PieceInfo'));
-  doc.catalog.delete(PDFName.of('SpiderInfo'));
-  doc.catalog.delete(PDFName.of('AA'));
+  if (doc.catalog.has(PDFName.of('PieceInfo'))) {
+    doc.catalog.delete(PDFName.of('PieceInfo'));
+    strippedPrivateAppData = true;
+  }
+  if (doc.catalog.has(PDFName.of('SpiderInfo'))) {
+    doc.catalog.delete(PDFName.of('SpiderInfo'));
+    strippedPrivateAppData = true;
+  }
+  if (doc.catalog.has(PDFName.of('AA'))) {
+    doc.catalog.delete(PDFName.of('AA'));
+    strippedPrivateAppData = true;
+  }
 
   const pages = doc.getPages();
   for (const page of pages) {
     // Strip embedded page thumbnails & private app data
-    page.node.delete(PDFName.of('Thumb'));
-    page.node.delete(PDFName.of('PieceInfo'));
-    page.node.delete(PDFName.of('LastModified'));
-    page.node.delete(PDFName.of('AA'));
+    if (page.node.has(PDFName.of('Thumb'))) {
+      page.node.delete(PDFName.of('Thumb'));
+      strippedThumbnails = true;
+    }
+    if (page.node.has(PDFName.of('PieceInfo'))) {
+      page.node.delete(PDFName.of('PieceInfo'));
+      strippedPrivateAppData = true;
+    }
+    if (page.node.has(PDFName.of('LastModified'))) {
+      page.node.delete(PDFName.of('LastModified'));
+      strippedPrivateAppData = true;
+    }
+    if (page.node.has(PDFName.of('AA'))) {
+      page.node.delete(PDFName.of('AA'));
+      strippedPrivateAppData = true;
+    }
 
     if (level === 'strong') {
-      page.node.delete(PDFName.of('StructParents'));
-      page.node.delete(PDFName.of('Metadata'));
+      if (page.node.has(PDFName.of('StructParents'))) {
+        page.node.delete(PDFName.of('StructParents'));
+        strippedTags = true;
+      }
+      if (page.node.has(PDFName.of('Metadata'))) {
+        page.node.delete(PDFName.of('Metadata'));
+        strippedDocInfoXmp = true;
+      }
     }
   }
 
   // Also strip `/PieceInfo` (and `/Metadata` in strong mode) from Form XObjects
   for (const [, obj] of doc.context.enumerateIndirectObjects()) {
     if (obj instanceof PDFStream) {
-      obj.dict.delete(PDFName.of('PieceInfo'));
-      if (level === 'strong') {
+      if (obj.dict.has(PDFName.of('PieceInfo'))) {
+        obj.dict.delete(PDFName.of('PieceInfo'));
+        strippedPrivateAppData = true;
+      }
+      if (level === 'strong' && obj.dict.has(PDFName.of('Metadata'))) {
         obj.dict.delete(PDFName.of('Metadata'));
+        strippedDocInfoXmp = true;
       }
     }
   }
 
   if (level === 'strong') {
     // Strip bookmarks (Outlines)
-    doc.catalog.delete(PDFName.of('Outlines'));
+    if (doc.catalog.has(PDFName.of('Outlines'))) {
+      doc.catalog.delete(PDFName.of('Outlines'));
+      strippedBookmarks = true;
+    }
     const pageMode = resolvePdfObj(doc, doc.catalog.get(PDFName.of('PageMode')));
     if (pageMode instanceof PDFName && pageMode.decodeText() === 'UseOutlines') {
       doc.catalog.delete(PDFName.of('PageMode'));
+      strippedBookmarks = true;
     }
 
     // Strip document tags / logical structure tree
-    doc.catalog.delete(PDFName.of('StructTreeRoot'));
-    doc.catalog.delete(PDFName.of('MarkInfo'));
+    if (doc.catalog.has(PDFName.of('StructTreeRoot'))) {
+      doc.catalog.delete(PDFName.of('StructTreeRoot'));
+      strippedTags = true;
+    }
+    if (doc.catalog.has(PDFName.of('MarkInfo'))) {
+      doc.catalog.delete(PDFName.of('MarkInfo'));
+      strippedTags = true;
+    }
 
     // Strip document XMP metadata and Info dictionary
-    doc.catalog.delete(PDFName.of('Metadata'));
-    doc.context.trailerInfo.Info = undefined;
+    if (doc.catalog.has(PDFName.of('Metadata'))) {
+      doc.catalog.delete(PDFName.of('Metadata'));
+      strippedDocInfoXmp = true;
+    }
+    if (doc.context.trailerInfo.Info !== undefined) {
+      doc.context.trailerInfo.Info = undefined;
+      strippedDocInfoXmp = true;
+    }
   }
+
+  const removed: string[] = [];
+  if (strippedThumbnails) removed.push('Page thumbnails');
+  if (strippedPrivateAppData) removed.push('Private app data');
+  if (strippedBookmarks) removed.push('Bookmarks');
+  if (strippedTags) removed.push('Document tags');
+  if (strippedDocInfoXmp) removed.push('Document info & XMP');
+  return removed;
 }
 
 /**
@@ -1371,23 +1558,47 @@ export async function compressPdfDocument(
   onProgress?.({ current: 24, total: 100, stage: 'Flattening forms & stripping project data...' });
   await yieldToMainThread();
 
-  // 2. Flatten native forms & interactive annotations, strip .hez project data, attachments & bloat
-  flattenNativeFormsAndAnnotations(pdfDoc, removeAttachments);
-  stripHezProjectMetadata(pdfDoc);
+  // 2. Audit embedded attachments & .hez payload before stripping
+  const preAudit = inspectDocAttachmentsAndHez(pdfDoc);
+  const metadataRemoved: string[] = [];
+
+  // Flatten native forms & interactive annotations, strip .hez project data, attachments & bloat
+  const flattenedNativeForms = flattenNativeFormsAndAnnotations(pdfDoc, removeAttachments);
+  if (annotations.length > 0 || flattenedNativeForms) {
+    metadataRemoved.push('Editable annotations & forms');
+  }
+  const strippedHezMeta = stripHezProjectMetadata(pdfDoc);
+  if (preAudit.hasHezData || strippedHezMeta) {
+    metadataRemoved.push('HezPDF project data');
+  }
   stripEmbeddedAttachments(pdfDoc, removeAttachments);
-  stripStructuralBloat(pdfDoc, level);
+  const bloatRemoved = stripStructuralBloat(pdfDoc, level);
+  for (const category of bloatRemoved) {
+    metadataRemoved.push(category);
+  }
+
+  const attachmentsCountBefore = preAudit.userAttachmentsCount;
+  const attachmentsBytesBefore = preAudit.userAttachmentsBytes;
+  const attachmentsRemovedCount = removeAttachments ? attachmentsCountBefore : 0;
+  const attachmentsRemovedBytes = removeAttachments ? attachmentsBytesBefore : 0;
+  const hezProjectBytesRemoved = preAudit.hezProjectBytes;
 
   throwIfAborted(signal);
 
+  const targetPpi: number | null = level === 'basic' ? 175 : level === 'strong' ? 125 : null;
+  const jpegQuality: number | null = level === 'basic' ? 0.82 : level === 'strong' ? 0.7 : null;
+  const grayscaleApplied = level === 'strong' && Boolean(grayscale);
+
+  let maxInputPpi = 0;
   let imagesEvaluated = 0;
   let imagesCompressed = 0;
 
   // 3. Raster image downsampling & re-encoding for 'basic' and 'strong'
   if (level === 'basic' || level === 'strong') {
     const ppiThreshold = level === 'basic' ? 190 : 150;
-    const targetPpi = level === 'basic' ? 175 : 125;
-    const jpegQuality = level === 'basic' ? 0.82 : 0.7;
-    const applyGrayscale = level === 'strong' && Boolean(grayscale);
+    const effectiveTargetPpi = targetPpi ?? 175;
+    const effectiveJpegQuality = jpegQuality ?? 0.82;
+    const applyGrayscale = grayscaleApplied;
 
     onProgress?.({ current: 30, total: 100, stage: 'Scanning embedded images...' });
     await yieldToMainThread();
@@ -1454,6 +1665,9 @@ export async function compressPdfDocument(
       const ppiX = width / drawnWIn;
       const ppiY = height / drawnHIn;
       const effectivePpi = Math.min(ppiX, ppiY);
+      if (Number.isFinite(effectivePpi) && effectivePpi > maxInputPpi) {
+        maxInputPpi = Math.round(effectivePpi);
+      }
 
       const needsDownsample = effectivePpi > ppiThreshold;
       const isLosslessPhoto = !isAlreadyJpeg && width >= 100 && height >= 100;
@@ -1475,7 +1689,7 @@ export async function compressPdfDocument(
       let targetW = width;
       let targetH = height;
       if (needsDownsample) {
-        const scaleRatio = Math.min(1, targetPpi / effectivePpi);
+        const scaleRatio = Math.min(1, effectiveTargetPpi / effectivePpi);
         targetW = Math.max(16, Math.min(width, Math.round(width * scaleRatio)));
         targetH = Math.max(16, Math.min(height, Math.round(height * scaleRatio)));
       }
@@ -1499,7 +1713,7 @@ export async function compressPdfDocument(
           srcCanvas,
           targetW,
           targetH,
-          jpegQuality,
+          effectiveJpegQuality,
           applyGrayscale
         );
       } finally {
@@ -1559,7 +1773,17 @@ export async function compressPdfDocument(
     compressedBytes,
     originalSize,
     compressedSize: compressedBytes.byteLength,
+    maxInputPpi,
+    targetPpi,
+    jpegQuality,
+    grayscaleApplied,
     imagesEvaluated,
     imagesCompressed,
+    hezProjectBytesRemoved,
+    metadataRemoved,
+    attachmentsCountBefore,
+    attachmentsBytesBefore,
+    attachmentsRemovedCount,
+    attachmentsRemovedBytes,
   };
 }
