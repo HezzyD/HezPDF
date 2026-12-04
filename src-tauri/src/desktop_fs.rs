@@ -54,24 +54,34 @@ pub async fn desktop_open_file_dialog(
     multiple: bool,
     default_dir: Option<String>,
 ) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let builder = apply_default_dir(app.dialog().file(), default_dir)
-            .add_filter("PDF & HezPDF Files", &["pdf", "hez"]);
+    let builder = apply_default_dir(app.dialog().file(), default_dir)
+        .add_filter("PDF & HezPDF Files", &["pdf", "hez"]);
 
-        if multiple {
-            match builder.blocking_pick_files() {
-                Some(paths) => paths.into_iter().map(file_path_to_string).collect(),
-                None => Ok(Vec::new()),
-            }
-        } else {
-            match builder.blocking_pick_file() {
-                Some(path) => Ok(vec![file_path_to_string(path)?]),
-                None => Ok(Vec::new()),
-            }
+    if multiple {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        builder.pick_files(move |paths| {
+            let _ = tx.send(paths);
+        });
+        let paths = rx
+            .await
+            .map_err(|_| "Open file dialog closed unexpectedly".to_string())?;
+        match paths {
+            Some(paths) => paths.into_iter().map(file_path_to_string).collect(),
+            None => Ok(Vec::new()),
         }
-    })
-    .await
-    .map_err(|e| format!("Failed to join open file dialog task: {e}"))?
+    } else {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        builder.pick_file(move |path| {
+            let _ = tx.send(path);
+        });
+        let path = rx
+            .await
+            .map_err(|_| "Open file dialog closed unexpectedly".to_string())?;
+        match path {
+            Some(path) => Ok(vec![file_path_to_string(path)?]),
+            None => Ok(Vec::new()),
+        }
+    }
 }
 
 /// Reads raw file bytes and returns them as a binary IPC response (`ArrayBuffer` in JS).
@@ -126,18 +136,23 @@ pub async fn desktop_save_file_as_dialog(
     default_name: String,
     default_dir: Option<String>,
 ) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let builder = apply_default_dir(app.dialog().file(), default_dir)
-            .add_filter("PDF Document", &["pdf"])
-            .set_file_name(&default_name);
+    let builder = apply_default_dir(app.dialog().file(), default_dir)
+        .add_filter("PDF Document", &["pdf"])
+        .set_file_name(&default_name);
 
-        match builder.blocking_save_file() {
-            Some(path) => Ok(Some(file_path_to_string(path)?)),
-            None => Ok(None),
-        }
-    })
-    .await
-    .map_err(|e| format!("Failed to join save file dialog task: {e}"))?
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.save_file(move |path| {
+        let _ = tx.send(path);
+    });
+
+    let path = rx
+        .await
+        .map_err(|_| "Save file dialog closed unexpectedly".to_string())?;
+
+    match path {
+        Some(path) => Ok(Some(file_path_to_string(path)?)),
+        None => Ok(None),
+    }
 }
 
 /// Opens a native folder picker dialog.
@@ -147,19 +162,24 @@ pub async fn desktop_pick_folder_dialog(
     default_dir: Option<String>,
     title: Option<String>,
 ) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut builder = apply_default_dir(app.dialog().file(), default_dir);
-        if let Some(t) = title {
-            builder = builder.set_title(&t);
-        }
+    let mut builder = apply_default_dir(app.dialog().file(), default_dir);
+    if let Some(t) = title {
+        builder = builder.set_title(&t);
+    }
 
-        match builder.blocking_pick_folder() {
-            Some(path) => Ok(Some(file_path_to_string(path)?)),
-            None => Ok(None),
-        }
-    })
-    .await
-    .map_err(|e| format!("Failed to join folder picker dialog task: {e}"))?
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.pick_folder(move |path| {
+        let _ = tx.send(path);
+    });
+
+    let path = rx
+        .await
+        .map_err(|_| "Folder picker dialog closed unexpectedly".to_string())?;
+
+    match path {
+        Some(path) => Ok(Some(file_path_to_string(path)?)),
+        None => Ok(None),
+    }
 }
 
 /// Reveals a file or directory in the OS file manager.
