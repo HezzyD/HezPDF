@@ -5,7 +5,8 @@ mod desktop_print;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tauri::{LogicalPosition, LogicalSize, Manager, State, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -48,11 +49,110 @@ fn make_drop_position(
 
 pub struct PendingWindowFile {
     pub path: Option<String>,
+    pub transfer_path: Option<String>,
+    pub delete_after_read: bool,
     pub name: String,
     pub bytes: Vec<u8>,
     pub target_current_window: bool,
     pub source_kind: String,
     pub drop_position: Option<DropPositionDto>,
+}
+
+const TEMP_TRANSFER_DIR_NAME: &str = "HezPDF-Transfer";
+static NEXT_TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn temp_transfer_dir() -> PathBuf {
+    std::env::temp_dir().join(TEMP_TRANSFER_DIR_NAME)
+}
+
+fn clear_temp_transfer_dir_internal() {
+    let dir = temp_transfer_dir();
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn percent_decode_header(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Incomplete percent-encoding in header".to_string());
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "Invalid UTF-8 in percent-encoded sequence".to_string())?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| format!("Invalid hex in percent-encoded sequence: %{hex}"))?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("Decoded string is not valid UTF-8: {e}"))
+}
+
+fn sanitize_transfer_file_name(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .trim();
+
+    let mut cleaned: String = base
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || (c as u32) < 0x20
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
+
+    if cleaned.is_empty() {
+        return "document.pdf".to_string();
+    }
+
+    let stem = cleaned.split('.').next().unwrap_or("");
+    let upper = stem.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        cleaned.insert(0, '_');
+    }
+
+    cleaned
 }
 
 pub struct DesktopAppState {
@@ -144,6 +244,7 @@ fn cleanup_window_state(app: &tauri::AppHandle, label: &str) {
     let is_last_remaining = app.webview_windows().keys().all(|k| k == label);
     if is_last_remaining {
         desktop_email::clear_temp_email_dir_internal();
+        clear_temp_transfer_dir_internal();
     }
 }
 
@@ -152,6 +253,7 @@ fn cleanup_window_state(app: &tauri::AppHandle, label: &str) {
 pub struct IncomingNewWindowFile {
     pub name: String,
     pub path: Option<String>,
+    pub transfer_path: Option<String>,
     #[serde(alias = "bytes_base64")]
     pub bytes_base64: Option<String>,
     pub bytes: Option<Vec<u8>>,
@@ -161,6 +263,8 @@ pub struct IncomingNewWindowFile {
 #[serde(rename_all = "camelCase")]
 pub struct PendingFileDto {
     pub path: Option<String>,
+    pub transfer_path: Option<String>,
+    pub delete_after_read: bool,
     pub name: String,
     pub bytes: Vec<u8>,
     pub target_current_window: bool,
@@ -208,6 +312,8 @@ fn queue_and_notify_window(
                 .unwrap_or_else(|| p.clone());
             PendingWindowFile {
                 path: Some(p),
+                transfer_path: None,
+                delete_after_read: false,
                 name,
                 bytes: Vec::new(),
                 target_current_window,
@@ -614,6 +720,80 @@ fn desktop_queue_dropped_pdfs(
 }
 
 #[tauri::command]
+fn desktop_get_window_count(app: tauri::AppHandle) -> usize {
+    app.webview_windows().len()
+}
+
+#[tauri::command]
+async fn desktop_stage_transfer_file(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let raw_name = request
+        .headers()
+        .get("x-file-name")
+        .ok_or_else(|| "Missing x-file-name header".to_string())?
+        .to_str()
+        .map_err(|e| format!("Invalid x-file-name header: {e}"))?;
+
+    let decoded_name = percent_decode_header(raw_name)?;
+    let safe_name = sanitize_transfer_file_name(&decoded_name);
+
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("Expected raw binary body for desktop_stage_transfer_file".to_string());
+        }
+    };
+
+    let seq = NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let unique_name = format!("{ts}_{seq}_{safe_name}");
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = temp_transfer_dir();
+        if !dir.exists() {
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("Failed to create temp transfer directory: {e}"))?;
+        }
+        let target_path = dir.join(&unique_name);
+        std::fs::write(&target_path, &bytes).map_err(|e| {
+            format!(
+                "Failed to write temp transfer file '{}': {e}",
+                target_path.display()
+            )
+        })?;
+        Ok(target_path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("Failed to join temp transfer write task: {e}"))?
+}
+
+#[tauri::command]
+fn desktop_delete_transfer_file(path: String) -> Result<(), String> {
+    let dir = temp_transfer_dir();
+    if !dir.exists() {
+        return Ok(());
+    }
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        return Ok(());
+    }
+    let canon_dir = std::fs::canonicalize(&dir)
+        .map_err(|e| format!("Failed to resolve temp transfer directory: {e}"))?;
+    let canon_target = std::fs::canonicalize(&target)
+        .map_err(|e| format!("Failed to resolve transfer file path: {e}"))?;
+    if !canon_target.starts_with(&canon_dir) || canon_target == canon_dir {
+        return Err("Refusing to delete file outside HezPDF-Transfer directory".to_string());
+    }
+    if canon_target.is_file() {
+        std::fs::remove_file(&canon_target)
+            .map_err(|e| format!("Failed to delete temp transfer file: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn desktop_open_files_in_new_window(
     app: tauri::AppHandle,
     window: WebviewWindow,
@@ -623,7 +803,9 @@ async fn desktop_open_files_in_new_window(
     let mut initial_files = Vec::with_capacity(files.len());
     for file in files {
         let normalized_path = file.path.filter(|p| !p.trim().is_empty());
-        let bytes = if normalized_path.is_some() {
+        let normalized_transfer_path = file.transfer_path.filter(|p| !p.trim().is_empty());
+        let delete_after_read = normalized_transfer_path.is_some();
+        let bytes = if normalized_path.is_some() || normalized_transfer_path.is_some() {
             Vec::new()
         } else if let Some(ref b64) = file.bytes_base64 {
             decode_base64(b64)?
@@ -635,6 +817,8 @@ async fn desktop_open_files_in_new_window(
 
         initial_files.push(PendingWindowFile {
             path: normalized_path,
+            transfer_path: normalized_transfer_path,
+            delete_after_read,
             name: file.name,
             bytes,
             target_current_window: true,
@@ -668,13 +852,15 @@ fn desktop_take_pending_open_files(
     files
         .into_iter()
         .map(|f| {
-            let bytes = if f.path.is_some() {
+            let bytes = if f.path.is_some() || f.transfer_path.is_some() {
                 Vec::new()
             } else {
                 f.bytes
             };
             PendingFileDto {
                 path: f.path,
+                transfer_path: f.transfer_path,
+                delete_after_read: f.delete_after_read,
                 name: f.name,
                 bytes,
                 target_current_window: f.target_current_window,
@@ -1248,18 +1434,44 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     });
   }
 
+  async function stageTransferFile(fileName, bytes) {
+    const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+    return await tauriInvoke('desktop_stage_transfer_file', payload, {
+      headers: {
+        'x-file-name': encodeURIComponent(String(fileName || 'document.pdf')),
+      },
+    });
+  }
+
   async function openFilesInNewWindow(files, options) {
     if (!Array.isArray(files) || files.length === 0) return false;
-    const payload = files.map((file) => {
-      const path = file && typeof file.path === 'string' && file.path.trim() ? file.path : null;
-      const name = (file && file.name) || (path ? basename(path) : 'document.pdf');
-      const bytesBase64 = path ? null : uint8ToBase64(file && file.bytes);
-      return {
-        name,
-        path,
-        bytesBase64,
-      };
-    });
+    const payload = [];
+    for (const file of files) {
+      const rawPath = file && typeof file.path === 'string' && file.path.trim() ? file.path : null;
+      const name = (file && file.name) || (rawPath ? basename(rawPath) : 'document.pdf');
+      const hasBytes = Boolean(
+        file &&
+        (file.bytes instanceof Uint8Array ||
+          file.bytes instanceof ArrayBuffer ||
+          Array.isArray(file.bytes))
+      );
+      const isDirtyOrInMemory = !rawPath || Boolean(file && (file.isDirty || file.dirty));
+
+      if (isDirtyOrInMemory && hasBytes) {
+        const transferPath = await stageTransferFile(name, file.bytes);
+        payload.push({
+          name,
+          path: null,
+          transferPath,
+        });
+      } else {
+        payload.push({
+          name,
+          path: rawPath,
+          transferPath: null,
+        });
+      }
+    }
     return await tauriInvoke('desktop_open_files_in_new_window', {
       files: payload,
       dropAtCursor: Boolean(options && options.dropAtCursor),
@@ -1311,37 +1523,61 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     }
     flushPendingFilesInFlight = true;
     tauriInvoke('desktop_take_pending_open_files')
-      .then((pending) => {
+      .then(async (pending) => {
         if (!Array.isArray(pending) || pending.length === 0) return;
 
-        const resolvedItems = pending.map((item) => {
-          if (!item) return null;
-          const path = typeof item.path === 'string' ? item.path : '';
+        const resolvedItems = [];
+        for (const item of pending) {
+          if (!item) continue;
+          const transferPath =
+            typeof item.transferPath === 'string' && item.transferPath.trim()
+              ? item.transferPath
+              : '';
+          let path = typeof item.path === 'string' ? item.path : '';
           const name = item.name || (path ? basename(path) : 'document.pdf');
-          let bytes =
-            item.bytes instanceof Uint8Array
-              ? item.bytes
-              : item.bytes instanceof ArrayBuffer
-                ? new Uint8Array(item.bytes)
-                : Array.isArray(item.bytes)
-                  ? new Uint8Array(item.bytes)
-                  : undefined;
+          let bytes;
 
-          if (path && (!bytes || bytes.length === 0)) {
-            bytes = undefined;
-          } else if (!path && !bytes) {
-            bytes = new Uint8Array(0);
+          if (transferPath) {
+            try {
+              const staged = await readFileFromPath(transferPath);
+              bytes = staged.bytes;
+            } catch (err) {
+              console.error('Failed to read staged transfer file:', transferPath, err);
+              continue;
+            } finally {
+              if (item.deleteAfterRead !== false) {
+                tauriInvoke('desktop_delete_transfer_file', { path: transferPath }).catch((err) => {
+                  console.error('Failed to delete transfer file:', err);
+                });
+              }
+            }
+            path = '';
+          } else {
+            bytes =
+              item.bytes instanceof Uint8Array
+                ? item.bytes
+                : item.bytes instanceof ArrayBuffer
+                  ? new Uint8Array(item.bytes)
+                  : Array.isArray(item.bytes)
+                    ? new Uint8Array(item.bytes)
+                    : undefined;
+
+            if (path && (!bytes || bytes.length === 0)) {
+              bytes = undefined;
+            } else if (!path && !bytes) {
+              bytes = new Uint8Array(0);
+            }
           }
 
-          return {
+          resolvedItems.push({
             path,
             name,
             bytes,
             targetCurrentWindow: Boolean(item.targetCurrentWindow),
             sourceKind: item.sourceKind || 'os',
             dropPosition: toCssDropCoords(item.dropPosition),
-          };
-        });
+          });
+        }
 
         let currentBatch = [];
         let currentTarget = null;
@@ -1598,6 +1834,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     reportOpenFiles,
     onOpenFilesElsewhereChanged,
     getHardwareInfo: () => tauriInvoke('desktop_get_hardware_info'),
+    getWindowCount: () => tauriInvoke('desktop_get_window_count'),
   });
 })();
 "#;
@@ -1775,6 +2012,9 @@ pub fn run() {
             desktop_open_new_blank_window,
             desktop_queue_dropped_pdfs,
             desktop_open_files_in_new_window,
+            desktop_stage_transfer_file,
+            desktop_delete_transfer_file,
+            desktop_get_window_count,
             desktop_take_pending_open_files,
             desktop_fs::desktop_open_file_dialog,
             desktop_fs::desktop_read_file_bytes,
@@ -1795,6 +2035,7 @@ pub fn run() {
         ])
         .setup(|app| {
             desktop_email::clear_temp_email_dir_internal();
+            clear_temp_transfer_dir_internal();
 
             if cfg!(debug_assertions) {
                 app.handle().plugin(
