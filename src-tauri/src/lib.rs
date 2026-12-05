@@ -2,6 +2,10 @@
 mod desktop_fs;
 mod desktop_hw;
 mod desktop_print;
+mod desktop_render;
+mod pdfium_worker;
+
+pub use pdfium_worker::run_pdfium_worker;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -245,6 +249,7 @@ fn cleanup_window_state(app: &tauri::AppHandle, label: &str) {
     if is_last_remaining {
         desktop_email::clear_temp_email_dir_internal();
         clear_temp_transfer_dir_internal();
+        desktop_render::clear_temp_render_dir_internal();
     }
 }
 
@@ -1799,6 +1804,51 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     };
   }
 
+  async function getRenderEngineStatus() {
+    return await tauriInvoke('desktop_get_render_engine_status');
+  }
+
+  async function renderRegisterDocPath(docKey, revision, path) {
+    await tauriInvoke('desktop_render_register_doc_path', {
+      docKey: String(docKey),
+      revision: Number(revision) >>> 0,
+      path: String(path),
+    });
+  }
+
+  async function renderRegisterDocBytes(docKey, revision, bytes) {
+    const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+    await tauriInvoke('desktop_render_register_doc_bytes', payload, {
+      headers: {
+        'x-doc-key': encodeURIComponent(String(docKey)),
+        'x-doc-revision': String(Number(revision) >>> 0),
+      },
+    });
+  }
+
+  async function renderUnregisterDoc(docKey) {
+    await tauriInvoke('desktop_render_unregister_doc', {
+      docKey: String(docKey),
+    });
+  }
+
+  async function renderPageRgba(params) {
+    const p = params || {};
+    const buf = await tauriInvoke('desktop_render_page_rgba', {
+      docKey: String(p.docKey),
+      revision: Number(p.revision) >>> 0,
+      pageIndex: Number(p.pageIndex) >>> 0,
+      widthPx: Number(p.widthPx) >>> 0,
+      heightPx: Number(p.heightPx) >>> 0,
+      clipX: p.clipX != null ? Math.trunc(Number(p.clipX)) : null,
+      clipY: p.clipY != null ? Math.trunc(Number(p.clipY)) : null,
+      clipW: p.clipW != null ? (Number(p.clipW) >>> 0) : null,
+      clipH: p.clipH != null ? (Number(p.clipH) >>> 0) : null,
+      tier: String(p.tier || 'fg'),
+    });
+    return buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  }
+
   const currentLabel = window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
 
   window.__HEZPDF_DESKTOP__ = Object.assign(window.__HEZPDF_DESKTOP__ || {}, {
@@ -1835,6 +1885,11 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     onOpenFilesElsewhereChanged,
     getHardwareInfo: () => tauriInvoke('desktop_get_hardware_info'),
     getWindowCount: () => tauriInvoke('desktop_get_window_count'),
+    getRenderEngineStatus,
+    renderRegisterDocPath,
+    renderRegisterDocBytes,
+    renderUnregisterDoc,
+    renderPageRgba,
   });
 })();
 "#;
@@ -2031,11 +2086,20 @@ pub fn run() {
             desktop_email::desktop_copy_files_to_clipboard,
             desktop_email::desktop_start_file_drag,
             desktop_email::desktop_pick_any_files_dialog,
-            desktop_hw::desktop_get_hardware_info
+            desktop_hw::desktop_get_hardware_info,
+            desktop_render::desktop_get_render_engine_status,
+            desktop_render::desktop_render_register_doc_path,
+            desktop_render::desktop_render_register_doc_bytes,
+            desktop_render::desktop_render_unregister_doc,
+            desktop_render::desktop_render_page_rgba
         ])
         .setup(|app| {
             desktop_email::clear_temp_email_dir_internal();
             clear_temp_transfer_dir_internal();
+            let render_engine = desktop_render::RenderEngineState::initialize(
+                app.path().resource_dir().ok().as_deref(),
+            );
+            app.manage(render_engine);
 
             if cfg!(debug_assertions) {
                 app.handle().plugin(

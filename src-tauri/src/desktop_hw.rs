@@ -4,6 +4,7 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub struct HardwareInfo {
     pub cpu_logical_cores: u32,
+    pub cpu_physical_cores: u32,
     pub total_ram_bytes: u64,
     pub avail_ram_bytes: u64,
     pub ram_load_pct: u32,
@@ -31,7 +32,10 @@ mod platform {
     };
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, GlobalMemoryStatusEx, RelationProcessorCore,
+        MEMORYSTATUSEX, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
 
     const INTEGRATED_VRAM_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -59,6 +63,61 @@ mod platform {
         }
     }
 
+    // PORTABILITY-AUDIT [Linux, macOS]: Replace Win32 GetLogicalProcessorInformationEx(RelationProcessorCore)
+    // with Linux `/sys/devices/system/cpu/cpu*/topology/core_id` (or `lscpu` / `/proc/cpuinfo` physical core parsing)
+    // and macOS `sysctlbyname("hw.physicalcpu")`.
+    fn query_physical_cores(fallback_logical: u32) -> u32 {
+        let mut return_len: u32 = 0;
+        let _ = unsafe {
+            GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut return_len)
+        };
+        if return_len == 0 {
+            return fallback_logical;
+        }
+
+        // Allocate u64-backed buffer to guarantee proper alignment for SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX
+        let mut buf = vec![0u64; (return_len as usize).div_ceil(8)];
+        let ok = unsafe {
+            GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                Some(buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX),
+                &mut return_len,
+            )
+        };
+        if ok.is_err() {
+            return fallback_logical;
+        }
+
+        let total = (return_len as usize).min(buf.len() * 8);
+        let base = buf.as_ptr() as *const u8;
+        let mut offset = 0usize;
+        let mut physical_cores: u32 = 0;
+
+        // Each variable-length record starts with Relationship (i32) + Size (u32) = 8 bytes
+        while offset + 8 <= total {
+            unsafe {
+                let entry_ptr = base.add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX;
+                let relationship = std::ptr::addr_of!((*entry_ptr).Relationship).read_unaligned();
+                let size = std::ptr::addr_of!((*entry_ptr).Size).read_unaligned() as usize;
+                if size < 8 || offset + size > total {
+                    break;
+                }
+                if relationship == RelationProcessorCore {
+                    physical_cores = physical_cores.saturating_add(1);
+                }
+                offset += size;
+            }
+        }
+
+        if physical_cores > 0 {
+            physical_cores
+        } else {
+            fallback_logical
+        }
+    }
+
+    // PORTABILITY-AUDIT [Linux, macOS]: Replace Win32 GlobalMemoryStatusEx with Linux `/proc/meminfo`
+    // (or `sysinfo(2)`) and macOS `sysctlbyname("hw.memsize")` + `host_statistics64(HOST_VM_INFO64)`.
     fn query_memory_status() -> (u64, u64, u32) {
         let mut status = MEMORYSTATUSEX {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -75,6 +134,8 @@ mod platform {
         }
     }
 
+    // PORTABILITY-AUDIT [Linux, macOS]: Replace Win32 GetSystemPowerStatus with Linux
+    // `/sys/class/power_supply/*` (UPower) and macOS IOKit `IOPSCopyPowerSourcesInfo`.
     fn query_power_status() -> (bool, Option<u8>) {
         let mut status = SYSTEM_POWER_STATUS::default();
         if unsafe { GetSystemPowerStatus(&mut status) }.is_ok() {
@@ -91,6 +152,7 @@ mod platform {
         }
     }
 
+    // PORTABILITY-AUDIT [Linux, macOS]: Replace Win32 GetDiskFreeSpaceExW with POSIX `statvfs(2)`.
     fn query_temp_free_bytes() -> u64 {
         let temp_dir = std::env::temp_dir();
         let wide: Vec<u16> = temp_dir
@@ -160,6 +222,9 @@ mod platform {
         }
     }
 
+    // PORTABILITY-AUDIT [Linux, macOS]: Replace Win32 DXGI adapter & VRAM budget queries with
+    // Vulkan/OpenGL/DRM sysfs (`/sys/class/drm/card*/device/mem_info_vram_*`) on Linux and
+    // Metal (`MTLDevice.recommendedMaxWorkingSetSize` / `hasUnifiedMemory`) on macOS.
     fn query_gpu_telemetry() -> GpuTelemetry {
         let factory: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
             Ok(f) => f,
@@ -202,6 +267,7 @@ mod platform {
         let cpu_logical_cores = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(1);
+        let cpu_physical_cores = query_physical_cores(cpu_logical_cores);
         let (total_ram_bytes, avail_ram_bytes, ram_load_pct) = query_memory_status();
         let gpu = query_gpu_telemetry();
         let (on_battery, battery_pct) = query_power_status();
@@ -209,6 +275,7 @@ mod platform {
 
         HardwareInfo {
             cpu_logical_cores,
+            cpu_physical_cores,
             total_ram_bytes,
             avail_ram_bytes,
             ram_load_pct,
@@ -236,6 +303,7 @@ mod platform {
             .unwrap_or(1);
         HardwareInfo {
             cpu_logical_cores,
+            cpu_physical_cores: cpu_logical_cores,
             total_ram_bytes: 0,
             avail_ram_bytes: 0,
             ram_load_pct: 0,
@@ -253,7 +321,11 @@ mod platform {
     }
 }
 
+pub fn collect_hardware_info() -> HardwareInfo {
+    platform::collect_hardware_info()
+}
+
 #[tauri::command]
 pub fn desktop_get_hardware_info() -> HardwareInfo {
-    platform::collect_hardware_info()
+    collect_hardware_info()
 }

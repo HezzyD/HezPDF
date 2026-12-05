@@ -179,7 +179,7 @@ mod windows_impl {
     };
     use pdfium_render::prelude::*;
     use std::ffi::c_void;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use windows::core::{s, w, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::{
@@ -619,58 +619,21 @@ mod windows_impl {
     }
 
     fn bind_pdfium(resource_dir: Option<&Path>) -> Result<Pdfium, String> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-
-        // 1. Tauri resource_dir
-        if let Some(dir) = resource_dir {
-            candidates.push(dir.join("pdfium.dll"));
-            candidates.push(dir.join("resources").join("pdfium.dll"));
-        }
-
-        // 2. Dev fallback: src-tauri/resources/pdfium.dll
-        candidates.push(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("resources")
-                .join("pdfium.dll"),
-        );
-        candidates.push(PathBuf::from("src-tauri").join("resources").join("pdfium.dll"));
-
-        // 3. Directory next to current executable
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                candidates.push(exe_dir.join("pdfium.dll"));
-                candidates.push(exe_dir.join("resources").join("pdfium.dll"));
-            }
-        }
-
-        let mut errors: Vec<String> = Vec::new();
-        for path in &candidates {
-            if path.is_file() {
-                match Pdfium::bind_to_library(path) {
-                    Ok(bindings) => return Ok(Pdfium::new(bindings)),
-                    Err(e) => errors.push(format!("{}: {e}", path.display())),
-                }
-            }
-        }
-
-        // 4. System PATH
-        match Pdfium::bind_to_system_library() {
-            Ok(bindings) => Ok(Pdfium::new(bindings)),
-            Err(sys_err) => {
-                let searched: Vec<String> = candidates
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect();
-                let detail = if errors.is_empty() {
-                    format!("system PATH: {sys_err}")
-                } else {
-                    format!("{}; system PATH: {sys_err}", errors.join("; "))
-                };
-                Err(format!(
-                    "Could not load pdfium.dll. Searched: [{}]. Errors: {detail}",
-                    searched.join(", ")
-                ))
-            }
+        match crate::desktop_render::locate_pdfium_dll(resource_dir) {
+            Ok(path) => match Pdfium::bind_to_library(&path) {
+                Ok(bindings) => Ok(Pdfium::new(bindings)),
+                Err(bind_err) => match Pdfium::bind_to_system_library() {
+                    Ok(bindings) => Ok(Pdfium::new(bindings)),
+                    Err(sys_err) => Err(format!(
+                        "Could not load pdfium.dll from '{}': {bind_err}; system PATH fallback failed: {sys_err}",
+                        path.display()
+                    )),
+                },
+            },
+            Err(locate_err) => match Pdfium::bind_to_system_library() {
+                Ok(bindings) => Ok(Pdfium::new(bindings)),
+                Err(sys_err) => Err(format!("{locate_err}; system PATH: {sys_err}")),
+            },
         }
     }
 
