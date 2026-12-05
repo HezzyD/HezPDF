@@ -4047,6 +4047,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               heightPx: targetH,
               tier: 'fg',
             });
+            pageRenderCache.recordPdfiumRender();
             if (cancelSignal.cancelled) return;
 
             const displayCtx = canvas.getContext('2d');
@@ -4092,12 +4093,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               pdfiumBitmap = null;
             }
             if (!cancelSignal.cancelled) {
-              console.warn(
-                `[HezPDF] PDFium base render fell back to PDF.js on page ${pageNumber}:`,
-                pdfiumErr
-              );
+              const context = `base-page p${pageNumber} (${docKey} r${docRevision})`;
+              console.warn('[HezPDF][PDFium fallback]', context, pdfiumErr);
+              pageRenderCache.recordPdfJsFallback(context, pdfiumErr);
             }
           }
+        } else if (pageRenderCache.isPdfiumAvailable() && !cancelSignal.cancelled) {
+          const context = `base-page p${pageNumber}`;
+          pageRenderCache.warnPdfiumDocNotRegistered(docKey, docRevision, context);
+          pageRenderCache.recordPdfJsFallback(`PDFium skipped - doc not registered (${context})`);
         }
 
         if (!renderedViaPdfium) {
@@ -5109,6 +5113,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     clipH,
                     tier: 'fg',
                   });
+                  pageRenderCache.recordPdfiumRender();
                   if (isCancelled()) return;
                   sliceSource = chunkPdfiumBitmap;
                   srcW = chunkPdfiumBitmap.width;
@@ -5123,12 +5128,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     chunkPdfiumBitmap = null;
                   }
                   if (!isCancelled()) {
-                    console.warn(
-                      `[HezPDF] PDFium zoom tile chunk fell back to PDF.js on page ${pageNumber}:`,
-                      pdfiumErr
-                    );
+                    const context = `zoom-tile-chunk p${pageNumber} (${docKey} r${docRevision})`;
+                    console.warn('[HezPDF][PDFium fallback]', context, pdfiumErr);
+                    pageRenderCache.recordPdfJsFallback(context, pdfiumErr);
                   }
                 }
+              } else if (pageRenderCache.isPdfiumAvailable() && !isCancelled()) {
+                const context = `zoom-tile-chunk p${pageNumber}`;
+                pageRenderCache.warnPdfiumDocNotRegistered(docKey, docRevision, context);
+                pageRenderCache.recordPdfJsFallback(
+                  `PDFium skipped - doc not registered (${context})`
+                );
               }
 
               if (!sliceSource) {
@@ -5365,6 +5375,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 clipH,
                 tier: 'fg',
               });
+              pageRenderCache.recordPdfiumRender();
               if (isCancelled()) return;
               drawSource = fallbackPdfiumBitmap;
               drawW = fallbackPdfiumBitmap.width;
@@ -5379,12 +5390,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 fallbackPdfiumBitmap = null;
               }
               if (!isCancelled()) {
-                console.warn(
-                  `[HezPDF] PDFium fallback tile fell back to PDF.js on page ${pageNumber}:`,
-                  pdfiumErr
-                );
+                const context = `zoom-tile-fallback p${pageNumber} (${docKey} r${docRevision})`;
+                console.warn('[HezPDF][PDFium fallback]', context, pdfiumErr);
+                pageRenderCache.recordPdfJsFallback(context, pdfiumErr);
               }
             }
+          } else if (pageRenderCache.isPdfiumAvailable() && !isCancelled()) {
+            const context = `zoom-tile-fallback p${pageNumber}`;
+            pageRenderCache.warnPdfiumDocNotRegistered(docKey, docRevision, context);
+            pageRenderCache.recordPdfJsFallback(
+              `PDFium skipped - doc not registered (${context})`
+            );
           }
 
           if (!drawSource) {

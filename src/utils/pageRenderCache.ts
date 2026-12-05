@@ -345,6 +345,9 @@ class PageRenderCacheManager {
   private tileDiagRenders = 0;
   private tileDiagEvictions = 0;
   private tileDiagTotalRenderMs = 0;
+  private pdfiumRenders = 0;
+  private pdfJsFallbacks = 0;
+  private pdfiumNotRegisteredWarnAt = new Map<string, number>();
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -2561,6 +2564,7 @@ class PageRenderCacheManager {
             heightPx: targetH,
             tier: 'l2',
           });
+          this.recordPdfiumRender();
           if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
 
           if (typeof OffscreenCanvas !== 'undefined') {
@@ -2587,7 +2591,10 @@ class PageRenderCacheManager {
             localCanvas.height = 0;
             localCanvas = null;
           }
-        } catch {
+        } catch (err) {
+          const context = `L2 page ${pageNumber} (${cfg.tabId} r${cfg.revision})`;
+          console.warn('[HezPDF][PDFium fallback]', context, err);
+          this.recordPdfJsFallback(context, err);
           // Seamless fallback to PDF.js below
           blob = null;
         } finally {
@@ -2600,6 +2607,10 @@ class PageRenderCacheManager {
             pdfiumBitmap = null;
           }
         }
+      } else if (this.isPdfiumAvailable() && this.isConfigStillMatching(cfg, epochAtStart)) {
+        const context = `L2 page ${pageNumber}`;
+        this.warnPdfiumDocNotRegistered(cfg.tabId, cfg.revision, context);
+        this.recordPdfJsFallback(`PDFium skipped - doc not registered (${context})`);
       }
 
       if (!blob) {
@@ -2757,6 +2768,7 @@ class PageRenderCacheManager {
             heightPx: targetH,
             tier: 'fg',
           });
+          this.recordPdfiumRender();
           if (!this.isConfigStillMatching(cfg, epochAtStart)) {
             return 'aborted';
           }
@@ -2768,7 +2780,7 @@ class PageRenderCacheManager {
             epochAtStart,
           });
           return 'rendered';
-        } catch {
+        } catch (err) {
           if (pdfiumBitmap) {
             try {
               pdfiumBitmap.close();
@@ -2777,8 +2789,15 @@ class PageRenderCacheManager {
             }
             pdfiumBitmap = null;
           }
+          const context = `L1 page ${pageNumber} (${cfg.tabId} r${cfg.revision})`;
+          console.warn('[HezPDF][PDFium fallback]', context, err);
+          this.recordPdfJsFallback(context, err);
           // Seamless fallback to PDF.js below
         }
+      } else if (this.isPdfiumAvailable() && this.isConfigStillMatching(cfg, epochAtStart)) {
+        const context = `L1 page ${pageNumber}`;
+        this.warnPdfiumDocNotRegistered(cfg.tabId, cfg.revision, context);
+        this.recordPdfJsFallback(`PDFium skipped - doc not registered (${context})`);
       }
 
       if (!this.isConfigStillMatching(cfg, epochAtStart)) return 'aborted';
@@ -3066,12 +3085,43 @@ class PageRenderCacheManager {
     }
   }
 
+  public recordPdfiumRender(): void {
+    this.pdfiumRenders += 1;
+  }
+
+  public recordPdfJsFallback(context: string, err?: unknown): void {
+    void context;
+    void err;
+    this.pdfJsFallbacks += 1;
+  }
+
+  public warnPdfiumDocNotRegistered(docKey: string, revision: number, context: string): void {
+    const warnKey = `${docKey}::${revision}::${context}`;
+    const now = Date.now();
+    const lastWarnAt = this.pdfiumNotRegisteredWarnAt.get(warnKey) ?? 0;
+    if (now - lastWarnAt < 5000) return;
+    this.pdfiumNotRegisteredWarnAt.set(warnKey, now);
+    if (this.pdfiumNotRegisteredWarnAt.size > 128) {
+      const oldestKey = this.pdfiumNotRegisteredWarnAt.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.pdfiumNotRegisteredWarnAt.delete(oldestKey);
+      }
+    }
+    console.warn('[HezPDF][PDFium skipped - doc not registered]', {
+      docKey,
+      revision,
+      context,
+    });
+  }
+
   public resetZoomTileDiagnostics(): void {
     this.tileDiagGpuHits = 0;
     this.tileDiagWarmRecoveries = 0;
     this.tileDiagRenders = 0;
     this.tileDiagEvictions = 0;
     this.tileDiagTotalRenderMs = 0;
+    this.pdfiumRenders = 0;
+    this.pdfJsFallbacks = 0;
   }
 
   public getPerformanceDiagnostics(): PerformanceDiagnosticsSnapshot {
@@ -3086,6 +3136,10 @@ class PageRenderCacheManager {
           this.tileDiagRenders > 0
             ? Math.round((this.tileDiagTotalRenderMs / this.tileDiagRenders) * 10) / 10
             : 0,
+      },
+      renderers: {
+        pdfiumRenders: this.pdfiumRenders,
+        pdfJsFallbacks: this.pdfJsFallbacks,
       },
     };
   }

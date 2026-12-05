@@ -4786,6 +4786,10 @@ export const SnapSettingsModal: React.FC<{
                 tileEvictions: 0,
                 avgTileRenderMs: 0,
               };
+              const renderers = perfDiagnostics?.renderers ?? {
+                pdfiumRenders: 0,
+                pdfJsFallbacks: 0,
+              };
               const fmtMs = (v: number | null | undefined) =>
                 typeof v === 'number' && Number.isFinite(v) ? `${Math.round(v)} ms` : '—';
               const fmtFileMb = (bytes: number) => {
@@ -4862,16 +4866,36 @@ export const SnapSettingsModal: React.FC<{
                   </div>
 
                   <div className="pt-2 border-t border-slate-100 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
                       <span className="text-[11px] font-semibold text-slate-700">
                         Zoom &amp; Pan Tiles
                       </span>
-                      <span className="text-[10px] font-mono tabular-nums text-slate-500">
-                        Avg render:{' '}
-                        <span className="font-semibold text-slate-800">
-                          {tiles.tileRenders > 0 ? `${tiles.avgTileRenderMs.toFixed(1)} ms` : '—'}
+                      <div className="flex items-center gap-2 text-[10px] font-mono tabular-nums text-slate-500">
+                        <span>
+                          PDFium:{' '}
+                          <span className="font-semibold text-slate-800">
+                            {renderers.pdfiumRenders}
+                          </span>
+                          {' · '}
+                          PDF.js:{' '}
+                          <span
+                            className={`font-semibold ${
+                              renderers.pdfJsFallbacks > 0 ? 'text-amber-700' : 'text-slate-800'
+                            }`}
+                          >
+                            {renderers.pdfJsFallbacks}
+                          </span>
                         </span>
-                      </span>
+                        <span className="text-slate-300" aria-hidden="true">
+                          |
+                        </span>
+                        <span>
+                          Avg render:{' '}
+                          <span className="font-semibold text-slate-800">
+                            {tiles.tileRenders > 0 ? `${tiles.avgTileRenderMs.toFixed(1)} ms` : '—'}
+                          </span>
+                        </span>
+                      </div>
                     </div>
                     <div className="grid grid-cols-4 gap-1.5">
                       <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100">
