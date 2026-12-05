@@ -10,6 +10,7 @@ import type {
 } from '../types/pdf';
 import { createPdfJsLoadingTask, ensurePdfJsWorkerConfigured } from './pdfJsConfig';
 import { getDesktopBridge, type DesktopRenderEngineStatus } from './desktopBridge';
+import { getPageUniversalData } from './pageDataHub';
 
 export interface PdfiumRenderPageParams {
   docKey: string;
@@ -136,6 +137,7 @@ export interface BackgroundPrerenderConfig {
   activeScale: number;
   paused: boolean;
   protectedPages?: number[];
+  pageDimensions?: Record<number, { width: number; height: number }>;
 }
 
 type ProgressListener = (progress: BackgroundPageCacheProgress) => void;
@@ -486,6 +488,23 @@ class PageRenderCacheManager {
     entry.promise = regPromise;
     this.pdfiumRegisteredDocs.set(docKey, entry);
     return regPromise;
+  }
+
+  public markPdfiumDocRegisteredFromDisk(docKey: string, revision: number, path: string): void {
+    if (!docKey) return;
+    const trimmedPath = path?.trim() || '';
+    if (!trimmedPath) return;
+    this.pdfiumAvailable = true;
+    if (!this.tabRevisionById.has(docKey)) {
+      this.tabRevisionById.set(docKey, revision);
+    }
+    this.pdfiumRegisteredDocs.set(docKey, {
+      revision,
+      mode: 'path',
+      path: trimmedPath,
+      ready: true,
+      promise: Promise.resolve(true),
+    });
   }
 
   public unregisterPdfiumDocument(docKey: string): void {
@@ -2516,33 +2535,65 @@ class PageRenderCacheManager {
 
         const outward = buildOutwardOrder(cfg.numPages, cfg.currentPage);
 
-        // Stage 2: L2 crisp WebP previews for ALL pages outward from currentPage
+        // Stage 2: L2 crisp JPEG/WebP previews for ALL pages outward from currentPage
         const pdfiumReadyForL2 = await this.waitForPdfiumDocRegistered(cfg.tabId, cfg.revision);
         const l2ParallelCount = pdfiumReadyForL2
           ? Math.max(1, Math.min(4, this.renderEngineStatus?.backgroundWorkers ?? 1))
           : 1;
-        const nextL2Pages: number[] = [];
+        const uncachedL2Pages: number[] = [];
         for (const p of outward) {
           const key = makePageKey(cfg.tabId, cfg.revision, p);
           if (!this.l2Map.has(key) && !this.l3Keys.has(key)) {
-            nextL2Pages.push(p);
-            if (nextL2Pages.length >= l2ParallelCount) break;
+            uncachedL2Pages.push(p);
           }
         }
 
-        if (nextL2Pages.length > 0) {
+        if (uncachedL2Pages.length > 0) {
           this.prerenderStage = 'l2-previews';
           this.emitProgress(cfg.tabId, false);
-          const t0 = performance.now();
-          if (nextL2Pages.length > 1) {
-            await Promise.all(nextL2Pages.map((p) => this.renderSingleL2Page(cfg, p)));
-          } else {
-            await this.renderSingleL2Page(cfg, nextL2Pages[0]);
+          if (pdfiumReadyForL2 && l2ParallelCount > 1) {
+            const epochAtPoolStart = this.invalidationEpoch;
+            let queueIdx = 0;
+            const workerCount = Math.min(l2ParallelCount, uncachedL2Pages.length);
+            const runL2PoolWorker = async (): Promise<void> => {
+              while (queueIdx < uncachedL2Pages.length) {
+                if (
+                  this.activeForegroundRenders > 0 ||
+                  Date.now() < this.userActivityUntil ||
+                  !this.isConfigStillMatching(cfg, epochAtPoolStart) ||
+                  this.prerenderConfig?.currentPage !== cfg.currentPage
+                ) {
+                  return;
+                }
+                const pageNumber = uncachedL2Pages[queueIdx++];
+                if (pageNumber === undefined) return;
+                const key = makePageKey(cfg.tabId, cfg.revision, pageNumber);
+                if (this.l2Map.has(key) || this.l3Keys.has(key)) {
+                  continue;
+                }
+                const knownDim = cfg.pageDimensions?.[pageNumber] ?? null;
+                await this.renderSingleL2Page(cfg, pageNumber, knownDim);
+                if (
+                  queueIdx < uncachedL2Pages.length &&
+                  this.activeForegroundRenders === 0 &&
+                  Date.now() >= this.userActivityUntil &&
+                  this.isConfigStillMatching(cfg, epochAtPoolStart) &&
+                  this.prerenderConfig?.currentPage === cfg.currentPage
+                ) {
+                  await sleepMs(2);
+                }
+              }
+            };
+            await Promise.all(Array.from({ length: workerCount }, () => runL2PoolWorker()));
+            continue;
           }
+
+          const nextPage = uncachedL2Pages[0];
+          const t0 = performance.now();
+          await this.renderSingleL2Page(cfg, nextPage, cfg.pageDimensions?.[nextPage] ?? null);
           const elapsedMs = performance.now() - t0;
           if (pdfiumReadyForL2) {
-            await sleepMs(16);
-            await waitForIdleSlot(60);
+            await sleepMs(2);
           } else {
             await yieldAdaptiveBetweenPages(elapsedMs);
           }
@@ -2643,7 +2694,11 @@ class PageRenderCacheManager {
     }
   }
 
-  private async renderSingleL2Page(cfg: BackgroundPrerenderConfig, pageNumber: number): Promise<void> {
+  private async renderSingleL2Page(
+    cfg: BackgroundPrerenderConfig,
+    pageNumber: number,
+    knownPageDim?: { width: number; height: number } | null
+  ): Promise<void> {
     const epochAtStart = this.invalidationEpoch;
     const key = makePageKey(cfg.tabId, cfg.revision, pageNumber);
     let page: pdfjsLib.PDFPageProxy | null = null;
@@ -2651,23 +2706,92 @@ class PageRenderCacheManager {
     let pdfiumBitmap: ImageBitmap | null = null;
 
     try {
-      page = await cfg.pdfDoc.getPage(pageNumber);
+      const pdfiumReady =
+        this.isPdfiumAvailable() && (await this.waitForPdfiumDocRegistered(cfg.tabId, cfg.revision));
       if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
 
-      const baseVp = page.getViewport({ scale: 1 });
-      const maxDim = Math.max(1, baseVp.width, baseVp.height);
+      const hubData = getPageUniversalData(cfg.tabId, cfg.revision, pageNumber);
+      const cfgDim = cfg.pageDimensions?.[pageNumber];
+      const knownWidth =
+        knownPageDim && knownPageDim.width > 0
+          ? knownPageDim.width
+          : hubData && hubData.width > 0
+            ? hubData.width
+            : cfgDim && cfgDim.width > 0
+              ? cfgDim.width
+              : 0;
+      const knownHeight =
+        knownPageDim && knownPageDim.height > 0
+          ? knownPageDim.height
+          : hubData && hubData.height > 0
+            ? hubData.height
+            : cfgDim && cfgDim.height > 0
+              ? cfgDim.height
+              : 0;
+
+      let baseWidth = knownWidth;
+      let baseHeight = knownHeight;
+      let vp: pdfjsLib.PageViewport | null = null;
+
+      if (!pdfiumReady || baseWidth <= 0 || baseHeight <= 0) {
+        page = await cfg.pdfDoc.getPage(pageNumber);
+        if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
+        const baseVp = page.getViewport({ scale: 1 });
+        baseWidth = baseVp.width;
+        baseHeight = baseVp.height;
+      }
+
+      const maxDim = Math.max(1, baseWidth, baseHeight);
       const l2Scale = Math.min(L2_MAX_SCALE, this.l2MaxDimensionPx / maxDim);
-      const vp = page.getViewport({ scale: l2Scale });
-      const targetW = Math.max(1, Math.round(vp.width));
-      const targetH = Math.max(1, Math.round(vp.height));
+      if (page) {
+        vp = page.getViewport({ scale: l2Scale });
+      }
+      const targetW = Math.max(1, Math.round(vp ? vp.width : baseWidth * l2Scale));
+      const targetH = Math.max(1, Math.round(vp ? vp.height : baseHeight * l2Scale));
 
       let blob: Blob | null = null;
 
       // Primary desktop pixel producer: multi-process C++ PDFium ('l2' background worker tier)
-      if (this.isPdfiumAvailable() && (await this.waitForPdfiumDocRegistered(cfg.tabId, cfg.revision))) {
+      if (pdfiumReady) {
         if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
         const desktop = getDesktopBridge();
-        if (typeof desktop?.renderPageWebp === 'function') {
+        if (typeof desktop?.renderPagePreviewJpeg === 'function') {
+          try {
+            const rawJpeg = await desktop.renderPagePreviewJpeg({
+              docKey: cfg.tabId,
+              revision: cfg.revision,
+              pageIndex: pageNumber - 1,
+              widthPx: targetW,
+              heightPx: targetH,
+            });
+            let jpegPart: BlobPart | null = null;
+            let jpegByteLen = 0;
+            if (rawJpeg instanceof ArrayBuffer) {
+              jpegPart = rawJpeg;
+              jpegByteLen = rawJpeg.byteLength;
+            } else if (ArrayBuffer.isView(rawJpeg)) {
+              const view = rawJpeg as ArrayBufferView;
+              jpegPart = new Uint8Array(
+                view.buffer as ArrayBuffer,
+                view.byteOffset,
+                view.byteLength
+              );
+              jpegByteLen = view.byteLength;
+            }
+            if (jpegPart && jpegByteLen > 0) {
+              blob = new Blob([jpegPart], { type: 'image/jpeg' });
+              this.recordPdfiumRender();
+            }
+          } catch (jpegErr) {
+            console.warn(
+              `[HezPDF][PDFium JPEG fallback] L2 page ${pageNumber} (${cfg.tabId} r${cfg.revision}):`,
+              jpegErr
+            );
+            blob = null;
+          }
+        }
+
+        if (!blob && typeof desktop?.renderPageWebp === 'function' && this.isConfigStillMatching(cfg, epochAtStart)) {
           try {
             const rawWebp = await desktop.renderPageWebp({
               docKey: cfg.tabId,
@@ -2765,6 +2889,13 @@ class PageRenderCacheManager {
 
       if (!blob) {
         if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
+        if (!page) {
+          page = await cfg.pdfDoc.getPage(pageNumber);
+          if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
+        }
+        if (!vp) {
+          vp = page.getViewport({ scale: l2Scale });
+        }
         let offscreen: OffscreenCanvas | null = null;
         let offCtx: OffscreenCanvasRenderingContext2D | null = null;
         if (typeof OffscreenCanvas !== 'undefined') {

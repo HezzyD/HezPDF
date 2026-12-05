@@ -71,6 +71,15 @@ export interface DesktopNativePrintResult {
   error?: string;
 }
 
+export interface DesktopFastOpenPdfInfo {
+  fileSizeBytes: number;
+  pageCount: number;
+  page1WidthPt: number;
+  page1HeightPt: number;
+  page1Rotation: number;
+  hasHezProject: boolean;
+}
+
 export interface HezPdfDesktopBridge {
   isDesktop: true;
   platform?: 'windows' | 'macos' | 'linux';
@@ -141,6 +150,7 @@ export interface HezPdfDesktopBridge {
   registerPdfDocPath?: (docKey: string, revision: number, path: string) => Promise<void>;
   registerPdfDocBytes?: (docKey: string, revision: number, bytes: Uint8Array) => Promise<void>;
   unregisterPdfDoc?: (docKey: string) => Promise<void>;
+  openPdfDiskFast?: (docKey: string, revision: number, path: string) => Promise<DesktopFastOpenPdfInfo>;
   renderPageRgba?: (params: {
     docKey: string;
     revision: number;
@@ -165,6 +175,13 @@ export interface HezPdfDesktopBridge {
     clipH?: number;
   }) => Promise<void>;
   cancelRenderPrefetch?: (docKey: string) => Promise<void>;
+  renderPagePreviewJpeg?: (params: {
+    docKey: string;
+    revision: number;
+    pageIndex: number;
+    widthPx: number;
+    heightPx: number;
+  }) => Promise<ArrayBuffer>;
   renderPageWebp?: (params: {
     docKey: string;
     revision: number;

@@ -215,7 +215,7 @@ function getSharedMeasureCanvasCtx(): CanvasRenderingContext2D | null {
 }
 
 export interface PdfPageCanvasProps {
-  pdfDoc: PDFDocumentProxy;
+  pdfDoc: PDFDocumentProxy | null;
   pageNumber: number;
   initialBaseSize?: { width: number; height: number };
   initialWidthPt?: number;
@@ -3007,7 +3007,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const prefetchSettleTimerRef = useRef<number | null>(null);
   const instanceIdRef = useRef<symbol>(Symbol('pdf-page-canvas'));
   const displayCanvasBucketKeyRef = useRef<string>('');
-  const pdfDocRef = useRef<PDFDocumentProxy>(pdfDoc);
+  const pdfDocRef = useRef<PDFDocumentProxy | null>(pdfDoc);
   pdfDocRef.current = pdfDoc;
   const pageNumberRef = useRef<number>(pageNumber);
   pageNumberRef.current = pageNumber;
@@ -3382,12 +3382,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
   // Load PDF page metadata and text layer spans (snap targets are loaded via priority queue)
   useEffect(() => {
+    const pageKey = `${docKey}:${docRevision}:${pageNumber}`;
+    if (hasPaintedPageKeyRef.current !== pageKey) {
+      setCanvasPaintedNonce(0);
+    }
+    if (!pdfDoc || isPdfDocDestroyed(pdfDoc)) {
+      return;
+    }
     let cancelled = false;
     pageTriageRef.current = null;
 
     const cachedTargets = getCachedSnapTargets(docKey, docRevision, pageNumber);
     setBaseSnapTargets(cachedTargets ?? EMPTY_TARGETS);
-    setCanvasPaintedNonce(0);
 
     async function loadPageMeta() {
       try {
@@ -3399,6 +3405,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
         if (
           cancelled ||
+          !pdfDoc ||
           isPdfDocDestroyed(pdfDoc) ||
           pageNumber < 1 ||
           pageNumber > (pdfDoc.numPages || 0)
@@ -3542,7 +3549,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       return;
     }
 
-    if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+    if (!pdfDoc || isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
       return;
     }
 
@@ -3552,7 +3559,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       revision: docRevision,
       pageNumber,
       getPage: () => {
-        if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+        if (!pdfDoc || isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
           return Promise.reject(new Error('PDF document destroyed or page out of bounds'));
         }
         return pdfDoc.getPage(pageNumber);
@@ -3586,7 +3593,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       return;
     }
 
-    if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+    if (!pdfDoc || isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
       return;
     }
 
@@ -3596,7 +3603,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       revision: docRevision,
       pageNumber,
       getPage: () => {
-        if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+        if (!pdfDoc || isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
           return Promise.reject(new Error('PDF document destroyed or page out of bounds'));
         }
         return pdfDoc.getPage(pageNumber);
@@ -3778,11 +3785,29 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     async function renderPageCanvas() {
       const canvas = canvasRef.current;
       if (!canvas) return;
-      if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+      const canRenderViaPdfiumWithoutDoc =
+        pdfDoc === null &&
+        pageNumber >= 1 &&
+        Boolean(docKey) &&
+        pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) &&
+        baseSizeRef.current.width > 0 &&
+        baseSizeRef.current.height > 0;
+      const hasValidPdfDoc =
+        pdfDoc !== null &&
+        !isPdfDocDestroyed(pdfDoc) &&
+        pageNumber >= 1 &&
+        pageNumber <= (pdfDoc.numPages || 0);
+      if (!hasValidPdfDoc && !canRenderViaPdfiumWithoutDoc) {
         return;
       }
 
-      if (hasPaintedDocRef.current !== pdfDoc) {
+      if (
+        hasPaintedPageKeyRef.current === pageKey &&
+        hasPaintedDocRef.current === null &&
+        pdfDoc !== null
+      ) {
+        hasPaintedDocRef.current = pdfDoc;
+      } else if (hasPaintedDocRef.current !== pdfDoc) {
         lastBaseRenderedScaleRef.current = 0;
       }
       const isPaintedForCurrentDoc = () =>
@@ -3828,20 +3853,34 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       let pdfiumBitmap: ImageBitmap | null = null;
       let releaseForegroundSlot: (() => void) | null = null;
       try {
-        if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
-          return;
-        }
-        const page = await pdfDoc.getPage(pageNumber);
-        if (cancelSignal.cancelled) return;
-
-        const baseVp = page.getViewport({ scale: 1 });
-        if (
-          Math.abs(baseVp.width - baseSizeRef.current.width) > 0.5 ||
-          Math.abs(baseVp.height - baseSizeRef.current.height) > 0.5
+        let page: pdfjsLib.PDFPageProxy | null = null;
+        let baseVp: { width: number; height: number } = {
+          width: baseSizeRef.current.width,
+          height: baseSizeRef.current.height,
+        };
+        if (pdfDoc !== null) {
+          if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+            return;
+          }
+          page = await pdfDoc.getPage(pageNumber);
+          if (cancelSignal.cancelled) return;
+          const liveVp = page.getViewport({ scale: 1 });
+          baseVp = { width: liveVp.width, height: liveVp.height };
+          if (
+            Math.abs(baseVp.width - baseSizeRef.current.width) > 0.5 ||
+            Math.abs(baseVp.height - baseSizeRef.current.height) > 0.5
+          ) {
+            baseSizeRef.current = { width: baseVp.width, height: baseVp.height };
+            setBaseSize({ width: baseVp.width, height: baseVp.height });
+            onPageDimensions(pageNumber, baseVp.width, baseVp.height, page.rotate || 0);
+          }
+        } else if (
+          !docKey ||
+          !pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) ||
+          baseVp.width <= 0 ||
+          baseVp.height <= 0
         ) {
-          baseSizeRef.current = { width: baseVp.width, height: baseVp.height };
-          setBaseSize({ width: baseVp.width, height: baseVp.height });
-          onPageDimensions(pageNumber, baseVp.width, baseVp.height, page.rotate || 0);
+          return;
         }
 
         const vpAspect = baseVp.width / Math.max(1, baseVp.height);
@@ -4058,9 +4097,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         if (cancelSignal.cancelled) return;
 
         // Offscreen double-buffered CPU-safe render (C++ PDFium primary on desktop, PDF.js fallback)
-        const renderVp = page.getViewport({ scale: safeRenderScale });
-        const targetW = Math.max(1, Math.round(renderVp.width));
-        const targetH = Math.max(1, Math.round(renderVp.height));
+        const renderVp = page ? page.getViewport({ scale: safeRenderScale }) : null;
+        const targetW = Math.max(1, Math.round(renderVp ? renderVp.width : baseVp.width * safeRenderScale));
+        const targetH = Math.max(1, Math.round(renderVp ? renderVp.height : baseVp.height * safeRenderScale));
         const baseRenderStart = performance.now();
 
         let renderedViaPdfium = false;
@@ -4138,7 +4177,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
 
         if (!renderedViaPdfium) {
-          if (cancelSignal.cancelled) return;
+          if (cancelSignal.cancelled || !page || !renderVp) return;
           localScratch = createLocalForegroundScratchCanvas(targetW, targetH);
           if (!localScratch) return;
           const scratchCanvas = localScratch.canvas;
@@ -4484,6 +4523,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     }
 
     // Off-screen ±2 buffer pages must hold ZERO zoom or mipmap tiles in GPU memory
+    if (
+      zoomTileCachePageKeyRef.current === pageKey &&
+      zoomTileCacheDocRef.current === null &&
+      pdfDoc !== null
+    ) {
+      zoomTileCacheDocRef.current = pdfDoc;
+    }
     if (!isPrimaryPage) {
       clearZoomTileCache(true);
       zoomTileCacheScopeRef.current = '';
@@ -4884,11 +4930,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
 
     const runTileRingPrefetch = async () => {
+      const canPrefetchWithoutDoc =
+        pdfDoc === null &&
+        Boolean(docKey) &&
+        pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) &&
+        baseSizeRef.current.width > 0 &&
+        baseSizeRef.current.height > 0;
       if (
         effectDisposed ||
         !isPrimaryPageRef.current ||
         !tileModeActive ||
-        isPdfDocDestroyed(pdfDoc) ||
+        (!canPrefetchWithoutDoc && isPdfDocDestroyed(pdfDoc)) ||
         Math.abs(scaleRef.current - effectiveRenderScaleRef.current) > 0.002
       ) {
         return;
@@ -5072,12 +5124,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
 
     const runTileRender = async () => {
-      if (
-        effectDisposed ||
-        isPdfDocDestroyed(pdfDoc) ||
-        pageNumber < 1 ||
-        pageNumber > (pdfDoc.numPages || 0)
-      ) {
+      const canRenderTilesWithoutDoc =
+        pdfDoc === null &&
+        pageNumber >= 1 &&
+        Boolean(docKey) &&
+        pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) &&
+        baseSizeRef.current.width > 0 &&
+        baseSizeRef.current.height > 0;
+      const hasValidPdfDocForTiles =
+        pdfDoc !== null &&
+        !isPdfDocDestroyed(pdfDoc) &&
+        pageNumber >= 1 &&
+        pageNumber <= (pdfDoc.numPages || 0);
+      if (effectDisposed || (!hasValidPdfDocForTiles && !canRenderTilesWithoutDoc)) {
         return;
       }
       // Do not start stale intermediate tile renders while live zoom is still moving
@@ -5144,13 +5203,27 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         },
       };
       try {
-        if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+        let page: pdfjsLib.PDFPageProxy | null = null;
+        let baseVp: { width: number; height: number } = {
+          width: baseSizeRef.current.width,
+          height: baseSizeRef.current.height,
+        };
+        if (pdfDoc !== null) {
+          if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+            return;
+          }
+          page = await pdfDoc.getPage(pageNumber);
+          if (isCancelled()) return;
+          const liveVp = page.getViewport({ scale: 1 });
+          baseVp = { width: liveVp.width, height: liveVp.height };
+        } else if (
+          !docKey ||
+          !pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) ||
+          baseVp.width <= 0 ||
+          baseVp.height <= 0
+        ) {
           return;
         }
-        const page = await pdfDoc.getPage(pageNumber);
-        if (isCancelled()) return;
-
-        const baseVp = page.getViewport({ scale: 1 });
         const vpBaseW = Math.max(1, baseVp.width);
         const vpBaseH = Math.max(1, baseVp.height);
         const maxBaseDim = Math.max(1, vpBaseW, vpBaseH);
@@ -5368,11 +5441,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
             const tileW = Math.max(1, Math.round(regionWPt * tileScale));
             const tileH = Math.max(1, Math.round(regionHPt * tileScale));
-            const tileVp = page.getViewport({
-              scale: tileScale,
-              offsetX: -regionXPt * tileScale,
-              offsetY: -regionYPt * tileScale,
-            });
+            const tileVp = page
+              ? page.getViewport({
+                  scale: tileScale,
+                  offsetX: -regionXPt * tileScale,
+                  offsetY: -regionYPt * tileScale,
+                })
+              : null;
 
             let releaseChunkSlot: (() => void) | null = null;
             let localChunkScratch: LocalForegroundScratchCanvas | null = null;
@@ -5445,7 +5520,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               }
 
               if (!sliceSource) {
-                if (isCancelled()) return;
+                if (isCancelled() || !page || !tileVp) return;
                 localChunkScratch = createLocalForegroundScratchCanvas(tileW, tileH);
                 if (!localChunkScratch) return;
                 const scratchCanvas = localChunkScratch.canvas;
@@ -5659,11 +5734,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
         const tileW = Math.max(1, Math.round(regionWPt * tileScale));
         const tileH = Math.max(1, Math.round(regionHPt * tileScale));
-        const tileVp = page.getViewport({
-          scale: tileScale,
-          offsetX: -regionXPt * tileScale,
-          offsetY: -regionYPt * tileScale,
-        });
+        const tileVp = page
+          ? page.getViewport({
+              scale: tileScale,
+              offsetX: -regionXPt * tileScale,
+              offsetY: -regionYPt * tileScale,
+            })
+          : null;
 
         let releaseFallbackSlot: (() => void) | null = null;
         let localFallbackScratch: LocalForegroundScratchCanvas | null = null;
@@ -5736,7 +5813,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           }
 
           if (!drawSource) {
-            if (isCancelled()) return;
+            if (isCancelled() || !page || !tileVp) return;
             localFallbackScratch = createLocalForegroundScratchCanvas(tileW, tileH);
             if (!localFallbackScratch) return;
             const scratchCanvas = localFallbackScratch.canvas;
@@ -6318,6 +6395,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     }
     if (
       textSelectCopyFormat === 'rich' &&
+      pdfDoc &&
       !isPdfDocDestroyed(pdfDoc) &&
       pageNumber >= 1 &&
       pageNumber <= (pdfDoc.numPages || 0)
@@ -6347,7 +6425,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   // Eagerly hydrate text colors & faux-bold rendering modes in background when Rich Text copy format is active
   useEffect(() => {
     if (textSelectCopyFormat !== 'rich' || !isPrimaryPage) return;
-    if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) return;
+    if (!pdfDoc || isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) return;
     let cancelled = false;
     void pdfDoc
       .getPage(pageNumber)
@@ -7218,6 +7296,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           let hubData = getPageUniversalData(docKey, docRevision, pageNumber);
           if (
             !hubData &&
+            pdfDoc &&
             !isPdfDocDestroyed(pdfDoc) &&
             pageNumber >= 1 &&
             pageNumber <= (pdfDoc.numPages || 0)
@@ -7941,6 +8020,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       let hubData = getPageUniversalData(docKey, docRevision, pageNumber);
       if (
         !hubData &&
+        pdfDoc &&
         !isPdfDocDestroyed(pdfDoc) &&
         pageNumber >= 1 &&
         pageNumber <= (pdfDoc.numPages || 0)
@@ -8005,6 +8085,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
     let hydratedTextItems = getPageUniversalData(docKey, docRevision, pageNumber)?.textItems;
     if (
+      pdfDoc &&
       !isPdfDocDestroyed(pdfDoc) &&
       pageNumber >= 1 &&
       pageNumber <= (pdfDoc.numPages || 0)
@@ -8108,6 +8189,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       return;
     }
     if (
+      !pdfDoc ||
       isPdfDocDestroyed(pdfDoc) ||
       pageNumber < 1 ||
       pageNumber > (pdfDoc.numPages || 0)
