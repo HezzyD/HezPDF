@@ -103,6 +103,7 @@ function syncOrtAssets(rootDir: string): void {
 
 function pdfjsAssetsPlugin(): Plugin {
   let rootDir = process.cwd();
+  let isBuild = false;
   let synced = false;
   const ensureSynced = () => {
     if (synced) return;
@@ -114,16 +115,26 @@ function pdfjsAssetsPlugin(): Plugin {
     name: 'hezpdf-pdfjs-assets',
     configResolved(config) {
       rootDir = config.root || process.cwd();
-      ensureSynced();
+      isBuild = config.command === 'build';
+      if (isBuild) {
+        ensureSynced();
+      }
     },
     buildStart() {
-      ensureSynced();
+      if (isBuild) {
+        ensureSynced();
+      }
     },
     configureServer(server) {
-      ensureSynced();
+      server.httpServer?.once('listening', () => {
+        setTimeout(() => {
+          ensureSynced();
+        }, 0);
+      });
       server.middlewares.use((req, res, next) => {
         const rawUrl = req.url?.split('?')[0] || '';
         if (rawUrl.startsWith('/pdfjs/') || rawUrl.startsWith('/ort/')) {
+          ensureSynced();
           if (rawUrl.endsWith('.wasm')) {
             res.setHeader('Content-Type', 'application/wasm');
           } else if (rawUrl.endsWith('.js') || rawUrl.endsWith('.mjs')) {
