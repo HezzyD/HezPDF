@@ -2696,6 +2696,14 @@ export const SnapSettingsModal: React.FC<{
   const [perfDiagnostics, setPerfDiagnostics] = useState<PerformanceDiagnosticsSnapshot | null>(
     () => (getPerformanceDiagnostics ? getPerformanceDiagnostics() : null)
   );
+  const [copiedPerformanceReport, setCopiedPerformanceReport] = useState<boolean>(false);
+  const [isPerformanceDefaultTab, setIsPerformanceDefaultTab] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('hezpdf_settings_default_tab') === 'performance';
+    } catch {
+      return false;
+    }
+  });
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateState>(() => getAppUpdateState());
   const [restartingForUpdate, setRestartingForUpdate] = useState<boolean>(false);
 
@@ -4248,8 +4256,270 @@ export const SnapSettingsModal: React.FC<{
               ) : null
             ) : null;
 
+            const formatCpuLabel = (info: DesktopHardwareInfo) => {
+              const physicalCores =
+                typeof info.physicalCores === 'number' && info.physicalCores > 0
+                  ? info.physicalCores
+                  : typeof info.cpuPhysicalCores === 'number' && info.cpuPhysicalCores > 0
+                  ? info.cpuPhysicalCores
+                  : 0;
+              const performanceCores =
+                typeof info.performanceCores === 'number' && info.performanceCores > 0
+                  ? info.performanceCores
+                  : typeof info.cpuPerformanceCores === 'number' && info.cpuPerformanceCores > 0
+                  ? info.cpuPerformanceCores
+                  : 0;
+              const logicalThreads = info.cpuLogicalCores;
+              if (physicalCores > 0) {
+                if (performanceCores > 0 && performanceCores < physicalCores) {
+                  return `${physicalCores} cores (${performanceCores}P / ${
+                    physicalCores - performanceCores
+                  }E) · ${logicalThreads} threads`;
+                }
+                return `${physicalCores} cores / ${logicalThreads} threads`;
+              }
+              return `${logicalThreads} threads`;
+            };
+
+            const handleCopyPerformanceSnapshot = async () => {
+              const liveMb = getMemoryBreakdown ? getMemoryBreakdown() : mb;
+              const liveDiag = getPerformanceDiagnostics
+                ? getPerformanceDiagnostics()
+                : perfDiagnostics;
+              if (liveMb) setMemoryBreakdown(liveMb);
+              if (liveDiag) setPerfDiagnostics(liveDiag);
+
+              const lines: string[] = [];
+              lines.push('System Hardware (Live)');
+              if (hw && hwGpuBadge) {
+                lines.push(`GPU: ${hw.gpuName || 'Unknown GPU'} (${hwGpuBadge.label})`);
+                if (hw.vramUsageBytes === 0 && hw.vramBudgetBytes > 0) {
+                  lines.push(`VRAM Budget: ${formatBytesCompact(hw.vramBudgetBytes)}`);
+                } else {
+                  lines.push(
+                    `Live VRAM: ${formatBytesCompact(hw.vramUsageBytes)} / ${formatBytesCompact(
+                      hwVramBudget
+                    )}`
+                  );
+                }
+                lines.push(
+                  `System RAM: ${formatBytesCompact(hw.availRamBytes)} / ${formatBytesCompact(
+                    hw.totalRamBytes
+                  )}`
+                );
+                lines.push(`CPU: ${formatCpuLabel(hw)}`);
+                const powerText = !hw.onBattery
+                  ? 'Plugged in'
+                  : hw.batteryPct !== null && Number.isFinite(hw.batteryPct)
+                  ? `Battery ${Math.round(hw.batteryPct)}%`
+                  : 'On Battery';
+                lines.push(`Power: ${powerText}`);
+                lines.push(`%TEMP% Free: ${formatBytesCompact(hw.tempFreeBytes)}`);
+              }
+              if (renderEngineStatus) {
+                if (renderEngineStatus.pdfiumAvailable) {
+                  lines.push(
+                    `Render Engine: C++ PDFium · ${Math.max(
+                      1,
+                      renderEngineStatus.foregroundWorkers || 1
+                    )} FG + ${Math.max(0, renderEngineStatus.backgroundWorkers || 0)} BG workers`
+                  );
+                  const rustMaxStr =
+                    typeof renderEngineStatus.rustCacheMaxBytes === 'number' &&
+                    renderEngineStatus.rustCacheMaxBytes > 0
+                      ? ` / ${toMb(renderEngineStatus.rustCacheMaxBytes)} MB`
+                      : '';
+                  lines.push(
+                    `Rust Render Cache: ${toMbExact(
+                      renderEngineStatus.rustCacheBytes
+                    )}${rustMaxStr} · ${renderEngineStatus.rustCacheEntries} ${
+                      renderEngineStatus.rustCacheEntries === 1 ? 'entry' : 'entries'
+                    }`
+                  );
+                } else {
+                  lines.push(
+                    `Render Engine: Browser PDF.js fallback${
+                      renderEngineStatus.pdfiumError
+                        ? ` (${renderEngineStatus.pdfiumError})`
+                        : ''
+                    }`
+                  );
+                }
+              }
+              lines.push(
+                `Total Tab RAM Target: ${formatTargetLabel(targetMb)} (${
+                  isAutoRam ? 'Auto' : 'Manual'
+                })`
+              );
+
+              if (liveMb) {
+                const liveTargetBytes = Math.max(1, liveMb.targetTotalRamBytes);
+                const liveEstBytes = liveMb.estimatedTotalRamBytes;
+                const liveDocsBytes = liveMb.buckets.documentsAndEngineBytes;
+                const liveL2Bytes = liveMb.buckets.l2PreviewsBytes;
+                const liveWarmBytes = liveMb.buckets.warmZoomTilesBytes;
+                const liveTextSnapBytes = liveMb.buckets.textAndSnapBytes;
+                const liveGpu = liveMb.gpu;
+
+                lines.push('');
+                lines.push('Memory & GPU Breakdown');
+                lines.push(`Documents & PDF Engine: ${toMbExact(liveDocsBytes)}`);
+                lines.push(
+                  `Page Previews (L2 Cache): ${toMbExact(liveL2Bytes)}${
+                    liveMb.buckets.l2SpilledCount > 0
+                      ? ` · ${liveMb.buckets.l2SpilledCount} on disk`
+                      : ''
+                  }`
+                );
+                lines.push(
+                  `Warm Zoom Tiles (CPU Cache): ${toMbExact(liveWarmBytes)}${
+                    liveMb.buckets.warmZoomTilesCount > 0
+                      ? ` · ${liveMb.buckets.warmZoomTilesCount} tiles`
+                      : ''
+                  }${
+                    liveMb.buckets.warmZoomTilesSpilledCount > 0
+                      ? ` · ${liveMb.buckets.warmZoomTilesSpilledCount} on disk`
+                      : ''
+                  }`
+                );
+                lines.push(
+                  `Text, Search & Snap Data: ${toMbExact(liveTextSnapBytes)}${
+                    liveMb.buckets.snapSpilledPages > 0
+                      ? ` · ${liveMb.buckets.snapSpilledPages} on disk`
+                      : ''
+                  }`
+                );
+                lines.push(
+                  `Total Estimated Tab RAM: ${toMb(liveEstBytes)} MB / ${toMb(liveTargetBytes)} MB`
+                );
+
+                if (liveGpu) {
+                  lines.push(
+                    `GPU / VRAM Pool: ${
+                      liveGpu.mode === 'tauri-auto' ? 'Tauri Auto' : 'Browser Cap'
+                    } · L2 Preview: ${liveGpu.l2MaxDimensionPx}px · ${toMb(
+                      liveGpu.usedBytes
+                    )} MB / ${toMb(liveGpu.capBytes)} MB`
+                  );
+                  lines.push(
+                    `Display: ${toMbExact(liveGpu.displayAndScratchBytes)} · Zoom Tiles: ${toMbExact(
+                      liveGpu.activeZoomTilesBytes
+                    )} · L1 Bitmaps: ${toMbExact(liveGpu.l1BitmapsBytes)}`
+                  );
+                }
+              }
+
+              const fmtMs = (v: number | null | undefined) =>
+                typeof v === 'number' && Number.isFinite(v) ? `${Math.round(v)} ms` : '—';
+              const fmtFileMb = (bytes: number) => {
+                const mbVal = bytes / (1024 * 1024);
+                return mbVal >= 1
+                  ? `${mbVal.toFixed(1)} MB`
+                  : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+              };
+              const lastOpen = liveDiag?.lastOpenedPdf ?? null;
+              const tiles = liveDiag?.tiles ?? {
+                gpuTileHits: 0,
+                warmTileRecoveries: 0,
+                tileRenders: 0,
+                tileEvictions: 0,
+                avgTileRenderMs: 0,
+              };
+              const renderers = liveDiag?.renderers ?? {
+                pdfiumRenders: 0,
+                pdfJsFallbacks: 0,
+              };
+
+              lines.push('');
+              lines.push('Live Diagnostics');
+              if (lastOpen) {
+                lines.push(
+                  `Last Opened PDF: ${lastOpen.fileName} (${fmtFileMb(lastOpen.fileSizeBytes)} · ${
+                    lastOpen.pageCount
+                  } ${lastOpen.pageCount === 1 ? 'pg' : 'pgs'}) · Total ${fmtMs(lastOpen.totalMs)}`
+                );
+                const hezSuffix =
+                  typeof lastOpen.hezRestored === 'boolean'
+                    ? ` ${lastOpen.hezRestored ? '(Restored)' : '(None)'}`
+                    : '';
+                lines.push(
+                  `Disk Read: ${fmtMs(lastOpen.diskReadMs)} · HEZ Inspect: ${fmtMs(
+                    lastOpen.hezInspectMs
+                  )}${hezSuffix} · PDF.js Load: ${fmtMs(lastOpen.pdfJsLoadMs)} · 1st Paint: ${fmtMs(
+                    lastOpen.firstPagePaintMs
+                  )}`
+                );
+              } else {
+                lines.push('Last Opened PDF: No PDF opened yet');
+              }
+              lines.push(
+                `Zoom & Pan Tiles: PDFium: ${renderers.pdfiumRenders} · PDF.js: ${
+                  renderers.pdfJsFallbacks
+                } | Avg render: ${
+                  tiles.tileRenders > 0 ? `${tiles.avgTileRenderMs.toFixed(1)} ms` : '—'
+                }`
+              );
+              lines.push(
+                `GPU Hits: ${tiles.gpuTileHits} · Warm Recov.: ${tiles.warmTileRecoveries} · Renders: ${tiles.tileRenders} · Evictions: ${tiles.tileEvictions}`
+              );
+
+              try {
+                await navigator.clipboard.writeText(lines.join('\n'));
+                setCopiedPerformanceReport(true);
+                window.setTimeout(() => setCopiedPerformanceReport(false), 1500);
+              } catch {
+                // ignore clipboard failure
+              }
+            };
+
             return (
               <div className="space-y-3.5">
+                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border border-slate-200 bg-slate-50/80">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-700 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={isPerformanceDefaultTab}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setIsPerformanceDefaultTab(checked);
+                        try {
+                          if (checked) {
+                            localStorage.setItem('hezpdf_settings_default_tab', 'performance');
+                          } else {
+                            localStorage.removeItem('hezpdf_settings_default_tab');
+                          }
+                        } catch {
+                          // ignore storage failure
+                        }
+                      }}
+                      className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                    />
+                    <span>Make this the default tab</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyPerformanceSnapshot()}
+                    title="Copy all live hardware, memory, and rendering diagnostics as plain text"
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${
+                      copiedPerformanceReport
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    {copiedPerformanceReport ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-600 shrink-0" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3 text-slate-500 shrink-0" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
                 {hw && hwGpuBadge ? (
                   <div className="p-3 rounded-md border border-slate-200 bg-white space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
