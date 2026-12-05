@@ -1814,6 +1814,13 @@ export default function App() {
     setSnapTargetRamPageCap(
       effectiveRamBudgetMb <= 512 ? 6 : effectiveRamBudgetMb <= 1024 ? 12 : 24
     );
+    setRenderEngineStatus(pageRenderCache.getRenderEngineStatus());
+    const desktop = getDesktopBridge();
+    if (desktop?.getRenderEngineStatus) {
+      void pageRenderCache.refreshRenderEngineStatus().then((status) => {
+        setRenderEngineStatus(status);
+      });
+    }
   }, [effectiveRamBudgetMb]);
 
   useEffect(() => {

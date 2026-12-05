@@ -4207,10 +4207,14 @@ export const SnapSettingsModal: React.FC<{
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500">
-                    <span>Rust L2 Cache</span>
+                    <span>Rust Render Cache</span>
                     <span className="font-mono text-slate-700">
-                      {toMbExact(renderEngineStatus.rustCacheBytes)} ·{' '}
-                      {renderEngineStatus.rustCacheEntries}{' '}
+                      {toMbExact(renderEngineStatus.rustCacheBytes)}
+                      {typeof renderEngineStatus.rustCacheMaxBytes === 'number' &&
+                      renderEngineStatus.rustCacheMaxBytes > 0
+                        ? ` / ${toMb(renderEngineStatus.rustCacheMaxBytes)} MB`
+                        : ''}{' '}
+                      · {renderEngineStatus.rustCacheEntries}{' '}
                       {renderEngineStatus.rustCacheEntries === 1 ? 'entry' : 'entries'}
                     </span>
                   </div>
