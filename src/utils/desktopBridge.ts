@@ -6,6 +6,9 @@ export interface DesktopOpenedFile {
 
 export interface DesktopHardwareInfo {
   cpuPhysicalCores?: number;
+  physicalCores?: number;
+  performanceCores?: number;
+  cpuPerformanceCores?: number;
   cpuLogicalCores: number;
   totalRamBytes: number;
   availRamBytes: number;
@@ -21,6 +24,9 @@ export interface DesktopHardwareInfo {
   batteryPct: number | null;
   tempFreeBytes: number;
 }
+
+export type DesktopSystemHardwareInfo = DesktopHardwareInfo;
+export type HardwareProfile = DesktopHardwareInfo;
 
 export interface DesktopRenderEngineStatus {
   pdfiumAvailable: boolean;
@@ -78,6 +84,7 @@ export interface DesktopFastOpenPdfInfo {
   page1HeightPt: number;
   page1Rotation: number;
   hasHezProject: boolean;
+  pages?: Array<{ pageNumber: number; widthPt: number; heightPt: number; rotation: number }>;
 }
 
 export interface DesktopHezExtractFastResult {
@@ -86,6 +93,7 @@ export interface DesktopHezExtractFastResult {
   strippedOverlayCount: number;
   cleanPdfPath: string | null;
   cleanRevision: number | null;
+  reusedOriginalPath?: boolean;
   hasExternalAnnots: boolean;
   hezInspectMs: number;
 }

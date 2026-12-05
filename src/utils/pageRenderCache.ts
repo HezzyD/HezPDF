@@ -974,7 +974,7 @@ class PageRenderCacheManager {
     this.budgetBytes = clamped * 1024 * 1024;
     const desktop = getDesktopBridge();
     if (desktop?.setRenderCacheBudgetMb) {
-      const rustBudgetMb = Math.round(Math.max(128, Math.min(2048, clamped * 0.5)));
+      const rustBudgetMb = Math.round(Math.max(128, Math.min(4096, clamped * 0.5)));
       void desktop.setRenderCacheBudgetMb(rustBudgetMb);
       if (this.renderEngineStatus) {
         this.renderEngineStatus = {
