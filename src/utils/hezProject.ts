@@ -539,6 +539,25 @@ function hydrateExtractedFieldsFromPayload(
   };
 }
 
+export function hydrateHezPayloadFromJson(
+  payloadJson: string,
+  resolvedPageCount: number
+): ({ project: HezProjectPayload } & ReturnType<typeof hydrateExtractedFieldsFromPayload>) | null {
+  if (!payloadJson || typeof payloadJson !== 'string') return null;
+  try {
+    const parsed = JSON.parse(payloadJson) as unknown;
+    if (!isValidParsedHezPayload(parsed)) return null;
+    const safePageCount = Math.max(1, Math.floor(resolvedPageCount || 1));
+    return {
+      project: parsed as HezProjectPayload,
+      ...hydrateExtractedFieldsFromPayload(parsed, safePageCount),
+    };
+  } catch (err) {
+    console.warn('[HezPDF] Failed to parse fast-extracted /HezProject JSON payload:', err);
+    return null;
+  }
+}
+
 async function mergeExternalAnnotations(
   basePdfBytes: Uint8Array,
   restoredAnnotations: PdfAnnotation[]
