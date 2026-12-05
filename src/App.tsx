@@ -1753,38 +1753,51 @@ export default function App() {
 
   const refreshDesktopHardwareInfo = useCallback(async () => {
     const desktop = getDesktopBridge();
-    if (!desktop?.getHardwareInfo) return;
-    try {
-      const hw = await desktop.getHardwareInfo();
-      if (!hw) return;
-      setDesktopHardwareInfo(hw);
-      const vramCapBytes = hw.isIntegratedGpu
-        ? Math.min(hw.vramBudgetBytes || hw.sharedSystemMemoryBytes, 512 * 1024 * 1024)
-        : hw.vramBudgetBytes || hw.dedicatedVramBytes;
-      if (vramCapBytes > 0) {
-        pageRenderCache.configureRuntimeMemoryLimits({
-          mode: 'tauri-auto',
-          vramCapBytes,
-        });
-      }
-    } catch (err) {
-      console.warn('[HezPDF] Failed to query desktop hardware info:', err);
-    }
-  }, []);
+    if (!desktop?.getHardwareInfo && !desktop?.getRenderEngineStatus) return;
 
-  const refreshDesktopRenderEngineStatus = useCallback(async () => {
-    const status = await pageRenderCache.refreshRenderEngineStatus();
-    setRenderEngineStatus(status);
+    const tasks: Promise<void>[] = [];
+
+    if (desktop.getHardwareInfo) {
+      tasks.push(
+        (async () => {
+          try {
+            const hw = await desktop.getHardwareInfo?.();
+            if (!hw) return;
+            setDesktopHardwareInfo(hw);
+            const vramCapBytes = hw.isIntegratedGpu
+              ? Math.min(hw.vramBudgetBytes || hw.sharedSystemMemoryBytes, 512 * 1024 * 1024)
+              : hw.vramBudgetBytes || hw.dedicatedVramBytes;
+            if (vramCapBytes > 0) {
+              pageRenderCache.configureRuntimeMemoryLimits({
+                mode: 'tauri-auto',
+                vramCapBytes,
+              });
+            }
+          } catch (err) {
+            console.warn('[HezPDF] Failed to query desktop hardware info:', err);
+          }
+        })()
+      );
+    }
+
+    if (desktop.getRenderEngineStatus) {
+      tasks.push(
+        (async () => {
+          const status = await pageRenderCache.refreshRenderEngineStatus();
+          setRenderEngineStatus(status);
+        })()
+      );
+    }
+
+    await Promise.all(tasks);
   }, []);
 
   useEffect(() => {
-    if (getDesktopBridge()?.getHardwareInfo) {
+    const desktop = getDesktopBridge();
+    if (desktop?.getHardwareInfo || desktop?.getRenderEngineStatus) {
       void refreshDesktopHardwareInfo();
     }
-    if (getDesktopBridge()?.getRenderEngineStatus) {
-      void refreshDesktopRenderEngineStatus();
-    }
-  }, [refreshDesktopHardwareInfo, refreshDesktopRenderEngineStatus]);
+  }, [refreshDesktopHardwareInfo]);
 
   const effectiveRamBudgetMode: 'auto' | 'manual' =
     generalSettings.ramBudgetMode ?? (hasDesktopHardwareTelemetry ? 'auto' : 'manual');
@@ -1938,22 +1951,12 @@ export default function App() {
     if (!isHardwareTelemetryWatchOpen) return;
     const desktop = getDesktopBridge();
     if (!desktop?.getHardwareInfo && !desktop?.getRenderEngineStatus) return;
-    const poll = () => {
-      if (desktop?.getHardwareInfo) {
-        void refreshDesktopHardwareInfo();
-      }
-      if (desktop?.getRenderEngineStatus) {
-        void refreshDesktopRenderEngineStatus();
-      }
-    };
-    poll();
-    const id = window.setInterval(poll, 3000);
+    void refreshDesktopHardwareInfo();
+    const id = window.setInterval(() => {
+      void refreshDesktopHardwareInfo();
+    }, 3000);
     return () => window.clearInterval(id);
-  }, [
-    isHardwareTelemetryWatchOpen,
-    refreshDesktopHardwareInfo,
-    refreshDesktopRenderEngineStatus,
-  ]);
+  }, [isHardwareTelemetryWatchOpen, refreshDesktopHardwareInfo]);
   const [adjustSnapModalState, setAdjustSnapModalState] = useState<{
     open: boolean;
     initialTool: 'typewriter' | 'signature';
