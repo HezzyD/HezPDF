@@ -6,7 +6,11 @@ import {
   BackgroundSnapIndexProgress,
   MemoryBreakdownSnapshot,
 } from '../types/pdf';
-import type { DesktopHardwareInfo } from '../utils/desktopBridge';
+import {
+  getDesktopBridge,
+  type DesktopHardwareInfo,
+  type DesktopRenderEngineStatus,
+} from '../utils/desktopBridge';
 
 export interface BackgroundActivityPillProps {
   sanitizeProgress: BackgroundSanitizeProgress | null;
@@ -20,6 +24,7 @@ export interface BackgroundActivityPillProps {
   manualOpen?: boolean;
   onDismissManual?: () => void;
   hardwareInfo?: DesktopHardwareInfo | null;
+  renderEngineStatus?: DesktopRenderEngineStatus | null;
   ramBudgetMode?: 'auto' | 'manual';
   onPopoverOpenChange?: (open: boolean) => void;
 }
@@ -105,6 +110,7 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
     manualOpen = false,
     onDismissManual,
     hardwareInfo = null,
+    renderEngineStatus = null,
     ramBudgetMode,
     onPopoverOpenChange,
   }) => {
@@ -656,6 +662,30 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
                         </span>
                       </div>
                     )}
+                    {renderEngineStatus && renderEngineStatus.pdfiumAvailable && (
+                      <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 tabular-nums">
+                        <span className="truncate text-emerald-700 font-medium">
+                          C++ PDFium · {Math.max(1, renderEngineStatus.foregroundWorkers || 1)} FG +{' '}
+                          {Math.max(0, renderEngineStatus.backgroundWorkers || 0)} BG
+                        </span>
+                        <span className="font-mono shrink-0 text-slate-600">
+                          L2 {formatMbNumber(renderEngineStatus.rustCacheBytes)} MB ({renderEngineStatus.rustCacheEntries})
+                        </span>
+                      </div>
+                    )}
+                    {Boolean(getDesktopBridge()) &&
+                      renderEngineStatus &&
+                      !renderEngineStatus.pdfiumAvailable && (
+                        <div
+                          className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] text-amber-800 truncate"
+                          title={
+                            renderEngineStatus.pdfiumError ||
+                            'C++ PDFium engine not detected (pdfium.dll missing) — using browser PDF.js rendering.'
+                          }
+                        >
+                          PDFium missing (pdfium.dll) · using PDF.js fallback
+                        </div>
+                      )}
                     {gpuCrashCutActive && (
                       <div className="flex items-center justify-between gap-1.5 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] text-amber-800">
                         <span className="truncate">

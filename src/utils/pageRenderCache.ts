@@ -9,6 +9,20 @@ import type {
   StructuralCacheOp,
 } from '../types/pdf';
 import { createPdfJsLoadingTask, ensurePdfJsWorkerConfigured } from './pdfJsConfig';
+import { getDesktopBridge, type DesktopRenderEngineStatus } from './desktopBridge';
+
+export interface PdfiumRenderPageParams {
+  docKey: string;
+  revision: number;
+  pageIndex: number;
+  widthPx: number;
+  heightPx: number;
+  clipX?: number;
+  clipY?: number;
+  clipW?: number;
+  clipH?: number;
+  tier: 'fg' | 'l2';
+}
 
 const DEFAULT_BUDGET_MB = 1024;
 const ALLOWED_BUDGET_MB_MIN = 256;
@@ -288,6 +302,26 @@ class PageRenderCacheManager {
   private pendingEmitTabId: string | null = null;
   private pendingEmitTimer: number | null = null;
 
+  // Multi-process C++ PDFium engine status & document registration
+  private renderEngineStatus: DesktopRenderEngineStatus | null = null;
+  private pdfiumAvailable = false;
+  private engineStatusInitPromise: Promise<DesktopRenderEngineStatus | null> | null = null;
+  private pdfiumRegisteredDocs = new Map<
+    string,
+    {
+      revision: number;
+      mode: 'path' | 'bytes';
+      path?: string;
+      bytesRef?: Uint8Array;
+      ready: boolean;
+      promise: Promise<boolean>;
+    }
+  >();
+
+  // Adaptive wheel-zoom debounce render timing tracker
+  private pageRenderDurationMsByKey = new Map<string, number>();
+  private lastTabRenderDurationMs = new Map<string, number>();
+
   // Real import & zoom/pan tile diagnostics
   private lastOpenedPdfTiming: LastOpenedPdfTiming | null = null;
   private pendingOpenTimingsByTab = new Map<
@@ -299,6 +333,7 @@ class PageRenderCacheManager {
       pageCount: number;
       diskReadMs: number;
       hezInspectMs: number;
+      hezRestored: boolean;
       probePdfJsMs: number;
       pdfJsLoadMs: number;
       pdfJsLoadEndAt: number | null;
@@ -310,6 +345,275 @@ class PageRenderCacheManager {
   private tileDiagRenders = 0;
   private tileDiagEvictions = 0;
   private tileDiagTotalRenderMs = 0;
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      void this.initRenderEngineStatus();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Multi-process C++ PDFium Engine Status, Registration & Pixel Producer
+  // ---------------------------------------------------------------------------
+
+  public initRenderEngineStatus(): Promise<DesktopRenderEngineStatus | null> {
+    if (!this.engineStatusInitPromise) {
+      this.engineStatusInitPromise = this.refreshRenderEngineStatus();
+    }
+    return this.engineStatusInitPromise;
+  }
+
+  public async refreshRenderEngineStatus(): Promise<DesktopRenderEngineStatus | null> {
+    const desktop = getDesktopBridge();
+    if (!desktop?.getRenderEngineStatus) {
+      this.renderEngineStatus = null;
+      this.pdfiumAvailable = false;
+      return null;
+    }
+    try {
+      const status = await desktop.getRenderEngineStatus();
+      this.renderEngineStatus = status ?? null;
+      this.pdfiumAvailable = Boolean(
+        status?.pdfiumAvailable && typeof desktop.renderPageRgba === 'function'
+      );
+      return this.renderEngineStatus;
+    } catch (err) {
+      console.warn('[HezPDF] Failed to query PDFium render engine status:', err);
+      this.pdfiumAvailable = false;
+      return this.renderEngineStatus;
+    }
+  }
+
+  public getRenderEngineStatus(): DesktopRenderEngineStatus | null {
+    return this.renderEngineStatus;
+  }
+
+  public isPdfiumAvailable(): boolean {
+    return this.pdfiumAvailable;
+  }
+
+  public async registerPdfiumDocument(params: {
+    docKey: string;
+    revision: number;
+    filePath?: string | null;
+    bytes?: Uint8Array | null;
+    useDiskPath: boolean;
+  }): Promise<boolean> {
+    const { docKey, revision, filePath, bytes, useDiskPath } = params;
+    if (!docKey) return false;
+
+    await this.initRenderEngineStatus();
+    const desktop = getDesktopBridge();
+    if (!this.pdfiumAvailable || !desktop) return false;
+
+    const trimmedPath = filePath?.trim() || '';
+    const wantsPath = Boolean(useDiskPath && trimmedPath && desktop.registerPdfDocPath);
+    const mode: 'path' | 'bytes' = wantsPath ? 'path' : 'bytes';
+
+    if (mode === 'bytes' && (!bytes || bytes.byteLength === 0 || !desktop.registerPdfDocBytes)) {
+      return false;
+    }
+
+    const existing = this.pdfiumRegisteredDocs.get(docKey);
+    if (
+      existing &&
+      existing.revision === revision &&
+      existing.mode === mode &&
+      ((mode === 'path' && existing.path === trimmedPath) ||
+        (mode === 'bytes' && existing.bytesRef === bytes))
+    ) {
+      return existing.ready ? true : existing.promise;
+    }
+
+    const entry = {
+      revision,
+      mode,
+      path: mode === 'path' ? trimmedPath : undefined,
+      bytesRef: mode === 'bytes' ? bytes ?? undefined : undefined,
+      ready: false,
+      promise: Promise.resolve(false),
+    };
+
+    const regPromise = (async () => {
+      try {
+        if (mode === 'path' && desktop.registerPdfDocPath) {
+          try {
+            await desktop.registerPdfDocPath(docKey, revision, trimmedPath);
+          } catch (pathErr) {
+            if (bytes && bytes.byteLength > 0 && desktop.registerPdfDocBytes) {
+              await desktop.registerPdfDocBytes(docKey, revision, bytes);
+            } else {
+              throw pathErr;
+            }
+          }
+        } else if (bytes && bytes.byteLength > 0 && desktop.registerPdfDocBytes) {
+          await desktop.registerPdfDocBytes(docKey, revision, bytes);
+        } else {
+          return false;
+        }
+        if (this.pdfiumRegisteredDocs.get(docKey) === entry) {
+          entry.ready = true;
+          return true;
+        }
+        return false;
+      } catch (err) {
+        console.warn(`[HezPDF] PDFium document registration failed for ${docKey} r${revision}:`, err);
+        if (this.pdfiumRegisteredDocs.get(docKey) === entry) {
+          this.pdfiumRegisteredDocs.delete(docKey);
+        }
+        return false;
+      }
+    })();
+
+    entry.promise = regPromise;
+    this.pdfiumRegisteredDocs.set(docKey, entry);
+    return regPromise;
+  }
+
+  public unregisterPdfiumDocument(docKey: string): void {
+    if (!docKey) return;
+    this.pdfiumRegisteredDocs.delete(docKey);
+    this.lastTabRenderDurationMs.delete(docKey);
+    const prefix = `${docKey}::`;
+    for (const key of Array.from(this.pageRenderDurationMsByKey.keys())) {
+      if (key.startsWith(prefix)) {
+        this.pageRenderDurationMsByKey.delete(key);
+      }
+    }
+    const desktop = getDesktopBridge();
+    if (desktop?.unregisterPdfDoc) {
+      void desktop.unregisterPdfDoc(docKey).catch(() => {
+        // ignore unregister errors on shutdown/close
+      });
+    }
+  }
+
+  public isPdfiumDocRegistered(docKey: string, revision: number): boolean {
+    if (!this.pdfiumAvailable) return false;
+    const entry = this.pdfiumRegisteredDocs.get(docKey);
+    return Boolean(entry && entry.revision === revision && entry.ready);
+  }
+
+  public async waitForPdfiumDocRegistered(docKey: string, revision: number): Promise<boolean> {
+    if (this.engineStatusInitPromise) {
+      await this.engineStatusInitPromise;
+    }
+    if (!this.pdfiumAvailable) return false;
+    const entry = this.pdfiumRegisteredDocs.get(docKey);
+    if (!entry || entry.revision !== revision) return false;
+    if (entry.ready) return true;
+    const ok = await entry.promise;
+    const latest = this.pdfiumRegisteredDocs.get(docKey);
+    return Boolean(ok && latest && latest.revision === revision && latest.ready);
+  }
+
+  public async renderPageToImageBitmapViaPdfium(
+    params: PdfiumRenderPageParams
+  ): Promise<ImageBitmap> {
+    const desktop = getDesktopBridge();
+    if (!this.pdfiumAvailable || !desktop?.renderPageRgba) {
+      throw new Error('PDFium desktop renderer is not available');
+    }
+    if (typeof createImageBitmap !== 'function') {
+      throw new Error('createImageBitmap is not supported in this runtime');
+    }
+
+    const widthPx = Math.max(1, Math.round(params.widthPx));
+    const heightPx = Math.max(1, Math.round(params.heightPx));
+    const req: Parameters<NonNullable<typeof desktop.renderPageRgba>>[0] = {
+      docKey: params.docKey,
+      revision: params.revision,
+      pageIndex: Math.max(0, Math.round(params.pageIndex)),
+      widthPx,
+      heightPx,
+      tier: params.tier,
+    };
+    if (
+      params.clipX !== undefined &&
+      params.clipY !== undefined &&
+      params.clipW !== undefined &&
+      params.clipH !== undefined
+    ) {
+      req.clipX = Math.max(0, Math.round(params.clipX));
+      req.clipY = Math.max(0, Math.round(params.clipY));
+      req.clipW = Math.max(1, Math.round(params.clipW));
+      req.clipH = Math.max(1, Math.round(params.clipH));
+    }
+
+    const rawBuf = await desktop.renderPageRgba(req);
+    let buf: ArrayBuffer;
+    let byteOffset = 0;
+    let byteLength = 0;
+    if (rawBuf instanceof ArrayBuffer) {
+      buf = rawBuf;
+      byteOffset = 0;
+      byteLength = rawBuf.byteLength;
+    } else if (ArrayBuffer.isView(rawBuf)) {
+      const viewBuf = rawBuf as ArrayBufferView;
+      buf = viewBuf.buffer as ArrayBuffer;
+      byteOffset = viewBuf.byteOffset;
+      byteLength = viewBuf.byteLength;
+    } else {
+      throw new Error('PDFium returned an invalid RGBA buffer');
+    }
+
+    if (byteLength < 8) {
+      throw new Error(`PDFium RGBA buffer too small (${byteLength} bytes)`);
+    }
+
+    const header = new DataView(buf, byteOffset, 8);
+    const w = header.getUint32(0, true);
+    const h = header.getUint32(4, true);
+    const expectedPixelBytes = w * h * 4;
+    if (w <= 0 || h <= 0 || byteLength < 8 + expectedPixelBytes) {
+      throw new Error(`Invalid PDFium RGBA dimensions (${w}x${h} in ${byteLength} bytes)`);
+    }
+
+    const pixels = new Uint8ClampedArray(buf, byteOffset + 8, expectedPixelBytes);
+    const imageData = new ImageData(pixels, w, h);
+    return await createImageBitmap(imageData);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Adaptive Wheel-Zoom Settle Timing
+  // ---------------------------------------------------------------------------
+
+  public recordPageRenderDuration(tabId: string, pageNumber: number, elapsedMs: number): void {
+    if (!tabId || !Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+    const clamped = Math.min(10000, elapsedMs);
+    const key = `${tabId}::${pageNumber}`;
+    const prev = this.pageRenderDurationMsByKey.get(key);
+    const smoothed = prev !== undefined ? prev * 0.4 + clamped * 0.6 : clamped;
+    this.pageRenderDurationMsByKey.set(key, smoothed);
+    this.lastTabRenderDurationMs.set(tabId, smoothed);
+    if (this.pageRenderDurationMsByKey.size > 256) {
+      const oldestKey = this.pageRenderDurationMsByKey.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.pageRenderDurationMsByKey.delete(oldestKey);
+      }
+    }
+  }
+
+  public getAdaptiveWheelZoomDebounceMs(tabId?: string | null, pageNumber?: number): number {
+    let ms: number | undefined;
+    if (tabId && pageNumber !== undefined) {
+      ms = this.pageRenderDurationMsByKey.get(`${tabId}::${pageNumber}`);
+    }
+    if (ms === undefined && tabId) {
+      ms = this.lastTabRenderDurationMs.get(tabId);
+    }
+    if (ms === undefined || ms < 100) {
+      return 35;
+    }
+    if (ms > 250) {
+      // Heavy page (>250ms): step up into the 120-150ms settle window
+      const extra = Math.min(30, Math.round(((ms - 250) / 350) * 30));
+      return 120 + extra;
+    }
+    // Moderate page (100-250ms): interpolate smoothly from 35ms -> 120ms
+    const t = (ms - 100) / 150;
+    return Math.round(35 + t * 85);
+  }
 
   // ---------------------------------------------------------------------------
   // Live Tab PDFDocumentProxy Cache
@@ -908,27 +1212,24 @@ class PageRenderCacheManager {
     return entry.bitmap;
   }
 
-  public async putL1FromCanvas(
+  public putL1Bitmap(
     tabId: string,
     revision: number,
     pageNumber: number,
-    canvas: HTMLCanvasElement | OffscreenCanvas,
+    bitmap: ImageBitmap,
     renderScale: number,
     protectedKeys?: Set<string>,
-    meta?: { cappedAtMaxDim?: boolean; targetActiveScale?: number }
-  ): Promise<void> {
-    if (canvas.width <= 0 || canvas.height <= 0 || typeof createImageBitmap !== 'function') {
+    meta?: { cappedAtMaxDim?: boolean; targetActiveScale?: number; epochAtStart?: number }
+  ): void {
+    if (!bitmap || bitmap.width <= 0 || bitmap.height <= 0) {
+      try {
+        bitmap?.close();
+      } catch {
+        // ignore
+      }
       return;
     }
-    const epochAtStart = this.invalidationEpoch;
-    let bitmap: ImageBitmap;
-    try {
-      bitmap = await createImageBitmap(canvas);
-    } catch {
-      return;
-    }
-
-    if (this.invalidationEpoch !== epochAtStart) {
+    if (meta?.epochAtStart !== undefined && this.invalidationEpoch !== meta.epochAtStart) {
       try {
         bitmap.close();
       } catch {
@@ -971,6 +1272,32 @@ class PageRenderCacheManager {
     localProtected.add(key);
     this.enforceBudget(localProtected);
     this.emitProgress(tabId, false);
+  }
+
+  public async putL1FromCanvas(
+    tabId: string,
+    revision: number,
+    pageNumber: number,
+    canvas: HTMLCanvasElement | OffscreenCanvas,
+    renderScale: number,
+    protectedKeys?: Set<string>,
+    meta?: { cappedAtMaxDim?: boolean; targetActiveScale?: number }
+  ): Promise<void> {
+    if (canvas.width <= 0 || canvas.height <= 0 || typeof createImageBitmap !== 'function') {
+      return;
+    }
+    const epochAtStart = this.invalidationEpoch;
+    let bitmap: ImageBitmap;
+    try {
+      bitmap = await createImageBitmap(canvas);
+    } catch {
+      return;
+    }
+
+    this.putL1Bitmap(tabId, revision, pageNumber, bitmap, renderScale, protectedKeys, {
+      ...meta,
+      epochAtStart,
+    });
   }
 
   public getL2PreviewDimensions(
@@ -2076,22 +2403,35 @@ class PageRenderCacheManager {
         const outward = buildOutwardOrder(cfg.numPages, cfg.currentPage);
 
         // Stage 2: L2 crisp WebP previews for ALL pages outward from currentPage
-        let nextL2Page: number | null = null;
+        const pdfiumReadyForL2 = await this.waitForPdfiumDocRegistered(cfg.tabId, cfg.revision);
+        const l2ParallelCount = pdfiumReadyForL2
+          ? Math.max(1, Math.min(4, this.renderEngineStatus?.backgroundWorkers ?? 1))
+          : 1;
+        const nextL2Pages: number[] = [];
         for (const p of outward) {
           const key = makePageKey(cfg.tabId, cfg.revision, p);
           if (!this.l2Map.has(key) && !this.l3Keys.has(key)) {
-            nextL2Page = p;
-            break;
+            nextL2Pages.push(p);
+            if (nextL2Pages.length >= l2ParallelCount) break;
           }
         }
 
-        if (nextL2Page !== null) {
+        if (nextL2Pages.length > 0) {
           this.prerenderStage = 'l2-previews';
           this.emitProgress(cfg.tabId, false);
           const t0 = performance.now();
-          await this.renderSingleL2Page(cfg, nextL2Page);
+          if (nextL2Pages.length > 1) {
+            await Promise.all(nextL2Pages.map((p) => this.renderSingleL2Page(cfg, p)));
+          } else {
+            await this.renderSingleL2Page(cfg, nextL2Pages[0]);
+          }
           const elapsedMs = performance.now() - t0;
-          await yieldAdaptiveBetweenPages(elapsedMs);
+          if (pdfiumReadyForL2) {
+            await sleepMs(16);
+            await waitForIdleSlot(60);
+          } else {
+            await yieldAdaptiveBetweenPages(elapsedMs);
+          }
           continue;
         }
 
@@ -2194,6 +2534,7 @@ class PageRenderCacheManager {
     const key = makePageKey(cfg.tabId, cfg.revision, pageNumber);
     let page: pdfjsLib.PDFPageProxy | null = null;
     let localCanvas: OffscreenCanvas | HTMLCanvasElement | null = null;
+    let pdfiumBitmap: ImageBitmap | null = null;
 
     try {
       page = await cfg.pdfDoc.getPage(pageNumber);
@@ -2207,69 +2548,126 @@ class PageRenderCacheManager {
       const targetH = Math.max(1, Math.round(vp.height));
 
       let blob: Blob | null = null;
-      let offscreen: OffscreenCanvas | null = null;
-      let offCtx: OffscreenCanvasRenderingContext2D | null = null;
-      if (typeof OffscreenCanvas !== 'undefined') {
+
+      // Primary desktop pixel producer: multi-process C++ PDFium ('l2' background worker tier)
+      if (await this.waitForPdfiumDocRegistered(cfg.tabId, cfg.revision)) {
+        if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
         try {
-          offscreen = new OffscreenCanvas(targetW, targetH);
-          offCtx = offscreen.getContext('2d', { alpha: false, willReadFrequently: true });
-          if (!offCtx) {
-            offscreen.width = 0;
-            offscreen.height = 0;
-            offscreen = null;
+          pdfiumBitmap = await this.renderPageToImageBitmapViaPdfium({
+            docKey: cfg.tabId,
+            revision: cfg.revision,
+            pageIndex: pageNumber - 1,
+            widthPx: targetW,
+            heightPx: targetH,
+            tier: 'l2',
+          });
+          if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
+
+          if (typeof OffscreenCanvas !== 'undefined') {
+            const offscreen = new OffscreenCanvas(pdfiumBitmap.width, pdfiumBitmap.height);
+            localCanvas = offscreen;
+            const offCtx = offscreen.getContext('2d', { alpha: false });
+            if (offCtx) {
+              offCtx.drawImage(pdfiumBitmap, 0, 0);
+              blob = await offscreenCanvasToPreviewBlob(offscreen);
+            }
+          } else if (typeof document !== 'undefined') {
+            const canvas = document.createElement('canvas');
+            canvas.width = pdfiumBitmap.width;
+            canvas.height = pdfiumBitmap.height;
+            localCanvas = canvas;
+            const ctx = canvas.getContext('2d', { alpha: false });
+            if (ctx) {
+              ctx.drawImage(pdfiumBitmap, 0, 0);
+              blob = await canvasToPreviewBlob(canvas);
+            }
+          }
+          if (localCanvas) {
+            localCanvas.width = 0;
+            localCanvas.height = 0;
+            localCanvas = null;
           }
         } catch {
-          offscreen = null;
-          offCtx = null;
+          // Seamless fallback to PDF.js below
+          blob = null;
+        } finally {
+          if (pdfiumBitmap) {
+            try {
+              pdfiumBitmap.close();
+            } catch {
+              // ignore
+            }
+            pdfiumBitmap = null;
+          }
         }
       }
 
-      if (offscreen && offCtx) {
-        localCanvas = offscreen;
-        (offCtx as OffscreenCanvasRenderingContext2D & { reset?: () => void }).reset?.();
-        offCtx.setTransform(1, 0, 0, 1, 0, 0);
-        offCtx.fillStyle = '#FFFFFF';
-        offCtx.fillRect(0, 0, targetW, targetH);
-
-        const task = page.render({
-          canvas: offscreen as unknown as HTMLCanvasElement,
-          canvasContext: offCtx as unknown as CanvasRenderingContext2D,
-          viewport: vp,
-        });
-        this.activeRenderTask = task;
-        this.activeRenderTabId = cfg.tabId;
-        this.activeRenderPage = pageNumber;
-        await task.promise;
-        this.activeRenderTask = null;
-        this.activeRenderTabId = null;
-        this.activeRenderPage = null;
-
+      if (!blob) {
         if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
-        blob = await offscreenCanvasToPreviewBlob(offscreen);
-      } else {
-        if (typeof document === 'undefined') return;
-        const canvas = document.createElement('canvas');
-        canvas.width = targetW;
-        canvas.height = targetH;
-        localCanvas = canvas;
-        const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
-        if (!ctx) return;
-        (ctx as CanvasRenderingContext2D & { reset?: () => void }).reset?.();
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, targetW, targetH);
+        let offscreen: OffscreenCanvas | null = null;
+        let offCtx: OffscreenCanvasRenderingContext2D | null = null;
+        if (typeof OffscreenCanvas !== 'undefined') {
+          try {
+            offscreen = new OffscreenCanvas(targetW, targetH);
+            offCtx = offscreen.getContext('2d', { alpha: false, willReadFrequently: true });
+            if (!offCtx) {
+              offscreen.width = 0;
+              offscreen.height = 0;
+              offscreen = null;
+            }
+          } catch {
+            offscreen = null;
+            offCtx = null;
+          }
+        }
 
-        const task = page.render({ canvas, canvasContext: ctx, viewport: vp });
-        this.activeRenderTask = task;
-        this.activeRenderTabId = cfg.tabId;
-        this.activeRenderPage = pageNumber;
-        await task.promise;
-        this.activeRenderTask = null;
-        this.activeRenderTabId = null;
-        this.activeRenderPage = null;
+        if (offscreen && offCtx) {
+          localCanvas = offscreen;
+          (offCtx as OffscreenCanvasRenderingContext2D & { reset?: () => void }).reset?.();
+          offCtx.setTransform(1, 0, 0, 1, 0, 0);
+          offCtx.fillStyle = '#FFFFFF';
+          offCtx.fillRect(0, 0, targetW, targetH);
 
-        if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
-        blob = await canvasToPreviewBlob(canvas);
+          const task = page.render({
+            canvas: offscreen as unknown as HTMLCanvasElement,
+            canvasContext: offCtx as unknown as CanvasRenderingContext2D,
+            viewport: vp,
+          });
+          this.activeRenderTask = task;
+          this.activeRenderTabId = cfg.tabId;
+          this.activeRenderPage = pageNumber;
+          await task.promise;
+          this.activeRenderTask = null;
+          this.activeRenderTabId = null;
+          this.activeRenderPage = null;
+
+          if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
+          blob = await offscreenCanvasToPreviewBlob(offscreen);
+        } else {
+          if (typeof document === 'undefined') return;
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          localCanvas = canvas;
+          const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+          if (!ctx) return;
+          (ctx as CanvasRenderingContext2D & { reset?: () => void }).reset?.();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, targetW, targetH);
+
+          const task = page.render({ canvas, canvasContext: ctx, viewport: vp });
+          this.activeRenderTask = task;
+          this.activeRenderTabId = cfg.tabId;
+          this.activeRenderPage = pageNumber;
+          await task.promise;
+          this.activeRenderTask = null;
+          this.activeRenderTabId = null;
+          this.activeRenderPage = null;
+
+          if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
+          blob = await canvasToPreviewBlob(canvas);
+        }
       }
 
       if (blob && this.isConfigStillMatching(cfg, epochAtStart)) {
@@ -2310,6 +2708,7 @@ class PageRenderCacheManager {
     const key = makePageKey(cfg.tabId, cfg.revision, pageNumber);
     let page: pdfjsLib.PDFPageProxy | null = null;
     let localCanvas: OffscreenCanvas | HTMLCanvasElement | null = null;
+    let pdfiumBitmap: ImageBitmap | null = null;
 
     try {
       page = await cfg.pdfDoc.getPage(pageNumber);
@@ -2345,6 +2744,44 @@ class PageRenderCacheManager {
       if (this.l1BytesTotal - existingBytes + estimatedBytes > l1PreloadLimit) {
         return 'budget-full';
       }
+
+      // Primary desktop pixel producer: multi-process C++ PDFium ('fg' tier)
+      if (await this.waitForPdfiumDocRegistered(cfg.tabId, cfg.revision)) {
+        if (!this.isConfigStillMatching(cfg, epochAtStart)) return 'aborted';
+        try {
+          pdfiumBitmap = await this.renderPageToImageBitmapViaPdfium({
+            docKey: cfg.tabId,
+            revision: cfg.revision,
+            pageIndex: pageNumber - 1,
+            widthPx: targetW,
+            heightPx: targetH,
+            tier: 'fg',
+          });
+          if (!this.isConfigStillMatching(cfg, epochAtStart)) {
+            return 'aborted';
+          }
+          const bmpToStore = pdfiumBitmap;
+          pdfiumBitmap = null;
+          this.putL1Bitmap(cfg.tabId, cfg.revision, pageNumber, bmpToStore, safeRenderScale, undefined, {
+            cappedAtMaxDim,
+            targetActiveScale: cfg.activeScale,
+            epochAtStart,
+          });
+          return 'rendered';
+        } catch {
+          if (pdfiumBitmap) {
+            try {
+              pdfiumBitmap.close();
+            } catch {
+              // ignore
+            }
+            pdfiumBitmap = null;
+          }
+          // Seamless fallback to PDF.js below
+        }
+      }
+
+      if (!this.isConfigStillMatching(cfg, epochAtStart)) return 'aborted';
 
       let offscreen: OffscreenCanvas | null = null;
       let offCtx: OffscreenCanvasRenderingContext2D | null = null;
@@ -2418,6 +2855,14 @@ class PageRenderCacheManager {
       this.activeRenderTask = null;
       this.activeRenderTabId = null;
       this.activeRenderPage = null;
+      if (pdfiumBitmap) {
+        try {
+          pdfiumBitmap.close();
+        } catch {
+          // ignore
+        }
+        pdfiumBitmap = null;
+      }
       if (localCanvas) {
         localCanvas.width = 0;
         localCanvas.height = 0;
@@ -2511,12 +2956,14 @@ class PageRenderCacheManager {
     pageCount: number;
     diskReadMs: number;
     hezInspectMs: number;
+    hezRestored?: boolean;
     probePdfJsMs: number;
   }): void {
     const openedAt = Date.now();
     const safeDiskRead = Math.max(0, Math.round(params.diskReadMs));
     const safeHezInspect = Math.max(0, Math.round(params.hezInspectMs));
     const safeProbePdfJs = Math.max(0, Math.round(params.probePdfJsMs));
+    const hezRestored = Boolean(params.hezRestored);
     const nowPerf = performance.now();
 
     this.pendingOpenTimingsByTab.set(params.tabId, {
@@ -2526,6 +2973,7 @@ class PageRenderCacheManager {
       pageCount: Math.max(0, Math.round(params.pageCount)),
       diskReadMs: safeDiskRead,
       hezInspectMs: safeHezInspect,
+      hezRestored,
       probePdfJsMs: safeProbePdfJs,
       pdfJsLoadMs: safeProbePdfJs,
       pdfJsLoadEndAt: null,
@@ -2540,6 +2988,7 @@ class PageRenderCacheManager {
       totalMs: Math.max(0, Math.round(nowPerf - params.openStartAt)),
       diskReadMs: safeDiskRead,
       hezInspectMs: safeHezInspect,
+      hezRestored,
       pdfJsLoadMs: safeProbePdfJs,
       firstPagePaintMs: null,
       openedAt,
@@ -2561,6 +3010,7 @@ class PageRenderCacheManager {
       totalMs: Math.max(0, Math.round(nowPerf - pending.openStartAt)),
       diskReadMs: pending.diskReadMs,
       hezInspectMs: pending.hezInspectMs,
+      hezRestored: pending.hezRestored,
       pdfJsLoadMs: pending.pdfJsLoadMs,
       firstPagePaintMs: null,
       openedAt: pending.openedAt,
@@ -2584,6 +3034,7 @@ class PageRenderCacheManager {
       totalMs,
       diskReadMs: pending.diskReadMs,
       hezInspectMs: pending.hezInspectMs,
+      hezRestored: pending.hezRestored,
       pdfJsLoadMs: pending.pdfJsLoadMs,
       firstPagePaintMs: paintMs,
       openedAt: pending.openedAt,
@@ -2722,3 +3173,9 @@ class PageRenderCacheManager {
 }
 
 export const pageRenderCache = new PageRenderCacheManager();
+
+export function renderPageToImageBitmapViaPdfium(
+  params: PdfiumRenderPageParams
+): Promise<ImageBitmap> {
+  return pageRenderCache.renderPageToImageBitmapViaPdfium(params);
+}

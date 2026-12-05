@@ -5,6 +5,7 @@ export interface DesktopOpenedFile {
 }
 
 export interface DesktopHardwareInfo {
+  cpuPhysicalCores?: number;
   cpuLogicalCores: number;
   totalRamBytes: number;
   availRamBytes: number;
@@ -19,6 +20,16 @@ export interface DesktopHardwareInfo {
   onBattery: boolean;
   batteryPct: number | null;
   tempFreeBytes: number;
+}
+
+export interface DesktopRenderEngineStatus {
+  pdfiumAvailable: boolean;
+  pdfiumPath?: string | null;
+  pdfiumError?: string | null;
+  foregroundWorkers: number;
+  backgroundWorkers: number;
+  rustCacheBytes: number;
+  rustCacheEntries: number;
 }
 
 export interface DesktopPrinterPaperSize {
@@ -125,6 +136,22 @@ export interface HezPdfDesktopBridge {
   ) => () => void;
   getHardwareInfo?: () => Promise<DesktopHardwareInfo | null>;
   getWindowCount?: () => Promise<number>;
+  getRenderEngineStatus?: () => Promise<DesktopRenderEngineStatus | null>;
+  registerPdfDocPath?: (docKey: string, revision: number, path: string) => Promise<void>;
+  registerPdfDocBytes?: (docKey: string, revision: number, bytes: Uint8Array) => Promise<void>;
+  unregisterPdfDoc?: (docKey: string) => Promise<void>;
+  renderPageRgba?: (params: {
+    docKey: string;
+    revision: number;
+    pageIndex: number;
+    widthPx: number;
+    heightPx: number;
+    clipX?: number;
+    clipY?: number;
+    clipW?: number;
+    clipH?: number;
+    tier: 'fg' | 'l2';
+  }) => Promise<ArrayBuffer>;
 }
 
 declare global {
