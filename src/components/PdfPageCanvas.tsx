@@ -4257,12 +4257,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   }, []);
 
   // Render Hi-DPI viewport tiles using pooled scratch canvas, Mipmap fallback across zoom changes,
-  // Center-Out uniform 2x2 chunking, and dynamic unified-GPU-pool LRU eviction (max 48 tiles).
+  // Center-Out uniform 2x2 chunking, and dynamic unified-GPU-pool LRU eviction.
   useEffect(() => {
     const TILE_CELL_CSS_PX = 512;
     const TILE_PAN_MARGIN_CSS_PX = 220;
     const MAX_TILE_CANVAS_DIM_PX = 2048;
-    const MAX_ZOOM_TILES = 48;
 
     const pageKey = `${docKey}:${docRevision}:${pageNumber}`;
     const cacheScope = `${pageKey}:${effectiveRenderScale.toFixed(4)}`;
@@ -4439,8 +4438,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       cache.set(entry.key, entry);
 
       const maxTileBytes = pageRenderCache.getAvailableZoomTileBudgetBytes();
+      const maxZoomTiles =
+        maxTileBytes >= 512 * 1024 * 1024
+          ? 256
+          : maxTileBytes >= 256 * 1024 * 1024
+          ? 128
+          : 48;
       let totalBytes = getZoomTileTotalBytes();
-      while (cache.size > MAX_ZOOM_TILES || (totalBytes > maxTileBytes && cache.size > 1)) {
+      while (cache.size > maxZoomTiles || (totalBytes > maxTileBytes && cache.size > 1)) {
         let oldestKey: string | null = null;
         let oldestTs = Infinity;
         for (const [k, v] of cache.entries()) {

@@ -124,6 +124,7 @@ export interface HezPdfDesktopBridge {
     cb: (items: Array<{ path: string; isDir: boolean; name: string }>) => boolean | void
   ) => () => void;
   getHardwareInfo?: () => Promise<DesktopHardwareInfo | null>;
+  getWindowCount?: () => Promise<number>;
 }
 
 declare global {

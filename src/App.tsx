@@ -6386,22 +6386,24 @@ export default function App() {
             persistedIds
           );
           hydrateTabToWorkspace(nextTab);
-        } else if (generalSettingsRef.current.openPdfsInNewWindow && isTauriRuntime()) {
-          void (async () => {
-            try {
-              const lastWindow = await isLastTauriWindow();
-              const desktop = getDesktopBridge();
-              if (!lastWindow && desktop?.forceCloseWindow) {
-                await desktop.forceCloseWindow();
-                return;
-              }
-            } catch (err) {
-              console.warn('Failed to close empty HezPDF window:', err);
-            }
-            resetWorkspaceToCleanEmpty();
-          })();
         } else {
-          resetWorkspaceToCleanEmpty();
+          const desktop = getDesktopBridge();
+          if (desktop?.forceCloseWindow) {
+            void (async () => {
+              try {
+                const winCount = desktop.getWindowCount ? await desktop.getWindowCount() : 1;
+                if (winCount > 1) {
+                  await desktop.forceCloseWindow!();
+                  return;
+                }
+              } catch (err) {
+                console.warn('Failed to close empty HezPDF window:', err);
+              }
+              resetWorkspaceToCleanEmpty();
+            })();
+          } else {
+            resetWorkspaceToCleanEmpty();
+          }
         }
       } else {
         const activeTabObj = remaining.find((t) => t.id === activeDocTabIdRef.current);
@@ -6493,7 +6495,23 @@ export default function App() {
 
     docTabsRef.current = [];
     setDocTabs([]);
-    resetWorkspaceToCleanEmpty();
+    const desktop = getDesktopBridge();
+    if (desktop?.forceCloseWindow) {
+      void (async () => {
+        try {
+          const winCount = desktop.getWindowCount ? await desktop.getWindowCount() : 1;
+          if (winCount > 1) {
+            await desktop.forceCloseWindow!();
+            return;
+          }
+        } catch (err) {
+          console.warn('Failed to close empty HezPDF window:', err);
+        }
+        resetWorkspaceToCleanEmpty();
+      })();
+    } else {
+      resetWorkspaceToCleanEmpty();
+    }
   }, [buildActiveTabSnapshot, cleanupClosedTabResources, resetWorkspaceToCleanEmpty]);
 
   // Guarded tab-close handlers that open the 3-button Save / Don't Save / Cancel modal if closing dirty tab(s)
