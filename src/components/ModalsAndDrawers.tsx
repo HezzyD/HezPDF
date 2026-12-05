@@ -4220,23 +4220,32 @@ export const SnapSettingsModal: React.FC<{
                       </span>
                     </div>
 
-                    <div className="space-y-1">
+                    {hw.vramUsageBytes === 0 && hw.vramBudgetBytes > 0 ? (
                       <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
-                        <span className="text-slate-500">Live VRAM</span>
+                        <span className="text-slate-500">VRAM Budget</span>
                         <span className="font-mono text-slate-800">
-                          {formatBytesCompact(hw.vramUsageBytes)} /{' '}
-                          {formatBytesCompact(hwVramBudget)}
+                          {formatBytesCompact(hw.vramBudgetBytes)}
                         </span>
                       </div>
-                      <div className="w-full h-1.5 rounded-full bg-slate-100 overflow-hidden">
-                        <div
-                          className={`h-full transition-all duration-300 ${
-                            hwVramPct >= 88 ? 'bg-amber-500' : 'bg-blue-500'
-                          }`}
-                          style={{ width: `${hwVramPct}%` }}
-                        />
+                    ) : (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                          <span className="text-slate-500">Live VRAM</span>
+                          <span className="font-mono text-slate-800">
+                            {formatBytesCompact(hw.vramUsageBytes)} /{' '}
+                            {formatBytesCompact(hwVramBudget)}
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-300 ${
+                              hwVramPct >= 88 ? 'bg-amber-500' : 'bg-blue-500'
+                            }`}
+                            style={{ width: `${hwVramPct}%` }}
+                          />
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 pt-1 border-t border-slate-100 text-[11px] tabular-nums">
                       <div className="flex items-center justify-between gap-1.5 min-w-0">

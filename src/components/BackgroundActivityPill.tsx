@@ -62,6 +62,14 @@ function formatMbNumber(bytes: number): number {
   return Math.max(0, Math.round(bytes / (1024 * 1024)));
 }
 
+function formatVramCompact(bytes: number): string {
+  const safe = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  if (safe >= 1024 * 1024 * 1024) {
+    return `${(safe / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  return `${formatMbNumber(safe)} MB`;
+}
+
 function formatElapsedSeconds(startedAt: number, endAt: number): string {
   const secs = Math.max(0, (endAt - startedAt) / 1000);
   return secs >= 10 ? `${Math.round(secs)}s` : `${secs.toFixed(1)}s`;
@@ -637,14 +645,14 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
                           {hardwareInfo.gpuName}
                         </span>
                         <span className="font-mono shrink-0">
-                          {formatMbNumber(hardwareInfo.vramUsageBytes)} /{' '}
-                          {formatMbNumber(
-                            hardwareInfo.vramBudgetBytes ||
-                              (hardwareInfo.isIntegratedGpu
-                                ? hardwareInfo.sharedSystemMemoryBytes
-                                : hardwareInfo.dedicatedVramBytes)
-                          )}{' '}
-                          MB
+                          {hardwareInfo.vramUsageBytes === 0 && hardwareInfo.vramBudgetBytes > 0
+                            ? `VRAM Budget: ${formatVramCompact(hardwareInfo.vramBudgetBytes)}`
+                            : `${formatMbNumber(hardwareInfo.vramUsageBytes)} / ${formatMbNumber(
+                                hardwareInfo.vramBudgetBytes ||
+                                  (hardwareInfo.isIntegratedGpu
+                                    ? hardwareInfo.sharedSystemMemoryBytes
+                                    : hardwareInfo.dedicatedVramBytes)
+                              )} MB`}
                         </span>
                       </div>
                     )}
