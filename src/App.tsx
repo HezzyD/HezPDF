@@ -1974,7 +1974,15 @@ export default function App() {
   const [snapSettingsOpen, setSnapSettingsOpen] = useState<boolean>(false);
   const [snapModalTab, setSnapModalTab] = useState<
     'general' | 'proximity' | 'groups' | 'inspector' | 'ocr' | 'performance'
-  >('general');
+  >(() => {
+    try {
+      return localStorage.getItem('hezpdf_settings_default_tab') === 'performance'
+        ? 'performance'
+        : 'general';
+    } catch {
+      return 'general';
+    }
+  });
   const [activityMonitorManualOpen, setActivityMonitorManualOpen] = useState<boolean>(false);
   const handleToggleActivityMonitor = useCallback(() => {
     setActivityMonitorManualOpen((prev) => !prev);
@@ -22940,7 +22948,15 @@ export default function App() {
         shiftPressed={shiftPressed}
         lastCreationTool={lastCreationTool}
         onOpenSnapSettings={() => {
-          setSnapModalTab('general');
+          let defaultTab: 'general' | 'performance' = 'general';
+          try {
+            if (localStorage.getItem('hezpdf_settings_default_tab') === 'performance') {
+              defaultTab = 'performance';
+            }
+          } catch {
+            // ignore
+          }
+          setSnapModalTab(defaultTab);
           setSnapSettingsOpen(true);
         }}
         isBusy={isBusy || Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId])}
