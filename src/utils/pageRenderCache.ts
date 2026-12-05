@@ -357,6 +357,7 @@ class PageRenderCacheManager {
       openedAt: number;
     }
   >();
+  private firstPagePaintWaiters = new Map<string, Set<() => void>>();
   private tileDiagGpuHits = 0;
   private tileDiagWarmRecoveries = 0;
   private tileDiagRenders = 0;
@@ -533,6 +534,10 @@ class PageRenderCacheManager {
   }
 
   public async waitForPdfiumDocRegistered(docKey: string, revision: number): Promise<boolean> {
+    const immediateEntry = this.pdfiumRegisteredDocs.get(docKey);
+    if (this.pdfiumAvailable && immediateEntry && immediateEntry.revision === revision && immediateEntry.ready) {
+      return true;
+    }
     if (this.engineStatusInitPromise) {
       await this.engineStatusInitPromise;
     }
@@ -3307,29 +3312,77 @@ class PageRenderCacheManager {
     };
   }
 
-  public recordPdfJsLoadComplete(tabId: string, mainPdfJsMs: number): void {
+  public recordPdfOpenHezStatus(
+    tabId: string,
+    hezRestored: boolean,
+    hezInspectMs?: number
+  ): void {
+    const safeHezInspect =
+      typeof hezInspectMs === 'number' && Number.isFinite(hezInspectMs)
+        ? Math.max(0, Math.round(hezInspectMs))
+        : undefined;
     const pending = this.pendingOpenTimingsByTab.get(tabId);
-    if (!pending || pending.pdfJsLoadEndAt !== null) return;
-    const nowPerf = performance.now();
+    if (pending) {
+      pending.hezRestored = Boolean(hezRestored);
+      if (safeHezInspect !== undefined) {
+        pending.hezInspectMs = safeHezInspect;
+      }
+    }
+    if (this.lastOpenedPdfTiming && this.lastOpenedPdfTiming.tabId === tabId) {
+      this.lastOpenedPdfTiming = {
+        ...this.lastOpenedPdfTiming,
+        hezRestored: Boolean(hezRestored),
+        ...(safeHezInspect !== undefined ? { hezInspectMs: safeHezInspect } : {}),
+      };
+    }
+  }
+
+  public recordPdfJsLoadComplete(tabId: string, mainPdfJsMs: number): void {
     const safeMainMs = Math.max(0, Math.round(mainPdfJsMs));
-    pending.pdfJsLoadMs = pending.probePdfJsMs + safeMainMs;
-    pending.pdfJsLoadEndAt = nowPerf;
-    this.lastOpenedPdfTiming = {
-      tabId,
-      fileName: pending.fileName,
-      fileSizeBytes: pending.fileSizeBytes,
-      pageCount: pending.pageCount,
-      totalMs: Math.max(0, Math.round(nowPerf - pending.openStartAt)),
-      diskReadMs: pending.diskReadMs,
-      hezInspectMs: pending.hezInspectMs,
-      hezRestored: pending.hezRestored,
-      pdfJsLoadMs: pending.pdfJsLoadMs,
-      firstPagePaintMs: null,
-      openedAt: pending.openedAt,
-    };
+    const pending = this.pendingOpenTimingsByTab.get(tabId);
+    if (pending && pending.pdfJsLoadEndAt === null) {
+      const nowPerf = performance.now();
+      pending.pdfJsLoadMs = pending.probePdfJsMs + safeMainMs;
+      pending.pdfJsLoadEndAt = nowPerf;
+      this.lastOpenedPdfTiming = {
+        tabId,
+        fileName: pending.fileName,
+        fileSizeBytes: pending.fileSizeBytes,
+        pageCount: pending.pageCount,
+        totalMs: Math.max(0, Math.round(nowPerf - pending.openStartAt)),
+        diskReadMs: pending.diskReadMs,
+        hezInspectMs: pending.hezInspectMs,
+        hezRestored: pending.hezRestored,
+        pdfJsLoadMs: pending.pdfJsLoadMs,
+        firstPagePaintMs:
+          this.lastOpenedPdfTiming?.tabId === tabId
+            ? this.lastOpenedPdfTiming.firstPagePaintMs
+            : null,
+        openedAt: pending.openedAt,
+      };
+      return;
+    }
+    if (this.lastOpenedPdfTiming && this.lastOpenedPdfTiming.tabId === tabId) {
+      this.lastOpenedPdfTiming = {
+        ...this.lastOpenedPdfTiming,
+        pdfJsLoadMs: this.lastOpenedPdfTiming.pdfJsLoadMs + safeMainMs,
+      };
+    }
   }
 
   public recordFirstPagePaint(tabId: string): void {
+    const waiters = this.firstPagePaintWaiters.get(tabId);
+    if (waiters) {
+      this.firstPagePaintWaiters.delete(tabId);
+      for (const resolve of waiters) {
+        try {
+          resolve();
+        } catch {
+          // ignore waiter errors
+        }
+      }
+    }
+
     const pending = this.pendingOpenTimingsByTab.get(tabId);
     if (!pending) return;
     const nowPerf = performance.now();
@@ -3352,6 +3405,35 @@ class PageRenderCacheManager {
       openedAt: pending.openedAt,
     };
     this.pendingOpenTimingsByTab.delete(tabId);
+  }
+
+  public waitForFirstPagePaintOrTimeout(tabId: string, timeoutMs = 180): Promise<void> {
+    if (!tabId || !this.pendingOpenTimingsByTab.has(tabId)) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        const set = this.firstPagePaintWaiters.get(tabId);
+        if (set) {
+          set.delete(finish);
+          if (set.size === 0) {
+            this.firstPagePaintWaiters.delete(tabId);
+          }
+        }
+        resolve();
+      };
+      const timer = window.setTimeout(finish, Math.max(16, timeoutMs));
+      let set = this.firstPagePaintWaiters.get(tabId);
+      if (!set) {
+        set = new Set();
+        this.firstPagePaintWaiters.set(tabId, set);
+      }
+      set.add(finish);
+    });
   }
 
   public recordZoomTileGpuHit(count = 1): void {

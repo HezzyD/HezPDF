@@ -3013,7 +3013,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   pageNumberRef.current = pageNumber;
   const docKeyRef = useRef<string>(docKey);
   docKeyRef.current = docKey;
+  const docRevisionRef = useRef<number>(docRevision);
+  docRevisionRef.current = docRevision;
   const [contextRecoveryNonce, setContextRecoveryNonce] = useState<number>(0);
+  const [pdfiumFallbackNonce, setPdfiumFallbackNonce] = useState<number>(0);
+  const needsPdfJsFallbackAfterHydrationRef = useRef<boolean>(false);
+  const lastNonNullDocRef = useRef<{ pageKey: string; doc: PDFDocumentProxy } | null>(null);
+  const nonNullDocChangeCountRef = useRef<number>(0);
   const [textSpans, setTextSpans] = useState<TextSpanItem[]>([]);
   const textSpansRef = useRef<TextSpanItem[]>(textSpans);
   textSpansRef.current = textSpans;
@@ -3430,7 +3436,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
         const pageW = Math.max(1, hubData.width);
         const pageH = Math.max(1, hubData.height);
-        setBaseSize({ width: hubData.width, height: hubData.height });
+        setBaseSize((prev) =>
+          Math.abs(prev.width - hubData.width) > 0.25 ||
+          Math.abs(prev.height - hubData.height) > 0.25
+            ? { width: hubData.width, height: hubData.height }
+            : prev
+        );
         onPageDimensions(pageNumber, hubData.width, hubData.height, hubData.rotation);
 
         const measureCtx = getSharedMeasureCanvasCtx();
@@ -3759,6 +3770,55 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const tileModeActive = rawTileRenderScale > baseSafeTileScale * 1.05 && !isPureScanForTile;
   const isZoomSettled = Math.abs(scale - effectiveRenderScale) <= 0.002;
 
+  const activePageKey = `${docKey}:${docRevision}:${pageNumber}`;
+  if (pdfDoc !== null) {
+    if (
+      lastNonNullDocRef.current &&
+      lastNonNullDocRef.current.pageKey === activePageKey &&
+      lastNonNullDocRef.current.doc !== pdfDoc
+    ) {
+      nonNullDocChangeCountRef.current += 1;
+    }
+    lastNonNullDocRef.current = { pageKey: activePageKey, doc: pdfDoc };
+  } else if (lastNonNullDocRef.current && lastNonNullDocRef.current.pageKey !== activePageKey) {
+    lastNonNullDocRef.current = null;
+  }
+
+  const isPdfiumRegisteredForCurrentRev =
+    pageNumber >= 1 &&
+    Boolean(docKey) &&
+    pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) &&
+    baseSize.width > 0 &&
+    baseSize.height > 0;
+
+  // When PDFium is already registered for (docKey, docRevision), transitioning pdfDoc from null -> loaded
+  // during background hydration for a non-.hez PDF must NOT cancel an in-flight PDFium render or trigger a re-render.
+  const renderDocDep: PDFDocumentProxy | number | null = isPdfiumRegisteredForCurrentRev
+    ? nonNullDocChangeCountRef.current
+    : pdfDoc;
+
+  useEffect(() => {
+    const pageKey = `${docKey}:${docRevision}:${pageNumber}`;
+    if (
+      hasPaintedPageKeyRef.current === pageKey &&
+      hasPaintedDocRef.current === null &&
+      pdfDoc !== null
+    ) {
+      hasPaintedDocRef.current = pdfDoc;
+    }
+    if (
+      zoomTileCachePageKeyRef.current === pageKey &&
+      zoomTileCacheDocRef.current === null &&
+      pdfDoc !== null
+    ) {
+      zoomTileCacheDocRef.current = pdfDoc;
+    }
+    if (needsPdfJsFallbackAfterHydrationRef.current && pdfDoc !== null) {
+      needsPdfJsFallbackAfterHydrationRef.current = false;
+      setPdfiumFallbackNonce((n) => n + 1);
+    }
+  }, [pdfDoc, docKey, docRevision, pageNumber]);
+
   // Render PDF canvas at debounced zoom + DPR using pooled foreground scratch canvas (zero black flash)
   useEffect(() => {
     const cancelSignal = { cancelled: false };
@@ -3767,8 +3827,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     const pageKey = `${docKey}:${docRevision}:${pageNumber}`;
 
     const notifyRenderProblem = (message: string) => {
-      if (reportedRenderErrorDocRef.current === pdfDoc) return;
-      reportedRenderErrorDocRef.current = pdfDoc;
+      const liveDoc = pdfDocRef.current;
+      if (reportedRenderErrorDocRef.current === liveDoc && liveDoc !== null) return;
+      reportedRenderErrorDocRef.current = liveDoc;
       if (onRenderErrorRef.current) {
         onRenderErrorRef.current(pageNumber, message);
       } else {
@@ -3785,33 +3846,44 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     async function renderPageCanvas() {
       const canvas = canvasRef.current;
       if (!canvas) return;
-      const canRenderViaPdfiumWithoutDoc =
-        pdfDoc === null &&
+      const liveDocAtStart = pdfDocRef.current;
+      const canRenderViaPdfium =
         pageNumber >= 1 &&
         Boolean(docKey) &&
         pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) &&
         baseSizeRef.current.width > 0 &&
         baseSizeRef.current.height > 0;
       const hasValidPdfDoc =
-        pdfDoc !== null &&
-        !isPdfDocDestroyed(pdfDoc) &&
+        liveDocAtStart !== null &&
+        !isPdfDocDestroyed(liveDocAtStart) &&
         pageNumber >= 1 &&
-        pageNumber <= (pdfDoc.numPages || 0);
-      if (!hasValidPdfDoc && !canRenderViaPdfiumWithoutDoc) {
+        pageNumber <= (liveDocAtStart.numPages || 0);
+      if (!hasValidPdfDoc && !canRenderViaPdfium) {
         return;
       }
 
       if (
         hasPaintedPageKeyRef.current === pageKey &&
         hasPaintedDocRef.current === null &&
-        pdfDoc !== null
+        liveDocAtStart !== null
       ) {
-        hasPaintedDocRef.current = pdfDoc;
-      } else if (hasPaintedDocRef.current !== pdfDoc) {
+        hasPaintedDocRef.current = liveDocAtStart;
+      } else if (
+        hasPaintedPageKeyRef.current !== pageKey ||
+        (hasPaintedDocRef.current !== null &&
+          liveDocAtStart !== null &&
+          hasPaintedDocRef.current !== liveDocAtStart)
+      ) {
         lastBaseRenderedScaleRef.current = 0;
       }
-      const isPaintedForCurrentDoc = () =>
-        hasPaintedPageKeyRef.current === pageKey && hasPaintedDocRef.current === pdfDoc;
+      const isPaintedForCurrentDoc = () => {
+        if (hasPaintedPageKeyRef.current !== pageKey) return false;
+        const curDoc = pdfDocRef.current;
+        if (hasPaintedDocRef.current === null && curDoc !== null) {
+          hasPaintedDocRef.current = curDoc;
+        }
+        return hasPaintedDocRef.current === curDoc || hasPaintedDocRef.current === null;
+      };
 
       // Fast-path: if this page is already painted for the current pdfDoc AND tile mode is active,
       // skip re-rendering the full base canvas so the Hi-DPI viewport tile gets exclusive worker access!
@@ -3858,11 +3930,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           width: baseSizeRef.current.width,
           height: baseSizeRef.current.height,
         };
-        if (pdfDoc !== null) {
-          if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+        if (!canRenderViaPdfium && liveDocAtStart !== null) {
+          if (
+            isPdfDocDestroyed(liveDocAtStart) ||
+            pageNumber < 1 ||
+            pageNumber > (liveDocAtStart.numPages || 0)
+          ) {
             return;
           }
-          page = await pdfDoc.getPage(pageNumber);
+          page = await liveDocAtStart.getPage(pageNumber);
           if (cancelSignal.cancelled) return;
           const liveVp = page.getViewport({ scale: 1 });
           baseVp = { width: liveVp.width, height: liveVp.height };
@@ -3874,12 +3950,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             setBaseSize({ width: baseVp.width, height: baseVp.height });
             onPageDimensions(pageNumber, baseVp.width, baseVp.height, page.rotate || 0);
           }
-        } else if (
-          !docKey ||
-          !pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) ||
-          baseVp.width <= 0 ||
-          baseVp.height <= 0
-        ) {
+        } else if (baseVp.width <= 0 || baseVp.height <= 0) {
           return;
         }
 
@@ -4097,9 +4168,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         if (cancelSignal.cancelled) return;
 
         // Offscreen double-buffered CPU-safe render (C++ PDFium primary on desktop, PDF.js fallback)
-        const renderVp = page ? page.getViewport({ scale: safeRenderScale }) : null;
-        const targetW = Math.max(1, Math.round(renderVp ? renderVp.width : baseVp.width * safeRenderScale));
-        const targetH = Math.max(1, Math.round(renderVp ? renderVp.height : baseVp.height * safeRenderScale));
+        const targetW = Math.max(1, Math.round(baseVp.width * safeRenderScale));
+        const targetH = Math.max(1, Math.round(baseVp.height * safeRenderScale));
         const baseRenderStart = performance.now();
 
         let renderedViaPdfium = false;
@@ -4115,7 +4185,31 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               tier: 'fg',
             });
             pageRenderCache.recordPdfiumRender();
-            if (cancelSignal.cancelled) return;
+            if (cancelSignal.cancelled) {
+              // If the render was superseded by a fit-scale adjustment before the canvas ever painted
+              // for this exact (docKey, docRevision, pageNumber), paint the bitmap immediately as a
+              // 1st-paint backdrop so the page never stays blank white while the new scale renders.
+              if (
+                hasPaintedPageKeyRef.current !== pageKey &&
+                docKeyRef.current === docKey &&
+                docRevisionRef.current === docRevision &&
+                pageNumberRef.current === pageNumber
+              ) {
+                const displayCtx = canvas.getContext('2d');
+                if (displayCtx) {
+                  canvas.width = pdfiumBitmap.width;
+                  canvas.height = pdfiumBitmap.height;
+                  displayCtx.drawImage(pdfiumBitmap, 0, 0);
+                  reportLiveDisplayCanvasGpuBytes();
+                  if (isPrimaryPageRef.current) {
+                    pageRenderCache.recordFirstPagePaint(docKey);
+                  }
+                  hasPaintedPageKeyRef.current = pageKey;
+                  hasPaintedDocRef.current = pdfDocRef.current;
+                }
+              }
+              return;
+            }
 
             const displayCtx = canvas.getContext('2d');
             if (!displayCtx) return;
@@ -4132,7 +4226,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               pageRenderCache.recordFirstPagePaint(docKey);
             }
             hasPaintedPageKeyRef.current = pageKey;
-            hasPaintedDocRef.current = pdfDoc;
+            hasPaintedDocRef.current = pdfDocRef.current;
             lastBaseRenderedScaleRef.current = safeRenderScale;
 
             setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
@@ -4153,7 +4247,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 targetActiveScale: effectiveRenderScale,
               }
             );
-            checkedBlankWhiteDocRef.current = pdfDoc;
+            checkedBlankWhiteDocRef.current = pdfDocRef.current;
             renderedViaPdfium = true;
           } catch (pdfiumErr) {
             if (pdfiumBitmap) {
@@ -4168,24 +4262,46 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               const context = `base-page p${pageNumber} (${docKey} r${docRevision})`;
               console.warn('[HezPDF][PDFium fallback]', context, pdfiumErr);
               pageRenderCache.recordPdfJsFallback(context, pdfiumErr);
+              if (!pdfDocRef.current) {
+                needsPdfJsFallbackAfterHydrationRef.current = true;
+              }
             }
           }
         } else if (pageRenderCache.isPdfiumAvailable() && !cancelSignal.cancelled) {
           const context = `base-page p${pageNumber}`;
           pageRenderCache.warnPdfiumDocNotRegistered(docKey, docRevision, context);
           pageRenderCache.recordPdfJsFallback(`PDFium skipped - doc not registered (${context})`);
+          if (!pdfDocRef.current) {
+            needsPdfJsFallbackAfterHydrationRef.current = true;
+          }
         }
 
         if (!renderedViaPdfium) {
-          if (cancelSignal.cancelled || !page || !renderVp) return;
-          localScratch = createLocalForegroundScratchCanvas(targetW, targetH);
+          const fallbackDoc = pdfDocRef.current;
+          if (
+            cancelSignal.cancelled ||
+            !fallbackDoc ||
+            isPdfDocDestroyed(fallbackDoc) ||
+            pageNumber < 1 ||
+            pageNumber > (fallbackDoc.numPages || 0)
+          ) {
+            return;
+          }
+          if (!page) {
+            page = await fallbackDoc.getPage(pageNumber);
+            if (cancelSignal.cancelled) return;
+          }
+          const renderVp = page.getViewport({ scale: safeRenderScale });
+          const fallbackW = Math.max(1, Math.round(renderVp.width));
+          const fallbackH = Math.max(1, Math.round(renderVp.height));
+          localScratch = createLocalForegroundScratchCanvas(fallbackW, fallbackH);
           if (!localScratch) return;
           const scratchCanvas = localScratch.canvas;
           const offCtx = scratchCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
           if (!offCtx) return;
           resetCanvasContext2D(offCtx);
           offCtx.fillStyle = '#FFFFFF';
-          offCtx.fillRect(0, 0, targetW, targetH);
+          offCtx.fillRect(0, 0, fallbackW, fallbackH);
 
           renderTask = page.render({
             canvas: scratchCanvas,
@@ -4210,7 +4326,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             pageRenderCache.recordFirstPagePaint(docKey);
           }
           hasPaintedPageKeyRef.current = pageKey;
-          hasPaintedDocRef.current = pdfDoc;
+          hasPaintedDocRef.current = fallbackDoc;
           lastBaseRenderedScaleRef.current = safeRenderScale;
 
           setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
@@ -4233,19 +4349,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
           // Check for blank-white image failures at most once per (pdfDoc, pageNumber) and only
           // when the page has no native text.
-          if (checkedBlankWhiteDocRef.current !== pdfDoc) {
+          if (checkedBlankWhiteDocRef.current !== fallbackDoc) {
             const latestTriage = pageTriageRef.current;
             const hasNativeText =
               Boolean(latestTriage?.hasNativeText) || textSpansRef.current.length > 0;
             if (!hasNativeText && (!latestTriage || latestTriage.hasImages)) {
-              checkedBlankWhiteDocRef.current = pdfDoc;
-              if (isCanvasCompletelyBlankWhite(offCtx, targetW, targetH)) {
+              checkedBlankWhiteDocRef.current = fallbackDoc;
+              if (isCanvasCompletelyBlankWhite(offCtx, fallbackW, fallbackH)) {
                 const warnMsg = `Page ${pageNumber} image stream (JBIG2/CCITT/JPX) rendered blank.`;
                 console.warn(warnMsg);
                 notifyRenderProblem(warnMsg);
               }
             } else if (hasNativeText) {
-              checkedBlankWhiteDocRef.current = pdfDoc;
+              checkedBlankWhiteDocRef.current = fallbackDoc;
             }
           }
         }
@@ -4289,7 +4405,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
     };
   }, [
-    pdfDoc,
+    renderDocDep,
+    pdfiumFallbackNonce,
     pageNumber,
     effectiveRenderScale,
     baseMaxDimPx,
@@ -4526,9 +4643,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     if (
       zoomTileCachePageKeyRef.current === pageKey &&
       zoomTileCacheDocRef.current === null &&
-      pdfDoc !== null
+      pdfDocRef.current !== null
     ) {
-      zoomTileCacheDocRef.current = pdfDoc;
+      zoomTileCacheDocRef.current = pdfDocRef.current;
     }
     if (!isPrimaryPage) {
       clearZoomTileCache(true);
@@ -4537,11 +4654,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       zoomTileCacheDocRef.current = null;
     } else if (
       zoomTileCacheScopeRef.current !== cacheScope ||
-      zoomTileCacheDocRef.current !== pdfDoc
+      zoomTileCacheDocRef.current !== pdfDocRef.current
     ) {
       const isSamePageZoomTransition =
         zoomTileCachePageKeyRef.current === pageKey &&
-        zoomTileCacheDocRef.current === pdfDoc &&
+        zoomTileCacheDocRef.current === pdfDocRef.current &&
         (zoomTileCacheRef.current.size > 0 || fallbackMipmapTilesRef.current.length > 0);
 
       if (isSamePageZoomTransition) {
@@ -4583,10 +4700,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         renderedTileMetaRef.current = null;
         zoomTileCacheScopeRef.current = cacheScope;
         zoomTileCachePageKeyRef.current = pageKey;
-        zoomTileCacheDocRef.current = pdfDoc;
+        zoomTileCacheDocRef.current = pdfDocRef.current;
         reportZoomTilesGpuBytes();
       } else {
-        const docChanged = zoomTileCacheDocRef.current !== null && zoomTileCacheDocRef.current !== pdfDoc;
+        const docChanged =
+          zoomTileCacheDocRef.current !== null && zoomTileCacheDocRef.current !== pdfDocRef.current;
         clearZoomTileCache(true);
         if (docChanged) {
           hideTileImperatively();
@@ -4595,7 +4713,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
         zoomTileCacheScopeRef.current = cacheScope;
         zoomTileCachePageKeyRef.current = pageKey;
-        zoomTileCacheDocRef.current = pdfDoc;
+        zoomTileCacheDocRef.current = pdfDocRef.current;
       }
     }
 
@@ -5124,19 +5242,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
 
     const runTileRender = async () => {
-      const canRenderTilesWithoutDoc =
-        pdfDoc === null &&
+      const livePdfDoc = pdfDocRef.current;
+      const canRenderTilesViaPdfium =
         pageNumber >= 1 &&
         Boolean(docKey) &&
         pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) &&
         baseSizeRef.current.width > 0 &&
         baseSizeRef.current.height > 0;
       const hasValidPdfDocForTiles =
-        pdfDoc !== null &&
-        !isPdfDocDestroyed(pdfDoc) &&
+        livePdfDoc !== null &&
+        !isPdfDocDestroyed(livePdfDoc) &&
         pageNumber >= 1 &&
-        pageNumber <= (pdfDoc.numPages || 0);
-      if (effectDisposed || (!hasValidPdfDocForTiles && !canRenderTilesWithoutDoc)) {
+        pageNumber <= (livePdfDoc.numPages || 0);
+      if (effectDisposed || (!hasValidPdfDocForTiles && !canRenderTilesViaPdfium)) {
         return;
       }
       // Do not start stale intermediate tile renders while live zoom is still moving
@@ -5208,20 +5326,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           width: baseSizeRef.current.width,
           height: baseSizeRef.current.height,
         };
-        if (pdfDoc !== null) {
-          if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
+        if (!canRenderTilesViaPdfium && livePdfDoc !== null) {
+          if (
+            isPdfDocDestroyed(livePdfDoc) ||
+            pageNumber < 1 ||
+            pageNumber > (livePdfDoc.numPages || 0)
+          ) {
             return;
           }
-          page = await pdfDoc.getPage(pageNumber);
+          page = await livePdfDoc.getPage(pageNumber);
           if (isCancelled()) return;
           const liveVp = page.getViewport({ scale: 1 });
           baseVp = { width: liveVp.width, height: liveVp.height };
-        } else if (
-          !docKey ||
-          !pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) ||
-          baseVp.width <= 0 ||
-          baseVp.height <= 0
-        ) {
+        } else if (!canRenderTilesViaPdfium && (baseVp.width <= 0 || baseVp.height <= 0)) {
           return;
         }
         const vpBaseW = Math.max(1, baseVp.width);
@@ -5297,7 +5414,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 isCancelled() ||
                 !isPrimaryPageRef.current ||
                 zoomTileCacheScopeRef.current !== cacheScope ||
-                zoomTileCacheDocRef.current !== pdfDoc
+                zoomTileCacheDocRef.current !== pdfDocRef.current
               ) {
                 try {
                   item.bitmap.close();
@@ -5520,7 +5637,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               }
 
               if (!sliceSource) {
-                if (isCancelled() || !page || !tileVp) return;
+                if (!page) {
+                  const fallbackDoc = pdfDocRef.current;
+                  if (
+                    !fallbackDoc ||
+                    isPdfDocDestroyed(fallbackDoc) ||
+                    pageNumber < 1 ||
+                    pageNumber > (fallbackDoc.numPages || 0)
+                  ) {
+                    return;
+                  }
+                  page = await fallbackDoc.getPage(pageNumber);
+                }
+                const resolvedTileVp =
+                  tileVp ||
+                  page.getViewport({
+                    scale: tileScale,
+                    offsetX: -regionXPt * tileScale,
+                    offsetY: -regionYPt * tileScale,
+                  });
+                if (isCancelled() || !page || !resolvedTileVp) return;
                 localChunkScratch = createLocalForegroundScratchCanvas(tileW, tileH);
                 if (!localChunkScratch) return;
                 const scratchCanvas = localChunkScratch.canvas;
@@ -5536,7 +5672,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 const task = page.render({
                   canvas: scratchCanvas,
                   canvasContext: scratchCtx,
-                  viewport: tileVp,
+                  viewport: resolvedTileVp,
                 });
                 activeTileTask = task;
                 await task.promise;
@@ -5557,7 +5693,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 !effectDisposed &&
                 isPrimaryPageRef.current &&
                 zoomTileCacheScopeRef.current === cacheScope &&
-                zoomTileCacheDocRef.current === pdfDoc;
+                zoomTileCacheDocRef.current === pdfDocRef.current;
               if (!scopeStillValid) return;
 
               if (
@@ -5637,7 +5773,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                             effectDisposed ||
                             !isPrimaryPageRef.current ||
                             zoomTileCacheScopeRef.current !== cacheScope ||
-                            zoomTileCacheDocRef.current !== pdfDoc
+                            zoomTileCacheDocRef.current !== pdfDocRef.current
                           ) {
                             try {
                               bitmap.close();
@@ -5694,7 +5830,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               !effectDisposed &&
               isPrimaryPageRef.current &&
               zoomTileCacheScopeRef.current === cacheScope &&
-              zoomTileCacheDocRef.current === pdfDoc
+              zoomTileCacheDocRef.current === pdfDocRef.current
             ) {
               lastCompositeSig = '';
               tryCompositeCachedTiles();
@@ -5813,7 +5949,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           }
 
           if (!drawSource) {
-            if (isCancelled() || !page || !tileVp) return;
+            if (!page) {
+              const fallbackDoc = pdfDocRef.current;
+              if (
+                !fallbackDoc ||
+                isPdfDocDestroyed(fallbackDoc) ||
+                pageNumber < 1 ||
+                pageNumber > (fallbackDoc.numPages || 0)
+              ) {
+                return;
+              }
+              page = await fallbackDoc.getPage(pageNumber);
+            }
+            const resolvedTileVp =
+              tileVp ||
+              page.getViewport({
+                scale: tileScale,
+                offsetX: -regionXPt * tileScale,
+                offsetY: -regionYPt * tileScale,
+              });
+            if (isCancelled() || !page || !resolvedTileVp) return;
             localFallbackScratch = createLocalForegroundScratchCanvas(tileW, tileH);
             if (!localFallbackScratch) return;
             const scratchCanvas = localFallbackScratch.canvas;
@@ -5829,7 +5984,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             const task = page.render({
               canvas: scratchCanvas,
               canvasContext: offCtx,
-              viewport: tileVp,
+              viewport: resolvedTileVp,
             });
             activeTileTask = task;
             await task.promise;
@@ -5940,7 +6095,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       cancelActiveTileJob();
     };
   }, [
-    pdfDoc,
+    renderDocDep,
     docKey,
     docRevision,
     pageNumber,
