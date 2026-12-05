@@ -2792,6 +2792,9 @@ class PageRenderCacheManager {
               this.recordPdfiumRender();
             }
           } catch (jpegErr) {
+            if (isPdfiumRevisionMismatchError(jpegErr)) {
+              return;
+            }
             console.warn(
               `[HezPDF][PDFium JPEG fallback] L2 page ${pageNumber} (${cfg.tabId} r${cfg.revision}):`,
               jpegErr
@@ -2828,6 +2831,9 @@ class PageRenderCacheManager {
               this.recordPdfiumRender();
             }
           } catch (webpErr) {
+            if (isPdfiumRevisionMismatchError(webpErr)) {
+              return;
+            }
             console.warn(
               `[HezPDF][PDFium WebP fallback] L2 page ${pageNumber} (${cfg.tabId} r${cfg.revision}):`,
               webpErr
@@ -2874,6 +2880,9 @@ class PageRenderCacheManager {
               localCanvas = null;
             }
           } catch (err) {
+            if (isPdfiumRevisionMismatchError(err)) {
+              return;
+            }
             const context = `L2 page ${pageNumber} (${cfg.tabId} r${cfg.revision})`;
             console.warn('[HezPDF][PDFium fallback]', context, err);
             this.recordPdfJsFallback(context, err);
@@ -3090,6 +3099,9 @@ class PageRenderCacheManager {
               // ignore
             }
             pdfiumBitmap = null;
+          }
+          if (isPdfiumRevisionMismatchError(err)) {
+            return 'aborted';
           }
           const context = `L1 page ${pageNumber} (${cfg.tabId} r${cfg.revision})`;
           console.warn('[HezPDF][PDFium fallback]', context, err);
@@ -3606,6 +3618,10 @@ class PageRenderCacheManager {
 }
 
 export const pageRenderCache = new PageRenderCacheManager();
+
+export function isPdfiumRevisionMismatchError(err: unknown): boolean {
+  return String(err).toLowerCase().includes('revision mismatch');
+}
 
 export function renderPageToImageBitmapViaPdfium(
   params: PdfiumRenderPageParams

@@ -80,7 +80,11 @@ import {
   type VisibleBoundsPt,
 } from '../utils/snapEngine';
 import { getCachedSnapTargets, requestSnapTargets } from '../utils/snapTargetQueue';
-import { pageRenderCache, renderPageToImageBitmapViaPdfium } from '../utils/pageRenderCache';
+import {
+  isPdfiumRevisionMismatchError,
+  pageRenderCache,
+  renderPageToImageBitmapViaPdfium,
+} from '../utils/pageRenderCache';
 import {
   buildPageUniversalData,
   ensurePageTextColors,
@@ -4258,6 +4262,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               }
               pdfiumBitmap = null;
             }
+            if (isPdfiumRevisionMismatchError(pdfiumErr)) {
+              return;
+            }
             if (!cancelSignal.cancelled) {
               const context = `base-page p${pageNumber} (${docKey} r${docRevision})`;
               console.warn('[HezPDF][PDFium fallback]', context, pdfiumErr);
@@ -5622,6 +5629,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     }
                     chunkPdfiumBitmap = null;
                   }
+                  if (isPdfiumRevisionMismatchError(pdfiumErr)) {
+                    return;
+                  }
                   if (!isCancelled()) {
                     const context = `zoom-tile-chunk p${pageNumber} (${docKey} r${docRevision})`;
                     console.warn('[HezPDF][PDFium fallback]', context, pdfiumErr);
@@ -5933,6 +5943,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   // ignore
                 }
                 fallbackPdfiumBitmap = null;
+              }
+              if (isPdfiumRevisionMismatchError(pdfiumErr)) {
+                return;
               }
               if (!isCancelled()) {
                 const context = `zoom-tile-fallback p${pageNumber} (${docKey} r${docRevision})`;
