@@ -368,6 +368,7 @@ import { drawAnnotationsOnThumbnailCanvas } from './utils/thumbnailAnnotations';
 import {
   type DesktopHardwareInfo,
   type DesktopOpenedFile,
+  type DesktopRenderEngineStatus,
   dirnameFromPath,
   getDesktopBridge,
 } from './utils/desktopBridge';
@@ -796,6 +797,7 @@ interface BackgroundActivityPillHostProps {
   manualOpen?: boolean;
   onDismissManual?: () => void;
   hardwareInfo?: DesktopHardwareInfo | null;
+  renderEngineStatus?: DesktopRenderEngineStatus | null;
   ramBudgetMode?: 'auto' | 'manual';
   onPopoverOpenChange?: (open: boolean) => void;
 }
@@ -813,6 +815,7 @@ const BackgroundActivityPillHost: React.FC<BackgroundActivityPillHostProps> = Re
     manualOpen = false,
     onDismissManual,
     hardwareInfo = null,
+    renderEngineStatus = null,
     ramBudgetMode,
     onPopoverOpenChange,
   }) => {
@@ -895,6 +898,7 @@ const BackgroundActivityPillHost: React.FC<BackgroundActivityPillHostProps> = Re
           manualOpen={manualOpen}
           onDismissManual={onDismissManual}
           hardwareInfo={hardwareInfo}
+          renderEngineStatus={renderEngineStatus}
           ramBudgetMode={ramBudgetMode}
           onPopoverOpenChange={onPopoverOpenChange}
         />
@@ -1711,7 +1715,41 @@ export default function App() {
 
   const hasDesktopHardwareTelemetry = Boolean(getDesktopBridge()?.getHardwareInfo);
   const [desktopHardwareInfo, setDesktopHardwareInfo] = useState<DesktopHardwareInfo | null>(null);
+  const [renderEngineStatus, setRenderEngineStatus] = useState<DesktopRenderEngineStatus | null>(
+    () => pageRenderCache.getRenderEngineStatus()
+  );
   const [activityPillPopoverOpen, setActivityPillPopoverOpen] = useState<boolean>(false);
+  const diskSyncedBytesByTabRef = useRef<Record<string, { filePath: string; bytes: Uint8Array }>>(
+    {}
+  );
+
+  const registerTabWithPdfium = useCallback(
+    (
+      tabId: string,
+      revision: number,
+      workingBytes: Uint8Array | null,
+      filePath?: string | null
+    ) => {
+      if (!tabId || !workingBytes || workingBytes.byteLength === 0) return;
+      const diskEntry = diskSyncedBytesByTabRef.current[tabId];
+      const trimmedPath = filePath?.trim() || '';
+      const matchesUnmodifiedDiskFile = Boolean(
+        trimmedPath &&
+          diskEntry &&
+          diskEntry.filePath === trimmedPath &&
+          diskEntry.bytes === workingBytes &&
+          !dirtyTabIdsRef.current[tabId]
+      );
+      void pageRenderCache.registerPdfiumDocument({
+        docKey: tabId,
+        revision,
+        filePath: trimmedPath || null,
+        bytes: workingBytes,
+        useDiskPath: matchesUnmodifiedDiskFile,
+      });
+    },
+    []
+  );
 
   const refreshDesktopHardwareInfo = useCallback(async () => {
     const desktop = getDesktopBridge();
@@ -1734,10 +1772,19 @@ export default function App() {
     }
   }, []);
 
+  const refreshDesktopRenderEngineStatus = useCallback(async () => {
+    const status = await pageRenderCache.refreshRenderEngineStatus();
+    setRenderEngineStatus(status);
+  }, []);
+
   useEffect(() => {
-    if (!getDesktopBridge()?.getHardwareInfo) return;
-    void refreshDesktopHardwareInfo();
-  }, [refreshDesktopHardwareInfo]);
+    if (getDesktopBridge()?.getHardwareInfo) {
+      void refreshDesktopHardwareInfo();
+    }
+    if (getDesktopBridge()?.getRenderEngineStatus) {
+      void refreshDesktopRenderEngineStatus();
+    }
+  }, [refreshDesktopHardwareInfo, refreshDesktopRenderEngineStatus]);
 
   const effectiveRamBudgetMode: 'auto' | 'manual' =
     generalSettings.ramBudgetMode ?? (hasDesktopHardwareTelemetry ? 'auto' : 'manual');
@@ -1889,13 +1936,24 @@ export default function App() {
 
   useEffect(() => {
     if (!isHardwareTelemetryWatchOpen) return;
-    if (!getDesktopBridge()?.getHardwareInfo) return;
-    void refreshDesktopHardwareInfo();
-    const id = window.setInterval(() => {
-      void refreshDesktopHardwareInfo();
-    }, 3000);
+    const desktop = getDesktopBridge();
+    if (!desktop?.getHardwareInfo && !desktop?.getRenderEngineStatus) return;
+    const poll = () => {
+      if (desktop?.getHardwareInfo) {
+        void refreshDesktopHardwareInfo();
+      }
+      if (desktop?.getRenderEngineStatus) {
+        void refreshDesktopRenderEngineStatus();
+      }
+    };
+    poll();
+    const id = window.setInterval(poll, 3000);
     return () => window.clearInterval(id);
-  }, [isHardwareTelemetryWatchOpen, refreshDesktopHardwareInfo]);
+  }, [
+    isHardwareTelemetryWatchOpen,
+    refreshDesktopHardwareInfo,
+    refreshDesktopRenderEngineStatus,
+  ]);
   const [adjustSnapModalState, setAdjustSnapModalState] = useState<{
     open: boolean;
     initialTool: 'typewriter' | 'signature';
@@ -4158,6 +4216,20 @@ export default function App() {
     };
   }, [pdfBytes, activeDocTabId, showToast]);
 
+  // Register active tab with multi-process C++ PDFium backend whenever it opens or its revision changes
+  useEffect(() => {
+    if (!activeDocTabId || !pdfBytes || pdfBytes.byteLength === 0) return;
+    if (!renderEngineStatus?.pdfiumAvailable && !pageRenderCache.isPdfiumAvailable()) return;
+    const activeTabObj = docTabsRef.current.find((t) => t.id === activeDocTabId);
+    registerTabWithPdfium(activeDocTabId, pdfDocRevision, pdfBytes, activeTabObj?.filePath ?? null);
+  }, [
+    activeDocTabId,
+    pdfDocRevision,
+    pdfBytes,
+    renderEngineStatus?.pdfiumAvailable,
+    registerTabWithPdfium,
+  ]);
+
   // Ephemeral Worker 2 Universal Page Data Hub pass: indexes text & viewports for all pages
   // in parallel with Worker 1 (never pausing L2 WebP snapshots) and destroys Worker 2 on completion.
   useEffect(() => {
@@ -4422,7 +4494,7 @@ export default function App() {
     [runJumpExpandStep1, scheduleNeighborScalePromotion]
   );
 
-  // Separate wheel zoom (35ms debounce) from discrete zoom buttons/presets (0ms immediate sharpening)
+  // Separate adaptive wheel zoom (35ms on fast pages, 120-150ms on heavy pages) from discrete zoom buttons/presets (0ms)
   useEffect(() => {
     if (neighborPromoteTimerRef.current !== null) {
       window.clearTimeout(neighborPromoteTimerRef.current);
@@ -4438,9 +4510,13 @@ export default function App() {
       setRenderScale(scale);
       return;
     }
+    const debounceMs = pageRenderCache.getAdaptiveWheelZoomDebounceMs(
+      activeDocTabIdRef.current,
+      currentPageRef.current
+    );
     const timer = window.setTimeout(() => {
       setRenderScale(scale);
-    }, 35);
+    }, debounceMs);
     return () => window.clearTimeout(timer);
   }, [scale]);
 
@@ -6269,6 +6345,8 @@ export default function App() {
         invalidateDocSnapTargets(tabId);
         pageRenderCache.destroyTabPdfDoc(tabId);
         pageRenderCache.invalidateTab(tabId);
+        pageRenderCache.unregisterPdfiumDocument(tabId);
+        delete diskSyncedBytesByTabRef.current[tabId];
         void deleteUndoBlobsForTab(tabId);
         clearBlueprintSheetMetaCache(tabId);
         clearPageDataHubTab(tabId);
@@ -6754,11 +6832,18 @@ export default function App() {
           );
 
           if (!isSilentTier1) {
+            delete diskSyncedBytesByTabRef.current[tabId];
             pageRenderCache.invalidateTab(tabId);
+            const sanitizedRev = pageRenderCache.getTabRevision(tabId);
             clearBlueprintSheetMetaCache(tabId);
-            clearPageDataHubRevision(tabId, pageRenderCache.getTabRevision(tabId));
+            clearPageDataHubRevision(tabId, sanitizedRev);
             invalidateDocSnapTargets(tabId);
+            registerTabWithPdfium(tabId, sanitizedRev, workingBytes, updatedTab?.filePath ?? null);
           } else {
+            const diskEntry = diskSyncedBytesByTabRef.current[tabId];
+            if (diskEntry && diskEntry.bytes === sourceBytes) {
+              diskEntry.bytes = workingBytes;
+            }
             pageRenderCache.updateTabBytesRefSilently(tabId, workingBytes);
           }
 
@@ -7638,6 +7723,7 @@ export default function App() {
         let diskReadMs = 0;
         let fileSizeBytes = 0;
         let fallbackInspectMs = 0;
+        let rawDiskBytes: Uint8Array | null = null;
         try {
           const diskReadStart = performance.now();
           const rawBytes =
@@ -7646,6 +7732,7 @@ export default function App() {
               : source.readBytes
               ? await source.readBytes()
               : new Uint8Array();
+          rawDiskBytes = rawBytes;
           diskReadMs = Math.max(0, performance.now() - diskReadStart);
           fileSizeBytes = rawBytes.byteLength;
 
@@ -7664,6 +7751,7 @@ export default function App() {
           throw fileErr;
         }
 
+        const isHezRestored = Boolean(loaded.hasHezProject || loaded.isHezProject);
         pageRenderCache.beginPdfOpenTiming({
           tabId,
           openStartAt: fileOpenStartAt,
@@ -7672,6 +7760,7 @@ export default function App() {
           pageCount: loaded.pageCount,
           diskReadMs,
           hezInspectMs: loaded.timings?.hezInspectMs ?? fallbackInspectMs,
+          hezRestored: isHezRestored,
           probePdfJsMs: loaded.timings?.probePdfJsMs ?? 0,
         });
 
@@ -7701,8 +7790,22 @@ export default function App() {
                 }),
               ];
 
-        const isHezRestored = Boolean(loaded.hasHezProject || loaded.isHezProject);
         const cleanWorkingBytes = loaded.cleanPdfBytes || loaded.workingPdfBytes;
+        const trimmedOpenPath = source.filePath?.trim() || '';
+        if (trimmedOpenPath && !isHezRestored && rawDiskBytes && cleanWorkingBytes === rawDiskBytes) {
+          diskSyncedBytesByTabRef.current[tabId] = {
+            filePath: trimmedOpenPath,
+            bytes: cleanWorkingBytes,
+          };
+        } else {
+          delete diskSyncedBytesByTabRef.current[tabId];
+        }
+        registerTabWithPdfium(
+          tabId,
+          pageRenderCache.getTabRevision(tabId),
+          cleanWorkingBytes,
+          trimmedOpenPath || null
+        );
         const isInitialBlueprint =
           uMod?.viewMode === 'blueprint' || hasBlueprintPageDimensions(uMod?.pageDimensions || {});
         const tab: PdfDocumentTab = {
@@ -22256,6 +22359,7 @@ export default function App() {
               manualOpen={activityMonitorManualOpen}
               onDismissManual={handleDismissActivityMonitor}
               hardwareInfo={desktopHardwareInfo}
+              renderEngineStatus={renderEngineStatus}
               ramBudgetMode={effectiveRamBudgetMode}
               onPopoverOpenChange={setActivityPillPopoverOpen}
             />
@@ -22772,6 +22876,7 @@ export default function App() {
           activityMonitorManualOpen={activityMonitorManualOpen}
           onToggleActivityMonitor={handleToggleActivityMonitor}
           hardwareInfo={desktopHardwareInfo}
+          renderEngineStatus={renderEngineStatus}
           hasDesktopHardwareTelemetry={hasDesktopHardwareTelemetry}
           computedAutoRamTargetMb={computedAutoRamTargetMb}
           getPerformanceDiagnostics={getLivePerformanceDiagnostics}

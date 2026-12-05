@@ -80,7 +80,7 @@ import {
   type VisibleBoundsPt,
 } from '../utils/snapEngine';
 import { getCachedSnapTargets, requestSnapTargets } from '../utils/snapTargetQueue';
-import { pageRenderCache } from '../utils/pageRenderCache';
+import { pageRenderCache, renderPageToImageBitmapViaPdfium } from '../utils/pageRenderCache';
 import {
   buildPageUniversalData,
   ensurePageTextColors,
@@ -2993,6 +2993,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   } | null>(null);
   const triggerTileRenderRef = useRef<(() => void) | null>(null);
   const tryCompositeCachedTilesRef = useRef<(() => 'full' | 'partial' | 'none') | null>(null);
+  const cancelActiveTileJobRef = useRef<(() => void) | null>(null);
   const zoomTileCacheRef = useRef<Map<string, ZoomTileCacheEntry>>(new Map());
   const fallbackMipmapTilesRef = useRef<ZoomTileCacheEntry[]>([]);
   const zoomTileCacheScopeRef = useRef<string>('');
@@ -3810,6 +3811,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
 
       let localScratch: LocalForegroundScratchCanvas | null = null;
+      let pdfiumBitmap: ImageBitmap | null = null;
       let releaseForegroundSlot: (() => void) | null = null;
       try {
         if (isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) {
@@ -4027,69 +4029,143 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         );
         if (cancelSignal.cancelled) return;
 
-        // Offscreen double-buffered CPU-safe render onto fresh per-render local scratch canvas
+        // Offscreen double-buffered CPU-safe render (C++ PDFium primary on desktop, PDF.js fallback)
         const renderVp = page.getViewport({ scale: safeRenderScale });
         const targetW = Math.max(1, Math.round(renderVp.width));
         const targetH = Math.max(1, Math.round(renderVp.height));
+        const baseRenderStart = performance.now();
 
-        localScratch = createLocalForegroundScratchCanvas(targetW, targetH);
-        if (!localScratch) return;
-        const scratchCanvas = localScratch.canvas;
-        const offCtx = scratchCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
-        if (!offCtx) return;
-        resetCanvasContext2D(offCtx);
-        offCtx.fillStyle = '#FFFFFF';
-        offCtx.fillRect(0, 0, targetW, targetH);
+        let renderedViaPdfium = false;
+        if (await pageRenderCache.waitForPdfiumDocRegistered(docKey, docRevision)) {
+          if (cancelSignal.cancelled) return;
+          try {
+            pdfiumBitmap = await renderPageToImageBitmapViaPdfium({
+              docKey,
+              revision: docRevision,
+              pageIndex: pageNumber - 1,
+              widthPx: targetW,
+              heightPx: targetH,
+              tier: 'fg',
+            });
+            if (cancelSignal.cancelled) return;
 
-        renderTask = page.render({
-          canvas: scratchCanvas,
-          canvasContext: offCtx,
-          viewport: renderVp,
-        });
-        await renderTask.promise;
-        if (cancelSignal.cancelled) return;
-
-        const displayCtx = canvas.getContext('2d');
-        if (!displayCtx) return;
-        canvas.width = scratchCanvas.width;
-        canvas.height = scratchCanvas.height;
-        displayCtx.drawImage(scratchCanvas, 0, 0);
-        reportLiveDisplayCanvasGpuBytes();
-        if (isPrimaryPageRef.current) {
-          pageRenderCache.recordFirstPagePaint(docKey);
-        }
-        hasPaintedPageKeyRef.current = pageKey;
-        hasPaintedDocRef.current = pdfDoc;
-        lastBaseRenderedScaleRef.current = safeRenderScale;
-
-        setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
-        if (!isTileModeForScale) {
-          markPrimaryComplete();
-        }
-        // Snapshot L1 from display canvas so local scratch canvas can be disposed immediately
-        void pageRenderCache.putL1FromCanvas(
-          docKey,
-          docRevision,
-          pageNumber,
-          canvas,
-          safeRenderScale
-        );
-
-        // Check for blank-white image failures at most once per (pdfDoc, pageNumber) and only
-        // when the page has no native text.
-        if (checkedBlankWhiteDocRef.current !== pdfDoc) {
-          const latestTriage = pageTriageRef.current;
-          const hasNativeText =
-            Boolean(latestTriage?.hasNativeText) || textSpansRef.current.length > 0;
-          if (!hasNativeText && (!latestTriage || latestTriage.hasImages)) {
-            checkedBlankWhiteDocRef.current = pdfDoc;
-            if (isCanvasCompletelyBlankWhite(offCtx, targetW, targetH)) {
-              const warnMsg = `Page ${pageNumber} image stream (JBIG2/CCITT/JPX) rendered blank.`;
-              console.warn(warnMsg);
-              notifyRenderProblem(warnMsg);
+            const displayCtx = canvas.getContext('2d');
+            if (!displayCtx) return;
+            canvas.width = pdfiumBitmap.width;
+            canvas.height = pdfiumBitmap.height;
+            displayCtx.drawImage(pdfiumBitmap, 0, 0);
+            pageRenderCache.recordPageRenderDuration(
+              docKey,
+              pageNumber,
+              performance.now() - baseRenderStart
+            );
+            reportLiveDisplayCanvasGpuBytes();
+            if (isPrimaryPageRef.current) {
+              pageRenderCache.recordFirstPagePaint(docKey);
             }
-          } else if (hasNativeText) {
+            hasPaintedPageKeyRef.current = pageKey;
+            hasPaintedDocRef.current = pdfDoc;
+            lastBaseRenderedScaleRef.current = safeRenderScale;
+
+            setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
+            if (!isTileModeForScale) {
+              markPrimaryComplete();
+            }
+            const bmpForL1 = pdfiumBitmap;
+            pdfiumBitmap = null;
+            pageRenderCache.putL1Bitmap(
+              docKey,
+              docRevision,
+              pageNumber,
+              bmpForL1,
+              safeRenderScale
+            );
             checkedBlankWhiteDocRef.current = pdfDoc;
+            renderedViaPdfium = true;
+          } catch (pdfiumErr) {
+            if (pdfiumBitmap) {
+              try {
+                pdfiumBitmap.close();
+              } catch {
+                // ignore
+              }
+              pdfiumBitmap = null;
+            }
+            if (!cancelSignal.cancelled) {
+              console.warn(
+                `[HezPDF] PDFium base render fell back to PDF.js on page ${pageNumber}:`,
+                pdfiumErr
+              );
+            }
+          }
+        }
+
+        if (!renderedViaPdfium) {
+          if (cancelSignal.cancelled) return;
+          localScratch = createLocalForegroundScratchCanvas(targetW, targetH);
+          if (!localScratch) return;
+          const scratchCanvas = localScratch.canvas;
+          const offCtx = scratchCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+          if (!offCtx) return;
+          resetCanvasContext2D(offCtx);
+          offCtx.fillStyle = '#FFFFFF';
+          offCtx.fillRect(0, 0, targetW, targetH);
+
+          renderTask = page.render({
+            canvas: scratchCanvas,
+            canvasContext: offCtx,
+            viewport: renderVp,
+          });
+          await renderTask.promise;
+          if (cancelSignal.cancelled) return;
+          pageRenderCache.recordPageRenderDuration(
+            docKey,
+            pageNumber,
+            performance.now() - baseRenderStart
+          );
+
+          const displayCtx = canvas.getContext('2d');
+          if (!displayCtx) return;
+          canvas.width = scratchCanvas.width;
+          canvas.height = scratchCanvas.height;
+          displayCtx.drawImage(scratchCanvas, 0, 0);
+          reportLiveDisplayCanvasGpuBytes();
+          if (isPrimaryPageRef.current) {
+            pageRenderCache.recordFirstPagePaint(docKey);
+          }
+          hasPaintedPageKeyRef.current = pageKey;
+          hasPaintedDocRef.current = pdfDoc;
+          lastBaseRenderedScaleRef.current = safeRenderScale;
+
+          setCanvasPaintedNonce((n) => (n === 0 ? 1 : n));
+          if (!isTileModeForScale) {
+            markPrimaryComplete();
+          }
+          // Snapshot L1 from display canvas so local scratch canvas can be disposed immediately
+          void pageRenderCache.putL1FromCanvas(
+            docKey,
+            docRevision,
+            pageNumber,
+            canvas,
+            safeRenderScale
+          );
+
+          // Check for blank-white image failures at most once per (pdfDoc, pageNumber) and only
+          // when the page has no native text.
+          if (checkedBlankWhiteDocRef.current !== pdfDoc) {
+            const latestTriage = pageTriageRef.current;
+            const hasNativeText =
+              Boolean(latestTriage?.hasNativeText) || textSpansRef.current.length > 0;
+            if (!hasNativeText && (!latestTriage || latestTriage.hasImages)) {
+              checkedBlankWhiteDocRef.current = pdfDoc;
+              if (isCanvasCompletelyBlankWhite(offCtx, targetW, targetH)) {
+                const warnMsg = `Page ${pageNumber} image stream (JBIG2/CCITT/JPX) rendered blank.`;
+                console.warn(warnMsg);
+                notifyRenderProblem(warnMsg);
+              }
+            } else if (hasNativeText) {
+              checkedBlankWhiteDocRef.current = pdfDoc;
+            }
           }
         }
       } catch (err) {
@@ -4099,6 +4175,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           notifyRenderProblem(`Page ${pageNumber} failed to render: ${msg}`);
         }
       } finally {
+        if (pdfiumBitmap) {
+          try {
+            pdfiumBitmap.close();
+          } catch {
+            // ignore
+          }
+          pdfiumBitmap = null;
+        }
         if (localScratch) {
           localScratch.dispose();
           localScratch = null;
@@ -4314,6 +4398,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     if (!tileModeActive) {
       triggerTileRenderRef.current = null;
       tryCompositeCachedTilesRef.current = null;
+      cancelActiveTileJobRef.current = null;
       clearZoomTileCache(true);
       zoomTileCacheScopeRef.current = '';
       zoomTileCachePageKeyRef.current = '';
@@ -4984,6 +5069,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
             let releaseChunkSlot: (() => void) | null = null;
             let localChunkScratch: LocalForegroundScratchCanvas | null = null;
+            let chunkPdfiumBitmap: ImageBitmap | null = null;
             try {
               releaseChunkSlot = await pageRenderCache.acquireForegroundRenderSlot(
                 isPrimaryPageRef.current,
@@ -4991,31 +5077,93 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               );
               if (isCancelled()) return;
 
-              localChunkScratch = createLocalForegroundScratchCanvas(tileW, tileH);
-              if (!localChunkScratch) return;
-              const scratchCanvas = localChunkScratch.canvas;
-              const scratchCtx = scratchCanvas.getContext('2d', {
-                alpha: false,
-                willReadFrequently: true,
-              });
-              if (!scratchCtx) return;
-              resetCanvasContext2D(scratchCtx);
-              scratchCtx.fillStyle = '#FFFFFF';
-              scratchCtx.fillRect(0, 0, tileW, tileH);
-
               const tileRenderStart = performance.now();
-              const task = page.render({
-                canvas: scratchCanvas,
-                canvasContext: scratchCtx,
-                viewport: tileVp,
-              });
-              activeTileTask = task;
-              await task.promise;
-              if (activeTileTask === task) {
-                activeTileTask = null;
+              let sliceSource: ImageBitmap | HTMLCanvasElement | null = null;
+              let srcW = tileW;
+              let srcH = tileH;
+
+              if (await pageRenderCache.waitForPdfiumDocRegistered(docKey, docRevision)) {
+                if (isCancelled()) return;
+                const fullPageW = Math.max(1, Math.round(vpBaseW * tileScale));
+                const fullPageH = Math.max(1, Math.round(vpBaseH * tileScale));
+                const clipX = Math.max(
+                  0,
+                  Math.min(fullPageW - 1, Math.round(regionXPt * tileScale))
+                );
+                const clipY = Math.max(
+                  0,
+                  Math.min(fullPageH - 1, Math.round(regionYPt * tileScale))
+                );
+                const clipW = Math.max(1, Math.min(fullPageW - clipX, tileW));
+                const clipH = Math.max(1, Math.min(fullPageH - clipY, tileH));
+                try {
+                  chunkPdfiumBitmap = await renderPageToImageBitmapViaPdfium({
+                    docKey,
+                    revision: docRevision,
+                    pageIndex: pageNumber - 1,
+                    widthPx: fullPageW,
+                    heightPx: fullPageH,
+                    clipX,
+                    clipY,
+                    clipW,
+                    clipH,
+                    tier: 'fg',
+                  });
+                  if (isCancelled()) return;
+                  sliceSource = chunkPdfiumBitmap;
+                  srcW = chunkPdfiumBitmap.width;
+                  srcH = chunkPdfiumBitmap.height;
+                } catch (pdfiumErr) {
+                  if (chunkPdfiumBitmap) {
+                    try {
+                      chunkPdfiumBitmap.close();
+                    } catch {
+                      // ignore
+                    }
+                    chunkPdfiumBitmap = null;
+                  }
+                  if (!isCancelled()) {
+                    console.warn(
+                      `[HezPDF] PDFium zoom tile chunk fell back to PDF.js on page ${pageNumber}:`,
+                      pdfiumErr
+                    );
+                  }
+                }
               }
-              if (isCancelled()) return;
-              pageRenderCache.recordZoomTileRender(performance.now() - tileRenderStart);
+
+              if (!sliceSource) {
+                if (isCancelled()) return;
+                localChunkScratch = createLocalForegroundScratchCanvas(tileW, tileH);
+                if (!localChunkScratch) return;
+                const scratchCanvas = localChunkScratch.canvas;
+                const scratchCtx = scratchCanvas.getContext('2d', {
+                  alpha: false,
+                  willReadFrequently: true,
+                });
+                if (!scratchCtx) return;
+                resetCanvasContext2D(scratchCtx);
+                scratchCtx.fillStyle = '#FFFFFF';
+                scratchCtx.fillRect(0, 0, tileW, tileH);
+
+                const task = page.render({
+                  canvas: scratchCanvas,
+                  canvasContext: scratchCtx,
+                  viewport: tileVp,
+                });
+                activeTileTask = task;
+                await task.promise;
+                if (activeTileTask === task) {
+                  activeTileTask = null;
+                }
+                if (isCancelled()) return;
+                sliceSource = scratchCanvas;
+                srcW = tileW;
+                srcH = tileH;
+              }
+
+              const tileElapsedMs = performance.now() - tileRenderStart;
+              pageRenderCache.recordZoomTileRender(tileElapsedMs);
+              pageRenderCache.recordPageRenderDuration(docKey, pageNumber, tileElapsedMs);
 
               const scopeStillValid =
                 !effectDisposed &&
@@ -5045,26 +5193,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   }
                   const sx = Math.max(
                     0,
-                    Math.min(tileW - 1, Math.round((cell.xPt - regionXPt) * tileScale))
+                    Math.min(srcW - 1, Math.round((cell.xPt - regionXPt) * tileScale))
                   );
                   const sy = Math.max(
                     0,
-                    Math.min(tileH - 1, Math.round((cell.yPt - regionYPt) * tileScale))
+                    Math.min(srcH - 1, Math.round((cell.yPt - regionYPt) * tileScale))
                   );
                   const sRight = Math.max(
                     sx + 1,
-                    Math.min(tileW, Math.round((cell.rightPt - regionXPt) * tileScale))
+                    Math.min(srcW, Math.round((cell.rightPt - regionXPt) * tileScale))
                   );
                   const sBottom = Math.max(
                     sy + 1,
-                    Math.min(tileH, Math.round((cell.bottomPt - regionYPt) * tileScale))
+                    Math.min(srcH, Math.round((cell.bottomPt - regionYPt) * tileScale))
                   );
                   const sw = sRight - sx;
                   const sh = sBottom - sy;
-                  if (sw < 2 || sh < 2 || sx + sw > tileW || sy + sh > tileH) continue;
+                  if (sw < 2 || sh < 2 || sx + sw > srcW || sy + sh > srcH) continue;
 
                   slicePromises.push(
-                    createImageBitmap(scratchCanvas, sx, sy, sw, sh)
+                    createImageBitmap(sliceSource, sx, sy, sw, sh)
                       .then((bitmap) => {
                         if (
                           isCancelled() ||
@@ -5104,6 +5252,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 await Promise.allSettled(slicePromises);
               }
             } finally {
+              if (chunkPdfiumBitmap) {
+                try {
+                  chunkPdfiumBitmap.close();
+                } catch {
+                  // ignore
+                }
+                chunkPdfiumBitmap = null;
+              }
               if (localChunkScratch) {
                 localChunkScratch.dispose();
                 localChunkScratch = null;
@@ -5169,6 +5325,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
         let releaseFallbackSlot: (() => void) | null = null;
         let localFallbackScratch: LocalForegroundScratchCanvas | null = null;
+        let fallbackPdfiumBitmap: ImageBitmap | null = null;
         try {
           releaseFallbackSlot = await pageRenderCache.acquireForegroundRenderSlot(
             isPrimaryPageRef.current,
@@ -5176,31 +5333,93 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           );
           if (isCancelled()) return;
 
-          localFallbackScratch = createLocalForegroundScratchCanvas(tileW, tileH);
-          if (!localFallbackScratch) return;
-          const scratchCanvas = localFallbackScratch.canvas;
-          const offCtx = scratchCanvas.getContext('2d', {
-            alpha: false,
-            willReadFrequently: true,
-          });
-          if (!offCtx) return;
-          resetCanvasContext2D(offCtx);
-          offCtx.fillStyle = '#FFFFFF';
-          offCtx.fillRect(0, 0, tileW, tileH);
-
           const fallbackTileRenderStart = performance.now();
-          const task = page.render({
-            canvas: scratchCanvas,
-            canvasContext: offCtx,
-            viewport: tileVp,
-          });
-          activeTileTask = task;
-          await task.promise;
-          if (activeTileTask === task) {
-            activeTileTask = null;
+          let drawSource: ImageBitmap | HTMLCanvasElement | null = null;
+          let drawW = tileW;
+          let drawH = tileH;
+
+          if (await pageRenderCache.waitForPdfiumDocRegistered(docKey, docRevision)) {
+            if (isCancelled()) return;
+            const fullPageW = Math.max(1, Math.round(vpBaseW * tileScale));
+            const fullPageH = Math.max(1, Math.round(vpBaseH * tileScale));
+            const clipX = Math.max(
+              0,
+              Math.min(fullPageW - 1, Math.round(regionXPt * tileScale))
+            );
+            const clipY = Math.max(
+              0,
+              Math.min(fullPageH - 1, Math.round(regionYPt * tileScale))
+            );
+            const clipW = Math.max(1, Math.min(fullPageW - clipX, tileW));
+            const clipH = Math.max(1, Math.min(fullPageH - clipY, tileH));
+            try {
+              fallbackPdfiumBitmap = await renderPageToImageBitmapViaPdfium({
+                docKey,
+                revision: docRevision,
+                pageIndex: pageNumber - 1,
+                widthPx: fullPageW,
+                heightPx: fullPageH,
+                clipX,
+                clipY,
+                clipW,
+                clipH,
+                tier: 'fg',
+              });
+              if (isCancelled()) return;
+              drawSource = fallbackPdfiumBitmap;
+              drawW = fallbackPdfiumBitmap.width;
+              drawH = fallbackPdfiumBitmap.height;
+            } catch (pdfiumErr) {
+              if (fallbackPdfiumBitmap) {
+                try {
+                  fallbackPdfiumBitmap.close();
+                } catch {
+                  // ignore
+                }
+                fallbackPdfiumBitmap = null;
+              }
+              if (!isCancelled()) {
+                console.warn(
+                  `[HezPDF] PDFium fallback tile fell back to PDF.js on page ${pageNumber}:`,
+                  pdfiumErr
+                );
+              }
+            }
           }
-          if (isCancelled()) return;
-          pageRenderCache.recordZoomTileRender(performance.now() - fallbackTileRenderStart);
+
+          if (!drawSource) {
+            if (isCancelled()) return;
+            localFallbackScratch = createLocalForegroundScratchCanvas(tileW, tileH);
+            if (!localFallbackScratch) return;
+            const scratchCanvas = localFallbackScratch.canvas;
+            const offCtx = scratchCanvas.getContext('2d', {
+              alpha: false,
+              willReadFrequently: true,
+            });
+            if (!offCtx) return;
+            resetCanvasContext2D(offCtx);
+            offCtx.fillStyle = '#FFFFFF';
+            offCtx.fillRect(0, 0, tileW, tileH);
+
+            const task = page.render({
+              canvas: scratchCanvas,
+              canvasContext: offCtx,
+              viewport: tileVp,
+            });
+            activeTileTask = task;
+            await task.promise;
+            if (activeTileTask === task) {
+              activeTileTask = null;
+            }
+            if (isCancelled()) return;
+            drawSource = scratchCanvas;
+            drawW = tileW;
+            drawH = tileH;
+          }
+
+          const fallbackElapsedMs = performance.now() - fallbackTileRenderStart;
+          pageRenderCache.recordZoomTileRender(fallbackElapsedMs);
+          pageRenderCache.recordPageRenderDuration(docKey, pageNumber, fallbackElapsedMs);
 
           const displayCtx = tileCanvas.getContext('2d');
           if (!displayCtx) return;
@@ -5213,9 +5432,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           };
 
           // Atomic synchronous blit + CSS positioning (zero visual jitter, zero black flash)
-          tileCanvas.width = tileW;
-          tileCanvas.height = tileH;
-          displayCtx.drawImage(scratchCanvas, 0, 0);
+          tileCanvas.width = drawW;
+          tileCanvas.height = drawH;
+          displayCtx.drawImage(drawSource, 0, 0);
           tileCanvas.style.left = `${nextRect.leftPct}%`;
           tileCanvas.style.top = `${nextRect.topPct}%`;
           tileCanvas.style.width = `${nextRect.widthPct}%`;
@@ -5237,6 +5456,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             onPrimaryRenderCompleteRef.current?.(pageNumber, effectiveRenderScale);
           }
         } finally {
+          if (fallbackPdfiumBitmap) {
+            try {
+              fallbackPdfiumBitmap.close();
+            } catch {
+              // ignore
+            }
+            fallbackPdfiumBitmap = null;
+          }
           if (localFallbackScratch) {
             localFallbackScratch.dispose();
             localFallbackScratch = null;
@@ -5258,6 +5485,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       void runTileRender();
     };
     tryCompositeCachedTilesRef.current = tryCompositeCachedTiles;
+    cancelActiveTileJobRef.current = cancelActiveTileJob;
 
     if (isZoomSettled) {
       void runTileRender();
@@ -5270,6 +5498,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
       if (tryCompositeCachedTilesRef.current === tryCompositeCachedTiles) {
         tryCompositeCachedTilesRef.current = null;
+      }
+      if (cancelActiveTileJobRef.current === cancelActiveTileJob) {
+        cancelActiveTileJobRef.current = null;
       }
       cancelActiveTileJob();
     };
@@ -5334,7 +5565,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
 
     const scheduleCheck = () => {
-      // Immediately pause background L2/L1 caching so tile pans get 100% worker priority
+      // Immediately cancel stale in-flight tile requests and pause background caching on scroll/pan
+      cancelActiveTileJobRef.current?.();
       pageRenderCache.notifyUserActivity(1200);
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);

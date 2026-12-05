@@ -1014,6 +1014,7 @@ export interface LastOpenedPdfTiming {
   totalMs: number;
   diskReadMs: number;
   hezInspectMs: number;
+  hezRestored?: boolean;
   pdfJsLoadMs: number;
   firstPagePaintMs: number | null;
   openedAt: number;
