@@ -4317,9 +4317,31 @@ export const SnapSettingsModal: React.FC<{
                       <div className="flex items-center justify-between gap-1.5 min-w-0">
                         <span className="text-slate-500 shrink-0">CPU</span>
                         <span className="font-mono text-slate-800 truncate">
-                          {typeof hw.cpuPhysicalCores === 'number' && hw.cpuPhysicalCores > 0
-                            ? `${hw.cpuPhysicalCores} cores / ${hw.cpuLogicalCores} threads`
-                            : `${hw.cpuLogicalCores} threads`}
+                          {(() => {
+                            const physicalCores =
+                              typeof hw.physicalCores === 'number' && hw.physicalCores > 0
+                                ? hw.physicalCores
+                                : typeof hw.cpuPhysicalCores === 'number' && hw.cpuPhysicalCores > 0
+                                ? hw.cpuPhysicalCores
+                                : 0;
+                            const performanceCores =
+                              typeof hw.performanceCores === 'number' && hw.performanceCores > 0
+                                ? hw.performanceCores
+                                : typeof hw.cpuPerformanceCores === 'number' &&
+                                  hw.cpuPerformanceCores > 0
+                                ? hw.cpuPerformanceCores
+                                : 0;
+                            const logicalThreads = hw.cpuLogicalCores;
+                            if (physicalCores > 0) {
+                              if (performanceCores > 0 && performanceCores < physicalCores) {
+                                return `${physicalCores} cores (${performanceCores}P / ${
+                                  physicalCores - performanceCores
+                                }E) · ${logicalThreads} threads`;
+                              }
+                              return `${physicalCores} cores / ${logicalThreads} threads`;
+                            }
+                            return `${logicalThreads} threads`;
+                          })()}
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-1.5 min-w-0">

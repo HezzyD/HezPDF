@@ -446,6 +446,34 @@ function hasBlueprintPageDimensions(
   return false;
 }
 
+function shouldOverwritePageDimension(
+  existing: PageDimension | undefined,
+  next: PageDimension
+): boolean {
+  if (!existing) return true;
+  return (
+    Math.abs(existing.width - next.width) > 1.5 ||
+    Math.abs(existing.height - next.height) > 1.5 ||
+    existing.rotation !== next.rotation
+  );
+}
+
+function mergePageDimensionsWithTolerance(
+  existingDims: Record<number, PageDimension> | undefined | null,
+  incomingDims: Record<number, PageDimension> | undefined | null
+): Record<number, PageDimension> {
+  const merged: Record<number, PageDimension> = { ...(existingDims || {}) };
+  if (!incomingDims) return merged;
+  for (const [kStr, next] of Object.entries(incomingDims)) {
+    const pNum = Number(kStr);
+    if (!next || next.width <= 0 || next.height <= 0) continue;
+    if (shouldOverwritePageDimension(merged[pNum], next)) {
+      merged[pNum] = next;
+    }
+  }
+  return merged;
+}
+
 /**
  * Reads authoritative scale-1 viewports directly from a freshly loaded PDF.js document
  * for the specified 1-based page numbers so React pageDimensions immediately match
@@ -4323,12 +4351,12 @@ export default function App() {
         const next = { ...prev };
         for (const [kStr, dim] of Object.entries(updates)) {
           const p = Number(kStr);
-          const cur = prev[p];
+          const existing = prev[p];
           if (
-            !cur ||
-            cur.width !== dim.width ||
-            cur.height !== dim.height ||
-            cur.rotation !== dim.rotation
+            !existing ||
+            Math.abs(existing.width - dim.width) > 1.5 ||
+            Math.abs(existing.height - dim.height) > 1.5 ||
+            existing.rotation !== dim.rotation
           ) {
             next[p] = dim;
             changed = true;
@@ -4486,12 +4514,14 @@ export default function App() {
           rotation: p1.rotate || 0,
         };
         setPageDimensions((prev) => {
-          const cur = prev[1];
+          const existing = prev[1];
           if (
-            cur &&
-            cur.width === dim1.width &&
-            cur.height === dim1.height &&
-            cur.rotation === dim1.rotation
+            existing &&
+            !(
+              Math.abs(existing.width - dim1.width) > 1.5 ||
+              Math.abs(existing.height - dim1.height) > 1.5 ||
+              existing.rotation !== dim1.rotation
+            )
           ) {
             return prev;
           }
@@ -4741,15 +4771,18 @@ export default function App() {
     (pageNumber: number, width: number, height: number, rotation: number) => {
       setPageDimensions((prev) => {
         const existing = prev[pageNumber];
+        const next: PageDimension = { pageNumber, width, height, rotation };
         if (
           existing &&
-          existing.width === width &&
-          existing.height === height &&
-          existing.rotation === rotation
+          !(
+            Math.abs(existing.width - next.width) > 1.5 ||
+            Math.abs(existing.height - next.height) > 1.5 ||
+            existing.rotation !== next.rotation
+          )
         ) {
           return prev;
         }
-        return { ...prev, [pageNumber]: { pageNumber, width, height, rotation } };
+        return { ...prev, [pageNumber]: next };
       });
     },
     []
@@ -7858,14 +7891,43 @@ export default function App() {
               if (!docTabsRef.current.some((t) => t.id === tabId)) {
                 continue;
               }
-              const page1Dim: PageDimension = {
+              const fallbackPage1Dim: PageDimension = {
                 pageNumber: 1,
                 width: fast.page1WidthPt > 0 ? fast.page1WidthPt : 612,
                 height: fast.page1HeightPt > 0 ? fast.page1HeightPt : 792,
                 rotation: fast.page1Rotation || 0,
               };
-              const fastDims: Record<number, PageDimension> = { 1: page1Dim };
-              const isFastBlueprint = isBlueprintPageDimension(page1Dim);
+              const fastDims: Record<number, PageDimension> = {};
+              const fastPages = fast.pages;
+              if (fastPages && fastPages.length > 0) {
+                for (let i = 0; i < fastPages.length; i++) {
+                  const p = fastPages[i];
+                  const pageNumber =
+                    typeof p.pageNumber === 'number' && p.pageNumber >= 1 ? p.pageNumber : i + 1;
+                  if (pageNumber >= 1 && pageNumber <= fast.pageCount) {
+                    fastDims[pageNumber] = {
+                      pageNumber,
+                      width: p.widthPt > 0 ? p.widthPt : fallbackPage1Dim.width,
+                      height: p.heightPt > 0 ? p.heightPt : fallbackPage1Dim.height,
+                      rotation: p.rotation || 0,
+                    };
+                  }
+                }
+                for (let pageNumber = 1; pageNumber <= fast.pageCount; pageNumber++) {
+                  if (!fastDims[pageNumber]) {
+                    fastDims[pageNumber] = {
+                      pageNumber,
+                      width: fallbackPage1Dim.width,
+                      height: fallbackPage1Dim.height,
+                      rotation: fallbackPage1Dim.rotation,
+                    };
+                  }
+                }
+              } else {
+                fastDims[1] = fallbackPage1Dim;
+              }
+              const page1Dim: PageDimension = fastDims[1] || fallbackPage1Dim;
+              const isFastBlueprint = hasBlueprintPageDimensions(fastDims);
               const nowFast = Date.now();
               const initialFastGroups = [
                 createPageGroupFromRange({
@@ -8002,12 +8064,12 @@ export default function App() {
                     }
                     if (!docTabsRef.current.some((t) => t.id === tabId)) return;
 
-                    // Case A: Rust extracted /HezProject, stripped /HezOverlay streams to cleanPdfPath, and registered cleanRevision in PDFium
+                    // Case A: Rust extracted /HezProject, stripped /HezOverlay streams to cleanPdfPath (or reused original path when strippedOverlayCount === 0), and registered cleanRevision in PDFium
                     if (
                       fastHez &&
                       fastHez.status === 'restored' &&
                       fastHez.payloadJson &&
-                      fastHez.cleanPdfPath
+                      (fastHez.cleanPdfPath || trimmedFastPath)
                     ) {
                       const hydratedFastHez = hydrateHezPayloadFromJson(
                         fastHez.payloadJson,
@@ -8015,14 +8077,23 @@ export default function App() {
                       );
                       if (hydratedFastHez) {
                         fastHezHandled = true;
+                        const isReusedOriginalPath = Boolean(
+                          fastHez.reusedOriginalPath === true || fastHez.strippedOverlayCount === 0
+                        );
+                        const prevRev = pageRenderCache.getTabRevision(tabId);
                         const cleanRev =
                           fastHez.cleanRevision && fastHez.cleanRevision > 0
                             ? fastHez.cleanRevision
+                            : isReusedOriginalPath
+                            ? prevRev
                             : requestedCleanRev;
-                        const trimmedCleanPath = fastHez.cleanPdfPath.trim();
+                        const trimmedCleanPath =
+                          (fastHez.cleanPdfPath && fastHez.cleanPdfPath.trim()) || trimmedFastPath;
 
-                        delete diskSyncedBytesByTabRef.current[tabId];
-                        pageRenderCache.invalidateTab(tabId);
+                        if (!isReusedOriginalPath) {
+                          delete diskSyncedBytesByTabRef.current[tabId];
+                          pageRenderCache.invalidateTab(tabId);
+                        }
                         pageRenderCache.markPdfiumDocRegisteredFromDisk(
                           tabId,
                           cleanRev,
@@ -8081,10 +8152,10 @@ export default function App() {
                           Object.keys(hydratedFastHez.detectedLinesByPage).length > 0
                             ? hydratedFastHez.detectedLinesByPage
                             : existingTabStage1.detectedLinesByPage || {};
-                        const stage1PageDimensions = {
-                          ...(uModFast?.pageDimensions || {}),
-                          ...(existingTabStage1.pageDimensions || {}),
-                        };
+                        const stage1PageDimensions = mergePageDimensionsWithTolerance(
+                          existingTabStage1.pageDimensions,
+                          uModFast?.pageDimensions
+                        );
                         const stage1Groups =
                           hydratedFastHez.importedPageGroups &&
                           hydratedFastHez.importedPageGroups.length > 0
@@ -8179,10 +8250,9 @@ export default function App() {
                           setOcrBlocks(stage1OcrBlocks);
                           setPageQueues(stage1Queues);
                           setActivePageQueueId(stage1ActiveQueueId);
-                          setPageDimensions((prev) => ({
-                            ...(uModFast?.pageDimensions || {}),
-                            ...prev,
-                          }));
+                          setPageDimensions((prev) =>
+                            mergePageDimensionsWithTolerance(prev, uModFast?.pageDimensions)
+                          );
                           setImportedPageGroups(stage1Groups);
                           if (
                             hydratedFastHez.ocrPageMeta &&
@@ -8215,9 +8285,15 @@ export default function App() {
                           }
                         }
 
-                        // Stage 2: Read already-cleaned PDF bytes in background, ingest external annots if present, load PDF.js doc, and commit bytes
+                        // Stage 2: Read PDF bytes in background (directly from original source when reusedOriginalPath is true, or from cleanPdfPath), ingest external annots if present, load PDF.js doc, and commit bytes
                         let cleanBaseBytes: Uint8Array | null = null;
-                        if (desktop?.readPdfFile) {
+                        if (isReusedOriginalPath && source.bytes && source.bytes.byteLength > 0) {
+                          cleanBaseBytes = source.bytes;
+                        }
+                        if (
+                          (!cleanBaseBytes || cleanBaseBytes.byteLength === 0) &&
+                          desktop?.readPdfFile
+                        ) {
                           try {
                             const loadedClean = await desktop.readPdfFile(trimmedCleanPath);
                             if (loadedClean instanceof Uint8Array && loadedClean.byteLength > 0) {
@@ -8693,10 +8769,10 @@ export default function App() {
                       Object.keys(loadedBg.detectedLinesByPage).length > 0
                         ? loadedBg.detectedLinesByPage
                         : existingTab.detectedLinesByPage || {};
-                    const mergedPageDimensions = {
-                      ...(uModBg?.pageDimensions || {}),
-                      ...(existingTab.pageDimensions || {}),
-                    };
+                    const mergedPageDimensions = mergePageDimensionsWithTolerance(
+                      existingTab.pageDimensions,
+                      uModBg?.pageDimensions
+                    );
                     const mergedGroups =
                       loadedBg.importedPageGroups && loadedBg.importedPageGroups.length > 0
                         ? normalizeImportedPageGroups(
@@ -8806,10 +8882,9 @@ export default function App() {
                       setOcrBlocks(restoredOcrBlocks);
                       setPageQueues(restoredQueues);
                       setActivePageQueueId(resolvedActiveQueueId);
-                      setPageDimensions((prev) => ({
-                        ...(uModBg?.pageDimensions || {}),
-                        ...prev,
-                      }));
+                      setPageDimensions((prev) =>
+                        mergePageDimensionsWithTolerance(prev, uModBg?.pageDimensions)
+                      );
                       setImportedPageGroups(mergedGroups);
                       if (loadedBg.ocrPageMeta && Object.keys(loadedBg.ocrPageMeta).length > 0) {
                         setOcrPageMeta(mergedOcrPageMeta);
