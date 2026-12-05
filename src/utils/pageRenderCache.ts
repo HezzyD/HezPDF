@@ -436,6 +436,9 @@ class PageRenderCacheManager {
     }
 
     const existing = this.pdfiumRegisteredDocs.get(docKey);
+    if (existing && existing.revision > revision) {
+      return existing.ready ? true : existing.promise;
+    }
     if (
       existing &&
       existing.revision === revision &&
@@ -496,7 +499,8 @@ class PageRenderCacheManager {
     const trimmedPath = path?.trim() || '';
     if (!trimmedPath) return;
     this.pdfiumAvailable = true;
-    if (!this.tabRevisionById.has(docKey)) {
+    const currentRev = this.tabRevisionById.get(docKey) ?? 0;
+    if (revision >= currentRev) {
       this.tabRevisionById.set(docKey, revision);
     }
     this.pdfiumRegisteredDocs.set(docKey, {

@@ -80,6 +80,16 @@ export interface DesktopFastOpenPdfInfo {
   hasHezProject: boolean;
 }
 
+export interface DesktopHezExtractFastResult {
+  status: 'restored' | 'none' | 'fallback_js';
+  payloadJson: string | null;
+  strippedOverlayCount: number;
+  cleanPdfPath: string | null;
+  cleanRevision: number | null;
+  hasExternalAnnots: boolean;
+  hezInspectMs: number;
+}
+
 export interface HezPdfDesktopBridge {
   isDesktop: true;
   platform?: 'windows' | 'macos' | 'linux';
@@ -89,6 +99,7 @@ export interface HezPdfDesktopBridge {
     defaultDir?: string;
   }) => Promise<DesktopOpenedFile[] | null>;
   readFileFromPath?: (path: string) => Promise<DesktopOpenedFile | null>;
+  readPdfFile?: (path: string) => Promise<Uint8Array | ArrayBuffer | DesktopOpenedFile | null>;
   saveFileInPlace?: (path: string, bytes: Uint8Array) => Promise<void>;
   saveFileAsDialog?: (options: {
     defaultName: string;
@@ -151,6 +162,11 @@ export interface HezPdfDesktopBridge {
   registerPdfDocBytes?: (docKey: string, revision: number, bytes: Uint8Array) => Promise<void>;
   unregisterPdfDoc?: (docKey: string) => Promise<void>;
   openPdfDiskFast?: (docKey: string, revision: number, path: string) => Promise<DesktopFastOpenPdfInfo>;
+  extractHezProjectFast?: (
+    docKey: string,
+    cleanRevision: number,
+    path: string
+  ) => Promise<DesktopHezExtractFastResult>;
   renderPageRgba?: (params: {
     docKey: string;
     revision: number;
