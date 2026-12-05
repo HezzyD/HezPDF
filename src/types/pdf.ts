@@ -899,6 +899,7 @@ export interface PdfDocumentTab {
   pageQueues?: PageQueue[];
   activePageQueueId?: string | null;
   printHistory?: PrintHistoryEntry[];
+  numPages?: number;
   currentPage: number;
   scale: number;
   fitMode: FitMode;

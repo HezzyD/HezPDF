@@ -669,7 +669,7 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
                           {Math.max(0, renderEngineStatus.backgroundWorkers || 0)} BG
                         </span>
                         <span className="font-mono shrink-0 text-slate-600">
-                          L2 {formatMbNumber(renderEngineStatus.rustCacheBytes)} MB ({renderEngineStatus.rustCacheEntries})
+                          Cache {formatMbNumber(renderEngineStatus.rustCacheBytes)} MB ({renderEngineStatus.rustCacheEntries})
                         </span>
                       </div>
                     )}
