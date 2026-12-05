@@ -152,6 +152,18 @@ export interface HezPdfDesktopBridge {
     clipH?: number;
     tier: 'fg' | 'l2';
   }) => Promise<ArrayBuffer>;
+  prefetchPageRegion?: (params: {
+    docKey: string;
+    revision: number;
+    pageIndex: number;
+    widthPx: number;
+    heightPx: number;
+    clipX?: number;
+    clipY?: number;
+    clipW?: number;
+    clipH?: number;
+  }) => Promise<void>;
+  cancelRenderPrefetch?: (docKey: string) => Promise<void>;
 }
 
 declare global {
