@@ -29,6 +29,7 @@ export interface DesktopRenderEngineStatus {
   foregroundWorkers: number;
   backgroundWorkers: number;
   rustCacheBytes: number;
+  rustCacheMaxBytes?: number;
   rustCacheEntries: number;
 }
 
@@ -164,6 +165,14 @@ export interface HezPdfDesktopBridge {
     clipH?: number;
   }) => Promise<void>;
   cancelRenderPrefetch?: (docKey: string) => Promise<void>;
+  renderPageWebp?: (params: {
+    docKey: string;
+    revision: number;
+    pageIndex: number;
+    widthPx: number;
+    heightPx: number;
+  }) => Promise<ArrayBuffer>;
+  setRenderCacheBudgetMb?: (budgetMb: number) => Promise<void>;
 }
 
 declare global {

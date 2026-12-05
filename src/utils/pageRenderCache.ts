@@ -944,6 +944,17 @@ class PageRenderCacheManager {
       Math.min(ALLOWED_BUDGET_MB_MAX, Math.round(mb || DEFAULT_BUDGET_MB))
     );
     this.budgetBytes = clamped * 1024 * 1024;
+    const desktop = getDesktopBridge();
+    if (desktop?.setRenderCacheBudgetMb) {
+      const rustBudgetMb = Math.round(Math.max(128, Math.min(2048, clamped * 0.5)));
+      void desktop.setRenderCacheBudgetMb(rustBudgetMb);
+      if (this.renderEngineStatus) {
+        this.renderEngineStatus = {
+          ...this.renderEngineStatus,
+          rustCacheMaxBytes: rustBudgetMb * 1024 * 1024,
+        };
+      }
+    }
     this.evictExcessTabDocs(this.activeTabIdForBudget || '');
     this.enforceBudget();
     if (this.prerenderConfig) {
@@ -2653,58 +2664,97 @@ class PageRenderCacheManager {
       let blob: Blob | null = null;
 
       // Primary desktop pixel producer: multi-process C++ PDFium ('l2' background worker tier)
-      if (await this.waitForPdfiumDocRegistered(cfg.tabId, cfg.revision)) {
+      if (this.isPdfiumAvailable() && (await this.waitForPdfiumDocRegistered(cfg.tabId, cfg.revision))) {
         if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
-        try {
-          pdfiumBitmap = await this.renderPageToImageBitmapViaPdfium({
-            docKey: cfg.tabId,
-            revision: cfg.revision,
-            pageIndex: pageNumber - 1,
-            widthPx: targetW,
-            heightPx: targetH,
-            tier: 'l2',
-          });
-          this.recordPdfiumRender();
-          if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
+        const desktop = getDesktopBridge();
+        if (typeof desktop?.renderPageWebp === 'function') {
+          try {
+            const rawWebp = await desktop.renderPageWebp({
+              docKey: cfg.tabId,
+              revision: cfg.revision,
+              pageIndex: pageNumber - 1,
+              widthPx: targetW,
+              heightPx: targetH,
+            });
+            let webpPart: BlobPart | null = null;
+            let webpByteLen = 0;
+            if (rawWebp instanceof ArrayBuffer) {
+              webpPart = rawWebp;
+              webpByteLen = rawWebp.byteLength;
+            } else if (ArrayBuffer.isView(rawWebp)) {
+              const view = rawWebp as ArrayBufferView;
+              webpPart = new Uint8Array(
+                view.buffer as ArrayBuffer,
+                view.byteOffset,
+                view.byteLength
+              );
+              webpByteLen = view.byteLength;
+            }
+            if (webpPart && webpByteLen > 0) {
+              blob = new Blob([webpPart], { type: 'image/webp' });
+              this.recordPdfiumRender();
+            }
+          } catch (webpErr) {
+            console.warn(
+              `[HezPDF][PDFium WebP fallback] L2 page ${pageNumber} (${cfg.tabId} r${cfg.revision}):`,
+              webpErr
+            );
+            blob = null;
+          }
+        }
 
-          if (typeof OffscreenCanvas !== 'undefined') {
-            const offscreen = new OffscreenCanvas(pdfiumBitmap.width, pdfiumBitmap.height);
-            localCanvas = offscreen;
-            const offCtx = offscreen.getContext('2d', { alpha: false });
-            if (offCtx) {
-              offCtx.drawImage(pdfiumBitmap, 0, 0);
-              blob = await offscreenCanvasToPreviewBlob(offscreen);
+        if (!blob && this.isConfigStillMatching(cfg, epochAtStart)) {
+          try {
+            pdfiumBitmap = await this.renderPageToImageBitmapViaPdfium({
+              docKey: cfg.tabId,
+              revision: cfg.revision,
+              pageIndex: pageNumber - 1,
+              widthPx: targetW,
+              heightPx: targetH,
+              tier: 'l2',
+            });
+            this.recordPdfiumRender();
+            if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
+
+            if (typeof OffscreenCanvas !== 'undefined') {
+              const offscreen = new OffscreenCanvas(pdfiumBitmap.width, pdfiumBitmap.height);
+              localCanvas = offscreen;
+              const offCtx = offscreen.getContext('2d', { alpha: false });
+              if (offCtx) {
+                offCtx.drawImage(pdfiumBitmap, 0, 0);
+                blob = await offscreenCanvasToPreviewBlob(offscreen);
+              }
+            } else if (typeof document !== 'undefined') {
+              const canvas = document.createElement('canvas');
+              canvas.width = pdfiumBitmap.width;
+              canvas.height = pdfiumBitmap.height;
+              localCanvas = canvas;
+              const ctx = canvas.getContext('2d', { alpha: false });
+              if (ctx) {
+                ctx.drawImage(pdfiumBitmap, 0, 0);
+                blob = await canvasToPreviewBlob(canvas);
+              }
             }
-          } else if (typeof document !== 'undefined') {
-            const canvas = document.createElement('canvas');
-            canvas.width = pdfiumBitmap.width;
-            canvas.height = pdfiumBitmap.height;
-            localCanvas = canvas;
-            const ctx = canvas.getContext('2d', { alpha: false });
-            if (ctx) {
-              ctx.drawImage(pdfiumBitmap, 0, 0);
-              blob = await canvasToPreviewBlob(canvas);
+            if (localCanvas) {
+              localCanvas.width = 0;
+              localCanvas.height = 0;
+              localCanvas = null;
             }
-          }
-          if (localCanvas) {
-            localCanvas.width = 0;
-            localCanvas.height = 0;
-            localCanvas = null;
-          }
-        } catch (err) {
-          const context = `L2 page ${pageNumber} (${cfg.tabId} r${cfg.revision})`;
-          console.warn('[HezPDF][PDFium fallback]', context, err);
-          this.recordPdfJsFallback(context, err);
-          // Seamless fallback to PDF.js below
-          blob = null;
-        } finally {
-          if (pdfiumBitmap) {
-            try {
-              pdfiumBitmap.close();
-            } catch {
-              // ignore
+          } catch (err) {
+            const context = `L2 page ${pageNumber} (${cfg.tabId} r${cfg.revision})`;
+            console.warn('[HezPDF][PDFium fallback]', context, err);
+            this.recordPdfJsFallback(context, err);
+            // Seamless fallback to PDF.js below
+            blob = null;
+          } finally {
+            if (pdfiumBitmap) {
+              try {
+                pdfiumBitmap.close();
+              } catch {
+                // ignore
+              }
+              pdfiumBitmap = null;
             }
-            pdfiumBitmap = null;
           }
         }
       } else if (this.isPdfiumAvailable() && this.isConfigStillMatching(cfg, epochAtStart)) {
