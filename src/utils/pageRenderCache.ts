@@ -24,6 +24,18 @@ export interface PdfiumRenderPageParams {
   tier: 'fg' | 'l2';
 }
 
+export interface PdfiumPrefetchRegionParams {
+  docKey: string;
+  revision: number;
+  pageIndex: number;
+  widthPx: number;
+  heightPx: number;
+  clipX?: number;
+  clipY?: number;
+  clipW?: number;
+  clipH?: number;
+}
+
 const DEFAULT_BUDGET_MB = 1024;
 const ALLOWED_BUDGET_MB_MIN = 256;
 const ALLOWED_BUDGET_MB_MAX = 3072;
@@ -46,6 +58,9 @@ const L1_PRELOAD_BUDGET_RATIO = 0.85;
 const L1_PRELOAD_PAGE_RADIUS = 3;
 const L1_PRELOAD_MAX_ACTIVE_SCALE = 2.2;
 const MAX_CANVAS_DIM_PX = 2400;
+const PDFIUM_SINGLE_PASS_MAX_DIM_PX = 4096;
+const PDFIUM_SINGLE_PASS_MAX_PIXELS = 16_777_216;
+const PDFIUM_SINGLE_PASS_MIN_GPU_BUDGET_BYTES = 512 * 1024 * 1024;
 const PURE_SCAN_MAX_SCALE = 2.5;
 const OPFS_DIR_NAME = 'hezpdf-page-cache';
 const MAX_PENDING_WARM_TILE_ENCODES = 16;
@@ -475,6 +490,7 @@ class PageRenderCacheManager {
 
   public unregisterPdfiumDocument(docKey: string): void {
     if (!docKey) return;
+    void this.cancelPdfiumPrefetch(docKey);
     this.pdfiumRegisteredDocs.delete(docKey);
     this.lastTabRenderDurationMs.delete(docKey);
     const prefix = `${docKey}::`;
@@ -575,6 +591,80 @@ class PageRenderCacheManager {
     const pixels = new Uint8ClampedArray(buf, byteOffset + 8, expectedPixelBytes);
     const imageData = new ImageData(pixels, w, h);
     return await createImageBitmap(imageData);
+  }
+
+  public async prefetchPdfiumRegion(params: PdfiumPrefetchRegionParams): Promise<void> {
+    if (!params.docKey || !this.pdfiumAvailable) return;
+    if (!this.isPdfiumDocRegistered(params.docKey, params.revision)) return;
+    const desktop = getDesktopBridge();
+    if (!desktop?.prefetchPageRegion) return;
+
+    const widthPx = Math.max(1, Math.round(params.widthPx));
+    const heightPx = Math.max(1, Math.round(params.heightPx));
+    const req: Parameters<NonNullable<typeof desktop.prefetchPageRegion>>[0] = {
+      docKey: params.docKey,
+      revision: params.revision,
+      pageIndex: Math.max(0, Math.round(params.pageIndex)),
+      widthPx,
+      heightPx,
+    };
+    if (
+      params.clipX !== undefined &&
+      params.clipY !== undefined &&
+      params.clipW !== undefined &&
+      params.clipH !== undefined
+    ) {
+      req.clipX = Math.max(0, Math.round(params.clipX));
+      req.clipY = Math.max(0, Math.round(params.clipY));
+      req.clipW = Math.max(1, Math.round(params.clipW));
+      req.clipH = Math.max(1, Math.round(params.clipH));
+    }
+
+    try {
+      await desktop.prefetchPageRegion(req);
+    } catch {
+      // No-op cleanly on background prefetch cancellation or error
+    }
+  }
+
+  public async cancelPdfiumPrefetch(docKey: string): Promise<void> {
+    if (!docKey || !this.pdfiumAvailable) return;
+    if (!this.pdfiumRegisteredDocs.has(docKey)) return;
+    const desktop = getDesktopBridge();
+    if (!desktop?.cancelRenderPrefetch) return;
+
+    try {
+      await desktop.cancelRenderPrefetch(docKey);
+    } catch {
+      // No-op cleanly on cancellation error
+    }
+  }
+
+  public canUseHighSinglePassCap(): boolean {
+    return (
+      this.pdfiumAvailable &&
+      this.runtimeMemoryMode === 'tauri-auto' &&
+      this.getEffectiveGpuPoolCapBytes() >= PDFIUM_SINGLE_PASS_MIN_GPU_BUDGET_BYTES
+    );
+  }
+
+  public resolveSinglePassMaxDimPx(
+    baseWidthPt: number,
+    baseHeightPt: number,
+    rawRenderScale: number,
+    defaultMaxDimPx = MAX_CANVAS_DIM_PX
+  ): number {
+    if (!this.canUseHighSinglePassCap()) {
+      return defaultMaxDimPx;
+    }
+    const safeW = Math.max(1, baseWidthPt);
+    const safeH = Math.max(1, baseHeightPt);
+    const widthPx = Math.max(1, Math.round(safeW * rawRenderScale));
+    const heightPx = Math.max(1, Math.round(safeH * rawRenderScale));
+    if (widthPx * heightPx <= PDFIUM_SINGLE_PASS_MAX_PIXELS) {
+      return Math.max(defaultMaxDimPx, PDFIUM_SINGLE_PASS_MAX_DIM_PX);
+    }
+    return defaultMaxDimPx;
   }
 
   // ---------------------------------------------------------------------------
@@ -1253,8 +1343,13 @@ class PageRenderCacheManager {
     }
 
     const byteSize = bitmap.width * bitmap.height * 4;
+    const effectiveCapDimPx =
+      this.canUseHighSinglePassCap() &&
+      bitmap.width * bitmap.height <= PDFIUM_SINGLE_PASS_MAX_PIXELS
+        ? PDFIUM_SINGLE_PASS_MAX_DIM_PX
+        : MAX_CANVAS_DIM_PX;
     const inferredCapped =
-      meta?.cappedAtMaxDim ?? Math.max(bitmap.width, bitmap.height) >= MAX_CANVAS_DIM_PX - 2;
+      meta?.cappedAtMaxDim ?? Math.max(bitmap.width, bitmap.height) >= effectiveCapDimPx - 2;
     this.l1Map.set(key, {
       key,
       tabId,
@@ -1562,6 +1657,10 @@ class PageRenderCacheManager {
     return job;
   }
 
+  public hasWarmZoomTile(key: string): boolean {
+    return this.warmTileMap.has(key) || this.warmTileL3Keys.has(key);
+  }
+
   public async getWarmZoomTileBitmap(key: string): Promise<ImageBitmap | null> {
     if (typeof createImageBitmap !== 'function') return null;
 
@@ -1666,6 +1765,7 @@ class PageRenderCacheManager {
     this.invalidationEpoch += 1;
     const nextRev = this.getTabRevision(tabId) + 1;
     this.tabRevisionById.set(tabId, nextRev);
+    void this.cancelPdfiumPrefetch(tabId);
 
     if (this.activeRenderTabId === tabId) {
       this.cancelActiveBackgroundRender();
@@ -2728,8 +2828,20 @@ class PageRenderCacheManager {
       const baseVp = page.getViewport({ scale: 1 });
       const maxDim = Math.max(1, baseVp.width, baseVp.height);
       const rawRenderScale = cfg.activeScale * dpr;
-      let cappedAtMaxDim = maxDim * rawRenderScale > MAX_CANVAS_DIM_PX;
-      let safeRenderScale = cappedAtMaxDim ? MAX_CANVAS_DIM_PX / maxDim : rawRenderScale;
+      const singlePassMaxDimPx = this.resolveSinglePassMaxDimPx(
+        baseVp.width,
+        baseVp.height,
+        rawRenderScale,
+        MAX_CANVAS_DIM_PX
+      );
+      let cappedAtMaxDim = maxDim * rawRenderScale > singlePassMaxDimPx;
+      let safeRenderScale = cappedAtMaxDim ? singlePassMaxDimPx / maxDim : rawRenderScale;
+      const checkW = Math.max(1, Math.round(baseVp.width * safeRenderScale));
+      const checkH = Math.max(1, Math.round(baseVp.height * safeRenderScale));
+      if (checkW * checkH > PDFIUM_SINGLE_PASS_MAX_PIXELS) {
+        cappedAtMaxDim = maxDim * rawRenderScale > MAX_CANVAS_DIM_PX;
+        safeRenderScale = cappedAtMaxDim ? MAX_CANVAS_DIM_PX / maxDim : rawRenderScale;
+      }
       if (this.pureScanByKey.get(key) && safeRenderScale > PURE_SCAN_MAX_SCALE) {
         safeRenderScale = PURE_SCAN_MAX_SCALE;
         cappedAtMaxDim = true;
@@ -3232,4 +3344,12 @@ export function renderPageToImageBitmapViaPdfium(
   params: PdfiumRenderPageParams
 ): Promise<ImageBitmap> {
   return pageRenderCache.renderPageToImageBitmapViaPdfium(params);
+}
+
+export function prefetchPdfiumRegion(params: PdfiumPrefetchRegionParams): Promise<void> {
+  return pageRenderCache.prefetchPdfiumRegion(params);
+}
+
+export function cancelPdfiumPrefetch(docKey: string): Promise<void> {
+  return pageRenderCache.cancelPdfiumPrefetch(docKey);
 }
