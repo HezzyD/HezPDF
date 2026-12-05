@@ -608,6 +608,16 @@ class PageRenderCacheManager {
       throw new Error(`PDFium RGBA buffer too small (${byteLength} bytes)`);
     }
 
+    // Fast path for Rust's 12-byte solid-white clipped-tile sentinel (8-byte w/h header + "WHIT" magic)
+    if (
+      byteLength === 12 &&
+      new DataView(buf, byteOffset, 12).getUint32(8, true) === 0x54494857
+    ) {
+      return await createImageBitmap(
+        new ImageData(new Uint8ClampedArray([255, 255, 255, 255]), 1, 1)
+      );
+    }
+
     const header = new DataView(buf, byteOffset, 8);
     const w = header.getUint32(0, true);
     const h = header.getUint32(4, true);
@@ -950,7 +960,7 @@ class PageRenderCacheManager {
       this.l2MaxDimensionPx = override.l2MaxDimensionPx
         ? Math.max(1024, Math.min(4096, Math.round(override.l2MaxDimensionPx)))
         : suppliedVram >= 1024 * 1024 * 1024
-        ? 3200
+        ? 3840
         : suppliedVram >= 512 * 1024 * 1024
         ? 2400
         : DEFAULT_L2_MAX_DIMENSION_PX;
