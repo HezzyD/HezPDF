@@ -1031,6 +1031,10 @@ export interface ZoomTileDiagnosticsSnapshot {
 export interface PerformanceDiagnosticsSnapshot {
   lastOpenedPdf: LastOpenedPdfTiming | null;
   tiles: ZoomTileDiagnosticsSnapshot;
+  renderers: {
+    pdfiumRenders: number;
+    pdfJsFallbacks: number;
+  };
 }
 
 export type PrintScopeMode = 'current' | 'all' | 'queue' | 'custom' | 'region';
