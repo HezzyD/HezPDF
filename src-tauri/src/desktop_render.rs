@@ -1,8 +1,11 @@
 use crate::desktop_hw;
-use crate::pdfium_worker::{read_frame, write_frame, WorkerRequest, WorkerResponse};
+pub use crate::pdfium_worker::FastOpenPageDim;
+use crate::pdfium_worker::{
+    read_frame, write_frame, WorkerInspectResult, WorkerRequest, WorkerResponse,
+};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
-use std::io::{BufReader, BufWriter};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,11 +15,16 @@ use tauri::State;
 use tokio::sync::oneshot;
 
 const TEMP_RENDER_DIR_NAME: &str = "HezPDF-Render";
+const TEMP_CLEAN_HEZ_DIR_NAME: &str = "hezpdf-clean";
 const INLINE_BYTES_THRESHOLD: usize = 8 * 1024 * 1024; // 8 MiB
+const MIN_CACHE_BUDGET_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+const MAX_CACHE_BUDGET_BYTES: u64 = 1024 * 1024 * 1024; // 1024 MiB (startup auto-scale cap)
+const MAX_DYNAMIC_CACHE_BUDGET_BYTES: u64 = 4096 * 1024 * 1024; // 4096 MiB (4 GiB user-configured cap)
 const MIN_FREE_RAM_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 const RAM_CHECK_INTERVAL_MS: u64 = 250;
-const MAX_FG_QUEUE: usize = 12;
-const MAX_BG_QUEUE: usize = 32;
+const MAX_FG_QUEUE: usize = 24;
+const MAX_BG_PREFETCH_QUEUE: usize = 64;
+const MAX_BG_L2_QUEUE: usize = 32;
 
 static NEXT_TEMP_DOC_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -29,6 +37,59 @@ pub fn clear_temp_render_dir_internal() {
     if dir.exists() {
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+pub fn temp_clean_hez_dir() -> PathBuf {
+    std::env::temp_dir().join(TEMP_CLEAN_HEZ_DIR_NAME)
+}
+
+fn is_clean_hez_temp_path(path: &Path) -> bool {
+    let dir = temp_clean_hez_dir();
+    if path == dir {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(parent) = path.parent() {
+            parent
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&dir.to_string_lossy())
+        } else {
+            false
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.parent() == Some(dir.as_path())
+    }
+}
+
+pub fn clear_temp_clean_hez_dir_internal() {
+    let dir = temp_clean_hez_dir();
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn remove_temp_file_best_effort(path: PathBuf) {
+    if !path.exists() {
+        return;
+    }
+    if std::fs::remove_file(&path).is_ok() || !path.exists() {
+        return;
+    }
+    // On Windows, a PDFium worker closing its FPDF_DOCUMENT handle may release the file lock
+    // a few milliseconds after CloseDoc is queued; retry briefly in a detached thread.
+    let _ = std::thread::Builder::new()
+        .name("hezpdf-temp-unlink".into())
+        .spawn(move || {
+            for delay_ms in [15u64, 75, 250] {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                if !path.exists() || std::fs::remove_file(&path).is_ok() {
+                    break;
+                }
+            }
+        });
 }
 
 /// Shared `pdfium.dll` locator used by both `desktop_print.rs` and `desktop_render.rs`.
@@ -222,7 +283,38 @@ pub struct RenderEngineStatus {
     pub foreground_workers: u32,
     pub background_workers: u32,
     pub rust_cache_bytes: u64,
+    pub rust_cache_max_bytes: u64,
     pub rust_cache_entries: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FastOpenPdfResult {
+    pub file_size_bytes: u64,
+    pub page_count: u32,
+    #[serde(rename = "page1WidthPt")]
+    pub page1_width_pt: f32,
+    #[serde(rename = "page1HeightPt")]
+    pub page1_height_pt: f32,
+    #[serde(rename = "page1Rotation")]
+    pub page1_rotation: i32,
+    pub pages: Vec<FastOpenPageDim>,
+    pub has_hez_project: bool,
+}
+
+pub type DesktopFastOpenPdfInfo = FastOpenPdfResult;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractHezProjectResult {
+    pub status: &'static str,
+    pub payload_json: Option<String>,
+    pub stripped_overlay_count: u32,
+    pub clean_pdf_path: Option<String>,
+    pub clean_revision: Option<u32>,
+    pub has_external_annots: bool,
+    pub reused_original_path: bool,
+    pub hez_inspect_ms: f64,
 }
 
 #[derive(Clone)]
@@ -239,12 +331,21 @@ struct RegisteredDoc {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ClipRect {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct RenderCacheKey {
     doc_key: String,
     revision: u32,
     page_index: u32,
     width_px: u32,
     height_px: u32,
+    clip: Option<ClipRect>,
 }
 
 struct RenderCacheEntry {
@@ -319,6 +420,10 @@ impl RustRenderCache {
         }
     }
 
+    fn contains(&self, key: &RenderCacheKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
     fn get(&mut self, key: &RenderCacheKey) -> Option<Arc<Vec<u8>>> {
         self.check_ram_pressure();
         if let Some(entry) = self.entries.get_mut(key) {
@@ -377,17 +482,22 @@ impl RustRenderCache {
         });
     }
 
-    fn stats(&self) -> (u64, usize) {
-        (self.total_bytes, self.entries.len())
+    fn set_max_bytes(&mut self, max_bytes: u64) {
+        let clamped = max_bytes.clamp(MIN_CACHE_BUDGET_BYTES, MAX_DYNAMIC_CACHE_BUDGET_BYTES);
+        self.max_bytes = clamped;
+        while self.total_bytes > self.max_bytes && !self.entries.is_empty() {
+            self.evict_one_lru();
+        }
+    }
+
+    fn stats(&self) -> (u64, u64, usize) {
+        (self.total_bytes, self.max_bytes, self.entries.len())
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ClipRect {
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
+enum JobDelivery {
+    Reply(oneshot::Sender<Result<Vec<u8>, String>>),
+    PrefetchIntoCache,
 }
 
 struct RenderJob {
@@ -397,12 +507,46 @@ struct RenderJob {
     width_px: u32,
     height_px: u32,
     clip: Option<ClipRect>,
-    reply: oneshot::Sender<Result<Vec<u8>, String>>,
+    format: Option<String>,
+    delivery: JobDelivery,
+}
+
+impl RenderJob {
+    fn cache_key(&self) -> RenderCacheKey {
+        RenderCacheKey {
+            doc_key: self.doc_key.clone(),
+            revision: self.revision,
+            page_index: self.page_index,
+            width_px: self.width_px,
+            height_px: self.height_px,
+            clip: self.clip.clone(),
+        }
+    }
+
+    fn is_prefetch(&self) -> bool {
+        matches!(self.delivery, JobDelivery::PrefetchIntoCache)
+    }
+}
+
+struct InspectJob {
+    doc_key: String,
+    revision: u32,
+    path: String,
+    reply: oneshot::Sender<Result<WorkerInspectResult, String>>,
+}
+
+enum PooledTask {
+    DrainCloses,
+    Inspect(InspectJob),
+    Render(RenderJob),
 }
 
 struct SharedPoolQueues {
+    fg_inspect_queue: VecDeque<InspectJob>,
     fg_queue: VecDeque<RenderJob>,
-    bg_queue: VecDeque<RenderJob>,
+    bg_prefetch_queue: VecDeque<RenderJob>,
+    bg_l2_queue: VecDeque<RenderJob>,
+    prefetch_keys: HashSet<RenderCacheKey>,
     shutdown: bool,
 }
 
@@ -555,6 +699,7 @@ struct WorkerRuntime {
     pdfium_path: PathBuf,
     job_object: Option<Arc<win_platform::WorkerJobObject>>,
     docs: Arc<RwLock<HashMap<String, RegisteredDoc>>>,
+    cache: Arc<Mutex<RustRenderCache>>,
     queues: Arc<(Mutex<SharedPoolQueues>, Condvar)>,
     pending_closes: Arc<Mutex<Vec<String>>>,
     pdfium_available: Arc<AtomicBool>,
@@ -599,7 +744,7 @@ impl WorkerRuntime {
             }
 
             // Wait for next job
-            let job = {
+            let task = {
                 let (lock, cvar) = &*self.queues;
                 let mut state = match lock.lock() {
                     Ok(g) => g,
@@ -612,18 +757,34 @@ impl WorkerRuntime {
                         }
                         return;
                     }
+                    if self
+                        .pending_closes
+                        .lock()
+                        .map(|g| !g.is_empty())
+                        .unwrap_or(false)
+                    {
+                        break PooledTask::DrainCloses;
+                    }
                     if self.is_foreground {
+                        if let Some(ij) = state.fg_inspect_queue.pop_front() {
+                            break PooledTask::Inspect(ij);
+                        }
                         // Foreground worker pops newest FG job (LIFO) for immediate viewport responsiveness
                         if let Some(j) = state.fg_queue.pop_back() {
-                            break j;
+                            break PooledTask::Render(j);
                         }
                         if self.allow_bg_fallback {
-                            if let Some(j) = state.bg_queue.pop_front() {
-                                break j;
+                            if let Some(j) = state.bg_prefetch_queue.pop_front() {
+                                break PooledTask::Render(j);
+                            }
+                            if let Some(j) = state.bg_l2_queue.pop_front() {
+                                break PooledTask::Render(j);
                             }
                         }
-                    } else if let Some(j) = state.bg_queue.pop_front() {
-                        break j;
+                    } else if let Some(j) = state.bg_prefetch_queue.pop_front() {
+                        break PooledTask::Render(j);
+                    } else if let Some(j) = state.bg_l2_queue.pop_front() {
+                        break PooledTask::Render(j);
                     }
                     state = match cvar.wait(state) {
                         Ok(g) => g,
@@ -632,45 +793,193 @@ impl WorkerRuntime {
                 }
             };
 
-            // Skip if caller already dropped its receiver
-            if job.reply.is_closed() {
-                continue;
-            }
+            let job = match task {
+                PooledTask::DrainCloses => continue,
+                PooledTask::Inspect(ij) => {
+                    if ij.reply.is_closed() {
+                        continue;
+                    }
+                    let res = self.execute_inspect_with_respawn(&mut proc_opt, &ij);
+                    let _ = ij.reply.send(res);
+                    continue;
+                }
+                PooledTask::Render(rj) => rj,
+            };
+
+            // Skip if caller already dropped its receiver, or if prefetch is already cached
+            let prefetch_key = match &job.delivery {
+                JobDelivery::Reply(tx) => {
+                    if tx.is_closed() {
+                        continue;
+                    }
+                    None
+                }
+                JobDelivery::PrefetchIntoCache => {
+                    let key = job.cache_key();
+                    let already_cached = self
+                        .cache
+                        .lock()
+                        .map(|c| c.contains(&key))
+                        .unwrap_or(false);
+                    if already_cached {
+                        if let Ok(mut q) = self.queues.0.lock() {
+                            q.prefetch_keys.remove(&key);
+                        }
+                        continue;
+                    }
+                    Some(key)
+                }
+            };
 
             let doc_snapshot = {
                 let guard = match self.docs.read() {
                     Ok(g) => g,
                     Err(_) => {
-                        let _ = job.reply.send(Err("Document registry lock poisoned".into()));
+                        if let Some(key) = prefetch_key {
+                            if let Ok(mut q) = self.queues.0.lock() {
+                                q.prefetch_keys.remove(&key);
+                            }
+                        }
+                        if let JobDelivery::Reply(tx) = job.delivery {
+                            let _ = tx.send(Err("Document registry lock poisoned".into()));
+                        }
                         continue;
                     }
                 };
                 match guard.get(&job.doc_key) {
                     Some(d) if d.revision == job.revision => d.clone(),
                     Some(d) => {
-                        let _ = job.reply.send(Err(format!(
-                            "Document '{}' revision mismatch (requested {}, registered {})",
-                            job.doc_key, job.revision, d.revision
-                        )));
+                        if let Some(key) = prefetch_key {
+                            if let Ok(mut q) = self.queues.0.lock() {
+                                q.prefetch_keys.remove(&key);
+                            }
+                        }
+                        if let JobDelivery::Reply(tx) = job.delivery {
+                            let _ = tx.send(Err(format!(
+                                "Document '{}' revision mismatch (requested {}, registered {})",
+                                job.doc_key, job.revision, d.revision
+                            )));
+                        }
                         continue;
                     }
                     None => {
-                        let _ = job.reply.send(Err(format!(
-                            "Document '{}' is not registered",
-                            job.doc_key
-                        )));
+                        if let Some(key) = prefetch_key {
+                            if let Ok(mut q) = self.queues.0.lock() {
+                                q.prefetch_keys.remove(&key);
+                            }
+                        }
+                        if let JobDelivery::Reply(tx) = job.delivery {
+                            let _ = tx.send(Err(format!(
+                                "Document '{}' is not registered",
+                                job.doc_key
+                            )));
+                        }
                         continue;
                     }
                 }
             };
 
             let result = self.execute_render_with_respawn(&mut proc_opt, &job, &doc_snapshot);
-            let _ = job.reply.send(result);
+            match job.delivery {
+                JobDelivery::Reply(tx) => {
+                    let _ = tx.send(result);
+                }
+                JobDelivery::PrefetchIntoCache => {
+                    if let Some(key) = prefetch_key {
+                        if let Ok(rendered) = result {
+                            if let Ok(mut cache) = self.cache.lock() {
+                                cache.insert(key.clone(), Arc::new(rendered));
+                            }
+                        }
+                        if let Ok(mut q) = self.queues.0.lock() {
+                            q.prefetch_keys.remove(&key);
+                        }
+                    }
+                }
+            }
         }
 
         if let Some(p) = proc_opt.take() {
             p.terminate();
         }
+    }
+
+    fn execute_inspect_with_respawn(
+        &self,
+        proc_opt: &mut Option<WorkerProcess>,
+        job: &InspectJob,
+    ) -> Result<WorkerInspectResult, String> {
+        let mut last_err = String::new();
+
+        for attempt in 0..2 {
+            let needs_spawn = match proc_opt {
+                Some(p) => !p.is_alive(),
+                None => true,
+            };
+            if needs_spawn {
+                if let Some(dead) = proc_opt.take() {
+                    dead.terminate();
+                }
+                match WorkerProcess::spawn(
+                    &self.pdfium_path,
+                    self.job_object.as_deref(),
+                    self.is_foreground,
+                ) {
+                    Ok(fresh) => *proc_opt = Some(fresh),
+                    Err(e) => {
+                        if attempt == 1 {
+                            self.pdfium_available.store(false, Ordering::Relaxed);
+                            if let Ok(mut err_guard) = self.pdfium_error.lock() {
+                                *err_guard = Some(e.clone());
+                            }
+                            return Err(e);
+                        }
+                        last_err = e;
+                        continue;
+                    }
+                }
+            }
+
+            let proc = match proc_opt.as_mut() {
+                Some(p) => p,
+                None => continue,
+            };
+
+            proc.synced_docs.remove(&job.doc_key);
+
+            let req = WorkerRequest::InspectPath {
+                doc_key: job.doc_key.clone(),
+                revision: job.revision,
+                path: job.path.clone(),
+            };
+
+            match proc.send_cmd(&req, &[]) {
+                Ok((resp, payload)) if resp.ok => {
+                    let info: WorkerInspectResult = serde_json::from_slice(&payload)
+                        .map_err(|e| format!("Invalid worker inspect payload JSON: {e}"))?;
+                    proc.synced_docs.insert(job.doc_key.clone(), job.revision);
+                    return Ok(info);
+                }
+                Ok((resp, _)) => {
+                    return Err(resp
+                        .error
+                        .unwrap_or_else(|| "PDFium failed to inspect PDF".to_string()));
+                }
+                Err(e) => {
+                    last_err = e;
+                    if let Some(dead) = proc_opt.take() {
+                        dead.terminate();
+                    }
+                    continue;
+                }
+            }
+        }
+
+        Err(if last_err.is_empty() {
+            "PDFium worker failed to inspect PDF".to_string()
+        } else {
+            last_err
+        })
     }
 
     fn execute_render_with_respawn(
@@ -734,6 +1043,7 @@ impl WorkerRuntime {
                 clip_y: job.clip.as_ref().map(|c| c.y),
                 clip_w: job.clip.as_ref().map(|c| c.w),
                 clip_h: job.clip.as_ref().map(|c| c.h),
+                format: job.format.clone(),
             };
 
             match proc.send_cmd(&req, &[]) {
@@ -797,6 +1107,7 @@ pub struct RenderEngineState {
     background_workers: u32,
     docs: Arc<RwLock<HashMap<String, RegisteredDoc>>>,
     cache: Arc<Mutex<RustRenderCache>>,
+    clean_hez_temp_files: Arc<Mutex<HashMap<String, PathBuf>>>,
     queues: Arc<(Mutex<SharedPoolQueues>, Condvar)>,
     worker_close_queues: Vec<Arc<Mutex<Vec<String>>>>,
     _job_object: Option<Arc<win_platform::WorkerJobObject>>,
@@ -805,23 +1116,23 @@ pub struct RenderEngineState {
 impl RenderEngineState {
     pub fn initialize(resource_dir: Option<&Path>) -> Self {
         clear_temp_render_dir_internal();
+        clear_temp_clean_hez_dir_internal();
 
         let hw = desktop_hw::collect_hardware_info();
-        let ram_gb = (hw.total_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64;
-        let cache_budget_bytes: u64 = if ram_gb >= 16 {
-            256 * 1024 * 1024
-        } else if ram_gb >= 8 {
-            128 * 1024 * 1024
-        } else {
-            64 * 1024 * 1024
-        };
+        let total_ram_gb = (hw.total_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64;
+        let cache_budget_bytes: u64 =
+            (hw.total_ram_bytes / 4).clamp(MIN_CACHE_BUDGET_BYTES, MAX_CACHE_BUDGET_BYTES);
 
         let docs = Arc::new(RwLock::new(HashMap::new()));
         let cache = Arc::new(Mutex::new(RustRenderCache::new(cache_budget_bytes)));
+        let clean_hez_temp_files = Arc::new(Mutex::new(HashMap::new()));
         let queues = Arc::new((
             Mutex::new(SharedPoolQueues {
+                fg_inspect_queue: VecDeque::new(),
                 fg_queue: VecDeque::new(),
-                bg_queue: VecDeque::new(),
+                bg_prefetch_queue: VecDeque::new(),
+                bg_l2_queue: VecDeque::new(),
+                prefetch_keys: HashSet::new(),
                 shutdown: false,
             }),
             Condvar::new(),
@@ -838,6 +1149,7 @@ impl RenderEngineState {
                     background_workers: 0,
                     docs,
                     cache,
+                    clean_hez_temp_files,
                     queues,
                     worker_close_queues: Vec::new(),
                     _job_object: None,
@@ -854,9 +1166,15 @@ impl RenderEngineState {
         };
 
         let foreground_workers: u32 = 1;
-        let by_cores = hw.cpu_physical_cores / 2;
-        let by_ram = (ram_gb / 8) as u32;
-        let background_workers: u32 = by_cores.min(by_ram).min(4);
+        let effective_cores = hw.performance_cores.max(hw.physical_cores);
+        let background_workers: u32 = if total_ram_gb >= 12 && effective_cores >= 4 {
+            effective_cores
+                .saturating_sub(2)
+                .min((total_ram_gb / 6) as u32)
+                .clamp(2, 6)
+        } else {
+            1
+        };
 
         let pdfium_available = Arc::new(AtomicBool::new(true));
         let pdfium_error = Arc::new(Mutex::new(None));
@@ -870,6 +1188,7 @@ impl RenderEngineState {
                 pdfium_path: pdfium_path.clone(),
                 job_object: job_object.clone(),
                 docs: Arc::clone(&docs),
+                cache: Arc::clone(&cache),
                 queues: Arc::clone(&queues),
                 pending_closes: close_q,
                 pdfium_available: Arc::clone(&pdfium_available),
@@ -890,6 +1209,7 @@ impl RenderEngineState {
                 pdfium_path: pdfium_path.clone(),
                 job_object: job_object.clone(),
                 docs: Arc::clone(&docs),
+                cache: Arc::clone(&cache),
                 queues: Arc::clone(&queues),
                 pending_closes: close_q,
                 pdfium_available: Arc::clone(&pdfium_available),
@@ -910,6 +1230,7 @@ impl RenderEngineState {
             background_workers,
             docs,
             cache,
+            clean_hez_temp_files,
             queues,
             worker_close_queues,
             _job_object: job_object,
@@ -919,11 +1240,11 @@ impl RenderEngineState {
     pub fn status(&self) -> RenderEngineStatus {
         let available = self.pdfium_available.load(Ordering::Relaxed);
         let error = self.pdfium_error.lock().ok().and_then(|g| g.clone());
-        let (rust_cache_bytes, rust_cache_entries) = self
+        let (rust_cache_bytes, rust_cache_max_bytes, rust_cache_entries) = self
             .cache
             .lock()
             .map(|c| c.stats())
-            .unwrap_or((0, 0));
+            .unwrap_or((0, 0, 0));
 
         RenderEngineStatus {
             pdfium_available: available,
@@ -935,6 +1256,7 @@ impl RenderEngineState {
             foreground_workers: if available { self.foreground_workers } else { 0 },
             background_workers: if available { self.background_workers } else { 0 },
             rust_cache_bytes,
+            rust_cache_max_bytes,
             rust_cache_entries,
         }
     }
@@ -972,13 +1294,21 @@ impl RenderEngineState {
 
         if let Some(prev) = removed {
             if let DocSource::TempFile(old_path) = prev.source {
-                let _ = std::fs::remove_file(old_path);
+                remove_temp_file_best_effort(old_path);
             }
         }
+
+        let tracked_clean_temp = self
+            .clean_hez_temp_files
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(doc_key));
 
         if let Ok(mut cache) = self.cache.lock() {
             cache.remove_doc(doc_key);
         }
+
+        self.cancel_prefetch(doc_key);
 
         for cq in &self.worker_close_queues {
             if let Ok(mut list) = cq.lock() {
@@ -987,7 +1317,53 @@ impl RenderEngineState {
         }
         self.queues.1.notify_all();
 
+        if let Some(clean_path) = tracked_clean_temp {
+            if is_clean_hez_temp_path(&clean_path) {
+                remove_temp_file_best_effort(clean_path);
+            }
+        }
+
         Ok(())
+    }
+
+    fn unregister_doc_if_revision(&self, doc_key: &str, revision: u32) {
+        if let Ok(mut guard) = self.docs.write() {
+            if guard.get(doc_key).map(|d| d.revision) == Some(revision) {
+                guard.remove(doc_key);
+            }
+        }
+    }
+
+    fn enqueue_inspect_path(
+        &self,
+        doc_key: String,
+        revision: u32,
+        path: String,
+    ) -> Result<oneshot::Receiver<Result<WorkerInspectResult, String>>, String> {
+        if !self.pdfium_available.load(Ordering::Relaxed) {
+            let err = self
+                .pdfium_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "PDFium render engine is unavailable".to_string());
+            return Err(err);
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let (lock, cvar) = &*self.queues;
+        let mut state = lock
+            .lock()
+            .map_err(|_| "Render queue lock poisoned".to_string())?;
+
+        state.fg_inspect_queue.push_back(InspectJob {
+            doc_key,
+            revision,
+            path,
+            reply: tx,
+        });
+        cvar.notify_all();
+        Ok(rx)
     }
 
     fn enqueue_render(
@@ -998,6 +1374,7 @@ impl RenderEngineState {
         width_px: u32,
         height_px: u32,
         clip: Option<ClipRect>,
+        format: Option<String>,
         tier: &str,
     ) -> Result<oneshot::Receiver<Result<Vec<u8>, String>>, String> {
         if !self.pdfium_available.load(Ordering::Relaxed) {
@@ -1018,7 +1395,8 @@ impl RenderEngineState {
             width_px,
             height_px,
             clip,
-            reply: tx,
+            format,
+            delivery: JobDelivery::Reply(tx),
         };
 
         let (lock, cvar) = &*self.queues;
@@ -1035,7 +1413,9 @@ impl RenderEngineState {
                     && state.fg_queue[idx].clip == job.clip;
                 if same_target {
                     if let Some(stale) = state.fg_queue.remove(idx) {
-                        let _ = stale.reply.send(Err("Render superseded".to_string()));
+                        if let JobDelivery::Reply(reply) = stale.delivery {
+                            let _ = reply.send(Err("Render superseded".to_string()));
+                        }
                     }
                 } else {
                     idx += 1;
@@ -1043,21 +1423,146 @@ impl RenderEngineState {
             }
             while state.fg_queue.len() >= MAX_FG_QUEUE {
                 if let Some(oldest) = state.fg_queue.pop_front() {
-                    let _ = oldest.reply.send(Err("Render superseded".to_string()));
+                    if let JobDelivery::Reply(reply) = oldest.delivery {
+                        let _ = reply.send(Err("Render superseded".to_string()));
+                    }
                 }
             }
             state.fg_queue.push_back(job);
-        } else {
-            while state.bg_queue.len() >= MAX_BG_QUEUE {
-                if let Some(oldest) = state.bg_queue.pop_front() {
-                    let _ = oldest.reply.send(Err("Background render queue full".to_string()));
+        } else if tier.eq_ignore_ascii_case("prefetch") {
+            let key = job.cache_key();
+            if state.prefetch_keys.remove(&key) {
+                state
+                    .bg_prefetch_queue
+                    .retain(|j| !(j.is_prefetch() && j.cache_key() == key));
+            }
+            while state.bg_prefetch_queue.len() >= MAX_BG_PREFETCH_QUEUE {
+                if let Some(dropped) = state.bg_prefetch_queue.pop_back() {
+                    match dropped.delivery {
+                        JobDelivery::PrefetchIntoCache => {
+                            state.prefetch_keys.remove(&dropped.cache_key());
+                        }
+                        JobDelivery::Reply(reply) => {
+                            let _ = reply.send(Err("Prefetch superseded".to_string()));
+                        }
+                    }
                 }
             }
-            state.bg_queue.push_back(job);
+            if let Some(idx) = state.bg_prefetch_queue.iter().position(|j| j.is_prefetch()) {
+                state.bg_prefetch_queue.insert(idx, job);
+            } else {
+                state.bg_prefetch_queue.push_back(job);
+            }
+        } else {
+            while state.bg_l2_queue.len() >= MAX_BG_L2_QUEUE {
+                if let Some(oldest) = state.bg_l2_queue.pop_front() {
+                    if let JobDelivery::Reply(reply) = oldest.delivery {
+                        let _ = reply.send(Err("Background render queue full".to_string()));
+                    }
+                }
+            }
+            state.bg_l2_queue.push_back(job);
         }
 
         cvar.notify_all();
         Ok(rx)
+    }
+
+    fn enqueue_prefetch(
+        &self,
+        doc_key: String,
+        revision: u32,
+        page_index: u32,
+        width_px: u32,
+        height_px: u32,
+        clip: Option<ClipRect>,
+    ) -> Result<(), String> {
+        if !self.pdfium_available.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        let key = RenderCacheKey {
+            doc_key: doc_key.clone(),
+            revision,
+            page_index,
+            width_px,
+            height_px,
+            clip: clip.clone(),
+        };
+
+        if let Ok(cache) = self.cache.lock() {
+            if cache.contains(&key) {
+                return Ok(());
+            }
+        }
+
+        let (lock, cvar) = &*self.queues;
+        let mut state = lock
+            .lock()
+            .map_err(|_| "Render queue lock poisoned".to_string())?;
+
+        // Deduplicate identical queued or in-flight prefetch requests
+        if state
+            .bg_prefetch_queue
+            .iter()
+            .any(|j| !j.is_prefetch() && j.cache_key() == key)
+        {
+            return Ok(());
+        }
+        if !state.prefetch_keys.insert(key.clone()) {
+            return Ok(());
+        }
+
+        while state.bg_prefetch_queue.len() >= MAX_BG_PREFETCH_QUEUE {
+            if let Some(idx) = state.bg_prefetch_queue.iter().position(|j| j.is_prefetch()) {
+                if let Some(oldest) = state.bg_prefetch_queue.remove(idx) {
+                    state.prefetch_keys.remove(&oldest.cache_key());
+                }
+            } else {
+                state.prefetch_keys.remove(&key);
+                return Ok(());
+            }
+        }
+
+        state.bg_prefetch_queue.push_back(RenderJob {
+            doc_key,
+            revision,
+            page_index,
+            width_px,
+            height_px,
+            clip,
+            format: None,
+            delivery: JobDelivery::PrefetchIntoCache,
+        });
+        cvar.notify_all();
+        Ok(())
+    }
+
+    fn cancel_prefetch(&self, doc_key: &str) {
+        if let Ok(mut state) = self.queues.0.lock() {
+            let SharedPoolQueues {
+                bg_prefetch_queue,
+                prefetch_keys,
+                ..
+            } = &mut *state;
+            let mut idx = 0;
+            while idx < bg_prefetch_queue.len() {
+                if bg_prefetch_queue[idx].doc_key == doc_key {
+                    if let Some(job) = bg_prefetch_queue.remove(idx) {
+                        match job.delivery {
+                            JobDelivery::PrefetchIntoCache => {
+                                prefetch_keys.remove(&job.cache_key());
+                            }
+                            JobDelivery::Reply(reply) => {
+                                let _ = reply.send(Err("Prefetch cancelled".to_string()));
+                            }
+                        }
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
     }
 }
 
@@ -1067,6 +1572,15 @@ impl Drop for RenderEngineState {
             state.shutdown = true;
         }
         self.queues.1.notify_all();
+
+        if let Ok(mut map) = self.clean_hez_temp_files.lock() {
+            for (_, path) in map.drain() {
+                if is_clean_hez_temp_path(&path) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        clear_temp_clean_hez_dir_internal();
     }
 }
 
@@ -1199,24 +1713,18 @@ pub async fn desktop_render_page_rgba(
         _ => None,
     };
 
-    // Check Rust L2 render cache for unclipped full-page renders
-    let cache_key = if clip.is_none() {
-        Some(RenderCacheKey {
-            doc_key: doc_key.clone(),
-            revision,
-            page_index,
-            width_px,
-            height_px,
-        })
-    } else {
-        None
+    let cache_key = RenderCacheKey {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index,
+        width_px,
+        height_px,
+        clip: clip.clone(),
     };
 
-    if let Some(ref key) = cache_key {
-        if let Ok(mut cache) = state.cache.lock() {
-            if let Some(hit) = cache.get(key) {
-                return Ok(tauri::ipc::Response::new(hit.as_ref().clone()));
-            }
+    if let Ok(mut cache) = state.cache.lock() {
+        if let Some(hit) = cache.get(&cache_key) {
+            return Ok(tauri::ipc::Response::new(hit.as_ref().clone()));
         }
     }
 
@@ -1226,7 +1734,8 @@ pub async fn desktop_render_page_rgba(
         page_index,
         width_px,
         height_px,
-        clip,
+        clip.clone(),
+        None,
         &tier,
     )?;
 
@@ -1234,11 +1743,708 @@ pub async fn desktop_render_page_rgba(
         .await
         .map_err(|_| "Render worker dropped request channel".to_string())??;
 
-    if let Some(key) = cache_key {
+    // Skip storing tier == "l2" full-page renders in Rust RAM (frontend compresses L2 to WebP)
+    let skip_cache_insert = tier.eq_ignore_ascii_case("l2") && clip.is_none();
+    if !skip_cache_insert {
         if let Ok(mut cache) = state.cache.lock() {
-            cache.insert(key, Arc::new(rendered.clone()));
+            cache.insert(cache_key, Arc::new(rendered.clone()));
         }
     }
 
     Ok(tauri::ipc::Response::new(rendered))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn desktop_render_prefetch_region(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    revision: u32,
+    page_index: u32,
+    width_px: u32,
+    height_px: u32,
+    clip_x: Option<i32>,
+    clip_y: Option<i32>,
+    clip_w: Option<u32>,
+    clip_h: Option<u32>,
+) -> Result<(), String> {
+    let clip = match (clip_x, clip_y, clip_w, clip_h) {
+        (Some(x), Some(y), Some(w), Some(h)) => Some(ClipRect { x, y, w, h }),
+        _ => None,
+    };
+
+    state.enqueue_prefetch(doc_key, revision, page_index, width_px, height_px, clip)
+}
+
+#[tauri::command]
+pub fn desktop_render_cancel_prefetch(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+) -> Result<(), String> {
+    state.cancel_prefetch(&doc_key);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn desktop_render_set_cache_budget_mb(
+    state: State<'_, RenderEngineState>,
+    budget_mb: u32,
+) -> Result<(), String> {
+    let max_bytes = (budget_mb as u64).saturating_mul(1024 * 1024);
+    let mut cache = state
+        .cache
+        .lock()
+        .map_err(|_| "Render cache lock poisoned".to_string())?;
+    cache.set_max_bytes(max_bytes);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn desktop_open_pdf_fast(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    revision: u32,
+    path: String,
+) -> Result<FastOpenPdfResult, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Document path cannot be empty".to_string());
+    }
+
+    let path_buf = PathBuf::from(trimmed);
+    let metadata = std::fs::metadata(&path_buf)
+        .map_err(|e| format!("Failed to read PDF file metadata '{}': {e}", path_buf.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("Path is not a file: '{}'", path_buf.display()));
+    }
+    let file_size_bytes = metadata.len();
+
+    state.register_doc(doc_key.clone(), revision, DocSource::Path(path_buf.clone()))?;
+
+    let inspect_rx = match state.enqueue_inspect_path(
+        doc_key.clone(),
+        revision,
+        path_buf.to_string_lossy().into_owned(),
+    ) {
+        Ok(rx) => rx,
+        Err(err) => {
+            state.unregister_doc_if_revision(&doc_key, revision);
+            return Err(err);
+        }
+    };
+
+    let inspect_res = match inspect_rx.await {
+        Ok(Ok(info)) => info,
+        Ok(Err(err)) => {
+            state.unregister_doc_if_revision(&doc_key, revision);
+            return Err(err);
+        }
+        Err(_) => {
+            state.unregister_doc_if_revision(&doc_key, revision);
+            return Err("Foreground render worker dropped inspect channel".to_string());
+        }
+    };
+
+    Ok(FastOpenPdfResult {
+        file_size_bytes,
+        page_count: inspect_res.page_count,
+        page1_width_pt: inspect_res.page1_width_pt,
+        page1_height_pt: inspect_res.page1_height_pt,
+        page1_rotation: inspect_res.page1_rotation,
+        pages: inspect_res.pages,
+        has_hez_project: false,
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_render_page_preview_jpeg(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    revision: u32,
+    page_index: u32,
+    width_px: u32,
+    height_px: u32,
+) -> Result<tauri::ipc::Response, String> {
+    let rx = state.enqueue_render(
+        doc_key,
+        revision,
+        page_index,
+        width_px,
+        height_px,
+        None,
+        Some("jpeg".to_string()),
+        "l2",
+    )?;
+
+    let jpeg_bytes = rx
+        .await
+        .map_err(|_| "Render worker dropped request channel".to_string())??;
+
+    Ok(tauri::ipc::Response::new(jpeg_bytes))
+}
+
+#[tauri::command]
+pub async fn desktop_render_page_webp(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    revision: u32,
+    page_index: u32,
+    width_px: u32,
+    height_px: u32,
+) -> Result<tauri::ipc::Response, String> {
+    desktop_render_page_preview_jpeg(state, doc_key, revision, page_index, width_px, height_px)
+        .await
+}
+
+const HEZ_PRE_SCAN_CHUNK_BYTES: usize = 256 * 1024;
+const HEZ_PRE_SCAN_OVERLAP_BYTES: usize = 16;
+
+#[inline]
+fn check_hez_marker_at_z(haystack: &[u8], z_idx: usize) -> bool {
+    if z_idx < 2 || (haystack[z_idx] | 0x20) != b'z' {
+        return false;
+    }
+    if (haystack[z_idx - 1] | 0x20) != b'e' || (haystack[z_idx - 2] | 0x20) != b'h' {
+        return false;
+    }
+
+    // 1. "hezpdf" (case-insensitive)
+    if z_idx + 3 < haystack.len()
+        && (haystack[z_idx + 1] | 0x20) == b'p'
+        && (haystack[z_idx + 2] | 0x20) == b'd'
+        && (haystack[z_idx + 3] | 0x20) == b'f'
+    {
+        return true;
+    }
+
+    // 2. ".hez", "/hezproject", or "/hezoverlay" (case-insensitive)
+    if z_idx >= 3 {
+        let prefix = haystack[z_idx - 3];
+        if prefix == b'.' {
+            return true;
+        }
+        if prefix == b'/' && z_idx + 7 < haystack.len() {
+            let suffix = &haystack[z_idx + 1..z_idx + 8];
+            if suffix.eq_ignore_ascii_case(b"project") || suffix.eq_ignore_ascii_case(b"overlay") {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn chunk_contains_any_hez_marker(haystack: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const Z_MASK: u64 = 0x7A7A_7A7A_7A7A_7A7A;
+    const CASE_BIT: u64 = 0x2020_2020_2020_2020;
+
+    let len = haystack.len();
+    if len < 4 {
+        return false;
+    }
+
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let word = u64::from_le_bytes([
+            haystack[i],
+            haystack[i + 1],
+            haystack[i + 2],
+            haystack[i + 3],
+            haystack[i + 4],
+            haystack[i + 5],
+            haystack[i + 6],
+            haystack[i + 7],
+        ]);
+        let x = (word | CASE_BIT) ^ Z_MASK;
+        let mut zero_bits = x.wrapping_sub(LO) & !x & HI;
+        while zero_bits != 0 {
+            let byte_offset = (zero_bits.trailing_zeros() / 8) as usize;
+            if check_hez_marker_at_z(haystack, i + byte_offset) {
+                return true;
+            }
+            zero_bits &= zero_bits - 1;
+        }
+        i += 8;
+    }
+
+    while i < len {
+        if check_hez_marker_at_z(haystack, i) {
+            return true;
+        }
+        i += 1;
+    }
+
+    false
+}
+
+fn pre_scan_file_for_hez_markers(path: &Path) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; HEZ_PRE_SCAN_OVERLAP_BYTES + HEZ_PRE_SCAN_CHUNK_BYTES];
+    let mut carry = 0usize;
+
+    loop {
+        let n = file.read(&mut buf[carry..carry + HEZ_PRE_SCAN_CHUNK_BYTES])?;
+        if n == 0 {
+            break;
+        }
+        let valid_len = carry + n;
+        if chunk_contains_any_hez_marker(&buf[..valid_len]) {
+            return Ok(true);
+        }
+        let keep = HEZ_PRE_SCAN_OVERLAP_BYTES.min(valid_len);
+        buf.copy_within(valid_len - keep..valid_len, 0);
+        carry = keep;
+    }
+
+    Ok(false)
+}
+
+fn sanitize_doc_key_for_clean_pdf(doc_key: &str) -> String {
+    let mut had_unsafe_char = false;
+    let mut cleaned = String::with_capacity(doc_key.len().min(80));
+
+    for ch in doc_key.chars() {
+        if cleaned.len() >= 64 {
+            had_unsafe_char = true;
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            cleaned.push(ch);
+        } else {
+            had_unsafe_char = true;
+            cleaned.push('_');
+        }
+    }
+
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
+    let mut base = if trimmed.is_empty() {
+        had_unsafe_char = true;
+        "doc".to_string()
+    } else {
+        trimmed
+    };
+
+    let stem_upper = base
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        had_unsafe_char = true;
+        base.insert_str(0, "doc_");
+    }
+
+    if had_unsafe_char {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &b in doc_key.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!("{base}_{:08x}", (hash as u32) ^ ((hash >> 32) as u32))
+    } else {
+        base
+    }
+}
+
+fn is_hez_overlay_object(doc: &lopdf::Document, item: &lopdf::Object) -> Option<Option<lopdf::ObjectId>> {
+    let Ok((resolved_id, lopdf::Object::Stream(stream))) = doc.dereference(item) else {
+        return None;
+    };
+    let Ok(flag_obj) = stream.dict.get(b"HezOverlay") else {
+        return None;
+    };
+    if matches!(doc.dereference(flag_obj), Ok((_, lopdf::Object::Boolean(true)))) {
+        Some(resolved_id)
+    } else {
+        None
+    }
+}
+
+enum PageContentsMutation {
+    Unchanged,
+    RemoveContents,
+    ReplaceContents(lopdf::Object),
+}
+
+fn round_ms(start: Instant) -> f64 {
+    (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
+}
+
+#[tauri::command]
+pub async fn desktop_extract_hez_project_fast(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    clean_revision: u32,
+    path: String,
+) -> Result<ExtractHezProjectResult, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Document path cannot be empty".to_string());
+    }
+
+    let path_buf = PathBuf::from(&trimmed);
+    let docs_arc = Arc::clone(&state.docs);
+    let cache_arc = Arc::clone(&state.cache);
+    let clean_files_arc = Arc::clone(&state.clean_hez_temp_files);
+
+    tokio::task::spawn_blocking(move || {
+        let start = Instant::now();
+
+        let make_none = |t0: Instant| ExtractHezProjectResult {
+            status: "none",
+            payload_json: None,
+            stripped_overlay_count: 0,
+            clean_pdf_path: None,
+            clean_revision: None,
+            has_external_annots: false,
+            reused_original_path: false,
+            hez_inspect_ms: round_ms(t0),
+        };
+
+        let make_fallback = |t0: Instant| ExtractHezProjectResult {
+            status: "fallback_js",
+            payload_json: None,
+            stripped_overlay_count: 0,
+            clean_pdf_path: None,
+            clean_revision: None,
+            has_external_annots: false,
+            reused_original_path: false,
+            hez_inspect_ms: round_ms(t0),
+        };
+
+        // 1. Fast raw-byte pre-scan (<15 ms on 101 MB)
+        match pre_scan_file_for_hez_markers(&path_buf) {
+            Ok(false) => return Ok(make_none(start)),
+            Ok(true) => {}
+            Err(_) => return Ok(make_fallback(start)),
+        }
+
+        // 2. Parse with lopdf::Document::load(&path)
+        let mut doc = match lopdf::Document::load(&path_buf) {
+            Ok(d) => d,
+            Err(_) => return Ok(make_fallback(start)),
+        };
+
+        if doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
+            return Ok(make_fallback(start));
+        }
+
+        // 3. Read /HezProject catalog stream
+        let (hez_project_stream_id, payload_json) = {
+            let Ok(catalog) = doc.catalog() else {
+                return Ok(make_fallback(start));
+            };
+            let Ok(hez_obj) = catalog.get(b"HezProject") else {
+                return Ok(make_fallback(start));
+            };
+            let Ok((stream_id, lopdf::Object::Stream(stream))) = doc.dereference(hez_obj) else {
+                return Ok(make_fallback(start));
+            };
+            let decoded_bytes = if stream.dict.has(b"Filter") {
+                match stream.decompressed_content() {
+                    Ok(bytes) => bytes,
+                    Err(_) => return Ok(make_fallback(start)),
+                }
+            } else {
+                stream.content.clone()
+            };
+            let Ok(json_str) = String::from_utf8(decoded_bytes) else {
+                return Ok(make_fallback(start));
+            };
+            if json_str.trim().is_empty() {
+                return Ok(make_fallback(start));
+            }
+            (stream_id, json_str)
+        };
+
+        // 4. Strip `/HezOverlay true` streams & check `/Annots` across all pages
+        let pages = doc.get_pages();
+        let mut stripped_overlay_count: u32 = 0;
+        let mut has_external_annots = false;
+        let mut page_mutations: Vec<(lopdf::ObjectId, PageContentsMutation)> = Vec::new();
+        let mut stripped_stream_ids: Vec<lopdf::ObjectId> = Vec::new();
+
+        for (_, page_id) in pages {
+            let Ok(page_dict) = doc.get_dictionary(page_id) else {
+                continue;
+            };
+
+            if !has_external_annots {
+                if let Ok(annots_obj) = page_dict.get(b"Annots") {
+                    if let Ok((_, lopdf::Object::Array(arr))) = doc.dereference(annots_obj) {
+                        if !arr.is_empty() {
+                            has_external_annots = true;
+                        }
+                    }
+                }
+            }
+
+            if let Ok(contents_obj) = page_dict.get(b"Contents") {
+                let mutation = match contents_obj {
+                    lopdf::Object::Array(items) => {
+                        let mut kept = Vec::with_capacity(items.len());
+                        let mut removed_here = 0u32;
+                        for item in items {
+                            if let Some(opt_id) = is_hez_overlay_object(&doc, item) {
+                                removed_here = removed_here.saturating_add(1);
+                                if let Some(sid) = opt_id {
+                                    stripped_stream_ids.push(sid);
+                                }
+                            } else {
+                                kept.push(item.clone());
+                            }
+                        }
+                        if removed_here == 0 {
+                            PageContentsMutation::Unchanged
+                        } else {
+                            stripped_overlay_count =
+                                stripped_overlay_count.saturating_add(removed_here);
+                            if kept.is_empty() {
+                                PageContentsMutation::RemoveContents
+                            } else {
+                                PageContentsMutation::ReplaceContents(lopdf::Object::Array(kept))
+                            }
+                        }
+                    }
+                    lopdf::Object::Reference(_) => {
+                        if let Some(opt_id) = is_hez_overlay_object(&doc, contents_obj) {
+                            stripped_overlay_count = stripped_overlay_count.saturating_add(1);
+                            if let Some(sid) = opt_id {
+                                stripped_stream_ids.push(sid);
+                            }
+                            PageContentsMutation::RemoveContents
+                        } else if let Ok((_, lopdf::Object::Array(items))) =
+                            doc.dereference(contents_obj)
+                        {
+                            let mut kept = Vec::with_capacity(items.len());
+                            let mut removed_here = 0u32;
+                            for item in items {
+                                if let Some(opt_id) = is_hez_overlay_object(&doc, item) {
+                                    removed_here = removed_here.saturating_add(1);
+                                    if let Some(sid) = opt_id {
+                                        stripped_stream_ids.push(sid);
+                                    }
+                                } else {
+                                    kept.push(item.clone());
+                                }
+                            }
+                            if removed_here == 0 {
+                                PageContentsMutation::Unchanged
+                            } else {
+                                stripped_overlay_count =
+                                    stripped_overlay_count.saturating_add(removed_here);
+                                if kept.is_empty() {
+                                    PageContentsMutation::RemoveContents
+                                } else {
+                                    PageContentsMutation::ReplaceContents(lopdf::Object::Array(
+                                        kept,
+                                    ))
+                                }
+                            }
+                        } else {
+                            PageContentsMutation::Unchanged
+                        }
+                    }
+                    lopdf::Object::Stream(_) => {
+                        if is_hez_overlay_object(&doc, contents_obj).is_some() {
+                            stripped_overlay_count = stripped_overlay_count.saturating_add(1);
+                            PageContentsMutation::RemoveContents
+                        } else {
+                            PageContentsMutation::Unchanged
+                        }
+                    }
+                    _ => PageContentsMutation::Unchanged,
+                };
+
+                if !matches!(mutation, PageContentsMutation::Unchanged) {
+                    page_mutations.push((page_id, mutation));
+                }
+            }
+        }
+
+        if stripped_overlay_count == 0 {
+            drop(doc);
+
+            // CRITICAL SAFETY: Never insert the user's original path into `clean_hez_temp_files`.
+            // Remove any prior `%TEMP%\hezpdf-clean` entry for this `doc_key` so unregister/exit
+            // cleanup never touches `path_buf`.
+            let prev_clean_temp = clean_files_arc
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&doc_key));
+
+            let prev_doc = {
+                let Ok(mut guard) = docs_arc.write() else {
+                    return Err("Document registry lock poisoned".to_string());
+                };
+                guard.insert(
+                    doc_key.clone(),
+                    RegisteredDoc {
+                        revision: clean_revision,
+                        source: DocSource::Path(path_buf.clone()),
+                    },
+                )
+            };
+
+            if let Some(prev) = prev_doc {
+                if let DocSource::TempFile(old_path) = prev.source {
+                    remove_temp_file_best_effort(old_path);
+                }
+            }
+
+            if let Ok(mut cache) = cache_arc.lock() {
+                cache.remove_doc_older_revisions(&doc_key, clean_revision);
+            }
+
+            if let Some(old_clean) = prev_clean_temp {
+                if old_clean != path_buf && is_clean_hez_temp_path(&old_clean) {
+                    remove_temp_file_best_effort(old_clean);
+                }
+            }
+
+            return Ok(ExtractHezProjectResult {
+                status: "restored",
+                payload_json: Some(payload_json),
+                stripped_overlay_count: 0,
+                clean_pdf_path: Some(trimmed),
+                clean_revision: Some(clean_revision),
+                has_external_annots,
+                reused_original_path: true,
+                hez_inspect_ms: round_ms(start),
+            });
+        }
+
+        for (page_id, mutation) in page_mutations {
+            if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
+                match mutation {
+                    PageContentsMutation::Unchanged => {}
+                    PageContentsMutation::RemoveContents => {
+                        page_dict.remove(b"Contents");
+                    }
+                    PageContentsMutation::ReplaceContents(updated) => {
+                        page_dict.set(b"Contents", updated);
+                    }
+                }
+            }
+        }
+
+        let Ok(catalog_mut) = doc.catalog_mut() else {
+            return Ok(make_fallback(start));
+        };
+        catalog_mut.remove(b"HezProject");
+
+        if let Some(pid) = hez_project_stream_id {
+            doc.delete_object(pid);
+        }
+        for sid in stripped_stream_ids {
+            doc.delete_object(sid);
+        }
+
+        // 5. Save clean base PDF to %TEMP%\hezpdf-clean\<sanitized_doc_key>-rev<clean_revision>.pdf
+        let clean_dir = temp_clean_hez_dir();
+        if !clean_dir.exists() && std::fs::create_dir_all(&clean_dir).is_err() {
+            return Ok(make_fallback(start));
+        }
+
+        let safe_key = sanitize_doc_key_for_clean_pdf(&doc_key);
+        let mut clean_pdf_path = clean_dir.join(format!("{safe_key}-rev{clean_revision}.pdf"));
+        if clean_pdf_path.exists() && std::fs::remove_file(&clean_pdf_path).is_err() {
+            let seq = NEXT_TEMP_DOC_ID.fetch_add(1, Ordering::Relaxed);
+            clean_pdf_path = clean_dir.join(format!("{safe_key}-rev{clean_revision}-{seq}.pdf"));
+        }
+
+        let save_ok = (|| -> std::io::Result<()> {
+            let out_file = std::fs::File::create(&clean_pdf_path)?;
+            let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
+            doc.save_to(&mut writer)
+                .map_err(std::io::Error::other)?;
+            writer.flush()
+        })();
+
+        if save_ok.is_err() {
+            let _ = std::fs::remove_file(&clean_pdf_path);
+            return Ok(make_fallback(start));
+        }
+
+        let prev_clean_temp = if is_clean_hez_temp_path(&clean_pdf_path) {
+            clean_files_arc
+                .lock()
+                .ok()
+                .and_then(|mut map| map.insert(doc_key.clone(), clean_pdf_path.clone()))
+        } else {
+            clean_files_arc
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&doc_key))
+        };
+
+        let prev_doc = {
+            let Ok(mut guard) = docs_arc.write() else {
+                return Err("Document registry lock poisoned".to_string());
+            };
+            guard.insert(
+                doc_key.clone(),
+                RegisteredDoc {
+                    revision: clean_revision,
+                    source: DocSource::Path(clean_pdf_path.clone()),
+                },
+            )
+        };
+
+        if let Some(prev) = prev_doc {
+            if let DocSource::TempFile(old_path) = prev.source {
+                remove_temp_file_best_effort(old_path);
+            }
+        }
+
+        if let Ok(mut cache) = cache_arc.lock() {
+            cache.remove_doc_older_revisions(&doc_key, clean_revision);
+        }
+
+        if let Some(old_clean) = prev_clean_temp {
+            if old_clean != clean_pdf_path && is_clean_hez_temp_path(&old_clean) {
+                remove_temp_file_best_effort(old_clean);
+            }
+        }
+
+        let clean_pdf_path_str = clean_pdf_path.to_string_lossy().into_owned();
+        Ok(ExtractHezProjectResult {
+            status: "restored",
+            payload_json: Some(payload_json),
+            stripped_overlay_count,
+            clean_pdf_path: Some(clean_pdf_path_str),
+            clean_revision: Some(clean_revision),
+            has_external_annots,
+            reused_original_path: false,
+            hez_inspect_ms: round_ms(start),
+        })
+    })
+    .await
+    .map_err(|e| format!("HezProject fast extract task failed: {e}"))?
 }

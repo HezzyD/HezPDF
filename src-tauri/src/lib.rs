@@ -5,6 +5,7 @@ mod desktop_print;
 mod desktop_render;
 mod pdfium_worker;
 
+pub use desktop_render::{DesktopFastOpenPdfInfo, FastOpenPageDim};
 pub use pdfium_worker::run_pdfium_worker;
 
 use serde::{Deserialize, Serialize};
@@ -250,6 +251,7 @@ fn cleanup_window_state(app: &tauri::AppHandle, label: &str) {
         desktop_email::clear_temp_email_dir_internal();
         clear_temp_transfer_dir_internal();
         desktop_render::clear_temp_render_dir_internal();
+        desktop_render::clear_temp_clean_hez_dir_internal();
     }
 }
 
@@ -1846,6 +1848,76 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
       clipH: p.clipH != null ? (Number(p.clipH) >>> 0) : null,
       tier: String(p.tier || 'fg'),
     });
+    if (buf instanceof ArrayBuffer) return buf;
+    return buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  }
+
+  async function prefetchPageRegion(params) {
+    const p = params || {};
+    await tauriInvoke('desktop_render_prefetch_region', {
+      docKey: String(p.docKey),
+      revision: Number(p.revision) >>> 0,
+      pageIndex: Number(p.pageIndex) >>> 0,
+      widthPx: Number(p.widthPx) >>> 0,
+      heightPx: Number(p.heightPx) >>> 0,
+      clipX: p.clipX != null ? Math.trunc(Number(p.clipX)) : null,
+      clipY: p.clipY != null ? Math.trunc(Number(p.clipY)) : null,
+      clipW: p.clipW != null ? (Number(p.clipW) >>> 0) : null,
+      clipH: p.clipH != null ? (Number(p.clipH) >>> 0) : null,
+    });
+  }
+
+  async function cancelRenderPrefetch(docKey) {
+    await tauriInvoke('desktop_render_cancel_prefetch', {
+      docKey: String(docKey),
+    });
+  }
+
+  async function setRenderCacheBudgetMb(mb) {
+    await tauriInvoke('desktop_render_set_cache_budget_mb', {
+      budgetMb: Number(mb) >>> 0,
+    });
+  }
+
+  async function openPdfDiskFast(docKey, revision, path) {
+    return await tauriInvoke('desktop_open_pdf_fast', {
+      docKey: String(docKey),
+      revision: Number(revision) >>> 0,
+      path: String(path),
+    });
+  }
+
+  async function extractHezProjectFast(docKey, cleanRevision, path) {
+    return await tauriInvoke('desktop_extract_hez_project_fast', {
+      docKey: String(docKey),
+      cleanRevision: Number(cleanRevision) >>> 0,
+      path: String(path),
+    });
+  }
+
+  async function renderPagePreviewJpeg(params) {
+    const p = params || {};
+    const buf = await tauriInvoke('desktop_render_page_preview_jpeg', {
+      docKey: String(p.docKey),
+      revision: Number(p.revision) >>> 0,
+      pageIndex: Number(p.pageIndex) >>> 0,
+      widthPx: Number(p.widthPx) >>> 0,
+      heightPx: Number(p.heightPx) >>> 0,
+    });
+    if (buf instanceof ArrayBuffer) return buf;
+    return buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  }
+
+  async function renderPageWebp(params) {
+    const p = params || {};
+    const buf = await tauriInvoke('desktop_render_page_webp', {
+      docKey: String(p.docKey),
+      revision: Number(p.revision) >>> 0,
+      pageIndex: Number(p.pageIndex) >>> 0,
+      widthPx: Number(p.widthPx) >>> 0,
+      heightPx: Number(p.heightPx) >>> 0,
+    });
+    if (buf instanceof ArrayBuffer) return buf;
     return buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   }
 
@@ -1884,12 +1956,23 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     reportOpenFiles,
     onOpenFilesElsewhereChanged,
     getHardwareInfo: () => tauriInvoke('desktop_get_hardware_info'),
+    getSystemHardwareInfo: () => tauriInvoke('desktop_get_hardware_info'),
     getWindowCount: () => tauriInvoke('desktop_get_window_count'),
     getRenderEngineStatus,
+    registerPdfDocPath: renderRegisterDocPath,
+    registerPdfDocBytes: renderRegisterDocBytes,
+    unregisterPdfDoc: renderUnregisterDoc,
     renderRegisterDocPath,
     renderRegisterDocBytes,
     renderUnregisterDoc,
+    openPdfDiskFast,
+    extractHezProjectFast,
     renderPageRgba,
+    renderPagePreviewJpeg,
+    renderPageWebp,
+    setRenderCacheBudgetMb,
+    prefetchPageRegion,
+    cancelRenderPrefetch,
   });
 })();
 "#;
@@ -2087,11 +2170,19 @@ pub fn run() {
             desktop_email::desktop_start_file_drag,
             desktop_email::desktop_pick_any_files_dialog,
             desktop_hw::desktop_get_hardware_info,
+            desktop_hw::get_system_hardware_info,
             desktop_render::desktop_get_render_engine_status,
             desktop_render::desktop_render_register_doc_path,
             desktop_render::desktop_render_register_doc_bytes,
             desktop_render::desktop_render_unregister_doc,
-            desktop_render::desktop_render_page_rgba
+            desktop_render::desktop_open_pdf_fast,
+            desktop_render::desktop_extract_hez_project_fast,
+            desktop_render::desktop_render_page_rgba,
+            desktop_render::desktop_render_page_preview_jpeg,
+            desktop_render::desktop_render_page_webp,
+            desktop_render::desktop_render_set_cache_budget_mb,
+            desktop_render::desktop_render_prefetch_region,
+            desktop_render::desktop_render_cancel_prefetch
         ])
         .setup(|app| {
             desktop_email::clear_temp_email_dir_internal();

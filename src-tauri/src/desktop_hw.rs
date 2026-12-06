@@ -1,10 +1,21 @@
 use serde::Serialize;
 
+#[derive(Debug, Clone, Copy)]
+pub struct CpuCoreTopology {
+    pub physical_cores: u32,
+    pub logical_threads: u32,
+    pub performance_cores: u32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HardwareInfo {
     pub cpu_logical_cores: u32,
     pub cpu_physical_cores: u32,
+    pub cpu_performance_cores: u32,
+    pub physical_cores: u32,
+    pub performance_cores: u32,
+    pub logical_threads: u32,
     pub total_ram_bytes: u64,
     pub avail_ram_bytes: u64,
     pub ram_load_pct: u32,
@@ -22,7 +33,7 @@ pub struct HardwareInfo {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::HardwareInfo;
+    use super::{CpuCoreTopology, HardwareInfo};
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{Interface, PCWSTR};
     use windows::Win32::Graphics::Dxgi::{
@@ -63,16 +74,22 @@ mod platform {
         }
     }
 
-    // PORTABILITY-AUDIT [Linux, macOS]: Replace Win32 GetLogicalProcessorInformationEx(RelationProcessorCore)
-    // with Linux `/sys/devices/system/cpu/cpu*/topology/core_id` (or `lscpu` / `/proc/cpuinfo` physical core parsing)
-    // and macOS `sysctlbyname("hw.physicalcpu")`.
-    fn query_physical_cores(fallback_logical: u32) -> u32 {
+    // TODO(cross-platform-audit): implement physical/P-core detection for Linux and macOS
+    fn detect_cpu_core_topology() -> CpuCoreTopology {
+        let logical_threads = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1);
+
         let mut return_len: u32 = 0;
         let _ = unsafe {
             GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut return_len)
         };
         if return_len == 0 {
-            return fallback_logical;
+            return CpuCoreTopology {
+                physical_cores: logical_threads,
+                logical_threads,
+                performance_cores: logical_threads,
+            };
         }
 
         // Allocate u64-backed buffer to guarantee proper alignment for SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX
@@ -85,15 +102,23 @@ mod platform {
             )
         };
         if ok.is_err() {
-            return fallback_logical;
+            return CpuCoreTopology {
+                physical_cores: logical_threads,
+                logical_threads,
+                performance_cores: logical_threads,
+            };
         }
 
         let total = (return_len as usize).min(buf.len() * 8);
         let base = buf.as_ptr() as *const u8;
         let mut offset = 0usize;
         let mut physical_cores: u32 = 0;
+        let mut max_efficiency_class: u8 = 0;
+        let mut min_efficiency_class: u8 = u8::MAX;
+        let mut highest_class_cores: u32 = 0;
 
-        // Each variable-length record starts with Relationship (i32) + Size (u32) = 8 bytes
+        // Each variable-length record starts with Relationship (i32) + Size (u32) = 8 bytes,
+        // followed by PROCESSOR_RELATIONSHIP (Flags: u8 at +8, EfficiencyClass: u8 at +9).
         while offset + 8 <= total {
             unsafe {
                 let entry_ptr = base.add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX;
@@ -104,15 +129,51 @@ mod platform {
                 }
                 if relationship == RelationProcessorCore {
                     physical_cores = physical_cores.saturating_add(1);
+                    let eff_class = if size >= 10 {
+                        std::ptr::addr_of!((*entry_ptr).Anonymous.Processor.EfficiencyClass)
+                            .read_unaligned()
+                    } else {
+                        0
+                    };
+                    if physical_cores == 1 {
+                        max_efficiency_class = eff_class;
+                        min_efficiency_class = eff_class;
+                        highest_class_cores = 1;
+                    } else {
+                        if eff_class < min_efficiency_class {
+                            min_efficiency_class = eff_class;
+                        }
+                        if eff_class > max_efficiency_class {
+                            max_efficiency_class = eff_class;
+                            highest_class_cores = 1;
+                        } else if eff_class == max_efficiency_class {
+                            highest_class_cores = highest_class_cores.saturating_add(1);
+                        }
+                    }
                 }
                 offset += size;
             }
         }
 
-        if physical_cores > 0 {
-            physical_cores
-        } else {
-            fallback_logical
+        if physical_cores == 0 {
+            return CpuCoreTopology {
+                physical_cores: logical_threads,
+                logical_threads,
+                performance_cores: logical_threads,
+            };
+        }
+
+        let performance_cores =
+            if max_efficiency_class > min_efficiency_class && highest_class_cores > 0 {
+                highest_class_cores
+            } else {
+                physical_cores
+            };
+
+        CpuCoreTopology {
+            physical_cores,
+            logical_threads,
+            performance_cores,
         }
     }
 
@@ -264,18 +325,19 @@ mod platform {
     }
 
     pub fn collect_hardware_info() -> HardwareInfo {
-        let cpu_logical_cores = std::thread::available_parallelism()
-            .map(|n| n.get() as u32)
-            .unwrap_or(1);
-        let cpu_physical_cores = query_physical_cores(cpu_logical_cores);
+        let topo = detect_cpu_core_topology();
         let (total_ram_bytes, avail_ram_bytes, ram_load_pct) = query_memory_status();
         let gpu = query_gpu_telemetry();
         let (on_battery, battery_pct) = query_power_status();
         let temp_free_bytes = query_temp_free_bytes();
 
         HardwareInfo {
-            cpu_logical_cores,
-            cpu_physical_cores,
+            cpu_logical_cores: topo.logical_threads,
+            cpu_physical_cores: topo.physical_cores,
+            cpu_performance_cores: topo.performance_cores,
+            physical_cores: topo.physical_cores,
+            performance_cores: topo.performance_cores,
+            logical_threads: topo.logical_threads,
             total_ram_bytes,
             avail_ram_bytes,
             ram_load_pct,
@@ -297,6 +359,7 @@ mod platform {
 mod platform {
     use super::HardwareInfo;
 
+    // TODO(cross-platform-audit): implement physical/P-core detection for Linux and macOS
     pub fn collect_hardware_info() -> HardwareInfo {
         let cpu_logical_cores = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
@@ -304,6 +367,10 @@ mod platform {
         HardwareInfo {
             cpu_logical_cores,
             cpu_physical_cores: cpu_logical_cores,
+            cpu_performance_cores: cpu_logical_cores,
+            physical_cores: cpu_logical_cores,
+            performance_cores: cpu_logical_cores,
+            logical_threads: cpu_logical_cores,
             total_ram_bytes: 0,
             avail_ram_bytes: 0,
             ram_load_pct: 0,
@@ -327,5 +394,10 @@ pub fn collect_hardware_info() -> HardwareInfo {
 
 #[tauri::command]
 pub fn desktop_get_hardware_info() -> HardwareInfo {
+    collect_hardware_info()
+}
+
+#[tauri::command]
+pub fn get_system_hardware_info() -> HardwareInfo {
     collect_hardware_info()
 }
