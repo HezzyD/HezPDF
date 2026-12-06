@@ -147,7 +147,12 @@ import {
   refreshCurrentAppVersion,
   subscribeAppUpdateState,
 } from '../utils/appUpdater';
-import { getCachedBlueprintSheetMeta } from '../utils/blueprintSheetIndex';
+import {
+  BLUEPRINT_CACHE_OTHER_KEY,
+  DEFAULT_BLUEPRINT_CACHE_SORT_ORDER,
+  getCachedBlueprintSheetMeta,
+  getDisciplineTradeName,
+} from '../utils/blueprintSheetIndex';
 import { createDefaultLineCapListConfig, getLineCapListConfigForTool } from '../utils/lineCaps';
 import {
   LINE_CAP_OPTIONS,
@@ -2706,6 +2711,57 @@ export const SnapSettingsModal: React.FC<{
   });
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateState>(() => getAppUpdateState());
   const [restartingForUpdate, setRestartingForUpdate] = useState<boolean>(false);
+  const [pageGroupsBoxExpanded, setPageGroupsBoxExpanded] = useState<boolean>(true);
+  const [sortCacheOrderBoxExpanded, setSortCacheOrderBoxExpanded] = useState<boolean>(true);
+  const [draggedCacheSortKey, setDraggedCacheSortKey] = useState<string | null>(null);
+  const [dragOverCacheSortKey, setDragOverCacheSortKey] = useState<string | null>(null);
+
+  const blueprintCacheSortOrder = useMemo(() => {
+    const raw = generalSettings.blueprintCacheSortOrder;
+    const validSet = new Set<string>(DEFAULT_BLUEPRINT_CACHE_SORT_ORDER);
+    const seen = new Set<string>();
+    const list: string[] = [];
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (typeof item !== 'string') continue;
+        const norm = item.trim().toUpperCase();
+        if (validSet.has(norm) && !seen.has(norm)) {
+          seen.add(norm);
+          list.push(norm);
+        }
+      }
+    }
+    for (const defKey of DEFAULT_BLUEPRINT_CACHE_SORT_ORDER) {
+      if (!seen.has(defKey)) {
+        seen.add(defKey);
+        list.push(defKey);
+      }
+    }
+    return list;
+  }, [generalSettings.blueprintCacheSortOrder]);
+
+  const handleMoveBlueprintCacheSortEntry = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      if (
+        fromIdx < 0 ||
+        toIdx < 0 ||
+        fromIdx >= blueprintCacheSortOrder.length ||
+        toIdx >= blueprintCacheSortOrder.length ||
+        fromIdx === toIdx
+      ) {
+        return;
+      }
+      const nextOrder = [...blueprintCacheSortOrder];
+      const [moved] = nextOrder.splice(fromIdx, 1);
+      nextOrder.splice(toIdx, 0, moved);
+      onChangeGeneralSettings?.({
+        ...generalSettings,
+        blueprintCacheSortEnabled: true,
+        blueprintCacheSortOrder: nextOrder,
+      });
+    },
+    [blueprintCacheSortOrder, generalSettings, onChangeGeneralSettings]
+  );
 
   useEffect(() => {
     setAppUpdateState(getAppUpdateState());
@@ -3573,6 +3629,8 @@ export const SnapSettingsModal: React.FC<{
   const windowTitle =
     activeTab === 'general'
       ? 'General Settings'
+      : activeTab === 'groups'
+      ? 'Pages Settings'
       : activeTab === 'ocr'
       ? `OCR Diagnostics — Page ${currentPage}`
       : activeTab === 'inspector'
@@ -3617,9 +3675,7 @@ export const SnapSettingsModal: React.FC<{
         }`}
       >
         <FolderKanban className="w-3.5 h-3.5 shrink-0" />
-        <span className="truncate tabular-nums">
-          Page Groups ({importedPageGroups.length})
-        </span>
+        <span className="truncate">Pages</span>
       </button>
       <button
         type="button"
@@ -5226,143 +5282,363 @@ export const SnapSettingsModal: React.FC<{
           </div>
         </div>
       ) : activeTab === 'groups' ? (
-        <div className="flex-1 min-h-0 flex flex-col px-4 py-3 gap-3 overflow-hidden">
-          <div className="shrink-0 flex items-start justify-between gap-3 p-2.5 rounded-md bg-slate-50 border border-slate-200 text-xs text-slate-700">
-            <div className="flex items-start gap-2 min-w-0">
-              <FolderKanban className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
-              <p className="leading-snug">
-                Every file opened or inserted via Insertion Mode is tracked as a page group so you
-                can inspect page ranges, pin batches against deletion, rotate, extract, or remove
-                them cleanly.
-              </p>
-            </div>
-            <div className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
-              {numPages} {numPages === 1 ? 'pg' : 'pgs'}
-            </div>
-          </div>
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">
+          {/* Collapsible Box 1: Page Groups */}
+          <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setPageGroupsBoxExpanded((prev) => !prev)}
+              className="w-full flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 hover:bg-slate-100/80 transition-colors text-left select-none"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {pageGroupsBoxExpanded ? (
+                  <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                )}
+                <FolderKanban className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <span className="text-xs font-semibold text-slate-900 truncate tabular-nums">
+                  Page Groups ({importedPageGroups.length})
+                </span>
+              </div>
+              <div className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
+                {numPages} {numPages === 1 ? 'pg' : 'pgs'}
+              </div>
+            </button>
 
-          {importedPageGroups.length === 0 ? (
-            <div className="flex-1 min-h-0 flex items-center justify-center p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-md bg-slate-50/60">
-              Open a PDF document to inspect and manage its imported page groups.
-            </div>
-          ) : (
-            <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-0.5">
-              {importedPageGroups.map((group) => {
-                const rangeLabel = formatPageGroupRanges(group.pageNumbers);
-                const isSplit =
-                  group.pageNumbers.length > 0 &&
-                  group.endPage - group.startPage + 1 !== group.pageNumbers.length;
-                const canDelete =
-                  !group.isPinned && numPages - group.pageCount >= 1 && group.pageCount > 0;
-                const deleteTitle = group.isPinned
-                  ? 'Unpin this group before deleting'
-                  : numPages - group.pageCount < 1
-                  ? 'Cannot delete the only remaining pages in the document'
-                  : `Delete ${group.pageCount} page(s) in "${group.fileName}"`;
+            {pageGroupsBoxExpanded && (
+              <div className="p-3 border-t border-slate-200 space-y-2.5">
+                <div className="flex items-start justify-between gap-3 p-2.5 rounded-md bg-slate-50 border border-slate-200 text-xs text-slate-700">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <FolderKanban className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                    <p className="leading-snug">
+                      Every file opened or inserted via Insertion Mode is tracked as a page group so
+                      you can inspect page ranges, pin batches against deletion, rotate, extract, or
+                      remove them cleanly.
+                    </p>
+                  </div>
+                  <div className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
+                    {numPages} {numPages === 1 ? 'pg' : 'pgs'}
+                  </div>
+                </div>
 
-                return (
-                  <div
-                    key={group.id}
-                    className={`p-2.5 rounded-md border transition-colors ${
-                      group.isPinned
-                        ? 'border-amber-300 bg-amber-50/40'
-                        : 'border-slate-200 bg-white'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                          <span
-                            className="text-xs font-semibold text-slate-900 truncate"
-                            title={group.fileName}
-                          >
-                            {group.fileName}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
-                          <span>
-                            {group.isBaseDocument ? 'Base Document' : 'Inserted Batch'}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono text-slate-700">
-                            pp. {rangeLabel} ({group.pageCount}{' '}
-                            {group.pageCount === 1 ? 'pg' : 'pgs'})
-                          </span>
-                          {isSplit && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="text-blue-700 font-medium">Split range</span>
-                            </>
-                          )}
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            {new Date(group.insertedAt).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
-                          </span>
-                        </div>
-                      </div>
+                {importedPageGroups.length === 0 ? (
+                  <div className="flex items-center justify-center p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-md bg-slate-50/60">
+                    Open a PDF document to inspect and manage its imported page groups.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {importedPageGroups.map((group) => {
+                      const rangeLabel = formatPageGroupRanges(group.pageNumbers);
+                      const isSplit =
+                        group.pageNumbers.length > 0 &&
+                        group.endPage - group.startPage + 1 !== group.pageNumbers.length;
+                      const canDelete =
+                        !group.isPinned && numPages - group.pageCount >= 1 && group.pageCount > 0;
+                      const deleteTitle = group.isPinned
+                        ? 'Unpin this group before deleting'
+                        : numPages - group.pageCount < 1
+                        ? 'Cannot delete the only remaining pages in the document'
+                        : `Delete ${group.pageCount} page(s) in "${group.fileName}"`;
 
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => onJumpToPage?.(group.startPage)}
-                          title={`Jump to Page ${group.startPage}`}
-                          className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors tabular-nums"
-                        >
-                          p. {group.startPage}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onTogglePinPageGroup?.(group.id)}
-                          title={group.isPinned ? 'Unpin group' : 'Pin group to protect from deletion'}
-                          className={`p-1.5 rounded border transition-colors ${
+                      return (
+                        <div
+                          key={group.id}
+                          className={`p-2.5 rounded-md border transition-colors ${
                             group.isPinned
-                              ? 'border-amber-300 bg-amber-100 text-amber-800 hover:bg-amber-200'
-                              : 'border-slate-200 bg-white text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                              ? 'border-amber-300 bg-amber-50/40'
+                              : 'border-slate-200 bg-white'
                           }`}
                         >
-                          {group.isPinned ? (
-                            <PinOff className="w-3.5 h-3.5" />
-                          ) : (
-                            <Pin className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onRotatePageGroup?.(group.id, 90)}
-                          title={`Rotate all ${group.pageCount} page(s) 90° clockwise`}
-                          className="p-1.5 rounded border border-slate-200 bg-white text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition-colors"
-                        >
-                          <RotateCw className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onExtractPageGroup?.(group.id)}
-                          title={`Extract group into a new document tab`}
-                          className="p-1.5 rounded border border-slate-200 bg-white text-slate-600 hover:text-blue-700 hover:bg-blue-50 transition-colors"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!canDelete}
-                          onClick={() => onDeletePageGroup?.(group.id)}
-                          title={deleteTitle}
-                          className="p-1.5 rounded border border-slate-200 bg-white text-red-600 hover:bg-red-50 disabled:opacity-35 disabled:hover:bg-white transition-colors"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                                <span
+                                  className="text-xs font-semibold text-slate-900 truncate"
+                                  title={group.fileName}
+                                >
+                                  {group.fileName}
+                                </span>
+                              </div>
+                              <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
+                                <span>
+                                  {group.isBaseDocument ? 'Base Document' : 'Inserted Batch'}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono text-slate-700">
+                                  pp. {rangeLabel} ({group.pageCount}{' '}
+                                  {group.pageCount === 1 ? 'pg' : 'pgs'})
+                                </span>
+                                {isSplit && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-blue-700 font-medium">Split range</span>
+                                  </>
+                                )}
+                                <span aria-hidden="true">·</span>
+                                <span>
+                                  {new Date(group.insertedAt).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </span>
+                              </div>
+                            </div>
 
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => onJumpToPage?.(group.startPage)}
+                                title={`Jump to Page ${group.startPage}`}
+                                className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors tabular-nums"
+                              >
+                                p. {group.startPage}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onTogglePinPageGroup?.(group.id)}
+                                title={
+                                  group.isPinned
+                                    ? 'Unpin group'
+                                    : 'Pin group to protect from deletion'
+                                }
+                                className={`p-1.5 rounded border transition-colors ${
+                                  group.isPinned
+                                    ? 'border-amber-300 bg-amber-100 text-amber-800 hover:bg-amber-200'
+                                    : 'border-slate-200 bg-white text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                                }`}
+                              >
+                                {group.isPinned ? (
+                                  <PinOff className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Pin className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onRotatePageGroup?.(group.id, 90)}
+                                title={`Rotate all ${group.pageCount} page(s) 90° clockwise`}
+                                className="p-1.5 rounded border border-slate-200 bg-white text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition-colors"
+                              >
+                                <RotateCw className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onExtractPageGroup?.(group.id)}
+                                title={`Extract group into a new document tab`}
+                                className="p-1.5 rounded border border-slate-200 bg-white text-slate-600 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!canDelete}
+                                onClick={() => onDeletePageGroup?.(group.id)}
+                                title={deleteTitle}
+                                className="p-1.5 rounded border border-slate-200 bg-white text-red-600 hover:bg-red-50 disabled:opacity-35 disabled:hover:bg-white transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Collapsible Box 2: Sort Cache Order */}
+          <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setSortCacheOrderBoxExpanded((prev) => !prev)}
+              className="w-full flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 hover:bg-slate-100/80 transition-colors text-left select-none"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {sortCacheOrderBoxExpanded ? (
+                  <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                )}
+                <ArrowUpDown className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <span className="text-xs font-semibold text-slate-900 truncate">
+                  Sort Cache Order
+                </span>
+              </div>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold tracking-wide shrink-0 ${
+                  generalSettings.blueprintCacheSortEnabled
+                    ? 'bg-blue-100 text-blue-800 border border-blue-200'
+                    : 'bg-slate-200/70 text-slate-600'
+                }`}
+              >
+                {generalSettings.blueprintCacheSortEnabled ? 'Custom' : 'Default'}
+              </span>
+            </button>
+
+            {sortCacheOrderBoxExpanded && (
+              <div className="p-3 border-t border-slate-200 space-y-2.5">
+                <p className="text-xs text-slate-600 leading-snug">
+                  Always caches your active page ±2 first. For blueprints, sort which sections
+                  pre-cache next. Place <span className="font-semibold text-slate-800">Other</span>{' '}
+                  above trades you rarely view (e.g., Electrical) so unlisted trades and untitled
+                  sheets cache before them.
+                </p>
+
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(generalSettings.blueprintCacheSortEnabled)}
+                      onChange={(e) => {
+                        onChangeGeneralSettings?.({
+                          ...generalSettings,
+                          blueprintCacheSortEnabled: e.target.checked,
+                          blueprintCacheSortOrder,
+                        });
+                      }}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                    />
+                    <span className="text-xs font-medium text-slate-800">
+                      Use custom blueprint cache order
+                    </span>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        blueprintCacheSortEnabled: false,
+                        blueprintCacheSortOrder: [...DEFAULT_BLUEPRINT_CACHE_SORT_ORDER],
+                      });
+                    }}
+                    className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded transition-colors shrink-0"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Reset Order</span>
+                  </button>
+                </div>
+
+                <div className="border border-slate-200 rounded-md divide-y divide-slate-100 bg-slate-50/40 overflow-hidden">
+                  {blueprintCacheSortOrder.map((key, idx) => {
+                    const isOther = key === BLUEPRINT_CACHE_OTHER_KEY;
+                    const badgeLabel = isOther ? 'Other' : key;
+                    const tradeLabel = isOther
+                      ? 'Other / Unlisted Trades & Untitled'
+                      : getDisciplineTradeName(key);
+                    const isBeingDragged = draggedCacheSortKey === key;
+                    const isDragTarget =
+                      dragOverCacheSortKey === key && draggedCacheSortKey !== key;
+
+                    return (
+                      <div
+                        key={key}
+                        draggable
+                        onDragStart={(e) => {
+                          setDraggedCacheSortKey(key);
+                          e.dataTransfer.effectAllowed = 'move';
+                          try {
+                            e.dataTransfer.setData('text/plain', key);
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dragOverCacheSortKey !== key) {
+                            setDragOverCacheSortKey(key);
+                          }
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverCacheSortKey === key) {
+                            setDragOverCacheSortKey(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const sourceKey =
+                            draggedCacheSortKey || e.dataTransfer.getData('text/plain');
+                          setDraggedCacheSortKey(null);
+                          setDragOverCacheSortKey(null);
+                          if (!sourceKey || sourceKey === key) return;
+                          const fromIdx = blueprintCacheSortOrder.indexOf(sourceKey);
+                          const toIdx = blueprintCacheSortOrder.indexOf(key);
+                          if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
+                            handleMoveBlueprintCacheSortEntry(fromIdx, toIdx);
+                          }
+                        }}
+                        onDragEnd={() => {
+                          setDraggedCacheSortKey(null);
+                          setDragOverCacheSortKey(null);
+                        }}
+                        className={`flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs transition-colors select-none ${
+                          isBeingDragged
+                            ? 'opacity-50 bg-blue-50'
+                            : isDragTarget
+                            ? 'bg-blue-50/80 ring-1 ring-inset ring-blue-400'
+                            : isOther
+                            ? 'bg-amber-50/40 hover:bg-amber-50/70'
+                            : 'bg-white hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <GripVertical className="w-3.5 h-3.5 text-slate-400 cursor-grab active:cursor-grabbing shrink-0" />
+                          <span className="w-5 text-[11px] font-mono tabular-nums text-slate-400 text-right shrink-0">
+                            {idx + 1}.
+                          </span>
+                          <span
+                            className={`inline-flex items-center justify-center min-w-[28px] px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold shrink-0 ${
+                              isOther
+                                ? 'bg-amber-100/90 text-amber-900 border border-amber-300/80'
+                                : 'bg-slate-100 text-slate-800 border border-slate-200'
+                            }`}
+                          >
+                            {badgeLabel}
+                          </span>
+                          <span
+                            className={`truncate ${
+                              isOther
+                                ? 'font-medium text-amber-950'
+                                : 'text-slate-700'
+                            }`}
+                          >
+                            {tradeLabel}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => handleMoveBlueprintCacheSortEntry(idx, idx - 1)}
+                            title="Move up"
+                            className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
+                          >
+                            <ChevronUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === blueprintCacheSortOrder.length - 1}
+                            onClick={() => handleMoveBlueprintCacheSortEntry(idx, idx + 1)}
+                            title="Move down"
+                            className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
+                          >
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       ) : activeTab === 'proximity' ? (
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">

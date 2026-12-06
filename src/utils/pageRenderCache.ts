@@ -11,6 +11,13 @@ import type {
 import { createPdfJsLoadingTask, ensurePdfJsWorkerConfigured } from './pdfJsConfig';
 import { getDesktopBridge, type DesktopRenderEngineStatus } from './desktopBridge';
 import { getPageUniversalData } from './pageDataHub';
+import {
+  BLUEPRINT_CACHE_OTHER_KEY,
+  DEFAULT_BLUEPRINT_CACHE_SORT_ORDER,
+  extractDisciplinePrefix,
+  getCachedBlueprintSheetMeta,
+  subscribeBlueprintSheetMeta,
+} from './blueprintSheetIndex';
 
 export interface PdfiumRenderPageParams {
   docKey: string;
@@ -137,6 +144,7 @@ export interface BackgroundPrerenderConfig {
   currentPage: number;
   activeScale: number;
   paused: boolean;
+  isBlueprintMode?: boolean;
   protectedPages?: number[];
   pageDimensions?: Record<number, { width: number; height: number }>;
 }
@@ -298,6 +306,11 @@ class PageRenderCacheManager {
 
   // Progressive Background Pre-Render Queue
   private prerenderConfig: BackgroundPrerenderConfig | null = null;
+  private blueprintCacheSortEnabled = false;
+  private blueprintCacheSortOrder: string[] = [...DEFAULT_BLUEPRINT_CACHE_SORT_ORDER];
+  private l2OrderVersion = 0;
+  private sheetMetaUnsub: (() => void) | null = null;
+  private sheetMetaSubKey: string | null = null;
   private protectedKeys = new Set<string>();
   private userActivityUntil = 0;
   private activeForegroundRenders = 0;
@@ -2371,9 +2384,167 @@ class PageRenderCacheManager {
     this.schedulePrerenderLoop(Math.max(50, pauseMs) + 20);
   }
 
+  private syncSheetMetaSubscription(config: BackgroundPrerenderConfig | null): void {
+    const shouldSubscribe = Boolean(
+      config && config.isBlueprintMode && this.blueprintCacheSortEnabled
+    );
+    if (!shouldSubscribe || !config) {
+      if (this.sheetMetaUnsub) {
+        try {
+          this.sheetMetaUnsub();
+        } catch {
+          // ignore
+        }
+        this.sheetMetaUnsub = null;
+      }
+      this.sheetMetaSubKey = null;
+      return;
+    }
+
+    const desiredKey = `${config.tabId}:${config.revision}`;
+    if (this.sheetMetaUnsub && this.sheetMetaSubKey === desiredKey) {
+      return;
+    }
+    if (this.sheetMetaUnsub) {
+      try {
+        this.sheetMetaUnsub();
+      } catch {
+        // ignore
+      }
+      this.sheetMetaUnsub = null;
+    }
+    this.sheetMetaSubKey = desiredKey;
+    this.sheetMetaUnsub = subscribeBlueprintSheetMeta(config.tabId, config.revision, () => {
+      this.l2OrderVersion += 1;
+    });
+  }
+
+  public setBlueprintCacheSortConfig(enabled: boolean, order: string[]): void {
+    const nextEnabled = Boolean(enabled);
+    const seen = new Set<string>();
+    const normalizedOrder: string[] = [];
+    if (Array.isArray(order)) {
+      for (const raw of order) {
+        if (typeof raw !== 'string') continue;
+        const norm = raw.trim().toUpperCase();
+        if (!norm || seen.has(norm)) continue;
+        seen.add(norm);
+        normalizedOrder.push(norm);
+      }
+    }
+    for (const defKey of DEFAULT_BLUEPRINT_CACHE_SORT_ORDER) {
+      if (!seen.has(defKey)) {
+        seen.add(defKey);
+        normalizedOrder.push(defKey);
+      }
+    }
+    if (!seen.has(BLUEPRINT_CACHE_OTHER_KEY)) {
+      normalizedOrder.push(BLUEPRINT_CACHE_OTHER_KEY);
+    }
+
+    const orderChanged =
+      normalizedOrder.length !== this.blueprintCacheSortOrder.length ||
+      normalizedOrder.some((val, idx) => val !== this.blueprintCacheSortOrder[idx]);
+    const enabledChanged = nextEnabled !== this.blueprintCacheSortEnabled;
+
+    if (!enabledChanged && !orderChanged) {
+      return;
+    }
+
+    this.blueprintCacheSortEnabled = nextEnabled;
+    this.blueprintCacheSortOrder = normalizedOrder;
+    this.l2OrderVersion += 1;
+    this.syncSheetMetaSubscription(this.prerenderConfig);
+
+    if (
+      this.prerenderConfig &&
+      !this.prerenderConfig.paused &&
+      this.prerenderConfig.numPages > 0 &&
+      this.activeForegroundRenders === 0
+    ) {
+      this.schedulePrerenderLoop(40);
+    }
+  }
+
+  private buildL2CacheOrder(cfg: BackgroundPrerenderConfig): number[] {
+    const numPages = cfg.numPages;
+    if (numPages <= 0) return [];
+    const center = Math.max(1, Math.min(numPages, Math.round(cfg.currentPage || 1)));
+
+    const result: number[] = [];
+    const visited = new Set<number>();
+    const addPage = (p: number) => {
+      if (p >= 1 && p <= numPages && !visited.has(p)) {
+        visited.add(p);
+        result.push(p);
+      }
+    };
+
+    // 1. Non-overridable local window: [N, N+1, N-1, N+2, N-2]
+    const localWindow = [center, center + 1, center - 1, center + 2, center - 2];
+    for (let i = 0; i < localWindow.length; i++) {
+      addPage(localWindow[i]);
+    }
+
+    const outward = buildOutwardOrder(numPages, center);
+    if (!cfg.isBlueprintMode || !this.blueprintCacheSortEnabled) {
+      for (let i = 0; i < outward.length; i++) {
+        addPage(outward[i]);
+      }
+      return result;
+    }
+
+    const metaMap = getCachedBlueprintSheetMeta(cfg.tabId, cfg.revision);
+    const listedPrefixes = new Set(
+      this.blueprintCacheSortOrder.filter((k) => k !== BLUEPRINT_CACHE_OTHER_KEY)
+    );
+
+    for (let b = 0; b < this.blueprintCacheSortOrder.length; b++) {
+      const bucket = this.blueprintCacheSortOrder[b];
+      if (bucket === BLUEPRINT_CACHE_OTHER_KEY) {
+        // Append all remaining unvisited pages in outward order whose prefix is null or unlisted
+        for (let i = 0; i < outward.length; i++) {
+          const p = outward[i];
+          if (visited.has(p)) continue;
+          const prefix = extractDisciplinePrefix(metaMap.get(p)?.sheetNumber);
+          if (prefix === null || !listedPrefixes.has(prefix)) {
+            addPage(p);
+          }
+        }
+      } else {
+        // Append all remaining unvisited pages whose extracted prefix equals bucket, sorted ascending by page number
+        for (let p = 1; p <= numPages; p++) {
+          if (visited.has(p)) continue;
+          const prefix = extractDisciplinePrefix(metaMap.get(p)?.sheetNumber);
+          if (prefix === bucket) {
+            addPage(p);
+          }
+        }
+      }
+    }
+
+    // Safety net: append any remaining unvisited pages in outward order
+    for (let i = 0; i < outward.length; i++) {
+      addPage(outward[i]);
+    }
+
+    return result;
+  }
+
   public configureBackgroundPrerender(config: BackgroundPrerenderConfig | null): void {
     const prev = this.prerenderConfig;
     this.prerenderConfig = config;
+
+    if (
+      prev &&
+      config &&
+      prev.tabId === config.tabId &&
+      prev.revision === config.revision &&
+      Boolean(prev.isBlueprintMode) !== Boolean(config.isBlueprintMode)
+    ) {
+      this.l2OrderVersion += 1;
+    }
+    this.syncSheetMetaSubscription(config);
 
     // Update protected keys for visible ±2 window
     this.protectedKeys.clear();
@@ -2566,14 +2737,15 @@ class PageRenderCacheManager {
         }
 
         const outward = buildOutwardOrder(cfg.numPages, cfg.currentPage);
+        const l2Order = this.buildL2CacheOrder(cfg);
 
-        // Stage 2: L2 crisp JPEG/WebP previews for ALL pages outward from currentPage
+        // Stage 2: L2 crisp JPEG/WebP previews for ALL pages (local ±2 window first, then blueprint discipline order or outward order)
         const pdfiumReadyForL2 = await this.waitForPdfiumDocRegistered(cfg.tabId, cfg.revision);
         const l2ParallelCount = pdfiumReadyForL2
           ? Math.max(1, Math.min(4, this.renderEngineStatus?.backgroundWorkers ?? 1))
           : 1;
         const uncachedL2Pages: number[] = [];
-        for (const p of outward) {
+        for (const p of l2Order) {
           const key = makePageKey(cfg.tabId, cfg.revision, p);
           if (!this.l2Map.has(key) && !this.l3Keys.has(key)) {
             uncachedL2Pages.push(p);
@@ -2585,6 +2757,7 @@ class PageRenderCacheManager {
           this.emitProgress(cfg.tabId, false);
           if (pdfiumReadyForL2 && l2ParallelCount > 1) {
             const epochAtPoolStart = this.invalidationEpoch;
+            const orderVersionAtPoolStart = this.l2OrderVersion;
             let queueIdx = 0;
             const workerCount = Math.min(l2ParallelCount, uncachedL2Pages.length);
             const runL2PoolWorker = async (): Promise<void> => {
@@ -2593,7 +2766,8 @@ class PageRenderCacheManager {
                   this.activeForegroundRenders > 0 ||
                   Date.now() < this.userActivityUntil ||
                   !this.isConfigStillMatching(cfg, epochAtPoolStart) ||
-                  this.prerenderConfig?.currentPage !== cfg.currentPage
+                  this.prerenderConfig?.currentPage !== cfg.currentPage ||
+                  this.l2OrderVersion !== orderVersionAtPoolStart
                 ) {
                   return;
                 }
@@ -2610,7 +2784,8 @@ class PageRenderCacheManager {
                   this.activeForegroundRenders === 0 &&
                   Date.now() >= this.userActivityUntil &&
                   this.isConfigStillMatching(cfg, epochAtPoolStart) &&
-                  this.prerenderConfig?.currentPage === cfg.currentPage
+                  this.prerenderConfig?.currentPage === cfg.currentPage &&
+                  this.l2OrderVersion === orderVersionAtPoolStart
                 ) {
                   await sleepMs(2);
                 }
