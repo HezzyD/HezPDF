@@ -2620,7 +2620,15 @@ export default function App() {
     startY: number;
     scrollLeft: number;
     scrollTop: number;
+    lockHorizontal: boolean;
+    minScrollLeft: number;
+    maxScrollLeft: number;
+    hasEnteredBounds?: boolean;
   } | null>(null);
+  const wasActivePageStickyRef = useRef<{ pageNum: number; sticky: boolean }>({
+    pageNum: 1,
+    sticky: false,
+  });
   const panPendingPosRef = useRef<{ clientX: number; clientY: number } | null>(null);
   const panRafRef = useRef<number | null>(null);
   const lastScrollActivityNotifyRef = useRef<number>(-Infinity);
@@ -5534,6 +5542,60 @@ export default function App() {
     syncCurrentPageToViewportCenter,
   ]);
 
+  // Keep narrower page horizontally centered with zero jump when window shrinks below its width and sticky centering turns off
+  useLayoutEffect(() => {
+    if (numPages <= 0) {
+      wasActivePageStickyRef.current = { pageNum: currentPage, sticky: false };
+      return;
+    }
+    let maxScaledPageWidthPx = 0;
+    for (let p = 1; p <= numPages; p++) {
+      const d = pageDimensions[p] || pageDimensions[1] || { width: 612, height: 792 };
+      const w = d.width * scale;
+      if (w > maxScaledPageWidthPx) {
+        maxScaledPageWidthPx = w;
+      }
+    }
+    const vpClientW = viewportSize.width || viewportRef.current?.clientWidth || 0;
+    const hasHorizontalOverflow = vpClientW > 0 && maxScaledPageWidthPx > vpClientW + 2;
+    const curDim = pageDimensions[currentPage] || pageDimensions[1] || { width: 612, height: 792 };
+    const curPageWidthPx = Math.max(1, curDim.width * scale);
+    const isStickyNow = hasHorizontalOverflow && curPageWidthPx < vpClientW - 2;
+
+    if (
+      wasActivePageStickyRef.current.pageNum === currentPage &&
+      wasActivePageStickyRef.current.sticky &&
+      !isStickyNow &&
+      !pendingZoomAnchorRef.current &&
+      !pendingScrollRestoreRef.current
+    ) {
+      centerPageHorizontally(currentPage);
+    }
+    wasActivePageStickyRef.current = { pageNum: currentPage, sticky: isStickyNow };
+  }, [viewportSize.width, scale, currentPage, pageDimensions, numPages, centerPageHorizontally]);
+
+  // Bring non-sticky narrower pages into horizontal view when scrolling to them from an off-center blueprint pan
+  useEffect(() => {
+    if (
+      pendingZoomAnchorRef.current ||
+      pendingScrollRestoreRef.current ||
+      isRestoringViewRef.current ||
+      fitMode !== 'custom'
+    ) {
+      return;
+    }
+    const vp = viewportRef.current;
+    const pageEl = pageRefs.current[currentPage];
+    if (!vp || !pageEl) return;
+    if (pageEl.offsetWidth >= vp.clientWidth - 2 && vp.scrollWidth > pageEl.offsetWidth + 4) {
+      const vpRect = vp.getBoundingClientRect();
+      const pRect = pageEl.getBoundingClientRect();
+      if (pRect.right <= vpRect.left + 24 || pRect.left >= vpRect.right - 24) {
+        centerPageHorizontally(currentPage);
+      }
+    }
+  }, [currentPage, fitMode, centerPageHorizontally]);
+
   useEffect(() => {
     const hasRenderableDoc =
       numPages > 0 &&
@@ -6317,12 +6379,44 @@ export default function App() {
     if (activeTool !== 'hand' || e.button !== 0) return;
     const vp = viewportRef.current;
     if (!vp) return;
+    const pageContainer = target?.closest<HTMLElement>('[data-page-number]');
+    const parsedDragPage = pageContainer
+      ? Number(pageContainer.getAttribute('data-page-number'))
+      : NaN;
+    const dragPageNum =
+      Number.isFinite(parsedDragPage) && parsedDragPage > 0
+        ? parsedDragPage
+        : currentPageRef.current;
+    const pageEl = pageRefs.current[dragPageNum];
+    let lockHorizontal = false;
+    let minScrollLeft = 0;
+    let maxScrollLeft = Math.max(0, vp.scrollWidth - vp.clientWidth);
+    if (pageEl) {
+      const pageWidthPx = pageEl.offsetWidth;
+      const vpClientW = vp.clientWidth;
+      if (pageWidthPx <= vpClientW + 2) {
+        lockHorizontal = true;
+      } else {
+        lockHorizontal = false;
+        const pageLeftInScroll =
+          vp.scrollLeft + (pageEl.getBoundingClientRect().left - vp.getBoundingClientRect().left);
+        minScrollLeft = Math.max(0, Math.floor(pageLeftInScroll));
+        maxScrollLeft = Math.max(
+          minScrollLeft,
+          Math.ceil(pageLeftInScroll + pageWidthPx - vpClientW)
+        );
+      }
+    }
     panStateRef.current = {
       active: true,
       startX: e.clientX,
       startY: e.clientY,
       scrollLeft: vp.scrollLeft,
       scrollTop: vp.scrollTop,
+      lockHorizontal,
+      minScrollLeft,
+      maxScrollLeft,
+      hasEnteredBounds: vp.scrollLeft >= minScrollLeft && vp.scrollLeft <= maxScrollLeft,
     };
   };
 
@@ -6344,8 +6438,20 @@ export default function App() {
       const pending = panPendingPosRef.current;
       const vp = viewportRef.current;
       if (!activePan?.active || !pending || !vp) return;
-      vp.scrollLeft = activePan.scrollLeft - (pending.clientX - activePan.startX);
       vp.scrollTop = activePan.scrollTop - (pending.clientY - activePan.startY);
+      if (!activePan.lockHorizontal) {
+        const rawLeft = activePan.scrollLeft - (pending.clientX - activePan.startX);
+        if (rawLeft >= activePan.minScrollLeft && rawLeft <= activePan.maxScrollLeft) {
+          activePan.hasEnteredBounds = true;
+        }
+        const clampMin = activePan.hasEnteredBounds
+          ? activePan.minScrollLeft
+          : Math.min(activePan.scrollLeft, activePan.minScrollLeft);
+        const clampMax = activePan.hasEnteredBounds
+          ? activePan.maxScrollLeft
+          : Math.max(activePan.scrollLeft, activePan.maxScrollLeft);
+        vp.scrollLeft = Math.max(clampMin, Math.min(clampMax, rawLeft));
+      }
     });
   };
 
@@ -23820,6 +23926,7 @@ export default function App() {
                       return (
                         <div
                           key={`${activeDocTabId}-${pageNum}`}
+                          data-page-number={pageNum}
                           ref={(el) => {
                             pageRefs.current[pageNum] = el;
                           }}
