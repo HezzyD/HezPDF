@@ -4388,6 +4388,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               done = true;
               window.clearTimeout(timer);
               vpEl?.removeEventListener('scroll', onActivity);
+              vpEl?.removeEventListener('hez-viewport-pan', onActivity);
               vpEl?.removeEventListener('wheel', onActivity);
               cleanupWaitListeners = null;
               resolve(aborted);
@@ -4400,6 +4401,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             const timer = window.setTimeout(() => finish(false), delayMs);
             if (effectiveRenderScale > 1.5 && vpEl) {
               vpEl.addEventListener('scroll', onActivity, { passive: true });
+              vpEl.addEventListener('hez-viewport-pan', onActivity);
               vpEl.addEventListener('wheel', onActivity, { passive: true });
             }
             cleanupWaitListeners = () => finish(true);
@@ -7642,6 +7644,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
 
     vpEl?.addEventListener('scroll', scheduleCheck, { passive: true });
+    vpEl?.addEventListener('hez-viewport-pan', scheduleCheck);
     window.addEventListener('resize', scheduleCheck, { passive: true });
     return () => {
       if (debounceTimer !== null) {
@@ -7654,6 +7657,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         window.cancelAnimationFrame(rafId);
       }
       vpEl?.removeEventListener('scroll', scheduleCheck);
+      vpEl?.removeEventListener('hez-viewport-pan', scheduleCheck);
       window.removeEventListener('resize', scheduleCheck);
     };
   }, [
@@ -9976,8 +9980,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
 
     vpEl.addEventListener('scroll', onScroll, { passive: true });
+    vpEl.addEventListener('hez-viewport-pan', onScroll);
     return () => {
       vpEl.removeEventListener('scroll', onScroll);
+      vpEl.removeEventListener('hez-viewport-pan', onScroll);
       if (settleTimer !== null) {
         window.clearTimeout(settleTimer);
       }

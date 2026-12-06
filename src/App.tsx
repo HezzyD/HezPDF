@@ -2614,24 +2614,28 @@ export default function App() {
     fallbackScrollTop: number;
   } | null>(null);
   const programmaticZoomSettleRef = useRef<number>(0);
+  const [globalPanX, setGlobalPanX] = useState<number>(0);
+  const globalPanXRef = useRef<number>(0);
+  globalPanXRef.current = globalPanX;
   const panStateRef = useRef<{
     active: boolean;
     startX: number;
     startY: number;
-    scrollLeft: number;
     scrollTop: number;
-    lockHorizontal: boolean;
-    minScrollLeft: number;
-    maxScrollLeft: number;
-    hasEnteredBounds?: boolean;
+    startPanX: number;
+    dragPageMaxPan: number;
+    syncedClampOnDrag: boolean;
   } | null>(null);
-  const wasActivePageStickyRef = useRef<{ pageNum: number; sticky: boolean }>({
-    pageNum: 1,
-    sticky: false,
-  });
   const panPendingPosRef = useRef<{ clientX: number; clientY: number } | null>(null);
   const panRafRef = useRef<number | null>(null);
   const lastScrollActivityNotifyRef = useRef<number>(-Infinity);
+
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (vp) {
+      vp.dispatchEvent(new CustomEvent('hez-viewport-pan'));
+    }
+  }, [globalPanX]);
 
   const typewriterFromSavedTextRef = useRef<boolean>(false);
   const savedTextPopulatedAnnotIdRef = useRef<string | null>(null);
@@ -3654,7 +3658,7 @@ export default function App() {
       const vp = viewportRef.current;
       const liveScroll =
         vp && !pendingScrollRestoreRef.current
-          ? { left: vp.scrollLeft, top: vp.scrollTop }
+          ? { left: globalPanXRef.current, top: vp.scrollTop }
           : tabScrollMapRef.current[currentTabId] || { left: 0, top: 0 };
       tabScrollMapRef.current[currentTabId] = liveScroll;
 
@@ -4260,7 +4264,7 @@ export default function App() {
         const vp = viewportRef.current;
         const liveScroll =
           vp && !pendingScrollRestoreRef.current
-            ? { left: vp.scrollLeft, top: vp.scrollTop }
+            ? { left: globalPanXRef.current, top: vp.scrollTop }
             : tabScrollMapRef.current[currentTabId] || {
                 left: existing.scrollLeft || 0,
                 top: existing.scrollTop || 0,
@@ -4892,9 +4896,8 @@ export default function App() {
     const centerClientY = vpRect.top + centerYInVp;
 
     const safeOldScale = Math.max(0.01, oldScale);
-    const pointX = (centerXInVp + vp.scrollLeft) / safeOldScale;
     const pointY = (centerYInVp + vp.scrollTop) / safeOldScale;
-    const fallbackScrollLeft = Math.max(0, pointX * nextScale - centerXInVp);
+    const fallbackScrollLeft = (globalPanXRef.current / safeOldScale) * nextScale;
     const fallbackScrollTop = Math.max(0, pointY * nextScale - centerYInVp);
 
     let targetPage = -1;
@@ -4979,9 +4982,10 @@ export default function App() {
       const mouseX = cursor.clientX - vpRect.left;
       const mouseY = cursor.clientY - vpRect.top;
       const safeOldScale = Math.max(0.01, oldScale);
-      const pointX = (mouseX + vp.scrollLeft) / safeOldScale;
+      const dxFromCenter = mouseX - vp.clientWidth / 2;
       const pointY = (mouseY + vp.scrollTop) / safeOldScale;
-      const fallbackScrollLeft = Math.max(0, pointX * nextScale - mouseX);
+      const fallbackScrollLeft =
+        ((globalPanXRef.current + dxFromCenter) / safeOldScale) * nextScale - dxFromCenter;
       const fallbackScrollTop = Math.max(0, pointY * nextScale - mouseY);
 
       let targetPage = -1;
@@ -5083,36 +5087,19 @@ export default function App() {
     return Number(Math.max(0.05, Math.min(fitWidthScale, fitPageScale)).toFixed(3));
   }, [viewportSize, pageDimensions, currentPage, getMinManualScale]);
 
-  const centerPageHorizontally = useCallback((pageNum: number) => {
+  const centerPageHorizontally = useCallback((_pageNum?: number) => {
     const vp = viewportRef.current;
-    if (!vp) return;
-    const pageEl = pageRefs.current[pageNum];
-    if (!pageEl || vp.scrollWidth <= vp.clientWidth) {
+    globalPanXRef.current = 0;
+    setGlobalPanX(0);
+    if (vp) {
       vp.scrollLeft = 0;
-      const tabId = activeDocTabIdRef.current;
-      if (tabId) {
-        const existing = tabScrollMapRef.current[tabId];
-        tabScrollMapRef.current[tabId] = {
-          left: 0,
-          top: existing ? existing.top : vp.scrollTop,
-        };
-      }
-      return;
     }
-    const vpRect = vp.getBoundingClientRect();
-    const pRect = pageEl.getBoundingClientRect();
-    const pageCenterInScroll = vp.scrollLeft + (pRect.left - vpRect.left) + pRect.width / 2;
-    const targetScrollLeft = Math.max(
-      0,
-      Math.min(vp.scrollWidth - vp.clientWidth, pageCenterInScroll - vp.clientWidth / 2)
-    );
-    vp.scrollLeft = targetScrollLeft;
     const tabId = activeDocTabIdRef.current;
     if (tabId) {
       const existing = tabScrollMapRef.current[tabId];
       tabScrollMapRef.current[tabId] = {
-        left: targetScrollLeft,
-        top: existing ? existing.top : vp.scrollTop,
+        left: 0,
+        top: existing ? existing.top : vp ? vp.scrollTop : 0,
       };
     }
   }, []);
@@ -5270,6 +5257,8 @@ export default function App() {
   // Auto-recalculate Fit Width / Fit Page on PDF upload, page navigation, or page rotation/dimension updates
   useEffect(() => {
     if (fitMode === 'fit-width' || fitMode === 'fit-page') {
+      globalPanXRef.current = 0;
+      setGlobalPanX(0);
       recalculateFitScale(fitMode);
     }
   }, [fitMode, pdfDoc, numPages, activeDocTabId, currentPage, pageDimensions, recalculateFitScale]);
@@ -5280,7 +5269,42 @@ export default function App() {
     if (!vp) return;
 
     const handleWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey) return;
+      if (!e.ctrlKey) {
+        if (e.shiftKey || Math.abs(e.deltaX) > 0) {
+          const deltaX = e.deltaX !== 0 ? e.deltaX : e.shiftKey ? e.deltaY : 0;
+          if (deltaX !== 0) {
+            const curPage = currentPageRef.current;
+            const curDim =
+              pageDimensionsRef.current[curPage] ||
+              pageDimensionsRef.current[1] || { width: 612, height: 792 };
+            const activePageWidthPx =
+              pageRefs.current[curPage]?.offsetWidth ?? curDim.width * scaleRef.current;
+            const activeMaxPan = Math.max(0, (activePageWidthPx - vp.clientWidth) / 2);
+            if (activeMaxPan > 0.5) {
+              e.preventDefault();
+              const basePanX = Math.max(
+                -activeMaxPan,
+                Math.min(activeMaxPan, globalPanXRef.current)
+              );
+              const nextPanX = Math.max(
+                -activeMaxPan,
+                Math.min(activeMaxPan, basePanX + deltaX)
+              );
+              globalPanXRef.current = nextPanX;
+              setGlobalPanX(nextPanX);
+              const liveTabId = activeDocTabIdRef.current;
+              if (liveTabId) {
+                tabScrollMapRef.current[liveTabId] = {
+                  left: nextPanX,
+                  top: vp.scrollTop,
+                };
+              }
+              pageRenderCache.notifyUserActivity(1200);
+            }
+          }
+        }
+        return;
+      }
       e.preventDefault();
 
       const oldScale = scaleRef.current;
@@ -5293,9 +5317,10 @@ export default function App() {
       const rect = vp.getBoundingClientRect();
       const mouseX = e.clientX - rect.left;
       const mouseY = e.clientY - rect.top;
-      const pointX = (mouseX + vp.scrollLeft) / oldScale;
+      const dxFromCenter = mouseX - vp.clientWidth / 2;
       const pointY = (mouseY + vp.scrollTop) / oldScale;
-      const newScrollLeft = pointX * nextScale - mouseX;
+      const newScrollLeft =
+        ((globalPanXRef.current + dxFromCenter) / oldScale) * nextScale - dxFromCenter;
       const newScrollTop = pointY * nextScale - mouseY;
 
       let targetPage = 1;
@@ -5458,7 +5483,20 @@ export default function App() {
         const currClientY = pRect.top + anchor.relY * pRect.height;
         const targetClientX = vpRect.left + anchor.mouseXInVp;
         const targetClientY = vpRect.top + anchor.mouseYInVp;
-        vp.scrollLeft = vp.scrollLeft + (currClientX - targetClientX);
+        const dx = currClientX - targetClientX;
+        const targetMaxPan = Math.max(0, (pRect.width - vp.clientWidth) / 2);
+        const basePanX =
+          targetMaxPan > 0
+            ? Math.max(-targetMaxPan, Math.min(targetMaxPan, globalPanXRef.current))
+            : 0;
+        const nextPanX =
+          fitMode === 'fit-width' || fitMode === 'fit-page'
+            ? 0
+            : Math.max(-targetMaxPan, Math.min(targetMaxPan, basePanX + dx));
+        globalPanXRef.current = nextPanX;
+        setGlobalPanX(nextPanX);
+        vp.scrollLeft = 0;
+
         let nextScrollTop = vp.scrollTop + (currClientY - targetClientY);
         if (fitMode === 'fit-width' || fitMode === 'fit-page') {
           const pageTop = vp.scrollTop + (pRect.top - vpRect.top);
@@ -5476,7 +5514,11 @@ export default function App() {
         }
         vp.scrollTop = Math.max(0, nextScrollTop);
       } else {
-        vp.scrollLeft = anchor.fallbackScrollLeft;
+        const nextPanX =
+          fitMode === 'fit-width' || fitMode === 'fit-page' ? 0 : anchor.fallbackScrollLeft;
+        globalPanXRef.current = nextPanX;
+        setGlobalPanX(nextPanX);
+        vp.scrollLeft = 0;
         vp.scrollTop = anchor.fallbackScrollTop;
       }
 
@@ -5489,7 +5531,7 @@ export default function App() {
       }
       if (activeDocTabId) {
         tabScrollMapRef.current[activeDocTabId] = {
-          left: vp.scrollLeft,
+          left: globalPanXRef.current,
           top: vp.scrollTop,
         };
       }
@@ -5505,13 +5547,17 @@ export default function App() {
     ) {
       const savedPrevPage = pendingRestore.prevPage;
       vp.scrollTop = pendingRestore.scrollTop;
-      vp.scrollLeft = pendingRestore.scrollLeft;
+      vp.scrollLeft = 0;
+      globalPanXRef.current = pendingRestore.scrollLeft;
+      setGlobalPanX(pendingRestore.scrollLeft);
       pendingScrollRestoreRef.current = null;
       syncCurrentPageToViewportCenter(savedPrevPage);
       const rafId = requestAnimationFrame(() => {
         if (viewportRef.current) {
           viewportRef.current.scrollTop = pendingRestore.scrollTop;
-          viewportRef.current.scrollLeft = pendingRestore.scrollLeft;
+          viewportRef.current.scrollLeft = 0;
+          globalPanXRef.current = pendingRestore.scrollLeft;
+          setGlobalPanX(pendingRestore.scrollLeft);
           pendingScrollRestoreRef.current = null;
           syncCurrentPageToViewportCenter(savedPrevPage);
         }
@@ -5541,60 +5587,6 @@ export default function App() {
     recomputeVirtualWindow,
     syncCurrentPageToViewportCenter,
   ]);
-
-  // Keep narrower page horizontally centered with zero jump when window shrinks below its width and sticky centering turns off
-  useLayoutEffect(() => {
-    if (numPages <= 0) {
-      wasActivePageStickyRef.current = { pageNum: currentPage, sticky: false };
-      return;
-    }
-    let maxScaledPageWidthPx = 0;
-    for (let p = 1; p <= numPages; p++) {
-      const d = pageDimensions[p] || pageDimensions[1] || { width: 612, height: 792 };
-      const w = d.width * scale;
-      if (w > maxScaledPageWidthPx) {
-        maxScaledPageWidthPx = w;
-      }
-    }
-    const vpClientW = viewportSize.width || viewportRef.current?.clientWidth || 0;
-    const hasHorizontalOverflow = vpClientW > 0 && maxScaledPageWidthPx > vpClientW + 2;
-    const curDim = pageDimensions[currentPage] || pageDimensions[1] || { width: 612, height: 792 };
-    const curPageWidthPx = Math.max(1, curDim.width * scale);
-    const isStickyNow = hasHorizontalOverflow && curPageWidthPx < vpClientW - 2;
-
-    if (
-      wasActivePageStickyRef.current.pageNum === currentPage &&
-      wasActivePageStickyRef.current.sticky &&
-      !isStickyNow &&
-      !pendingZoomAnchorRef.current &&
-      !pendingScrollRestoreRef.current
-    ) {
-      centerPageHorizontally(currentPage);
-    }
-    wasActivePageStickyRef.current = { pageNum: currentPage, sticky: isStickyNow };
-  }, [viewportSize.width, scale, currentPage, pageDimensions, numPages, centerPageHorizontally]);
-
-  // Bring non-sticky narrower pages into horizontal view when scrolling to them from an off-center blueprint pan
-  useEffect(() => {
-    if (
-      pendingZoomAnchorRef.current ||
-      pendingScrollRestoreRef.current ||
-      isRestoringViewRef.current ||
-      fitMode !== 'custom'
-    ) {
-      return;
-    }
-    const vp = viewportRef.current;
-    const pageEl = pageRefs.current[currentPage];
-    if (!vp || !pageEl) return;
-    if (pageEl.offsetWidth >= vp.clientWidth - 2 && vp.scrollWidth > pageEl.offsetWidth + 4) {
-      const vpRect = vp.getBoundingClientRect();
-      const pRect = pageEl.getBoundingClientRect();
-      if (pRect.right <= vpRect.left + 24 || pRect.left >= vpRect.right - 24) {
-        centerPageHorizontally(currentPage);
-      }
-    }
-  }, [currentPage, fitMode, centerPageHorizontally]);
 
   useEffect(() => {
     const hasRenderableDoc =
@@ -5870,17 +5862,8 @@ export default function App() {
         if (viewModeRef.current === 'blueprint') {
           const curEl = pageRefs.current[prevPageNum];
           if (vp && curEl && curEl.offsetWidth > 0 && curEl.offsetHeight > 0) {
-            const curLeft =
-              curEl.offsetParent === vp ? curEl.offsetLeft : curEl.offsetLeft - vp.offsetLeft;
             const curTop =
               curEl.offsetParent === vp ? curEl.offsetTop : curEl.offsetTop - vp.offsetTop;
-            const relX = Math.max(
-              0,
-              Math.min(
-                1,
-                (vp.scrollLeft + vp.clientWidth * 0.5 - curLeft) / Math.max(1, curEl.offsetWidth)
-              )
-            );
             const relY = Math.max(
               0,
               Math.min(
@@ -5888,17 +5871,8 @@ export default function App() {
                 (vp.scrollTop + vp.clientHeight * 0.5 - curTop) / Math.max(1, curEl.offsetHeight)
               )
             );
-            const destLeft =
-              destEl.offsetParent === vp ? destEl.offsetLeft : destEl.offsetLeft - vp.offsetLeft;
             const destTop =
               destEl.offsetParent === vp ? destEl.offsetTop : destEl.offsetTop - vp.offsetTop;
-            const targetScrollLeft = Math.max(
-              0,
-              Math.min(
-                Math.max(0, vp.scrollWidth - vp.clientWidth),
-                destLeft + relX * destEl.offsetWidth - vp.clientWidth * 0.5
-              )
-            );
             const targetScrollTop = Math.max(
               0,
               Math.min(
@@ -5906,7 +5880,6 @@ export default function App() {
                 destTop + relY * destEl.offsetHeight - vp.clientHeight * 0.5
               )
             );
-            vp.scrollLeft = targetScrollLeft;
             vp.scrollTop = targetScrollTop;
           } else {
             destEl.scrollIntoView({ behavior: 'auto', block: 'center' });
@@ -5979,12 +5952,20 @@ export default function App() {
         const vpCenterX = vpRect.left + vpRect.width / 2;
         const vpCenterY = vpRect.top + vpRect.height / 2;
 
-        const maxScrollLeft = Math.max(0, vp.scrollWidth - vp.clientWidth);
-        const maxScrollTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
-        vp.scrollLeft = Math.max(
-          0,
-          Math.min(maxScrollLeft, vp.scrollLeft + (targetClientX - vpCenterX))
+        const targetMaxPan = Math.max(0, (pageRect.width - vp.clientWidth) / 2);
+        const basePanX =
+          targetMaxPan > 0
+            ? Math.max(-targetMaxPan, Math.min(targetMaxPan, globalPanXRef.current))
+            : 0;
+        const nextPanX = Math.max(
+          -targetMaxPan,
+          Math.min(targetMaxPan, basePanX + (targetClientX - vpCenterX))
         );
+        globalPanXRef.current = nextPanX;
+        setGlobalPanX(nextPanX);
+        vp.scrollLeft = 0;
+
+        const maxScrollTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
         vp.scrollTop = Math.max(
           0,
           Math.min(maxScrollTop, vp.scrollTop + (targetClientY - vpCenterY))
@@ -5994,7 +5975,7 @@ export default function App() {
         }
         if (activeDocTabIdRef.current) {
           tabScrollMapRef.current[activeDocTabIdRef.current] = {
-            left: vp.scrollLeft,
+            left: globalPanXRef.current,
             top: vp.scrollTop,
           };
         }
@@ -6237,7 +6218,7 @@ export default function App() {
       jumpProgrammaticScrollTopRef.current = null;
       if (Math.abs(vp.scrollTop - expectedTop) <= 2) {
         tabScrollMapRef.current[activeDocTabId] = {
-          left: vp.scrollLeft,
+          left: globalPanXRef.current,
           top: vp.scrollTop,
         };
         return;
@@ -6255,7 +6236,7 @@ export default function App() {
       scheduleNeighborScalePromotion(scaleRef.current, 420);
     }
     tabScrollMapRef.current[activeDocTabId] = {
-      left: vp.scrollLeft,
+      left: globalPanXRef.current,
       top: vp.scrollTop,
     };
     if (!isRestoringViewRef.current && !isHydratingTabRef.current) {
@@ -6387,36 +6368,17 @@ export default function App() {
       Number.isFinite(parsedDragPage) && parsedDragPage > 0
         ? parsedDragPage
         : currentPageRef.current;
-    const pageEl = pageRefs.current[dragPageNum];
-    let lockHorizontal = false;
-    let minScrollLeft = 0;
-    let maxScrollLeft = Math.max(0, vp.scrollWidth - vp.clientWidth);
-    if (pageEl) {
-      const pageWidthPx = pageEl.offsetWidth;
-      const vpClientW = vp.clientWidth;
-      if (pageWidthPx <= vpClientW + 2) {
-        lockHorizontal = true;
-      } else {
-        lockHorizontal = false;
-        const pageLeftInScroll =
-          vp.scrollLeft + (pageEl.getBoundingClientRect().left - vp.getBoundingClientRect().left);
-        minScrollLeft = Math.max(0, Math.floor(pageLeftInScroll));
-        maxScrollLeft = Math.max(
-          minScrollLeft,
-          Math.ceil(pageLeftInScroll + pageWidthPx - vpClientW)
-        );
-      }
-    }
+    const dim = pageDimensions[dragPageNum] || pageDimensions[1] || { width: 612, height: 792 };
+    const dragPageWidthPx = pageRefs.current[dragPageNum]?.offsetWidth ?? dim.width * scale;
+    const dragPageMaxPan = Math.max(0, (dragPageWidthPx - vp.clientWidth) / 2);
     panStateRef.current = {
       active: true,
       startX: e.clientX,
       startY: e.clientY,
-      scrollLeft: vp.scrollLeft,
       scrollTop: vp.scrollTop,
-      lockHorizontal,
-      minScrollLeft,
-      maxScrollLeft,
-      hasEnteredBounds: vp.scrollLeft >= minScrollLeft && vp.scrollLeft <= maxScrollLeft,
+      startPanX: globalPanXRef.current,
+      dragPageMaxPan,
+      syncedClampOnDrag: false,
     };
   };
 
@@ -6439,18 +6401,44 @@ export default function App() {
       const vp = viewportRef.current;
       if (!activePan?.active || !pending || !vp) return;
       vp.scrollTop = activePan.scrollTop - (pending.clientY - activePan.startY);
-      if (!activePan.lockHorizontal) {
-        const rawLeft = activePan.scrollLeft - (pending.clientX - activePan.startX);
-        if (rawLeft >= activePan.minScrollLeft && rawLeft <= activePan.maxScrollLeft) {
-          activePan.hasEnteredBounds = true;
+      if (activePan.dragPageMaxPan > 0.5 && Math.abs(pending.clientX - activePan.startX) >= 4) {
+        if (
+          !activePan.syncedClampOnDrag &&
+          Math.abs(activePan.startPanX) > activePan.dragPageMaxPan
+        ) {
+          activePan.startPanX = Math.max(
+            -activePan.dragPageMaxPan,
+            Math.min(activePan.dragPageMaxPan, activePan.startPanX)
+          );
+          activePan.startX = pending.clientX;
+          activePan.syncedClampOnDrag = true;
         }
-        const clampMin = activePan.hasEnteredBounds
-          ? activePan.minScrollLeft
-          : Math.min(activePan.scrollLeft, activePan.minScrollLeft);
-        const clampMax = activePan.hasEnteredBounds
-          ? activePan.maxScrollLeft
-          : Math.max(activePan.scrollLeft, activePan.maxScrollLeft);
-        vp.scrollLeft = Math.max(clampMin, Math.min(clampMax, rawLeft));
+        const nextPanX = Math.max(
+          -activePan.dragPageMaxPan,
+          Math.min(
+            activePan.dragPageMaxPan,
+            activePan.startPanX - (pending.clientX - activePan.startX)
+          )
+        );
+        if (nextPanX !== globalPanXRef.current) {
+          globalPanXRef.current = nextPanX;
+          setGlobalPanX(nextPanX);
+          const liveTabId = activeDocTabIdRef.current;
+          if (liveTabId) {
+            tabScrollMapRef.current[liveTabId] = {
+              left: nextPanX,
+              top: vp.scrollTop,
+            };
+          }
+          const nowMs = performance.now();
+          if (nowMs - lastScrollActivityNotifyRef.current >= 200) {
+            lastScrollActivityNotifyRef.current = nowMs;
+            pageRenderCache.notifyUserActivity(1200);
+          }
+          if (!isRestoringViewRef.current && !isHydratingTabRef.current) {
+            scheduleDebouncedViewHistoryCapture();
+          }
+        }
       }
     });
   };
@@ -9905,7 +9893,7 @@ export default function App() {
     const vp = viewportRef.current;
     const activeScroll =
       vp && !pendingScrollRestoreRef.current
-        ? { left: vp.scrollLeft, top: vp.scrollTop }
+        ? { left: globalPanXRef.current, top: vp.scrollTop }
         : (activeDocTabId && tabScrollMapRef.current[activeDocTabId]) || { left: 0, top: 0 };
 
     const sanitizationSummary: ExportSanitizationSummary = {
@@ -19919,10 +19907,22 @@ export default function App() {
             const pgRect = pgNow.getBoundingClientRect();
             const groupClientX = pgRect.left + gCx * pgRect.width;
             const groupClientY = pgRect.top + gCy * pgRect.height;
-            const scrollLeft = vpNow.scrollLeft + (groupClientX - (vpRect.left + vpRect.width / 2));
+            const targetMaxPan = Math.max(0, (pgRect.width - vpNow.clientWidth) / 2);
+            const basePanX =
+              targetMaxPan > 0
+                ? Math.max(-targetMaxPan, Math.min(targetMaxPan, globalPanXRef.current))
+                : 0;
+            const nextPanX = Math.max(
+              -targetMaxPan,
+              Math.min(
+                targetMaxPan,
+                basePanX + (groupClientX - (vpRect.left + vpRect.width / 2))
+              )
+            );
+            globalPanXRef.current = nextPanX;
+            setGlobalPanX(nextPanX);
             const scrollTop = vpNow.scrollTop + (groupClientY - (vpRect.top + vpRect.height / 2));
             vpNow.scrollTo({
-              left: Math.max(0, scrollLeft),
               top: Math.max(0, scrollTop),
               behavior: 'smooth',
             });
@@ -21080,7 +21080,7 @@ export default function App() {
         prevScale: scaleRef.current,
         prevFitMode: fitMode,
         prevZoomMode: zoomMode,
-        prevScrollLeft: vp ? vp.scrollLeft : 0,
+        prevScrollLeft: globalPanXRef.current,
         prevScrollTop: vp ? vp.scrollTop : 0,
         prevPage: currentPageRef.current,
       };
@@ -23852,7 +23852,7 @@ export default function App() {
                 onPointerMove={handleViewportPointerMove}
                 onPointerUp={handleViewportPointerUp}
                 onPointerLeave={handleViewportPointerLeave}
-                className={`flex-1 overflow-auto outline-none ${
+                className={`flex-1 overflow-x-hidden overflow-y-auto outline-none ${
                   activeTool === 'hand' ? 'cursor-grab active:cursor-grabbing' : ''
                 }`}
               >
@@ -23862,26 +23862,13 @@ export default function App() {
                 pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision)) ? (
                 <div
                   style={{ transformOrigin: 'top left' }}
-                  className={`w-max min-w-full flex flex-col items-start justify-start gap-6 ${
+                  className={`w-full flex flex-col items-center justify-start gap-6 ${
                     fitMode === 'fit-width' ? 'p-2' : 'p-12'
                   }`}
                 >
                   {(() => {
                     const activeTabKey = activeDocTabId || 'default';
-                    let maxScaledPageWidthPx = 0;
-                    for (let p = 1; p <= numPages; p++) {
-                      const d = pageDimensions[p] || pageDimensions[1] || {
-                        width: 612,
-                        height: 792,
-                      };
-                      const w = d.width * scale;
-                      if (w > maxScaledPageWidthPx) {
-                        maxScaledPageWidthPx = w;
-                      }
-                    }
                     const vpClientW = viewportSize.width || viewportRef.current?.clientWidth || 0;
-                    const hasHorizontalOverflow =
-                      vpClientW > 0 && maxScaledPageWidthPx > vpClientW + 2;
                     return Array.from({ length: numPages }, (_, i) => i + 1).map((pageNum) => {
                       const isInVirtualWindow =
                         pageNum >= virtualWindow.start && pageNum <= virtualWindow.end;
@@ -23890,11 +23877,12 @@ export default function App() {
                         height: 792,
                       };
                       const pageWidthPx = Math.max(1, dim.width * scale);
-                      const shouldStickyCenter =
-                        hasHorizontalOverflow && pageWidthPx < vpClientW - 2;
-                      const stickyLeftPx = shouldStickyCenter
-                        ? Math.max(0, Math.floor((vpClientW - pageWidthPx) / 2))
-                        : undefined;
+                      const maxPanPx =
+                        vpClientW > 0 ? Math.max(0, (pageWidthPx - vpClientW) / 2) : 0;
+                      const pagePanX =
+                        maxPanPx > 0
+                          ? Math.max(-maxPanPx, Math.min(maxPanPx, globalPanX))
+                          : 0;
                       const isInActiveQueue =
                         pageQueueModeActive && activeQueuePageSet.has(pageNum);
                       const otherQueueNames = pageQueueModeActive
@@ -23915,14 +23903,13 @@ export default function App() {
                               boxShadow: '0 0 0 6px rgba(244, 63, 94, 0.22)',
                             }
                         : { transformOrigin: 'top left', contain: 'layout style' };
-                      const pageWrapperStyle: React.CSSProperties = shouldStickyCenter
-                        ? {
-                            ...basePageWrapperStyle,
-                            position: 'sticky',
-                            left: stickyLeftPx,
-                            alignSelf: 'flex-start',
-                          }
-                        : basePageWrapperStyle;
+                      const pageWrapperStyle: React.CSSProperties =
+                        pagePanX !== 0
+                          ? {
+                              ...basePageWrapperStyle,
+                              transform: `translate3d(${-pagePanX}px, 0, 0)`,
+                            }
+                          : basePageWrapperStyle;
                       return (
                         <div
                           key={`${activeDocTabId}-${pageNum}`}
@@ -23931,7 +23918,7 @@ export default function App() {
                             pageRefs.current[pageNum] = el;
                           }}
                           style={pageWrapperStyle}
-                          className="relative shrink-0 mx-auto"
+                          className="relative shrink-0"
                         >
                           {pageQueueModeActive && (
                             <div className="pointer-events-none select-none absolute top-2.5 right-2.5 z-30 flex flex-col items-end gap-1">
@@ -24071,6 +24058,97 @@ export default function App() {
                 </div>
               )}
               </div>
+
+              {(() => {
+                const vpClientW = viewportSize.width || viewportRef.current?.clientWidth || 0;
+                const activeDim = pageDimensions[currentPage] || pageDimensions[1] || {
+                  width: 612,
+                  height: 792,
+                };
+                const activePageWidthPx = Math.max(1, activeDim.width * scale);
+                const activeMaxPanPx =
+                  vpClientW > 0 ? Math.max(0, (activePageWidthPx - vpClientW) / 2) : 0;
+                if (activeMaxPanPx <= 1 || vpClientW <= 0) return null;
+                const trackWidthPx = Math.max(80, vpClientW - 24);
+                const thumbWidthPx = Math.max(
+                  36,
+                  Math.min(
+                    trackWidthPx,
+                    Math.round(trackWidthPx * (vpClientW / activePageWidthPx))
+                  )
+                );
+                const maxThumbTravelPx = Math.max(1, trackWidthPx - thumbWidthPx);
+                const clampedActivePanX = Math.max(
+                  -activeMaxPanPx,
+                  Math.min(activeMaxPanPx, globalPanX)
+                );
+                const panFraction =
+                  (clampedActivePanX + activeMaxPanPx) / (2 * activeMaxPanPx);
+                const thumbLeftPx = panFraction * maxThumbTravelPx;
+                return (
+                  <div
+                    className="absolute left-2 right-4 bottom-1.5 h-2.5 z-20 rounded-full bg-slate-900/15 hover:bg-slate-900/25 transition-colors cursor-pointer select-none"
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return;
+                      e.stopPropagation();
+                      const trackRect = e.currentTarget.getBoundingClientRect();
+                      const clickX = e.clientX - trackRect.left - thumbWidthPx / 2;
+                      const travel = Math.max(1, trackRect.width - thumbWidthPx);
+                      const nextFraction = Math.max(0, Math.min(1, clickX / travel));
+                      const nextPanX =
+                        -activeMaxPanPx + nextFraction * (2 * activeMaxPanPx);
+                      globalPanXRef.current = nextPanX;
+                      setGlobalPanX(nextPanX);
+                      if (activeDocTabIdRef.current && viewportRef.current) {
+                        tabScrollMapRef.current[activeDocTabIdRef.current] = {
+                          left: nextPanX,
+                          top: viewportRef.current.scrollTop,
+                        };
+                      }
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${thumbWidthPx}px`,
+                        transform: `translate3d(${thumbLeftPx}px, 0, 0)`,
+                      }}
+                      className="h-full rounded-full bg-slate-600/75 hover:bg-slate-700/90 active:bg-slate-800 transition-colors cursor-grab active:cursor-grabbing"
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        e.stopPropagation();
+                        e.preventDefault();
+                        const trackEl = e.currentTarget.parentElement;
+                        const startClientX = e.clientX;
+                        const startPanX = clampedActivePanX;
+                        const onMove = (ev: PointerEvent) => {
+                          const trackW = trackEl?.clientWidth || trackWidthPx;
+                          const travel = Math.max(1, trackW - thumbWidthPx);
+                          const deltaX = ev.clientX - startClientX;
+                          const deltaPan = (deltaX / travel) * (2 * activeMaxPanPx);
+                          const nextPanX = Math.max(
+                            -activeMaxPanPx,
+                            Math.min(activeMaxPanPx, startPanX + deltaPan)
+                          );
+                          globalPanXRef.current = nextPanX;
+                          setGlobalPanX(nextPanX);
+                          if (activeDocTabIdRef.current && viewportRef.current) {
+                            tabScrollMapRef.current[activeDocTabIdRef.current] = {
+                              left: nextPanX,
+                              top: viewportRef.current.scrollTop,
+                            };
+                          }
+                        };
+                        const onUp = () => {
+                          window.removeEventListener('pointermove', onMove);
+                          window.removeEventListener('pointerup', onUp);
+                        };
+                        window.addEventListener('pointermove', onMove);
+                        window.addEventListener('pointerup', onUp);
+                      }}
+                    />
+                  </div>
+                );
+              })()}
 
               {effectiveInsertionMode &&
                 isDropZoneActive &&
