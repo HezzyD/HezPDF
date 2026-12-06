@@ -16,6 +16,87 @@ export interface BlueprintSheetMeta {
   source: 'outline' | 'titleblock' | 'none';
 }
 
+export const BLUEPRINT_CACHE_OTHER_KEY = 'OTHER';
+
+export const DEFAULT_BLUEPRINT_CACHE_SORT_ORDER: readonly string[] = [
+  'T',
+  'G',
+  'C',
+  'D',
+  'A',
+  'S',
+  'M',
+  'E',
+  'P',
+  'K',
+  'FS',
+  'FP',
+  'FA',
+  'L',
+  'ID',
+  'LS',
+  BLUEPRINT_CACHE_OTHER_KEY,
+];
+
+export const DISCIPLINE_TRADE_LABELS: Record<string, string> = {
+  T: 'Title',
+  G: 'General',
+  C: 'Civil',
+  D: 'Demolition',
+  A: 'Architectural',
+  S: 'Structural',
+  M: 'Mechanical',
+  E: 'Electrical',
+  P: 'Plumbing',
+  K: 'Kitchen',
+  FS: 'Food Service / Kitchen',
+  L: 'Landscape',
+  FP: 'Fire Protection',
+  FA: 'Fire Alarm',
+  ID: 'Interiors',
+  I: 'Interiors',
+  LS: 'Life Safety',
+  CS: 'Cover Sheet',
+  V: 'Survey',
+  Q: 'Equipment',
+  QF: 'Food Service',
+  F: 'Fire Protection',
+  H: 'Hazardous Materials',
+  B: 'Geotechnical',
+};
+
+export function getDisciplineTradeName(prefix: string): string {
+  return DISCIPLINE_TRADE_LABELS[prefix] ?? `Sheet ${prefix}`;
+}
+
+export function extractDisciplinePrefix(
+  sheetNumber: string | null | undefined
+): string | null {
+  if (!sheetNumber) return null;
+  const norm = sheetNumber.trim().toUpperCase();
+  if (!norm) return null;
+
+  // Check known 2-letter prefixes first (only when followed by digit, dash, dot, or space)
+  const twoLetterMatch = norm.match(/^(CS|FP|FA|FS|ID|LS|QF)(?=[-\s.\d])/);
+  if (twoLetterMatch) {
+    return twoLetterMatch[1];
+  }
+
+  // Standard single-letter discipline prefix followed by separator or digit
+  const singleLetterMatch = norm.match(/^([A-Z])(?=[-\s.\d])/);
+  if (singleLetterMatch) {
+    return singleLetterMatch[1];
+  }
+
+  // Fallback for valid multi-letter discipline sheet codes (e.g. AD101, EL101, MP101)
+  const multiLetterCodeMatch = norm.match(/^([A-Z])[A-Z]{1,2}[-.\s]?\d/);
+  if (multiLetterCodeMatch) {
+    return multiLetterCodeMatch[1];
+  }
+
+  return null;
+}
+
 export interface LoadBlueprintOutlineAndSidebarOptions {
   pdfDoc: PDFDocumentProxy;
   tabId: string;

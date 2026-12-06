@@ -57,6 +57,7 @@ import {
   isTextCapableToolOrType,
   normalizeToStandardPdfFontFamily,
 } from './styleCapabilities';
+import { DEFAULT_BLUEPRINT_CACHE_SORT_ORDER } from './blueprintSheetIndex';
 
 const KEYS = {
   toolSnap: 'hezpdf.toolSnapSettings.v1',
@@ -1201,12 +1202,40 @@ export const DEFAULT_GENERAL_APP_SETTINGS: GeneralAppSettings = {
   restoreTabsOnStartup: true,
   confirmCloseUnsavedTabs: true,
   autoInstallUpdatesSilently: true,
+  blueprintCacheSortEnabled: false,
+  blueprintCacheSortOrder: [...DEFAULT_BLUEPRINT_CACHE_SORT_ORDER],
 };
+
+function sanitizeBlueprintCacheSortOrder(raw: unknown): string[] {
+  const validSet = new Set<string>(DEFAULT_BLUEPRINT_CACHE_SORT_ORDER);
+  const seen = new Set<string>();
+  const result: string[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item !== 'string') continue;
+      const norm = item.trim().toUpperCase();
+      if (validSet.has(norm) && !seen.has(norm)) {
+        seen.add(norm);
+        result.push(norm);
+      }
+    }
+  }
+  for (const defKey of DEFAULT_BLUEPRINT_CACHE_SORT_ORDER) {
+    if (!seen.has(defKey)) {
+      seen.add(defKey);
+      result.push(defKey);
+    }
+  }
+  return result;
+}
 
 export function loadGeneralAppSettings(): GeneralAppSettings {
   const saved = safeReadJson<Partial<GeneralAppSettings>>(KEYS.generalSettings);
   if (!saved || typeof saved !== 'object') {
-    return { ...DEFAULT_GENERAL_APP_SETTINGS };
+    return {
+      ...DEFAULT_GENERAL_APP_SETTINGS,
+      blueprintCacheSortOrder: [...DEFAULT_BLUEPRINT_CACHE_SORT_ORDER],
+    };
   }
   const savedBudget =
     typeof saved.pageCacheBudgetMb === 'number' &&
@@ -1263,6 +1292,11 @@ export function loadGeneralAppSettings(): GeneralAppSettings {
       typeof saved.autoInstallUpdatesSilently === 'boolean'
         ? saved.autoInstallUpdatesSilently
         : DEFAULT_GENERAL_APP_SETTINGS.autoInstallUpdatesSilently,
+    blueprintCacheSortEnabled:
+      typeof saved.blueprintCacheSortEnabled === 'boolean'
+        ? saved.blueprintCacheSortEnabled
+        : DEFAULT_GENERAL_APP_SETTINGS.blueprintCacheSortEnabled,
+    blueprintCacheSortOrder: sanitizeBlueprintCacheSortOrder(saved.blueprintCacheSortOrder),
   };
 }
 

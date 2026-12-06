@@ -945,6 +945,8 @@ export interface GeneralAppSettings {
   restoreTabsOnStartup: boolean;
   confirmCloseUnsavedTabs: boolean;
   autoInstallUpdatesSilently: boolean;
+  blueprintCacheSortEnabled?: boolean;
+  blueprintCacheSortOrder?: string[];
 }
 
 export interface BackgroundSanitizeProgress {

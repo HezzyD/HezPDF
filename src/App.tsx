@@ -321,6 +321,7 @@ import {
   shiftPageQueuesOnInsert,
 } from './utils/pageQueues';
 import {
+  DEFAULT_BLUEPRINT_CACHE_SORT_ORDER,
   clearBlueprintSheetMetaCache,
   extractBlueprintSheetMetaFromHub,
   getCachedBlueprintSheetMeta,
@@ -1785,6 +1786,13 @@ export default function App() {
       // ignore storage write errors
     }
   }, []);
+
+  useEffect(() => {
+    pageRenderCache.setBlueprintCacheSortConfig(
+      Boolean(generalSettings.blueprintCacheSortEnabled),
+      generalSettings.blueprintCacheSortOrder ?? [...DEFAULT_BLUEPRINT_CACHE_SORT_ORDER]
+    );
+  }, [generalSettings.blueprintCacheSortEnabled, generalSettings.blueprintCacheSortOrder]);
 
   useEffect(() => {
     pageRenderCache.registerExternalRamHooks({
@@ -4851,6 +4859,7 @@ export default function App() {
       currentPage,
       activeScale: renderScale,
       paused,
+      isBlueprintMode: viewMode === 'blueprint',
       protectedPages,
       pageDimensions,
     });
@@ -4861,6 +4870,7 @@ export default function App() {
     numPages,
     currentPage,
     renderScale,
+    viewMode,
     virtualWindow.start,
     virtualWindow.end,
     userCachePaused,
