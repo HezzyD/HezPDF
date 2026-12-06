@@ -29,9 +29,7 @@ import {
   AlignOperation,
   AnnotationStyle,
   AnnotationType,
-  BackgroundPageCacheProgress,
   BackgroundSanitizeProgress,
-  BackgroundSnapIndexProgress,
   ClipboardPayload,
   ColumnSelectionState,
   ColumnSelectMode,
@@ -107,7 +105,6 @@ import {
   buildSkewNotice,
   classifyExtractedTextPagesAsScan,
   estimateSkewFromOcrBlocks,
-  restorePdfPageFromSnapshot,
   restorePdfPagesFromSnapshot,
   straightenPdfPage,
   transformAnnotationsForArbitraryRotation,
@@ -130,7 +127,6 @@ import {
 import {
   DEFAULT_SNAP_OFFSET_SETTINGS,
   DEFAULT_SNAP_PROXIMITY,
-  DEFAULT_TOOL_SNAP,
   extractPageDebugData,
 } from './utils/snapEngine';
 import {
@@ -243,10 +239,8 @@ import {
   cancelDocSnapTasks,
   evictSnapTargetsForBudget,
   getSnapCacheMemoryStats,
-  getSnapIndexProgress,
   invalidateDocSnapTargets,
   setSnapTargetRamPageCap,
-  subscribeSnapIndexProgress,
 } from './utils/snapTargetQueue';
 import { computeInspectZoomScale, pageRenderCache } from './utils/pageRenderCache';
 import {
@@ -259,7 +253,6 @@ import {
   sweepStaleUndoBlobs,
 } from './utils/undoBlobStore';
 import {
-  deletePersistedTab as deletePersistedTabRaw,
   extractTabStateForStorage,
   loadPersistedWorkspace,
   savePersistedSessionMeta as savePersistedSessionMetaRaw,
@@ -348,7 +341,6 @@ import {
 } from './utils/pageDataHub';
 import { FormatPresetModal } from './components/FormatPresetModal';
 import { SignatureStampsModal } from './components/SignatureStampsModal';
-import { BackgroundActivityPill } from './components/BackgroundActivityPill';
 import { ExportIndividualPdfsModal } from './components/ExportIndividualPdfsModal';
 import {
   PrintStudioModal,
@@ -414,748 +406,42 @@ import {
   OverlayStackProvider,
   TOOLBAR_TIER_Z,
 } from './utils/uiStacking';
+import {
+  type BrowserFileSystemFileHandle,
+  DEFAULT_RAM_TARGET_MB,
+  DEFAULT_STAMPS,
+  DEFAULT_TAB_SCOPED_UI,
+  type PendingCloseAction,
+  RAM_TARGET_STORAGE_KEY,
+  type TabScopedUiState,
+  type WindowWithFileSavePicker,
+  clampRamTargetMb,
+  cloneAnnotationDeep,
+  cloneImportedPageGroupsSnapshot,
+  clonePageQueuesSnapshot,
+  collectStructuralBlobKeys,
+  computeAutoRamTargetMb,
+  deletePersistedTab,
+  findAffectedAnnotationPage,
+  getGroupBoundsNorm,
+  hasBlueprintPageDimensions,
+  loadInitialGeneralAppSettings,
+  mergePageDimensionsWithTolerance,
+  readFreshPageDimensionsFromDoc,
+  savePersistedSessionMeta,
+  savePersistedTabBinary,
+  savePersistedTabState,
+  shiftAndCloneAnnotation,
+  toolKeyForAnnotation,
+  trimUndoRedoStack,
+} from './utils/appHelpers';
+import {
+  BackgroundActivityPillHost,
+  PdfPageErrorBoundary,
+  VirtualizedPagePlaceholder,
+} from './components/AppViewportPrimitives';
 
 void ensurePdfJsWorkerConfigured();
-
-// PORTABILITY-AUDIT [Linux, macOS]: File System Access API types for direct Save/Save As in Chromium browsers; unsupported browsers fall back to browser download.
-interface BrowserFileSystemWritable {
-  write: (data: Blob | Uint8Array | ArrayBuffer) => Promise<void>;
-  close: () => Promise<void>;
-}
-interface BrowserFileSystemFileHandle {
-  name?: string;
-  createWritable: () => Promise<BrowserFileSystemWritable>;
-}
-interface WindowWithFileSavePicker extends Window {
-  showSaveFilePicker?: (options?: {
-    suggestedName?: string;
-    types?: Array<{ description?: string; accept: Record<string, string[]> }>;
-  }) => Promise<BrowserFileSystemFileHandle>;
-}
-
-function isBlueprintPageDimension(
-  dim: { width: number; height: number } | undefined | null
-): boolean {
-  if (!dim) return false;
-  return Math.min(dim.width, dim.height) > 648 || Math.max(dim.width, dim.height) > 1044;
-}
-
-function hasBlueprintPageDimensions(
-  dims: Record<number, PageDimension> | undefined | null
-): boolean {
-  if (!dims) return false;
-  for (const dim of Object.values(dims)) {
-    if (isBlueprintPageDimension(dim)) return true;
-  }
-  return false;
-}
-
-function shouldOverwritePageDimension(
-  existing: PageDimension | undefined,
-  next: PageDimension
-): boolean {
-  if (!existing) return true;
-  return (
-    Math.abs(existing.width - next.width) > 1.5 ||
-    Math.abs(existing.height - next.height) > 1.5 ||
-    existing.rotation !== next.rotation
-  );
-}
-
-function mergePageDimensionsWithTolerance(
-  existingDims: Record<number, PageDimension> | undefined | null,
-  incomingDims: Record<number, PageDimension> | undefined | null
-): Record<number, PageDimension> {
-  const merged: Record<number, PageDimension> = { ...(existingDims || {}) };
-  if (!incomingDims) return merged;
-  for (const [kStr, next] of Object.entries(incomingDims)) {
-    const pNum = Number(kStr);
-    if (!next || next.width <= 0 || next.height <= 0) continue;
-    if (shouldOverwritePageDimension(merged[pNum], next)) {
-      merged[pNum] = next;
-    }
-  }
-  return merged;
-}
-
-/**
- * Reads authoritative scale-1 viewports directly from a freshly loaded PDF.js document
- * for the specified 1-based page numbers so React pageDimensions immediately match
- * deskewed, rotated, or reverted page bounds without waiting for lazy page metadata loads.
- */
-async function readFreshPageDimensionsFromDoc(
-  doc: PDFDocumentProxy,
-  pageNumbers: number[]
-): Promise<Record<number, PageDimension>> {
-  const uniquePages = Array.from(
-    new Set(pageNumbers.filter((p) => Number.isInteger(p) && p >= 1 && p <= doc.numPages))
-  );
-  const fresh: Record<number, PageDimension> = {};
-  await Promise.all(
-    uniquePages.map(async (pNum) => {
-      try {
-        const page = await doc.getPage(pNum);
-        const vp = page.getViewport({ scale: 1 });
-        if (vp.width > 0 && vp.height > 0) {
-          fresh[pNum] = {
-            pageNumber: pNum,
-            width: vp.width,
-            height: vp.height,
-            rotation: page.rotate || 0,
-          };
-        }
-      } catch {
-        // Non-fatal: PdfPageCanvas will fall back to querying page viewport directly
-      }
-    })
-  );
-  return fresh;
-}
-
-const RAM_TARGET_STORAGE_KEY = 'hezpdf_ram_target_mb_v1';
-const DEFAULT_RAM_TARGET_MB = 1024;
-const MIN_RAM_TARGET_MB = 256;
-const MAX_RAM_TARGET_MB = 3072;
-
-function clampRamTargetMb(mb: number): number {
-  if (!Number.isFinite(mb)) return DEFAULT_RAM_TARGET_MB;
-  return Math.max(MIN_RAM_TARGET_MB, Math.min(MAX_RAM_TARGET_MB, Math.round(mb)));
-}
-
-function computeAutoRamTargetMb(hw: DesktopHardwareInfo): number {
-  const ratio = hw.isIntegratedGpu ? 0.25 : 0.35;
-  const availMb = Math.max(0, hw.availRamBytes || 0) / (1024 * 1024);
-  const rawMb = Math.round(availMb * ratio);
-  return Math.max(512, Math.min(3072, rawMb));
-}
-
-function loadInitialGeneralAppSettings(): GeneralAppSettings {
-  const base = loadGeneralAppSettings();
-  const defaultRamBudgetMode: 'auto' | 'manual' = getDesktopBridge()?.getHardwareInfo
-    ? 'auto'
-    : 'manual';
-  const ramBudgetMode = base.ramBudgetMode ?? defaultRamBudgetMode;
-  try {
-    const savedRaw = localStorage.getItem(RAM_TARGET_STORAGE_KEY);
-    if (savedRaw !== null) {
-      const parsed = Number(savedRaw);
-      if (Number.isFinite(parsed) && parsed >= MIN_RAM_TARGET_MB) {
-        return { ...base, ramBudgetMode, pageCacheBudgetMb: clampRamTargetMb(parsed) };
-      }
-    }
-  } catch {
-    // ignore storage read errors
-  }
-  if (base.pageCacheBudgetMb !== 512) {
-    return {
-      ...base,
-      ramBudgetMode,
-      pageCacheBudgetMb: clampRamTargetMb(base.pageCacheBudgetMb),
-    };
-  }
-  return { ...base, ramBudgetMode, pageCacheBudgetMb: DEFAULT_RAM_TARGET_MB };
-}
-
-interface PdfPageErrorBoundaryProps {
-  resetKey: string;
-  pageNumber: number;
-  widthPx: number;
-  heightPx: number;
-  children: React.ReactNode;
-}
-
-interface PdfPageErrorBoundaryState {
-  hasError: boolean;
-  retryNonce: number;
-  lastResetKey: string;
-}
-
-class PdfPageErrorBoundary extends React.Component<
-  PdfPageErrorBoundaryProps,
-  PdfPageErrorBoundaryState
-> {
-  constructor(props: PdfPageErrorBoundaryProps) {
-    super(props);
-    this.state = {
-      hasError: false,
-      retryNonce: 0,
-      lastResetKey: props.resetKey,
-    };
-  }
-
-  static getDerivedStateFromError(): Partial<PdfPageErrorBoundaryState> {
-    return { hasError: true };
-  }
-
-  static getDerivedStateFromProps(
-    nextProps: PdfPageErrorBoundaryProps,
-    prevState: PdfPageErrorBoundaryState
-  ): Partial<PdfPageErrorBoundaryState> | null {
-    if (nextProps.resetKey !== prevState.lastResetKey) {
-      return {
-        hasError: false,
-        lastResetKey: nextProps.resetKey,
-      };
-    }
-    return null;
-  }
-
-  componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error(`Page ${this.props.pageNumber} render boundary caught error:`, error, info);
-  }
-
-  private handleRetry = (): void => {
-    this.setState((prev) => ({
-      hasError: false,
-      retryNonce: prev.retryNonce + 1,
-    }));
-  };
-
-  render(): React.ReactNode {
-    if (this.state.hasError) {
-      return (
-        <div
-          style={{ width: this.props.widthPx, height: this.props.heightPx }}
-          className="bg-white border border-slate-200 shadow-sm flex flex-col items-center justify-center gap-2.5 p-4 text-center select-none"
-        >
-          <p className="text-sm font-medium text-slate-700">
-            Page {this.props.pageNumber} failed to render
-          </p>
-          <button
-            type="button"
-            onClick={this.handleRetry}
-            className="px-3 py-1.5 text-xs font-medium rounded bg-blue-600 text-white hover:bg-blue-700 transition-colors cursor-pointer"
-          >
-            Retry
-          </button>
-        </div>
-      );
-    }
-    return (
-      <React.Fragment key={this.state.retryNonce}>
-        {this.props.children}
-      </React.Fragment>
-    );
-  }
-}
-
-interface VirtualizedPagePlaceholderProps {
-  tabId: string;
-  revision: number;
-  pageNumber: number;
-  widthPx: number;
-  heightPx: number;
-}
-
-const VirtualizedPagePlaceholder = React.memo<VirtualizedPagePlaceholderProps>(
-  ({ tabId, revision, pageNumber, widthPx, heightPx }) => {
-    const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-
-    // Revoke previous blob URL only after React commits a new src or unmounts the <img>
-    useEffect(() => {
-      if (!previewUrl) return;
-      return () => {
-        URL.revokeObjectURL(previewUrl);
-      };
-    }, [previewUrl]);
-
-    useEffect(() => {
-      let cancelled = false;
-      let applied = false;
-
-      const applyBlob = (blob: Blob | null): boolean => {
-        if (cancelled || applied || !blob || blob.size === 0) return false;
-        applied = true;
-        const url = URL.createObjectURL(blob);
-        setPreviewUrl(url);
-        return true;
-      };
-
-      const syncBlob = pageRenderCache.getCachedPreviewBlobSync(tabId, revision, pageNumber);
-      if (!applyBlob(syncBlob)) {
-        setPreviewUrl(null);
-        void pageRenderCache.getPreviewBlob(tabId, revision, pageNumber).then((blob) => {
-          applyBlob(blob);
-        });
-      }
-
-      const unsubscribe = pageRenderCache.subscribeCacheProgress((prog) => {
-        if (cancelled || applied || prog.tabId !== tabId) return;
-        const readyBlob = pageRenderCache.getCachedPreviewBlobSync(tabId, revision, pageNumber);
-        if (readyBlob) {
-          applyBlob(readyBlob);
-        }
-      });
-
-      return () => {
-        cancelled = true;
-        unsubscribe();
-      };
-    }, [tabId, revision, pageNumber]);
-
-    return (
-      <div
-        style={{ width: widthPx, height: heightPx }}
-        className="relative bg-white shadow-md border border-slate-300/80 overflow-hidden select-none flex items-center justify-center"
-        aria-label={`Page ${pageNumber}`}
-      >
-        {previewUrl ? (
-          <img
-            src={previewUrl}
-            alt={`Page ${pageNumber}`}
-            decoding="async"
-            draggable={false}
-            onError={() => setPreviewUrl(null)}
-            className="w-full h-full block object-contain pointer-events-none select-none"
-          />
-        ) : (
-          <span className="text-xs font-medium text-slate-400">Page {pageNumber}</span>
-        )}
-      </div>
-    );
-  }
-);
-
-const MAX_RAM_UNDO_ENTRIES = 50;
-const MAX_STRUCTURAL_UNDO_ENTRIES = 10;
-
-function collectStructuralBlobKeys(entries: UndoHistoryEntry[]): string[] {
-  const keys: string[] = [];
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    if (isStructuralUndoPayload(entry) && entry.blobKey) {
-      keys.push(entry.blobKey);
-    }
-  }
-  return keys;
-}
-
-function trimUndoRedoStack(
-  stack: UndoHistoryEntry[],
-  evictFrom: 'oldest' | 'newest'
-): { nextStack: UndoHistoryEntry[]; evictedBlobKeys: string[] } {
-  let structuralCount = 0;
-  let ramCount = 0;
-  const keepIndices = new Set<number>();
-  const evictedBlobKeys: string[] = [];
-
-  if (evictFrom === 'oldest') {
-    for (let i = stack.length - 1; i >= 0; i--) {
-      const entry = stack[i];
-      if (isStructuralUndoPayload(entry)) {
-        if (structuralCount < MAX_STRUCTURAL_UNDO_ENTRIES) {
-          structuralCount += 1;
-          keepIndices.add(i);
-        } else if (entry.blobKey) {
-          evictedBlobKeys.push(entry.blobKey);
-        }
-      } else if (ramCount < MAX_RAM_UNDO_ENTRIES) {
-        ramCount += 1;
-        keepIndices.add(i);
-      }
-    }
-  } else {
-    for (let i = 0; i < stack.length; i++) {
-      const entry = stack[i];
-      if (isStructuralUndoPayload(entry)) {
-        if (structuralCount < MAX_STRUCTURAL_UNDO_ENTRIES) {
-          structuralCount += 1;
-          keepIndices.add(i);
-        } else if (entry.blobKey) {
-          evictedBlobKeys.push(entry.blobKey);
-        }
-      } else if (ramCount < MAX_RAM_UNDO_ENTRIES) {
-        ramCount += 1;
-        keepIndices.add(i);
-      }
-    }
-  }
-
-  const nextStack = stack.filter((_, idx) => keepIndices.has(idx));
-  return { nextStack, evictedBlobKeys };
-}
-
-function clonePageQueuesSnapshot(queues: PageQueue[]): PageQueue[] {
-  return queues.map((q) => ({
-    ...q,
-    pages: [...q.pages],
-  }));
-}
-
-function cloneImportedPageGroupsSnapshot(groups: ImportedPageGroup[]): ImportedPageGroup[] {
-  return groups.map((g) => ({
-    ...g,
-    pageNumbers: [...g.pageNumbers],
-    pageIds: [...g.pageIds],
-  }));
-}
-
-function findAffectedAnnotationPage(
-  before: PdfAnnotation[],
-  after: PdfAnnotation[]
-): number | null {
-  const beforeMap = new Map<string, PdfAnnotation>();
-  for (let i = 0; i < before.length; i++) {
-    beforeMap.set(before[i].id, before[i]);
-  }
-  const afterMap = new Map<string, PdfAnnotation>();
-  for (let i = 0; i < after.length; i++) {
-    afterMap.set(after[i].id, after[i]);
-  }
-  for (let i = 0; i < after.length; i++) {
-    const a = after[i];
-    const b = beforeMap.get(a.id);
-    if (!b || JSON.stringify(b) !== JSON.stringify(a)) {
-      return a.pageNumber;
-    }
-  }
-  for (let i = 0; i < before.length; i++) {
-    const b = before[i];
-    if (!afterMap.has(b.id)) {
-      return b.pageNumber;
-    }
-  }
-  return null;
-}
-
-interface BackgroundActivityPillHostProps {
-  activeTabId: string | null;
-  hasDocument: boolean;
-  sanitizeProgress: BackgroundSanitizeProgress | null;
-  structuralUndoStatus?: string | null;
-  isCachePaused?: boolean;
-  onToggleCachePaused?: () => void;
-  getMemoryBreakdown?: () => MemoryBreakdownSnapshot;
-  onResetGpuCrashCap?: () => void;
-  manualOpen?: boolean;
-  onDismissManual?: () => void;
-  hardwareInfo?: DesktopHardwareInfo | null;
-  renderEngineStatus?: DesktopRenderEngineStatus | null;
-  ramBudgetMode?: 'auto' | 'manual';
-  onPopoverOpenChange?: (open: boolean) => void;
-}
-
-const BackgroundActivityPillHost: React.FC<BackgroundActivityPillHostProps> = React.memo(
-  ({
-    activeTabId,
-    hasDocument,
-    sanitizeProgress,
-    structuralUndoStatus = null,
-    isCachePaused,
-    onToggleCachePaused,
-    getMemoryBreakdown,
-    onResetGpuCrashCap,
-    manualOpen = false,
-    onDismissManual,
-    hardwareInfo = null,
-    renderEngineStatus = null,
-    ramBudgetMode,
-    onPopoverOpenChange,
-  }) => {
-    const tabKey = activeTabId || 'default';
-    const [cacheProgress, setCacheProgress] = useState<BackgroundPageCacheProgress | null>(() =>
-      hasDocument ? pageRenderCache.getProgress(tabKey) : null
-    );
-    const [snapProgress, setSnapProgress] = useState<BackgroundSnapIndexProgress | null>(() =>
-      hasDocument ? getSnapIndexProgress(tabKey) : null
-    );
-    const [memoryBreakdown, setMemoryBreakdown] = useState<MemoryBreakdownSnapshot | null>(() =>
-      hasDocument && getMemoryBreakdown ? getMemoryBreakdown() : null
-    );
-
-    useEffect(() => {
-      if (!hasDocument) {
-        setCacheProgress(null);
-        setSnapProgress(null);
-        setMemoryBreakdown(null);
-        return;
-      }
-      setCacheProgress(pageRenderCache.getProgress(tabKey));
-      setSnapProgress(getSnapIndexProgress(tabKey));
-      const refreshBreakdown = () => {
-        if (getMemoryBreakdown) {
-          setMemoryBreakdown(getMemoryBreakdown());
-        }
-      };
-      refreshBreakdown();
-
-      const unsubCache = pageRenderCache.subscribeCacheProgress((prog) => {
-        if (prog.tabId === tabKey) {
-          setCacheProgress(prog);
-          refreshBreakdown();
-        }
-      });
-      const unsubSnap = subscribeSnapIndexProgress((byDoc) => {
-        setSnapProgress(byDoc[tabKey] ?? getSnapIndexProgress(tabKey));
-        refreshBreakdown();
-      });
-      const pollId = window.setInterval(refreshBreakdown, 1200);
-      return () => {
-        unsubCache();
-        unsubSnap();
-        window.clearInterval(pollId);
-      };
-    }, [tabKey, hasDocument, getMemoryBreakdown]);
-
-    const handleResetGpuCap = useCallback(() => {
-      onResetGpuCrashCap?.();
-      if (getMemoryBreakdown) {
-        setMemoryBreakdown(getMemoryBreakdown());
-      }
-    }, [onResetGpuCrashCap, getMemoryBreakdown]);
-
-    return (
-      <div className="flex flex-col items-end gap-1.5">
-        {structuralUndoStatus && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="pointer-events-auto flex items-center gap-2 px-3 py-1.5 bg-white border border-blue-300 shadow-lg rounded-lg text-[11px] font-semibold text-slate-800 whitespace-nowrap select-none"
-          >
-            <span
-              aria-hidden="true"
-              className="w-2.5 h-2.5 rounded-full border-2 border-blue-600 border-t-transparent animate-spin shrink-0"
-            />
-            <span>{structuralUndoStatus}</span>
-          </div>
-        )}
-        <BackgroundActivityPill
-          sanitizeProgress={sanitizeProgress}
-          cacheProgress={cacheProgress}
-          snapProgress={snapProgress}
-          memoryBreakdown={memoryBreakdown}
-          onResetGpuCrashCap={onResetGpuCrashCap ? handleResetGpuCap : undefined}
-          hasDocument={hasDocument}
-          isCachePaused={isCachePaused}
-          onToggleCachePaused={onToggleCachePaused}
-          manualOpen={manualOpen}
-          onDismissManual={onDismissManual}
-          hardwareInfo={hardwareInfo}
-          renderEngineStatus={renderEngineStatus}
-          ramBudgetMode={ramBudgetMode}
-          onPopoverOpenChange={onPopoverOpenChange}
-        />
-      </div>
-    );
-  }
-);
-
-BackgroundActivityPillHost.displayName = 'BackgroundActivityPillHost';
-
-function toolKeyForAnnotation(annot: PdfAnnotation): ToolId {
-  if (annot.type === 'signature') return 'signature';
-  if (annot.type === 'image-stamp') return 'stamp';
-  if (annot.type === 'ink') return 'rect';
-  return annot.type;
-}
-
-function getAnnotBoundsNorm(a: PdfAnnotation): {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
-} {
-  if (a.type === 'line' || a.type === 'arrow' || a.type === 'distance') {
-    const x2 = a.x2 ?? a.x + a.width;
-    const y2 = a.y2 ?? a.y + a.height;
-    return {
-      minX: Math.min(a.x, x2),
-      minY: Math.min(a.y, y2),
-      maxX: Math.max(a.x, x2),
-      maxY: Math.max(a.y, y2),
-    };
-  }
-  if (a.type === 'callout' && a.pointerX !== undefined && a.pointerY !== undefined) {
-    return {
-      minX: Math.min(a.x, a.pointerX),
-      minY: Math.min(a.y, a.pointerY),
-      maxX: Math.max(a.x + a.width, a.pointerX),
-      maxY: Math.max(a.y + a.height, a.pointerY),
-    };
-  }
-  return {
-    minX: a.x,
-    minY: a.y,
-    maxX: a.x + a.width,
-    maxY: a.y + a.height,
-  };
-}
-
-function getGroupBoundsNorm(items: PdfAnnotation[]): {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
-} {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const item of items) {
-    const b = getAnnotBoundsNorm(item);
-    minX = Math.min(minX, b.minX);
-    minY = Math.min(minY, b.minY);
-    maxX = Math.max(maxX, b.maxX);
-    maxY = Math.max(maxY, b.maxY);
-  }
-  if (!Number.isFinite(minX)) {
-    return { minX: 0, minY: 0, maxX: 0.1, maxY: 0.1 };
-  }
-  return { minX, minY, maxX, maxY };
-}
-
-function cloneAnnotationDeep(a: PdfAnnotation): PdfAnnotation {
-  return {
-    ...a,
-    style: { ...a.style },
-    runs: a.runs
-      ? a.runs.map((r) => ({ ...r, style: r.style ? { ...r.style } : undefined }))
-      : undefined,
-    rects: a.rects ? a.rects.map((r) => ({ ...r })) : undefined,
-    inkPaths: a.inkPaths ? a.inkPaths.map((path) => path.map((pt) => ({ ...pt }))) : undefined,
-    distanceScale: a.distanceScale ? { ...a.distanceScale } : undefined,
-    measureSettings: a.measureSettings ? { ...a.measureSettings } : undefined,
-  };
-}
-
-function shiftAndCloneAnnotation(
-  a: PdfAnnotation,
-  targetPage: number,
-  dx: number,
-  dy: number,
-  newId: string,
-  timestamp: number
-): PdfAnnotation {
-  const cloned = cloneAnnotationDeep(a);
-  return {
-    ...cloned,
-    id: newId,
-    pageNumber: targetPage,
-    x: cloned.x + dx,
-    y: cloned.y + dy,
-    x2: cloned.x2 !== undefined ? cloned.x2 + dx : undefined,
-    y2: cloned.y2 !== undefined ? cloned.y2 + dy : undefined,
-    pointerX: cloned.pointerX !== undefined ? cloned.pointerX + dx : undefined,
-    pointerY: cloned.pointerY !== undefined ? cloned.pointerY + dy : undefined,
-    rects: cloned.rects ? cloned.rects.map((r) => ({ ...r, x: r.x + dx, y: r.y + dy })) : undefined,
-    inkPaths: cloned.inkPaths
-      ? cloned.inkPaths.map((path) => path.map((pt) => ({ x: pt.x + dx, y: pt.y + dy })))
-      : undefined,
-    createdAt: timestamp,
-  };
-}
-
-const DEFAULT_STAMPS: PredefinedStamp[] = [
-  {
-    id: 'stamp-wd2-check',
-    label: 'Checkmark',
-    kind: 'symbol-stamp',
-    symbolId: 'wd2-check',
-    color: '#0F172A',
-    borderColor: 'transparent',
-    fillColor: 'transparent',
-    textColor: '#0F172A',
-    borderOpacity: 0,
-    fillOpacity: 0,
-    textOpacity: 1,
-    borderWidth: 0,
-    visible: true,
-    defaultWidthPt: 48,
-    defaultHeightPt: 48,
-    centerOffsetX: 0.38,
-    writingLineOffsetY: 0.9,
-    cellCenterOffsetX: 0.36,
-    cellCenterOffsetY: 0.67,
-  },
-  {
-    id: 'stamp-date',
-    label: 'Today Date Stamp',
-    kind: 'text-stamp',
-    text: new Date().toISOString().slice(0, 10),
-    color: '#0F172A',
-    borderColor: '#0F172A',
-    fillColor: '#FFFFFF',
-    textColor: '#0F172A',
-    borderOpacity: 1,
-    fillOpacity: 1,
-    textOpacity: 1,
-    borderWidth: 2,
-  },
-  {
-    id: 'stamp-approved',
-    label: 'Approved Stamp',
-    kind: 'text-stamp',
-    text: 'APPROVED',
-    color: '#16A34A',
-    borderColor: '#16A34A',
-    fillColor: '#FFFFFF',
-    textColor: '#16A34A',
-    borderOpacity: 1,
-    fillOpacity: 1,
-    textOpacity: 1,
-    borderWidth: 2,
-  },
-];
-
-const detectIsSecondaryWindow = (): boolean =>
-  typeof window !== 'undefined' &&
-  (Boolean(getDesktopBridge()?.isSecondaryWindow) ||
-    new URLSearchParams(window.location.search).get('hez_window') === 'blank');
-
-const savePersistedSessionMeta: typeof savePersistedSessionMetaRaw = (...args) =>
-  detectIsSecondaryWindow() ? Promise.resolve() : savePersistedSessionMetaRaw(...args);
-
-const savePersistedTabBinary: typeof savePersistedTabBinaryRaw = (...args) =>
-  detectIsSecondaryWindow() ? Promise.resolve() : savePersistedTabBinaryRaw(...args);
-
-const savePersistedTabState: typeof savePersistedTabStateRaw = (...args) =>
-  detectIsSecondaryWindow() ? Promise.resolve() : savePersistedTabStateRaw(...args);
-
-const deletePersistedTab: typeof deletePersistedTabRaw = (...args) =>
-  detectIsSecondaryWindow() ? Promise.resolve() : deletePersistedTabRaw(...args);
-
-type PendingCloseAction =
-  | {
-      kind: 'window';
-      isLastWindow: boolean;
-      dirtyTabIds: string[];
-    }
-  | {
-      kind: 'tabs';
-      mode: 'single' | 'right' | 'other' | 'all';
-      targetTabId?: string;
-      dirtyTabIds: string[];
-    };
-
-interface TabScopedUiState {
-  pagesPanelOpen: boolean;
-  pageQueueOpen: boolean;
-  emailModalOpen: boolean;
-  rotateModalOpen: boolean;
-  pageModalMode: 'insert' | 'delete' | 'extract' | null;
-  exportIndividualModalState: { open: boolean; initialCustomRange?: string };
-  fixScanModalOpen: boolean;
-  ocrOptionsModalOpen: boolean;
-  searchOpen: boolean;
-  printModalOpen: boolean;
-  insertionModalOpen: boolean;
-  formFieldPropsAnnotId: string | null;
-}
-
-const DEFAULT_TAB_SCOPED_UI: TabScopedUiState = {
-  pagesPanelOpen: false,
-  pageQueueOpen: false,
-  emailModalOpen: false,
-  rotateModalOpen: false,
-  pageModalMode: null,
-  exportIndividualModalState: { open: false },
-  fixScanModalOpen: false,
-  ocrOptionsModalOpen: false,
-  searchOpen: false,
-  printModalOpen: false,
-  insertionModalOpen: false,
-  formFieldPropsAnnotId: null,
-};
 
 export default function App() {
   const isSecondaryWindow =
