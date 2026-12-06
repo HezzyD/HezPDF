@@ -22,7 +22,7 @@ export interface PdfiumRenderPageParams {
   clipY?: number;
   clipW?: number;
   clipH?: number;
-  tier: 'fg' | 'l2' | 'prefetch';
+  tier: 'fg' | 'l2' | 'prefetch' | 'prefetch-low';
 }
 
 export interface PdfiumPrefetchRegionParams {
@@ -35,6 +35,7 @@ export interface PdfiumPrefetchRegionParams {
   clipY?: number;
   clipW?: number;
   clipH?: number;
+  priority?: number;
 }
 
 const DEFAULT_BUDGET_MB = 1024;
@@ -656,6 +657,9 @@ class PageRenderCacheManager {
       req.clipY = Math.max(0, Math.round(params.clipY));
       req.clipW = Math.max(1, Math.round(params.clipW));
       req.clipH = Math.max(1, Math.round(params.clipH));
+    }
+    if (params.priority !== undefined) {
+      req.priority = params.priority;
     }
 
     try {
@@ -2409,6 +2413,15 @@ class PageRenderCacheManager {
     if (this.activeForegroundRenders === 0) {
       this.schedulePrerenderLoop(40);
     }
+  }
+
+  public getKnownPageDimensions(
+    tabId: string,
+    pageNumber: number
+  ): { width: number; height: number } | null {
+    return this.prerenderConfig?.tabId === tabId
+      ? this.prerenderConfig.pageDimensions?.[pageNumber] ?? null
+      : null;
   }
 
   public beginForegroundRender(): void {
