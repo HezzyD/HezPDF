@@ -17,6 +17,8 @@ import {
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  ChevronsUp,
+  ChevronsDown,
   ChevronUp,
   ChevronDown,
   Layers,
@@ -2711,10 +2713,28 @@ export const SnapSettingsModal: React.FC<{
   });
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateState>(() => getAppUpdateState());
   const [restartingForUpdate, setRestartingForUpdate] = useState<boolean>(false);
-  const [pageGroupsBoxExpanded, setPageGroupsBoxExpanded] = useState<boolean>(true);
-  const [sortCacheOrderBoxExpanded, setSortCacheOrderBoxExpanded] = useState<boolean>(true);
-  const [draggedCacheSortKey, setDraggedCacheSortKey] = useState<string | null>(null);
-  const [dragOverCacheSortKey, setDragOverCacheSortKey] = useState<string | null>(null);
+  const [pageGroupsBoxExpanded, setPageGroupsBoxExpanded] = useState<boolean>(false);
+  const [sortCacheOrderBoxExpanded, setSortCacheOrderBoxExpanded] = useState<boolean>(false);
+
+  const cacheSortScrollRef = useRef<HTMLDivElement | null>(null);
+  const cacheSortRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const [cacheSortDragState, setCacheSortDragState] = useState<RowDragState | null>(null);
+  const cacheSortDragStateRef = useRef<RowDragState | null>(null);
+  cacheSortDragStateRef.current = cacheSortDragState;
+
+  const [cacheSortContextMenu, setCacheSortContextMenu] = useState<{
+    key: string;
+    idx: number;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const [pagesButtonSpotlightRect, setPagesButtonSpotlightRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   const blueprintCacheSortOrder = useMemo(() => {
     const raw = generalSettings.blueprintCacheSortOrder;
@@ -2740,6 +2760,9 @@ export const SnapSettingsModal: React.FC<{
     return list;
   }, [generalSettings.blueprintCacheSortOrder]);
 
+  const blueprintCacheSortOrderRef = useRef<string[]>(blueprintCacheSortOrder);
+  blueprintCacheSortOrderRef.current = blueprintCacheSortOrder;
+
   const handleMoveBlueprintCacheSortEntry = useCallback(
     (fromIdx: number, toIdx: number) => {
       if (
@@ -2762,6 +2785,220 @@ export const SnapSettingsModal: React.FC<{
     },
     [blueprintCacheSortOrder, generalSettings, onChangeGeneralSettings]
   );
+
+  const handleMoveBlueprintCacheSortEntryRef = useRef(handleMoveBlueprintCacheSortEntry);
+  handleMoveBlueprintCacheSortEntryRef.current = handleMoveBlueprintCacheSortEntry;
+
+  const handleMoveBlueprintCacheSortRelativeToOther = useCallback(
+    (key: string, placement: 'above' | 'below') => {
+      if (key === BLUEPRINT_CACHE_OTHER_KEY) return;
+      const fromIdx = blueprintCacheSortOrder.indexOf(key);
+      if (fromIdx < 0) return;
+      const nextOrder = [...blueprintCacheSortOrder];
+      nextOrder.splice(fromIdx, 1);
+      const otherIdx = nextOrder.indexOf(BLUEPRINT_CACHE_OTHER_KEY);
+      if (otherIdx < 0) return;
+      const insertIdx = placement === 'above' ? otherIdx : otherIdx + 1;
+      nextOrder.splice(insertIdx, 0, key);
+      const changed = nextOrder.some((k, i) => k !== blueprintCacheSortOrder[i]);
+      if (!changed && generalSettings.blueprintCacheSortEnabled) return;
+      onChangeGeneralSettings?.({
+        ...generalSettings,
+        blueprintCacheSortEnabled: true,
+        blueprintCacheSortOrder: nextOrder,
+      });
+    },
+    [blueprintCacheSortOrder, generalSettings, onChangeGeneralSettings]
+  );
+
+  // Pointer-based drag reordering for Sort Cache Order rows
+  useEffect(() => {
+    if (!cacheSortDragState) return;
+
+    let rafId = 0;
+
+    const computeDropGap = (clientY: number): number => {
+      const list = blueprintCacheSortOrderRef.current;
+      for (let i = 0; i < list.length; i++) {
+        const el = cacheSortRowRefs.current[list[i]];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        const midY = rect.top + rect.height / 2;
+        if (clientY < midY) {
+          return i;
+        }
+      }
+      return list.length;
+    };
+
+    const tickAutoScroll = () => {
+      const ds = cacheSortDragStateRef.current;
+      const container = cacheSortScrollRef.current;
+      if (!ds || !container) return;
+      const cRect = container.getBoundingClientRect();
+      const edgeZone = 38;
+      let delta = 0;
+      if (ds.pointerY < cRect.top + edgeZone) {
+        delta = -Math.max(3, Math.round(((cRect.top + edgeZone - ds.pointerY) / edgeZone) * 10));
+      } else if (ds.pointerY > cRect.bottom - edgeZone) {
+        delta = Math.max(
+          3,
+          Math.round(((ds.pointerY - (cRect.bottom - edgeZone)) / edgeZone) * 10)
+        );
+      }
+      if (delta !== 0) {
+        container.scrollTop += delta;
+        const nextGap = computeDropGap(ds.pointerY);
+        setCacheSortDragState((prev) => (prev ? { ...prev, dropGapIdx: nextGap } : null));
+      }
+      rafId = window.requestAnimationFrame(tickAutoScroll);
+    };
+
+    rafId = window.requestAnimationFrame(tickAutoScroll);
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const nextGap = computeDropGap(e.clientY);
+      setCacheSortDragState((prev) =>
+        prev
+          ? {
+              ...prev,
+              pointerX: e.clientX,
+              pointerY: e.clientY,
+              dropGapIdx: nextGap,
+            }
+          : null
+      );
+    };
+
+    const handlePointerUp = () => {
+      const ds = cacheSortDragStateRef.current;
+      setCacheSortDragState(null);
+      if (!ds) return;
+      const targetIdx = ds.dropGapIdx > ds.fromIdx ? ds.dropGapIdx - 1 : ds.dropGapIdx;
+      if (targetIdx !== ds.fromIdx) {
+        handleMoveBlueprintCacheSortEntryRef.current(ds.fromIdx, targetIdx);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setCacheSortDragState(null);
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+      window.removeEventListener('keydown', handleKeyDown, { capture: true });
+    };
+  }, [Boolean(cacheSortDragState)]);
+
+  const startCacheSortRowDrag = (
+    e: React.PointerEvent<HTMLElement>,
+    idx: number,
+    key: string
+  ) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setCacheSortContextMenu(null);
+    const rowEl = cacheSortRowRefs.current[key];
+    const rect = rowEl?.getBoundingClientRect();
+    setCacheSortDragState({
+      fromIdx: idx,
+      entryId: key,
+      pointerX: e.clientX,
+      pointerY: e.clientY,
+      rowOffsetX: rect ? e.clientX - rect.left : 20,
+      rowOffsetY: rect ? e.clientY - rect.top : 16,
+      rowWidth: rect ? rect.width : 360,
+      dropGapIdx: idx,
+    });
+  };
+
+  // Close Sort Cache Order context menu on outside click, Escape, or scroll
+  useEffect(() => {
+    if (!cacheSortContextMenu) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-cache-sort-context-menu="true"]')) return;
+      setCacheSortContextMenu(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setCacheSortContextMenu(null);
+      }
+    };
+    const handleScroll = () => setCacheSortContextMenu(null);
+    window.addEventListener('pointerdown', handlePointerDown, { capture: true });
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
+    window.addEventListener('scroll', handleScroll, { capture: true });
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown, { capture: true });
+      window.removeEventListener('keydown', handleKeyDown, { capture: true });
+      window.removeEventListener('scroll', handleScroll, { capture: true });
+    };
+  }, [Boolean(cacheSortContextMenu)]);
+
+  // Persistent "Show me where" spotlight on [data-pages-button-target="true"] (no timeout)
+  useEffect(() => {
+    if (!pagesButtonSpotlightRect) return;
+    const targetEl = document.querySelector<HTMLElement>('[data-pages-button-target="true"]');
+    if (!targetEl) {
+      setPagesButtonSpotlightRect(null);
+      return;
+    }
+
+    const updateRect = () => {
+      const el = document.querySelector<HTMLElement>('[data-pages-button-target="true"]');
+      if (!el) {
+        setPagesButtonSpotlightRect(null);
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      setPagesButtonSpotlightRect({
+        left: r.left,
+        top: r.top,
+        width: r.width,
+        height: r.height,
+      });
+    };
+
+    const handleTargetClickCapture = (e: MouseEvent) => {
+      const clicked = e.target as HTMLElement | null;
+      if (clicked?.closest('input')) {
+        return;
+      }
+      setPagesButtonSpotlightRect(null);
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPagesButtonSpotlightRect(null);
+      }
+    };
+
+    targetEl.addEventListener('click', handleTargetClickCapture, { capture: true });
+    window.addEventListener('resize', updateRect);
+    window.addEventListener('scroll', updateRect, { capture: true });
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
+    return () => {
+      targetEl.removeEventListener('click', handleTargetClickCapture, { capture: true });
+      window.removeEventListener('resize', updateRect);
+      window.removeEventListener('scroll', updateRect, { capture: true });
+      window.removeEventListener('keydown', handleKeyDown, { capture: true });
+    };
+  }, [Boolean(pagesButtonSpotlightRect)]);
 
   useEffect(() => {
     setAppUpdateState(getAppUpdateState());
@@ -5282,7 +5519,10 @@ export const SnapSettingsModal: React.FC<{
           </div>
         </div>
       ) : activeTab === 'groups' ? (
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">
+        <div
+          ref={cacheSortScrollRef}
+          className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3"
+        >
           {/* Collapsible Box 1: Page Groups */}
           <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
             <button
@@ -5482,11 +5722,65 @@ export const SnapSettingsModal: React.FC<{
 
             {sortCacheOrderBoxExpanded && (
               <div className="p-3 border-t border-slate-200 space-y-2.5">
-                <p className="text-xs text-slate-600 leading-snug">
-                  Always caches your active page ±2 first. For blueprints, sort which sections
-                  pre-cache next. Place <span className="font-semibold text-slate-800">Other</span>{' '}
-                  above trades you rarely view (e.g., Electrical) so unlisted trades and untitled
-                  sheets cache before them.
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Open the Pages panel by clicking the{' '}
+                  <span className="font-semibold text-slate-800">Pages / total pages</span> button{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetEl = document.querySelector<HTMLElement>(
+                        '[data-pages-button-target="true"]'
+                      );
+                      if (!targetEl) return;
+                      const r = targetEl.getBoundingClientRect();
+                      setPagesButtonSpotlightRect({
+                        left: r.left,
+                        top: r.top,
+                        width: r.width,
+                        height: r.height,
+                      });
+                      // If the Settings window overlaps the Pages button or its callout area, nudge it out of the way
+                      const padX = 20;
+                      const padTop = 12;
+                      const padBottom = 56;
+                      const spotLeft = r.left - padX;
+                      const spotRight = r.right + padX;
+                      const spotTop = r.top - padTop;
+                      const spotBottom = r.bottom + padBottom;
+                      setWindowRect((prev) => {
+                        const overlapsH =
+                          prev.x < spotRight && prev.x + prev.width > spotLeft;
+                        const overlapsV =
+                          prev.y < spotBottom && prev.y + prev.height > spotTop;
+                        if (!overlapsH || !overlapsV) return prev;
+                        const nudgedY = Math.max(
+                          8,
+                          Math.min(
+                            window.innerHeight - prev.height - 8,
+                            Math.ceil(spotBottom + 8)
+                          )
+                        );
+                        const next = clampSettingsWindowRect({
+                          ...prev,
+                          y: nudgedY,
+                        });
+                        lastSnapSettingsWindowRect = next;
+                        return next;
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 mx-0.5 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-[11px] font-semibold transition-colors align-baseline cursor-pointer"
+                  >
+                    <Crosshair className="w-3 h-3 shrink-0" />
+                    <span>Show me where</span>
+                  </button>{' '}
+                  — then click any trade letter (<code className="font-mono text-slate-800">P</code>
+                  , <code className="font-mono text-slate-800">M</code>,{' '}
+                  <code className="font-mono text-slate-800">A</code>,{' '}
+                  <code className="font-mono text-slate-800">E</code>, etc.) to jump straight to
+                  that section. Sort the list below so the sections you jump to most preload first.
+                  Put <span className="font-semibold text-slate-800">Other</span> above trades you
+                  rarely check so unlisted trades and untitled sheets preload ahead of them. Your
+                  current page (±2) always preloads first.
                 </p>
 
                 <div className="flex items-center justify-between gap-2 pt-0.5">
@@ -5524,118 +5818,147 @@ export const SnapSettingsModal: React.FC<{
                   </button>
                 </div>
 
-                <div className="border border-slate-200 rounded-md divide-y divide-slate-100 bg-slate-50/40 overflow-hidden">
-                  {blueprintCacheSortOrder.map((key, idx) => {
-                    const isOther = key === BLUEPRINT_CACHE_OTHER_KEY;
-                    const badgeLabel = isOther ? 'Other' : key;
-                    const tradeLabel = isOther
-                      ? 'Other / Unlisted Trades & Untitled'
-                      : getDisciplineTradeName(key);
-                    const isBeingDragged = draggedCacheSortKey === key;
-                    const isDragTarget =
-                      dragOverCacheSortKey === key && draggedCacheSortKey !== key;
-
-                    return (
-                      <div
-                        key={key}
-                        draggable
-                        onDragStart={(e) => {
-                          setDraggedCacheSortKey(key);
-                          e.dataTransfer.effectAllowed = 'move';
-                          try {
-                            e.dataTransfer.setData('text/plain', key);
-                          } catch {
-                            // ignore
-                          }
-                        }}
-                        onDragOver={(e) => {
-                          e.preventDefault();
-                          e.dataTransfer.dropEffect = 'move';
-                          if (dragOverCacheSortKey !== key) {
-                            setDragOverCacheSortKey(key);
-                          }
-                        }}
-                        onDragLeave={() => {
-                          if (dragOverCacheSortKey === key) {
-                            setDragOverCacheSortKey(null);
-                          }
-                        }}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          const sourceKey =
-                            draggedCacheSortKey || e.dataTransfer.getData('text/plain');
-                          setDraggedCacheSortKey(null);
-                          setDragOverCacheSortKey(null);
-                          if (!sourceKey || sourceKey === key) return;
-                          const fromIdx = blueprintCacheSortOrder.indexOf(sourceKey);
-                          const toIdx = blueprintCacheSortOrder.indexOf(key);
-                          if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
-                            handleMoveBlueprintCacheSortEntry(fromIdx, toIdx);
-                          }
-                        }}
-                        onDragEnd={() => {
-                          setDraggedCacheSortKey(null);
-                          setDragOverCacheSortKey(null);
-                        }}
-                        className={`flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs transition-colors select-none ${
-                          isBeingDragged
-                            ? 'opacity-50 bg-blue-50'
-                            : isDragTarget
-                            ? 'bg-blue-50/80 ring-1 ring-inset ring-blue-400'
-                            : isOther
-                            ? 'bg-amber-50/40 hover:bg-amber-50/70'
-                            : 'bg-white hover:bg-slate-50'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <GripVertical className="w-3.5 h-3.5 text-slate-400 cursor-grab active:cursor-grabbing shrink-0" />
-                          <span className="w-5 text-[11px] font-mono tabular-nums text-slate-400 text-right shrink-0">
-                            {idx + 1}.
-                          </span>
-                          <span
-                            className={`inline-flex items-center justify-center min-w-[28px] px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold shrink-0 ${
-                              isOther
-                                ? 'bg-amber-100/90 text-amber-900 border border-amber-300/80'
-                                : 'bg-slate-100 text-slate-800 border border-slate-200'
-                            }`}
-                          >
-                            {badgeLabel}
-                          </span>
-                          <span
-                            className={`truncate ${
-                              isOther
-                                ? 'font-medium text-amber-950'
-                                : 'text-slate-700'
-                            }`}
-                          >
-                            {tradeLabel}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-0.5 shrink-0">
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => handleMoveBlueprintCacheSortEntry(idx, idx - 1)}
-                            title="Move up"
-                            className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
-                          >
-                            <ChevronUp className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === blueprintCacheSortOrder.length - 1}
-                            onClick={() => handleMoveBlueprintCacheSortEntry(idx, idx + 1)}
-                            title="Move down"
-                            className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
-                          >
-                            <ChevronDown className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
+                {(() => {
+                  const showCacheSortDropLineAt = (gapIdx: number) =>
+                    Boolean(
+                      cacheSortDragState &&
+                        cacheSortDragState.dropGapIdx === gapIdx &&
+                        gapIdx !== cacheSortDragState.fromIdx &&
+                        gapIdx !== cacheSortDragState.fromIdx + 1
                     );
-                  })}
-                </div>
+
+                  const renderCacheSortDropIndicator = () => (
+                    <div className="relative h-1 my-0.5 flex items-center pointer-events-none px-1">
+                      <span className="w-2 h-2 rounded-full bg-blue-600 border border-white shadow shrink-0" />
+                      <div className="flex-1 h-[2.5px] bg-blue-600 rounded-full shadow-[0_0_6px_rgba(37,99,235,0.55)]" />
+                      <span className="w-2 h-2 rounded-full bg-blue-600 border border-white shadow shrink-0" />
+                    </div>
+                  );
+
+                  return (
+                    <div className="border border-slate-200 rounded-md divide-y divide-slate-100 bg-slate-50/40 overflow-hidden">
+                      {showCacheSortDropLineAt(0) && renderCacheSortDropIndicator()}
+                      {blueprintCacheSortOrder.map((key, idx) => {
+                        const isOther = key === BLUEPRINT_CACHE_OTHER_KEY;
+                        const badgeLabel = isOther ? 'Other' : key;
+                        const tradeLabel = isOther
+                          ? 'Other / Unlisted Trades & Untitled'
+                          : getDisciplineTradeName(key);
+                        const isBeingDragged = cacheSortDragState?.fromIdx === idx;
+
+                        return (
+                          <React.Fragment key={key}>
+                            <div
+                              ref={(el) => {
+                                cacheSortRowRefs.current[key] = el;
+                              }}
+                              onPointerDown={(e) => startCacheSortRowDrag(e, idx, key)}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const menuW = 196;
+                                const menuH = isOther ? 156 : 228;
+                                const x = Math.max(
+                                  8,
+                                  Math.min(e.clientX, window.innerWidth - menuW - 8)
+                                );
+                                const y = Math.max(
+                                  8,
+                                  Math.min(e.clientY, window.innerHeight - menuH - 8)
+                                );
+                                setCacheSortContextMenu({ key, idx, x, y });
+                              }}
+                              title="Drag to reorder · Right-click for quick move options"
+                              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs transition-colors select-none cursor-grab active:cursor-grabbing ${
+                                isBeingDragged
+                                  ? 'opacity-40 bg-blue-50/60'
+                                  : isOther
+                                  ? 'bg-amber-50/40 hover:bg-amber-50/70'
+                                  : 'bg-white hover:bg-slate-50'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  onPointerDown={(e) => startCacheSortRowDrag(e, idx, key)}
+                                  className="text-slate-400 hover:text-slate-700 cursor-grab active:cursor-grabbing shrink-0 touch-none"
+                                >
+                                  <GripVertical className="w-3.5 h-3.5" />
+                                </span>
+                                <span className="w-5 text-[11px] font-mono tabular-nums text-slate-400 text-right shrink-0">
+                                  {idx + 1}.
+                                </span>
+                                <span
+                                  className={`inline-flex items-center justify-center min-w-[28px] px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold shrink-0 ${
+                                    isOther
+                                      ? 'bg-amber-100/90 text-amber-900 border border-amber-300/80'
+                                      : 'bg-slate-100 text-slate-800 border border-slate-200'
+                                  }`}
+                                >
+                                  {badgeLabel}
+                                </span>
+                                <span
+                                  className={`truncate ${
+                                    isOther ? 'font-medium text-amber-950' : 'text-slate-700'
+                                  }`}
+                                >
+                                  {tradeLabel}
+                                </span>
+                              </div>
+
+                              <div
+                                onPointerDown={(e) => e.stopPropagation()}
+                                className="flex items-center gap-0.5 shrink-0 cursor-default"
+                              >
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  onClick={() => handleMoveBlueprintCacheSortEntry(idx, 0)}
+                                  title="Move to top"
+                                  className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
+                                >
+                                  <ChevronsUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  onClick={() => handleMoveBlueprintCacheSortEntry(idx, idx - 1)}
+                                  title="Move up"
+                                  className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
+                                >
+                                  <ChevronUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === blueprintCacheSortOrder.length - 1}
+                                  onClick={() => handleMoveBlueprintCacheSortEntry(idx, idx + 1)}
+                                  title="Move down"
+                                  className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
+                                >
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === blueprintCacheSortOrder.length - 1}
+                                  onClick={() =>
+                                    handleMoveBlueprintCacheSortEntry(
+                                      idx,
+                                      blueprintCacheSortOrder.length - 1
+                                    )
+                                  }
+                                  title="Move to bottom"
+                                  className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
+                                >
+                                  <ChevronsDown className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            {showCacheSortDropLineAt(idx + 1) && renderCacheSortDropIndicator()}
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -7052,6 +7375,217 @@ export const SnapSettingsModal: React.FC<{
               />
             </svg>
           </div>
+
+          {/* Sort Cache Order Floating Drag Ghost */}
+          {cacheSortDragState && (
+            <OverlayPortal id="cache-sort-row-drag-ghost">
+              {({ zIndex: ghostZ }) => {
+                const draggedKey = cacheSortDragState.entryId;
+                const isOther = draggedKey === BLUEPRINT_CACHE_OTHER_KEY;
+                const badgeLabel = isOther ? 'Other' : draggedKey;
+                const tradeLabel = isOther
+                  ? 'Other / Unlisted Trades & Untitled'
+                  : getDisciplineTradeName(draggedKey);
+                return (
+                  <div
+                    style={{
+                      zIndex: Math.max(ghostZ, OVERLAY_TIER_Z.TOAST),
+                      left: cacheSortDragState.pointerX - cacheSortDragState.rowOffsetX,
+                      top: cacheSortDragState.pointerY - cacheSortDragState.rowOffsetY,
+                      width: cacheSortDragState.rowWidth,
+                    }}
+                    className="fixed pointer-events-none px-2.5 py-1.5 rounded-md bg-white border-2 border-blue-500 shadow-2xl opacity-80 flex items-center gap-2 text-xs select-none"
+                  >
+                    <GripVertical className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span
+                      className={`inline-flex items-center justify-center min-w-[28px] px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold shrink-0 ${
+                        isOther
+                          ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                          : 'bg-blue-50 text-blue-800 border border-blue-200'
+                      }`}
+                    >
+                      {badgeLabel}
+                    </span>
+                    <span className="font-medium text-slate-900 truncate">{tradeLabel}</span>
+                  </div>
+                );
+              }}
+            </OverlayPortal>
+          )}
+
+          {/* Sort Cache Order Right-Click Context Menu */}
+          {cacheSortContextMenu && (
+            <OverlayPortal id="cache-sort-context-menu">
+              {({ zIndex: menuZ }) => {
+                const { key, idx, x, y } = cacheSortContextMenu;
+                const isOther = key === BLUEPRINT_CACHE_OTHER_KEY;
+                const otherIdx = blueprintCacheSortOrder.indexOf(BLUEPRINT_CACHE_OTHER_KEY);
+                const lastIdx = blueprintCacheSortOrder.length - 1;
+                const displayLabel = isOther
+                  ? 'Other'
+                  : `${key} — ${getDisciplineTradeName(key)}`;
+
+                return (
+                  <div
+                    data-cache-sort-context-menu="true"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onContextMenu={(e) => e.preventDefault()}
+                    style={{
+                      zIndex: Math.max(menuZ, OVERLAY_TIER_Z.TOAST),
+                      left: x,
+                      top: y,
+                    }}
+                    className="fixed w-48 py-1 rounded-md bg-white border border-slate-200 shadow-xl text-xs text-slate-800 select-none"
+                  >
+                    <div className="px-2.5 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider truncate border-b border-slate-100">
+                      {displayLabel}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => {
+                        handleMoveBlueprintCacheSortEntry(idx, 0);
+                        setCacheSortContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-slate-800 transition-colors"
+                    >
+                      <ChevronsUp className="w-3.5 h-3.5 shrink-0" />
+                      <span>Move to Top</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => {
+                        handleMoveBlueprintCacheSortEntry(idx, idx - 1);
+                        setCacheSortContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-slate-800 transition-colors"
+                    >
+                      <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                      <span>Move Up</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === lastIdx}
+                      onClick={() => {
+                        handleMoveBlueprintCacheSortEntry(idx, idx + 1);
+                        setCacheSortContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-slate-800 transition-colors"
+                    >
+                      <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                      <span>Move Down</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === lastIdx}
+                      onClick={() => {
+                        handleMoveBlueprintCacheSortEntry(idx, lastIdx);
+                        setCacheSortContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-slate-800 transition-colors"
+                    >
+                      <ChevronsDown className="w-3.5 h-3.5 shrink-0" />
+                      <span>Move to Bottom</span>
+                    </button>
+
+                    {!isOther && otherIdx >= 0 && (
+                      <>
+                        <div className="my-1 border-t border-slate-100" />
+                        <button
+                          type="button"
+                          disabled={idx === otherIdx - 1}
+                          onClick={() => {
+                            handleMoveBlueprintCacheSortRelativeToOther(key, 'above');
+                            setCacheSortContextMenu(null);
+                          }}
+                          className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-amber-50 hover:text-amber-900 disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-slate-800 transition-colors"
+                        >
+                          <ArrowUpDown className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                          <span>Move Above &ldquo;Other&rdquo;</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === otherIdx + 1}
+                          onClick={() => {
+                            handleMoveBlueprintCacheSortRelativeToOther(key, 'below');
+                            setCacheSortContextMenu(null);
+                          }}
+                          className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-amber-50 hover:text-amber-900 disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-slate-800 transition-colors"
+                        >
+                          <ArrowUpDown className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                          <span>Move Below &ldquo;Other&rdquo;</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                );
+              }}
+            </OverlayPortal>
+          )}
+
+          {/* Persistent "Show me where" Spotlight & Callout for [data-pages-button-target="true"] */}
+          {pagesButtonSpotlightRect && (
+            <OverlayPortal id="pages-button-spotlight">
+              {({ zIndex: spotZ }) => {
+                const pad = 4;
+                const ringLeft = pagesButtonSpotlightRect.left - pad;
+                const ringTop = pagesButtonSpotlightRect.top - pad;
+                const ringWidth = pagesButtonSpotlightRect.width + pad * 2;
+                const ringHeight = pagesButtonSpotlightRect.height + pad * 2;
+                const centerX = pagesButtonSpotlightRect.left + pagesButtonSpotlightRect.width / 2;
+                const calloutWidth = 284;
+                const calloutLeft = Math.max(
+                  8,
+                  Math.min(
+                    Math.round(centerX - calloutWidth / 2),
+                    (typeof window !== 'undefined' ? window.innerWidth : 1280) - calloutWidth - 8
+                  )
+                );
+                const arrowOffsetX = Math.max(
+                  14,
+                  Math.min(calloutWidth - 14, Math.round(centerX - calloutLeft))
+                );
+                const calloutTop = ringTop + ringHeight + 8;
+
+                return (
+                  <div
+                    style={{ zIndex: Math.max(spotZ, OVERLAY_TIER_Z.TOAST) }}
+                    className="fixed inset-0 pointer-events-none select-none"
+                  >
+                    {/* Pulsing Blue Spotlight Ring */}
+                    <div
+                      style={{
+                        left: ringLeft,
+                        top: ringTop,
+                        width: ringWidth,
+                        height: ringHeight,
+                      }}
+                      className="fixed rounded-md ring-2 ring-blue-500 border-2 border-blue-600 shadow-[0_0_0_4px_rgba(37,99,235,0.28),0_0_18px_rgba(37,99,235,0.65)] animate-pulse"
+                    />
+
+                    {/* Floating Arrow Callout */}
+                    <div
+                      style={{
+                        left: calloutLeft,
+                        top: calloutTop,
+                        width: calloutWidth,
+                      }}
+                      className="fixed px-2.5 py-1.5 rounded-md bg-blue-600 text-white text-[11px] font-semibold shadow-xl border border-blue-400 flex items-center justify-center text-center leading-snug"
+                    >
+                      <span
+                        style={{ left: arrowOffsetX - 6 }}
+                        className="absolute -top-1.5 w-3 h-3 rotate-45 bg-blue-600 border-l border-t border-blue-400"
+                      />
+                      <span className="relative z-10">
+                        Click here to open Pages &amp; jump by trade letter
+                      </span>
+                    </div>
+                  </div>
+                );
+              }}
+            </OverlayPortal>
+          )}
         </div>
       )}
     </OverlayPortal>

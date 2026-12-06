@@ -3603,7 +3603,7 @@ class PageRenderCacheManager {
     const paintMs =
       pending.pdfJsLoadEndAt !== null
         ? Math.max(0, Math.round(nowPerf - pending.pdfJsLoadEndAt))
-        : Math.max(0, Math.round(nowPerf - pending.openStartAt));
+        : Math.max(0, Math.round(nowPerf - pending.openStartAt - pending.diskReadMs));
     const totalMs = Math.max(0, Math.round(nowPerf - pending.openStartAt));
     this.lastOpenedPdfTiming = {
       tabId,
