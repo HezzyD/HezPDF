@@ -566,44 +566,64 @@ pub fn run_pdfium_worker() -> i32 {
                 match pdfium.load_pdf_from_file(&path, None) {
                     Ok(doc) => {
                         let inspect_res = (|| -> Result<WorkerInspectResult, String> {
-                            let page_count_u16 = doc.pages().len();
+                            let doc_pages = doc.pages();
+                            let page_count_u16 = doc_pages.len();
                             let page_count = page_count_u16 as u32;
                             if page_count == 0 {
                                 return Err(format!("PDF file '{path}' contains no pages"));
                             }
 
+                            let page1 = doc_pages
+                                .get(0)
+                                .map_err(|e| format!("Failed to inspect page 1 of '{path}': {e}"))?;
+                            // FPDF_GetPageWidthF / FPDF_GetPageHeightF return post-rotation
+                            // displayed dimensions in points (matching PDF.js getViewport({ scale: 1 })).
+                            let page1_width_pt = page1.width().value;
+                            let page1_height_pt = page1.height().value;
+                            let page1_rotation = match page1.rotation() {
+                                Ok(PdfPageRenderRotation::Degrees90) => 90,
+                                Ok(PdfPageRenderRotation::Degrees180) => 180,
+                                Ok(PdfPageRenderRotation::Degrees270) => 270,
+                                _ => 0,
+                            };
+                            drop(page1);
+
                             let mut pages = Vec::with_capacity(page_count as usize);
-                            for idx in 0..page_count_u16 {
-                                let page = doc.pages().get(idx).map_err(|e| {
-                                    format!(
-                                        "Failed to inspect page {} of '{path}': {e}",
-                                        idx as u32 + 1
-                                    )
-                                })?;
-                                // FPDF_GetPageWidthF / FPDF_GetPageHeightF return post-rotation
-                                // displayed dimensions in points (matching PDF.js getViewport({ scale: 1 })).
-                                let width_pt = page.width().value;
-                                let height_pt = page.height().value;
-                                let rotation = match page.rotation() {
-                                    Ok(PdfPageRenderRotation::Degrees90) => 90,
-                                    Ok(PdfPageRenderRotation::Degrees180) => 180,
-                                    Ok(PdfPageRenderRotation::Degrees270) => 270,
-                                    _ => 0,
+                            pages.push(FastOpenPageDim {
+                                page_number: 1,
+                                width_pt: page1_width_pt,
+                                height_pt: page1_height_pt,
+                                rotation: page1_rotation,
+                            });
+
+                            // Query remaining pages via PdfPages::page_size (FPDF_GetPageSizeByIndexF)
+                            // so PDFium returns rotated visual dimensions without calling FPDF_LoadPage.
+                            for idx in 1..page_count_u16 {
+                                let (width_pt, height_pt) = match doc_pages.page_size(idx) {
+                                    Ok(rect) => {
+                                        let w = rect.width().value;
+                                        let h = rect.height().value;
+                                        if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
+                                            (w, h)
+                                        } else {
+                                            (page1_width_pt, page1_height_pt)
+                                        }
+                                    }
+                                    Err(_) => (page1_width_pt, page1_height_pt),
                                 };
                                 pages.push(FastOpenPageDim {
-                                    page_number: idx as u32 + 1,
+                                    page_number: (idx as u32) + 1,
                                     width_pt,
                                     height_pt,
-                                    rotation,
+                                    rotation: 0,
                                 });
                             }
 
-                            let first = &pages[0];
                             Ok(WorkerInspectResult {
                                 page_count,
-                                page1_width_pt: first.width_pt,
-                                page1_height_pt: first.height_pt,
-                                page1_rotation: first.rotation,
+                                page1_width_pt,
+                                page1_height_pt,
+                                page1_rotation,
                                 pages,
                             })
                         })();

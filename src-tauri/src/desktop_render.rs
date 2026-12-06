@@ -23,7 +23,7 @@ const MAX_DYNAMIC_CACHE_BUDGET_BYTES: u64 = 4096 * 1024 * 1024; // 4096 MiB (4 G
 const MIN_FREE_RAM_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 const RAM_CHECK_INTERVAL_MS: u64 = 250;
 const MAX_FG_QUEUE: usize = 24;
-const MAX_BG_PREFETCH_QUEUE: usize = 64;
+const MAX_BG_PREFETCH_QUEUE: usize = 128;
 const MAX_BG_L2_QUEUE: usize = 32;
 
 static NEXT_TEMP_DOC_ID: AtomicU64 = AtomicU64::new(1);
@@ -508,7 +508,19 @@ struct RenderJob {
     height_px: u32,
     clip: Option<ClipRect>,
     format: Option<String>,
+    bg_priority: u8,
     delivery: JobDelivery,
+}
+
+fn insert_bg_prefetch_sorted(queue: &mut VecDeque<RenderJob>, job: RenderJob) {
+    if let Some(idx) = queue
+        .iter()
+        .position(|existing| existing.bg_priority > job.bg_priority)
+    {
+        queue.insert(idx, job);
+    } else {
+        queue.push_back(job);
+    }
 }
 
 impl RenderJob {
@@ -1387,6 +1399,10 @@ impl RenderEngineState {
             return Err(err);
         }
 
+        let is_prefetch_high = tier.eq_ignore_ascii_case("prefetch");
+        let is_prefetch_low = tier.eq_ignore_ascii_case("prefetch-low");
+        let bg_priority = if is_prefetch_low { 2 } else { 0 };
+
         let (tx, rx) = oneshot::channel();
         let job = RenderJob {
             doc_key,
@@ -1396,6 +1412,7 @@ impl RenderEngineState {
             height_px,
             clip,
             format,
+            bg_priority,
             delivery: JobDelivery::Reply(tx),
         };
 
@@ -1429,7 +1446,7 @@ impl RenderEngineState {
                 }
             }
             state.fg_queue.push_back(job);
-        } else if tier.eq_ignore_ascii_case("prefetch") {
+        } else if is_prefetch_high || is_prefetch_low {
             let key = job.cache_key();
             if state.prefetch_keys.remove(&key) {
                 state
@@ -1448,11 +1465,7 @@ impl RenderEngineState {
                     }
                 }
             }
-            if let Some(idx) = state.bg_prefetch_queue.iter().position(|j| j.is_prefetch()) {
-                state.bg_prefetch_queue.insert(idx, job);
-            } else {
-                state.bg_prefetch_queue.push_back(job);
-            }
+            insert_bg_prefetch_sorted(&mut state.bg_prefetch_queue, job);
         } else {
             while state.bg_l2_queue.len() >= MAX_BG_L2_QUEUE {
                 if let Some(oldest) = state.bg_l2_queue.pop_front() {
@@ -1476,10 +1489,13 @@ impl RenderEngineState {
         width_px: u32,
         height_px: u32,
         clip: Option<ClipRect>,
+        priority: u8,
     ) -> Result<(), String> {
         if !self.pdfium_available.load(Ordering::Relaxed) {
             return Ok(());
         }
+
+        let bg_priority = priority.clamp(1, 3);
 
         let key = RenderCacheKey {
             doc_key: doc_key.clone(),
@@ -1510,13 +1526,30 @@ impl RenderEngineState {
             return Ok(());
         }
         if !state.prefetch_keys.insert(key.clone()) {
+            if let Some(old_idx) = state
+                .bg_prefetch_queue
+                .iter()
+                .position(|j| j.is_prefetch() && j.cache_key() == key)
+            {
+                if state.bg_prefetch_queue[old_idx].bg_priority > bg_priority {
+                    if let Some(mut promoted) = state.bg_prefetch_queue.remove(old_idx) {
+                        promoted.bg_priority = bg_priority;
+                        insert_bg_prefetch_sorted(&mut state.bg_prefetch_queue, promoted);
+                    }
+                }
+            }
             return Ok(());
         }
 
         while state.bg_prefetch_queue.len() >= MAX_BG_PREFETCH_QUEUE {
-            if let Some(idx) = state.bg_prefetch_queue.iter().position(|j| j.is_prefetch()) {
-                if let Some(oldest) = state.bg_prefetch_queue.remove(idx) {
-                    state.prefetch_keys.remove(&oldest.cache_key());
+            let can_drop_back = state
+                .bg_prefetch_queue
+                .back()
+                .map(|back| back.is_prefetch() && back.bg_priority >= bg_priority)
+                .unwrap_or(false);
+            if can_drop_back {
+                if let Some(dropped) = state.bg_prefetch_queue.pop_back() {
+                    state.prefetch_keys.remove(&dropped.cache_key());
                 }
             } else {
                 state.prefetch_keys.remove(&key);
@@ -1524,16 +1557,20 @@ impl RenderEngineState {
             }
         }
 
-        state.bg_prefetch_queue.push_back(RenderJob {
-            doc_key,
-            revision,
-            page_index,
-            width_px,
-            height_px,
-            clip,
-            format: None,
-            delivery: JobDelivery::PrefetchIntoCache,
-        });
+        insert_bg_prefetch_sorted(
+            &mut state.bg_prefetch_queue,
+            RenderJob {
+                doc_key,
+                revision,
+                page_index,
+                width_px,
+                height_px,
+                clip,
+                format: None,
+                bg_priority,
+                delivery: JobDelivery::PrefetchIntoCache,
+            },
+        );
         cvar.notify_all();
         Ok(())
     }
@@ -1767,13 +1804,22 @@ pub fn desktop_render_prefetch_region(
     clip_y: Option<i32>,
     clip_w: Option<u32>,
     clip_h: Option<u32>,
+    priority: Option<u8>,
 ) -> Result<(), String> {
     let clip = match (clip_x, clip_y, clip_w, clip_h) {
         (Some(x), Some(y), Some(w), Some(h)) => Some(ClipRect { x, y, w, h }),
         _ => None,
     };
 
-    state.enqueue_prefetch(doc_key, revision, page_index, width_px, height_px, clip)
+    state.enqueue_prefetch(
+        doc_key,
+        revision,
+        page_index,
+        width_px,
+        height_px,
+        clip,
+        priority.unwrap_or(3),
+    )
 }
 
 #[tauri::command]
@@ -2447,4 +2493,166 @@ pub async fn desktop_extract_hez_project_fast(
     })
     .await
     .map_err(|e| format!("HezProject fast extract task failed: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::ManuallyDrop;
+
+    fn make_headless_state() -> ManuallyDrop<RenderEngineState> {
+        ManuallyDrop::new(RenderEngineState {
+            pdfium_available: Arc::new(AtomicBool::new(true)),
+            pdfium_path: None,
+            pdfium_error: Arc::new(Mutex::new(None)),
+            foreground_workers: 0,
+            background_workers: 0,
+            docs: Arc::new(RwLock::new(HashMap::new())),
+            cache: Arc::new(Mutex::new(RustRenderCache::new(MIN_CACHE_BUDGET_BYTES))),
+            clean_hez_temp_files: Arc::new(Mutex::new(HashMap::new())),
+            queues: Arc::new((
+                Mutex::new(SharedPoolQueues {
+                    fg_inspect_queue: VecDeque::new(),
+                    fg_queue: VecDeque::new(),
+                    bg_prefetch_queue: VecDeque::new(),
+                    bg_l2_queue: VecDeque::new(),
+                    prefetch_keys: HashSet::new(),
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            worker_close_queues: Vec::new(),
+            _job_object: None,
+        })
+    }
+
+    #[test]
+    fn bg_prefetch_queue_orders_by_priority_and_preserves_fifo() {
+        let state = make_headless_state();
+
+        // Enqueue out of priority order: corridor (3), diagonal (2), adjacent (1), cardinal (0)
+        state
+            .enqueue_prefetch("doc".into(), 1, 30, 512, 512, None, 3)
+            .unwrap();
+        state
+            .enqueue_prefetch("doc".into(), 1, 31, 512, 512, None, 3)
+            .unwrap();
+        let _rx_diag_1 = state
+            .enqueue_render("doc".into(), 1, 20, 512, 512, None, None, "prefetch-low")
+            .unwrap();
+        let _rx_diag_2 = state
+            .enqueue_render("doc".into(), 1, 21, 512, 512, None, None, "prefetch-low")
+            .unwrap();
+        state
+            .enqueue_prefetch("doc".into(), 1, 10, 512, 512, None, 1)
+            .unwrap();
+        state
+            .enqueue_prefetch("doc".into(), 1, 11, 512, 512, None, 1)
+            .unwrap();
+        let _rx_card_1 = state
+            .enqueue_render("doc".into(), 1, 0, 512, 512, None, None, "prefetch")
+            .unwrap();
+        let _rx_card_2 = state
+            .enqueue_render("doc".into(), 1, 1, 512, 512, None, None, "prefetch")
+            .unwrap();
+
+        let q = state.queues.0.lock().unwrap();
+        let pages_and_prios: Vec<(u32, u8)> = q
+            .bg_prefetch_queue
+            .iter()
+            .map(|j| (j.page_index, j.bg_priority))
+            .collect();
+
+        assert_eq!(
+            pages_and_prios,
+            vec![
+                (0, 0),
+                (1, 0),
+                (10, 1),
+                (11, 1),
+                (20, 2),
+                (21, 2),
+                (30, 3),
+                (31, 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn corridor_flood_never_evicts_higher_priority_jobs() {
+        let state = make_headless_state();
+
+        let mut receivers = Vec::new();
+        // 32 Ring 1/2 cardinal (prio 0)
+        for p in 0..32 {
+            receivers.push(
+                state
+                    .enqueue_render("doc".into(), 1, p, 512, 512, None, None, "prefetch")
+                    .unwrap(),
+            );
+        }
+        // 64 Adjacent page tiles (prio 1)
+        for p in 100..164 {
+            state
+                .enqueue_prefetch("doc".into(), 1, p, 512, 512, None, 1)
+                .unwrap();
+        }
+        // 32 Ring 2 diagonal (prio 2) -> total = 128 = MAX_BG_PREFETCH_QUEUE
+        for p in 200..232 {
+            receivers.push(
+                state
+                    .enqueue_render("doc".into(), 1, p, 512, 512, None, None, "prefetch-low")
+                    .unwrap(),
+            );
+        }
+
+        assert_eq!(MAX_BG_PREFETCH_QUEUE, 128);
+        assert_eq!(
+            state.queues.0.lock().unwrap().bg_prefetch_queue.len(),
+            MAX_BG_PREFETCH_QUEUE
+        );
+
+        // Flood with 50 corridor tiles (prio 3): none may evict prio 0, 1, or 2
+        for p in 300..350 {
+            state
+                .enqueue_prefetch("doc".into(), 1, p, 512, 512, None, 3)
+                .unwrap();
+        }
+
+        let q = state.queues.0.lock().unwrap();
+        assert_eq!(q.bg_prefetch_queue.len(), 128);
+        assert!(q.bg_prefetch_queue.iter().all(|j| j.bg_priority <= 2));
+        assert_eq!(q.prefetch_keys.len(), 64);
+    }
+
+    #[test]
+    fn adjacent_and_gpu_promotions_evict_corridors_from_back() {
+        let state = make_headless_state();
+
+        // Fill queue with 128 corridor jobs (prio 3)
+        for p in 0..128 {
+            state
+                .enqueue_prefetch("doc".into(), 1, p, 512, 512, None, 3)
+                .unwrap();
+        }
+
+        // Enqueue an adjacent-page prefetch (prio 1) -> evicts page 127 (back corridor)
+        state
+            .enqueue_prefetch("doc".into(), 1, 500, 512, 512, None, 1)
+            .unwrap();
+
+        // Enqueue a Ring 2 diagonal promotion (prio 2) -> evicts page 126 (back corridor)
+        let _rx_diag = state
+            .enqueue_render("doc".into(), 1, 600, 512, 512, None, None, "prefetch-low")
+            .unwrap();
+
+        let q = state.queues.0.lock().unwrap();
+        assert_eq!(q.bg_prefetch_queue.len(), 128);
+        assert_eq!(q.bg_prefetch_queue[0].page_index, 500);
+        assert_eq!(q.bg_prefetch_queue[0].bg_priority, 1);
+        assert_eq!(q.bg_prefetch_queue[1].page_index, 600);
+        assert_eq!(q.bg_prefetch_queue[1].bg_priority, 2);
+        assert_eq!(q.bg_prefetch_queue.back().unwrap().page_index, 125);
+        assert_eq!(q.prefetch_keys.len(), 127);
+    }
 }
