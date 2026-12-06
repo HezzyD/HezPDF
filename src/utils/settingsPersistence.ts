@@ -4,6 +4,7 @@ import {
   DocumentViewMode,
   FormatPreset,
   GeneralAppSettings,
+  InspectZoomSettings,
   LineCapAlign,
   LineCapStyle,
   LineCapLinkSettings,
@@ -83,6 +84,7 @@ const KEYS = {
   pagesPanel: 'hezpdf.pagesPanel.v1',
   quickTagSettings: 'hezpdf.quickTagSettings.v1',
   generalSettings: 'hezpdf.generalSettings.v1',
+  inspectZoomSettings: 'hezpdf.inspectZoomSettings.v1',
   pageQueueHotkeys: 'hezpdf.pageQueueHotkeys.v1',
   stamps: 'hezpdf.stamps.v1',
   defaultsV2Applied: 'hezpdf.defaultsMigration.v2',
@@ -1267,6 +1269,61 @@ export function loadGeneralAppSettings(): GeneralAppSettings {
 export function saveGeneralAppSettings(settings: GeneralAppSettings): void {
   safeWriteJson(KEYS.generalSettings, settings);
 }
+
+export const DEFAULT_INSPECT_ZOOM_SETTINGS: InspectZoomSettings = {
+  default12ptPx: 24,
+  blueprint12ptPx: 24,
+  linked: true,
+};
+
+function sanitizeInspect12ptPx(val: unknown, fallback = 24): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.round(Math.max(12, Math.min(48, val)));
+}
+
+export function loadInspectZoomSettings(): InspectZoomSettings {
+  const saved = safeReadJson<Partial<InspectZoomSettings>>(KEYS.inspectZoomSettings);
+  if (!saved || typeof saved !== 'object') {
+    return { ...DEFAULT_INSPECT_ZOOM_SETTINGS };
+  }
+  const linked =
+    typeof saved.linked === 'boolean' ? saved.linked : DEFAULT_INSPECT_ZOOM_SETTINGS.linked;
+  const default12ptPx = sanitizeInspect12ptPx(
+    saved.default12ptPx,
+    DEFAULT_INSPECT_ZOOM_SETTINGS.default12ptPx
+  );
+  const blueprint12ptPx = linked
+    ? default12ptPx
+    : sanitizeInspect12ptPx(
+        saved.blueprint12ptPx,
+        DEFAULT_INSPECT_ZOOM_SETTINGS.blueprint12ptPx
+      );
+  return {
+    default12ptPx,
+    blueprint12ptPx,
+    linked,
+  };
+}
+
+export function saveInspectZoomSettings(settings: InspectZoomSettings): void {
+  const linked = Boolean(settings.linked);
+  const default12ptPx = sanitizeInspect12ptPx(
+    settings.default12ptPx,
+    DEFAULT_INSPECT_ZOOM_SETTINGS.default12ptPx
+  );
+  const blueprint12ptPx = linked
+    ? default12ptPx
+    : sanitizeInspect12ptPx(
+        settings.blueprint12ptPx,
+        DEFAULT_INSPECT_ZOOM_SETTINGS.blueprint12ptPx
+      );
+  safeWriteJson(KEYS.inspectZoomSettings, {
+    default12ptPx,
+    blueprint12ptPx,
+    linked,
+  });
+}
+
 
 export function resolveOutputPdfFilename(
   template: string,

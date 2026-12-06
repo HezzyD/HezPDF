@@ -138,6 +138,12 @@ export type ToolId =
 export type FitMode = 'custom' | 'fit-width' | 'fit-page';
 export type ZoomMode = 'actual' | 'fit-page' | 'fit-width' | 'fit-visible' | 'custom';
 
+export interface InspectZoomSettings {
+  default12ptPx: number;
+  blueprint12ptPx: number;
+  linked: boolean;
+}
+
 export type PaperUnit = 'in' | 'mm' | 'cm' | 'pt';
 export type DistanceUnit = 'in' | 'mm' | 'cm' | 'ft' | 'm' | 'pt';
 

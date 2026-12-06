@@ -22,7 +22,7 @@ export interface PdfiumRenderPageParams {
   clipY?: number;
   clipW?: number;
   clipH?: number;
-  tier: 'fg' | 'l2';
+  tier: 'fg' | 'l2' | 'prefetch';
 }
 
 export interface PdfiumPrefetchRegionParams {
@@ -3646,3 +3646,24 @@ export function prefetchPdfiumRegion(params: PdfiumPrefetchRegionParams): Promis
 export function cancelPdfiumPrefetch(docKey: string): Promise<void> {
   return pageRenderCache.cancelPdfiumPrefetch(docKey);
 }
+
+export function computeInspectZoomScale(target12ptPx: number): number {
+  const clamped = Math.max(
+    12,
+    Math.min(48, Number.isFinite(target12ptPx) ? target12ptPx : 24)
+  );
+  return Math.round((clamped / 12) * 10000) / 10000;
+}
+
+export function resolveInspectBackingScale(
+  inspectScale: number,
+  pageWidthPt: number,
+  pageHeightPt: number,
+  dpr: number
+): number {
+  const safeInspect = Number.isFinite(inspectScale) && inspectScale > 0 ? inspectScale : 2;
+  const safeDpr = Math.max(1, Number.isFinite(dpr) ? dpr : 1);
+  const maxEdgeScale = 8192 / (Math.max(1, pageWidthPt, pageHeightPt) * safeDpr);
+  return Math.round(Math.min(safeInspect, maxEdgeScale) * 10000) / 10000;
+}
+

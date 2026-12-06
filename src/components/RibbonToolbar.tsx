@@ -85,6 +85,7 @@ import {
   DistanceUnit,
   FormatPreset,
   FractionPrecision,
+  InspectZoomSettings,
   LayerDirection,
   LineCapAlign,
   LineCapLinkSettings,
@@ -144,7 +145,10 @@ import { getStampSymbolById, stampColorToRgba } from '../utils/stampSymbols';
 import { StampSymbolSvg } from './StampSymbolSvg';
 import { OverlayPortal, TOOLBAR_TIER_Z } from '../utils/uiStacking';
 import { markRibbonPointerInteraction } from '../utils/richText';
-import { DEFAULT_QUICK_TAG_SETTINGS } from '../utils/settingsPersistence';
+import {
+  DEFAULT_INSPECT_ZOOM_SETTINGS,
+  DEFAULT_QUICK_TAG_SETTINGS,
+} from '../utils/settingsPersistence';
 
 export function isCreationToolId(tool: ToolId): boolean {
   return (
@@ -209,6 +213,10 @@ interface RibbonToolbarProps {
   scale: number;
   minScale?: number;
   onZoomStep: (delta: number) => void;
+  inspectZoomSettings: InspectZoomSettings;
+  onUpdateInspectZoomSettings: (patch: Partial<InspectZoomSettings>) => void;
+  inspectScale: number;
+  onInspectZoom: () => void;
   nudgeStepPt: number;
   onNudgeStepChange: (pt: number) => void;
   globalSnapEnabled: boolean;
@@ -927,6 +935,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   scale,
   minScale = 0.5,
   onZoomStep,
+  inspectZoomSettings = DEFAULT_INSPECT_ZOOM_SETTINGS,
+  onUpdateInspectZoomSettings,
+  inspectScale = 2,
+  onInspectZoom,
   nudgeStepPt,
   onNudgeStepChange,
   globalSnapEnabled,
@@ -2872,7 +2884,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 onClick={(e) => {
                   if (!zoomMenuOpen) {
                     setZoomMenuPos(
-                      computeFixedRightPos(zoomWrapRef.current || e.currentTarget, 192)
+                      computeFixedRightPos(zoomWrapRef.current || e.currentTarget, 224)
                     );
                     setCustomZoomDraft(String(Math.round(scale * 100)));
                   }
@@ -2896,10 +2908,24 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => onZoomStep(0.15)}
+                onClick={() => {
+                  if (scale < inspectScale - 0.01) {
+                    onInspectZoom();
+                  } else {
+                    onZoomStep(0.15);
+                  }
+                }}
                 className="flex items-center justify-center w-5 h-6 p-0 hover:bg-slate-100 text-slate-700 transition-colors"
-                title="Zoom In"
-                aria-label="Zoom In"
+                title={
+                  scale < inspectScale - 0.01
+                    ? `Inspect Zoom (${Math.round(inspectScale * 100)}%)`
+                    : 'Zoom In'
+                }
+                aria-label={
+                  scale < inspectScale - 0.01
+                    ? `Inspect Zoom (${Math.round(inspectScale * 100)}%)`
+                    : 'Zoom In'
+                }
               >
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
@@ -2911,7 +2937,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   ref={zoomMenuRef}
                   onPointerDownCapture={bringToFront}
                   style={{ top: zoomMenuPos.top, left: zoomMenuPos.left, zIndex }}
-                  className="fixed w-48 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-left text-xs text-slate-700"
+                  className="fixed w-56 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-left text-xs text-slate-700"
                 >
                 <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
                   Page Fit
@@ -2992,6 +3018,229 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       {pct}%
                     </button>
                   ))}
+                </div>
+
+                <div className="my-1 border-t border-slate-100" />
+                <div className="px-2 pt-0.5 pb-1">
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                      Inspect Zoom
+                    </span>
+                    <span className="text-[10px] font-medium text-slate-400">
+                      12pt size
+                    </span>
+                  </div>
+                  {(() => {
+                    const defPx = Math.max(
+                      12,
+                      Math.min(48, Math.round(inspectZoomSettings.default12ptPx || 24))
+                    );
+                    const bpPx = Math.max(
+                      12,
+                      Math.min(48, Math.round(inspectZoomSettings.blueprint12ptPx || 24))
+                    );
+                    const isLinked = Boolean(inspectZoomSettings.linked);
+
+                    const commitRowPx = (mode: 'default' | 'blueprint', rawPx: number) => {
+                      if (!Number.isFinite(rawPx)) return;
+                      const clamped = Math.max(12, Math.min(48, Math.round(rawPx)));
+                      if (isLinked) {
+                        onUpdateInspectZoomSettings({
+                          default12ptPx: clamped,
+                          blueprint12ptPx: clamped,
+                        });
+                      } else if (mode === 'default') {
+                        onUpdateInspectZoomSettings({ default12ptPx: clamped });
+                      } else {
+                        onUpdateInspectZoomSettings({ blueprint12ptPx: clamped });
+                      }
+                    };
+
+                    const handleToggleInspectLink = () => {
+                      if (isLinked) {
+                        onUpdateInspectZoomSettings({ linked: false });
+                      } else {
+                        const activePx = isBlueprintMode ? bpPx : defPx;
+                        onUpdateInspectZoomSettings({
+                          linked: true,
+                          default12ptPx: activePx,
+                          blueprint12ptPx: activePx,
+                        });
+                      }
+                    };
+
+                    return (
+                      <div className="flex items-center gap-0.5">
+                        <div className="flex flex-col justify-center gap-1 flex-1 min-w-0">
+                          {/* Row 1: Default */}
+                          <div className="flex items-center justify-between gap-1 h-[22px]">
+                            <span
+                              className={`text-[10px] w-11 truncate ${
+                                !isBlueprintMode
+                                  ? 'text-blue-700 font-semibold'
+                                  : 'text-slate-500 font-medium'
+                              }`}
+                            >
+                              Default
+                            </span>
+                            <div className="flex items-center border border-slate-300 rounded bg-white overflow-hidden h-[20px]">
+                              <button
+                                type="button"
+                                disabled={defPx <= 12}
+                                onClick={() => commitRowPx('default', defPx - 1)}
+                                title="Decrease Default Inspect 12pt size"
+                                className="w-4 h-full flex items-center justify-center text-[11px] font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                -
+                              </button>
+                              <input
+                                type="number"
+                                min={12}
+                                max={48}
+                                step={1}
+                                aria-label="Default Inspect 12pt pixel size"
+                                value={defPx}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onChange={(e) => {
+                                  const v = parseInt(e.target.value, 10);
+                                  if (Number.isFinite(v)) {
+                                    commitRowPx('default', v);
+                                  }
+                                }}
+                                className="w-7 h-full text-center text-[11px] font-mono tabular-nums text-slate-900 bg-transparent border-x border-slate-200 focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                              />
+                              <button
+                                type="button"
+                                disabled={defPx >= 48}
+                                onClick={() => commitRowPx('default', defPx + 1)}
+                                title="Increase Default Inspect 12pt size"
+                                className="w-4 h-full flex items-center justify-center text-[11px] font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                +
+                              </button>
+                            </div>
+                            <span className="w-9 text-right text-[10px] font-mono tabular-nums text-slate-500">
+                              {Math.round((defPx / 12) * 100)}%
+                            </span>
+                          </div>
+
+                          {/* Row 2: Blueprint */}
+                          <div className="flex items-center justify-between gap-1 h-[22px]">
+                            <span
+                              className={`text-[10px] w-11 truncate ${
+                                isBlueprintMode
+                                  ? 'text-blue-700 font-semibold'
+                                  : 'text-slate-500 font-medium'
+                              }`}
+                            >
+                              Blueprint
+                            </span>
+                            <div className="flex items-center border border-slate-300 rounded bg-white overflow-hidden h-[20px]">
+                              <button
+                                type="button"
+                                disabled={bpPx <= 12}
+                                onClick={() => commitRowPx('blueprint', bpPx - 1)}
+                                title="Decrease Blueprint Inspect 12pt size"
+                                className="w-4 h-full flex items-center justify-center text-[11px] font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                -
+                              </button>
+                              <input
+                                type="number"
+                                min={12}
+                                max={48}
+                                step={1}
+                                aria-label="Blueprint Inspect 12pt pixel size"
+                                value={bpPx}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onChange={(e) => {
+                                  const v = parseInt(e.target.value, 10);
+                                  if (Number.isFinite(v)) {
+                                    commitRowPx('blueprint', v);
+                                  }
+                                }}
+                                className="w-7 h-full text-center text-[11px] font-mono tabular-nums text-slate-900 bg-transparent border-x border-slate-200 focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                              />
+                              <button
+                                type="button"
+                                disabled={bpPx >= 48}
+                                onClick={() => commitRowPx('blueprint', bpPx + 1)}
+                                title="Increase Blueprint Inspect 12pt size"
+                                className="w-4 h-full flex items-center justify-center text-[11px] font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                +
+                              </button>
+                            </div>
+                            <span className="w-9 text-right text-[10px] font-mono tabular-nums text-slate-500">
+                              {Math.round((bpPx / 12) * 100)}%
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Vertical SVG Bracket & Circular Link/Unlink Button */}
+                        <div className="relative flex items-center justify-center w-[24px] h-[52px] shrink-0">
+                          <svg
+                            width="24"
+                            height="52"
+                            viewBox="0 0 24 52"
+                            fill="none"
+                            className="absolute inset-0 pointer-events-none"
+                          >
+                            {isLinked ? (
+                              <path
+                                d="M 1 12 L 12 12 L 12 40 L 1 40"
+                                stroke="#2563EB"
+                                strokeWidth="1.6"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              />
+                            ) : (
+                              <>
+                                <path
+                                  d="M 1 12 L 12 12 L 12 17"
+                                  stroke="#94A3B8"
+                                  strokeWidth="1.4"
+                                  strokeDasharray="2.5 2"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                />
+                                <path
+                                  d="M 12 35 L 12 40 L 1 40"
+                                  stroke="#94A3B8"
+                                  strokeWidth="1.4"
+                                  strokeDasharray="2.5 2"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                />
+                              </>
+                            )}
+                          </svg>
+                          <button
+                            type="button"
+                            onClick={handleToggleInspectLink}
+                            title={
+                              isLinked
+                                ? 'Default & Blueprint Inspect Zoom linked (click to unlink)'
+                                : 'Default & Blueprint Inspect Zoom unlinked (click to link)'
+                            }
+                            aria-pressed={isLinked}
+                            style={{ zIndex: TOOLBAR_TIER_Z.LOCAL_CONTROL }}
+                            className={`relative w-[20px] h-[20px] rounded-full flex items-center justify-center border transition-colors shadow-sm ${
+                              isLinked
+                                ? 'bg-blue-50 border-blue-500 text-blue-700 hover:bg-blue-100'
+                                : 'bg-white border-slate-300 text-slate-400 hover:text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            {isLinked ? (
+                              <Link className="w-3 h-3" />
+                            ) : (
+                              <Unlink className="w-3 h-3" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="my-1 border-t border-slate-100" />
