@@ -185,7 +185,7 @@ export interface HezPdfDesktopBridge {
     clipY?: number;
     clipW?: number;
     clipH?: number;
-    tier: 'fg' | 'l2';
+    tier: 'fg' | 'l2' | 'prefetch';
   }) => Promise<ArrayBuffer>;
   prefetchPageRegion?: (params: {
     docKey: string;

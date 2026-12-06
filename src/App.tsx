@@ -47,6 +47,7 @@ import {
   FormatPreset,
   GeneralAppSettings,
   ImportedPageGroup,
+  InspectZoomSettings,
   LayerDirection,
   LineCapAlign,
   LineCapLinkSettings,
@@ -145,6 +146,7 @@ import {
   loadDistanceScale,
   loadGeneralAppSettings,
   loadGlobalSnapEnabled,
+  loadInspectZoomSettings,
   loadMeasureSettings,
   loadNudgeStepPt,
   loadPageQueueHotkeys,
@@ -171,6 +173,7 @@ import {
   saveDistanceScale,
   saveGeneralAppSettings,
   saveGlobalSnapEnabled,
+  saveInspectZoomSettings,
   saveMeasureSettings,
   saveNudgeStepPt,
   savePageQueueHotkeys,
@@ -245,7 +248,7 @@ import {
   setSnapTargetRamPageCap,
   subscribeSnapIndexProgress,
 } from './utils/snapTargetQueue';
-import { pageRenderCache } from './utils/pageRenderCache';
+import { computeInspectZoomScale, pageRenderCache } from './utils/pageRenderCache';
 import {
   deleteUndoBlob,
   deleteUndoBlobs,
@@ -1690,6 +1693,60 @@ export default function App() {
   );
   const generalSettingsRef = useRef<GeneralAppSettings>(generalSettings);
   generalSettingsRef.current = generalSettings;
+  const [inspectZoomSettings, setInspectZoomSettings] = useState<InspectZoomSettings>(() =>
+    loadInspectZoomSettings()
+  );
+  const handleUpdateInspectZoomSettings = useCallback((patch: Partial<InspectZoomSettings>) => {
+    setInspectZoomSettings((prev) => {
+      const next: InspectZoomSettings = {
+        default12ptPx: Math.max(
+          12,
+          Math.min(
+            48,
+            Math.round(
+              typeof patch.default12ptPx === 'number' && Number.isFinite(patch.default12ptPx)
+                ? patch.default12ptPx
+                : prev.default12ptPx
+            )
+          )
+        ),
+        blueprint12ptPx: Math.max(
+          12,
+          Math.min(
+            48,
+            Math.round(
+              typeof patch.blueprint12ptPx === 'number' && Number.isFinite(patch.blueprint12ptPx)
+                ? patch.blueprint12ptPx
+                : prev.blueprint12ptPx
+            )
+          )
+        ),
+        linked: typeof patch.linked === 'boolean' ? patch.linked : prev.linked,
+      };
+      saveInspectZoomSettings(next);
+      return next;
+    });
+  }, []);
+  const activeInspect12ptPx =
+    viewMode === 'blueprint'
+      ? inspectZoomSettings.blueprint12ptPx
+      : inspectZoomSettings.default12ptPx;
+  const inspectScale = useMemo(
+    () => computeInspectZoomScale(activeInspect12ptPx),
+    [activeInspect12ptPx]
+  );
+  const [isAltLoupeActive, setIsAltLoupeActive] = useState<boolean>(false);
+  const preInspectViewStateRef = useRef<{
+    scale: number;
+    fitMode: FitMode;
+    zoomMode: ZoomMode;
+  } | null>(null);
+  const altLoupeRestoreStateRef = useRef<{
+    scale: number;
+    fitMode: FitMode;
+    zoomMode: ZoomMode;
+  } | null>(null);
+  const lastViewportCursorClientRef = useRef<{ clientX: number; clientY: number } | null>(null);
   const [pagesPanelAnchor, setPagesPanelAnchor] = useState<{ x: number; y: number }>({
     x: 320,
     y: 120,
@@ -2409,6 +2466,9 @@ export default function App() {
           setTextSelectCopyFormat('plain');
         }
       }
+      if (syncAll || key === 'hezpdf.inspectZoomSettings.v1') {
+        setInspectZoomSettings(loadInspectZoomSettings());
+      }
     };
 
     window.addEventListener('storage', handleStorage);
@@ -2548,6 +2608,7 @@ export default function App() {
     fallbackScrollLeft: number;
     fallbackScrollTop: number;
   } | null>(null);
+  const programmaticZoomSettleRef = useRef<number>(0);
   const panStateRef = useRef<{
     active: boolean;
     startX: number;
@@ -4804,6 +4865,12 @@ export default function App() {
     const oldScale = scaleRef.current;
     if (!force && Math.abs(nextScale - oldScale) < 0.0005) return;
 
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
+    programmaticZoomSettleRef.current = performance.now() + 120;
+
     const vpRect = vp.getBoundingClientRect();
     const centerXInVp = vp.clientWidth / 2;
     const centerYInVp = vp.clientHeight / 2;
@@ -4857,8 +4924,96 @@ export default function App() {
       };
     }
 
+    const anchorPageNum = pendingZoomAnchorRef.current.pageNum;
+    if (anchorPageNum > 0 && anchorPageNum !== currentPageRef.current) {
+      currentPageRef.current = anchorPageNum;
+      setCurrentPage(anchorPageNum);
+    }
+
     pageRenderCache.notifyUserActivity();
   }, []);
+
+  const captureCursorOrCenterZoomAnchor = useCallback(
+    (nextScale: number, force = false) => {
+      if (pendingScrollRestoreRef.current) return;
+      const vp = viewportRef.current;
+      if (!vp) return;
+      const oldScale = scaleRef.current;
+      if (!force && Math.abs(nextScale - oldScale) < 0.0005) return;
+
+      const vpRect = vp.getBoundingClientRect();
+      const cursor = lastViewportCursorClientRef.current;
+      const isCursorInsideVp =
+        cursor !== null &&
+        cursor.clientX >= vpRect.left &&
+        cursor.clientX <= vpRect.right &&
+        cursor.clientY >= vpRect.top &&
+        cursor.clientY <= vpRect.bottom;
+
+      if (!isCursorInsideVp || !cursor) {
+        captureViewportCenterZoomAnchor(nextScale, force);
+        return;
+      }
+
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+      programmaticZoomSettleRef.current = performance.now() + 120;
+
+      const mouseX = cursor.clientX - vpRect.left;
+      const mouseY = cursor.clientY - vpRect.top;
+      const safeOldScale = Math.max(0.01, oldScale);
+      const pointX = (mouseX + vp.scrollLeft) / safeOldScale;
+      const pointY = (mouseY + vp.scrollTop) / safeOldScale;
+      const fallbackScrollLeft = Math.max(0, pointX * nextScale - mouseX);
+      const fallbackScrollTop = Math.max(0, pointY * nextScale - mouseY);
+
+      let targetPage = -1;
+      let bestDist = Infinity;
+      for (const [pStr, el] of Object.entries(pageRefs.current)) {
+        if (!el) continue;
+        const r = el.getBoundingClientRect();
+        if (cursor.clientY >= r.top && cursor.clientY <= r.bottom) {
+          targetPage = Number(pStr);
+          bestDist = 0;
+          break;
+        }
+        const dist = cursor.clientY < r.top ? r.top - cursor.clientY : cursor.clientY - r.bottom;
+        if (dist < bestDist) {
+          bestDist = dist;
+          targetPage = Number(pStr);
+        }
+      }
+
+      const targetEl = targetPage > 0 ? pageRefs.current[targetPage] : null;
+      if (targetEl) {
+        const pRect = targetEl.getBoundingClientRect();
+        pendingZoomAnchorRef.current = {
+          pageNum: targetPage,
+          relX: (cursor.clientX - pRect.left) / Math.max(1, pRect.width),
+          relY: (cursor.clientY - pRect.top) / Math.max(1, pRect.height),
+          mouseXInVp: mouseX,
+          mouseYInVp: mouseY,
+          fallbackScrollLeft,
+          fallbackScrollTop,
+        };
+      } else {
+        pendingZoomAnchorRef.current = {
+          pageNum: -1,
+          relX: 0,
+          relY: 0,
+          mouseXInVp: mouseX,
+          mouseYInVp: mouseY,
+          fallbackScrollLeft,
+          fallbackScrollTop,
+        };
+      }
+
+      pageRenderCache.notifyUserActivity();
+    },
+    [captureViewportCenterZoomAnchor]
+  );
 
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
     width: 0,
@@ -4953,7 +5108,33 @@ export default function App() {
       if (mode === 'custom') return;
       const vpEl = viewportRef.current;
       if (!vpEl) return;
-      const dim = pageDimensions[currentPage] || pageDimensions[1] || { width: 612, height: 792 };
+
+      let targetPage = currentPageRef.current || currentPage;
+      if (!pendingScrollRestoreRef.current && !isRestoringViewRef.current) {
+        const vpRect = vpEl.getBoundingClientRect();
+        const centerClientY = vpRect.top + vpEl.clientHeight / 2;
+        let bestPage = -1;
+        let bestDist = Infinity;
+        for (const [pStr, el] of Object.entries(pageRefs.current)) {
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          if (centerClientY >= r.top && centerClientY <= r.bottom) {
+            bestPage = Number(pStr);
+            bestDist = 0;
+            break;
+          }
+          const dist = centerClientY < r.top ? r.top - centerClientY : centerClientY - r.bottom;
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestPage = Number(pStr);
+          }
+        }
+        if (bestPage > 0) {
+          targetPage = bestPage;
+        }
+      }
+
+      const dim = pageDimensions[targetPage] || pageDimensions[1] || { width: 612, height: 792 };
       // Fit Width uses p-2 (8px per side + 4px buffer = 20px) so the PDF hugs window edges cleanly
       const padOffset = mode === 'fit-width' ? 20 : 96;
       const availW = Math.max(240, vpEl.clientWidth - padOffset);
@@ -4978,7 +5159,7 @@ export default function App() {
           setScale(next);
           setRenderScale(next);
         } else if ((mode === 'fit-width' || mode === 'fit-page') && !isRestoringViewRef.current) {
-          centerPageHorizontally(currentPage);
+          centerPageHorizontally(targetPage);
         }
       }
     },
@@ -5028,6 +5209,74 @@ export default function App() {
     },
     [currentPage, pageDimensions, fitMode, recalculateFitScale, captureViewportCenterZoomAnchor]
   );
+
+  const handleInspectZoom = useCallback(() => {
+    const minManual = getMinManualScale();
+    const target = Number(Math.max(minManual, Math.min(32.0, inspectScale)).toFixed(3));
+    if (scaleRef.current < target - 0.01) {
+      preInspectViewStateRef.current = {
+        scale: scaleRef.current,
+        fitMode,
+        zoomMode,
+      };
+    }
+    captureCursorOrCenterZoomAnchor(target, true);
+    isWheelZoomRef.current = false;
+    scaleRef.current = target;
+    setFitMode('custom');
+    setZoomMode('custom');
+    setScale(target);
+    setRenderScale(target);
+  }, [inspectScale, fitMode, zoomMode, getMinManualScale, captureCursorOrCenterZoomAnchor]);
+
+  const handleToggleInspectZoom = useCallback(() => {
+    const minManual = getMinManualScale();
+    const target = Number(Math.max(minManual, Math.min(32.0, inspectScale)).toFixed(3));
+    if (Math.abs(scaleRef.current - target) > 0.01) {
+      preInspectViewStateRef.current = {
+        scale: scaleRef.current,
+        fitMode,
+        zoomMode,
+      };
+      captureCursorOrCenterZoomAnchor(target, true);
+      isWheelZoomRef.current = false;
+      scaleRef.current = target;
+      setFitMode('custom');
+      setZoomMode('custom');
+      setScale(target);
+      setRenderScale(target);
+      return;
+    }
+
+    const saved = preInspectViewStateRef.current;
+    preInspectViewStateRef.current = null;
+    if (saved) {
+      if (saved.fitMode === 'fit-width' || saved.fitMode === 'fit-page') {
+        setFitMode(saved.fitMode);
+        setZoomMode(saved.zoomMode);
+        recalculateFitScale(saved.fitMode, true);
+        return;
+      }
+      const restored = Number(Math.max(minManual, Math.min(32.0, saved.scale)).toFixed(3));
+      captureCursorOrCenterZoomAnchor(restored, true);
+      isWheelZoomRef.current = false;
+      scaleRef.current = restored;
+      setFitMode(saved.fitMode);
+      setZoomMode(saved.zoomMode);
+      setScale(restored);
+      setRenderScale(restored);
+    } else {
+      applyZoomMode('fit-width');
+    }
+  }, [
+    inspectScale,
+    fitMode,
+    zoomMode,
+    getMinManualScale,
+    captureCursorOrCenterZoomAnchor,
+    recalculateFitScale,
+    applyZoomMode,
+  ]);
 
   // ResizeObserver for responsive Fit Width / Fit Page recalculation and dynamic minScale tracking
   useEffect(() => {
@@ -5146,6 +5395,7 @@ export default function App() {
         ));
     if (anchor && vp) {
       pendingZoomAnchorRef.current = null;
+      programmaticZoomSettleRef.current = performance.now() + 120;
       const pageEl = anchor.pageNum > 0 ? pageRefs.current[anchor.pageNum] : null;
       if (pageEl) {
         const vpRect = vp.getBoundingClientRect();
@@ -5155,13 +5405,35 @@ export default function App() {
         const targetClientX = vpRect.left + anchor.mouseXInVp;
         const targetClientY = vpRect.top + anchor.mouseYInVp;
         vp.scrollLeft = vp.scrollLeft + (currClientX - targetClientX);
-        vp.scrollTop = vp.scrollTop + (currClientY - targetClientY);
+        let nextScrollTop = vp.scrollTop + (currClientY - targetClientY);
+        if (fitMode === 'fit-width' || fitMode === 'fit-page') {
+          const pageTop = vp.scrollTop + (pRect.top - vpRect.top);
+          const pageBottom = pageTop + pRect.height;
+          if (pRect.height <= vp.clientHeight) {
+            nextScrollTop = pageTop + pRect.height / 2 - vp.clientHeight / 2;
+          } else {
+            const minCenterY = Math.min(pageTop + 4, pageTop + pRect.height / 2);
+            const maxCenterY = Math.max(pageBottom - 4, pageTop + pRect.height / 2);
+            nextScrollTop = Math.max(
+              minCenterY - vp.clientHeight / 2,
+              Math.min(maxCenterY - vp.clientHeight / 2, nextScrollTop)
+            );
+          }
+        }
+        vp.scrollTop = Math.max(0, nextScrollTop);
       } else {
         vp.scrollLeft = anchor.fallbackScrollLeft;
         vp.scrollTop = anchor.fallbackScrollTop;
       }
+      const targetAnchorPage = anchor.pageNum > 0 ? anchor.pageNum : currentPage;
       if ((fitMode === 'fit-width' || fitMode === 'fit-page') && !isRestoringViewRef.current) {
-        centerPageHorizontally(currentPage);
+        centerPageHorizontally(targetAnchorPage);
+      }
+      if (activeDocTabId) {
+        tabScrollMapRef.current[activeDocTabId] = {
+          left: vp.scrollLeft,
+          top: vp.scrollTop,
+        };
       }
       return;
     }
@@ -5995,11 +6267,14 @@ export default function App() {
         nextPage = bordersGap ? curPage : nearestPage;
       }
 
-      if (nextPage !== curPage) {
+      const isProgrammaticZoomSettling = performance.now() < programmaticZoomSettleRef.current;
+      if (!isProgrammaticZoomSettling && nextPage !== curPage) {
+        currentPageRef.current = nextPage;
         setCurrentPage(nextPage);
       }
 
-      const anchorFirst = firstVisible ?? nextPage;
+      const effectivePage = isProgrammaticZoomSettling ? curPage : nextPage;
+      const anchorFirst = firstVisible ?? effectivePage;
       const anchorLast = lastVisible ?? anchorFirst;
       const nextStart = Math.max(1, anchorFirst - 2);
       const nextEnd = Math.min(numPages, anchorLast + 2);
@@ -6047,6 +6322,7 @@ export default function App() {
   };
 
   const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    lastViewportCursorClientRef.current = { clientX: e.clientX, clientY: e.clientY };
     const pan = panStateRef.current;
     if (!pan?.active) return;
     panPendingPosRef.current = { clientX: e.clientX, clientY: e.clientY };
@@ -19836,6 +20112,9 @@ export default function App() {
     hoveredAnnotRef.current = null;
     isHoveringPdfTextRef.current = false;
     lastHandTargetRef.current = null;
+    preInspectViewStateRef.current = null;
+    altLoupeRestoreStateRef.current = null;
+    setIsAltLoupeActive(false);
   }, [activeDocTabId]);
 
   useEffect(() => {
@@ -20328,6 +20607,31 @@ export default function App() {
         return;
       }
 
+      if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.shiftKey &&
+        lowerKey === 'z' &&
+        !e.repeat
+      ) {
+        if (
+          hasBlockingModal ||
+          isBusy ||
+          (!pdfDoc &&
+            !(
+              numPages > 0 &&
+              activeDocTabId &&
+              pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision)
+            ))
+        ) {
+          return;
+        }
+        e.preventDefault();
+        handleToggleInspectZoom();
+        return;
+      }
+
       if (isMod && lowerKey === 'a' && !e.shiftKey) {
         if (hasBlockingModal || !pdfDoc) {
           return;
@@ -20569,6 +20873,166 @@ export default function App() {
     currentPage,
     selectAllAnnotationsScoped,
     selectAllTextOnCurrentPage,
+    numPages,
+    pdfDocRevision,
+    handleToggleInspectZoom,
+  ]);
+
+  // Hold-Alt Spring-Loaded Inspect Loupe Pan when Hand tool is active
+  useEffect(() => {
+    const hasBlockingModalNow =
+      rotateModalOpen ||
+      pageModalMode !== null ||
+      signatureStampsModalScope !== null ||
+      clipboardModalOpen ||
+      fixScanModalOpen ||
+      ocrOptionsModalOpen ||
+      snapSettingsOpen ||
+      closeConfirmModalOpen ||
+      adjustSnapModalState.open ||
+      presetModalOpen ||
+      capListModalTool !== null ||
+      savedTextModalOpen ||
+      Boolean(formFieldPropsAnnotId) ||
+      Boolean(passwordPromptState) ||
+      Boolean(exportDiagnostic) ||
+      Boolean(exportSanitizationNotice) ||
+      printModalOpen ||
+      insertionModalOpen;
+
+    const restoreAltLoupeIfActive = () => {
+      const saved = altLoupeRestoreStateRef.current;
+      if (!saved) return;
+      altLoupeRestoreStateRef.current = null;
+      setIsAltLoupeActive(false);
+
+      if (saved.fitMode === 'fit-width' || saved.fitMode === 'fit-page') {
+        setFitMode(saved.fitMode);
+        setZoomMode(saved.zoomMode);
+        recalculateFitScale(saved.fitMode, true);
+        return;
+      }
+
+      const minManual = getMinManualScale();
+      const restored = Number(Math.max(minManual, Math.min(32.0, saved.scale)).toFixed(3));
+      captureCursorOrCenterZoomAnchor(restored, true);
+      isWheelZoomRef.current = false;
+      scaleRef.current = restored;
+      setFitMode(saved.fitMode);
+      setZoomMode(saved.zoomMode);
+      setScale(restored);
+      setRenderScale(restored);
+    };
+
+    const onKeyDownAltLoupe = (e: KeyboardEvent) => {
+      if (altLoupeRestoreStateRef.current !== null && e.key !== 'Alt') {
+        restoreAltLoupeIfActive();
+        return;
+      }
+      if (
+        e.key !== 'Alt' ||
+        e.repeat ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey ||
+        activeTool !== 'hand' ||
+        hasBlockingModalNow ||
+        isBusy ||
+        panStateRef.current?.active
+      ) {
+        return;
+      }
+      const hasDoc =
+        Boolean(pdfDoc) ||
+        Boolean(
+          numPages > 0 &&
+            activeDocTabId &&
+            pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision)
+        );
+      if (!hasDoc) return;
+
+      const targetEl = e.target as HTMLElement | null;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isEditable = (el: HTMLElement | null): boolean => {
+        if (!el) return false;
+        if (el.isContentEditable || Boolean(el.closest('[contenteditable="true"]'))) return true;
+        const t = el.tagName;
+        return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT';
+      };
+      if (isEditable(targetEl) || isEditable(activeEl)) return;
+
+      const minManual = getMinManualScale();
+      const targetScale = Number(Math.max(minManual, Math.min(32.0, inspectScale)).toFixed(3));
+      if (scaleRef.current >= targetScale - 0.01) return;
+
+      e.preventDefault();
+      altLoupeRestoreStateRef.current = {
+        scale: scaleRef.current,
+        fitMode,
+        zoomMode,
+      };
+      setIsAltLoupeActive(true);
+      captureCursorOrCenterZoomAnchor(targetScale, true);
+      isWheelZoomRef.current = false;
+      scaleRef.current = targetScale;
+      setFitMode('custom');
+      setZoomMode('custom');
+      setScale(targetScale);
+      setRenderScale(targetScale);
+    };
+
+    const onKeyUpAltLoupe = (e: KeyboardEvent) => {
+      if (e.key === 'Alt' && altLoupeRestoreStateRef.current !== null) {
+        e.preventDefault();
+        restoreAltLoupeIfActive();
+      }
+    };
+
+    const onWindowBlurAltLoupe = () => {
+      if (altLoupeRestoreStateRef.current !== null) {
+        restoreAltLoupeIfActive();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDownAltLoupe);
+    window.addEventListener('keyup', onKeyUpAltLoupe);
+    window.addEventListener('blur', onWindowBlurAltLoupe);
+    return () => {
+      window.removeEventListener('keydown', onKeyDownAltLoupe);
+      window.removeEventListener('keyup', onKeyUpAltLoupe);
+      window.removeEventListener('blur', onWindowBlurAltLoupe);
+    };
+  }, [
+    activeTool,
+    inspectScale,
+    fitMode,
+    zoomMode,
+    pdfDoc,
+    numPages,
+    activeDocTabId,
+    pdfDocRevision,
+    isBusy,
+    rotateModalOpen,
+    pageModalMode,
+    signatureStampsModalScope,
+    clipboardModalOpen,
+    fixScanModalOpen,
+    ocrOptionsModalOpen,
+    snapSettingsOpen,
+    closeConfirmModalOpen,
+    adjustSnapModalState.open,
+    presetModalOpen,
+    capListModalTool,
+    savedTextModalOpen,
+    formFieldPropsAnnotId,
+    passwordPromptState,
+    exportDiagnostic,
+    exportSanitizationNotice,
+    printModalOpen,
+    insertionModalOpen,
+    getMinManualScale,
+    captureCursorOrCenterZoomAnchor,
+    recalculateFitScale,
   ]);
 
   // Mouse Back (button 3) & Forward (button 4) side-button shortcuts for Previous/Next View
@@ -22898,6 +23362,10 @@ export default function App() {
         onJumpToViewHistoryIndex={restoreViewHistoryIndex}
         scale={scale}
         minScale={minScale}
+        inspectZoomSettings={inspectZoomSettings}
+        onUpdateInspectZoomSettings={handleUpdateInspectZoomSettings}
+        inspectScale={inspectScale}
+        onInspectZoom={handleInspectZoom}
         onZoomStep={(delta) => {
           const s = scaleRef.current;
           const step =
@@ -23271,17 +23739,14 @@ export default function App() {
                   }`}
                 >
                   {(() => {
-                    const defaultDim = pageDimensions[1] || {
-                      pageNumber: 1,
-                      width: 612,
-                      height: 792,
-                      rotation: 0,
-                    };
                     const activeTabKey = activeDocTabId || 'default';
                     return Array.from({ length: numPages }, (_, i) => i + 1).map((pageNum) => {
                       const isInVirtualWindow =
                         pageNum >= virtualWindow.start && pageNum <= virtualWindow.end;
-                      const dim = pageDimensions[pageNum] || defaultDim;
+                      const dim = pageDimensions[pageNum] || pageDimensions[1] || {
+                        width: 612,
+                        height: 792,
+                      };
                       const isInActiveQueue =
                         pageQueueModeActive && activeQueuePageSet.has(pageNum);
                       const otherQueueNames = pageQueueModeActive
@@ -23343,10 +23808,13 @@ export default function App() {
                               <PdfPageCanvas
                                 pdfDoc={pdfDoc}
                                 pageNumber={pageNum}
-                                initialWidthPt={pageDimensions[pageNum]?.width ?? defaultDim.width}
-                                initialHeightPt={pageDimensions[pageNum]?.height ?? defaultDim.height}
+                                initialWidthPt={pageDimensions[pageNum]?.width}
+                                initialHeightPt={pageDimensions[pageNum]?.height}
                                 scale={scale}
                                 renderScale={pageNum === currentPage ? renderScale : neighborRenderScale}
+                                inspectScale={inspectScale}
+                                isAltLoupeActive={isAltLoupeActive}
+                                isInspectHoldActive={isAltLoupeActive}
                                 isPrimaryPage={pageNum === currentPage}
                                 isBlueprintMode={viewMode === 'blueprint'}
                                 onPrimaryRenderComplete={handlePrimaryPageRenderComplete}
