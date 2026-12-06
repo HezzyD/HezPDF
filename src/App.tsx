@@ -1743,6 +1743,7 @@ export default function App() {
     prevZoomMode: ZoomMode;
     prevScrollLeft: number;
     prevScrollTop: number;
+    prevPage: number;
   } | null>(null);
   const lockedInspectReturnRef = useRef<{
     prevScale: number;
@@ -2643,6 +2644,7 @@ export default function App() {
     tabId: string;
     scrollLeft: number;
     scrollTop: number;
+    prevPage?: number;
   } | null>(null);
   const isHydratingTabRef = useRef<boolean>(false);
   const backgroundHydratingTabsRef = useRef<Set<string>>(new Set());
@@ -5216,6 +5218,10 @@ export default function App() {
     [currentPage, pageDimensions, fitMode, recalculateFitScale, captureViewportCenterZoomAnchor]
   );
 
+  const focusViewport = useCallback(() => {
+    viewportRef.current?.focus({ preventScroll: true });
+  }, []);
+
   const handleInspectZoom = useCallback(() => {
     lockedInspectReturnRef.current = {
       prevScale: scaleRef.current,
@@ -5229,7 +5235,8 @@ export default function App() {
     setZoomMode('custom');
     setScale(inspectScale);
     setRenderScale(inspectScale);
-  }, [inspectScale, fitMode, zoomMode, captureViewportCenterZoomAnchor]);
+    focusViewport();
+  }, [inspectScale, fitMode, zoomMode, captureViewportCenterZoomAnchor, focusViewport]);
 
   // ResizeObserver for responsive Fit Width / Fit Page recalculation and dynamic minScale tracking
   useEffect(() => {
@@ -5376,6 +5383,48 @@ export default function App() {
     );
   }, [numPages, pdfDoc, activeDocTabId, pdfDocRevision]);
 
+  const syncCurrentPageToViewportCenter = useCallback(
+    (fallbackPage?: number) => {
+      const vp = viewportRef.current;
+      if (!vp || numPages <= 0) return;
+      const vpCenterY = vp.scrollTop + vp.clientHeight * 0.5;
+      let resolvedPage =
+        fallbackPage && fallbackPage > 0 ? fallbackPage : currentPageRef.current;
+      let foundContaining = false;
+      let nearestPage = -1;
+      let bestDist = Infinity;
+
+      for (let p = 1; p <= numPages; p++) {
+        const el = pageRefs.current[p];
+        if (!el) continue;
+        const top = el.offsetParent === vp ? el.offsetTop : el.offsetTop - vp.offsetTop;
+        const bottom = top + el.offsetHeight;
+        if (vpCenterY >= top && vpCenterY <= bottom) {
+          resolvedPage = p;
+          foundContaining = true;
+          break;
+        }
+        const dist = vpCenterY < top ? top - vpCenterY : vpCenterY - bottom;
+        if (dist < bestDist) {
+          bestDist = dist;
+          nearestPage = p;
+        }
+      }
+
+      if (!foundContaining && nearestPage > 0) {
+        resolvedPage = nearestPage;
+      }
+
+      if (resolvedPage > 0) {
+        resolvedPage = Math.max(1, Math.min(numPages, resolvedPage));
+        currentPageRef.current = resolvedPage;
+        setCurrentPage(resolvedPage);
+        recomputeVirtualWindow();
+      }
+    },
+    [numPages, recomputeVirtualWindow]
+  );
+
   // Synchronize scroll offset right after zoom layout commits OR restore cached tab scroll position
   useLayoutEffect(() => {
     const anchor = pendingZoomAnchorRef.current;
@@ -5423,27 +5472,10 @@ export default function App() {
         vp.scrollTop = anchor.fallbackScrollTop;
       }
 
-      if (fitMode === 'custom') {
-        const vpCenterY = vp.scrollTop + vp.clientHeight * 0.5;
-        let resolvedPage = anchor.pageNum > 0 ? anchor.pageNum : currentPageRef.current;
-        for (let p = 1; p <= numPages; p++) {
-          const el = pageRefs.current[p];
-          if (!el) continue;
-          const top = el.offsetParent === vp ? el.offsetTop : el.offsetTop - vp.offsetTop;
-          const bottom = top + el.offsetHeight;
-          if (vpCenterY >= top && vpCenterY <= bottom) {
-            resolvedPage = p;
-            break;
-          }
-        }
-        if (resolvedPage > 0 && resolvedPage !== currentPageRef.current) {
-          currentPageRef.current = resolvedPage;
-          setCurrentPage(resolvedPage);
-          recomputeVirtualWindow();
-        }
-      }
+      syncCurrentPageToViewportCenter(anchor.pageNum);
 
-      const targetAnchorPage = anchor.pageNum > 0 ? anchor.pageNum : currentPage;
+      const targetAnchorPage =
+        anchor.pageNum > 0 ? anchor.pageNum : currentPageRef.current || currentPage;
       if ((fitMode === 'fit-width' || fitMode === 'fit-page') && !isRestoringViewRef.current) {
         centerPageHorizontally(targetAnchorPage);
       }
@@ -5463,17 +5495,17 @@ export default function App() {
       vp &&
       hasRenderableDoc
     ) {
+      const savedPrevPage = pendingRestore.prevPage;
       vp.scrollTop = pendingRestore.scrollTop;
       vp.scrollLeft = pendingRestore.scrollLeft;
+      pendingScrollRestoreRef.current = null;
+      syncCurrentPageToViewportCenter(savedPrevPage);
       const rafId = requestAnimationFrame(() => {
-        if (
-          pendingScrollRestoreRef.current &&
-          pendingScrollRestoreRef.current.tabId === activeDocTabId &&
-          viewportRef.current
-        ) {
+        if (viewportRef.current) {
           viewportRef.current.scrollTop = pendingRestore.scrollTop;
           viewportRef.current.scrollLeft = pendingRestore.scrollLeft;
           pendingScrollRestoreRef.current = null;
+          syncCurrentPageToViewportCenter(savedPrevPage);
         }
       });
       return () => cancelAnimationFrame(rafId);
@@ -5499,6 +5531,7 @@ export default function App() {
     currentPage,
     centerPageHorizontally,
     recomputeVirtualWindow,
+    syncCurrentPageToViewportCenter,
   ]);
 
   useEffect(() => {
@@ -20874,6 +20907,7 @@ export default function App() {
           tabId: activeDocTabIdRef.current || '',
           scrollLeft: saved.prevScrollLeft,
           scrollTop: saved.prevScrollTop,
+          prevPage: saved.prevPage,
         };
         isWheelZoomRef.current = false;
         scaleRef.current = saved.prevScale;
@@ -20881,6 +20915,9 @@ export default function App() {
         setZoomMode(saved.prevZoomMode);
         setScale(saved.prevScale);
         setRenderScale(saved.prevScale);
+      }
+      if (!forceRestore) {
+        focusViewport();
       }
     };
 
@@ -20927,6 +20964,7 @@ export default function App() {
         setZoomMode(returnZoomMode);
         setScale(returnScale);
         setRenderScale(returnScale);
+        focusViewport();
         return;
       }
 
@@ -20938,6 +20976,7 @@ export default function App() {
         prevZoomMode: zoomMode,
         prevScrollLeft: vp ? vp.scrollLeft : 0,
         prevScrollTop: vp ? vp.scrollTop : 0,
+        prevPage: currentPageRef.current,
       };
       lockedInspectReturnRef.current = {
         prevScale: scaleRef.current,
@@ -20956,6 +20995,7 @@ export default function App() {
       setZoomMode('custom');
       setScale(inspectScale);
       setRenderScale(inspectScale);
+      focusViewport();
     };
 
     const onKeyUpZInspect = (e: KeyboardEvent) => {
@@ -21012,6 +21052,7 @@ export default function App() {
     getMinManualScale,
     captureViewportCenterZoomAnchor,
     captureCursorOrCenterZoomAnchor,
+    focusViewport,
   ]);
 
   // Mouse Back (button 3) & Forward (button 4) side-button shortcuts for Previous/Next View
@@ -23695,6 +23736,7 @@ export default function App() {
               <div
                 ref={viewportRef}
                 data-pdf-viewport="true"
+                tabIndex={-1}
                 onScroll={() => {
                   handleViewportScroll();
                   if (contextMenu) setContextMenu(null);
@@ -23704,7 +23746,7 @@ export default function App() {
                 onPointerMove={handleViewportPointerMove}
                 onPointerUp={handleViewportPointerUp}
                 onPointerLeave={handleViewportPointerLeave}
-                className={`flex-1 overflow-auto ${
+                className={`flex-1 overflow-auto outline-none ${
                   activeTool === 'hand' ? 'cursor-grab active:cursor-grabbing' : ''
                 }`}
               >
@@ -23714,12 +23756,26 @@ export default function App() {
                 pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision)) ? (
                 <div
                   style={{ transformOrigin: 'top left' }}
-                  className={`min-w-full w-max flex flex-col items-start justify-start gap-6 ${
+                  className={`w-max min-w-full flex flex-col items-start justify-start gap-6 ${
                     fitMode === 'fit-width' ? 'p-2' : 'p-12'
                   }`}
                 >
                   {(() => {
                     const activeTabKey = activeDocTabId || 'default';
+                    let maxScaledPageWidthPx = 0;
+                    for (let p = 1; p <= numPages; p++) {
+                      const d = pageDimensions[p] || pageDimensions[1] || {
+                        width: 612,
+                        height: 792,
+                      };
+                      const w = d.width * scale;
+                      if (w > maxScaledPageWidthPx) {
+                        maxScaledPageWidthPx = w;
+                      }
+                    }
+                    const vpClientW = viewportSize.width || viewportRef.current?.clientWidth || 0;
+                    const hasHorizontalOverflow =
+                      vpClientW > 0 && maxScaledPageWidthPx > vpClientW + 2;
                     return Array.from({ length: numPages }, (_, i) => i + 1).map((pageNum) => {
                       const isInVirtualWindow =
                         pageNum >= virtualWindow.start && pageNum <= virtualWindow.end;
@@ -23727,12 +23783,18 @@ export default function App() {
                         width: 612,
                         height: 792,
                       };
+                      const pageWidthPx = Math.max(1, dim.width * scale);
+                      const shouldStickyCenter =
+                        hasHorizontalOverflow && pageWidthPx < vpClientW - 2;
+                      const stickyLeftPx = shouldStickyCenter
+                        ? Math.max(0, Math.floor((vpClientW - pageWidthPx) / 2))
+                        : undefined;
                       const isInActiveQueue =
                         pageQueueModeActive && activeQueuePageSet.has(pageNum);
                       const otherQueueNames = pageQueueModeActive
                         ? otherQueueNamesByPage.get(pageNum)
                         : undefined;
-                      const pageWrapperStyle: React.CSSProperties = pageQueueModeActive
+                      const basePageWrapperStyle: React.CSSProperties = pageQueueModeActive
                         ? isInActiveQueue
                           ? {
                               transformOrigin: 'top left',
@@ -23747,6 +23809,14 @@ export default function App() {
                               boxShadow: '0 0 0 6px rgba(244, 63, 94, 0.22)',
                             }
                         : { transformOrigin: 'top left', contain: 'layout style' };
+                      const pageWrapperStyle: React.CSSProperties = shouldStickyCenter
+                        ? {
+                            ...basePageWrapperStyle,
+                            position: 'sticky',
+                            left: stickyLeftPx,
+                            alignSelf: 'flex-start',
+                          }
+                        : basePageWrapperStyle;
                       return (
                         <div
                           key={`${activeDocTabId}-${pageNum}`}
@@ -23782,7 +23852,7 @@ export default function App() {
                             <PdfPageErrorBoundary
                               resetKey={`${activeTabKey}:${pdfDocRevision}:${pageNum}`}
                               pageNumber={pageNum}
-                              widthPx={Math.max(1, dim.width * scale)}
+                              widthPx={pageWidthPx}
                               heightPx={Math.max(1, dim.height * scale)}
                             >
                               <PdfPageCanvas
