@@ -229,7 +229,7 @@ export interface PdfPageCanvasProps {
   scale: number;
   renderScale?: number;
   inspectScale?: number;
-  isAltLoupeActive?: boolean;
+  isInspectPeekActive?: boolean;
   isInspectHoldActive?: boolean;
   isPrimaryPage?: boolean;
   isBlueprintMode?: boolean;
@@ -2852,7 +2852,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   scale,
   renderScale,
   inspectScale,
-  isAltLoupeActive = false,
+  isInspectPeekActive = false,
   isInspectHoldActive = false,
   isPrimaryPage = true,
   isBlueprintMode = false,
@@ -2960,9 +2960,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   effectiveRenderScaleRef.current = effectiveRenderScale;
   const inspectScalePropRef = useRef<number | undefined>(inspectScale);
   inspectScalePropRef.current = inspectScale;
-  const effectiveAltLoupeActive = Boolean(isAltLoupeActive || isInspectHoldActive);
-  const isInspectHoldActiveRef = useRef<boolean>(effectiveAltLoupeActive);
-  isInspectHoldActiveRef.current = effectiveAltLoupeActive;
+  const effectiveInspectPeekActive = Boolean(isInspectPeekActive || isInspectHoldActive);
+  const isInspectHoldActiveRef = useRef<boolean>(effectiveInspectPeekActive);
+  isInspectHoldActiveRef.current = effectiveInspectPeekActive;
 
   const [baseSize, setBaseSize] = useState<{ width: number; height: number }>(() => {
     if (
@@ -7134,7 +7134,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       !isPrimaryPage ||
       canvasPaintedNonce <= 0 ||
       !isZoomSettled ||
-      effectiveAltLoupeActive ||
+      effectiveInspectPeekActive ||
       isAtInspectScale ||
       backingInspectScale <= 0 ||
       !docKey ||
@@ -7485,7 +7485,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     isPrimaryPage,
     canvasPaintedNonce,
     isZoomSettled,
-    effectiveAltLoupeActive,
+    effectiveInspectPeekActive,
     isAtInspectScale,
     backingInspectScale,
     effectiveRenderScale,

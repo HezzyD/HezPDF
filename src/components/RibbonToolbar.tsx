@@ -2918,13 +2918,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 className="flex items-center justify-center w-5 h-6 p-0 hover:bg-slate-100 text-slate-700 transition-colors"
                 title={
                   scale < inspectScale - 0.01
-                    ? `Inspect Zoom (${Math.round(inspectScale * 100)}%)`
-                    : 'Zoom In'
+                    ? `Inspect Zoom (${Math.round(inspectScale * 100)}%) — Tap Z to lock · Hold Z to peek`
+                    : 'Zoom In (Tap Z to toggle Inspect Zoom · Hold Z to peek)'
                 }
                 aria-label={
                   scale < inspectScale - 0.01
-                    ? `Inspect Zoom (${Math.round(inspectScale * 100)}%)`
-                    : 'Zoom In'
+                    ? `Inspect Zoom (${Math.round(inspectScale * 100)}%) — Tap Z to lock · Hold Z to peek`
+                    : 'Zoom In (Tap Z to toggle Inspect Zoom · Hold Z to peek)'
                 }
               >
                 <ZoomIn className="w-3.5 h-3.5" />
@@ -3022,13 +3022,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
                 <div className="my-1 border-t border-slate-100" />
                 <div className="px-2 pt-0.5 pb-1">
-                  <div className="flex items-center justify-between mb-1">
+                  <div className="flex items-center justify-between">
                     <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
                       Inspect Zoom
                     </span>
                     <span className="text-[10px] font-medium text-slate-400">
                       12pt size
                     </span>
+                  </div>
+                  <div className="text-[9.5px] font-medium text-slate-400 mb-1">
+                    Tap Z: lock · Hold Z: peek
                   </div>
                   {(() => {
                     const defPx = Math.max(
