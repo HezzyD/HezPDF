@@ -2766,23 +2766,55 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           {/* Page Selector with Pages Panel popdown caret */}
           <div
             ref={pageCounterRef}
-            className="flex items-center gap-0 font-mono tabular-nums bg-white border border-slate-200 rounded px-0.5 h-6"
+            data-pages-button-target="true"
+            data-pages-panel-trigger="true"
+            title="Open Pages panel"
+            onClick={(e) => {
+              if (numPages === 0) return;
+              const rect = (pageCounterRef.current || e.currentTarget).getBoundingClientRect();
+              const panelWidth = 312;
+              const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
+              const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
+              onTogglePagesPanel?.({ left, top });
+            }}
+            className={`group/pages-pill flex items-center gap-0 font-mono tabular-nums border rounded px-0.5 h-6 transition-colors ${
+              numPages === 0
+                ? 'bg-white border-slate-200 cursor-not-allowed'
+                : pagesPanelOpen
+                ? 'bg-blue-50/90 border-blue-300 cursor-pointer hover:bg-blue-100/80'
+                : 'bg-white border-slate-200 cursor-pointer hover:bg-slate-100 hover:border-slate-300'
+            }`}
           >
             <button
               type="button"
               disabled={currentPage <= 1}
-              onClick={() => onJumpToPage(currentPage - 1)}
-              className="flex items-center justify-center w-4 h-6 p-0 rounded hover:bg-slate-100 disabled:opacity-30 text-slate-700"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onJumpToPage(currentPage - 1);
+              }}
+              className="flex items-center justify-center w-4 h-6 p-0 rounded hover:bg-slate-200/70 disabled:opacity-30 text-slate-700"
               title="Previous Page"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
             </button>
-            <span className="text-[11px] text-slate-500 px-0.5">Page</span>
+            <span
+              title="Open Pages panel"
+              className={`text-[11px] px-0.5 select-none transition-colors ${
+                pagesPanelOpen
+                  ? 'text-blue-700 font-semibold'
+                  : 'text-slate-600 group-hover/pages-pill:text-slate-900'
+              }`}
+            >
+              Pages
+            </span>
             <input
               type="text"
               inputMode="numeric"
               aria-label="Current page number"
               value={pageDraft}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
               onChange={(e) => setPageDraft(e.target.value)}
               onFocus={(e) => e.currentTarget.select()}
               onMouseUp={(e) => {
@@ -2805,15 +2837,26 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               }}
               className="w-7 text-center text-[11px] font-semibold text-slate-800 bg-transparent focus:outline-none focus:bg-blue-50 rounded"
             />
-            <span className="text-[11px] text-slate-400 pr-0.5">/ {numPages || 1}</span>
+            <span
+              title="Open Pages panel"
+              className={`text-[11px] pr-0.5 select-none transition-colors ${
+                pagesPanelOpen
+                  ? 'text-blue-700 font-medium'
+                  : 'text-slate-500 group-hover/pages-pill:text-slate-800'
+              }`}
+            >
+              / {numPages || 1}
+            </span>
             <button
               type="button"
               data-pages-panel-trigger="true"
               disabled={numPages === 0}
               aria-expanded={pagesPanelOpen}
-              title="Toggle floating Pages panel"
-              aria-label="Toggle floating Pages panel"
+              title="Open Pages panel"
+              aria-label="Open Pages panel"
               onClick={(e) => {
+                e.stopPropagation();
+                if (numPages === 0) return;
                 const rect = (pageCounterRef.current || e.currentTarget).getBoundingClientRect();
                 const panelWidth = 312;
                 const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
@@ -2823,7 +2866,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               className={`flex items-center justify-center w-4 h-6 p-0 rounded transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
                 pagesPanelOpen
                   ? 'bg-blue-100 text-blue-700'
-                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+                  : 'text-slate-500 group-hover/pages-pill:text-slate-800 hover:bg-slate-200/70'
               }`}
             >
               <ChevronDown className="w-3 h-3" />
@@ -2831,8 +2874,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             <button
               type="button"
               disabled={currentPage >= numPages}
-              onClick={() => onJumpToPage(currentPage + 1)}
-              className="flex items-center justify-center w-4 h-6 p-0 rounded hover:bg-slate-100 disabled:opacity-30 text-slate-700"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onJumpToPage(currentPage + 1);
+              }}
+              className="flex items-center justify-center w-4 h-6 p-0 rounded hover:bg-slate-200/70 disabled:opacity-30 text-slate-700"
               title="Next Page"
             >
               <ChevronRight className="w-3.5 h-3.5" />
