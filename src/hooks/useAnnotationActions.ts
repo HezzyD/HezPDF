@@ -1,0 +1,2371 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
+import {
+  AlignOperation,
+  AnnotationStyle,
+  AnnotationType,
+  ClipboardPayload,
+  DocumentViewMode,
+  ImportedPageGroup,
+  LayerDirection,
+  OcrPageState,
+  OcrResultBlock,
+  PageDimension,
+  PageQueue,
+  PdfAnnotation,
+  PdfDocumentTab,
+  PendingCursorPaste,
+  RibbonTab,
+  RichTextSelectionRange,
+  SearchMatch,
+  StraightenInspectionState,
+  StructuralCacheOp,
+  StructuralUndoPayload,
+  StyleOverrideKey,
+  TextCaseMode,
+  TextListType,
+  TextSelectCopyFormat,
+  ToolCapLinkSettingsMap,
+  ToolId,
+  ToolPresetsMap,
+  ToolSnapSettingsMap,
+  ToolStyleMap,
+  UndoHistoryEntry,
+  VectorLineSnapTarget,
+  isStructuralUndoPayload,
+} from '../types/pdf';
+import { getOcrGeometryEngine } from '../utils/ocrEngine';
+import {
+  extractNormalizedTextLayerSelection,
+  writeCleanClipboardPayload,
+} from '../utils/ocrTextLayout';
+import { expandCapPatchWithLink, getCapLinkSettingsForTool } from '../utils/lineCaps';
+import { saveNudgeStepPt } from '../utils/settingsPersistence';
+import { buildStyledSelectionHtml } from '../utils/columnSelect';
+import {
+  DEFAULT_STYLE,
+  LOCKED_TYPEWRITER_PRESET,
+  alignAnnotations,
+  applyTextCase,
+  filterStylePatchForType,
+  formatToolOrTypeLabel,
+  generatePresetAutoName,
+  getPresetTargetBucketTool,
+  isTextCapableToolOrType,
+} from '../utils/styleCapabilities';
+import { applyTextboxAutoGrow } from '../utils/textboxLayout';
+import {
+  applyTypewriterLayoutAfterStyleChange,
+  applyTypewriterTextLayout,
+} from '../utils/typewriterLayout';
+import { invalidateDocSnapTargets } from '../utils/snapTargetQueue';
+import { pageRenderCache } from '../utils/pageRenderCache';
+import {
+  deleteUndoBlob,
+  deleteUndoBlobs,
+  getUndoBlob,
+  makeUndoBlobKey,
+  putUndoBlob,
+} from '../utils/undoBlobStore';
+import { reorderAnnotations } from '../utils/pdfOperations';
+import { normalizeImportedPageGroups } from '../utils/pageGroups';
+import {
+  applyStylePatchToRuns,
+  applyTextCaseToRuns,
+  extractRangeStyle,
+  extractRangeStyleWithMeta,
+  formatSanitizationToast,
+  getAnnotationRuns,
+  sanitizeTextForWinAnsiDetailed,
+  splitStylePatchByScope,
+  toggleListFormattingOnRuns,
+} from '../utils/richText';
+import { isCreationToolId } from '../components/RibbonToolbar';
+import { sanitizePageQueues } from '../utils/pageQueues';
+import { clearBlueprintSheetMetaCache } from '../utils/blueprintSheetIndex';
+import { clearPageDataHubRevision, getPageUniversalData } from '../utils/pageDataHub';
+import { loadImageElement } from '../utils/signatureCleanup';
+import {
+  cloneAnnotationDeep,
+  cloneImportedPageGroupsSnapshot,
+  clonePageQueuesSnapshot,
+  collectStructuralBlobKeys,
+  findAffectedAnnotationPage,
+  getGroupBoundsNorm,
+  readFreshPageDimensionsFromDoc,
+  savePersistedTabBinary,
+  shiftAndCloneAnnotation,
+  toolKeyForAnnotation,
+  trimUndoRedoStack,
+} from '../utils/appHelpers';
+
+export interface AnnotationContextMenuState {
+  x: number;
+  y: number;
+  annotId: string;
+  annotType: AnnotationType;
+  typeLabel: string;
+}
+
+export interface AnnotationActionsDelegates {
+  viewportRef: React.MutableRefObject<HTMLDivElement | null>;
+  pageRefs: React.MutableRefObject<Record<number, HTMLDivElement | null>>;
+  globalPanXRef: React.MutableRefObject<number>;
+  setGlobalPanX: React.Dispatch<React.SetStateAction<number>>;
+  setVirtualWindow: React.Dispatch<React.SetStateAction<{ start: number; end: number }>>;
+  ocrBlocksRef: React.MutableRefObject<OcrResultBlock[]>;
+  setOcrBlocks: React.Dispatch<React.SetStateAction<OcrResultBlock[]>>;
+  ocrPageMetaRef: React.MutableRefObject<Record<number, OcrPageState>>;
+  setOcrPageMeta: React.Dispatch<React.SetStateAction<Record<number, OcrPageState>>>;
+  detectedLinesByPageRef: React.MutableRefObject<Record<number, VectorLineSnapTarget[]>>;
+  setDetectedLinesByPage: React.Dispatch<
+    React.SetStateAction<Record<number, VectorLineSnapTarget[]>>
+  >;
+  setSearchMatches: React.Dispatch<React.SetStateAction<SearchMatch[]>>;
+  pageQueuesRef: React.MutableRefObject<PageQueue[]>;
+  setPageQueues: React.Dispatch<React.SetStateAction<PageQueue[]>>;
+  activePageQueueIdRef: React.MutableRefObject<string | null>;
+  setActivePageQueueId: React.Dispatch<React.SetStateAction<string | null>>;
+  presetScopeTool: ToolId | null;
+  activePresetId: string | null;
+}
+
+export interface UseAnnotationActionsParams {
+  activeDocTabId: string | null;
+  activeDocTabIdRef: React.MutableRefObject<string | null>;
+  setDocTabs: React.Dispatch<React.SetStateAction<PdfDocumentTab[]>>;
+  pdfDocRevision: number;
+  pdfBytesRef: React.MutableRefObject<Uint8Array | null>;
+  pdfDocForBytesRef: React.MutableRefObject<Uint8Array | null>;
+  originalRawPdfBytesRef: React.MutableRefObject<Uint8Array | null>;
+  setOriginalRawPdfBytes: React.Dispatch<React.SetStateAction<Uint8Array | null>>;
+  setPdfDoc: React.Dispatch<React.SetStateAction<PDFDocumentProxy | null>>;
+  setPdfDocRevision: React.Dispatch<React.SetStateAction<number>>;
+  setNumPages: React.Dispatch<React.SetStateAction<number>>;
+  numPagesRef: React.MutableRefObject<number>;
+  setPdfBytes: React.Dispatch<React.SetStateAction<Uint8Array | null>>;
+  currentPage: number;
+  currentPageRef: React.MutableRefObject<number>;
+  setCurrentPage: React.Dispatch<React.SetStateAction<number>>;
+  fileNameRef: React.MutableRefObject<string>;
+  viewModeRef: React.MutableRefObject<DocumentViewMode>;
+  pageDimensions: Record<number, PageDimension>;
+  pageDimensionsRef: React.MutableRefObject<Record<number, PageDimension>>;
+  setPageDimensions: React.Dispatch<React.SetStateAction<Record<number, PageDimension>>>;
+  importedPageGroupsRef: React.MutableRefObject<ImportedPageGroup[]>;
+  setImportedPageGroups: React.Dispatch<React.SetStateAction<ImportedPageGroup[]>>;
+  activeTool: ToolId;
+  setActiveTool: React.Dispatch<React.SetStateAction<ToolId>>;
+  lockedTool: ToolId | null;
+  lockedToolRef: React.MutableRefObject<ToolId | null>;
+  setLockedTool: React.Dispatch<React.SetStateAction<ToolId | null>>;
+  setLastCreationTool: React.Dispatch<React.SetStateAction<ToolId | null>>;
+  setActiveTab: React.Dispatch<React.SetStateAction<RibbonTab>>;
+  activeStyle: AnnotationStyle;
+  setToolStyles: React.Dispatch<React.SetStateAction<ToolStyleMap>>;
+  persistToolStylesForMode: (styles: ToolStyleMap, mode?: DocumentViewMode) => void;
+  setToolPresets: React.Dispatch<React.SetStateAction<ToolPresetsMap>>;
+  toolCapLinkSettings: ToolCapLinkSettingsMap;
+  toolSnapSettings: ToolSnapSettingsMap;
+  treatAlignAsIndividuals: boolean;
+  textSelectCopyFormat: TextSelectCopyFormat;
+  setNudgeStepPt: React.Dispatch<React.SetStateAction<number>>;
+  setContextMenu: React.Dispatch<React.SetStateAction<AnnotationContextMenuState | null>>;
+  setFormFieldPropsAnnotId: React.Dispatch<React.SetStateAction<string | null>>;
+  savedTextPopulatedAnnotIdRef: React.MutableRefObject<string | null>;
+  setSavedTextSelectionResetNonce: React.Dispatch<React.SetStateAction<number>>;
+  typewriterFromSavedTextRef: React.MutableRefObject<boolean>;
+  setPendingTypewriterText: React.Dispatch<React.SetStateAction<string | null>>;
+  setStraightenInspectionByTab: React.Dispatch<
+    React.SetStateAction<Record<string, StraightenInspectionState | null>>
+  >;
+  clipboardModalOpen: boolean;
+  setClipboardModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  rotateModalOpen: boolean;
+  pageModalMode: 'insert' | 'delete' | 'extract' | null;
+  signatureStampsModalScope: 'signature' | 'stamp' | null;
+  fixScanModalOpen: boolean;
+  ocrOptionsModalOpen: boolean;
+  snapSettingsOpen: boolean;
+  closeConfirmModalOpen: boolean;
+  adjustSnapModalOpen: boolean;
+  presetModalOpen: boolean;
+  capListModalTool: ToolId | null;
+  savedTextModalOpen: boolean;
+  showToast: (msg: string) => void;
+  delegatesRef: React.MutableRefObject<AnnotationActionsDelegates | null>;
+}
+
+export function useAnnotationActions(params: UseAnnotationActionsParams) {
+  const {
+    activeDocTabId,
+    activeDocTabIdRef,
+    setDocTabs,
+    pdfDocRevision,
+    pdfBytesRef,
+    pdfDocForBytesRef,
+    originalRawPdfBytesRef,
+    setOriginalRawPdfBytes,
+    setPdfDoc,
+    setPdfDocRevision,
+    setNumPages,
+    numPagesRef,
+    setPdfBytes,
+    currentPage,
+    currentPageRef,
+    setCurrentPage,
+    fileNameRef,
+    viewModeRef,
+    pageDimensions,
+    pageDimensionsRef,
+    setPageDimensions,
+    importedPageGroupsRef,
+    setImportedPageGroups,
+    activeTool,
+    setActiveTool,
+    lockedTool,
+    lockedToolRef,
+    setLockedTool,
+    setLastCreationTool,
+    setActiveTab,
+    activeStyle,
+    setToolStyles,
+    persistToolStylesForMode,
+    setToolPresets,
+    toolCapLinkSettings,
+    toolSnapSettings,
+    treatAlignAsIndividuals,
+    textSelectCopyFormat,
+    setNudgeStepPt,
+    setContextMenu,
+    setFormFieldPropsAnnotId,
+    savedTextPopulatedAnnotIdRef,
+    setSavedTextSelectionResetNonce,
+    typewriterFromSavedTextRef,
+    setPendingTypewriterText,
+    setStraightenInspectionByTab,
+    clipboardModalOpen,
+    setClipboardModalOpen,
+    rotateModalOpen,
+    pageModalMode,
+    signatureStampsModalScope,
+    fixScanModalOpen,
+    ocrOptionsModalOpen,
+    snapSettingsOpen,
+    closeConfirmModalOpen,
+    adjustSnapModalOpen,
+    presetModalOpen,
+    capListModalTool,
+    savedTextModalOpen,
+    showToast,
+    delegatesRef,
+  } = params;
+
+  // Annotations & multi-selection + rich text inline selection
+  const [annotations, setAnnotationsState] = useState<PdfAnnotation[]>([]);
+  const [undoStack, setUndoStackState] = useState<UndoHistoryEntry[]>([]);
+  const [redoStack, setRedoStackState] = useState<UndoHistoryEntry[]>([]);
+  const [structuralUndoStatus, setStructuralUndoStatus] = useState<string | null>(null);
+  const [selectedAnnotationIds, setSelectedAnnotationIdsState] = useState<string[]>([]);
+  const [richTextSelection, setRichTextSelection] = useState<RichTextSelectionRange | null>(null);
+
+  const annotationsRef = useRef<PdfAnnotation[]>(annotations);
+  const undoStackRef = useRef<UndoHistoryEntry[]>(undoStack);
+  const redoStackRef = useRef<UndoHistoryEntry[]>(redoStack);
+  const isApplyingStructuralUndoRef = useRef<boolean>(false);
+  const pendingUndoRedoQueueRef = useRef<Array<{ dir: 'undo' | 'redo'; steps: number }>>([]);
+  const jumpToPageRef = useRef<
+    (
+      pageNum: number,
+      options?: {
+        skipHistory?: boolean;
+        historyLabel?: string;
+        totalPagesOverride?: number;
+      }
+    ) => void
+  >(() => {});
+  const selectedAnnotationIdsRef = useRef<string[]>(selectedAnnotationIds);
+
+  const setAnnotations = useCallback(
+    (updater: PdfAnnotation[] | ((prev: PdfAnnotation[]) => PdfAnnotation[])) => {
+      const next = typeof updater === 'function' ? updater(annotationsRef.current) : updater;
+      annotationsRef.current = next;
+      setAnnotationsState(next);
+    },
+    []
+  );
+
+  const setUndoStack = useCallback(
+    (updater: UndoHistoryEntry[] | ((prev: UndoHistoryEntry[]) => UndoHistoryEntry[])) => {
+      const next = typeof updater === 'function' ? updater(undoStackRef.current) : updater;
+      undoStackRef.current = next;
+      setUndoStackState(next);
+    },
+    []
+  );
+
+  const setRedoStack = useCallback(
+    (updater: UndoHistoryEntry[] | ((prev: UndoHistoryEntry[]) => UndoHistoryEntry[])) => {
+      const next = typeof updater === 'function' ? updater(redoStackRef.current) : updater;
+      redoStackRef.current = next;
+      setRedoStackState(next);
+    },
+    []
+  );
+
+  const setSelectedAnnotationIds = useCallback(
+    (updater: string[] | ((prev: string[]) => string[])) => {
+      const next =
+        typeof updater === 'function' ? updater(selectedAnnotationIdsRef.current) : updater;
+      selectedAnnotationIdsRef.current = next;
+      setSelectedAnnotationIdsState(next);
+    },
+    []
+  );
+
+  const recordHistory = useCallback(() => {
+    const current = annotationsRef.current;
+    const prevUndo = undoStackRef.current;
+    const last = prevUndo[prevUndo.length - 1];
+    if (last && !isStructuralUndoPayload(last) && JSON.stringify(last) === JSON.stringify(current)) {
+      return;
+    }
+    const discardedRedoKeys = collectStructuralBlobKeys(redoStackRef.current);
+    if (discardedRedoKeys.length > 0) {
+      void deleteUndoBlobs(discardedRedoKeys);
+    }
+    const snapshot = current.map(cloneAnnotationDeep);
+    const { nextStack, evictedBlobKeys } = trimUndoRedoStack([...prevUndo, snapshot], 'oldest');
+    if (evictedBlobKeys.length > 0) {
+      void deleteUndoBlobs(evictedBlobKeys);
+    }
+    undoStackRef.current = nextStack;
+    redoStackRef.current = [];
+    setUndoStackState(nextStack);
+    setRedoStackState([]);
+  }, []);
+
+  const commitAnnotationsEdit = useCallback(
+    (updater: PdfAnnotation[] | ((prev: PdfAnnotation[]) => PdfAnnotation[])) => {
+      const current = annotationsRef.current;
+      const next = typeof updater === 'function' ? updater(current) : updater;
+      if (next === current || JSON.stringify(next) === JSON.stringify(current)) {
+        return;
+      }
+      recordHistory();
+      annotationsRef.current = next;
+      setAnnotationsState(next);
+    },
+    [recordHistory]
+  );
+
+  const discardEmptyTypewriter = useCallback((deadId: string) => {
+    const next = annotationsRef.current.filter((a) => a.id !== deadId);
+    annotationsRef.current = next;
+    setAnnotationsState(next);
+    const prevUndo = undoStackRef.current;
+    const last = prevUndo[prevUndo.length - 1];
+    if (last && !isStructuralUndoPayload(last) && JSON.stringify(last) === JSON.stringify(next)) {
+      const popped = prevUndo.slice(0, -1);
+      undoStackRef.current = popped;
+      setUndoStackState(popped);
+    }
+  }, []);
+
+  const [clipboard, setClipboard] = useState<ClipboardPayload | null>(null);
+  const [clipboardHistory, setClipboardHistory] = useState<ClipboardPayload[]>([]);
+  const pushClipboardItem = useCallback((payload: ClipboardPayload) => {
+    const withId: ClipboardPayload = {
+      ...payload,
+      id:
+        payload.id ||
+        `clip-${payload.timestamp || Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    };
+    setClipboard(withId);
+    setClipboardHistory((prev) => [withId, ...prev.filter((item) => item.id !== withId.id)].slice(0, 15));
+  }, []);
+  const [pendingCursorPaste, setPendingCursorPaste] = useState<PendingCursorPaste | null>(null);
+  const internalClipTrackRef = useRef<{
+    kind: 'annotation' | 'snapshot';
+    sysText: string;
+    wroteSysClipboard: boolean;
+    windowBlurredSinceCopy: boolean;
+  } | null>(null);
+  const lastPasteKeyRef = useRef<{
+    shift: boolean;
+    ts: number;
+    handled: boolean;
+  }>({ shift: false, ts: 0, handled: false });
+
+  const applyRestoredAnnotationsState = useCallback(
+    (restored: PdfAnnotation[]) => {
+      const cloned = restored.map(cloneAnnotationDeep);
+      annotationsRef.current = cloned;
+      setAnnotationsState(cloned);
+
+      const restoredIds = new Set(cloned.map((a) => a.id));
+      const nextSelected = selectedAnnotationIdsRef.current.filter((id) => restoredIds.has(id));
+      selectedAnnotationIdsRef.current = nextSelected;
+      setSelectedAnnotationIdsState(nextSelected);
+
+      setRichTextSelection(null);
+      setContextMenu(null);
+      setFormFieldPropsAnnotId((prev) => (prev && !restoredIds.has(prev) ? null : prev));
+
+      if (
+        savedTextPopulatedAnnotIdRef.current &&
+        !restoredIds.has(savedTextPopulatedAnnotIdRef.current)
+      ) {
+        savedTextPopulatedAnnotIdRef.current = null;
+        setSavedTextSelectionResetNonce((n) => n + 1);
+      }
+
+      if (nextSelected.length === 1) {
+        setActiveTab('format');
+      } else if (nextSelected.length > 1) {
+        setActiveTab('align');
+      } else if (lockedToolRef.current === null) {
+        setActiveTab((prev) => (prev === 'format' || prev === 'align' ? 'home' : prev));
+      }
+    },
+    [
+      lockedToolRef,
+      savedTextPopulatedAnnotIdRef,
+      setActiveTab,
+      setContextMenu,
+      setFormFieldPropsAnnotId,
+      setSavedTextSelectionResetNonce,
+    ]
+  );
+
+  const isPageVisibleInViewport = useCallback(
+    (pageNum: number): boolean => {
+      const delegates = delegatesRef.current;
+      const vp = delegates?.viewportRef.current;
+      const el = delegates?.pageRefs.current[pageNum];
+      if (!vp || !el) return false;
+      const vpRect = vp.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const overlapTop = Math.max(vpRect.top, elRect.top);
+      const overlapBottom = Math.min(vpRect.bottom, elRect.bottom);
+      const visibleHeight = overlapBottom - overlapTop;
+      const minThreshold = Math.min(40, Math.max(12, elRect.height * 0.15));
+      return visibleHeight >= minThreshold;
+    },
+    [delegatesRef]
+  );
+
+  const pushStructuralUndoPoint = useCallback(
+    async (pushParams: {
+      tabId: string;
+      label: string;
+      preBytes: Uint8Array;
+      cacheOp: StructuralCacheOp;
+      preAnnotations: PdfAnnotation[];
+      prePageQueues: PageQueue[];
+      preActiveQueueId: string | null;
+      focusPage: number;
+      prePageDimensions?: Record<number, PageDimension>;
+      preImportedPageGroups?: ImportedPageGroup[];
+      preOcrBlocks?: OcrResultBlock[];
+      preOcrPageMeta?: Record<number, OcrPageState>;
+      preDetectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+    }): Promise<StructuralUndoPayload | null> => {
+      const {
+        tabId,
+        label,
+        preBytes,
+        cacheOp,
+        preAnnotations,
+        prePageQueues,
+        preActiveQueueId,
+        focusPage,
+        prePageDimensions,
+        preImportedPageGroups,
+        preOcrBlocks,
+        preOcrPageMeta,
+        preDetectedLinesByPage,
+      } = pushParams;
+      if (!tabId || !preBytes || preBytes.byteLength === 0) return null;
+
+      const blobKey = makeUndoBlobKey(tabId);
+      let persistFailed = false;
+      await putUndoBlob(blobKey, preBytes, () => {
+        persistFailed = true;
+      });
+      if (persistFailed) {
+        showToast('Could not save undo snapshot (storage quota exceeded).');
+        return null;
+      }
+
+      const payload: StructuralUndoPayload = {
+        kind: 'structural',
+        label,
+        blobKey,
+        cacheOp,
+        annotations: preAnnotations.map(cloneAnnotationDeep),
+        pageQueues: clonePageQueuesSnapshot(prePageQueues),
+        activePageQueueId: preActiveQueueId,
+        focusPage: Math.max(1, Math.round(focusPage || 1)),
+        pageDimensions: prePageDimensions ? { ...prePageDimensions } : undefined,
+        importedPageGroups: preImportedPageGroups
+          ? cloneImportedPageGroupsSnapshot(preImportedPageGroups)
+          : undefined,
+        ocrBlocks: preOcrBlocks ? [...preOcrBlocks] : undefined,
+        ocrPageMeta: preOcrPageMeta ? { ...preOcrPageMeta } : undefined,
+        detectedLinesByPage: preDetectedLinesByPage ? { ...preDetectedLinesByPage } : undefined,
+      };
+
+      if (activeDocTabIdRef.current === tabId) {
+        const discardedRedoKeys = collectStructuralBlobKeys(redoStackRef.current);
+        if (discardedRedoKeys.length > 0) {
+          void deleteUndoBlobs(discardedRedoKeys);
+        }
+        const { nextStack, evictedBlobKeys } = trimUndoRedoStack(
+          [...undoStackRef.current, payload],
+          'oldest'
+        );
+        if (evictedBlobKeys.length > 0) {
+          void deleteUndoBlobs(evictedBlobKeys);
+        }
+        undoStackRef.current = nextStack;
+        redoStackRef.current = [];
+        setUndoStackState(nextStack);
+        setRedoStackState([]);
+      } else {
+        setDocTabs((prevTabs) =>
+          prevTabs.map((t) => {
+            if (t.id !== tabId) return t;
+            const discardedRedoKeys = collectStructuralBlobKeys(t.redoStack || []);
+            if (discardedRedoKeys.length > 0) {
+              void deleteUndoBlobs(discardedRedoKeys);
+            }
+            const { nextStack, evictedBlobKeys } = trimUndoRedoStack(
+              [...(t.undoStack || []), payload],
+              'oldest'
+            );
+            if (evictedBlobKeys.length > 0) {
+              void deleteUndoBlobs(evictedBlobKeys);
+            }
+            return {
+              ...t,
+              undoStack: nextStack,
+              redoStack: [],
+            };
+          })
+        );
+      }
+
+      return payload;
+    },
+    [activeDocTabIdRef, setDocTabs, showToast]
+  );
+
+  const rollbackStructuralUndoPoint = useCallback(
+    (tabId: string | null, blobKey: string | null) => {
+      if (!tabId || !blobKey) return;
+      if (activeDocTabIdRef.current === tabId) {
+        const filtered = undoStackRef.current.filter(
+          (entry) => !(isStructuralUndoPayload(entry) && entry.blobKey === blobKey)
+        );
+        undoStackRef.current = filtered;
+        setUndoStackState(filtered);
+      } else {
+        setDocTabs((prevTabs) =>
+          prevTabs.map((t) =>
+            t.id === tabId
+              ? {
+                  ...t,
+                  undoStack: (t.undoStack || []).filter(
+                    (entry) => !(isStructuralUndoPayload(entry) && entry.blobKey === blobKey)
+                  ),
+                }
+              : t
+          )
+        );
+      }
+      void deleteUndoBlob(blobKey);
+    },
+    [activeDocTabIdRef, setDocTabs]
+  );
+
+  const applySingleRamStep = useCallback(
+    (direction: 'undo' | 'redo'): boolean => {
+      if (direction === 'undo') {
+        const prevUndo = undoStackRef.current;
+        if (prevUndo.length === 0) return false;
+        const entry = prevUndo[prevUndo.length - 1];
+        if (isStructuralUndoPayload(entry)) return false;
+
+        const prevAnnots = annotationsRef.current;
+        const currentSnapshot = prevAnnots.map(cloneAnnotationDeep);
+        const nextUndo = prevUndo.slice(0, -1);
+        const { nextStack: nextRedo, evictedBlobKeys } = trimUndoRedoStack(
+          [currentSnapshot, ...redoStackRef.current],
+          'newest'
+        );
+        if (evictedBlobKeys.length > 0) {
+          void deleteUndoBlobs(evictedBlobKeys);
+        }
+
+        undoStackRef.current = nextUndo;
+        redoStackRef.current = nextRedo;
+        setUndoStackState(nextUndo);
+        setRedoStackState(nextRedo);
+
+        applyRestoredAnnotationsState(entry);
+        const affectedPage = findAffectedAnnotationPage(prevAnnots, entry);
+        if (affectedPage !== null && !isPageVisibleInViewport(affectedPage)) {
+          jumpToPageRef.current(affectedPage, { skipHistory: true });
+        }
+        return true;
+      } else {
+        const prevRedo = redoStackRef.current;
+        if (prevRedo.length === 0) return false;
+        const entry = prevRedo[0];
+        if (isStructuralUndoPayload(entry)) return false;
+
+        const prevAnnots = annotationsRef.current;
+        const currentSnapshot = prevAnnots.map(cloneAnnotationDeep);
+        const nextRedo = prevRedo.slice(1);
+        const { nextStack: nextUndo, evictedBlobKeys } = trimUndoRedoStack(
+          [...undoStackRef.current, currentSnapshot],
+          'oldest'
+        );
+        if (evictedBlobKeys.length > 0) {
+          void deleteUndoBlobs(evictedBlobKeys);
+        }
+
+        undoStackRef.current = nextUndo;
+        redoStackRef.current = nextRedo;
+        setUndoStackState(nextUndo);
+        setRedoStackState(nextRedo);
+
+        applyRestoredAnnotationsState(entry);
+        const affectedPage = findAffectedAnnotationPage(prevAnnots, entry);
+        if (affectedPage !== null && !isPageVisibleInViewport(affectedPage)) {
+          jumpToPageRef.current(affectedPage, { skipHistory: true });
+        }
+        return true;
+      }
+    },
+    [applyRestoredAnnotationsState, isPageVisibleInViewport]
+  );
+
+  const applySingleStructuralStep = useCallback(
+    async (direction: 'undo' | 'redo'): Promise<boolean> => {
+      const delegates = delegatesRef.current;
+      const tabId = activeDocTabIdRef.current;
+      const currentBytes = pdfBytesRef.current;
+      if (!tabId || !currentBytes || !delegates) return false;
+
+      const isUndo = direction === 'undo';
+      const sourceStack = isUndo ? undoStackRef.current : redoStackRef.current;
+      if (sourceStack.length === 0) return false;
+      const entry = isUndo ? sourceStack[sourceStack.length - 1] : sourceStack[0];
+      if (!isStructuralUndoPayload(entry)) return false;
+
+      setStructuralUndoStatus(isUndo ? `Undoing ${entry.label}...` : `Redoing ${entry.label}...`);
+
+      const targetBytes = await getUndoBlob(entry.blobKey);
+      if (!targetBytes || targetBytes.byteLength === 0) {
+        showToast(
+          `Could not ${isUndo ? 'undo' : 'redo'} "${entry.label}" — snapshot is no longer available.`
+        );
+        return false;
+      }
+      if (activeDocTabIdRef.current !== tabId) return false;
+
+      const oppositeBlobKey = makeUndoBlobKey(tabId);
+      let persistFailed = false;
+      await putUndoBlob(oppositeBlobKey, currentBytes, () => {
+        persistFailed = true;
+      });
+      if (persistFailed) {
+        showToast('Could not save undo snapshot (storage quota exceeded).');
+        return false;
+      }
+      if (activeDocTabIdRef.current !== tabId) {
+        void deleteUndoBlob(oppositeBlobKey);
+        return false;
+      }
+
+      let nextDoc: PDFDocumentProxy;
+      try {
+        nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, targetBytes);
+      } catch (err) {
+        console.error('Failed to reload PDF during structural undo/redo:', err);
+        void deleteUndoBlob(oppositeBlobKey);
+        showToast(`Could not ${isUndo ? 'undo' : 'redo'} "${entry.label}".`);
+        return false;
+      }
+
+      if (activeDocTabIdRef.current !== tabId) {
+        void deleteUndoBlob(oppositeBlobKey);
+        return false;
+      }
+
+      // Apply reversible L1/L2/L3 page render cache transform (zero rebuild for untouched pages)
+      await pageRenderCache.applyStructuralCacheTransform(
+        tabId,
+        entry.cacheOp,
+        isUndo ? 'reverse' : 'forward'
+      );
+      const nextRev = pageRenderCache.getTabRevision(tabId);
+      clearPageDataHubRevision(tabId, nextRev);
+      invalidateDocSnapTargets(tabId);
+      if (
+        entry.cacheOp.kind === 'delete' ||
+        entry.cacheOp.kind === 'insert' ||
+        entry.cacheOp.kind === 'reorder' ||
+        entry.cacheOp.kind === 'rotate' ||
+        viewModeRef.current === 'blueprint'
+      ) {
+        clearBlueprintSheetMetaCache(tabId);
+      }
+      getOcrGeometryEngine().clearDocCache(tabId);
+
+      const oppositePayload: StructuralUndoPayload = {
+        kind: 'structural',
+        label: entry.label,
+        blobKey: oppositeBlobKey,
+        cacheOp: entry.cacheOp,
+        annotations: annotationsRef.current.map(cloneAnnotationDeep),
+        pageQueues: clonePageQueuesSnapshot(delegates.pageQueuesRef.current),
+        activePageQueueId: delegates.activePageQueueIdRef.current,
+        focusPage: currentPageRef.current,
+        pageDimensions: { ...pageDimensionsRef.current },
+        importedPageGroups: cloneImportedPageGroupsSnapshot(importedPageGroupsRef.current),
+        ocrBlocks: [...delegates.ocrBlocksRef.current],
+        ocrPageMeta: { ...delegates.ocrPageMetaRef.current },
+        detectedLinesByPage: { ...delegates.detectedLinesByPageRef.current },
+      };
+
+      if (isUndo) {
+        const nextUndo = undoStackRef.current.slice(0, -1);
+        const { nextStack: nextRedo, evictedBlobKeys } = trimUndoRedoStack(
+          [oppositePayload, ...redoStackRef.current],
+          'newest'
+        );
+        if (evictedBlobKeys.length > 0) {
+          void deleteUndoBlobs(evictedBlobKeys);
+        }
+        undoStackRef.current = nextUndo;
+        redoStackRef.current = nextRedo;
+        setUndoStackState(nextUndo);
+        setRedoStackState(nextRedo);
+      } else {
+        const nextRedo = redoStackRef.current.slice(1);
+        const { nextStack: nextUndo, evictedBlobKeys } = trimUndoRedoStack(
+          [...undoStackRef.current, oppositePayload],
+          'oldest'
+        );
+        if (evictedBlobKeys.length > 0) {
+          void deleteUndoBlobs(evictedBlobKeys);
+        }
+        undoStackRef.current = nextUndo;
+        redoStackRef.current = nextRedo;
+        setUndoStackState(nextUndo);
+        setRedoStackState(nextRedo);
+      }
+
+      // Re-fetch authoritative page viewports for deskewed/rotated pages so Undo/Redo never stretches a page
+      const freshRestoredDims =
+        entry.cacheOp.kind === 'deskew' || entry.cacheOp.kind === 'rotate'
+          ? await readFreshPageDimensionsFromDoc(nextDoc, entry.cacheOp.pages)
+          : {};
+
+      // Commit reloaded document and restored state atomically
+      const totalPages = nextDoc.numPages;
+      const clampedFocusPage = Math.max(
+        1,
+        Math.min(totalPages, entry.focusPage || currentPageRef.current || 1)
+      );
+      const needsJump =
+        currentPageRef.current > totalPages || !isPageVisibleInViewport(clampedFocusPage);
+
+      pdfDocForBytesRef.current = targetBytes;
+      pdfBytesRef.current = targetBytes;
+      numPagesRef.current = totalPages;
+      setPdfDoc(nextDoc);
+      setPdfDocRevision(nextRev);
+      setNumPages(totalPages);
+      setPdfBytes(targetBytes);
+
+      const shouldSyncOriginalRaw =
+        (entry.cacheOp.kind === 'delete' ||
+          entry.cacheOp.kind === 'insert' ||
+          entry.cacheOp.kind === 'reorder') &&
+        (!originalRawPdfBytesRef.current || originalRawPdfBytesRef.current === currentBytes);
+      const nextOrigBytes = shouldSyncOriginalRaw
+        ? targetBytes
+        : originalRawPdfBytesRef.current || targetBytes;
+      if (shouldSyncOriginalRaw) {
+        setOriginalRawPdfBytes(targetBytes);
+      }
+
+      applyRestoredAnnotationsState(entry.annotations);
+
+      const restoredQueues = sanitizePageQueues(entry.pageQueues || []);
+      delegates.setPageQueues(restoredQueues);
+      const validActiveQueue =
+        entry.activePageQueueId && restoredQueues.some((q) => q.id === entry.activePageQueueId)
+          ? entry.activePageQueueId
+          : restoredQueues[0]?.id ?? null;
+      delegates.setActivePageQueueId(validActiveQueue);
+
+      if (entry.pageDimensions) {
+        setPageDimensions({ ...entry.pageDimensions, ...freshRestoredDims });
+      } else {
+        setPageDimensions({ ...freshRestoredDims });
+      }
+      if (entry.importedPageGroups) {
+        setImportedPageGroups(
+          normalizeImportedPageGroups(
+            entry.importedPageGroups,
+            totalPages,
+            fileNameRef.current || 'Document.pdf'
+          )
+        );
+      } else {
+        setImportedPageGroups((prev) =>
+          normalizeImportedPageGroups(prev, totalPages, fileNameRef.current || 'Document.pdf')
+        );
+      }
+      if (entry.ocrBlocks) {
+        delegates.setOcrBlocks([...entry.ocrBlocks]);
+      }
+      if (entry.ocrPageMeta) {
+        delegates.setOcrPageMeta({ ...entry.ocrPageMeta });
+      }
+      if (entry.detectedLinesByPage) {
+        delegates.setDetectedLinesByPage({ ...entry.detectedLinesByPage });
+      }
+      delegates.setSearchMatches([]);
+      setStraightenInspectionByTab((prev) =>
+        prev[tabId] ? { ...prev, [tabId]: null } : prev
+      );
+
+      if (needsJump) {
+        setCurrentPage(clampedFocusPage);
+        delegates.setVirtualWindow({
+          start: Math.max(1, clampedFocusPage - 2),
+          end: Math.min(totalPages, clampedFocusPage + 2),
+        });
+        window.requestAnimationFrame(() => {
+          if (activeDocTabIdRef.current === tabId) {
+            jumpToPageRef.current(clampedFocusPage, {
+              skipHistory: true,
+              totalPagesOverride: totalPages,
+            });
+          }
+        });
+      } else {
+        delegates.setVirtualWindow((prev) => ({
+          start: Math.max(1, Math.min(prev.start, totalPages)),
+          end: Math.max(1, Math.min(prev.end, totalPages)),
+        }));
+      }
+
+      void savePersistedTabBinary(tabId, nextOrigBytes, targetBytes);
+      // Delete consumed disk snapshot once replaced so zero orphaned files accumulate
+      void deleteUndoBlob(entry.blobKey);
+      return true;
+    },
+    [
+      activeDocTabIdRef,
+      applyRestoredAnnotationsState,
+      currentPageRef,
+      delegatesRef,
+      fileNameRef,
+      importedPageGroupsRef,
+      isPageVisibleInViewport,
+      numPagesRef,
+      originalRawPdfBytesRef,
+      pageDimensionsRef,
+      pdfBytesRef,
+      pdfDocForBytesRef,
+      setCurrentPage,
+      setImportedPageGroups,
+      setNumPages,
+      setOriginalRawPdfBytes,
+      setPageDimensions,
+      setPdfBytes,
+      setPdfDoc,
+      setPdfDocRevision,
+      setStraightenInspectionByTab,
+      showToast,
+      viewModeRef,
+    ]
+  );
+
+  const runUndoRedoSteps = useCallback(
+    (direction: 'undo' | 'redo', steps = 1) => {
+      if (steps <= 0) return;
+
+      // Fast synchronous RAM path (<1ms) for single lightweight markup undo/redo
+      if (!isApplyingStructuralUndoRef.current && steps === 1) {
+        const stack = direction === 'undo' ? undoStackRef.current : redoStackRef.current;
+        if (stack.length === 0) return;
+        const top = direction === 'undo' ? stack[stack.length - 1] : stack[0];
+        if (!isStructuralUndoPayload(top)) {
+          applySingleRamStep(direction);
+          return;
+        }
+      }
+
+      // Queue rapid presses cleanly while an async structural reload is in flight
+      if (isApplyingStructuralUndoRef.current) {
+        if (pendingUndoRedoQueueRef.current.length < 10) {
+          pendingUndoRedoQueueRef.current.push({ dir: direction, steps });
+        }
+        return;
+      }
+
+      isApplyingStructuralUndoRef.current = true;
+      void (async () => {
+        try {
+          const queue: Array<{ dir: 'undo' | 'redo'; steps: number }> = [
+            { dir: direction, steps },
+          ];
+          while (queue.length > 0) {
+            const job = queue.shift()!;
+            for (let i = 0; i < job.steps; i++) {
+              const stack = job.dir === 'undo' ? undoStackRef.current : redoStackRef.current;
+              if (stack.length === 0) break;
+              const top = job.dir === 'undo' ? stack[stack.length - 1] : stack[0];
+              if (!isStructuralUndoPayload(top)) {
+                applySingleRamStep(job.dir);
+              } else {
+                const ok = await applySingleStructuralStep(job.dir);
+                if (!ok) break;
+              }
+            }
+            if (pendingUndoRedoQueueRef.current.length > 0) {
+              queue.push(...pendingUndoRedoQueueRef.current.splice(0));
+            }
+          }
+        } finally {
+          pendingUndoRedoQueueRef.current = [];
+          setStructuralUndoStatus(null);
+          isApplyingStructuralUndoRef.current = false;
+        }
+      })();
+    },
+    [applySingleRamStep, applySingleStructuralStep]
+  );
+
+  const handleUndoSteps = useCallback(
+    (steps = 1) => runUndoRedoSteps('undo', steps),
+    [runUndoRedoSteps]
+  );
+
+  const handleRedoSteps = useCallback(
+    (steps = 1) => runUndoRedoSteps('redo', steps),
+    [runUndoRedoSteps]
+  );
+
+  const handleUndo = useCallback(() => handleUndoSteps(1), [handleUndoSteps]);
+  const handleUndoRef = useRef(handleUndo);
+  handleUndoRef.current = handleUndo;
+  const handleRedo = useCallback(() => handleRedoSteps(1), [handleRedoSteps]);
+
+  const undoStackForControls = useMemo<PdfAnnotation[][]>(
+    () => undoStack.map((entry) => (isStructuralUndoPayload(entry) ? entry.annotations : entry)),
+    [undoStack]
+  );
+  const redoStackForControls = useMemo<PdfAnnotation[][]>(
+    () => redoStack.map((entry) => (isStructuralUndoPayload(entry) ? entry.annotations : entry)),
+    [redoStack]
+  );
+
+  const selectedAnnotations = useMemo(
+    () => annotations.filter((a) => selectedAnnotationIds.includes(a.id)),
+    [annotations, selectedAnnotationIds]
+  );
+
+  const handleSelectAnnotations = useCallback(
+    (ids: string[]) => {
+      const prevCount = selectedAnnotationIds.length;
+      if (
+        savedTextPopulatedAnnotIdRef.current &&
+        !ids.includes(savedTextPopulatedAnnotIdRef.current)
+      ) {
+        savedTextPopulatedAnnotIdRef.current = null;
+        setSavedTextSelectionResetNonce((n) => n + 1);
+      }
+      setSelectedAnnotationIds(ids);
+      if (ids.length === 1) {
+        setActiveTab('format');
+      } else if (ids.length > 1) {
+        setActiveTab('align');
+      } else if (prevCount > 0 && lockedTool === null) {
+        setActiveTab('home');
+      }
+    },
+    [
+      lockedTool,
+      savedTextPopulatedAnnotIdRef,
+      selectedAnnotationIds.length,
+      setActiveTab,
+      setSavedTextSelectionResetNonce,
+      setSelectedAnnotationIds,
+    ]
+  );
+
+  const handleAddAnnotation = useCallback(
+    (annot: PdfAnnotation) => {
+      recordHistory();
+      setAnnotations((prev) => [...prev, annot]);
+      setActiveTab('format');
+      if (isCreationToolId(activeTool)) {
+        setLastCreationTool(activeTool);
+        if (lockedTool !== activeTool) {
+          setActiveTool('hand');
+        }
+      }
+    },
+    [
+      activeTool,
+      lockedTool,
+      recordHistory,
+      setActiveTab,
+      setActiveTool,
+      setAnnotations,
+      setLastCreationTool,
+    ]
+  );
+
+  const handleUpdateAnnotation = useCallback(
+    (id: string, patch: Partial<PdfAnnotation>, options?: { skipHistory?: boolean }) => {
+      const updater = (prev: PdfAnnotation[]) =>
+        prev.map((a) => (a.id === id ? { ...a, ...patch } : a));
+      if (options?.skipHistory) {
+        setAnnotations(updater);
+      } else {
+        commitAnnotationsEdit(updater);
+      }
+    },
+    [commitAnnotationsEdit, setAnnotations]
+  );
+
+  const handleBatchUpdateAnnotations = useCallback(
+    (
+      updates: Array<{ id: string; patch: Partial<PdfAnnotation> }>,
+      options?: { skipHistory?: boolean }
+    ) => {
+      const map = new Map(updates.map((u) => [u.id, u.patch]));
+      const updater = (prev: PdfAnnotation[]) =>
+        prev.map((a) => {
+          const patch = map.get(a.id);
+          return patch ? { ...a, ...patch } : a;
+        });
+      if (options?.skipHistory) {
+        setAnnotations(updater);
+      } else {
+        commitAnnotationsEdit(updater);
+      }
+    },
+    [commitAnnotationsEdit, setAnnotations]
+  );
+
+  const handleDeleteAnnotations = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      if (savedTextPopulatedAnnotIdRef.current && idSet.has(savedTextPopulatedAnnotIdRef.current)) {
+        savedTextPopulatedAnnotIdRef.current = null;
+        setSavedTextSelectionResetNonce((n) => n + 1);
+      }
+      commitAnnotationsEdit((prev) => prev.filter((a) => !idSet.has(a.id)));
+      setSelectedAnnotationIds((prev) => prev.filter((id) => !idSet.has(id)));
+    },
+    [
+      commitAnnotationsEdit,
+      savedTextPopulatedAnnotIdRef,
+      setSavedTextSelectionResetNonce,
+      setSelectedAnnotationIds,
+    ]
+  );
+
+  // Stable memoized callbacks passed to PdfPageCanvas so React.memo hits 100%
+  const handleCanvasManualTextEdit = useCallback(
+    (id: string) => {
+      if (savedTextPopulatedAnnotIdRef.current === id) {
+        savedTextPopulatedAnnotIdRef.current = null;
+        setSavedTextSelectionResetNonce((n) => n + 1);
+      }
+    },
+    [savedTextPopulatedAnnotIdRef, setSavedTextSelectionResetNonce]
+  );
+
+  const handleCanvasDeleteAnnotation = useCallback(
+    (id: string) => {
+      handleDeleteAnnotations([id]);
+      if (lockedToolRef.current === null && selectedAnnotationIdsRef.current.length <= 1) {
+        setActiveTab('home');
+      }
+    },
+    [handleDeleteAnnotations, lockedToolRef, setActiveTab]
+  );
+
+  const handleCanvasAnnotationContextMenu = useCallback(
+    (e: React.MouseEvent, annot: PdfAnnotation) => {
+      const label =
+        annot.type === 'image-stamp' && annot.imageDataUrl
+          ? 'Snapshot / Image'
+          : formatToolOrTypeLabel(annot.type);
+      setContextMenu({
+        x: Math.min(e.clientX, window.innerWidth - 200),
+        y: Math.min(e.clientY, window.innerHeight - 280),
+        annotId: annot.id,
+        annotType: annot.type,
+        typeLabel: label,
+      });
+    },
+    [setContextMenu]
+  );
+
+  const handleCanvasSnapshotCaptured = useCallback(
+    ({
+      dataUrl,
+      pdfWidth,
+      pdfHeight,
+    }: {
+      dataUrl: string;
+      pdfWidth: number;
+      pdfHeight: number;
+    }) => {
+      internalClipTrackRef.current = {
+        kind: 'snapshot',
+        sysText: '\u200B',
+        wroteSysClipboard: false,
+        windowBlurredSinceCopy: false,
+      };
+      pushClipboardItem({
+        kind: 'image',
+        imageDataUrl: dataUrl,
+        pdfWidth,
+        pdfHeight,
+        label: 'Snapshot PNG',
+        timestamp: Date.now(),
+      });
+      setClipboardModalOpen(true);
+      showToast('Snapshot captured at 1:1 scale.');
+    },
+    [pushClipboardItem, setClipboardModalOpen, showToast]
+  );
+
+  const handleCanvasTextCopied = useCallback(
+    (txt: string) => {
+      internalClipTrackRef.current = null;
+      pushClipboardItem({
+        kind: 'text',
+        text: txt,
+        label: 'Selected Text',
+        timestamp: Date.now(),
+      });
+      showToast('Copied selected text to clipboard.');
+    },
+    [pushClipboardItem, showToast]
+  );
+
+  const handleUpdateStyle = useCallback(
+    (
+      patch: Partial<AnnotationStyle>,
+      options?: { fromPreset?: boolean; skipHistory?: boolean }
+    ) => {
+      const enrichTypewriterBorder = (
+        baseStyle: AnnotationStyle,
+        filtered: Partial<AnnotationStyle>
+      ): Partial<AnnotationStyle> => {
+        if (options?.fromPreset) return filtered;
+        if (filtered.strokeWidth === undefined && filtered.lineStyle === undefined) {
+          return filtered;
+        }
+        const nextPatch = { ...filtered };
+        const currentBorderOp = nextPatch.borderOpacity ?? baseStyle.borderOpacity ?? 0;
+        const currentStroke = nextPatch.strokeColor ?? baseStyle.strokeColor ?? 'transparent';
+        if (currentBorderOp === 0) {
+          nextPatch.borderOpacity = 1;
+        }
+        if (currentStroke === 'transparent') {
+          nextPatch.strokeColor = baseStyle.textColor || '#0F172A';
+        }
+        return nextPatch;
+      };
+
+      if (selectedAnnotationIds.length > 0) {
+        const idSet = new Set(selectedAnnotationIds);
+        const selectedItems = annotationsRef.current.filter((a) => idSet.has(a.id));
+
+        const singleRichSel =
+          !options?.fromPreset &&
+          selectedAnnotationIds.length === 1 &&
+          richTextSelection &&
+          richTextSelection.annotId === selectedAnnotationIds[0] &&
+          Math.abs(richTextSelection.end - richTextSelection.start) > 0
+            ? richTextSelection
+            : null;
+
+        // Batch formatting with strict per-annotation capability filter & per-tool cap link settings:
+        // Only apply property X to annotations where property X is valid.
+        const applyStyleUpdate = options?.skipHistory ? setAnnotations : commitAnnotationsEdit;
+        applyStyleUpdate((prev) =>
+          prev.map((a) => {
+            if (!idSet.has(a.id)) return a;
+            const toolKey = toolKeyForAnnotation(a);
+            const linkCfg = getCapLinkSettingsForTool(toolCapLinkSettings, toolKey);
+            const effPatch = expandCapPatchWithLink(patch, linkCfg, options?.fromPreset);
+            let validPatch = filterStylePatchForType(a.type, effPatch);
+            if (a.type === 'typewriter') {
+              validPatch = enrichTypewriterBorder(a.style, validPatch);
+            }
+            if (Object.keys(validPatch).length === 0) return a;
+
+            if (
+              singleRichSel &&
+              singleRichSel.annotId === a.id &&
+              (a.type === 'typewriter' || a.type === 'textbox' || a.type === 'callout')
+            ) {
+              const { inlinePatch, boxPatch } = splitStylePatchByScope(validPatch);
+              let nextAnnot: PdfAnnotation = a;
+              if (Object.keys(boxPatch).length > 0) {
+                nextAnnot = {
+                  ...nextAnnot,
+                  style: { ...nextAnnot.style, ...boxPatch },
+                };
+                if (a.type === 'typewriter' && boxPatch.textAlign !== undefined) {
+                  nextAnnot.textAlign = boxPatch.textAlign;
+                }
+              }
+              if (Object.keys(inlinePatch).length > 0) {
+                const updatedRuns = applyStylePatchToRuns(
+                  getAnnotationRuns(nextAnnot),
+                  nextAnnot.style,
+                  singleRichSel.start,
+                  singleRichSel.end,
+                  inlinePatch
+                );
+                const hasStyledRuns = updatedRuns.runs.some((r) =>
+                  Boolean(r.style && Object.keys(r.style).length > 0)
+                );
+                nextAnnot = {
+                  ...nextAnnot,
+                  text: updatedRuns.text,
+                  runs: hasStyledRuns ? updatedRuns.runs : undefined,
+                };
+              }
+              if (a.type === 'typewriter') {
+                return applyTypewriterLayoutAfterStyleChange(
+                  a,
+                  nextAnnot,
+                  pageDimensions[nextAnnot.pageNumber],
+                  Object.keys(validPatch)
+                );
+              }
+              return applyTextboxAutoGrow(
+                nextAnnot,
+                pageDimensions[nextAnnot.pageNumber],
+                Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
+              );
+            }
+
+            const nextStyle = { ...a.style, ...validPatch };
+            const { inlinePatch } = splitStylePatchByScope(validPatch);
+            let nextRuns = a.runs;
+            if (nextRuns && nextRuns.length > 0 && Object.keys(inlinePatch).length > 0) {
+              const stripped = nextRuns.map((r) => {
+                if (!r.style) return r;
+                const copy = { ...r.style };
+                (Object.keys(inlinePatch) as Array<keyof AnnotationStyle>).forEach((k) => {
+                  delete copy[k];
+                });
+                return { ...r, style: copy };
+              });
+              nextRuns = applyStylePatchToRuns(stripped, nextStyle, 0, 0, {}).runs;
+            }
+            const hasStyledRuns = Boolean(
+              nextRuns && nextRuns.some((r) => Boolean(r.style && Object.keys(r.style).length > 0))
+            );
+            const nextAnnot: PdfAnnotation = {
+              ...a,
+              style: nextStyle,
+              runs: hasStyledRuns ? nextRuns : undefined,
+            };
+            if (a.type === 'typewriter' && validPatch.textAlign !== undefined) {
+              nextAnnot.textAlign = validPatch.textAlign;
+            }
+            if (a.type === 'typewriter') {
+              return applyTypewriterLayoutAfterStyleChange(
+                a,
+                nextAnnot,
+                pageDimensions[nextAnnot.pageNumber],
+                Object.keys(validPatch)
+              );
+            }
+            return applyTextboxAutoGrow(
+              nextAnnot,
+              pageDimensions[nextAnnot.pageNumber],
+              Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
+            );
+          })
+        );
+
+        if (!singleRichSel) {
+          setToolStyles((prev) => {
+            const next = { ...prev };
+            const updatedKeys = new Set(selectedItems.map(toolKeyForAnnotation));
+            updatedKeys.forEach((key) => {
+              const linkCfg = getCapLinkSettingsForTool(toolCapLinkSettings, key);
+              const effPatch = expandCapPatchWithLink(patch, linkCfg, options?.fromPreset);
+              let validPatch = filterStylePatchForType(key, effPatch);
+              const base = next[key] || DEFAULT_STYLE;
+              if (key === 'typewriter') {
+                validPatch = enrichTypewriterBorder(base, validPatch);
+              }
+              if (Object.keys(validPatch).length === 0) return;
+              next[key] = { ...base, ...validPatch };
+            });
+            persistToolStylesForMode(next);
+            return next;
+          });
+        }
+      } else {
+        const linkCfg = getCapLinkSettingsForTool(toolCapLinkSettings, activeTool);
+        const effPatch = expandCapPatchWithLink(patch, linkCfg, options?.fromPreset);
+        setToolStyles((prev) => {
+          let validPatch = filterStylePatchForType(activeTool, effPatch);
+          const base = prev[activeTool] || DEFAULT_STYLE;
+          if (activeTool === 'typewriter') {
+            validPatch = enrichTypewriterBorder(base, validPatch);
+          }
+          if (Object.keys(validPatch).length === 0) return prev;
+          const next = { ...prev, [activeTool]: { ...base, ...validPatch } };
+          persistToolStylesForMode(next);
+          return next;
+        });
+      }
+
+      // Preset Override Sync Rule:
+      // If active preset has saveMoreOptions && allowMainTabSync ON, sync matching overridden keys back to the tool's preset bucket.
+      // Locked Preset 1 is never mutated.
+      const activePresetId = delegatesRef.current?.activePresetId ?? null;
+      const presetScopeTool = delegatesRef.current?.presetScopeTool ?? null;
+      if (
+        !options?.fromPreset &&
+        activePresetId &&
+        presetScopeTool &&
+        activePresetId !== LOCKED_TYPEWRITER_PRESET.id
+      ) {
+        const bucket = getPresetTargetBucketTool(presetScopeTool);
+        setToolPresets((prevMap) => {
+          const list = prevMap[bucket] || [];
+          const idx = list.findIndex((p) => p.id === activePresetId);
+          if (idx === -1) return prevMap;
+          const preset = list[idx];
+          if (preset.isLocked || !preset.saveMoreOptions || !preset.allowMainTabSync) {
+            return prevMap;
+          }
+
+          let changed = false;
+          const nextOverrideValues = { ...preset.overrideValues };
+          let nextBorder = preset.borderColor;
+          let nextFill = preset.fillColor;
+          let nextBorderOp = preset.borderOpacity;
+          let nextFillOp = preset.fillOpacity;
+          let nextHighlightTextOp = preset.highlightTextOpacity;
+          let nextTextColor = preset.textColor;
+          let nextTextOp = preset.textOpacity;
+
+          (Object.keys(patch) as StyleOverrideKey[]).forEach((key) => {
+            if (patch[key] !== undefined && preset.overrideKeys.includes(key)) {
+              (nextOverrideValues as Record<string, unknown>)[key] = patch[key];
+              if (key === 'strokeColor') nextBorder = String(patch[key]);
+              if (key === 'fillColor') nextFill = String(patch[key]);
+              if (key === 'borderOpacity') nextBorderOp = Number(patch[key]);
+              if (key === 'fillOpacity') nextFillOp = Number(patch[key]);
+              if (key === 'highlightTextOpacity') nextHighlightTextOp = Number(patch[key]);
+              if (key === 'textColor') nextTextColor = String(patch[key]);
+              if (key === 'textOpacity') nextTextOp = Number(patch[key]);
+              changed = true;
+            }
+          });
+
+          if (!changed) return prevMap;
+          const bucketIsText = isTextCapableToolOrType(bucket);
+          const bucketIsHighlight = bucket === 'highlight' || bucket === 'area-highlight';
+          let nextName = preset.name;
+          if (
+            !preset.isCustomName &&
+            (nextBorder !== preset.borderColor ||
+              nextFill !== preset.fillColor ||
+              nextFillOp !== preset.fillOpacity ||
+              (bucketIsText && nextTextColor !== preset.textColor))
+          ) {
+            nextName = generatePresetAutoName(
+              nextBorder,
+              nextFill,
+              nextFillOp,
+              bucketIsText ? nextTextColor : undefined
+            );
+          }
+          const copy = [...list];
+          copy[idx] = {
+            ...preset,
+            name: nextName,
+            borderColor: nextBorder,
+            fillColor: nextFill,
+            borderOpacity: nextBorderOp,
+            fillOpacity: nextFillOp,
+            ...(bucketIsHighlight || nextHighlightTextOp !== undefined
+              ? { highlightTextOpacity: nextHighlightTextOp }
+              : {}),
+            ...(bucketIsText || nextTextColor !== undefined ? { textColor: nextTextColor } : {}),
+            ...(bucketIsText || nextTextOp !== undefined ? { textOpacity: nextTextOp } : {}),
+            overrideValues: nextOverrideValues,
+          };
+          return { ...prevMap, [bucket]: copy };
+        });
+      }
+    },
+    [
+      selectedAnnotationIds,
+      activeTool,
+      delegatesRef,
+      toolCapLinkSettings,
+      toolSnapSettings,
+      richTextSelection,
+      pageDimensions,
+      commitAnnotationsEdit,
+      setAnnotations,
+      setToolStyles,
+      persistToolStylesForMode,
+      setToolPresets,
+    ]
+  );
+
+  useEffect(() => {
+    if (
+      richTextSelection &&
+      (selectedAnnotationIds.length !== 1 || selectedAnnotationIds[0] !== richTextSelection.annotId)
+    ) {
+      setRichTextSelection(null);
+    }
+  }, [selectedAnnotationIds, richTextSelection]);
+
+  const richTextRangeMeta = useMemo<{
+    style: AnnotationStyle;
+    mixedKeys: Array<keyof AnnotationStyle>;
+  } | null>(() => {
+    if (!richTextSelection || selectedAnnotationIds.length !== 1) return null;
+    const annot = annotations.find((a) => a.id === richTextSelection.annotId);
+    if (!annot || !isTextCapableToolOrType(annot.type)) return null;
+    return extractRangeStyleWithMeta(
+      getAnnotationRuns(annot),
+      annot.style,
+      richTextSelection.start,
+      richTextSelection.end
+    );
+  }, [richTextSelection, selectedAnnotationIds, annotations]);
+
+  const richTextRangeStyle = richTextRangeMeta?.style ?? null;
+  const richTextMixedKeys = richTextRangeMeta?.mixedKeys ?? [];
+
+  const handleRichTextShortcut = useCallback(
+    (
+      annotId: string,
+      kind: 'bold' | 'italic' | 'underline',
+      sel: { start: number; end: number }
+    ) => {
+      commitAnnotationsEdit((prev) =>
+        prev.map((a) => {
+          if (a.id !== annotId || !isTextCapableToolOrType(a.type)) return a;
+          const runs = getAnnotationRuns(a);
+          const lo = Math.min(sel.start, sel.end);
+          const hi = Math.max(sel.start, sel.end);
+          const cur = extractRangeStyle(runs, a.style, lo, hi);
+          const patch: Partial<AnnotationStyle> =
+            kind === 'bold'
+              ? { fontWeight: cur.fontWeight === 'bold' ? 'normal' : 'bold' }
+              : kind === 'italic'
+              ? { fontStyle: cur.fontStyle === 'italic' ? 'normal' : 'italic' }
+              : { underline: !cur.underline };
+          if (hi > lo) {
+            const updated = applyStylePatchToRuns(runs, a.style, lo, hi, patch);
+            const hasStyledRuns = updated.runs.some((r) =>
+              Boolean(r.style && Object.keys(r.style).length > 0)
+            );
+            const nextA = {
+              ...a,
+              text: updated.text,
+              runs: hasStyledRuns ? updated.runs : undefined,
+            };
+            if (a.type === 'typewriter') {
+              return applyTypewriterLayoutAfterStyleChange(
+                a,
+                nextA,
+                pageDimensions[a.pageNumber],
+                Object.keys(patch)
+              );
+            }
+            return applyTextboxAutoGrow(
+              nextA,
+              pageDimensions[a.pageNumber],
+              Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
+            );
+          }
+          const nextA = { ...a, style: { ...a.style, ...patch } };
+          if (a.type === 'typewriter') {
+            return applyTypewriterLayoutAfterStyleChange(
+              a,
+              nextA,
+              pageDimensions[a.pageNumber],
+              Object.keys(patch)
+            );
+          }
+          return applyTextboxAutoGrow(
+            nextA,
+            pageDimensions[a.pageNumber],
+            Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
+          );
+        })
+      );
+    },
+    [pageDimensions, toolSnapSettings, commitAnnotationsEdit]
+  );
+
+  const handleChangeTextCase = useCallback(
+    (mode: TextCaseMode) => {
+      if (selectedAnnotationIds.length === 0) return;
+      const idSet = new Set(selectedAnnotationIds);
+      commitAnnotationsEdit((prev) =>
+        prev.map((a) => {
+          if (!idSet.has(a.id) || !isTextCapableToolOrType(a.type) || !a.text) return a;
+          const sel =
+            selectedAnnotationIds.length === 1 && richTextSelection?.annotId === a.id
+              ? richTextSelection
+              : null;
+          const updated = applyTextCaseToRuns(
+            a,
+            mode,
+            applyTextCase,
+            sel?.start,
+            sel?.end
+          );
+          const nextA = {
+            ...a,
+            text: updated.text,
+            runs: updated.runs,
+          };
+          if (a.type === 'typewriter') {
+            return applyTypewriterTextLayout(a, nextA, pageDimensions[a.pageNumber]);
+          }
+          return applyTextboxAutoGrow(
+            nextA,
+            pageDimensions[a.pageNumber],
+            Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
+          );
+        })
+      );
+    },
+    [selectedAnnotationIds, richTextSelection, pageDimensions, toolSnapSettings, commitAnnotationsEdit]
+  );
+
+  const handleToggleTextList = useCallback(
+    (listType: TextListType) => {
+      const before = annotationsRef.current;
+      handleUpdateStyle({ listType }, { skipHistory: true });
+      if (selectedAnnotationIds.length > 0) {
+        const idSet = new Set(selectedAnnotationIds);
+        setAnnotations((prev) =>
+          prev.map((a) => {
+            if (!idSet.has(a.id) || !isTextCapableToolOrType(a.type)) return a;
+            const updated = toggleListFormattingOnRuns(a, listType);
+            const nextA = { ...a, text: updated.text, runs: updated.runs };
+            if (a.type === 'typewriter') {
+              return applyTypewriterTextLayout(a, nextA, pageDimensions[a.pageNumber]);
+            }
+            return applyTextboxAutoGrow(
+              nextA,
+              pageDimensions[a.pageNumber],
+              Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
+            );
+          })
+        );
+        if (JSON.stringify(before) !== JSON.stringify(annotationsRef.current)) {
+          const prevUndo = undoStackRef.current;
+          const last = prevUndo[prevUndo.length - 1];
+          if (
+            !last ||
+            isStructuralUndoPayload(last) ||
+            JSON.stringify(last) !== JSON.stringify(before)
+          ) {
+            const discardedRedoKeys = collectStructuralBlobKeys(redoStackRef.current);
+            if (discardedRedoKeys.length > 0) {
+              void deleteUndoBlobs(discardedRedoKeys);
+            }
+            const { nextStack, evictedBlobKeys } = trimUndoRedoStack(
+              [...prevUndo, before.map(cloneAnnotationDeep)],
+              'oldest'
+            );
+            if (evictedBlobKeys.length > 0) {
+              void deleteUndoBlobs(evictedBlobKeys);
+            }
+            setUndoStack(nextStack);
+            setRedoStack([]);
+          }
+        }
+      }
+    },
+    [
+      selectedAnnotationIds,
+      handleUpdateStyle,
+      pageDimensions,
+      toolSnapSettings,
+      setAnnotations,
+      setUndoStack,
+      setRedoStack,
+    ]
+  );
+
+  const handleAlignSelected = useCallback(
+    (op: AlignOperation) => {
+      if (selectedAnnotationIds.length === 0) return;
+      commitAnnotationsEdit((prev) =>
+        alignAnnotations(prev, selectedAnnotationIds, op, treatAlignAsIndividuals)
+      );
+    },
+    [selectedAnnotationIds, treatAlignAsIndividuals, commitAnnotationsEdit]
+  );
+
+  const handleNudgeStepChange = useCallback(
+    (pt: number) => {
+      setNudgeStepPt(pt);
+      saveNudgeStepPt(pt);
+    },
+    [setNudgeStepPt]
+  );
+
+  const handleReorderSelected = useCallback(
+    (direction: LayerDirection) => {
+      if (selectedAnnotationIds.length === 0) return;
+      commitAnnotationsEdit((prev) => reorderAnnotations(prev, selectedAnnotationIds, direction));
+      setContextMenu(null);
+    },
+    [selectedAnnotationIds, commitAnnotationsEdit, setContextMenu]
+  );
+
+  const handleDuplicateSelected = () => {
+    if (selectedAnnotations.length === 0) return;
+    const clones: PdfAnnotation[] = selectedAnnotations.map((orig, idx) => {
+      const deep = cloneAnnotationDeep(orig);
+      return {
+        ...deep,
+        id: `annot-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+        x: Math.min(0.85, deep.x + 0.025),
+        y: Math.min(0.85, deep.y + 0.025),
+        horizontalCenterLocked:
+          deep.horizontalCenterLocked !== undefined ? false : undefined,
+        x2: deep.x2 !== undefined ? Math.min(0.98, deep.x2 + 0.025) : undefined,
+        y2: deep.y2 !== undefined ? Math.min(0.98, deep.y2 + 0.025) : undefined,
+        pointerX: deep.pointerX !== undefined ? Math.min(0.98, deep.pointerX + 0.025) : undefined,
+        pointerY: deep.pointerY !== undefined ? Math.min(0.98, deep.pointerY + 0.025) : undefined,
+        createdAt: Date.now(),
+      };
+    });
+    recordHistory();
+    setAnnotations((prev) => [...prev, ...clones]);
+    setSelectedAnnotationIds(clones.map((c) => c.id));
+    pushClipboardItem({
+      kind: 'annotation',
+      annotation: clones[0],
+      annotations: clones,
+      label:
+        clones.length > 1
+          ? `${clones.length} Annotations`
+          : `Annotation (${formatToolOrTypeLabel(clones[0].type)})`,
+      timestamp: Date.now(),
+    });
+    showToast(`Duplicated ${clones.length} item(s) & copied to clipboard.`);
+  };
+
+  const armExternalPlainTextTypewriter = useCallback(
+    (text: string) => {
+      const san = sanitizeTextForWinAnsiDetailed(text, { preserveTabs: true });
+      const notice = formatSanitizationToast(san);
+      if (!san.text) {
+        if (notice) showToast(notice);
+        return;
+      }
+      setPendingCursorPaste(null);
+      typewriterFromSavedTextRef.current = false;
+      setSelectedAnnotationIds([]);
+      setLockedTool(null);
+      setPendingTypewriterText(san.text);
+      setActiveTool('typewriter');
+      setLastCreationTool('typewriter');
+      setActiveTab('home');
+      showToast(
+        notice
+          ? `${notice} — click anywhere on the PDF to place.`
+          : 'Plain text ready — click anywhere on the PDF to place.'
+      );
+    },
+    [
+      setActiveTab,
+      setActiveTool,
+      setLastCreationTool,
+      setLockedTool,
+      setPendingTypewriterText,
+      setSelectedAnnotationIds,
+      showToast,
+      typewriterFromSavedTextRef,
+    ]
+  );
+
+  const armExternalImageBlob = useCallback(
+    (blob: Blob) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = typeof reader.result === 'string' ? reader.result : null;
+        if (!dataUrl) return;
+        loadImageElement(dataUrl)
+          .then((img) => {
+            const dim = pageDimensions[currentPage] || { width: 612, height: 792 };
+            const natW = Math.max(1, img.naturalWidth);
+            const natH = Math.max(1, img.naturalHeight);
+            let widthPt = natW * 0.75;
+            let heightPt = natH * 0.75;
+            const maxW = Math.max(100, dim.width * 0.75);
+            const maxH = Math.max(100, dim.height * 0.75);
+            const fitScale = Math.min(1, maxW / widthPt, maxH / heightPt);
+            widthPt *= fitScale;
+            heightPt *= fitScale;
+            if (widthPt < 24 && heightPt < 24) {
+              const upScale = 24 / Math.max(widthPt, heightPt);
+              widthPt *= upScale;
+              heightPt *= upScale;
+            }
+            setPendingTypewriterText(null);
+            setSelectedAnnotationIds([]);
+            setPendingCursorPaste({
+              kind: 'external-image',
+              imageDataUrl: dataUrl,
+              widthPt,
+              heightPt,
+            });
+            showToast('Image ready — click anywhere on a page to place.');
+          })
+          .catch(() => {
+            showToast('Could not read pasted image.');
+          });
+      };
+      reader.readAsDataURL(blob);
+    },
+    [currentPage, pageDimensions, setPendingTypewriterText, setSelectedAnnotationIds, showToast]
+  );
+
+  const performCopyOrCut = useCallback(
+    (isCut: boolean): boolean => {
+      const sel = window.getSelection();
+      const normalizedText = extractNormalizedTextLayerSelection(sel);
+      const winSel = normalizedText ?? sel?.toString() ?? '';
+      if (!isCut && winSel.trim().length > 0 && selectedAnnotations.length === 0) {
+        pushClipboardItem({
+          kind: 'text',
+          text: winSel,
+          label: 'Selected Text',
+          timestamp: Date.now(),
+        });
+        internalClipTrackRef.current = null;
+        if (textSelectCopyFormat === 'rich') {
+          const tabKey = activeDocTabId || 'default';
+          const styledHtml = buildStyledSelectionHtml(
+            sel,
+            (pNum) => getPageUniversalData(tabKey, pdfDocRevision, pNum)?.textItems
+          );
+          if (
+            styledHtml &&
+            typeof navigator !== 'undefined' &&
+            navigator.clipboard &&
+            typeof navigator.clipboard.write === 'function' &&
+            typeof ClipboardItem !== 'undefined'
+          ) {
+            void navigator.clipboard
+              .write([
+                new ClipboardItem({
+                  'text/plain': new Blob([winSel], { type: 'text/plain' }),
+                  'text/html': new Blob([styledHtml], { type: 'text/html' }),
+                }),
+              ])
+              .catch(() => {
+                void writeCleanClipboardPayload(winSel);
+              });
+          } else {
+            void writeCleanClipboardPayload(winSel);
+          }
+        } else if (
+          typeof navigator !== 'undefined' &&
+          navigator.clipboard &&
+          typeof navigator.clipboard.writeText === 'function'
+        ) {
+          void navigator.clipboard.writeText(winSel).catch(() => {
+            // Ignore clipboard errors
+          });
+        }
+        showToast('Copied selected text to clipboard.');
+        return true;
+      }
+
+      if (selectedAnnotations.length === 0) return false;
+
+      const clones = selectedAnnotations.map(cloneAnnotationDeep);
+      const sysText =
+        clones
+          .map((a) => (a.text || '').trim())
+          .filter(Boolean)
+          .join('\n') || '\u200B';
+      const track = {
+        kind: 'annotation' as const,
+        sysText,
+        wroteSysClipboard: false,
+        windowBlurredSinceCopy: false,
+      };
+      internalClipTrackRef.current = track;
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(sysText).then(
+          () => {
+            if (internalClipTrackRef.current === track) {
+              track.wroteSysClipboard = true;
+            }
+          },
+          () => {}
+        );
+      }
+
+      pushClipboardItem({
+        kind: 'annotation',
+        annotation: clones[0],
+        annotations: clones,
+        label:
+          clones.length > 1
+            ? `${clones.length} Annotations`
+            : `Annotation (${formatToolOrTypeLabel(clones[0].type)})`,
+        timestamp: Date.now(),
+      });
+
+      if (isCut) {
+        const cutCount = clones.length;
+        handleDeleteAnnotations(selectedAnnotationIds);
+        if (lockedTool === null) setActiveTab('home');
+        setContextMenu(null);
+        showToast(`Cut ${cutCount} annotation${cutCount > 1 ? 's' : ''}.`);
+      } else {
+        showToast(`Copied ${clones.length} annotation${clones.length > 1 ? 's' : ''}.`);
+      }
+      return true;
+    },
+    [
+      activeDocTabId,
+      pdfDocRevision,
+      textSelectCopyFormat,
+      selectedAnnotations,
+      selectedAnnotationIds,
+      lockedTool,
+      handleDeleteAnnotations,
+      pushClipboardItem,
+      setActiveTab,
+      setContextMenu,
+      showToast,
+    ]
+  );
+
+  const executeInternalClipboardPaste = useCallback(
+    (forceCursor: boolean, overridePayload?: ClipboardPayload | null): boolean => {
+      const activeClip = overridePayload !== undefined ? overridePayload : clipboard;
+      if (!activeClip) return false;
+
+      if (activeClip.kind === 'text' && activeClip.text) {
+        armExternalPlainTextTypewriter(activeClip.text);
+        return true;
+      }
+
+      if (activeClip.kind === 'image' && activeClip.imageDataUrl) {
+        const dim = pageDimensions[currentPage] || { width: 612, height: 792 };
+        setPendingTypewriterText(null);
+        setSelectedAnnotationIds([]);
+        setPendingCursorPaste({
+          kind: 'external-image',
+          imageDataUrl: activeClip.imageDataUrl,
+          widthPt: activeClip.pdfWidth || Math.round(dim.width * 0.25),
+          heightPt: activeClip.pdfHeight || Math.round(dim.height * 0.16),
+        });
+        showToast('Snapshot ready — click anywhere on a page to place.');
+        return true;
+      }
+
+      if (activeClip.kind === 'annotation') {
+        const itemsToPaste =
+          activeClip.annotations && activeClip.annotations.length > 0
+            ? activeClip.annotations
+            : activeClip.annotation
+            ? [activeClip.annotation]
+            : [];
+        if (itemsToPaste.length === 0) return false;
+
+        if (itemsToPaste.length === 1 || forceCursor) {
+          setPendingTypewriterText(null);
+          setSelectedAnnotationIds([]);
+          setPendingCursorPaste({
+            kind: 'annotations',
+            items: itemsToPaste.map(cloneAnnotationDeep),
+            sourcePageNumber: itemsToPaste[0].pageNumber,
+          });
+          showToast(
+            itemsToPaste.length === 1
+              ? 'Click anywhere on a page to paste item.'
+              : `Click anywhere on a page to paste ${itemsToPaste.length} items.`
+          );
+          return true;
+        }
+
+        const delegates = delegatesRef.current;
+        // Multi-item regular Ctrl+V paste: determine visible target page at viewport center
+        let targetPage = currentPage;
+        const vpEl = delegates?.viewportRef.current ?? null;
+        if (vpEl && delegates) {
+          const vpRect = vpEl.getBoundingClientRect();
+          const vpCenterY = vpRect.top + vpRect.height / 2;
+          let bestDist = Infinity;
+          for (const [pStr, pgEl] of Object.entries(delegates.pageRefs.current)) {
+            if (!pgEl) continue;
+            const pr = pgEl.getBoundingClientRect();
+            if (vpCenterY >= pr.top && vpCenterY <= pr.bottom) {
+              targetPage = Number(pStr);
+              bestDist = 0;
+              break;
+            }
+            const d = vpCenterY < pr.top ? pr.top - vpCenterY : vpCenterY - pr.bottom;
+            if (d < bestDist) {
+              bestDist = d;
+              targetPage = Number(pStr);
+            }
+          }
+        }
+
+        const isSamePage = itemsToPaste.every((it) => it.pageNumber === targetPage);
+        const gb = getGroupBoundsNorm(itemsToPaste);
+        const gCx = (gb.minX + gb.maxX) / 2;
+        const gCy = (gb.minY + gb.maxY) / 2;
+        const now = Date.now();
+
+        if (isSamePage) {
+          // Same Page: keep exact left spacing (dx = 0) and inter-item spacing;
+          // vertically center pasted group on viewport center.
+          let targetCy = gCy;
+          const pgEl = delegates?.pageRefs.current[targetPage];
+          if (vpEl && pgEl) {
+            const vpRect = vpEl.getBoundingClientRect();
+            const pgRect = pgEl.getBoundingClientRect();
+            if (pgRect.height > 1) {
+              const vpCenterY = vpRect.top + vpRect.height / 2;
+              targetCy = Math.max(0.02, Math.min(0.98, (vpCenterY - pgRect.top) / pgRect.height));
+            }
+          }
+          const dy = Math.max(-gb.minY, Math.min(1 - gb.maxY, targetCy - gCy));
+          const pasted = itemsToPaste.map((item, idx) =>
+            shiftAndCloneAnnotation(
+              item,
+              targetPage,
+              0,
+              dy,
+              `annot-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+              now
+            )
+          );
+          recordHistory();
+          setAnnotations((prev) => [...prev, ...pasted]);
+          handleSelectAnnotations(pasted.map((p) => p.id));
+          showToast(`Pasted ${pasted.length} items onto Page ${targetPage}.`);
+        } else {
+          // Different Page: preserve exact relative coordinates from original page & auto-scroll viewport to center on group
+          const pasted = itemsToPaste.map((item, idx) =>
+            shiftAndCloneAnnotation(
+              item,
+              targetPage,
+              0,
+              0,
+              `annot-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+              now
+            )
+          );
+          recordHistory();
+          setAnnotations((prev) => [...prev, ...pasted]);
+          handleSelectAnnotations(pasted.map((p) => p.id));
+          showToast(`Pasted ${pasted.length} items at exact coordinates on Page ${targetPage}.`);
+
+          requestAnimationFrame(() => {
+            const latestDelegates = delegatesRef.current;
+            const vpNow = latestDelegates?.viewportRef.current;
+            const pgNow = latestDelegates?.pageRefs.current[targetPage];
+            if (!vpNow || !pgNow || !latestDelegates) return;
+            const vpRect = vpNow.getBoundingClientRect();
+            const pgRect = pgNow.getBoundingClientRect();
+            const groupClientX = pgRect.left + gCx * pgRect.width;
+            const groupClientY = pgRect.top + gCy * pgRect.height;
+            const targetMaxPan = Math.max(0, (pgRect.width - vpNow.clientWidth) / 2);
+            const basePanX =
+              targetMaxPan > 0
+                ? Math.max(-targetMaxPan, Math.min(targetMaxPan, latestDelegates.globalPanXRef.current))
+                : 0;
+            const nextPanX = Math.max(
+              -targetMaxPan,
+              Math.min(
+                targetMaxPan,
+                basePanX + (groupClientX - (vpRect.left + vpRect.width / 2))
+              )
+            );
+            latestDelegates.globalPanXRef.current = nextPanX;
+            latestDelegates.setGlobalPanX(nextPanX);
+            const scrollTop = vpNow.scrollTop + (groupClientY - (vpRect.top + vpRect.height / 2));
+            vpNow.scrollTo({
+              top: Math.max(0, scrollTop),
+              behavior: 'smooth',
+            });
+          });
+        }
+        return true;
+      }
+
+      return false;
+    },
+    [
+      clipboard,
+      currentPage,
+      delegatesRef,
+      pageDimensions,
+      armExternalPlainTextTypewriter,
+      handleSelectAnnotations,
+      recordHistory,
+      setAnnotations,
+      setPendingTypewriterText,
+      setSelectedAnnotationIds,
+      showToast,
+    ]
+  );
+
+  const handlePlaceCursorPaste = useCallback(
+    (targetPage: number, normX: number, normY: number) => {
+      if (!pendingCursorPaste) return;
+      if (pendingCursorPaste.kind === 'external-image') {
+        const dim = pageDimensionsRef.current[targetPage] || { width: 612, height: 792 };
+        const wNorm = Math.min(0.95, pendingCursorPaste.widthPt / Math.max(1, dim.width));
+        const hNorm = Math.min(0.95, pendingCursorPaste.heightPt / Math.max(1, dim.height));
+        const xNorm = Math.max(0, Math.min(1 - wNorm, normX - wNorm / 2));
+        const yNorm = Math.max(0, Math.min(1 - hNorm, normY - hNorm / 2));
+        const id = `annot-paste-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        recordHistory();
+        setAnnotations((prev) => [
+          ...prev,
+          {
+            id,
+            type: 'image-stamp',
+            pageNumber: targetPage,
+            x: xNorm,
+            y: yNorm,
+            width: wNorm,
+            height: hNorm,
+            imageDataUrl: pendingCursorPaste.imageDataUrl,
+            style: { ...activeStyle },
+            createdAt: Date.now(),
+          },
+        ]);
+        handleSelectAnnotations([id]);
+        setPendingCursorPaste(null);
+        showToast(`Placed image on Page ${targetPage}.`);
+        return;
+      }
+
+      const items = pendingCursorPaste.items;
+      if (items.length === 0) {
+        setPendingCursorPaste(null);
+        return;
+      }
+      const gb = getGroupBoundsNorm(items);
+      const gCx = (gb.minX + gb.maxX) / 2;
+      const gCy = (gb.minY + gb.maxY) / 2;
+      const dx = Math.max(-gb.minX, Math.min(1 - gb.maxX, normX - gCx));
+      const dy = Math.max(-gb.minY, Math.min(1 - gb.maxY, normY - gCy));
+      const now = Date.now();
+      const pasted = items.map((item, idx) =>
+        shiftAndCloneAnnotation(
+          item,
+          targetPage,
+          dx,
+          dy,
+          `annot-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+          now
+        )
+      );
+      recordHistory();
+      setAnnotations((prev) => [...prev, ...pasted]);
+      handleSelectAnnotations(pasted.map((p) => p.id));
+      setPendingCursorPaste(null);
+      showToast(`Pasted ${pasted.length} item${pasted.length > 1 ? 's' : ''} onto Page ${targetPage}.`);
+    },
+    [
+      pendingCursorPaste,
+      activeStyle,
+      handleSelectAnnotations,
+      pageDimensionsRef,
+      recordHistory,
+      setAnnotations,
+      showToast,
+    ]
+  );
+
+  const handlePasteClipboard = () => {
+    setClipboardModalOpen(false);
+    executeInternalClipboardPaste(false);
+  };
+
+  const handleSelectClipboardHistoryItem = (item: ClipboardPayload) => {
+    setClipboard(item);
+    if (item.kind === 'image') {
+      internalClipTrackRef.current = {
+        kind: 'snapshot',
+        sysText: '\u200B',
+        wroteSysClipboard: false,
+        windowBlurredSinceCopy: false,
+      };
+    } else if (item.kind === 'annotation') {
+      const items = item.annotations?.length ? item.annotations : item.annotation ? [item.annotation] : [];
+      const sysText =
+        items
+          .map((a) => (a.text || '').trim())
+          .filter(Boolean)
+          .join('\n') || '\u200B';
+      internalClipTrackRef.current = {
+        kind: 'annotation',
+        sysText,
+        wroteSysClipboard: false,
+        windowBlurredSinceCopy: false,
+      };
+    } else {
+      internalClipTrackRef.current = null;
+    }
+  };
+
+  const handlePasteClipboardHistoryItem = (item: ClipboardPayload) => {
+    handleSelectClipboardHistoryItem(item);
+    setClipboardModalOpen(false);
+    executeInternalClipboardPaste(false, item);
+  };
+
+  const handleRemoveClipboardHistoryItem = (itemToRemove: ClipboardPayload) => {
+    setClipboardHistory((prev) => {
+      const next = prev.filter((item) =>
+        itemToRemove.id ? item.id !== itemToRemove.id : item.timestamp !== itemToRemove.timestamp
+      );
+      if (
+        clipboard &&
+        (itemToRemove.id
+          ? clipboard.id === itemToRemove.id
+          : clipboard.timestamp === itemToRemove.timestamp)
+      ) {
+        setClipboard(next[0] ?? null);
+      }
+      return next;
+    });
+  };
+
+  const handleClearClipboardHistory = () => {
+    setClipboardHistory([]);
+    setClipboard(null);
+  };
+
+  // Track window blur so stale system clipboard contents after switching apps are properly treated as external
+  useEffect(() => {
+    const onBlur = () => {
+      if (internalClipTrackRef.current) {
+        internalClipTrackRef.current.windowBlurredSinceCopy = true;
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    return () => window.removeEventListener('blur', onBlur);
+  }, []);
+
+  // Native Paste Listener (handles external images, external plain text -> typewriter preview, internal Ctrl+V / Ctrl+Shift+V)
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) {
+        lastPasteKeyRef.current.handled = true;
+        return;
+      }
+      if (
+        rotateModalOpen ||
+        pageModalMode !== null ||
+        signatureStampsModalScope !== null ||
+        fixScanModalOpen ||
+        ocrOptionsModalOpen ||
+        snapSettingsOpen ||
+        closeConfirmModalOpen ||
+        adjustSnapModalOpen ||
+        presetModalOpen ||
+        capListModalTool !== null ||
+        savedTextModalOpen
+      ) {
+        return;
+      }
+
+      lastPasteKeyRef.current.handled = true;
+      const wasShift =
+        Date.now() - lastPasteKeyRef.current.ts < 350 ? lastPasteKeyRef.current.shift : false;
+
+      if (clipboardModalOpen) {
+        setClipboardModalOpen(false);
+      }
+
+      const items = Array.from(e.clipboardData?.items || []);
+      const files = Array.from(e.clipboardData?.files || []);
+      let imageBlob: Blob | null = null;
+      for (const item of items) {
+        if (item.type.startsWith('image/')) {
+          imageBlob = item.getAsFile();
+          if (imageBlob) break;
+        }
+      }
+      if (!imageBlob) {
+        for (const file of files) {
+          if (file.type.startsWith('image/')) {
+            imageBlob = file;
+            break;
+          }
+        }
+      }
+      if (imageBlob) {
+        e.preventDefault();
+        armExternalImageBlob(imageBlob);
+        return;
+      }
+
+      const plainText = e.clipboardData?.getData('text/plain') || '';
+      const track = internalClipTrackRef.current;
+      const hasInternalAnnot =
+        clipboard?.kind === 'annotation' &&
+        ((clipboard.annotations && clipboard.annotations.length > 0) || Boolean(clipboard.annotation));
+      const hasInternalSnapshot = clipboard?.kind === 'image' && Boolean(clipboard.imageDataUrl);
+
+      const isExternalPlainText =
+        plainText.length > 0 &&
+        ((!hasInternalAnnot && !hasInternalSnapshot) ||
+          !track ||
+          (track.wroteSysClipboard && plainText !== track.sysText) ||
+          (!track.wroteSysClipboard && track.windowBlurredSinceCopy && plainText !== track.sysText));
+
+      if (isExternalPlainText) {
+        e.preventDefault();
+        armExternalPlainTextTypewriter(plainText);
+        return;
+      }
+
+      if (executeInternalClipboardPaste(wasShift)) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [
+    rotateModalOpen,
+    pageModalMode,
+    signatureStampsModalScope,
+    clipboardModalOpen,
+    setClipboardModalOpen,
+    fixScanModalOpen,
+    ocrOptionsModalOpen,
+    snapSettingsOpen,
+    closeConfirmModalOpen,
+    adjustSnapModalOpen,
+    presetModalOpen,
+    capListModalTool,
+    savedTextModalOpen,
+    clipboard,
+    armExternalImageBlob,
+    armExternalPlainTextTypewriter,
+    executeInternalClipboardPaste,
+  ]);
+
+  return {
+    annotations,
+    setAnnotations,
+    annotationsRef,
+    undoStack,
+    setUndoStack,
+    undoStackRef,
+    redoStack,
+    setRedoStack,
+    redoStackRef,
+    structuralUndoStatus,
+    selectedAnnotationIds,
+    setSelectedAnnotationIds,
+    selectedAnnotationIdsRef,
+    selectedAnnotations,
+    richTextSelection,
+    setRichTextSelection,
+    richTextRangeStyle,
+    richTextMixedKeys,
+    pendingUndoRedoQueueRef,
+    jumpToPageRef,
+    recordHistory,
+    commitAnnotationsEdit,
+    discardEmptyTypewriter,
+    pushStructuralUndoPoint,
+    rollbackStructuralUndoPoint,
+    handleUndoSteps,
+    handleRedoSteps,
+    handleUndo,
+    handleUndoRef,
+    handleRedo,
+    undoStackForControls,
+    redoStackForControls,
+    clipboard,
+    setClipboard,
+    clipboardHistory,
+    setClipboardHistory,
+    pushClipboardItem,
+    pendingCursorPaste,
+    setPendingCursorPaste,
+    internalClipTrackRef,
+    lastPasteKeyRef,
+    handleSelectAnnotations,
+    handleAddAnnotation,
+    handleUpdateAnnotation,
+    handleBatchUpdateAnnotations,
+    handleDeleteAnnotations,
+    handleCanvasManualTextEdit,
+    handleCanvasDeleteAnnotation,
+    handleCanvasAnnotationContextMenu,
+    handleCanvasSnapshotCaptured,
+    handleCanvasTextCopied,
+    handleUpdateStyle,
+    handleRichTextShortcut,
+    handleChangeTextCase,
+    handleToggleTextList,
+    handleAlignSelected,
+    handleNudgeStepChange,
+    handleReorderSelected,
+    handleDuplicateSelected,
+    performCopyOrCut,
+    executeInternalClipboardPaste,
+    handlePlaceCursorPaste,
+    handlePasteClipboard,
+    handleSelectClipboardHistoryItem,
+    handlePasteClipboardHistoryItem,
+    handleRemoveClipboardHistoryItem,
+    handleClearClipboardHistory,
+  };
+}
