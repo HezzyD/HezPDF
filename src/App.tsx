@@ -8552,7 +8552,42 @@ export default function App() {
     lastHandTargetRef.current = null;
   }, [activeDocTabId]);
 
+  const prevActiveToolForHandTextRef = useRef<ToolId>(activeTool);
+  const clearActivePdfTextLayerSelection = useCallback((): boolean => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+    const nodeInTextLayer = (node: Node | null): boolean => {
+      if (!node) return false;
+      const el =
+        node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
+      return Boolean(el?.closest('.pdf-text-layer'));
+    };
+    let inTextLayer = nodeInTextLayer(sel.anchorNode) || nodeInTextLayer(sel.focusNode);
+    if (!inTextLayer) {
+      for (let i = 0; i < sel.rangeCount; i++) {
+        const range = sel.getRangeAt(i);
+        if (
+          !range.collapsed &&
+          (nodeInTextLayer(range.startContainer) || nodeInTextLayer(range.endContainer))
+        ) {
+          inTextLayer = true;
+          break;
+        }
+      }
+    }
+    if (inTextLayer) {
+      sel.removeAllRanges();
+      return true;
+    }
+    return false;
+  }, []);
+
   useEffect(() => {
+    const prevTool = prevActiveToolForHandTextRef.current;
+    prevActiveToolForHandTextRef.current = activeTool;
+    if (prevTool === 'hand' && activeTool !== 'hand') {
+      clearActivePdfTextLayerSelection();
+    }
     if (activeTool !== 'hand') {
       hoveredTextPageRef.current = null;
       isHoveringPdfTextRef.current = false;
@@ -8590,7 +8625,7 @@ export default function App() {
       isHoveringPdfTextRef.current = false;
       setIsHandTextHoverActive(false);
     };
-  }, [activeTool]);
+  }, [activeTool, clearActivePdfTextLayerSelection]);
 
   const copyEntireDocumentText = useCallback(async () => {
     const doc = pdfDocRef.current;
@@ -8896,6 +8931,9 @@ export default function App() {
         if (columnSelection !== null || columnSelectMode !== 'none') {
           setColumnSelection(null);
           setColumnSelectMode('none');
+          clearActivePdfTextLayerSelection();
+          return;
+        } else if (clearActivePdfTextLayerSelection()) {
           return;
         } else if (pendingCursorPaste) {
           setPendingCursorPaste(null);

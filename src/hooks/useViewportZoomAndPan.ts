@@ -1518,6 +1518,33 @@ export function useViewportZoomAndPan({
       return;
     }
 
+    const activeSel = window.getSelection();
+    if (activeSel && !activeSel.isCollapsed && activeSel.rangeCount > 0) {
+      const nodeInTextLayer = (node: Node | null): boolean => {
+        if (!node) return false;
+        const el =
+          node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
+        return Boolean(el?.closest('.pdf-text-layer'));
+      };
+      let inPdfTextLayer =
+        nodeInTextLayer(activeSel.anchorNode) || nodeInTextLayer(activeSel.focusNode);
+      if (!inPdfTextLayer) {
+        for (let i = 0; i < activeSel.rangeCount; i++) {
+          const range = activeSel.getRangeAt(i);
+          if (
+            !range.collapsed &&
+            (nodeInTextLayer(range.startContainer) || nodeInTextLayer(range.endContainer))
+          ) {
+            inPdfTextLayer = true;
+            break;
+          }
+        }
+      }
+      if (inPdfTextLayer) {
+        activeSel.removeAllRanges();
+      }
+    }
+
     const pageContainer = target?.closest<HTMLElement>('[data-page-number]');
     const parsedDragPage = pageContainer
       ? Number(pageContainer.getAttribute('data-page-number'))

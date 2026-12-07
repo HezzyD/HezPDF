@@ -73,7 +73,8 @@
 }
 
 .pdf-text-layer.hand-mode.hand-text-ready,
-.pdf-text-layer.hand-mode.selecting {
+.pdf-text-layer.hand-mode.selecting,
+.pdf-text-layer.hand-mode.has-selection {
   user-select: text;
 }
 
@@ -88,6 +89,11 @@
   user-select: none;
 }
 
+.pdf-text-layer.hand-mode.has-selection span {
+  cursor: inherit;
+  user-select: text;
+}
+
 .pdf-text-layer.hand-mode.hand-text-ready span,
 .pdf-text-layer.hand-mode.selecting span {
   cursor: text;
@@ -99,6 +105,13 @@
   pointer-events: none;
   cursor: inherit;
   user-select: none;
+}
+
+.pdf-text-layer.hand-mode.annot-hover.has-selection,
+.pdf-text-layer.hand-mode.annot-hover.has-selection span {
+  pointer-events: none;
+  cursor: inherit;
+  user-select: text;
 }
 
 .pdf-text-layer.disabled,
