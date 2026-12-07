@@ -1,0 +1,1952 @@
+import React, { useCallback } from 'react';
+import type {
+  DeskewJobState,
+  DistanceScale,
+  DocumentViewMode,
+  ExportDiagnosticReport,
+  ExportSanitizationSummary,
+  FitMode,
+  GeneralAppSettings,
+  ImportedPageGroup,
+  MeasureSettings,
+  OcrPageState,
+  OcrResultBlock,
+  PageDimension,
+  PageQueue,
+  PdfAnnotation,
+  PdfDocumentTab,
+  PrintHistoryEntry,
+  VectorLineSnapTarget,
+  ZoomMode,
+} from '../types/pdf';
+import { resolveOutputPdfFilename } from '../utils/settingsPersistence';
+import { exportPdfWithHezProject } from '../utils/hezProject';
+import { pageRenderCache } from '../utils/pageRenderCache';
+import { extractTabStateForStorage } from '../utils/workspacePersistence';
+import { PdfFlattenError, extractPdfPages } from '../utils/pdfOperations';
+import { normalizeImportedPageGroups, remapRecordOnPageMap } from '../utils/pageGroups';
+import { dirnameFromPath, getDesktopBridge } from '../utils/desktopBridge';
+import type {
+  EmailExtractedSaveResult,
+  EmailSaveActionResult,
+  EmailScopeBytesResult,
+} from '../components/EmailCompressModal';
+import {
+  type BrowserFileSystemFileHandle,
+  type PendingCloseAction,
+  type WindowWithFileSavePicker,
+  cloneAnnotationDeep,
+  savePersistedTabState,
+} from '../utils/appHelpers';
+
+export interface UseSaveExportAndEmailParams {
+  activeDocTabId: string | null;
+  activeDocTabIdRef: React.MutableRefObject<string | null>;
+  docTabsRef: React.MutableRefObject<PdfDocumentTab[]>;
+  setDocTabs: React.Dispatch<React.SetStateAction<PdfDocumentTab[]>>;
+  pdfBytes: Uint8Array | null;
+  pdfBytesRef: React.MutableRefObject<Uint8Array | null>;
+  originalRawPdfBytesRef: React.MutableRefObject<Uint8Array | null>;
+  fileName: string;
+  fileNameRef: React.MutableRefObject<string>;
+  setFileName: React.Dispatch<React.SetStateAction<string>>;
+  numPages: number;
+  numPagesRef: React.MutableRefObject<number>;
+  currentPage: number;
+  currentPageRef: React.MutableRefObject<number>;
+  scale: number;
+  fitMode: FitMode;
+  zoomMode: ZoomMode;
+  distanceScale: DistanceScale;
+  measureSettings: MeasureSettings;
+  viewMode: DocumentViewMode;
+  viewModeRef: React.MutableRefObject<DocumentViewMode>;
+  viewModeUserOverridden: boolean;
+  annotations: PdfAnnotation[];
+  annotationsRef: React.MutableRefObject<PdfAnnotation[]>;
+  ocrBlocksRef: React.MutableRefObject<OcrResultBlock[]>;
+  ocrPageMetaRef: React.MutableRefObject<Record<number, OcrPageState>>;
+  detectedLinesByPageRef: React.MutableRefObject<Record<number, VectorLineSnapTarget[]>>;
+  pageQueuesRef: React.MutableRefObject<PageQueue[]>;
+  activePageQueueIdRef: React.MutableRefObject<string | null>;
+  printHistoryRef: React.MutableRefObject<PrintHistoryEntry[]>;
+  pageDimensionsRef: React.MutableRefObject<Record<number, PageDimension>>;
+  importedPageGroupsRef: React.MutableRefObject<ImportedPageGroup[]>;
+  isBusy: boolean;
+  setIsBusy: React.Dispatch<React.SetStateAction<boolean>>;
+  generalSettings: GeneralAppSettings;
+  generalSettingsRef: React.MutableRefObject<GeneralAppSettings>;
+  deskewJobsByTab: Record<string, DeskewJobState>;
+  deskewJobsByTabRef: React.MutableRefObject<Record<string, DeskewJobState>>;
+  dirtyTabIdsRef: React.MutableRefObject<Record<string, boolean>>;
+  bgSanitizePromisesRef: React.MutableRefObject<Record<string, Promise<Uint8Array | null>>>;
+  savedFileHandleByTabRef: React.MutableRefObject<Record<string, BrowserFileSystemFileHandle>>;
+  detachTabToNewWindowRef: React.MutableRefObject<((tabId: string) => Promise<void>) | null>;
+  viewportRef: React.MutableRefObject<HTMLDivElement | null>;
+  pendingScrollRestoreRef: React.MutableRefObject<{
+    tabId: string;
+    scrollLeft: number;
+    scrollTop: number;
+    prevPage?: number;
+  } | null>;
+  globalPanXRef: React.MutableRefObject<number>;
+  tabScrollMapRef: React.MutableRefObject<Record<string, { left: number; top: number }>>;
+  pendingCloseAction: PendingCloseAction | null;
+  setPendingCloseAction: React.Dispatch<React.SetStateAction<PendingCloseAction | null>>;
+  closeConfirmSaving: boolean;
+  setCloseConfirmSaving: React.Dispatch<React.SetStateAction<boolean>>;
+  setEmailModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  setExportDiagnostic: React.Dispatch<React.SetStateAction<ExportDiagnosticReport | null>>;
+  setExportSanitizationNotice: React.Dispatch<
+    React.SetStateAction<ExportSanitizationSummary | null>
+  >;
+  buildActiveTabSnapshot: (tabs: PdfDocumentTab[]) => PdfDocumentTab[];
+  executeCloseDocTab: (tabId: string) => void;
+  executeCloseTabsToRight: (tabId: string) => void;
+  executeCloseOtherTabs: (tabId: string) => void;
+  executeCloseAllTabs: () => void;
+  finalizeDesktopWindowClose: (hintIsLastWindow?: boolean) => Promise<void>;
+  clearPersistedSessionForBlankStartup: () => Promise<void>;
+  persistTabFilePath: (tabId: string, filePath: string | null) => void;
+  markTabClean: (
+    tabId: string,
+    snapshot?: {
+      pdfBytes: Uint8Array | null;
+      annotations: PdfAnnotation[];
+      ocrBlocks: OcrResultBlock[];
+      pageQueues: PageQueue[];
+    }
+  ) => void;
+  awaitTabSanitizationIfPending: (
+    tabId: string | null,
+    actionLabel: string
+  ) => Promise<Uint8Array | null>;
+  showToast: (msg: string, action?: { label: string; onClick: () => void } | null) => void;
+}
+
+export function useSaveExportAndEmail({
+  activeDocTabId,
+  activeDocTabIdRef,
+  docTabsRef,
+  setDocTabs,
+  pdfBytes,
+  pdfBytesRef,
+  originalRawPdfBytesRef,
+  fileName,
+  fileNameRef,
+  setFileName,
+  numPages,
+  numPagesRef,
+  currentPage,
+  currentPageRef,
+  scale,
+  fitMode,
+  zoomMode,
+  distanceScale,
+  measureSettings,
+  viewMode,
+  viewModeRef,
+  viewModeUserOverridden,
+  annotations,
+  annotationsRef,
+  ocrBlocksRef,
+  ocrPageMetaRef,
+  detectedLinesByPageRef,
+  pageQueuesRef,
+  activePageQueueIdRef,
+  printHistoryRef,
+  pageDimensionsRef,
+  importedPageGroupsRef,
+  isBusy,
+  setIsBusy,
+  generalSettings,
+  generalSettingsRef,
+  deskewJobsByTab,
+  deskewJobsByTabRef,
+  dirtyTabIdsRef,
+  bgSanitizePromisesRef,
+  savedFileHandleByTabRef,
+  detachTabToNewWindowRef,
+  viewportRef,
+  pendingScrollRestoreRef,
+  globalPanXRef,
+  tabScrollMapRef,
+  pendingCloseAction,
+  setPendingCloseAction,
+  closeConfirmSaving,
+  setCloseConfirmSaving,
+  setEmailModalOpen,
+  setExportDiagnostic,
+  setExportSanitizationNotice,
+  buildActiveTabSnapshot,
+  executeCloseDocTab,
+  executeCloseTabsToRight,
+  executeCloseOtherTabs,
+  executeCloseAllTabs,
+  finalizeDesktopWindowClose,
+  clearPersistedSessionForBlankStartup,
+  persistTabFilePath,
+  markTabClean,
+  awaitTabSanitizationIfPending,
+  showToast,
+}: UseSaveExportAndEmailParams) {
+  // Download helper
+  const triggerDownload = (bytes: Uint8Array, outName: string) => {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy.buffer], { type: 'application/pdf' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = outName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const buildExportDiagnosticReport = useCallback(
+    (
+      operation: 'export-pdf' | 'extract-export',
+      err: unknown,
+      baseStepLogs: string[],
+      ctx: {
+        fileName: string;
+        pageCount: number;
+        pdfByteLength: number;
+        annotations: PdfAnnotation[];
+      }
+    ): ExportDiagnosticReport => {
+      const counts: Record<string, number> = {};
+      for (const a of ctx.annotations) {
+        counts[a.type] = (counts[a.type] || 0) + 1;
+      }
+      const isFlattenErr = err instanceof PdfFlattenError;
+      const errObj = err instanceof Error ? err : new Error(String(err));
+      const mergedLogs =
+        isFlattenErr && err.stepLogs.length > 0 ? err.stepLogs : baseStepLogs;
+      return {
+        timestamp: Date.now(),
+        operation,
+        fileName: ctx.fileName,
+        pageCount: ctx.pageCount,
+        pdfByteLength: ctx.pdfByteLength,
+        annotationCount: ctx.annotations.length,
+        annotationTypeCounts: counts,
+        errorName: errObj.name || 'Error',
+        errorMessage: errObj.message || String(err),
+        stack: errObj.stack,
+        failingAnnotationId: isFlattenErr ? err.failingAnnotationId : undefined,
+        failingAnnotationType: isFlattenErr ? err.failingAnnotationType : undefined,
+        failingAnnotationPage: isFlattenErr ? err.failingAnnotationPage : undefined,
+        failingTextSample: isFlattenErr ? err.failingTextSample : undefined,
+        failingCharCodes: isFlattenErr ? err.failingCharCodes : undefined,
+        stepLogs: mergedLogs,
+      };
+    },
+    []
+  );
+
+  // Shared PDF builder with embedded .hez project state (used by Export PDF, Save, and Save As)
+  const buildExportPdfBytes = async (
+    outName: string,
+    stepLogs: string[],
+    overrideWorkingBytes?: Uint8Array
+  ): Promise<{ outBytes: Uint8Array; sanitizationSummary: ExportSanitizationSummary }> => {
+    const workingBytes = overrideWorkingBytes ?? pdfBytesRef.current ?? pdfBytes;
+    if (!workingBytes) {
+      throw new Error('No PDF document loaded.');
+    }
+    const vp = viewportRef.current;
+    const activeScroll =
+      vp && !pendingScrollRestoreRef.current
+        ? { left: globalPanXRef.current, top: vp.scrollTop }
+        : (activeDocTabId && tabScrollMapRef.current[activeDocTabId]) || { left: 0, top: 0 };
+
+    const sanitizationSummary: ExportSanitizationSummary = {
+      operation: 'export-pdf',
+      fileName: outName,
+      totalAffectedAnnotations: 0,
+      allStrippedOutliers: [],
+      allDiacriticFallbacks: [],
+      totalStrippedControls: 0,
+      totalTypographicNormalized: 0,
+      entries: [],
+      layoutWarnings: [],
+    };
+    const liveAnnotations = annotationsRef.current;
+    const liveOcrBlocks = ocrBlocksRef.current;
+    const liveOcrPageMeta = ocrPageMetaRef.current;
+    const liveDetectedLines = detectedLinesByPageRef.current;
+    const livePageQueues = pageQueuesRef.current;
+    const liveActiveQueueId = activePageQueueIdRef.current;
+    const livePrintHistory = printHistoryRef.current;
+    const livePageDimensions = pageDimensionsRef.current;
+    const liveImportedPageGroups = importedPageGroupsRef.current;
+    const liveNumPages = Math.max(1, numPagesRef.current || numPages);
+    const liveCurrentPage = currentPageRef.current || currentPage;
+    const liveFileName = fileNameRef.current || fileName;
+    const liveViewMode = viewModeRef.current || viewMode;
+
+    stepLogs.push(
+      `[${new Date().toISOString()}] Preparing output "${outName}" from "${liveFileName}" (${liveNumPages} pages, ${liveAnnotations.length} annotations)`
+    );
+    const exportGroups = normalizeImportedPageGroups(
+      liveImportedPageGroups,
+      liveNumPages,
+      liveFileName || 'document.pdf'
+    );
+    const outBytes = await exportPdfWithHezProject({
+      originalRawPdfBytes: originalRawPdfBytesRef.current || workingBytes,
+      workingPdfBytes: workingBytes,
+      fileName: liveFileName,
+      annotations: liveAnnotations,
+      ocrBlocks: liveOcrBlocks,
+      ocrPageMeta: liveOcrPageMeta,
+      detectedLinesByPage: liveDetectedLines,
+      importedPageGroups: exportGroups,
+      pageQueues: livePageQueues,
+      activePageQueueId: liveActiveQueueId,
+      printHistory: livePrintHistory,
+      userModifications: {
+        currentPage: liveCurrentPage,
+        scale,
+        fitMode,
+        zoomMode,
+        scrollLeft: activeScroll.left,
+        scrollTop: activeScroll.top,
+        pageDimensions: livePageDimensions,
+        distanceScale,
+        measureSettings,
+        importedPageGroups: exportGroups,
+        pageQueues: livePageQueues,
+        activePageQueueId: liveActiveQueueId,
+        printHistory: livePrintHistory,
+        viewMode: liveViewMode,
+        viewModeUserOverridden,
+        modifiedAt: Date.now(),
+      },
+      stepLogs,
+      exportSanitizationOut: sanitizationSummary,
+    });
+    return { outBytes, sanitizationSummary };
+  };
+
+  // Build export PDF bytes for any specific tab snapshot (used by batch Save-on-Close)
+  const buildExportPdfBytesForTab = async (
+    tab: PdfDocumentTab,
+    outName: string,
+    stepLogs: string[],
+    overrideWorkingBytes?: Uint8Array
+  ): Promise<{ outBytes: Uint8Array; sanitizationSummary: ExportSanitizationSummary }> => {
+    const workingBytes = overrideWorkingBytes ?? tab.pdfBytes;
+    if (!workingBytes) {
+      throw new Error('No PDF document loaded.');
+    }
+    const sanitizationSummary: ExportSanitizationSummary = {
+      operation: 'export-pdf',
+      fileName: outName,
+      totalAffectedAnnotations: 0,
+      allStrippedOutliers: [],
+      allDiacriticFallbacks: [],
+      totalStrippedControls: 0,
+      totalTypographicNormalized: 0,
+      entries: [],
+      layoutWarnings: [],
+    };
+    const tabAnnotations = tab.annotations || [];
+    const tabOcrBlocks = tab.ocrBlocks || [];
+    const tabOcrPageMeta = tab.ocrPageMeta || {};
+    const tabDetectedLines = tab.detectedLinesByPage || {};
+    const tabPageQueues = tab.pageQueues || [];
+    const tabActiveQueueId = tab.activePageQueueId ?? null;
+    const tabPrintHistory = tab.printHistory || [];
+    const tabPageDimensions = tab.pageDimensions || {};
+    const tabImportedPageGroups = tab.importedPageGroups || [];
+    const maxGroupPage = tabImportedPageGroups.reduce(
+      (max, g) => Math.max(max, g.endPage || 0),
+      0
+    );
+    const tabPageCount = Math.max(
+      1,
+      Object.keys(tabPageDimensions).length,
+      maxGroupPage,
+      tab.id === activeDocTabIdRef.current ? numPagesRef.current : 0
+    );
+    const tabFileName = tab.fileName || 'document.pdf';
+    stepLogs.push(
+      `[${new Date().toISOString()}] Preparing close-save output "${outName}" from "${tabFileName}" (${tabPageCount} pages, ${tabAnnotations.length} annotations)`
+    );
+    const exportGroups = normalizeImportedPageGroups(
+      tabImportedPageGroups,
+      tabPageCount,
+      tabFileName
+    );
+    const outBytes = await exportPdfWithHezProject({
+      originalRawPdfBytes: tab.originalRawPdfBytes || workingBytes,
+      workingPdfBytes: workingBytes,
+      fileName: tabFileName,
+      annotations: tabAnnotations,
+      ocrBlocks: tabOcrBlocks,
+      ocrPageMeta: tabOcrPageMeta,
+      detectedLinesByPage: tabDetectedLines,
+      importedPageGroups: exportGroups,
+      pageQueues: tabPageQueues,
+      activePageQueueId: tabActiveQueueId,
+      printHistory: tabPrintHistory,
+      userModifications: {
+        currentPage: tab.currentPage || 1,
+        scale: tab.scale || 1.15,
+        fitMode: tab.fitMode || 'fit-width',
+        zoomMode: tab.zoomMode || 'fit-width',
+        scrollLeft: tab.scrollLeft || 0,
+        scrollTop: tab.scrollTop || 0,
+        pageDimensions: tabPageDimensions,
+        distanceScale: tab.distanceScale,
+        measureSettings: tab.measureSettings,
+        importedPageGroups: exportGroups,
+        pageQueues: tabPageQueues,
+        activePageQueueId: tabActiveQueueId,
+        printHistory: tabPrintHistory,
+        viewMode: tab.viewMode,
+        viewModeUserOverridden: tab.viewModeUserOverridden,
+        modifiedAt: Date.now(),
+      },
+      stepLogs,
+      exportSanitizationOut: sanitizationSummary,
+    });
+    return { outBytes, sanitizationSummary };
+  };
+
+  // Detach a dragged tab into a new HezPDF desktop window while preserving unsaved editable .hez state
+  const handleDetachTabToNewWindow = async (tabId: string): Promise<void> => {
+    const desktop = getDesktopBridge();
+    if (!desktop) return;
+
+    const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
+    if (snapshotTabs.length < 2) return;
+    const tab = snapshotTabs.find((t) => t.id === tabId);
+    if (!tab) return;
+
+    try {
+      const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
+      const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+      if (!workingBytes || workingBytes.byteLength === 0) {
+        await desktop.openNewBlankWindow?.({ dropAtCursor: true });
+        executeCloseDocTab(tab.id);
+        return;
+      }
+
+      if (!desktop.openFilesInNewWindow) return;
+
+      const isDirty = Boolean(dirtyTabIdsRef.current[tab.id]);
+      const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
+      const outName = tab.fileName || 'Document.pdf';
+      let bytesToSend: Uint8Array = workingBytes;
+      let pathToSend: string | null = hasSavedPath ? tab.filePath! : null;
+
+      if (isDirty || !hasSavedPath) {
+        const stepLogs: string[] = [];
+        const { outBytes } = await buildExportPdfBytesForTab(
+          tab,
+          outName,
+          stepLogs,
+          workingBytes
+        );
+        bytesToSend = outBytes;
+        if (isDirty) {
+          pathToSend = null;
+        }
+      }
+
+      const opened = await desktop.openFilesInNewWindow(
+        [{ name: outName, bytes: bytesToSend, path: pathToSend }],
+        { dropAtCursor: true }
+      );
+      if (opened) {
+        executeCloseDocTab(tab.id);
+      } else {
+        showToast('Could not open tab in a new window.');
+      }
+    } catch (err) {
+      console.error(`Failed to detach tab "${tab.fileName}" into a new window:`, err);
+      showToast('Could not detach tab into a new window.');
+    }
+  };
+  detachTabToNewWindowRef.current = handleDetachTabToNewWindow;
+
+  // Save a single dirty tab during desktop window-close confirmation (returns false if cancelled or failed)
+  const saveDirtyTabForClose = async (tab: PdfDocumentTab): Promise<boolean> => {
+    const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
+    const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+    if (!workingBytes) return true;
+
+    const desktop = getDesktopBridge();
+    const stepLogs: string[] = [];
+    const suggestedName = resolveOutputPdfFilename(
+      generalSettingsRef.current.saveAsFilenameTemplate,
+      tab.fileName,
+      '{name}'
+    );
+    const cleanSnapshot = {
+      pdfBytes: workingBytes,
+      annotations: tab.annotations || [],
+      ocrBlocks: tab.ocrBlocks || [],
+      pageQueues: tab.pageQueues || [],
+    };
+
+    try {
+      // 1. Native desktop in-place overwrite when tab already has a known filePath
+      if (desktop?.saveFileInPlace && tab.filePath) {
+        const outName = tab.fileName || suggestedName;
+        const { outBytes } = await buildExportPdfBytesForTab(tab, outName, stepLogs, workingBytes);
+        await desktop.saveFileInPlace(tab.filePath, outBytes);
+        markTabClean(tab.id, cleanSnapshot);
+        return true;
+      }
+
+      // 2. Native desktop Save As dialog for untitled / pathless tabs
+      if (desktop?.saveFileAsDialog) {
+        const { outBytes } = await buildExportPdfBytesForTab(
+          tab,
+          suggestedName,
+          stepLogs,
+          workingBytes
+        );
+        const savedResult = await desktop.saveFileAsDialog({
+          defaultName: suggestedName,
+          defaultDir: dirnameFromPath(tab.filePath),
+          bytes: outBytes,
+        });
+        if (!savedResult) {
+          // User cancelled Save As — abort closing and keep window open
+          return false;
+        }
+        const nextName = savedResult.name || suggestedName;
+        const now = Date.now();
+        if (activeDocTabIdRef.current === tab.id) {
+          fileNameRef.current = nextName;
+          setFileName(nextName);
+        }
+        persistTabFilePath(tab.id, savedResult.path);
+        setDocTabs((prevTabs) => {
+          const nextTabs = prevTabs.map((t) => {
+            if (t.id !== tab.id) return t;
+            const updated: PdfDocumentTab = {
+              ...t,
+              fileName: nextName,
+              filePath: savedResult.path,
+              updatedAt: now,
+            };
+            void savePersistedTabState(extractTabStateForStorage(updated));
+            return updated;
+          });
+          docTabsRef.current = nextTabs;
+          return nextTabs;
+        });
+        markTabClean(tab.id, cleanSnapshot);
+        return true;
+      }
+
+      // 3. Browser fallback (cached file handle, File System Access API picker, or download)
+      const existingHandle = savedFileHandleByTabRef.current[tab.id];
+      if (existingHandle) {
+        const outName = existingHandle.name || suggestedName;
+        const { outBytes } = await buildExportPdfBytesForTab(tab, outName, stepLogs, workingBytes);
+        const copy = new Uint8Array(outBytes.byteLength);
+        copy.set(outBytes);
+        const writable = await existingHandle.createWritable();
+        await writable.write(copy);
+        await writable.close();
+        markTabClean(tab.id, cleanSnapshot);
+        return true;
+      }
+
+      const picker = (window as WindowWithFileSavePicker).showSaveFilePicker;
+      let pickedHandle: BrowserFileSystemFileHandle | null = null;
+      if (typeof picker === 'function') {
+        try {
+          pickedHandle = await picker({
+            suggestedName,
+            types: [
+              {
+                description: 'PDF Document',
+                accept: { 'application/pdf': ['.pdf'] },
+              },
+            ],
+          });
+        } catch (err) {
+          const errName = err instanceof Error ? err.name : '';
+          if (errName === 'AbortError') {
+            return false;
+          }
+          pickedHandle = null;
+        }
+      }
+      const outName = pickedHandle?.name || suggestedName;
+      const { outBytes } = await buildExportPdfBytesForTab(tab, outName, stepLogs, workingBytes);
+      if (pickedHandle) {
+        const copy = new Uint8Array(outBytes.byteLength);
+        copy.set(outBytes);
+        const writable = await pickedHandle.createWritable();
+        await writable.write(copy);
+        await writable.close();
+        savedFileHandleByTabRef.current[tab.id] = pickedHandle;
+      } else {
+        triggerDownload(outBytes, outName);
+      }
+      markTabClean(tab.id, cleanSnapshot);
+      return true;
+    } catch (err) {
+      console.error(`Failed to save tab "${tab.fileName}" during close:`, err);
+      setExportDiagnostic(
+        buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+          fileName: tab.fileName || 'document.pdf',
+          pageCount: Math.max(1, Object.keys(tab.pageDimensions || {}).length),
+          pdfByteLength: workingBytes.byteLength,
+          annotations: tab.annotations || [],
+        })
+      );
+      showToast(`Failed to save ${tab.fileName || 'document.pdf'} — close cancelled.`);
+      return false;
+    }
+  };
+
+  const executePendingCloseAction = async (action: PendingCloseAction) => {
+    if (action.kind === 'window') {
+      if (action.isLastWindow && !generalSettingsRef.current.restoreTabsOnStartup) {
+        try {
+          await clearPersistedSessionForBlankStartup();
+        } catch (err) {
+          console.error('Failed to clear persisted session before close:', err);
+        }
+      }
+      await finalizeDesktopWindowClose(action.isLastWindow);
+      return;
+    }
+
+    if (action.mode === 'single' && action.targetTabId) {
+      executeCloseDocTab(action.targetTabId);
+    } else if (action.mode === 'right' && action.targetTabId) {
+      executeCloseTabsToRight(action.targetTabId);
+    } else if (action.mode === 'other' && action.targetTabId) {
+      executeCloseOtherTabs(action.targetTabId);
+    } else if (action.mode === 'all') {
+      executeCloseAllTabs();
+    }
+  };
+
+  const handleConfirmCloseSaveAll = async () => {
+    if (closeConfirmSaving || !pendingCloseAction) return;
+    const action = pendingCloseAction;
+    setCloseConfirmSaving(true);
+    setIsBusy(true);
+    try {
+      const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
+      const dirtyIdSet = new Set(action.dirtyTabIds);
+      const dirtyTabs = snapshotTabs.filter(
+        (t) => dirtyIdSet.has(t.id) && Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes)
+      );
+      for (const tab of dirtyTabs) {
+        if (deskewJobsByTab[tab.id]) {
+          showToast(`Wait for scan straightening to finish on ${tab.fileName} before saving.`);
+          setPendingCloseAction(null);
+          return;
+        }
+        const ok = await saveDirtyTabForClose(tab);
+        if (!ok) {
+          setPendingCloseAction(null);
+          return;
+        }
+      }
+      setPendingCloseAction(null);
+      await executePendingCloseAction(action);
+    } finally {
+      setIsBusy(false);
+      setCloseConfirmSaving(false);
+    }
+  };
+
+  const handleConfirmCloseDontSave = () => {
+    if (closeConfirmSaving || !pendingCloseAction) return;
+    const action = pendingCloseAction;
+    setPendingCloseAction(null);
+    void executePendingCloseAction(action);
+  };
+
+  const handleConfirmCloseCancel = () => {
+    if (closeConfirmSaving) return;
+    setPendingCloseAction(null);
+  };
+
+  const notifyExportSanitizationAndToast = (
+    verb: 'Exported' | 'Saved',
+    outName: string,
+    sanitizationSummary: ExportSanitizationSummary
+  ) => {
+    if (
+      sanitizationSummary.allStrippedOutliers.length > 0 ||
+      sanitizationSummary.allDiacriticFallbacks.length > 0 ||
+      sanitizationSummary.totalStrippedControls > 0
+    ) {
+      setExportSanitizationNotice(sanitizationSummary);
+    }
+    const layoutWarnCount = sanitizationSummary.layoutWarnings?.length ?? 0;
+    if (layoutWarnCount > 0) {
+      showToast(
+        `${verb} ${outName} — all text preserved, but ${layoutWarnCount} annotation${
+          layoutWarnCount === 1 ? '' : 's'
+        } exceeded box or page bounds.`
+      );
+    } else {
+      showToast(`${verb} ${outName} with embedded .hez project state`);
+    }
+  };
+
+  // Export PDF with embedded .hez project state (raw PDF + editable annotations/layers)
+  const handleExportPdf = async () => {
+    if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) return;
+    setIsBusy(true);
+    const stepLogs: string[] = [];
+    try {
+      const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'exporting');
+      if (!freshBytes) return;
+      const outName = resolveOutputPdfFilename(
+        generalSettings.exportFilenameTemplate,
+        fileName,
+        '{name}_edited'
+      );
+      const { outBytes, sanitizationSummary } = await buildExportPdfBytes(
+        outName,
+        stepLogs,
+        freshBytes
+      );
+      stepLogs.push(`[${new Date().toISOString()}] Triggering browser download (${outName})`);
+      triggerDownload(outBytes, outName);
+      notifyExportSanitizationAndToast('Exported', outName, sanitizationSummary);
+    } catch (err) {
+      console.error(err);
+      setExportDiagnostic(
+        buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+          fileName: fileName || 'document.pdf',
+          pageCount: numPages,
+          pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+          annotations,
+        })
+      );
+      showToast('Failed to export PDF — opened diagnostic report.');
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  // Save As PDF (uses native desktop dialog when available, else File System Access API / download)
+  const handleSaveAsPdf = async (): Promise<EmailSaveActionResult> => {
+    if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
+      return { saved: false };
+    }
+    const suggestedName = resolveOutputPdfFilename(
+      generalSettings.saveAsFilenameTemplate,
+      fileName,
+      '{name}'
+    );
+    const tabId = activeDocTabId;
+    const desktop = getDesktopBridge();
+
+    // Native desktop Save As path (progressive enhancement)
+    if (desktop?.saveFileAsDialog) {
+      setIsBusy(true);
+      const stepLogs: string[] = [];
+      try {
+        const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+        if (!freshBytes) return { saved: false };
+        const { outBytes, sanitizationSummary } = await buildExportPdfBytes(
+          suggestedName,
+          stepLogs,
+          freshBytes
+        );
+        const activeTab = docTabsRef.current.find((t) => t.id === tabId);
+        stepLogs.push(`[${new Date().toISOString()}] Opening native Save As dialog (${suggestedName})`);
+        const savedResult = await desktop.saveFileAsDialog({
+          defaultName: suggestedName,
+          defaultDir: dirnameFromPath(activeTab?.filePath),
+          bytes: outBytes,
+        });
+        if (!savedResult) {
+          return { saved: false };
+        }
+        const nextName = savedResult.name || suggestedName;
+        const now = Date.now();
+        if (activeDocTabIdRef.current === tabId) {
+          fileNameRef.current = nextName;
+          setFileName(nextName);
+        }
+        persistTabFilePath(tabId, savedResult.path);
+        setDocTabs((prevTabs) => {
+          const nextTabs = prevTabs.map((t) => {
+            if (t.id !== tabId) return t;
+            const updated: PdfDocumentTab = {
+              ...t,
+              fileName: nextName,
+              filePath: savedResult.path,
+              updatedAt: now,
+            };
+            void savePersistedTabState(extractTabStateForStorage(updated));
+            return updated;
+          });
+          docTabsRef.current = nextTabs;
+          return nextTabs;
+        });
+        markTabClean(tabId);
+        notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary);
+        return {
+          saved: true,
+          fileName: nextName,
+          filePath: savedResult.path,
+          savedBytes: outBytes,
+        };
+      } catch (err) {
+        console.error(err);
+        setExportDiagnostic(
+          buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+            fileName: fileName || 'document.pdf',
+            pageCount: numPages,
+            pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+            annotations,
+          })
+        );
+        showToast('Failed to save PDF — opened diagnostic report.');
+        return { saved: false };
+      } finally {
+        setIsBusy(false);
+      }
+    }
+
+    let pickedHandle: BrowserFileSystemFileHandle | null = null;
+
+    // PORTABILITY-AUDIT [Linux, macOS]: window.showSaveFilePicker is Chromium-specific and may be blocked inside iframes; AbortError cancels silently and SecurityError/NotAllowedError falls back to download.
+    const picker = (window as WindowWithFileSavePicker).showSaveFilePicker;
+    if (typeof picker === 'function') {
+      try {
+        pickedHandle = await picker({
+          suggestedName,
+          types: [
+            {
+              description: 'PDF Document',
+              accept: { 'application/pdf': ['.pdf'] },
+            },
+          ],
+        });
+      } catch (err) {
+        const errName = err instanceof Error ? err.name : '';
+        if (errName === 'AbortError') {
+          return { saved: false };
+        }
+        if (errName !== 'SecurityError' && errName !== 'NotAllowedError') {
+          console.warn('Save file picker failed, falling back to browser download:', err);
+        }
+        pickedHandle = null;
+      }
+    }
+
+    setIsBusy(true);
+    const stepLogs: string[] = [];
+    try {
+      const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+      if (!freshBytes) return { saved: false };
+      const outName = pickedHandle?.name || suggestedName;
+      const { outBytes, sanitizationSummary } = await buildExportPdfBytes(
+        outName,
+        stepLogs,
+        freshBytes
+      );
+      if (pickedHandle) {
+        stepLogs.push(`[${new Date().toISOString()}] Writing directly to file handle (${outName})`);
+        const copy = new Uint8Array(outBytes.byteLength);
+        copy.set(outBytes);
+        const writable = await pickedHandle.createWritable();
+        await writable.write(copy);
+        await writable.close();
+        savedFileHandleByTabRef.current[tabId] = pickedHandle;
+      } else {
+        stepLogs.push(`[${new Date().toISOString()}] Triggering browser download (${outName})`);
+        triggerDownload(outBytes, outName);
+      }
+      markTabClean(tabId);
+      notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+      return {
+        saved: true,
+        fileName: outName,
+        filePath: null,
+        savedBytes: outBytes,
+      };
+    } catch (err) {
+      console.error(err);
+      setExportDiagnostic(
+        buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+          fileName: fileName || 'document.pdf',
+          pageCount: numPages,
+          pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+          annotations,
+        })
+      );
+      showToast('Failed to save PDF — opened diagnostic report.');
+      return { saved: false };
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleOpenEmailModal = useCallback(async () => {
+    if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) return;
+    const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'emailing');
+    if (!freshBytes) return;
+    setEmailModalOpen(true);
+  }, [pdfBytes, activeDocTabId, isBusy, deskewJobsByTab]);
+
+  // Join directory path and filename preserving OS separator style
+  const joinDirAndFileName = (dir: string, name: string): string => {
+    const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/';
+    const cleanedDir = dir.replace(/[\\/]+$/, '');
+    const cleanedName = name.replace(/^[\\/]+/, '');
+    return cleanedDir ? `${cleanedDir}${sep}${cleanedName}` : cleanedName;
+  };
+
+  const ensurePdfExt = (raw: string): string => {
+    const trimmed = raw.trim() || 'Document.pdf';
+    return trimmed.toLowerCase().endsWith('.pdf') ? trimmed : `${trimmed}.pdf`;
+  };
+
+  // Build scope-specific working & export PDF bytes for any open tab (used by EmailCompressModal)
+  const handleBuildEmailScopeBytes = useCallback(
+    async (params: {
+      tabId: string;
+      pages: number[] | 'all';
+      outFileName: string;
+    }): Promise<EmailScopeBytesResult | null> => {
+      const { tabId, pages, outFileName } = params;
+      const isActive = tabId === activeDocTabIdRef.current;
+      const tabObj = docTabsRef.current.find((t) => t.id === tabId);
+      if (!isActive && !tabObj) return null;
+      if (Boolean(deskewJobsByTabRef.current[tabId])) return null;
+
+      const stepLogs: string[] = [];
+      const safeOutName = ensurePdfExt(outFileName);
+
+      try {
+        let freshBytes: Uint8Array | null = null;
+        if (isActive) {
+          freshBytes = await awaitTabSanitizationIfPending(tabId, 'preparing email attachment');
+        } else {
+          const pending = bgSanitizePromisesRef.current[tabId];
+          freshBytes = (pending ? await pending : null) ?? tabObj?.pdfBytes ?? null;
+        }
+        if (!freshBytes) return null;
+
+        const tabAnnotations = isActive ? annotationsRef.current : tabObj?.annotations || [];
+        const tabOcrBlocks = isActive ? ocrBlocksRef.current : tabObj?.ocrBlocks || [];
+        const tabOcrPageMeta = isActive ? ocrPageMetaRef.current : tabObj?.ocrPageMeta || {};
+        const tabDetectedLines = isActive
+          ? detectedLinesByPageRef.current
+          : tabObj?.detectedLinesByPage || {};
+        const tabPageDimensions = isActive
+          ? pageDimensionsRef.current
+          : tabObj?.pageDimensions || {};
+        const tabMeasureSettings = isActive
+          ? measureSettings
+          : tabObj?.measureSettings || measureSettings;
+        const tabDistanceScale = isActive
+          ? distanceScale
+          : tabObj?.distanceScale || distanceScale;
+        const tabScale = isActive ? scale : tabObj?.scale || 1.15;
+        const tabFitMode = isActive ? fitMode : tabObj?.fitMode || 'fit-width';
+        const tabZoomMode = isActive ? zoomMode : tabObj?.zoomMode || 'fit-width';
+
+        if (pages === 'all') {
+          const built = isActive
+            ? await buildExportPdfBytes(safeOutName, stepLogs, freshBytes)
+            : await buildExportPdfBytesForTab(tabObj!, safeOutName, stepLogs, freshBytes);
+          return {
+            workingBytes: freshBytes,
+            exportBytes: built.outBytes,
+            remappedAnnotations: tabAnnotations,
+            defaultMeasureSettings: tabMeasureSettings,
+          };
+        }
+
+        const cachedDoc = pageRenderCache.getCachedTabPdfDoc(tabId, freshBytes);
+        const maxPages = isActive
+          ? Math.max(1, numPagesRef.current || numPages)
+          : Math.max(1, cachedDoc?.numPages ?? Object.keys(tabPageDimensions).length);
+        const validPages = Array.from(
+          new Set(
+            pages
+              .map((p) => Math.floor(p))
+              .filter((p) => Number.isFinite(p) && p >= 1 && p <= maxPages)
+          )
+        );
+        if (validPages.length === 0) return null;
+
+        const extractedWorkingBytes = await extractPdfPages(freshBytes, validPages);
+        const pageMap = new Map<number, number>();
+        validPages.forEach((oldPage, idx) => {
+          pageMap.set(oldPage, idx + 1);
+        });
+        const pageSet = new Set(validPages);
+
+        const remappedAnnotations: PdfAnnotation[] = tabAnnotations
+          .filter((a) => pageSet.has(a.pageNumber))
+          .map((a) => ({
+            ...cloneAnnotationDeep(a),
+            pageNumber: pageMap.get(a.pageNumber) ?? 1,
+          }));
+        const remappedOcrBlocks: OcrResultBlock[] = tabOcrBlocks
+          .filter((b) => pageSet.has(b.pageNumber))
+          .map((b) => ({
+            ...b,
+            pageNumber: pageMap.get(b.pageNumber) ?? 1,
+          }));
+        const remappedOcrPageMeta = remapRecordOnPageMap(tabOcrPageMeta, pageMap, (m, newPage) => ({
+          ...m,
+          pageNumber: newPage,
+        }));
+        const remappedDetectedLines = remapRecordOnPageMap(tabDetectedLines, pageMap);
+        const remappedPageDimensions = remapRecordOnPageMap(
+          tabPageDimensions,
+          pageMap,
+          (dim, newPageNum) => ({ ...dim, pageNumber: newPageNum })
+        );
+
+        const outBytes = await exportPdfWithHezProject({
+          originalRawPdfBytes: extractedWorkingBytes,
+          workingPdfBytes: extractedWorkingBytes,
+          fileName: safeOutName,
+          annotations: remappedAnnotations,
+          ocrBlocks: remappedOcrBlocks,
+          ocrPageMeta: remappedOcrPageMeta,
+          detectedLinesByPage: remappedDetectedLines,
+          userModifications: {
+            currentPage: 1,
+            scale: tabScale,
+            fitMode: tabFitMode,
+            zoomMode: tabZoomMode,
+            scrollLeft: 0,
+            scrollTop: 0,
+            pageDimensions: remappedPageDimensions,
+            distanceScale: tabDistanceScale,
+            measureSettings: tabMeasureSettings,
+            modifiedAt: Date.now(),
+          },
+          stepLogs,
+        });
+
+        return {
+          workingBytes: extractedWorkingBytes,
+          exportBytes: outBytes,
+          remappedAnnotations,
+          defaultMeasureSettings: tabMeasureSettings,
+        };
+      } catch (err) {
+        console.error('Failed to build email scope PDF bytes:', err);
+        showToast('Failed to prepare PDF attachment.');
+        return null;
+      }
+    },
+    [scale, fitMode, zoomMode, distanceScale, measureSettings, numPages]
+  );
+
+  // Save / Rename / Save Copy / Save As for All Pages of any open tab (used by EmailCompressModal)
+  const handleSaveEmailAllPages = useCallback(
+    async (params: {
+      tabId: string;
+      mode: 'save-in-place' | 'save-as' | 'rename' | 'save-copy' | 'save-to-path';
+      targetName: string;
+      targetDir?: string;
+      targetPath?: string;
+    }): Promise<EmailSaveActionResult> => {
+      const { tabId, mode, targetName, targetDir, targetPath } = params;
+      const isActive = tabId === activeDocTabIdRef.current;
+      const tabObj = docTabsRef.current.find((t) => t.id === tabId);
+      if (!isActive && !tabObj) return { saved: false, error: 'Tab not found.' };
+      if (Boolean(deskewJobsByTabRef.current[tabId])) {
+        return { saved: false, error: 'Wait for deskew to finish before saving.' };
+      }
+
+      const desktop = getDesktopBridge();
+      const safeName = ensurePdfExt(targetName || tabObj?.fileName || fileNameRef.current);
+      const stepLogs: string[] = [];
+
+      const updateTabIdentity = (
+        nextName: string,
+        nextPath: string | null | undefined,
+        cleanSnapshot?: {
+          pdfBytes: Uint8Array;
+          annotations: PdfAnnotation[];
+          ocrBlocks: OcrResultBlock[];
+          pageQueues: PageQueue[];
+        }
+      ) => {
+        const now = Date.now();
+        if (activeDocTabIdRef.current === tabId) {
+          fileNameRef.current = nextName;
+          setFileName(nextName);
+        }
+        if (nextPath) {
+          persistTabFilePath(tabId, nextPath);
+        }
+        setDocTabs((prevTabs) => {
+          const nextTabs = prevTabs.map((t) => {
+            if (t.id !== tabId) return t;
+            const updated: PdfDocumentTab = {
+              ...t,
+              fileName: nextName,
+              filePath: nextPath !== undefined ? nextPath : t.filePath,
+              updatedAt: now,
+            };
+            void savePersistedTabState(extractTabStateForStorage(updated));
+            return updated;
+          });
+          docTabsRef.current = nextTabs;
+          return nextTabs;
+        });
+        if (cleanSnapshot) {
+          markTabClean(tabId, cleanSnapshot);
+        } else {
+          markTabClean(tabId);
+        }
+      };
+
+      // Browser picker helper (invoke before heavy async work only if needed; here called on demand)
+      const saveViaBrowserPickerOrDownload = async (
+        outBytes: Uint8Array,
+        suggested: string,
+        storeHandle: boolean
+      ): Promise<{ saved: boolean; outName: string }> => {
+        const picker = (window as WindowWithFileSavePicker).showSaveFilePicker;
+        if (typeof picker === 'function') {
+          try {
+            const pickedHandle = await picker({
+              suggestedName: suggested,
+              types: [
+                {
+                  description: 'PDF Document',
+                  accept: { 'application/pdf': ['.pdf'] },
+                },
+              ],
+            });
+            const copy = new Uint8Array(outBytes.byteLength);
+            copy.set(outBytes);
+            const writable = await pickedHandle.createWritable();
+            await writable.write(copy);
+            await writable.close();
+            if (storeHandle) {
+              savedFileHandleByTabRef.current[tabId] = pickedHandle;
+            }
+            return { saved: true, outName: pickedHandle.name || suggested };
+          } catch (err) {
+            const errName = err instanceof Error ? err.name : '';
+            if (errName === 'AbortError') {
+              return { saved: false, outName: suggested };
+            }
+          }
+        }
+        triggerDownload(outBytes, suggested);
+        return { saved: true, outName: suggested };
+      };
+
+      setIsBusy(true);
+      try {
+        let freshBytes: Uint8Array | null = null;
+        if (isActive) {
+          freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+        } else {
+          const pending = bgSanitizePromisesRef.current[tabId];
+          freshBytes = (pending ? await pending : null) ?? tabObj?.pdfBytes ?? null;
+        }
+        if (!freshBytes) return { saved: false, error: 'Document bytes unavailable.' };
+
+        const cleanSnapshot = isActive
+          ? undefined
+          : {
+              pdfBytes: freshBytes,
+              annotations: tabObj?.annotations || [],
+              ocrBlocks: tabObj?.ocrBlocks || [],
+              pageQueues: tabObj?.pageQueues || [],
+            };
+
+        const buildForName = async (name: string) =>
+          isActive
+            ? buildExportPdfBytes(name, stepLogs, freshBytes!)
+            : buildExportPdfBytesForTab(tabObj!, name, stepLogs, freshBytes!);
+
+        // Mode 1: Rename existing file on disk + update open tab
+        if (mode === 'rename') {
+          const oldPath = tabObj?.filePath;
+          if (!oldPath || !desktop?.renameFile) {
+            return {
+              saved: false,
+              error:
+                'Direct file rename is only available in the desktop app. Use Save a Copy or Pick Folder instead.',
+            };
+          }
+          const destDir = targetDir || dirnameFromPath(oldPath) || '';
+          const newPath = targetPath || joinDirAndFileName(destDir, safeName);
+          if (newPath.toLowerCase() !== oldPath.toLowerCase()) {
+            await desktop.renameFile(oldPath, newPath);
+          }
+          const { outBytes, sanitizationSummary } = await buildForName(safeName);
+          if (desktop.saveFileInPlace) {
+            await desktop.saveFileInPlace(newPath, outBytes);
+          }
+          updateTabIdentity(safeName, newPath, cleanSnapshot);
+          notifyExportSanitizationAndToast('Saved', safeName, sanitizationSummary);
+          return {
+            saved: true,
+            fileName: safeName,
+            filePath: newPath,
+            savedBytes: outBytes,
+          };
+        }
+
+        // Mode 2: Save a Copy (writes new file WITHOUT changing open tab)
+        if (mode === 'save-copy') {
+          const { outBytes, sanitizationSummary } = await buildForName(safeName);
+          const resolvedDir = targetDir || dirnameFromPath(tabObj?.filePath);
+          const resolvedPath =
+            targetPath || (resolvedDir ? joinDirAndFileName(resolvedDir, safeName) : undefined);
+
+          if (desktop?.saveFileInPlace && resolvedPath) {
+            await desktop.saveFileInPlace(resolvedPath, outBytes);
+            notifyExportSanitizationAndToast('Saved', safeName, sanitizationSummary);
+            return {
+              saved: true,
+              fileName: safeName,
+              filePath: resolvedPath,
+              savedBytes: outBytes,
+            };
+          }
+          if (desktop?.saveFileAsDialog) {
+            const savedResult = await desktop.saveFileAsDialog({
+              defaultName: safeName,
+              defaultDir: resolvedDir,
+              bytes: outBytes,
+            });
+            if (!savedResult) return { saved: false };
+            const copyName = savedResult.name || safeName;
+            notifyExportSanitizationAndToast('Saved', copyName, sanitizationSummary);
+            return {
+              saved: true,
+              fileName: copyName,
+              filePath: savedResult.path,
+              savedBytes: outBytes,
+            };
+          }
+          const browserRes = await saveViaBrowserPickerOrDownload(outBytes, safeName, false);
+          if (!browserRes.saved) return { saved: false };
+          notifyExportSanitizationAndToast('Saved', browserRes.outName, sanitizationSummary);
+          return {
+            saved: true,
+            fileName: browserRes.outName,
+            filePath: null,
+            savedBytes: outBytes,
+          };
+        }
+
+        // Mode 3: Save directly to a known path and switch open tab to it
+        if (mode === 'save-to-path' && targetPath && desktop?.saveFileInPlace) {
+          const { outBytes, sanitizationSummary } = await buildForName(safeName);
+          await desktop.saveFileInPlace(targetPath, outBytes);
+          updateTabIdentity(safeName, targetPath, cleanSnapshot);
+          notifyExportSanitizationAndToast('Saved', safeName, sanitizationSummary);
+          return {
+            saved: true,
+            fileName: safeName,
+            filePath: targetPath,
+            savedBytes: outBytes,
+          };
+        }
+
+        // Mode 4: Save in-place to current tab's filePath or browser handle
+        if (mode === 'save-in-place') {
+          if (desktop?.saveFileInPlace && tabObj?.filePath) {
+            const outName = tabObj.fileName || safeName;
+            const { outBytes, sanitizationSummary } = await buildForName(outName);
+            await desktop.saveFileInPlace(tabObj.filePath, outBytes);
+            markTabClean(tabId, cleanSnapshot);
+            notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+            return {
+              saved: true,
+              fileName: outName,
+              filePath: tabObj.filePath,
+              savedBytes: outBytes,
+            };
+          }
+          const existingHandle = savedFileHandleByTabRef.current[tabId];
+          if (existingHandle) {
+            const outName = existingHandle.name || safeName;
+            const { outBytes, sanitizationSummary } = await buildForName(outName);
+            const copy = new Uint8Array(outBytes.byteLength);
+            copy.set(outBytes);
+            try {
+              const writable = await existingHandle.createWritable();
+              await writable.write(copy);
+              await writable.close();
+            } catch (writeErr) {
+              const errName = writeErr instanceof Error ? writeErr.name : '';
+              if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+                delete savedFileHandleByTabRef.current[tabId];
+                triggerDownload(outBytes, outName);
+              } else {
+                throw writeErr;
+              }
+            }
+            markTabClean(tabId, cleanSnapshot);
+            notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+            return {
+              saved: true,
+              fileName: outName,
+              filePath: null,
+              savedBytes: outBytes,
+            };
+          }
+        }
+
+        // Mode 5: Save As (opens dialog, switches open HezPDF tab to new saved file path and name)
+        const { outBytes, sanitizationSummary } = await buildForName(safeName);
+        if (desktop?.saveFileAsDialog) {
+          const savedResult = await desktop.saveFileAsDialog({
+            defaultName: safeName,
+            defaultDir: targetDir || dirnameFromPath(tabObj?.filePath),
+            bytes: outBytes,
+          });
+          if (!savedResult) return { saved: false };
+          const nextName = savedResult.name || safeName;
+          updateTabIdentity(nextName, savedResult.path, cleanSnapshot);
+          notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary);
+          return {
+            saved: true,
+            fileName: nextName,
+            filePath: savedResult.path,
+            savedBytes: outBytes,
+          };
+        }
+
+        const browserRes = await saveViaBrowserPickerOrDownload(outBytes, safeName, true);
+        if (!browserRes.saved) return { saved: false };
+        updateTabIdentity(browserRes.outName, null, cleanSnapshot);
+        notifyExportSanitizationAndToast('Saved', browserRes.outName, sanitizationSummary);
+        return {
+          saved: true,
+          fileName: browserRes.outName,
+          filePath: null,
+          savedBytes: outBytes,
+        };
+      } catch (err) {
+        console.error('Failed to save PDF from Email modal:', err);
+        const message = err instanceof Error ? err.message : 'Failed to save PDF.';
+        showToast(message);
+        return { saved: false, error: message };
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    [persistTabFilePath]
+  );
+
+  // Extract selected pages (Current Page / Queue / Custom) from any open tab and save as new copy (leaves open tab unchanged)
+  const handleSaveEmailExtractedPages = useCallback(
+    async (params: {
+      tabId: string;
+      pages: number[];
+      mode: 'save-as' | 'save-to-dir' | 'save-to-path';
+      targetName: string;
+      targetDir?: string;
+      targetPath?: string;
+    }): Promise<EmailExtractedSaveResult | null> => {
+      const { tabId, pages, mode, targetName, targetDir, targetPath } = params;
+      if (pages.length === 0) return null;
+      const desktop = getDesktopBridge();
+      const tabObj = docTabsRef.current.find((t) => t.id === tabId);
+      const safeName = ensurePdfExt(targetName);
+
+      setIsBusy(true);
+      try {
+        const built = await handleBuildEmailScopeBytes({
+          tabId,
+          pages,
+          outFileName: safeName,
+        });
+        if (!built) return null;
+
+        const { workingBytes, exportBytes, remappedAnnotations } = built;
+        const resolvedDir = targetDir || dirnameFromPath(tabObj?.filePath);
+
+        if (mode === 'save-to-path' || mode === 'save-to-dir') {
+          const destPath =
+            targetPath || (resolvedDir ? joinDirAndFileName(resolvedDir, safeName) : undefined);
+          if (desktop?.saveFileInPlace && destPath) {
+            await desktop.saveFileInPlace(destPath, exportBytes);
+            showToast(`Saved ${safeName}`);
+            return {
+              saved: true,
+              fileName: safeName,
+              filePath: destPath,
+              extractedWorkingBytes: workingBytes,
+              savedPdfBytes: exportBytes,
+              remappedAnnotations,
+              pages,
+            };
+          }
+        }
+
+        if (desktop?.saveFileAsDialog) {
+          const savedResult = await desktop.saveFileAsDialog({
+            defaultName: safeName,
+            defaultDir: resolvedDir,
+            bytes: exportBytes,
+          });
+          if (!savedResult) return null;
+          const finalName = savedResult.name || safeName;
+          showToast(`Saved ${finalName}`);
+          return {
+            saved: true,
+            fileName: finalName,
+            filePath: savedResult.path || null,
+            extractedWorkingBytes: workingBytes,
+            savedPdfBytes: exportBytes,
+            remappedAnnotations,
+            pages,
+          };
+        }
+
+        const picker = (window as WindowWithFileSavePicker).showSaveFilePicker;
+        if (typeof picker === 'function') {
+          try {
+            const pickedHandle = await picker({
+              suggestedName: safeName,
+              types: [
+                {
+                  description: 'PDF Document',
+                  accept: { 'application/pdf': ['.pdf'] },
+                },
+              ],
+            });
+            const copy = new Uint8Array(exportBytes.byteLength);
+            copy.set(exportBytes);
+            const writable = await pickedHandle.createWritable();
+            await writable.write(copy);
+            await writable.close();
+            const finalName = pickedHandle.name || safeName;
+            showToast(`Saved ${finalName}`);
+            return {
+              saved: true,
+              fileName: finalName,
+              filePath: null,
+              extractedWorkingBytes: workingBytes,
+              savedPdfBytes: exportBytes,
+              remappedAnnotations,
+              pages,
+            };
+          } catch (err) {
+            const errName = err instanceof Error ? err.name : '';
+            if (errName === 'AbortError') return null;
+          }
+        }
+
+        triggerDownload(exportBytes, safeName);
+        showToast(`Saved ${safeName}`);
+        return {
+          saved: true,
+          fileName: safeName,
+          filePath: null,
+          extractedWorkingBytes: workingBytes,
+          savedPdfBytes: exportBytes,
+          remappedAnnotations,
+          pages,
+        };
+      } catch (err) {
+        console.error('Failed to save extracted pages for email:', err);
+        showToast('Failed to save extracted pages.');
+        return null;
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    [handleBuildEmailScopeBytes]
+  );
+
+  // Non-destructive Save As for compressed PDF copy (never overwrites master tab filePath or pdfBytes)
+  const handleSaveCompressedCopy = useCallback(
+    async (
+      compressedBytes: Uint8Array,
+      suggestedFileName: string,
+      defaultDir?: string
+    ): Promise<boolean> => {
+      const desktop = getDesktopBridge();
+      const activeTab = activeDocTabId
+        ? docTabsRef.current.find((t) => t.id === activeDocTabId)
+        : undefined;
+
+      try {
+        if (desktop?.saveFileAsDialog) {
+          const savedResult = await desktop.saveFileAsDialog({
+            defaultName: suggestedFileName,
+            defaultDir: defaultDir || dirnameFromPath(activeTab?.filePath),
+            bytes: compressedBytes,
+          });
+          if (!savedResult) {
+            return false;
+          }
+          showToast(`Saved compressed copy: ${savedResult.name || suggestedFileName}`);
+          return true;
+        }
+
+        const picker = (window as WindowWithFileSavePicker).showSaveFilePicker;
+        if (typeof picker === 'function') {
+          try {
+            const pickedHandle = await picker({
+              suggestedName: suggestedFileName,
+              types: [
+                {
+                  description: 'PDF Document',
+                  accept: { 'application/pdf': ['.pdf'] },
+                },
+              ],
+            });
+            const copy = new Uint8Array(compressedBytes.byteLength);
+            copy.set(compressedBytes);
+            const writable = await pickedHandle.createWritable();
+            await writable.write(copy);
+            await writable.close();
+            showToast(`Saved compressed copy: ${pickedHandle.name || suggestedFileName}`);
+            return true;
+          } catch (err) {
+            const errName = err instanceof Error ? err.name : '';
+            if (errName === 'AbortError') {
+              return false;
+            }
+            if (errName !== 'SecurityError' && errName !== 'NotAllowedError') {
+              console.warn('Save compressed copy picker failed, falling back to download:', err);
+            }
+          }
+        }
+
+        triggerDownload(compressedBytes, suggestedFileName);
+        showToast(`Saved compressed copy: ${suggestedFileName}`);
+        return true;
+      } catch (err) {
+        console.error('Failed to save compressed PDF copy:', err);
+        showToast('Failed to save compressed PDF copy.');
+        return false;
+      }
+    },
+    [activeDocTabId]
+  );
+
+  // Save PDF (overwrites native filePath or cached browser handle silently, otherwise opens Save As)
+  const handleSavePdf = async (): Promise<EmailSaveActionResult> => {
+    if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
+      return { saved: false };
+    }
+    const tabId = activeDocTabId;
+    const desktop = getDesktopBridge();
+    const activeTab = docTabsRef.current.find((t) => t.id === tabId);
+
+    // Native desktop in-place overwrite when the tab has a known filePath
+    if (desktop?.saveFileInPlace && activeTab?.filePath) {
+      setIsBusy(true);
+      const stepLogs: string[] = [];
+      try {
+        const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+        if (!freshBytes) return { saved: false };
+        const outName =
+          activeTab.fileName ||
+          resolveOutputPdfFilename(generalSettings.saveAsFilenameTemplate, fileName, '{name}');
+        const { outBytes, sanitizationSummary } = await buildExportPdfBytes(
+          outName,
+          stepLogs,
+          freshBytes
+        );
+        stepLogs.push(
+          `[${new Date().toISOString()}] Saving in-place via desktop bridge (${activeTab.filePath})`
+        );
+        await desktop.saveFileInPlace(activeTab.filePath, outBytes);
+        markTabClean(tabId);
+        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+        return {
+          saved: true,
+          fileName: outName,
+          filePath: activeTab.filePath,
+          savedBytes: outBytes,
+        };
+      } catch (err) {
+        console.error(err);
+        setExportDiagnostic(
+          buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+            fileName: fileName || 'document.pdf',
+            pageCount: numPages,
+            pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+            annotations,
+          })
+        );
+        showToast('Failed to save PDF — opened diagnostic report.');
+        return { saved: false };
+      } finally {
+        setIsBusy(false);
+      }
+    }
+
+    // On desktop without a filePath yet (e.g. extracted/untitled tab), route straight to Save As
+    if (desktop?.saveFileAsDialog && !activeTab?.filePath) {
+      return handleSaveAsPdf();
+    }
+
+    const existingHandle = savedFileHandleByTabRef.current[tabId];
+    if (!existingHandle) {
+      return handleSaveAsPdf();
+    }
+
+    setIsBusy(true);
+    const stepLogs: string[] = [];
+    try {
+      const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+      if (!freshBytes) return { saved: false };
+      const outName =
+        existingHandle.name ||
+        resolveOutputPdfFilename(generalSettings.saveAsFilenameTemplate, fileName, '{name}');
+      const { outBytes, sanitizationSummary } = await buildExportPdfBytes(
+        outName,
+        stepLogs,
+        freshBytes
+      );
+      stepLogs.push(`[${new Date().toISOString()}] Overwriting cached file handle (${outName})`);
+      const copy = new Uint8Array(outBytes.byteLength);
+      copy.set(outBytes);
+      try {
+        const writable = await existingHandle.createWritable();
+        await writable.write(copy);
+        await writable.close();
+      } catch (writeErr) {
+        const errName = writeErr instanceof Error ? writeErr.name : '';
+        if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+          delete savedFileHandleByTabRef.current[tabId];
+          triggerDownload(outBytes, outName);
+        } else {
+          throw writeErr;
+        }
+      }
+      markTabClean(tabId);
+      notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+      return {
+        saved: true,
+        fileName: outName,
+        filePath: null,
+        savedBytes: outBytes,
+      };
+    } catch (err) {
+      console.error(err);
+      setExportDiagnostic(
+        buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+          fileName: fileName || 'document.pdf',
+          pageCount: numPages,
+          pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+          annotations,
+        })
+      );
+      showToast('Failed to save PDF — opened diagnostic report.');
+      return { saved: false };
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  // Save As for any open tab by ID (used for inline saving dirty open tabs in Email & Compress modal)
+  const handleSaveTabAsById = async (tabId: string): Promise<EmailSaveActionResult> => {
+    if (tabId === activeDocTabIdRef.current) {
+      return handleSaveAsPdf();
+    }
+    const tab = docTabsRef.current.find((t) => t.id === tabId);
+    if (!tab || isBusy || Boolean(deskewJobsByTab[tabId])) {
+      return { saved: false };
+    }
+
+    const desktop = getDesktopBridge();
+    const stepLogs: string[] = [];
+    setIsBusy(true);
+    try {
+      const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
+      const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+      if (!workingBytes) return { saved: false };
+
+      const suggestedName = resolveOutputPdfFilename(
+        generalSettingsRef.current.saveAsFilenameTemplate,
+        tab.fileName,
+        '{name}'
+      );
+      const cleanSnapshot = {
+        pdfBytes: workingBytes,
+        annotations: tab.annotations || [],
+        ocrBlocks: tab.ocrBlocks || [],
+        pageQueues: tab.pageQueues || [],
+      };
+
+      if (desktop?.saveFileAsDialog) {
+        const { outBytes, sanitizationSummary } = await buildExportPdfBytesForTab(
+          tab,
+          suggestedName,
+          stepLogs,
+          workingBytes
+        );
+        const savedResult = await desktop.saveFileAsDialog({
+          defaultName: suggestedName,
+          defaultDir: dirnameFromPath(tab.filePath),
+          bytes: outBytes,
+        });
+        if (!savedResult) {
+          return { saved: false };
+        }
+        const nextName = savedResult.name || suggestedName;
+        const now = Date.now();
+        persistTabFilePath(tab.id, savedResult.path);
+        setDocTabs((prevTabs) => {
+          const nextTabs = prevTabs.map((t) => {
+            if (t.id !== tab.id) return t;
+            const updated: PdfDocumentTab = {
+              ...t,
+              fileName: nextName,
+              filePath: savedResult.path,
+              updatedAt: now,
+            };
+            void savePersistedTabState(extractTabStateForStorage(updated));
+            return updated;
+          });
+          docTabsRef.current = nextTabs;
+          return nextTabs;
+        });
+        markTabClean(tab.id, cleanSnapshot);
+        notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary);
+        return {
+          saved: true,
+          fileName: nextName,
+          filePath: savedResult.path,
+          savedBytes: outBytes,
+        };
+      }
+
+      const picker = (window as WindowWithFileSavePicker).showSaveFilePicker;
+      let pickedHandle: BrowserFileSystemFileHandle | null = null;
+      if (typeof picker === 'function') {
+        try {
+          pickedHandle = await picker({
+            suggestedName,
+            types: [
+              {
+                description: 'PDF Document',
+                accept: { 'application/pdf': ['.pdf'] },
+              },
+            ],
+          });
+        } catch (err) {
+          const errName = err instanceof Error ? err.name : '';
+          if (errName === 'AbortError') {
+            return { saved: false };
+          }
+          pickedHandle = null;
+        }
+      }
+
+      const outName = pickedHandle?.name || suggestedName;
+      const { outBytes, sanitizationSummary } = await buildExportPdfBytesForTab(
+        tab,
+        outName,
+        stepLogs,
+        workingBytes
+      );
+      if (pickedHandle) {
+        const copy = new Uint8Array(outBytes.byteLength);
+        copy.set(outBytes);
+        const writable = await pickedHandle.createWritable();
+        await writable.write(copy);
+        await writable.close();
+        savedFileHandleByTabRef.current[tab.id] = pickedHandle;
+      } else {
+        triggerDownload(outBytes, outName);
+      }
+
+      const now = Date.now();
+      setDocTabs((prevTabs) => {
+        const nextTabs = prevTabs.map((t) => {
+          if (t.id !== tab.id) return t;
+          const updated: PdfDocumentTab = {
+            ...t,
+            fileName: outName,
+            updatedAt: now,
+          };
+          void savePersistedTabState(extractTabStateForStorage(updated));
+          return updated;
+        });
+        docTabsRef.current = nextTabs;
+        return nextTabs;
+      });
+      markTabClean(tab.id, cleanSnapshot);
+      notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+      return {
+        saved: true,
+        fileName: outName,
+        filePath: null,
+        savedBytes: outBytes,
+      };
+    } catch (err) {
+      console.error(`Failed to Save As tab "${tab.fileName}":`, err);
+      setExportDiagnostic(
+        buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+          fileName: tab.fileName || 'document.pdf',
+          pageCount: Math.max(1, Object.keys(tab.pageDimensions || {}).length),
+          pdfByteLength: tab.pdfBytes?.byteLength ?? 0,
+          annotations: tab.annotations || [],
+        })
+      );
+      showToast(`Failed to save ${tab.fileName || 'document.pdf'} — opened diagnostic report.`);
+      return { saved: false };
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  // In-place Save for any open tab by ID (used for inline saving dirty open tabs in Email & Compress modal)
+  const handleSaveTabInPlaceById = async (tabId: string): Promise<EmailSaveActionResult> => {
+    if (tabId === activeDocTabIdRef.current) {
+      return handleSavePdf();
+    }
+    const tab = docTabsRef.current.find((t) => t.id === tabId);
+    if (!tab || isBusy || Boolean(deskewJobsByTab[tabId])) {
+      return { saved: false };
+    }
+
+    const desktop = getDesktopBridge();
+    const existingHandle = savedFileHandleByTabRef.current[tab.id];
+    const canOverwriteDesktop = Boolean(desktop?.saveFileInPlace && tab.filePath);
+
+    if (!canOverwriteDesktop && !existingHandle) {
+      return handleSaveTabAsById(tabId);
+    }
+
+    const stepLogs: string[] = [];
+    setIsBusy(true);
+    try {
+      const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
+      const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+      if (!workingBytes) return { saved: false };
+
+      const cleanSnapshot = {
+        pdfBytes: workingBytes,
+        annotations: tab.annotations || [],
+        ocrBlocks: tab.ocrBlocks || [],
+        pageQueues: tab.pageQueues || [],
+      };
+
+      if (canOverwriteDesktop && desktop?.saveFileInPlace && tab.filePath) {
+        const outName =
+          tab.fileName ||
+          resolveOutputPdfFilename(
+            generalSettingsRef.current.saveAsFilenameTemplate,
+            tab.fileName,
+            '{name}'
+          );
+        const { outBytes, sanitizationSummary } = await buildExportPdfBytesForTab(
+          tab,
+          outName,
+          stepLogs,
+          workingBytes
+        );
+        await desktop.saveFileInPlace(tab.filePath, outBytes);
+        markTabClean(tab.id, cleanSnapshot);
+        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+        return {
+          saved: true,
+          fileName: outName,
+          filePath: tab.filePath,
+          savedBytes: outBytes,
+        };
+      }
+
+      if (existingHandle) {
+        const outName =
+          existingHandle.name ||
+          tab.fileName ||
+          resolveOutputPdfFilename(
+            generalSettingsRef.current.saveAsFilenameTemplate,
+            tab.fileName,
+            '{name}'
+          );
+        const { outBytes, sanitizationSummary } = await buildExportPdfBytesForTab(
+          tab,
+          outName,
+          stepLogs,
+          workingBytes
+        );
+        const copy = new Uint8Array(outBytes.byteLength);
+        copy.set(outBytes);
+        try {
+          const writable = await existingHandle.createWritable();
+          await writable.write(copy);
+          await writable.close();
+        } catch (writeErr) {
+          const errName = writeErr instanceof Error ? writeErr.name : '';
+          if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+            delete savedFileHandleByTabRef.current[tab.id];
+            triggerDownload(outBytes, outName);
+          } else {
+            throw writeErr;
+          }
+        }
+        markTabClean(tab.id, cleanSnapshot);
+        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+        return {
+          saved: true,
+          fileName: outName,
+          filePath: null,
+          savedBytes: outBytes,
+        };
+      }
+
+      return { saved: false };
+    } catch (err) {
+      console.error(`Failed to save tab "${tab.fileName}":`, err);
+      setExportDiagnostic(
+        buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+          fileName: tab.fileName || 'document.pdf',
+          pageCount: Math.max(1, Object.keys(tab.pageDimensions || {}).length),
+          pdfByteLength: tab.pdfBytes?.byteLength ?? 0,
+          annotations: tab.annotations || [],
+        })
+      );
+      showToast(`Failed to save ${tab.fileName || 'document.pdf'} — opened diagnostic report.`);
+      return { saved: false };
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  return {
+    triggerDownload,
+    buildExportDiagnosticReport,
+    buildExportPdfBytes,
+    buildExportPdfBytesForTab,
+    handleDetachTabToNewWindow,
+    saveDirtyTabForClose,
+    executePendingCloseAction,
+    handleConfirmCloseSaveAll,
+    handleConfirmCloseDontSave,
+    handleConfirmCloseCancel,
+    notifyExportSanitizationAndToast,
+    handleExportPdf,
+    handleSaveAsPdf,
+    handleOpenEmailModal,
+    handleBuildEmailScopeBytes,
+    handleSaveEmailAllPages,
+    handleSaveEmailExtractedPages,
+    handleSaveCompressedCopy,
+    handleSavePdf,
+    handleSaveTabAsById,
+    handleSaveTabInPlaceById,
+  };
+}
