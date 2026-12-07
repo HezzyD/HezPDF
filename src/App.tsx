@@ -15,11 +15,9 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
-  AlignOperation,
   AnnotationStyle,
   AnnotationType,
   BackgroundSanitizeProgress,
-  ClipboardPayload,
   ColumnSelectionState,
   ColumnSelectMode,
   DebugHighlightSelection,
@@ -28,12 +26,9 @@ import {
   DocumentViewMode,
   ExportDiagnosticReport,
   ExportSanitizationSummary,
-  FitMode,
   FormatPreset,
   GeneralAppSettings,
   ImportedPageGroup,
-  InspectZoomSettings,
-  LayerDirection,
   LineCapAlign,
   LineCapLinkSettings,
   LineCapListConfig,
@@ -52,18 +47,12 @@ import {
   QuickTagSettings,
   RibbonTab,
   PrintHistoryEntry,
-  RichTextSelectionRange,
   SavedTextEntry,
   ScanColorMode,
   SearchMatch,
   SnapOffsetSettings,
   SnapProximitySettings,
   StraightenInspectionState,
-  StructuralCacheOp,
-  StructuralUndoPayload,
-  StyleOverrideKey,
-  TextCaseMode,
-  TextListType,
   TextSelectCopyFormat,
   ToolActivePresetMap,
   ToolCapLinkSettingsMap,
@@ -77,8 +66,6 @@ import {
   UndoHistoryEntry,
   VectorLineSnapTarget,
   ViewHistoryEntry,
-  ZoomMode,
-  isStructuralUndoPayload,
 } from './types/pdf';
 import { getOcrGeometryEngine } from './utils/ocrEngine';
 import { classifyExtractedTextPagesAsScan } from './utils/scanDeskew';
@@ -92,7 +79,6 @@ import {
   DEFAULT_SYMBOL_ALIGNMENTS,
   INITIAL_TOOL_CAP_LINK_SETTINGS,
   applyMeasureSettingsPatch,
-  expandCapPatchWithLink,
   getCapLinkSettingsForTool,
   getEffectiveAnnotEndCap,
   getEffectiveAnnotStartCap,
@@ -114,7 +100,6 @@ import {
   loadDistanceScale,
   loadGeneralAppSettings,
   loadGlobalSnapEnabled,
-  loadInspectZoomSettings,
   loadMeasureSettings,
   loadNudgeStepPt,
   loadPagesPanelState,
@@ -137,7 +122,6 @@ import {
   saveDistanceScale,
   saveGeneralAppSettings,
   saveGlobalSnapEnabled,
-  saveInspectZoomSettings,
   saveMeasureSettings,
   saveNudgeStepPt,
   savePagesPanelState,
@@ -168,19 +152,12 @@ import {
   DEFAULT_TOOL_PRESETS,
   INITIAL_TOOL_STYLES,
   LOCKED_TYPEWRITER_PRESET,
-  alignAnnotations,
-  applyTextCase,
-  filterStylePatchForType,
-  formatToolOrTypeLabel,
-  generatePresetAutoName,
   getPresetTargetBucketTool,
   getPresetsForTool,
   isLineCapToolOrType,
   isTextCapableToolOrType,
 } from './utils/styleCapabilities';
-import { applyTextboxAutoGrow } from './utils/textboxLayout';
 import {
-  applyTypewriterLayoutAfterStyleChange,
   applyTypewriterTextLayout,
   getTypewriterScaledOuterHeightPt,
   measureTypewriterNaturalOuterWidthPt,
@@ -208,14 +185,10 @@ import {
   invalidateDocSnapTargets,
   setSnapTargetRamPageCap,
 } from './utils/snapTargetQueue';
-import { computeInspectZoomScale, pageRenderCache } from './utils/pageRenderCache';
+import { pageRenderCache } from './utils/pageRenderCache';
 import {
-  deleteUndoBlob,
   deleteUndoBlobs,
   deleteUndoBlobsForTab,
-  getUndoBlob,
-  makeUndoBlobKey,
-  putUndoBlob,
   sweepStaleUndoBlobs,
 } from './utils/undoBlobStore';
 import {
@@ -227,7 +200,6 @@ import {
 } from './utils/workspacePersistence';
 import {
   DEFAULT_DISTANCE_SCALE,
-  reorderAnnotations,
   rotateAnnotationsForPages,
   rotatePdfPages,
 } from './utils/pdfOperations';
@@ -236,15 +208,8 @@ import {
   normalizeImportedPageGroups,
 } from './utils/pageGroups';
 import {
-  applyStylePatchToRuns,
-  applyTextCaseToRuns,
-  extractRangeStyle,
-  extractRangeStyleWithMeta,
   formatSanitizationToast,
-  getAnnotationRuns,
   sanitizeTextForWinAnsiDetailed,
-  splitStylePatchByScope,
-  toggleListFormattingOnRuns,
 } from './utils/richText';
 import { RibbonToolbar, isCreationToolId } from './components/RibbonToolbar';
 import { TopHeaderAndTabStrip } from './components/TopHeaderAndTabStrip';
@@ -275,7 +240,6 @@ import { FormatPresetModal } from './components/FormatPresetModal';
 import { SignatureStampsModal } from './components/SignatureStampsModal';
 import { ExportIndividualPdfsModal } from './components/ExportIndividualPdfsModal';
 import { PrintStudioModal } from './components/PrintStudioModal';
-import { loadImageElement } from './utils/signatureCleanup';
 import {
   type DesktopHardwareInfo,
   type DesktopOpenedFile,
@@ -325,13 +289,9 @@ import {
   type TabScopedUiState,
   clampRamTargetMb,
   cloneAnnotationDeep,
-  cloneImportedPageGroupsSnapshot,
-  clonePageQueuesSnapshot,
   collectStructuralBlobKeys,
   computeAutoRamTargetMb,
   deletePersistedTab,
-  findAffectedAnnotationPage,
-  getGroupBoundsNorm,
   hasBlueprintPageDimensions,
   loadInitialGeneralAppSettings,
   mergePageDimensionsWithTolerance,
@@ -339,9 +299,7 @@ import {
   savePersistedSessionMeta,
   savePersistedTabBinary,
   savePersistedTabState,
-  shiftAndCloneAnnotation,
   toolKeyForAnnotation,
-  trimUndoRedoStack,
 } from './utils/appHelpers';
 import {
   BackgroundActivityPillHost,
@@ -357,6 +315,14 @@ import {
 import { useSaveExportAndEmail } from './hooks/useSaveExportAndEmail';
 import { useRotationAndScanFix } from './hooks/useRotationAndScanFix';
 import { useStructuralPageOps } from './hooks/useStructuralPageOps';
+import {
+  useViewportZoomAndPan,
+  type ViewportZoomAndPanDelegates,
+} from './hooks/useViewportZoomAndPan';
+import {
+  useAnnotationActions,
+  type AnnotationActionsDelegates,
+} from './hooks/useAnnotationActions';
 
 void ensurePdfJsWorkerConfigured();
 
@@ -531,16 +497,6 @@ export default function App() {
   const [currentPage, setCurrentPage] = useState<number>(1);
   const currentPageRef = useRef<number>(currentPage);
   currentPageRef.current = currentPage;
-  const [virtualWindow, setVirtualWindow] = useState<{ start: number; end: number }>({
-    start: 1,
-    end: 3,
-  });
-  const virtualWindowRef = useRef<{ start: number; end: number }>(virtualWindow);
-  virtualWindowRef.current = virtualWindow;
-  const jumpExpandTimer1Ref = useRef<number | null>(null);
-  const jumpExpandTimer2Ref = useRef<number | null>(null);
-  const pendingJumpTargetRef = useRef<number | null>(null);
-  const jumpProgrammaticScrollTopRef = useRef<number | null>(null);
   const [viewMode, setViewMode] = useState<DocumentViewMode>('default');
   const viewModeRef = useRef<DocumentViewMode>(viewMode);
   viewModeRef.current = viewMode;
@@ -683,15 +639,6 @@ export default function App() {
       distanceStyle: { ...defaultDistanceStyleRef.current },
     };
   }, []);
-  const [fitMode, setFitMode] = useState<FitMode>('fit-width');
-  const [zoomMode, setZoomMode] = useState<ZoomMode>('fit-width');
-  const [scale, setScale] = useState<number>(1.15);
-  const [renderScale, setRenderScale] = useState<number>(1.15);
-  const [neighborRenderScale, setNeighborRenderScale] = useState<number>(1.15);
-  const isWheelZoomRef = useRef<boolean>(false);
-  const neighborPromoteTimerRef = useRef<number | null>(null);
-  const neighborFallbackTimerRef = useRef<number | null>(null);
-  const scrollRafRef = useRef<number | null>(null);
   const [nudgeStepPt, setNudgeStepPt] = useState<number>(() => loadNudgeStepPt(2));
   const [globalSnapEnabled, setGlobalSnapEnabled] = useState<boolean>(() =>
     loadGlobalSnapEnabled()
@@ -871,65 +818,6 @@ export default function App() {
   );
   const generalSettingsRef = useRef<GeneralAppSettings>(generalSettings);
   generalSettingsRef.current = generalSettings;
-  const [inspectZoomSettings, setInspectZoomSettings] = useState<InspectZoomSettings>(() =>
-    loadInspectZoomSettings()
-  );
-  const handleUpdateInspectZoomSettings = useCallback((patch: Partial<InspectZoomSettings>) => {
-    setInspectZoomSettings((prev) => {
-      const next: InspectZoomSettings = {
-        default12ptPx: Math.max(
-          12,
-          Math.min(
-            48,
-            Math.round(
-              typeof patch.default12ptPx === 'number' && Number.isFinite(patch.default12ptPx)
-                ? patch.default12ptPx
-                : prev.default12ptPx
-            )
-          )
-        ),
-        blueprint12ptPx: Math.max(
-          12,
-          Math.min(
-            48,
-            Math.round(
-              typeof patch.blueprint12ptPx === 'number' && Number.isFinite(patch.blueprint12ptPx)
-                ? patch.blueprint12ptPx
-                : prev.blueprint12ptPx
-            )
-          )
-        ),
-        linked: typeof patch.linked === 'boolean' ? patch.linked : prev.linked,
-      };
-      saveInspectZoomSettings(next);
-      return next;
-    });
-  }, []);
-  const activeInspect12ptPx =
-    viewMode === 'blueprint'
-      ? inspectZoomSettings.blueprint12ptPx
-      : inspectZoomSettings.default12ptPx;
-  const inspectScale = useMemo(
-    () => computeInspectZoomScale(activeInspect12ptPx),
-    [activeInspect12ptPx]
-  );
-  const [isInspectPeekActive, setIsInspectPeekActive] = useState<boolean>(false);
-  const activeZInspectRef = useRef<{
-    startedAt: number;
-    prevScale: number;
-    prevFitMode: FitMode;
-    prevZoomMode: ZoomMode;
-    prevScrollLeft: number;
-    prevScrollTop: number;
-    prevPage: number;
-  } | null>(null);
-  const lockedInspectReturnRef = useRef<{
-    prevScale: number;
-    prevFitMode: FitMode;
-    prevZoomMode: ZoomMode;
-  } | null>(null);
-  const mouseInViewportRef = useRef<boolean>(false);
-  const lastViewportCursorClientRef = useRef<{ clientX: number; clientY: number } | null>(null);
   const [pagesPanelAnchor, setPagesPanelAnchor] = useState<{ x: number; y: number }>({
     x: 320,
     y: 120,
@@ -1302,116 +1190,6 @@ export default function App() {
     []
   );
 
-  // Annotations & multi-selection + rich text inline selection
-  const [annotations, setAnnotationsState] = useState<PdfAnnotation[]>([]);
-  const [undoStack, setUndoStackState] = useState<UndoHistoryEntry[]>([]);
-  const [redoStack, setRedoStackState] = useState<UndoHistoryEntry[]>([]);
-  const [structuralUndoStatus, setStructuralUndoStatus] = useState<string | null>(null);
-  const [selectedAnnotationIds, setSelectedAnnotationIdsState] = useState<string[]>([]);
-  const [richTextSelection, setRichTextSelection] = useState<RichTextSelectionRange | null>(null);
-
-  const annotationsRef = useRef<PdfAnnotation[]>(annotations);
-  const undoStackRef = useRef<UndoHistoryEntry[]>(undoStack);
-  const redoStackRef = useRef<UndoHistoryEntry[]>(redoStack);
-  const isApplyingStructuralUndoRef = useRef<boolean>(false);
-  const pendingUndoRedoQueueRef = useRef<Array<{ dir: 'undo' | 'redo'; steps: number }>>([]);
-  const jumpToPageRef = useRef<
-    (
-      pageNum: number,
-      options?: {
-        skipHistory?: boolean;
-        historyLabel?: string;
-        totalPagesOverride?: number;
-      }
-    ) => void
-  >(() => {});
-  const selectedAnnotationIdsRef = useRef<string[]>(selectedAnnotationIds);
-
-  const setAnnotations = useCallback(
-    (updater: PdfAnnotation[] | ((prev: PdfAnnotation[]) => PdfAnnotation[])) => {
-      const next = typeof updater === 'function' ? updater(annotationsRef.current) : updater;
-      annotationsRef.current = next;
-      setAnnotationsState(next);
-    },
-    []
-  );
-
-  const setUndoStack = useCallback(
-    (updater: UndoHistoryEntry[] | ((prev: UndoHistoryEntry[]) => UndoHistoryEntry[])) => {
-      const next = typeof updater === 'function' ? updater(undoStackRef.current) : updater;
-      undoStackRef.current = next;
-      setUndoStackState(next);
-    },
-    []
-  );
-
-  const setRedoStack = useCallback(
-    (updater: UndoHistoryEntry[] | ((prev: UndoHistoryEntry[]) => UndoHistoryEntry[])) => {
-      const next = typeof updater === 'function' ? updater(redoStackRef.current) : updater;
-      redoStackRef.current = next;
-      setRedoStackState(next);
-    },
-    []
-  );
-
-  const setSelectedAnnotationIds = useCallback(
-    (updater: string[] | ((prev: string[]) => string[])) => {
-      const next =
-        typeof updater === 'function' ? updater(selectedAnnotationIdsRef.current) : updater;
-      selectedAnnotationIdsRef.current = next;
-      setSelectedAnnotationIdsState(next);
-    },
-    []
-  );
-
-  const recordHistory = useCallback(() => {
-    const current = annotationsRef.current;
-    const prevUndo = undoStackRef.current;
-    const last = prevUndo[prevUndo.length - 1];
-    if (last && !isStructuralUndoPayload(last) && JSON.stringify(last) === JSON.stringify(current)) {
-      return;
-    }
-    const discardedRedoKeys = collectStructuralBlobKeys(redoStackRef.current);
-    if (discardedRedoKeys.length > 0) {
-      void deleteUndoBlobs(discardedRedoKeys);
-    }
-    const snapshot = current.map(cloneAnnotationDeep);
-    const { nextStack, evictedBlobKeys } = trimUndoRedoStack([...prevUndo, snapshot], 'oldest');
-    if (evictedBlobKeys.length > 0) {
-      void deleteUndoBlobs(evictedBlobKeys);
-    }
-    undoStackRef.current = nextStack;
-    redoStackRef.current = [];
-    setUndoStackState(nextStack);
-    setRedoStackState([]);
-  }, []);
-
-  const commitAnnotationsEdit = useCallback(
-    (updater: PdfAnnotation[] | ((prev: PdfAnnotation[]) => PdfAnnotation[])) => {
-      const current = annotationsRef.current;
-      const next = typeof updater === 'function' ? updater(current) : updater;
-      if (next === current || JSON.stringify(next) === JSON.stringify(current)) {
-        return;
-      }
-      recordHistory();
-      annotationsRef.current = next;
-      setAnnotationsState(next);
-    },
-    [recordHistory]
-  );
-
-  const discardEmptyTypewriter = useCallback((deadId: string) => {
-    const next = annotationsRef.current.filter((a) => a.id !== deadId);
-    annotationsRef.current = next;
-    setAnnotationsState(next);
-    const prevUndo = undoStackRef.current;
-    const last = prevUndo[prevUndo.length - 1];
-    if (last && !isStructuralUndoPayload(last) && JSON.stringify(last) === JSON.stringify(next)) {
-      const popped = prevUndo.slice(0, -1);
-      undoStackRef.current = popped;
-      setUndoStackState(popped);
-    }
-  }, []);
   const [stamps, setStamps] = useState<PredefinedStamp[]>(() => loadStamps(DEFAULT_STAMPS));
   const [activeSignature, setActiveSignature] = useState<PredefinedStamp | null>(() => {
     const initial = loadStamps(DEFAULT_STAMPS).filter((s) => s.kind === 'signature-image');
@@ -1421,30 +1199,6 @@ export default function App() {
     const initial = loadStamps(DEFAULT_STAMPS).filter((s) => s.kind !== 'signature-image');
     return initial.find((s) => s.visible !== false) || initial[0] || null;
   });
-  const [clipboard, setClipboard] = useState<ClipboardPayload | null>(null);
-  const [clipboardHistory, setClipboardHistory] = useState<ClipboardPayload[]>([]);
-  const pushClipboardItem = useCallback((payload: ClipboardPayload) => {
-    const withId: ClipboardPayload = {
-      ...payload,
-      id:
-        payload.id ||
-        `clip-${payload.timestamp || Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    };
-    setClipboard(withId);
-    setClipboardHistory((prev) => [withId, ...prev.filter((item) => item.id !== withId.id)].slice(0, 15));
-  }, []);
-  const [pendingCursorPaste, setPendingCursorPaste] = useState<PendingCursorPaste | null>(null);
-  const internalClipTrackRef = useRef<{
-    kind: 'annotation' | 'snapshot';
-    sysText: string;
-    wroteSysClipboard: boolean;
-    windowBlurredSinceCopy: boolean;
-  } | null>(null);
-  const lastPasteKeyRef = useRef<{
-    shift: boolean;
-    ts: number;
-    handled: boolean;
-  }>({ shift: false, ts: 0, handled: false });
 
   useEffect(() => {
     saveStamps(stamps);
@@ -1614,9 +1368,6 @@ export default function App() {
           setTextSelectCopyFormat('plain');
         }
       }
-      if (syncAll || key === 'hezpdf.inspectZoomSettings.v1') {
-        setInspectZoomSettings(loadInspectZoomSettings());
-      }
     };
 
     window.addEventListener('storage', handleStorage);
@@ -1681,65 +1432,8 @@ export default function App() {
   >({});
 
   // Refs
-  const viewportRef = useRef<HTMLDivElement | null>(null);
-  const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const openFileInputRef = useRef<HTMLInputElement | null>(null);
   const insertFileInputRef = useRef<HTMLInputElement | null>(null);
-  const scaleRef = useRef<number>(scale);
-  scaleRef.current = scale;
-  const pendingZoomAnchorRef = useRef<{
-    pageNum: number;
-    relX: number;
-    relY: number;
-    mouseXInVp: number;
-    mouseYInVp: number;
-    fallbackScrollLeft: number;
-    fallbackScrollTop: number;
-  } | null>(null);
-  const programmaticZoomSettleRef = useRef<number>(0);
-  const [globalPanX, setGlobalPanX] = useState<number>(0);
-  const globalPanXRef = useRef<number>(0);
-  globalPanXRef.current = globalPanX;
-  const [localPanByPage, setLocalPanByPage] = useState<Record<number, number>>({});
-  const localPanByPageRef = useRef<Record<number, number>>({});
-  localPanByPageRef.current = localPanByPage;
-
-  const getEffectivePagePanX = useCallback((pageNum: number, maxPanPx: number): number => {
-    if (maxPanPx <= 0.5) return 0;
-    const localVal = localPanByPageRef.current[pageNum];
-    if (localVal !== undefined) {
-      return Math.max(-maxPanPx, Math.min(maxPanPx, localVal));
-    }
-    return Math.max(-maxPanPx, Math.min(maxPanPx, globalPanXRef.current));
-  }, []);
-
-  const clearLocalPanByPage = useCallback(() => {
-    if (Object.keys(localPanByPageRef.current).length > 0) {
-      localPanByPageRef.current = {};
-      setLocalPanByPage({});
-    }
-  }, []);
-
-  const panStateRef = useRef<{
-    active: boolean;
-    startX: number;
-    startY: number;
-    scrollTop: number;
-    startPanX: number;
-    dragPageNum: number;
-    dragPageMaxPan: number;
-    isLocalPan: boolean;
-  } | null>(null);
-  const panPendingPosRef = useRef<{ clientX: number; clientY: number } | null>(null);
-  const panRafRef = useRef<number | null>(null);
-  const lastScrollActivityNotifyRef = useRef<number>(-Infinity);
-
-  useEffect(() => {
-    const vp = viewportRef.current;
-    if (vp) {
-      vp.dispatchEvent(new CustomEvent('hez-viewport-pan'));
-    }
-  }, [globalPanX, localPanByPage]);
 
   const typewriterFromSavedTextRef = useRef<boolean>(false);
   const savedTextPopulatedAnnotIdRef = useRef<string | null>(null);
@@ -1859,6 +1553,247 @@ export default function App() {
     },
     [showToast]
   );
+
+  const annotationActionsDelegatesRef = useRef<AnnotationActionsDelegates | null>(null);
+  const {
+    annotations,
+    setAnnotations,
+    annotationsRef,
+    undoStack,
+    setUndoStack,
+    undoStackRef,
+    redoStack,
+    setRedoStack,
+    redoStackRef,
+    structuralUndoStatus,
+    selectedAnnotationIds,
+    setSelectedAnnotationIds,
+    selectedAnnotationIdsRef,
+    selectedAnnotations,
+    richTextSelection,
+    setRichTextSelection,
+    richTextRangeStyle,
+    richTextMixedKeys,
+    pendingUndoRedoQueueRef,
+    jumpToPageRef,
+    recordHistory,
+    commitAnnotationsEdit,
+    discardEmptyTypewriter,
+    pushStructuralUndoPoint,
+    rollbackStructuralUndoPoint,
+    handleUndoSteps,
+    handleRedoSteps,
+    handleUndo,
+    handleUndoRef,
+    handleRedo,
+    undoStackForControls,
+    redoStackForControls,
+    clipboard,
+    setClipboard,
+    clipboardHistory,
+    pushClipboardItem,
+    pendingCursorPaste,
+    setPendingCursorPaste,
+    internalClipTrackRef,
+    lastPasteKeyRef,
+    handleSelectAnnotations,
+    handleAddAnnotation,
+    handleUpdateAnnotation,
+    handleBatchUpdateAnnotations,
+    handleDeleteAnnotations,
+    handleCanvasManualTextEdit,
+    handleCanvasDeleteAnnotation,
+    handleCanvasAnnotationContextMenu,
+    handleCanvasSnapshotCaptured,
+    handleCanvasTextCopied,
+    handleUpdateStyle,
+    handleRichTextShortcut,
+    handleChangeTextCase,
+    handleToggleTextList,
+    handleAlignSelected,
+    handleNudgeStepChange,
+    handleReorderSelected,
+    handleDuplicateSelected,
+    performCopyOrCut,
+    executeInternalClipboardPaste,
+    handlePlaceCursorPaste,
+    handlePasteClipboard,
+    handleSelectClipboardHistoryItem,
+    handlePasteClipboardHistoryItem,
+    handleRemoveClipboardHistoryItem,
+    handleClearClipboardHistory,
+  } = useAnnotationActions({
+    activeDocTabId,
+    activeDocTabIdRef,
+    setDocTabs,
+    pdfDocRevision,
+    pdfBytesRef,
+    pdfDocForBytesRef,
+    originalRawPdfBytesRef,
+    setOriginalRawPdfBytes,
+    setPdfDoc,
+    setPdfDocRevision,
+    setNumPages,
+    numPagesRef,
+    setPdfBytes,
+    currentPage,
+    currentPageRef,
+    setCurrentPage,
+    fileNameRef,
+    viewModeRef,
+    pageDimensions,
+    pageDimensionsRef,
+    setPageDimensions,
+    importedPageGroupsRef,
+    setImportedPageGroups,
+    activeTool,
+    setActiveTool,
+    lockedTool,
+    lockedToolRef,
+    setLockedTool,
+    setLastCreationTool,
+    setActiveTab,
+    activeStyle,
+    setToolStyles,
+    persistToolStylesForMode,
+    setToolPresets,
+    toolCapLinkSettings,
+    toolSnapSettings,
+    treatAlignAsIndividuals,
+    textSelectCopyFormat,
+    setNudgeStepPt,
+    setContextMenu,
+    setFormFieldPropsAnnotId,
+    savedTextPopulatedAnnotIdRef,
+    setSavedTextSelectionResetNonce,
+    typewriterFromSavedTextRef,
+    setPendingTypewriterText,
+    setStraightenInspectionByTab,
+    clipboardModalOpen,
+    setClipboardModalOpen,
+    rotateModalOpen,
+    pageModalMode,
+    signatureStampsModalScope,
+    fixScanModalOpen,
+    ocrOptionsModalOpen,
+    snapSettingsOpen,
+    closeConfirmModalOpen,
+    adjustSnapModalOpen: adjustSnapModalState.open,
+    presetModalOpen,
+    capListModalTool,
+    savedTextModalOpen,
+    showToast,
+    delegatesRef: annotationActionsDelegatesRef,
+  });
+
+  const hasBlockingModalForInspectZoom =
+    rotateModalOpen ||
+    pageModalMode !== null ||
+    signatureStampsModalScope !== null ||
+    clipboardModalOpen ||
+    fixScanModalOpen ||
+    ocrOptionsModalOpen ||
+    snapSettingsOpen ||
+    closeConfirmModalOpen ||
+    adjustSnapModalState.open ||
+    presetModalOpen ||
+    capListModalTool !== null ||
+    savedTextModalOpen ||
+    Boolean(formFieldPropsAnnotId) ||
+    Boolean(passwordPromptState) ||
+    Boolean(exportDiagnostic) ||
+    Boolean(exportSanitizationNotice) ||
+    printModalOpen ||
+    insertionModalOpen;
+
+  const viewportDelegatesRef = useRef<ViewportZoomAndPanDelegates>({
+    scheduleDebouncedViewHistoryCapture: () => {},
+    activeEmptyTypewriterId: null,
+  });
+
+  const {
+    virtualWindow,
+    setVirtualWindow,
+    virtualWindowRef,
+    jumpExpandTimer1Ref,
+    pendingJumpTargetRef,
+    jumpProgrammaticScrollTopRef,
+    fitMode,
+    setFitMode,
+    zoomMode,
+    setZoomMode,
+    scale,
+    setScale,
+    scaleRef,
+    renderScale,
+    setRenderScale,
+    neighborRenderScale,
+    isWheelZoomRef,
+    inspectZoomSettings,
+    handleUpdateInspectZoomSettings,
+    inspectScale,
+    isInspectPeekActive,
+    viewportRef,
+    pageRefs,
+    pendingZoomAnchorRef,
+    globalPanX,
+    setGlobalPanX,
+    globalPanXRef,
+    localPanByPage,
+    setLocalPanByPage,
+    localPanByPageRef,
+    clearLocalPanByPage,
+    viewportSize,
+    minScale,
+    clearJumpExpandTimers,
+    runJumpExpandStep1,
+    handlePrimaryPageRenderComplete,
+    centerPageHorizontally,
+    recalculateFitScale,
+    applyZoomMode,
+    focusViewport,
+    handleInspectZoom,
+    handleSetZoomScale,
+    handleZoomStep,
+    recomputeVirtualWindow,
+    handleViewportScroll,
+    handleViewportPointerDown,
+    handleViewportPointerEnter,
+    handleViewportPointerMove,
+    handleViewportPointerUp,
+    handleViewportPointerLeave,
+  } = useViewportZoomAndPan({
+    activeDocTabId,
+    activeDocTabIdRef,
+    pdfDoc,
+    pdfDocRef,
+    pdfDocRevision,
+    pdfDocRevisionRef,
+    numPages,
+    numPagesRef,
+    currentPage,
+    currentPageRef,
+    setCurrentPage,
+    viewMode,
+    pageDimensions,
+    pageDimensionsRef,
+    activeTool,
+    lockedTool,
+    setActiveTab,
+    setSelectedAnnotationIds,
+    discardEmptyTypewriter,
+    savedTextPopulatedAnnotIdRef,
+    setSavedTextSelectionResetNonce,
+    tabScrollMapRef,
+    pendingScrollRestoreRef,
+    isHydratingTabRef,
+    isRestoringViewRef,
+    pendingDigitalAutoRotateTabsRef,
+    digitalAutoRotateTriggeredTabsRef,
+    runDigitalAutoRotateForTabRef,
+    hasBlockingModal: hasBlockingModalForInspectZoom,
+    delegatesRef: viewportDelegatesRef,
+  });
 
   const ocrAndSearchDelegatesRef = useRef<DocumentOcrAndSearchDelegates | null>(null);
   const {
@@ -2011,6 +1946,27 @@ export default function App() {
     showToast,
     delegatesRef: pageQueueDelegatesRef,
   });
+
+  annotationActionsDelegatesRef.current = {
+    viewportRef,
+    pageRefs,
+    globalPanXRef,
+    setGlobalPanX,
+    setVirtualWindow,
+    ocrBlocksRef,
+    setOcrBlocks,
+    ocrPageMetaRef,
+    setOcrPageMeta,
+    detectedLinesByPageRef,
+    setDetectedLinesByPage,
+    setSearchMatches,
+    pageQueuesRef,
+    setPageQueues,
+    activePageQueueIdRef,
+    setActivePageQueueId,
+    presetScopeTool: annotationActionsDelegatesRef.current?.presetScopeTool ?? null,
+    activePresetId: annotationActionsDelegatesRef.current?.activePresetId ?? null,
+  };
 
   const {
     isPrintModalVisibleOnActiveTabRef,
@@ -2180,546 +2136,6 @@ export default function App() {
     []
   );
 
-  const applyRestoredAnnotationsState = useCallback((restored: PdfAnnotation[]) => {
-    const cloned = restored.map(cloneAnnotationDeep);
-    annotationsRef.current = cloned;
-    setAnnotationsState(cloned);
-
-    const restoredIds = new Set(cloned.map((a) => a.id));
-    const nextSelected = selectedAnnotationIdsRef.current.filter((id) => restoredIds.has(id));
-    selectedAnnotationIdsRef.current = nextSelected;
-    setSelectedAnnotationIdsState(nextSelected);
-
-    setRichTextSelection(null);
-    setContextMenu(null);
-    setFormFieldPropsAnnotId((prev) => (prev && !restoredIds.has(prev) ? null : prev));
-
-    if (
-      savedTextPopulatedAnnotIdRef.current &&
-      !restoredIds.has(savedTextPopulatedAnnotIdRef.current)
-    ) {
-      savedTextPopulatedAnnotIdRef.current = null;
-      setSavedTextSelectionResetNonce((n) => n + 1);
-    }
-
-    if (nextSelected.length === 1) {
-      setActiveTab('format');
-    } else if (nextSelected.length > 1) {
-      setActiveTab('align');
-    } else if (lockedToolRef.current === null) {
-      setActiveTab((prev) => (prev === 'format' || prev === 'align' ? 'home' : prev));
-    }
-  }, []);
-
-  const isPageVisibleInViewport = useCallback((pageNum: number): boolean => {
-    const vp = viewportRef.current;
-    const el = pageRefs.current[pageNum];
-    if (!vp || !el) return false;
-    const vpRect = vp.getBoundingClientRect();
-    const elRect = el.getBoundingClientRect();
-    const overlapTop = Math.max(vpRect.top, elRect.top);
-    const overlapBottom = Math.min(vpRect.bottom, elRect.bottom);
-    const visibleHeight = overlapBottom - overlapTop;
-    const minThreshold = Math.min(40, Math.max(12, elRect.height * 0.15));
-    return visibleHeight >= minThreshold;
-  }, []);
-
-  const pushStructuralUndoPoint = useCallback(
-    async (params: {
-      tabId: string;
-      label: string;
-      preBytes: Uint8Array;
-      cacheOp: StructuralCacheOp;
-      preAnnotations: PdfAnnotation[];
-      prePageQueues: PageQueue[];
-      preActiveQueueId: string | null;
-      focusPage: number;
-      prePageDimensions?: Record<number, PageDimension>;
-      preImportedPageGroups?: ImportedPageGroup[];
-      preOcrBlocks?: OcrResultBlock[];
-      preOcrPageMeta?: Record<number, OcrPageState>;
-      preDetectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
-    }): Promise<StructuralUndoPayload | null> => {
-      const {
-        tabId,
-        label,
-        preBytes,
-        cacheOp,
-        preAnnotations,
-        prePageQueues,
-        preActiveQueueId,
-        focusPage,
-        prePageDimensions,
-        preImportedPageGroups,
-        preOcrBlocks,
-        preOcrPageMeta,
-        preDetectedLinesByPage,
-      } = params;
-      if (!tabId || !preBytes || preBytes.byteLength === 0) return null;
-
-      const blobKey = makeUndoBlobKey(tabId);
-      let persistFailed = false;
-      await putUndoBlob(blobKey, preBytes, () => {
-        persistFailed = true;
-      });
-      if (persistFailed) {
-        showToast('Could not save undo snapshot (storage quota exceeded).');
-        return null;
-      }
-
-      const payload: StructuralUndoPayload = {
-        kind: 'structural',
-        label,
-        blobKey,
-        cacheOp,
-        annotations: preAnnotations.map(cloneAnnotationDeep),
-        pageQueues: clonePageQueuesSnapshot(prePageQueues),
-        activePageQueueId: preActiveQueueId,
-        focusPage: Math.max(1, Math.round(focusPage || 1)),
-        pageDimensions: prePageDimensions ? { ...prePageDimensions } : undefined,
-        importedPageGroups: preImportedPageGroups
-          ? cloneImportedPageGroupsSnapshot(preImportedPageGroups)
-          : undefined,
-        ocrBlocks: preOcrBlocks ? [...preOcrBlocks] : undefined,
-        ocrPageMeta: preOcrPageMeta ? { ...preOcrPageMeta } : undefined,
-        detectedLinesByPage: preDetectedLinesByPage ? { ...preDetectedLinesByPage } : undefined,
-      };
-
-      if (activeDocTabIdRef.current === tabId) {
-        const discardedRedoKeys = collectStructuralBlobKeys(redoStackRef.current);
-        if (discardedRedoKeys.length > 0) {
-          void deleteUndoBlobs(discardedRedoKeys);
-        }
-        const { nextStack, evictedBlobKeys } = trimUndoRedoStack(
-          [...undoStackRef.current, payload],
-          'oldest'
-        );
-        if (evictedBlobKeys.length > 0) {
-          void deleteUndoBlobs(evictedBlobKeys);
-        }
-        undoStackRef.current = nextStack;
-        redoStackRef.current = [];
-        setUndoStackState(nextStack);
-        setRedoStackState([]);
-      } else {
-        setDocTabs((prevTabs) =>
-          prevTabs.map((t) => {
-            if (t.id !== tabId) return t;
-            const discardedRedoKeys = collectStructuralBlobKeys(t.redoStack || []);
-            if (discardedRedoKeys.length > 0) {
-              void deleteUndoBlobs(discardedRedoKeys);
-            }
-            const { nextStack, evictedBlobKeys } = trimUndoRedoStack(
-              [...(t.undoStack || []), payload],
-              'oldest'
-            );
-            if (evictedBlobKeys.length > 0) {
-              void deleteUndoBlobs(evictedBlobKeys);
-            }
-            return {
-              ...t,
-              undoStack: nextStack,
-              redoStack: [],
-            };
-          })
-        );
-      }
-
-      return payload;
-    },
-    [showToast]
-  );
-
-  const rollbackStructuralUndoPoint = useCallback((tabId: string | null, blobKey: string | null) => {
-    if (!tabId || !blobKey) return;
-    if (activeDocTabIdRef.current === tabId) {
-      const filtered = undoStackRef.current.filter(
-        (entry) => !(isStructuralUndoPayload(entry) && entry.blobKey === blobKey)
-      );
-      undoStackRef.current = filtered;
-      setUndoStackState(filtered);
-    } else {
-      setDocTabs((prevTabs) =>
-        prevTabs.map((t) =>
-          t.id === tabId
-            ? {
-                ...t,
-                undoStack: (t.undoStack || []).filter(
-                  (entry) => !(isStructuralUndoPayload(entry) && entry.blobKey === blobKey)
-                ),
-              }
-            : t
-        )
-      );
-    }
-    void deleteUndoBlob(blobKey);
-  }, []);
-
-  const applySingleRamStep = useCallback(
-    (direction: 'undo' | 'redo'): boolean => {
-      if (direction === 'undo') {
-        const prevUndo = undoStackRef.current;
-        if (prevUndo.length === 0) return false;
-        const entry = prevUndo[prevUndo.length - 1];
-        if (isStructuralUndoPayload(entry)) return false;
-
-        const prevAnnots = annotationsRef.current;
-        const currentSnapshot = prevAnnots.map(cloneAnnotationDeep);
-        const nextUndo = prevUndo.slice(0, -1);
-        const { nextStack: nextRedo, evictedBlobKeys } = trimUndoRedoStack(
-          [currentSnapshot, ...redoStackRef.current],
-          'newest'
-        );
-        if (evictedBlobKeys.length > 0) {
-          void deleteUndoBlobs(evictedBlobKeys);
-        }
-
-        undoStackRef.current = nextUndo;
-        redoStackRef.current = nextRedo;
-        setUndoStackState(nextUndo);
-        setRedoStackState(nextRedo);
-
-        applyRestoredAnnotationsState(entry);
-        const affectedPage = findAffectedAnnotationPage(prevAnnots, entry);
-        if (affectedPage !== null && !isPageVisibleInViewport(affectedPage)) {
-          jumpToPageRef.current(affectedPage, { skipHistory: true });
-        }
-        return true;
-      } else {
-        const prevRedo = redoStackRef.current;
-        if (prevRedo.length === 0) return false;
-        const entry = prevRedo[0];
-        if (isStructuralUndoPayload(entry)) return false;
-
-        const prevAnnots = annotationsRef.current;
-        const currentSnapshot = prevAnnots.map(cloneAnnotationDeep);
-        const nextRedo = prevRedo.slice(1);
-        const { nextStack: nextUndo, evictedBlobKeys } = trimUndoRedoStack(
-          [...undoStackRef.current, currentSnapshot],
-          'oldest'
-        );
-        if (evictedBlobKeys.length > 0) {
-          void deleteUndoBlobs(evictedBlobKeys);
-        }
-
-        undoStackRef.current = nextUndo;
-        redoStackRef.current = nextRedo;
-        setUndoStackState(nextUndo);
-        setRedoStackState(nextRedo);
-
-        applyRestoredAnnotationsState(entry);
-        const affectedPage = findAffectedAnnotationPage(prevAnnots, entry);
-        if (affectedPage !== null && !isPageVisibleInViewport(affectedPage)) {
-          jumpToPageRef.current(affectedPage, { skipHistory: true });
-        }
-        return true;
-      }
-    },
-    [applyRestoredAnnotationsState, isPageVisibleInViewport]
-  );
-
-  const applySingleStructuralStep = useCallback(
-    async (direction: 'undo' | 'redo'): Promise<boolean> => {
-      const tabId = activeDocTabIdRef.current;
-      const currentBytes = pdfBytesRef.current;
-      if (!tabId || !currentBytes) return false;
-
-      const isUndo = direction === 'undo';
-      const sourceStack = isUndo ? undoStackRef.current : redoStackRef.current;
-      if (sourceStack.length === 0) return false;
-      const entry = isUndo ? sourceStack[sourceStack.length - 1] : sourceStack[0];
-      if (!isStructuralUndoPayload(entry)) return false;
-
-      setStructuralUndoStatus(isUndo ? `Undoing ${entry.label}...` : `Redoing ${entry.label}...`);
-
-      const targetBytes = await getUndoBlob(entry.blobKey);
-      if (!targetBytes || targetBytes.byteLength === 0) {
-        showToast(
-          `Could not ${isUndo ? 'undo' : 'redo'} "${entry.label}" — snapshot is no longer available.`
-        );
-        return false;
-      }
-      if (activeDocTabIdRef.current !== tabId) return false;
-
-      const oppositeBlobKey = makeUndoBlobKey(tabId);
-      let persistFailed = false;
-      await putUndoBlob(oppositeBlobKey, currentBytes, () => {
-        persistFailed = true;
-      });
-      if (persistFailed) {
-        showToast('Could not save undo snapshot (storage quota exceeded).');
-        return false;
-      }
-      if (activeDocTabIdRef.current !== tabId) {
-        void deleteUndoBlob(oppositeBlobKey);
-        return false;
-      }
-
-      let nextDoc: PDFDocumentProxy;
-      try {
-        nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, targetBytes);
-      } catch (err) {
-        console.error('Failed to reload PDF during structural undo/redo:', err);
-        void deleteUndoBlob(oppositeBlobKey);
-        showToast(`Could not ${isUndo ? 'undo' : 'redo'} "${entry.label}".`);
-        return false;
-      }
-
-      if (activeDocTabIdRef.current !== tabId) {
-        void deleteUndoBlob(oppositeBlobKey);
-        return false;
-      }
-
-      // Apply reversible L1/L2/L3 page render cache transform (zero rebuild for untouched pages)
-      await pageRenderCache.applyStructuralCacheTransform(
-        tabId,
-        entry.cacheOp,
-        isUndo ? 'reverse' : 'forward'
-      );
-      const nextRev = pageRenderCache.getTabRevision(tabId);
-      clearPageDataHubRevision(tabId, nextRev);
-      invalidateDocSnapTargets(tabId);
-      if (
-        entry.cacheOp.kind === 'delete' ||
-        entry.cacheOp.kind === 'insert' ||
-        entry.cacheOp.kind === 'reorder' ||
-        entry.cacheOp.kind === 'rotate' ||
-        viewModeRef.current === 'blueprint'
-      ) {
-        clearBlueprintSheetMetaCache(tabId);
-      }
-      getOcrGeometryEngine().clearDocCache(tabId);
-
-      const oppositePayload: StructuralUndoPayload = {
-        kind: 'structural',
-        label: entry.label,
-        blobKey: oppositeBlobKey,
-        cacheOp: entry.cacheOp,
-        annotations: annotationsRef.current.map(cloneAnnotationDeep),
-        pageQueues: clonePageQueuesSnapshot(pageQueuesRef.current),
-        activePageQueueId: activePageQueueIdRef.current,
-        focusPage: currentPageRef.current,
-        pageDimensions: { ...pageDimensionsRef.current },
-        importedPageGroups: cloneImportedPageGroupsSnapshot(importedPageGroupsRef.current),
-        ocrBlocks: [...ocrBlocksRef.current],
-        ocrPageMeta: { ...ocrPageMetaRef.current },
-        detectedLinesByPage: { ...detectedLinesByPageRef.current },
-      };
-
-      if (isUndo) {
-        const nextUndo = undoStackRef.current.slice(0, -1);
-        const { nextStack: nextRedo, evictedBlobKeys } = trimUndoRedoStack(
-          [oppositePayload, ...redoStackRef.current],
-          'newest'
-        );
-        if (evictedBlobKeys.length > 0) {
-          void deleteUndoBlobs(evictedBlobKeys);
-        }
-        undoStackRef.current = nextUndo;
-        redoStackRef.current = nextRedo;
-        setUndoStackState(nextUndo);
-        setRedoStackState(nextRedo);
-      } else {
-        const nextRedo = redoStackRef.current.slice(1);
-        const { nextStack: nextUndo, evictedBlobKeys } = trimUndoRedoStack(
-          [...undoStackRef.current, oppositePayload],
-          'oldest'
-        );
-        if (evictedBlobKeys.length > 0) {
-          void deleteUndoBlobs(evictedBlobKeys);
-        }
-        undoStackRef.current = nextUndo;
-        redoStackRef.current = nextRedo;
-        setUndoStackState(nextUndo);
-        setRedoStackState(nextRedo);
-      }
-
-      // Re-fetch authoritative page viewports for deskewed/rotated pages so Undo/Redo never stretches a page
-      const freshRestoredDims =
-        entry.cacheOp.kind === 'deskew' || entry.cacheOp.kind === 'rotate'
-          ? await readFreshPageDimensionsFromDoc(nextDoc, entry.cacheOp.pages)
-          : {};
-
-      // Commit reloaded document and restored state atomically
-      const totalPages = nextDoc.numPages;
-      const clampedFocusPage = Math.max(
-        1,
-        Math.min(totalPages, entry.focusPage || currentPageRef.current || 1)
-      );
-      const needsJump =
-        currentPageRef.current > totalPages || !isPageVisibleInViewport(clampedFocusPage);
-
-      pdfDocForBytesRef.current = targetBytes;
-      pdfBytesRef.current = targetBytes;
-      numPagesRef.current = totalPages;
-      setPdfDoc(nextDoc);
-      setPdfDocRevision(nextRev);
-      setNumPages(totalPages);
-      setPdfBytes(targetBytes);
-
-      const shouldSyncOriginalRaw =
-        (entry.cacheOp.kind === 'delete' ||
-          entry.cacheOp.kind === 'insert' ||
-          entry.cacheOp.kind === 'reorder') &&
-        (!originalRawPdfBytesRef.current || originalRawPdfBytesRef.current === currentBytes);
-      const nextOrigBytes = shouldSyncOriginalRaw
-        ? targetBytes
-        : originalRawPdfBytesRef.current || targetBytes;
-      if (shouldSyncOriginalRaw) {
-        setOriginalRawPdfBytes(targetBytes);
-      }
-
-      applyRestoredAnnotationsState(entry.annotations);
-
-      const restoredQueues = sanitizePageQueues(entry.pageQueues || []);
-      setPageQueues(restoredQueues);
-      const validActiveQueue =
-        entry.activePageQueueId && restoredQueues.some((q) => q.id === entry.activePageQueueId)
-          ? entry.activePageQueueId
-          : restoredQueues[0]?.id ?? null;
-      setActivePageQueueId(validActiveQueue);
-
-      if (entry.pageDimensions) {
-        setPageDimensions({ ...entry.pageDimensions, ...freshRestoredDims });
-      } else {
-        setPageDimensions({ ...freshRestoredDims });
-      }
-      if (entry.importedPageGroups) {
-        setImportedPageGroups(
-          normalizeImportedPageGroups(
-            entry.importedPageGroups,
-            totalPages,
-            fileNameRef.current || 'Document.pdf'
-          )
-        );
-      } else {
-        setImportedPageGroups((prev) =>
-          normalizeImportedPageGroups(prev, totalPages, fileNameRef.current || 'Document.pdf')
-        );
-      }
-      if (entry.ocrBlocks) {
-        setOcrBlocks([...entry.ocrBlocks]);
-      }
-      if (entry.ocrPageMeta) {
-        setOcrPageMeta({ ...entry.ocrPageMeta });
-      }
-      if (entry.detectedLinesByPage) {
-        setDetectedLinesByPage({ ...entry.detectedLinesByPage });
-      }
-      setSearchMatches([]);
-      setStraightenInspectionByTab((prev) =>
-        prev[tabId] ? { ...prev, [tabId]: null } : prev
-      );
-
-      if (needsJump) {
-        setCurrentPage(clampedFocusPage);
-        setVirtualWindow({
-          start: Math.max(1, clampedFocusPage - 2),
-          end: Math.min(totalPages, clampedFocusPage + 2),
-        });
-        window.requestAnimationFrame(() => {
-          if (activeDocTabIdRef.current === tabId) {
-            jumpToPageRef.current(clampedFocusPage, {
-              skipHistory: true,
-              totalPagesOverride: totalPages,
-            });
-          }
-        });
-      } else {
-        setVirtualWindow((prev) => ({
-          start: Math.max(1, Math.min(prev.start, totalPages)),
-          end: Math.max(1, Math.min(prev.end, totalPages)),
-        }));
-      }
-
-      void savePersistedTabBinary(tabId, nextOrigBytes, targetBytes);
-      // Delete consumed disk snapshot once replaced so zero orphaned files accumulate
-      void deleteUndoBlob(entry.blobKey);
-      return true;
-    },
-    [applyRestoredAnnotationsState, isPageVisibleInViewport, showToast]
-  );
-
-  const runUndoRedoSteps = useCallback(
-    (direction: 'undo' | 'redo', steps = 1) => {
-      if (steps <= 0) return;
-
-      // Fast synchronous RAM path (<1ms) for single lightweight markup undo/redo
-      if (!isApplyingStructuralUndoRef.current && steps === 1) {
-        const stack = direction === 'undo' ? undoStackRef.current : redoStackRef.current;
-        if (stack.length === 0) return;
-        const top = direction === 'undo' ? stack[stack.length - 1] : stack[0];
-        if (!isStructuralUndoPayload(top)) {
-          applySingleRamStep(direction);
-          return;
-        }
-      }
-
-      // Queue rapid presses cleanly while an async structural reload is in flight
-      if (isApplyingStructuralUndoRef.current) {
-        if (pendingUndoRedoQueueRef.current.length < 10) {
-          pendingUndoRedoQueueRef.current.push({ dir: direction, steps });
-        }
-        return;
-      }
-
-      isApplyingStructuralUndoRef.current = true;
-      void (async () => {
-        try {
-          const queue: Array<{ dir: 'undo' | 'redo'; steps: number }> = [
-            { dir: direction, steps },
-          ];
-          while (queue.length > 0) {
-            const job = queue.shift()!;
-            for (let i = 0; i < job.steps; i++) {
-              const stack = job.dir === 'undo' ? undoStackRef.current : redoStackRef.current;
-              if (stack.length === 0) break;
-              const top = job.dir === 'undo' ? stack[stack.length - 1] : stack[0];
-              if (!isStructuralUndoPayload(top)) {
-                applySingleRamStep(job.dir);
-              } else {
-                const ok = await applySingleStructuralStep(job.dir);
-                if (!ok) break;
-              }
-            }
-            if (pendingUndoRedoQueueRef.current.length > 0) {
-              queue.push(...pendingUndoRedoQueueRef.current.splice(0));
-            }
-          }
-        } finally {
-          pendingUndoRedoQueueRef.current = [];
-          setStructuralUndoStatus(null);
-          isApplyingStructuralUndoRef.current = false;
-        }
-      })();
-    },
-    [applySingleRamStep, applySingleStructuralStep]
-  );
-
-  const handleUndoSteps = useCallback(
-    (steps = 1) => runUndoRedoSteps('undo', steps),
-    [runUndoRedoSteps]
-  );
-
-  const handleRedoSteps = useCallback(
-    (steps = 1) => runUndoRedoSteps('redo', steps),
-    [runUndoRedoSteps]
-  );
-
-  const handleUndo = useCallback(() => handleUndoSteps(1), [handleUndoSteps]);
-  const handleUndoRef = useRef(handleUndo);
-  handleUndoRef.current = handleUndo;
-  const handleRedo = useCallback(() => handleRedoSteps(1), [handleRedoSteps]);
-
-  const undoStackForControls = useMemo<PdfAnnotation[][]>(
-    () => undoStack.map((entry) => (isStructuralUndoPayload(entry) ? entry.annotations : entry)),
-    [undoStack]
-  );
-  const redoStackForControls = useMemo<PdfAnnotation[][]>(
-    () => redoStack.map((entry) => (isStructuralUndoPayload(entry) ? entry.annotations : entry)),
-    [redoStack]
-  );
-
   // Pin OFF (docked or floating): closes menu upon any outside click or Escape.
   // Docked + Pin ON & Floating + Pin ON: do not close on outside click or Escape.
   useEffect(() => {
@@ -2801,43 +2217,6 @@ export default function App() {
   useEffect(() => {
     saveToolActivePresets(toolActivePresets);
   }, [toolActivePresets]);
-
-  const clearJumpExpandTimers = useCallback(() => {
-    if (jumpExpandTimer1Ref.current !== null) {
-      window.clearTimeout(jumpExpandTimer1Ref.current);
-      jumpExpandTimer1Ref.current = null;
-    }
-    if (jumpExpandTimer2Ref.current !== null) {
-      window.clearTimeout(jumpExpandTimer2Ref.current);
-      jumpExpandTimer2Ref.current = null;
-    }
-    pendingJumpTargetRef.current = null;
-    jumpProgrammaticScrollTopRef.current = null;
-  }, []);
-
-  const runJumpExpandStep1 = useCallback((clamped: number, totalPages: number) => {
-    if (jumpExpandTimer1Ref.current !== null) {
-      window.clearTimeout(jumpExpandTimer1Ref.current);
-      jumpExpandTimer1Ref.current = null;
-    }
-    if (pendingJumpTargetRef.current !== clamped) return;
-    pendingJumpTargetRef.current = null;
-    const safeTotal = Math.max(1, totalPages);
-    setVirtualWindow({
-      start: Math.max(1, clamped - 1),
-      end: Math.min(safeTotal, clamped + 1),
-    });
-    if (jumpExpandTimer2Ref.current !== null) {
-      window.clearTimeout(jumpExpandTimer2Ref.current);
-    }
-    jumpExpandTimer2Ref.current = window.setTimeout(() => {
-      jumpExpandTimer2Ref.current = null;
-      setVirtualWindow({
-        start: Math.max(1, clamped - 2),
-        end: Math.min(safeTotal, clamped + 2),
-      });
-    }, 180);
-  }, []);
 
   const hydrateTabToWorkspace = useCallback(
     (tab: PdfDocumentTab) => {
@@ -3874,117 +3253,6 @@ export default function App() {
     };
   }, [pdfDoc, activeDocTabId, pdfDocRevision]);
 
-  const scheduleNeighborScalePromotion = useCallback((targetScale: number, delayMs: number) => {
-    if (neighborPromoteTimerRef.current !== null) {
-      window.clearTimeout(neighborPromoteTimerRef.current);
-    }
-    neighborPromoteTimerRef.current = window.setTimeout(() => {
-      neighborPromoteTimerRef.current = null;
-      if (Math.abs(scaleRef.current - targetScale) <= 0.005) {
-        setNeighborRenderScale((prev) =>
-          Math.abs(prev - targetScale) < 0.001 ? prev : targetScale
-        );
-      }
-    }, delayMs);
-  }, []);
-
-  const handlePrimaryPageRenderComplete = useCallback(
-    (pageNumber: number, completedScale: number) => {
-      if (pendingJumpTargetRef.current === pageNumber) {
-        runJumpExpandStep1(pageNumber, numPagesRef.current);
-      }
-      const activeTabId = activeDocTabIdRef.current;
-      if (activeTabId) {
-        pageRenderCache.recordFirstPagePaint(activeTabId);
-      }
-      if (
-        pageNumber === 1 &&
-        activeTabId &&
-        pendingDigitalAutoRotateTabsRef.current.has(activeTabId) &&
-        !digitalAutoRotateTriggeredTabsRef.current.has(activeTabId)
-      ) {
-        pendingDigitalAutoRotateTabsRef.current.delete(activeTabId);
-        digitalAutoRotateTriggeredTabsRef.current.add(activeTabId);
-        runDigitalAutoRotateForTabRef.current(activeTabId);
-      }
-      if (pageNumber !== currentPageRef.current) return;
-      if (Math.abs(completedScale - scaleRef.current) > 0.005) return;
-      if (neighborFallbackTimerRef.current !== null) {
-        window.clearTimeout(neighborFallbackTimerRef.current);
-        neighborFallbackTimerRef.current = null;
-      }
-      scheduleNeighborScalePromotion(completedScale, completedScale > 1.5 ? 420 : 120);
-    },
-    [runJumpExpandStep1, scheduleNeighborScalePromotion]
-  );
-
-  // Separate adaptive wheel zoom (35ms on fast pages, 120-150ms on heavy pages) from discrete zoom buttons/presets (0ms)
-  useEffect(() => {
-    if (neighborPromoteTimerRef.current !== null) {
-      window.clearTimeout(neighborPromoteTimerRef.current);
-      neighborPromoteTimerRef.current = null;
-    }
-    if (neighborFallbackTimerRef.current !== null) {
-      window.clearTimeout(neighborFallbackTimerRef.current);
-      neighborFallbackTimerRef.current = null;
-    }
-    const fromWheel = isWheelZoomRef.current;
-    isWheelZoomRef.current = false;
-    if (!fromWheel) {
-      setRenderScale(scale);
-      return;
-    }
-    const debounceMs = pageRenderCache.getAdaptiveWheelZoomDebounceMs(
-      activeDocTabIdRef.current,
-      currentPageRef.current
-    );
-    const timer = window.setTimeout(() => {
-      setRenderScale(scale);
-    }, debounceMs);
-    return () => window.clearTimeout(timer);
-  }, [scale]);
-
-  // Gate ±2 neighbor page re-renders behind primary page completion when zoomed in (renderScale > 1.5)
-  useEffect(() => {
-    if (neighborFallbackTimerRef.current !== null) {
-      window.clearTimeout(neighborFallbackTimerRef.current);
-      neighborFallbackTimerRef.current = null;
-    }
-    if (renderScale <= 1.5) {
-      scheduleNeighborScalePromotion(renderScale, 150);
-    } else {
-      neighborFallbackTimerRef.current = window.setTimeout(() => {
-        neighborFallbackTimerRef.current = null;
-        scheduleNeighborScalePromotion(renderScale, 250);
-      }, 900);
-    }
-    return () => {
-      if (neighborFallbackTimerRef.current !== null) {
-        window.clearTimeout(neighborFallbackTimerRef.current);
-        neighborFallbackTimerRef.current = null;
-      }
-    };
-  }, [renderScale, currentPage, activeDocTabId, scheduleNeighborScalePromotion]);
-
-  useEffect(() => {
-    return () => {
-      if (neighborPromoteTimerRef.current !== null) {
-        window.clearTimeout(neighborPromoteTimerRef.current);
-      }
-      if (neighborFallbackTimerRef.current !== null) {
-        window.clearTimeout(neighborFallbackTimerRef.current);
-      }
-      if (scrollRafRef.current !== null) {
-        cancelAnimationFrame(scrollRafRef.current);
-      }
-      if (panRafRef.current !== null) {
-        cancelAnimationFrame(panRafRef.current);
-        panRafRef.current = null;
-      }
-      clearJumpExpandTimers();
-    };
-  }, [clearJumpExpandTimers]);
-
   // Pre-group per-page slices so PdfPageCanvas props stay referentially stable across scroll/pan
   const emptyAnnotationsRef = useRef<PdfAnnotation[]>([]);
   const emptySearchMatchesRef = useRef<SearchMatch[]>([]);
@@ -4125,820 +3393,6 @@ export default function App() {
     },
     []
   );
-
-  // Capture the page and relative coordinates at the viewport center before programmatic zoom changes
-  const captureViewportCenterZoomAnchor = useCallback((nextScale: number, force = false) => {
-    if (pendingScrollRestoreRef.current) return;
-    const vp = viewportRef.current;
-    if (!vp) return;
-    const oldScale = scaleRef.current;
-    if (!force && Math.abs(nextScale - oldScale) < 0.0005) return;
-
-    if (scrollRafRef.current !== null) {
-      cancelAnimationFrame(scrollRafRef.current);
-      scrollRafRef.current = null;
-    }
-    programmaticZoomSettleRef.current = performance.now() + 120;
-
-    const vpRect = vp.getBoundingClientRect();
-    const centerXInVp = vp.clientWidth / 2;
-    const centerYInVp = vp.clientHeight / 2;
-    const centerClientX = vpRect.left + centerXInVp;
-    const centerClientY = vpRect.top + centerYInVp;
-
-    const safeOldScale = Math.max(0.01, oldScale);
-    const pointY = (centerYInVp + vp.scrollTop) / safeOldScale;
-    const fallbackScrollLeft = (globalPanXRef.current / safeOldScale) * nextScale;
-    const fallbackScrollTop = Math.max(0, pointY * nextScale - centerYInVp);
-
-    let targetPage = -1;
-    let bestDist = Infinity;
-    for (const [pStr, el] of Object.entries(pageRefs.current)) {
-      if (!el) continue;
-      const r = el.getBoundingClientRect();
-      if (centerClientY >= r.top && centerClientY <= r.bottom) {
-        targetPage = Number(pStr);
-        bestDist = 0;
-        break;
-      }
-      const dist = centerClientY < r.top ? r.top - centerClientY : centerClientY - r.bottom;
-      if (dist < bestDist) {
-        bestDist = dist;
-        targetPage = Number(pStr);
-      }
-    }
-
-    const targetEl = targetPage > 0 ? pageRefs.current[targetPage] : null;
-    if (targetEl) {
-      const pRect = targetEl.getBoundingClientRect();
-      pendingZoomAnchorRef.current = {
-        pageNum: targetPage,
-        relX: (centerClientX - pRect.left) / Math.max(1, pRect.width),
-        relY: (centerClientY - pRect.top) / Math.max(1, pRect.height),
-        mouseXInVp: centerXInVp,
-        mouseYInVp: centerYInVp,
-        fallbackScrollLeft,
-        fallbackScrollTop,
-      };
-    } else {
-      pendingZoomAnchorRef.current = {
-        pageNum: -1,
-        relX: 0,
-        relY: 0,
-        mouseXInVp: centerXInVp,
-        mouseYInVp: centerYInVp,
-        fallbackScrollLeft,
-        fallbackScrollTop,
-      };
-    }
-
-    const anchorPageNum = pendingZoomAnchorRef.current.pageNum;
-    if (anchorPageNum > 0 && anchorPageNum !== currentPageRef.current) {
-      currentPageRef.current = anchorPageNum;
-      setCurrentPage(anchorPageNum);
-    }
-
-    pageRenderCache.notifyUserActivity();
-  }, []);
-
-  const captureCursorOrCenterZoomAnchor = useCallback(
-    (nextScale: number, force = false) => {
-      if (pendingScrollRestoreRef.current) return;
-      const vp = viewportRef.current;
-      if (!vp) return;
-      const oldScale = scaleRef.current;
-      if (!force && Math.abs(nextScale - oldScale) < 0.0005) return;
-
-      const vpRect = vp.getBoundingClientRect();
-      const cursor = lastViewportCursorClientRef.current;
-      const isCursorInsideVp =
-        mouseInViewportRef.current &&
-        cursor !== null &&
-        cursor.clientX >= vpRect.left &&
-        cursor.clientX <= vpRect.right &&
-        cursor.clientY >= vpRect.top &&
-        cursor.clientY <= vpRect.bottom;
-
-      if (!isCursorInsideVp || !cursor) {
-        captureViewportCenterZoomAnchor(nextScale, force);
-        return;
-      }
-
-      if (scrollRafRef.current !== null) {
-        cancelAnimationFrame(scrollRafRef.current);
-        scrollRafRef.current = null;
-      }
-      programmaticZoomSettleRef.current = performance.now() + 120;
-
-      const mouseX = cursor.clientX - vpRect.left;
-      const mouseY = cursor.clientY - vpRect.top;
-      const safeOldScale = Math.max(0.01, oldScale);
-      const dxFromCenter = mouseX - vp.clientWidth / 2;
-      const pointY = (mouseY + vp.scrollTop) / safeOldScale;
-      const fallbackScrollLeft =
-        ((globalPanXRef.current + dxFromCenter) / safeOldScale) * nextScale - dxFromCenter;
-      const fallbackScrollTop = Math.max(0, pointY * nextScale - mouseY);
-
-      let targetPage = -1;
-      let bestDist = Infinity;
-      for (const [pStr, el] of Object.entries(pageRefs.current)) {
-        if (!el) continue;
-        const r = el.getBoundingClientRect();
-        if (cursor.clientY >= r.top && cursor.clientY <= r.bottom) {
-          targetPage = Number(pStr);
-          bestDist = 0;
-          break;
-        }
-        const dist = cursor.clientY < r.top ? r.top - cursor.clientY : cursor.clientY - r.bottom;
-        if (dist < bestDist) {
-          bestDist = dist;
-          targetPage = Number(pStr);
-        }
-      }
-
-      const targetEl = targetPage > 0 ? pageRefs.current[targetPage] : null;
-      if (targetEl) {
-        const pRect = targetEl.getBoundingClientRect();
-        pendingZoomAnchorRef.current = {
-          pageNum: targetPage,
-          relX: (cursor.clientX - pRect.left) / Math.max(1, pRect.width),
-          relY: (cursor.clientY - pRect.top) / Math.max(1, pRect.height),
-          mouseXInVp: mouseX,
-          mouseYInVp: mouseY,
-          fallbackScrollLeft,
-          fallbackScrollTop,
-        };
-      } else {
-        pendingZoomAnchorRef.current = {
-          pageNum: -1,
-          relX: 0,
-          relY: 0,
-          mouseXInVp: mouseX,
-          mouseYInVp: mouseY,
-          fallbackScrollLeft,
-          fallbackScrollTop,
-        };
-      }
-
-      pageRenderCache.notifyUserActivity();
-    },
-    [captureViewportCenterZoomAnchor]
-  );
-
-  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
-    width: 0,
-    height: 0,
-  });
-
-  // Dynamic minimum manual zoom = min(Fit Width, Fit Page) for current page & viewport (fallback 0.5)
-  const getMinManualScale = useCallback((): number => {
-    const vpEl = viewportRef.current;
-    if (!vpEl || vpEl.clientWidth <= 0 || vpEl.clientHeight <= 0) {
-      return 0.5;
-    }
-    const dims = pageDimensionsRef.current;
-    const dim = dims[currentPageRef.current] || dims[1] || { width: 612, height: 792 };
-    const safeW = Math.max(1, dim.width);
-    const safeH = Math.max(1, dim.height);
-    const fitWidthScale = Math.max(0.05, Math.min(32.0, Math.max(240, vpEl.clientWidth - 20) / safeW));
-    const fitPageScale = Math.max(
-      0.05,
-      Math.min(
-        32.0,
-        Math.min(
-          Math.max(240, vpEl.clientWidth - 96) / safeW,
-          Math.max(240, vpEl.clientHeight - 96) / safeH
-        )
-      )
-    );
-    return Number(Math.max(0.05, Math.min(fitWidthScale, fitPageScale)).toFixed(3));
-  }, []);
-
-  const minScale = useMemo(() => {
-    if (viewportSize.width <= 0 || viewportSize.height <= 0) {
-      return getMinManualScale();
-    }
-    const dim = pageDimensions[currentPage] || pageDimensions[1] || { width: 612, height: 792 };
-    const safeW = Math.max(1, dim.width);
-    const safeH = Math.max(1, dim.height);
-    const fitWidthScale = Math.max(
-      0.05,
-      Math.min(32.0, Math.max(240, viewportSize.width - 20) / safeW)
-    );
-    const fitPageScale = Math.max(
-      0.05,
-      Math.min(
-        32.0,
-        Math.min(
-          Math.max(240, viewportSize.width - 96) / safeW,
-          Math.max(240, viewportSize.height - 96) / safeH
-        )
-      )
-    );
-    return Number(Math.max(0.05, Math.min(fitWidthScale, fitPageScale)).toFixed(3));
-  }, [viewportSize, pageDimensions, currentPage, getMinManualScale]);
-
-  const centerPageHorizontally = useCallback((_pageNum?: number) => {
-    const vp = viewportRef.current;
-    globalPanXRef.current = 0;
-    setGlobalPanX(0);
-    if (Object.keys(localPanByPageRef.current).length > 0) {
-      localPanByPageRef.current = {};
-      setLocalPanByPage({});
-    }
-    if (vp) {
-      vp.scrollLeft = 0;
-    }
-    const tabId = activeDocTabIdRef.current;
-    if (tabId) {
-      const existing = tabScrollMapRef.current[tabId];
-      tabScrollMapRef.current[tabId] = {
-        left: 0,
-        top: existing ? existing.top : vp ? vp.scrollTop : 0,
-      };
-    }
-  }, []);
-
-  // Compute scale for dynamic fit modes ('fit-width' | 'fit-page')
-  const recalculateFitScale = useCallback(
-    (mode: FitMode, forceAnchor = false) => {
-      if (mode === 'custom') return;
-      if (pendingScrollRestoreRef.current) return;
-      const vpEl = viewportRef.current;
-      if (!vpEl) return;
-
-      let targetPage = currentPageRef.current || currentPage;
-      if (!pendingScrollRestoreRef.current && !isRestoringViewRef.current) {
-        const vpRect = vpEl.getBoundingClientRect();
-        const centerClientY = vpRect.top + vpEl.clientHeight / 2;
-        let bestPage = -1;
-        let bestDist = Infinity;
-        for (const [pStr, el] of Object.entries(pageRefs.current)) {
-          if (!el) continue;
-          const r = el.getBoundingClientRect();
-          if (centerClientY >= r.top && centerClientY <= r.bottom) {
-            bestPage = Number(pStr);
-            bestDist = 0;
-            break;
-          }
-          const dist = centerClientY < r.top ? r.top - centerClientY : centerClientY - r.bottom;
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestPage = Number(pStr);
-          }
-        }
-        if (bestPage > 0) {
-          targetPage = bestPage;
-        }
-      }
-
-      const dim = pageDimensions[targetPage] || pageDimensions[1] || { width: 612, height: 792 };
-      // Fit Width uses p-2 (8px per side + 4px buffer = 20px) so the PDF hugs window edges cleanly
-      const padOffset = mode === 'fit-width' ? 20 : 96;
-      const availW = Math.max(240, vpEl.clientWidth - padOffset);
-      const availH = Math.max(240, vpEl.clientHeight - padOffset);
-
-      let next: number | null = null;
-      if (mode === 'fit-width') {
-        next = Number(Math.max(0.05, Math.min(32.0, availW / dim.width)).toFixed(3));
-      } else if (mode === 'fit-page') {
-        const s = Math.min(availW / dim.width, availH / dim.height);
-        next = Number(Math.max(0.05, Math.min(32.0, s)).toFixed(3));
-      }
-
-      if (next !== null) {
-        const changed = Math.abs(scaleRef.current - next) >= 0.005;
-        if (changed || forceAnchor) {
-          captureViewportCenterZoomAnchor(next, forceAnchor);
-        }
-        if (changed) {
-          isWheelZoomRef.current = false;
-          scaleRef.current = next;
-          setScale(next);
-          setRenderScale(next);
-        } else if ((mode === 'fit-width' || mode === 'fit-page') && !isRestoringViewRef.current) {
-          centerPageHorizontally(targetPage);
-        }
-      }
-    },
-    [currentPage, pageDimensions, captureViewportCenterZoomAnchor, centerPageHorizontally]
-  );
-
-  // Compute zoom scale for fit modes
-  const applyZoomMode = useCallback(
-    (mode: ZoomMode) => {
-      setZoomMode(mode);
-      if (mode === 'actual') {
-        captureViewportCenterZoomAnchor(1.0);
-        isWheelZoomRef.current = false;
-        scaleRef.current = 1.0;
-        setFitMode('custom');
-        setScale(1.0);
-        setRenderScale(1.0);
-        return;
-      }
-      if (mode === 'fit-width') {
-        const modeChanging = fitMode !== 'fit-width';
-        setFitMode('fit-width');
-        recalculateFitScale('fit-width', modeChanging);
-        return;
-      }
-      if (mode === 'fit-page') {
-        const modeChanging = fitMode !== 'fit-page';
-        setFitMode('fit-page');
-        recalculateFitScale('fit-page', modeChanging);
-        return;
-      }
-      if (mode === 'fit-visible') {
-        setFitMode('custom');
-        const vpEl = viewportRef.current;
-        const dim = pageDimensions[currentPage] || pageDimensions[1] || { width: 612, height: 792 };
-        if (!vpEl) return;
-        const availW = Math.max(240, vpEl.clientWidth - 96);
-        const next = Number(Math.max(0.05, Math.min(32.0, (availW * 0.94) / dim.width)).toFixed(3));
-        captureViewportCenterZoomAnchor(next);
-        isWheelZoomRef.current = false;
-        scaleRef.current = next;
-        setScale(next);
-        setRenderScale(next);
-        return;
-      }
-      setFitMode('custom');
-    },
-    [currentPage, pageDimensions, fitMode, recalculateFitScale, captureViewportCenterZoomAnchor]
-  );
-
-  const focusViewport = useCallback(() => {
-    viewportRef.current?.focus({ preventScroll: true });
-  }, []);
-
-  const handleInspectZoom = useCallback(() => {
-    lockedInspectReturnRef.current = {
-      prevScale: scaleRef.current,
-      prevFitMode: fitMode,
-      prevZoomMode: zoomMode,
-    };
-    captureViewportCenterZoomAnchor(inspectScale, true);
-    isWheelZoomRef.current = false;
-    scaleRef.current = inspectScale;
-    setFitMode('custom');
-    setZoomMode('custom');
-    setScale(inspectScale);
-    setRenderScale(inspectScale);
-    focusViewport();
-  }, [inspectScale, fitMode, zoomMode, captureViewportCenterZoomAnchor, focusViewport]);
-
-  // ResizeObserver for responsive Fit Width / Fit Page recalculation and dynamic minScale tracking
-  useEffect(() => {
-    const vpEl = viewportRef.current;
-    if (!vpEl) return;
-    const syncVpSize = () => {
-      const w = vpEl.clientWidth;
-      const h = vpEl.clientHeight;
-      setViewportSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
-    };
-    syncVpSize();
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
-      syncVpSize();
-      if (fitMode === 'fit-width' || fitMode === 'fit-page') {
-        recalculateFitScale(fitMode);
-      }
-    });
-    ro.observe(vpEl);
-    return () => ro.disconnect();
-  }, [fitMode, numPages, activeDocTabId, recalculateFitScale]);
-
-  // Auto-recalculate Fit Width / Fit Page on PDF upload, page navigation, or page rotation/dimension updates
-  useEffect(() => {
-    if (fitMode === 'fit-width' || fitMode === 'fit-page') {
-      globalPanXRef.current = 0;
-      setGlobalPanX(0);
-      clearLocalPanByPage();
-      recalculateFitScale(fitMode);
-    }
-  }, [
-    fitMode,
-    pdfDoc,
-    numPages,
-    activeDocTabId,
-    currentPage,
-    pageDimensions,
-    recalculateFitScale,
-    clearLocalPanByPage,
-  ]);
-
-  // Mouse-centered Ctrl+Wheel zoom (non-passive so browser page zoom is cleanly intercepted)
-  useEffect(() => {
-    const vp = viewportRef.current;
-    if (!vp) return;
-
-    const handleWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey) {
-        if (e.shiftKey || Math.abs(e.deltaX) > 0) {
-          const deltaX = e.deltaX !== 0 ? e.deltaX : e.shiftKey ? e.deltaY : 0;
-          if (deltaX !== 0) {
-            const curPage = currentPageRef.current;
-            const curDim =
-              pageDimensionsRef.current[curPage] ||
-              pageDimensionsRef.current[1] || { width: 612, height: 792 };
-            const activePageWidthPx =
-              pageRefs.current[curPage]?.offsetWidth ?? curDim.width * scaleRef.current;
-            const activeMaxPan = Math.max(0, (activePageWidthPx - vp.clientWidth) / 2);
-            if (activeMaxPan > 0.5) {
-              e.preventDefault();
-              const isLocalPan =
-                Math.abs(globalPanXRef.current) > activeMaxPan + 0.5 ||
-                localPanByPageRef.current[curPage] !== undefined;
-              const basePanX = getEffectivePagePanX(curPage, activeMaxPan);
-              const nextPanX = Math.max(
-                -activeMaxPan,
-                Math.min(activeMaxPan, basePanX + deltaX)
-              );
-              if (isLocalPan) {
-                localPanByPageRef.current = {
-                  ...localPanByPageRef.current,
-                  [curPage]: nextPanX,
-                };
-                setLocalPanByPage(localPanByPageRef.current);
-              } else {
-                globalPanXRef.current = nextPanX;
-                setGlobalPanX(nextPanX);
-                const liveTabId = activeDocTabIdRef.current;
-                if (liveTabId) {
-                  tabScrollMapRef.current[liveTabId] = {
-                    left: nextPanX,
-                    top: vp.scrollTop,
-                  };
-                }
-              }
-              pageRenderCache.notifyUserActivity(1200);
-            }
-          }
-        }
-        return;
-      }
-      e.preventDefault();
-
-      const oldScale = scaleRef.current;
-      const rawFactor = Math.exp(-e.deltaY * 0.0022);
-      const factor = Math.max(0.75, Math.min(1.35, rawFactor));
-      const minManual = getMinManualScale();
-      const nextScale = Number(Math.max(minManual, Math.min(32.0, oldScale * factor)).toFixed(3));
-      if (Math.abs(nextScale - oldScale) < 0.0005) return;
-
-      const rect = vp.getBoundingClientRect();
-      const mouseX = e.clientX - rect.left;
-      const mouseY = e.clientY - rect.top;
-      const dxFromCenter = mouseX - vp.clientWidth / 2;
-      const pointY = (mouseY + vp.scrollTop) / oldScale;
-      const newScrollLeft =
-        ((globalPanXRef.current + dxFromCenter) / oldScale) * nextScale - dxFromCenter;
-      const newScrollTop = pointY * nextScale - mouseY;
-
-      let targetPage = 1;
-      let bestDist = Infinity;
-      for (const [pStr, el] of Object.entries(pageRefs.current)) {
-        if (!el) continue;
-        const r = el.getBoundingClientRect();
-        if (e.clientY >= r.top && e.clientY <= r.bottom) {
-          targetPage = Number(pStr);
-          bestDist = 0;
-          break;
-        }
-        const dist = e.clientY < r.top ? r.top - e.clientY : e.clientY - r.bottom;
-        if (dist < bestDist) {
-          bestDist = dist;
-          targetPage = Number(pStr);
-        }
-      }
-
-      const targetEl = pageRefs.current[targetPage];
-      if (targetEl) {
-        const pRect = targetEl.getBoundingClientRect();
-        pendingZoomAnchorRef.current = {
-          pageNum: targetPage,
-          relX: (e.clientX - pRect.left) / Math.max(1, pRect.width),
-          relY: (e.clientY - pRect.top) / Math.max(1, pRect.height),
-          mouseXInVp: mouseX,
-          mouseYInVp: mouseY,
-          fallbackScrollLeft: newScrollLeft,
-          fallbackScrollTop: newScrollTop,
-        };
-      } else {
-        pendingZoomAnchorRef.current = {
-          pageNum: -1,
-          relX: 0,
-          relY: 0,
-          mouseXInVp: mouseX,
-          mouseYInVp: mouseY,
-          fallbackScrollLeft: newScrollLeft,
-          fallbackScrollTop: newScrollTop,
-        };
-      }
-
-      pageRenderCache.notifyUserActivity();
-      isWheelZoomRef.current = true;
-      scaleRef.current = nextScale;
-      setFitMode('custom');
-      setZoomMode('custom');
-      setScale(nextScale);
-    };
-
-    vp.addEventListener('wheel', handleWheel, { passive: false });
-    return () => vp.removeEventListener('wheel', handleWheel);
-  }, [pdfDoc, numPages, activeDocTabId, getMinManualScale, getEffectivePagePanX]);
-
-  // Compute visible page window with ±2 buffer for viewport virtualization
-  const recomputeVirtualWindow = useCallback(() => {
-    if (pendingJumpTargetRef.current !== null || jumpExpandTimer2Ref.current !== null) return;
-    const vp = viewportRef.current;
-    const hasRenderableDoc =
-      numPages > 0 &&
-      (Boolean(pdfDoc) ||
-        Boolean(
-          activeDocTabId && pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision)
-        ));
-    if (!vp || !hasRenderableDoc) return;
-
-    const viewTop = vp.scrollTop;
-    const viewBottom = viewTop + Math.max(1, vp.clientHeight);
-    let firstVisible: number | null = null;
-    let lastVisible: number | null = null;
-
-    for (let p = 1; p <= numPages; p++) {
-      const el = pageRefs.current[p];
-      if (!el) continue;
-      const top = el.offsetParent === vp ? el.offsetTop : el.offsetTop - vp.offsetTop;
-      const bottom = top + el.offsetHeight;
-      if (bottom >= viewTop && top <= viewBottom) {
-        if (firstVisible === null) firstVisible = p;
-        lastVisible = p;
-      } else if (firstVisible !== null && top > viewBottom) {
-        break;
-      }
-    }
-
-    const localKeys = Object.keys(localPanByPageRef.current);
-    if (localKeys.length > 0) {
-      let removedAny = false;
-      const nextLocalMap = { ...localPanByPageRef.current };
-      for (const k of localKeys) {
-        const pNum = Number(k);
-        const el = pageRefs.current[pNum];
-        if (!el) continue;
-        const top = el.offsetParent === vp ? el.offsetTop : el.offsetTop - vp.offsetTop;
-        const bottom = top + el.offsetHeight;
-        if (bottom < viewTop || top > viewBottom) {
-          delete nextLocalMap[pNum];
-          removedAny = true;
-        }
-      }
-      if (removedAny) {
-        localPanByPageRef.current = nextLocalMap;
-        setLocalPanByPage(nextLocalMap);
-      }
-    }
-
-    const anchorFirst = firstVisible ?? currentPageRef.current;
-    const anchorLast = lastVisible ?? anchorFirst;
-    const nextStart = Math.max(1, anchorFirst - 2);
-    const nextEnd = Math.min(numPages, anchorLast + 2);
-
-    setVirtualWindow((prev) =>
-      prev.start === nextStart && prev.end === nextEnd ? prev : { start: nextStart, end: nextEnd }
-    );
-  }, [numPages, pdfDoc, activeDocTabId, pdfDocRevision]);
-
-  const syncCurrentPageToViewportCenter = useCallback(
-    (fallbackPage?: number) => {
-      const vp = viewportRef.current;
-      if (!vp || numPages <= 0) return;
-      const vpCenterY = vp.scrollTop + vp.clientHeight * 0.5;
-      let resolvedPage =
-        fallbackPage && fallbackPage > 0 ? fallbackPage : currentPageRef.current;
-      let foundContaining = false;
-      let nearestPage = -1;
-      let bestDist = Infinity;
-
-      for (let p = 1; p <= numPages; p++) {
-        const el = pageRefs.current[p];
-        if (!el) continue;
-        const top = el.offsetParent === vp ? el.offsetTop : el.offsetTop - vp.offsetTop;
-        const bottom = top + el.offsetHeight;
-        if (vpCenterY >= top && vpCenterY <= bottom) {
-          resolvedPage = p;
-          foundContaining = true;
-          break;
-        }
-        const dist = vpCenterY < top ? top - vpCenterY : vpCenterY - bottom;
-        if (dist < bestDist) {
-          bestDist = dist;
-          nearestPage = p;
-        }
-      }
-
-      if (!foundContaining && nearestPage > 0) {
-        resolvedPage = nearestPage;
-      }
-
-      if (resolvedPage > 0) {
-        resolvedPage = Math.max(1, Math.min(numPages, resolvedPage));
-        currentPageRef.current = resolvedPage;
-        setCurrentPage(resolvedPage);
-        recomputeVirtualWindow();
-      }
-    },
-    [numPages, recomputeVirtualWindow]
-  );
-
-  // Synchronize scroll offset right after zoom layout commits OR restore cached tab scroll position
-  useLayoutEffect(() => {
-    const anchor = pendingZoomAnchorRef.current;
-    const vp = viewportRef.current;
-    const hasRenderableDoc =
-      numPages > 0 &&
-      (Boolean(pdfDoc) ||
-        Boolean(
-          activeDocTabId && pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision)
-        ));
-    if (anchor && vp) {
-      pendingZoomAnchorRef.current = null;
-      if (fitMode === 'fit-width' || fitMode === 'fit-page') {
-        programmaticZoomSettleRef.current = performance.now() + 120;
-      } else {
-        programmaticZoomSettleRef.current = 0;
-      }
-      const pageEl = anchor.pageNum > 0 ? pageRefs.current[anchor.pageNum] : null;
-      if (pageEl) {
-        const vpRect = vp.getBoundingClientRect();
-        const pRect = pageEl.getBoundingClientRect();
-        const currClientX = pRect.left + anchor.relX * pRect.width;
-        const currClientY = pRect.top + anchor.relY * pRect.height;
-        const targetClientX = vpRect.left + anchor.mouseXInVp;
-        const targetClientY = vpRect.top + anchor.mouseYInVp;
-        const dx = currClientX - targetClientX;
-        const targetMaxPan = Math.max(0, (pRect.width - vp.clientWidth) / 2);
-        const basePanX = getEffectivePagePanX(anchor.pageNum, targetMaxPan);
-        if (fitMode === 'fit-width' || fitMode === 'fit-page') {
-          globalPanXRef.current = 0;
-          setGlobalPanX(0);
-          clearLocalPanByPage();
-        } else {
-          const nextPanX = Math.max(-targetMaxPan, Math.min(targetMaxPan, basePanX + dx));
-          const isLocalAnchor =
-            Math.abs(globalPanXRef.current) > targetMaxPan + 0.5 ||
-            localPanByPageRef.current[anchor.pageNum] !== undefined;
-          if (isLocalAnchor) {
-            if (targetMaxPan > 0.5) {
-              localPanByPageRef.current = {
-                ...localPanByPageRef.current,
-                [anchor.pageNum]: nextPanX,
-              };
-              setLocalPanByPage(localPanByPageRef.current);
-            } else if (localPanByPageRef.current[anchor.pageNum] !== undefined) {
-              const nextMap = { ...localPanByPageRef.current };
-              delete nextMap[anchor.pageNum];
-              localPanByPageRef.current = nextMap;
-              setLocalPanByPage(nextMap);
-            }
-          } else {
-            globalPanXRef.current = nextPanX;
-            setGlobalPanX(nextPanX);
-          }
-        }
-        vp.scrollLeft = 0;
-
-        let nextScrollTop = vp.scrollTop + (currClientY - targetClientY);
-        if (fitMode === 'fit-width' || fitMode === 'fit-page') {
-          const pageTop = vp.scrollTop + (pRect.top - vpRect.top);
-          const pageBottom = pageTop + pRect.height;
-          if (pRect.height <= vp.clientHeight) {
-            nextScrollTop = pageTop + pRect.height / 2 - vp.clientHeight / 2;
-          } else {
-            const minCenterY = Math.min(pageTop + 4, pageTop + pRect.height / 2);
-            const maxCenterY = Math.max(pageBottom - 4, pageTop + pRect.height / 2);
-            nextScrollTop = Math.max(
-              minCenterY - vp.clientHeight / 2,
-              Math.min(maxCenterY - vp.clientHeight / 2, nextScrollTop)
-            );
-          }
-        }
-        vp.scrollTop = Math.max(0, nextScrollTop);
-      } else {
-        const nextPanX =
-          fitMode === 'fit-width' || fitMode === 'fit-page' ? 0 : anchor.fallbackScrollLeft;
-        globalPanXRef.current = nextPanX;
-        setGlobalPanX(nextPanX);
-        if (fitMode === 'fit-width' || fitMode === 'fit-page') {
-          clearLocalPanByPage();
-        }
-        vp.scrollLeft = 0;
-        vp.scrollTop = anchor.fallbackScrollTop;
-      }
-
-      syncCurrentPageToViewportCenter(anchor.pageNum);
-
-      const targetAnchorPage =
-        anchor.pageNum > 0 ? anchor.pageNum : currentPageRef.current || currentPage;
-      if ((fitMode === 'fit-width' || fitMode === 'fit-page') && !isRestoringViewRef.current) {
-        centerPageHorizontally(targetAnchorPage);
-      }
-      if (activeDocTabId) {
-        tabScrollMapRef.current[activeDocTabId] = {
-          left: globalPanXRef.current,
-          top: vp.scrollTop,
-        };
-      }
-      return;
-    }
-
-    const pendingRestore = pendingScrollRestoreRef.current;
-    if (
-      pendingRestore &&
-      pendingRestore.tabId === activeDocTabId &&
-      vp &&
-      hasRenderableDoc
-    ) {
-      const savedPrevPage = pendingRestore.prevPage;
-      vp.scrollTop = pendingRestore.scrollTop;
-      vp.scrollLeft = 0;
-      clearLocalPanByPage();
-      globalPanXRef.current = pendingRestore.scrollLeft;
-      setGlobalPanX(pendingRestore.scrollLeft);
-      pendingScrollRestoreRef.current = null;
-      syncCurrentPageToViewportCenter(savedPrevPage);
-      const rafId = requestAnimationFrame(() => {
-        if (viewportRef.current) {
-          viewportRef.current.scrollTop = pendingRestore.scrollTop;
-          viewportRef.current.scrollLeft = 0;
-          clearLocalPanByPage();
-          globalPanXRef.current = pendingRestore.scrollLeft;
-          setGlobalPanX(pendingRestore.scrollLeft);
-          pendingScrollRestoreRef.current = null;
-          syncCurrentPageToViewportCenter(savedPrevPage);
-        }
-      });
-      return () => cancelAnimationFrame(rafId);
-    }
-
-    if (
-      !anchor &&
-      !pendingRestore &&
-      hasRenderableDoc &&
-      (fitMode === 'fit-width' || fitMode === 'fit-page') &&
-      !isRestoringViewRef.current
-    ) {
-      centerPageHorizontally(currentPage);
-    }
-  }, [
-    scale,
-    fitMode,
-    pdfDoc,
-    pdfDocRevision,
-    numPages,
-    pageDimensions,
-    activeDocTabId,
-    currentPage,
-    centerPageHorizontally,
-    recomputeVirtualWindow,
-    syncCurrentPageToViewportCenter,
-    getEffectivePagePanX,
-    clearLocalPanByPage,
-  ]);
-
-  useEffect(() => {
-    const hasRenderableDoc =
-      numPages > 0 &&
-      (Boolean(pdfDoc) ||
-        Boolean(
-          activeDocTabId && pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision)
-        ));
-    if (!hasRenderableDoc) return;
-    const rafId = requestAnimationFrame(() => {
-      recomputeVirtualWindow();
-    });
-    const vp = viewportRef.current;
-    let ro: ResizeObserver | null = null;
-    if (vp && typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => {
-        recomputeVirtualWindow();
-      });
-      ro.observe(vp);
-    }
-    return () => {
-      cancelAnimationFrame(rafId);
-      ro?.disconnect();
-    };
-  }, [
-    pdfDoc,
-    pdfDocRevision,
-    numPages,
-    scale,
-    pageDimensions,
-    activeDocTabId,
-    recomputeVirtualWindow,
-  ]);
 
   const getMainViewportSnapshot = useCallback(
     (
@@ -5103,6 +3557,8 @@ export default function App() {
       recordViewHistorySnapshot('debounced');
     }, 700);
   }, [recordViewHistorySnapshot]);
+  viewportDelegatesRef.current.scheduleDebouncedViewHistoryCapture =
+    scheduleDebouncedViewHistoryCapture;
 
   const scheduleDiscreteDestinationCapture = useCallback(
     (targetPage: number, label?: string, delayMs = 90) => {
@@ -5522,298 +3978,6 @@ export default function App() {
     },
     [currentPage, jumpToPage]
   );
-
-  // Scroll tracking for currentPage indicator + per-tab scroll position cache + virtualization
-  const handleViewportScroll = () => {
-    const vp = viewportRef.current;
-    const hasRenderableDoc = Boolean(
-      pdfDoc ||
-        (activeDocTabId && pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision))
-    );
-    if (
-      !vp ||
-      numPages === 0 ||
-      !hasRenderableDoc ||
-      !activeDocTabId ||
-      pendingScrollRestoreRef.current
-    ) {
-      return;
-    }
-    if (jumpProgrammaticScrollTopRef.current !== null) {
-      const expectedTop = jumpProgrammaticScrollTopRef.current;
-      jumpProgrammaticScrollTopRef.current = null;
-      if (Math.abs(vp.scrollTop - expectedTop) <= 2) {
-        tabScrollMapRef.current[activeDocTabId] = {
-          left: globalPanXRef.current,
-          top: vp.scrollTop,
-        };
-        return;
-      }
-    }
-    if (pendingJumpTargetRef.current !== null || jumpExpandTimer2Ref.current !== null) {
-      clearJumpExpandTimers();
-    }
-    const nowMs = performance.now();
-    if (nowMs - lastScrollActivityNotifyRef.current >= 200) {
-      lastScrollActivityNotifyRef.current = nowMs;
-      pageRenderCache.notifyUserActivity(1200);
-    }
-    if (scaleRef.current > 1.5 && neighborPromoteTimerRef.current !== null) {
-      scheduleNeighborScalePromotion(scaleRef.current, 420);
-    }
-    tabScrollMapRef.current[activeDocTabId] = {
-      left: globalPanXRef.current,
-      top: vp.scrollTop,
-    };
-    if (!isRestoringViewRef.current && !isHydratingTabRef.current) {
-      scheduleDebouncedViewHistoryCapture();
-    }
-
-    if (scrollRafRef.current !== null) return;
-    scrollRafRef.current = requestAnimationFrame(() => {
-      scrollRafRef.current = null;
-      const vpNow = viewportRef.current;
-      const liveTabId = activeDocTabIdRef.current;
-      const hasRenderableDocNow = Boolean(
-        pdfDocRef.current ||
-          (liveTabId &&
-            pageRenderCache.isPdfiumDocRegistered(liveTabId, pdfDocRevisionRef.current))
-      );
-      if (
-        !vpNow ||
-        numPagesRef.current === 0 ||
-        !hasRenderableDocNow ||
-        pendingScrollRestoreRef.current
-      ) {
-        return;
-      }
-
-      const curPage = currentPageRef.current;
-      const vpCenterY = vpNow.scrollTop + vpNow.clientHeight * 0.5;
-      const viewTop = vpNow.scrollTop;
-      const viewBottom = viewTop + Math.max(1, vpNow.clientHeight);
-
-      let nextPage = curPage;
-      let foundContainingPage = false;
-      let nearestPage = curPage;
-      let minEdgeDist = Infinity;
-      let gapPrevPage: number | null = null;
-      let gapNextPage: number | null = null;
-      let firstVisible: number | null = null;
-      let lastVisible: number | null = null;
-
-      for (let p = 1; p <= numPages; p++) {
-        const el = pageRefs.current[p];
-        if (!el) continue;
-        const top = el.offsetParent === vpNow ? el.offsetTop : el.offsetTop - vpNow.offsetTop;
-        const bottom = top + el.offsetHeight;
-
-        if (bottom >= viewTop && top <= viewBottom) {
-          if (firstVisible === null) firstVisible = p;
-          lastVisible = p;
-        }
-
-        if (!foundContainingPage) {
-          if (vpCenterY >= top && vpCenterY <= bottom) {
-            nextPage = p;
-            foundContainingPage = true;
-          } else {
-            const edgeDist = vpCenterY < top ? top - vpCenterY : vpCenterY - bottom;
-            if (edgeDist < minEdgeDist) {
-              minEdgeDist = edgeDist;
-              nearestPage = p;
-            }
-            if (bottom < vpCenterY) {
-              gapPrevPage = p;
-            } else if (top > vpCenterY && gapNextPage === null) {
-              gapNextPage = p;
-            }
-          }
-        }
-      }
-
-      const localKeys = Object.keys(localPanByPageRef.current);
-      if (localKeys.length > 0) {
-        let removedAny = false;
-        const nextLocalMap = { ...localPanByPageRef.current };
-        for (const k of localKeys) {
-          const pNum = Number(k);
-          const el = pageRefs.current[pNum];
-          if (!el) continue;
-          const top = el.offsetParent === vpNow ? el.offsetTop : el.offsetTop - vpNow.offsetTop;
-          const bottom = top + el.offsetHeight;
-          if (bottom < viewTop || top > viewBottom) {
-            delete nextLocalMap[pNum];
-            removedAny = true;
-          }
-        }
-        if (removedAny) {
-          localPanByPageRef.current = nextLocalMap;
-          setLocalPanByPage(nextLocalMap);
-        }
-      }
-
-      if (!foundContainingPage) {
-        const bordersGap =
-          (gapPrevPage !== null && curPage === gapPrevPage) ||
-          (gapNextPage !== null && curPage === gapNextPage);
-        nextPage = bordersGap ? curPage : nearestPage;
-      }
-
-      const isProgrammaticZoomSettling =
-        (fitMode === 'fit-width' || fitMode === 'fit-page') &&
-        performance.now() < programmaticZoomSettleRef.current;
-      if (!isProgrammaticZoomSettling && nextPage !== curPage) {
-        currentPageRef.current = nextPage;
-        setCurrentPage(nextPage);
-      }
-
-      const effectivePage = isProgrammaticZoomSettling ? curPage : nextPage;
-      const anchorFirst = firstVisible ?? effectivePage;
-      const anchorLast = lastVisible ?? anchorFirst;
-      const nextStart = Math.max(1, anchorFirst - 2);
-      const nextEnd = Math.min(numPages, anchorLast + 2);
-      setVirtualWindow((prev) =>
-        prev.start === nextStart && prev.end === nextEnd ? prev : { start: nextStart, end: nextEnd }
-      );
-    });
-  };
-
-  // Hand tool panning on viewport + delete empty typewriter box when clicking viewport outside it
-  const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    const target = e.target as HTMLElement | null;
-    if (
-      activeEmptyTypewriter &&
-      !target?.closest(`[data-editing-annot-id="${activeEmptyTypewriter.id}"]`)
-    ) {
-      const deadId = activeEmptyTypewriter.id;
-      if (savedTextPopulatedAnnotIdRef.current === deadId) {
-        savedTextPopulatedAnnotIdRef.current = null;
-        setSavedTextSelectionResetNonce((n) => n + 1);
-      }
-      discardEmptyTypewriter(deadId);
-      setSelectedAnnotationIds([]);
-      if (lockedTool === null) {
-        setActiveTab('home');
-      }
-    } else if (
-      savedTextPopulatedAnnotIdRef.current &&
-      !target?.closest(`[data-editing-annot-id="${savedTextPopulatedAnnotIdRef.current}"]`)
-    ) {
-      savedTextPopulatedAnnotIdRef.current = null;
-      setSavedTextSelectionResetNonce((n) => n + 1);
-    }
-
-    if (activeTool !== 'hand' || e.button !== 0) return;
-    const vp = viewportRef.current;
-    if (!vp) return;
-    const pageContainer = target?.closest<HTMLElement>('[data-page-number]');
-    const parsedDragPage = pageContainer
-      ? Number(pageContainer.getAttribute('data-page-number'))
-      : NaN;
-    const dragPageNum =
-      Number.isFinite(parsedDragPage) && parsedDragPage > 0
-        ? parsedDragPage
-        : currentPageRef.current;
-    const dim = pageDimensions[dragPageNum] || pageDimensions[1] || { width: 612, height: 792 };
-    const dragPageWidthPx = pageRefs.current[dragPageNum]?.offsetWidth ?? dim.width * scale;
-    const dragPageMaxPan = Math.max(0, (dragPageWidthPx - vp.clientWidth) / 2);
-    const isLocalPan =
-      Math.abs(globalPanXRef.current) > dragPageMaxPan + 0.5 ||
-      localPanByPageRef.current[dragPageNum] !== undefined;
-    panStateRef.current = {
-      active: true,
-      startX: e.clientX,
-      startY: e.clientY,
-      scrollTop: vp.scrollTop,
-      startPanX: isLocalPan
-        ? getEffectivePagePanX(dragPageNum, dragPageMaxPan)
-        : globalPanXRef.current,
-      dragPageNum,
-      dragPageMaxPan,
-      isLocalPan,
-    };
-  };
-
-  const handleViewportPointerEnter = (e: React.PointerEvent<HTMLDivElement>) => {
-    mouseInViewportRef.current = true;
-    lastViewportCursorClientRef.current = { clientX: e.clientX, clientY: e.clientY };
-  };
-
-  const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    mouseInViewportRef.current = true;
-    lastViewportCursorClientRef.current = { clientX: e.clientX, clientY: e.clientY };
-    const pan = panStateRef.current;
-    if (!pan?.active) return;
-    panPendingPosRef.current = { clientX: e.clientX, clientY: e.clientY };
-    if (panRafRef.current !== null) return;
-    panRafRef.current = window.requestAnimationFrame(() => {
-      panRafRef.current = null;
-      const activePan = panStateRef.current;
-      const pending = panPendingPosRef.current;
-      const vp = viewportRef.current;
-      if (!activePan?.active || !pending || !vp) return;
-      vp.scrollTop = activePan.scrollTop - (pending.clientY - activePan.startY);
-      if (activePan.dragPageMaxPan > 0.5 && Math.abs(pending.clientX - activePan.startX) >= 4) {
-        const nextPanX = Math.max(
-          -activePan.dragPageMaxPan,
-          Math.min(
-            activePan.dragPageMaxPan,
-            activePan.startPanX - (pending.clientX - activePan.startX)
-          )
-        );
-        if (activePan.isLocalPan) {
-          if (localPanByPageRef.current[activePan.dragPageNum] !== nextPanX) {
-            localPanByPageRef.current = {
-              ...localPanByPageRef.current,
-              [activePan.dragPageNum]: nextPanX,
-            };
-            setLocalPanByPage(localPanByPageRef.current);
-            const nowMs = performance.now();
-            if (nowMs - lastScrollActivityNotifyRef.current >= 200) {
-              lastScrollActivityNotifyRef.current = nowMs;
-              pageRenderCache.notifyUserActivity(1200);
-            }
-            if (!isRestoringViewRef.current && !isHydratingTabRef.current) {
-              scheduleDebouncedViewHistoryCapture();
-            }
-          }
-        } else if (nextPanX !== globalPanXRef.current) {
-          globalPanXRef.current = nextPanX;
-          setGlobalPanX(nextPanX);
-          const liveTabId = activeDocTabIdRef.current;
-          if (liveTabId) {
-            tabScrollMapRef.current[liveTabId] = {
-              left: nextPanX,
-              top: vp.scrollTop,
-            };
-          }
-          const nowMs = performance.now();
-          if (nowMs - lastScrollActivityNotifyRef.current >= 200) {
-            lastScrollActivityNotifyRef.current = nowMs;
-            pageRenderCache.notifyUserActivity(1200);
-          }
-          if (!isRestoringViewRef.current && !isHydratingTabRef.current) {
-            scheduleDebouncedViewHistoryCapture();
-          }
-        }
-      }
-    });
-  };
-
-  const handleViewportPointerUp = () => {
-    panStateRef.current = null;
-    panPendingPosRef.current = null;
-    if (panRafRef.current !== null) {
-      window.cancelAnimationFrame(panRafRef.current);
-      panRafRef.current = null;
-    }
-  };
-
-  const handleViewportPointerLeave = () => {
-    mouseInViewportRef.current = false;
-    handleViewportPointerUp();
-  };
 
   // Switch between open PDF document tabs while preserving per-tab state & scroll
   const handleSwitchDocTab = useCallback(
@@ -9421,16 +7585,12 @@ export default function App() {
   });
 
   // Annotations CRUD + Smart Contextual Ribbon Flow
-  const selectedAnnotations = useMemo(
-    () => annotations.filter((a) => selectedAnnotationIds.includes(a.id)),
-    [annotations, selectedAnnotationIds]
-  );
-
   const activeEmptyTypewriter = useMemo(() => {
     if (selectedAnnotations.length !== 1) return null;
     const a = selectedAnnotations[0];
     return a.type === 'typewriter' && !(a.text || '').trim() ? a : null;
   }, [selectedAnnotations]);
+  viewportDelegatesRef.current.activeEmptyTypewriterId = activeEmptyTypewriter?.id ?? null;
 
   const targetSavedTextBox = useMemo(() => {
     if (selectedAnnotations.length !== 1) return null;
@@ -9465,6 +7625,10 @@ export default function App() {
     }
     return null;
   }, [presetScopeTool, toolActivePresets, activePresets]);
+  if (annotationActionsDelegatesRef.current) {
+    annotationActionsDelegatesRef.current.presetScopeTool = presetScopeTool;
+    annotationActionsDelegatesRef.current.activePresetId = activePresetId;
+  }
 
   const isSignatureFormatContext = useMemo(() => {
     if (selectedAnnotations.length > 0) {
@@ -9817,56 +7981,6 @@ export default function App() {
     ]
   );
 
-  const handleSelectAnnotations = useCallback(
-    (ids: string[]) => {
-      const prevCount = selectedAnnotationIds.length;
-      if (
-        savedTextPopulatedAnnotIdRef.current &&
-        !ids.includes(savedTextPopulatedAnnotIdRef.current)
-      ) {
-        savedTextPopulatedAnnotIdRef.current = null;
-        setSavedTextSelectionResetNonce((n) => n + 1);
-      }
-      setSelectedAnnotationIds(ids);
-      if (ids.length === 1) {
-        setActiveTab('format');
-      } else if (ids.length > 1) {
-        setActiveTab('align');
-      } else if (prevCount > 0 && lockedTool === null) {
-        setActiveTab('home');
-      }
-    },
-    [lockedTool, selectedAnnotationIds.length]
-  );
-
-  const handleAddAnnotation = useCallback(
-    (annot: PdfAnnotation) => {
-      recordHistory();
-      setAnnotations((prev) => [...prev, annot]);
-      setActiveTab('format');
-      if (isCreationToolId(activeTool)) {
-        setLastCreationTool(activeTool);
-        if (lockedTool !== activeTool) {
-          setActiveTool('hand');
-        }
-      }
-    },
-    [activeTool, lockedTool, recordHistory, setAnnotations]
-  );
-
-  const handleUpdateAnnotation = useCallback(
-    (id: string, patch: Partial<PdfAnnotation>, options?: { skipHistory?: boolean }) => {
-      const updater = (prev: PdfAnnotation[]) =>
-        prev.map((a) => (a.id === id ? { ...a, ...patch } : a));
-      if (options?.skipHistory) {
-        setAnnotations(updater);
-      } else {
-        commitAnnotationsEdit(updater);
-      }
-    },
-    [commitAnnotationsEdit, setAnnotations]
-  );
-
   const handleSelectSignature = useCallback(
     (sig: PredefinedStamp) => {
       setPendingCursorPaste(null);
@@ -9910,40 +8024,6 @@ export default function App() {
     );
   }, []);
 
-  const handleBatchUpdateAnnotations = useCallback(
-    (
-      updates: Array<{ id: string; patch: Partial<PdfAnnotation> }>,
-      options?: { skipHistory?: boolean }
-    ) => {
-      const map = new Map(updates.map((u) => [u.id, u.patch]));
-      const updater = (prev: PdfAnnotation[]) =>
-        prev.map((a) => {
-          const patch = map.get(a.id);
-          return patch ? { ...a, ...patch } : a;
-        });
-      if (options?.skipHistory) {
-        setAnnotations(updater);
-      } else {
-        commitAnnotationsEdit(updater);
-      }
-    },
-    [commitAnnotationsEdit, setAnnotations]
-  );
-
-  const handleDeleteAnnotations = useCallback(
-    (ids: string[]) => {
-      if (ids.length === 0) return;
-      const idSet = new Set(ids);
-      if (savedTextPopulatedAnnotIdRef.current && idSet.has(savedTextPopulatedAnnotIdRef.current)) {
-        savedTextPopulatedAnnotIdRef.current = null;
-        setSavedTextSelectionResetNonce((n) => n + 1);
-      }
-      commitAnnotationsEdit((prev) => prev.filter((a) => !idSet.has(a.id)));
-      setSelectedAnnotationIds((prev) => prev.filter((id) => !idSet.has(id)));
-    },
-    [commitAnnotationsEdit, setSelectedAnnotationIds]
-  );
-
   const handleUpdateToolCapLinkSettings = useCallback(
     (tools: ToolId[], patch: Partial<LineCapLinkSettings>) => {
       if (tools.length === 0) return;
@@ -9961,85 +8041,6 @@ export default function App() {
       });
     },
     []
-  );
-
-  // Stable memoized callbacks passed to PdfPageCanvas so React.memo hits 100%
-  const handleCanvasManualTextEdit = useCallback((id: string) => {
-    if (savedTextPopulatedAnnotIdRef.current === id) {
-      savedTextPopulatedAnnotIdRef.current = null;
-      setSavedTextSelectionResetNonce((n) => n + 1);
-    }
-  }, []);
-
-  const handleCanvasDeleteAnnotation = useCallback(
-    (id: string) => {
-      handleDeleteAnnotations([id]);
-      if (lockedToolRef.current === null && selectedAnnotationIdsRef.current.length <= 1) {
-        setActiveTab('home');
-      }
-    },
-    [handleDeleteAnnotations]
-  );
-
-  const handleCanvasAnnotationContextMenu = useCallback(
-    (e: React.MouseEvent, annot: PdfAnnotation) => {
-      const label =
-        annot.type === 'image-stamp' && annot.imageDataUrl
-          ? 'Snapshot / Image'
-          : formatToolOrTypeLabel(annot.type);
-      setContextMenu({
-        x: Math.min(e.clientX, window.innerWidth - 200),
-        y: Math.min(e.clientY, window.innerHeight - 280),
-        annotId: annot.id,
-        annotType: annot.type,
-        typeLabel: label,
-      });
-    },
-    []
-  );
-
-  const handleCanvasSnapshotCaptured = useCallback(
-    ({
-      dataUrl,
-      pdfWidth,
-      pdfHeight,
-    }: {
-      dataUrl: string;
-      pdfWidth: number;
-      pdfHeight: number;
-    }) => {
-      internalClipTrackRef.current = {
-        kind: 'snapshot',
-        sysText: '\u200B',
-        wroteSysClipboard: false,
-        windowBlurredSinceCopy: false,
-      };
-      pushClipboardItem({
-        kind: 'image',
-        imageDataUrl: dataUrl,
-        pdfWidth,
-        pdfHeight,
-        label: 'Snapshot PNG',
-        timestamp: Date.now(),
-      });
-      setClipboardModalOpen(true);
-      showToast('Snapshot captured at 1:1 scale.');
-    },
-    [pushClipboardItem, showToast]
-  );
-
-  const handleCanvasTextCopied = useCallback(
-    (txt: string) => {
-      internalClipTrackRef.current = null;
-      pushClipboardItem({
-        kind: 'text',
-        text: txt,
-        label: 'Selected Text',
-        timestamp: Date.now(),
-      });
-      showToast('Copied selected text to clipboard.');
-    },
-    [pushClipboardItem, showToast]
   );
 
   const handleCanvasRenderError = useCallback(
@@ -10163,277 +8164,6 @@ export default function App() {
     [selectedAnnotationIds, annotations, activeTool, toolCapLinkSettings, persistToolStylesForMode]
   );
 
-  const handleUpdateStyle = useCallback(
-    (
-      patch: Partial<AnnotationStyle>,
-      options?: { fromPreset?: boolean; skipHistory?: boolean }
-    ) => {
-      const enrichTypewriterBorder = (
-        baseStyle: AnnotationStyle,
-        filtered: Partial<AnnotationStyle>
-      ): Partial<AnnotationStyle> => {
-        if (options?.fromPreset) return filtered;
-        if (filtered.strokeWidth === undefined && filtered.lineStyle === undefined) {
-          return filtered;
-        }
-        const nextPatch = { ...filtered };
-        const currentBorderOp = nextPatch.borderOpacity ?? baseStyle.borderOpacity ?? 0;
-        const currentStroke = nextPatch.strokeColor ?? baseStyle.strokeColor ?? 'transparent';
-        if (currentBorderOp === 0) {
-          nextPatch.borderOpacity = 1;
-        }
-        if (currentStroke === 'transparent') {
-          nextPatch.strokeColor = baseStyle.textColor || '#0F172A';
-        }
-        return nextPatch;
-      };
-
-      if (selectedAnnotationIds.length > 0) {
-        const idSet = new Set(selectedAnnotationIds);
-        const selectedItems = annotationsRef.current.filter((a) => idSet.has(a.id));
-
-        const singleRichSel =
-          !options?.fromPreset &&
-          selectedAnnotationIds.length === 1 &&
-          richTextSelection &&
-          richTextSelection.annotId === selectedAnnotationIds[0] &&
-          Math.abs(richTextSelection.end - richTextSelection.start) > 0
-            ? richTextSelection
-            : null;
-
-        // Batch formatting with strict per-annotation capability filter & per-tool cap link settings:
-        // Only apply property X to annotations where property X is valid.
-        const applyStyleUpdate = options?.skipHistory ? setAnnotations : commitAnnotationsEdit;
-        applyStyleUpdate((prev) =>
-          prev.map((a) => {
-            if (!idSet.has(a.id)) return a;
-            const toolKey = toolKeyForAnnotation(a);
-            const linkCfg = getCapLinkSettingsForTool(toolCapLinkSettings, toolKey);
-            const effPatch = expandCapPatchWithLink(patch, linkCfg, options?.fromPreset);
-            let validPatch = filterStylePatchForType(a.type, effPatch);
-            if (a.type === 'typewriter') {
-              validPatch = enrichTypewriterBorder(a.style, validPatch);
-            }
-            if (Object.keys(validPatch).length === 0) return a;
-
-            if (
-              singleRichSel &&
-              singleRichSel.annotId === a.id &&
-              (a.type === 'typewriter' || a.type === 'textbox' || a.type === 'callout')
-            ) {
-              const { inlinePatch, boxPatch } = splitStylePatchByScope(validPatch);
-              let nextAnnot: PdfAnnotation = a;
-              if (Object.keys(boxPatch).length > 0) {
-                nextAnnot = {
-                  ...nextAnnot,
-                  style: { ...nextAnnot.style, ...boxPatch },
-                };
-                if (a.type === 'typewriter' && boxPatch.textAlign !== undefined) {
-                  nextAnnot.textAlign = boxPatch.textAlign;
-                }
-              }
-              if (Object.keys(inlinePatch).length > 0) {
-                const updatedRuns = applyStylePatchToRuns(
-                  getAnnotationRuns(nextAnnot),
-                  nextAnnot.style,
-                  singleRichSel.start,
-                  singleRichSel.end,
-                  inlinePatch
-                );
-                const hasStyledRuns = updatedRuns.runs.some((r) =>
-                  Boolean(r.style && Object.keys(r.style).length > 0)
-                );
-                nextAnnot = {
-                  ...nextAnnot,
-                  text: updatedRuns.text,
-                  runs: hasStyledRuns ? updatedRuns.runs : undefined,
-                };
-              }
-              if (a.type === 'typewriter') {
-                return applyTypewriterLayoutAfterStyleChange(
-                  a,
-                  nextAnnot,
-                  pageDimensions[nextAnnot.pageNumber],
-                  Object.keys(validPatch)
-                );
-              }
-              return applyTextboxAutoGrow(
-                nextAnnot,
-                pageDimensions[nextAnnot.pageNumber],
-                Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
-              );
-            }
-
-            const nextStyle = { ...a.style, ...validPatch };
-            const { inlinePatch } = splitStylePatchByScope(validPatch);
-            let nextRuns = a.runs;
-            if (nextRuns && nextRuns.length > 0 && Object.keys(inlinePatch).length > 0) {
-              const stripped = nextRuns.map((r) => {
-                if (!r.style) return r;
-                const copy = { ...r.style };
-                (Object.keys(inlinePatch) as Array<keyof AnnotationStyle>).forEach((k) => {
-                  delete copy[k];
-                });
-                return { ...r, style: copy };
-              });
-              nextRuns = applyStylePatchToRuns(stripped, nextStyle, 0, 0, {}).runs;
-            }
-            const hasStyledRuns = Boolean(
-              nextRuns && nextRuns.some((r) => Boolean(r.style && Object.keys(r.style).length > 0))
-            );
-            const nextAnnot: PdfAnnotation = {
-              ...a,
-              style: nextStyle,
-              runs: hasStyledRuns ? nextRuns : undefined,
-            };
-            if (a.type === 'typewriter' && validPatch.textAlign !== undefined) {
-              nextAnnot.textAlign = validPatch.textAlign;
-            }
-            if (a.type === 'typewriter') {
-              return applyTypewriterLayoutAfterStyleChange(
-                a,
-                nextAnnot,
-                pageDimensions[nextAnnot.pageNumber],
-                Object.keys(validPatch)
-              );
-            }
-            return applyTextboxAutoGrow(
-              nextAnnot,
-              pageDimensions[nextAnnot.pageNumber],
-              Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
-            );
-          })
-        );
-
-        if (!singleRichSel) {
-          setToolStyles((prev) => {
-            const next = { ...prev };
-            const updatedKeys = new Set(selectedItems.map(toolKeyForAnnotation));
-            updatedKeys.forEach((key) => {
-              const linkCfg = getCapLinkSettingsForTool(toolCapLinkSettings, key);
-              const effPatch = expandCapPatchWithLink(patch, linkCfg, options?.fromPreset);
-              let validPatch = filterStylePatchForType(key, effPatch);
-              const base = next[key] || DEFAULT_STYLE;
-              if (key === 'typewriter') {
-                validPatch = enrichTypewriterBorder(base, validPatch);
-              }
-              if (Object.keys(validPatch).length === 0) return;
-              next[key] = { ...base, ...validPatch };
-            });
-            persistToolStylesForMode(next);
-            return next;
-          });
-        }
-      } else {
-        const linkCfg = getCapLinkSettingsForTool(toolCapLinkSettings, activeTool);
-        const effPatch = expandCapPatchWithLink(patch, linkCfg, options?.fromPreset);
-        setToolStyles((prev) => {
-          let validPatch = filterStylePatchForType(activeTool, effPatch);
-          const base = prev[activeTool] || DEFAULT_STYLE;
-          if (activeTool === 'typewriter') {
-            validPatch = enrichTypewriterBorder(base, validPatch);
-          }
-          if (Object.keys(validPatch).length === 0) return prev;
-          const next = { ...prev, [activeTool]: { ...base, ...validPatch } };
-          persistToolStylesForMode(next);
-          return next;
-        });
-      }
-
-      // Preset Override Sync Rule:
-      // If active preset has saveMoreOptions && allowMainTabSync ON, sync matching overridden keys back to the tool's preset bucket.
-      // Locked Preset 1 is never mutated.
-      if (
-        !options?.fromPreset &&
-        activePresetId &&
-        presetScopeTool &&
-        activePresetId !== LOCKED_TYPEWRITER_PRESET.id
-      ) {
-        const bucket = getPresetTargetBucketTool(presetScopeTool);
-        setToolPresets((prevMap) => {
-          const list = prevMap[bucket] || [];
-          const idx = list.findIndex((p) => p.id === activePresetId);
-          if (idx === -1) return prevMap;
-          const preset = list[idx];
-          if (preset.isLocked || !preset.saveMoreOptions || !preset.allowMainTabSync) {
-            return prevMap;
-          }
-
-          let changed = false;
-          const nextOverrideValues = { ...preset.overrideValues };
-          let nextBorder = preset.borderColor;
-          let nextFill = preset.fillColor;
-          let nextBorderOp = preset.borderOpacity;
-          let nextFillOp = preset.fillOpacity;
-          let nextHighlightTextOp = preset.highlightTextOpacity;
-          let nextTextColor = preset.textColor;
-          let nextTextOp = preset.textOpacity;
-
-          (Object.keys(patch) as StyleOverrideKey[]).forEach((key) => {
-            if (patch[key] !== undefined && preset.overrideKeys.includes(key)) {
-              (nextOverrideValues as Record<string, unknown>)[key] = patch[key];
-              if (key === 'strokeColor') nextBorder = String(patch[key]);
-              if (key === 'fillColor') nextFill = String(patch[key]);
-              if (key === 'borderOpacity') nextBorderOp = Number(patch[key]);
-              if (key === 'fillOpacity') nextFillOp = Number(patch[key]);
-              if (key === 'highlightTextOpacity') nextHighlightTextOp = Number(patch[key]);
-              if (key === 'textColor') nextTextColor = String(patch[key]);
-              if (key === 'textOpacity') nextTextOp = Number(patch[key]);
-              changed = true;
-            }
-          });
-
-          if (!changed) return prevMap;
-          const bucketIsText = isTextCapableToolOrType(bucket);
-          const bucketIsHighlight = bucket === 'highlight' || bucket === 'area-highlight';
-          let nextName = preset.name;
-          if (
-            !preset.isCustomName &&
-            (nextBorder !== preset.borderColor ||
-              nextFill !== preset.fillColor ||
-              nextFillOp !== preset.fillOpacity ||
-              (bucketIsText && nextTextColor !== preset.textColor))
-          ) {
-            nextName = generatePresetAutoName(
-              nextBorder,
-              nextFill,
-              nextFillOp,
-              bucketIsText ? nextTextColor : undefined
-            );
-          }
-          const copy = [...list];
-          copy[idx] = {
-            ...preset,
-            name: nextName,
-            borderColor: nextBorder,
-            fillColor: nextFill,
-            borderOpacity: nextBorderOp,
-            fillOpacity: nextFillOp,
-            ...(bucketIsHighlight || nextHighlightTextOp !== undefined
-              ? { highlightTextOpacity: nextHighlightTextOp }
-              : {}),
-            ...(bucketIsText || nextTextColor !== undefined ? { textColor: nextTextColor } : {}),
-            ...(bucketIsText || nextTextOp !== undefined ? { textOpacity: nextTextOp } : {}),
-            overrideValues: nextOverrideValues,
-          };
-          return { ...prevMap, [bucket]: copy };
-        });
-      }
-    },
-    [
-      selectedAnnotationIds,
-      activeTool,
-      activePresetId,
-      presetScopeTool,
-      toolCapLinkSettings,
-      toolSnapSettings,
-      richTextSelection,
-      pageDimensions,
-      commitAnnotationsEdit,
-      setAnnotations,
-    ]
-  );
-
   const handleSelectPreset = useCallback(
     (presetId: string) => {
       if (isSignatureFormatContext) return;
@@ -10551,200 +8281,6 @@ export default function App() {
     [presetScopeTool]
   );
 
-  useEffect(() => {
-    if (
-      richTextSelection &&
-      (selectedAnnotationIds.length !== 1 || selectedAnnotationIds[0] !== richTextSelection.annotId)
-    ) {
-      setRichTextSelection(null);
-    }
-  }, [selectedAnnotationIds, richTextSelection]);
-
-  const richTextRangeMeta = useMemo<{
-    style: AnnotationStyle;
-    mixedKeys: Array<keyof AnnotationStyle>;
-  } | null>(() => {
-    if (!richTextSelection || selectedAnnotationIds.length !== 1) return null;
-    const annot = annotations.find((a) => a.id === richTextSelection.annotId);
-    if (!annot || !isTextCapableToolOrType(annot.type)) return null;
-    return extractRangeStyleWithMeta(
-      getAnnotationRuns(annot),
-      annot.style,
-      richTextSelection.start,
-      richTextSelection.end
-    );
-  }, [richTextSelection, selectedAnnotationIds, annotations]);
-
-  const richTextRangeStyle = richTextRangeMeta?.style ?? null;
-  const richTextMixedKeys = richTextRangeMeta?.mixedKeys ?? [];
-
-  const handleRichTextShortcut = useCallback(
-    (
-      annotId: string,
-      kind: 'bold' | 'italic' | 'underline',
-      sel: { start: number; end: number }
-    ) => {
-      commitAnnotationsEdit((prev) =>
-        prev.map((a) => {
-          if (a.id !== annotId || !isTextCapableToolOrType(a.type)) return a;
-          const runs = getAnnotationRuns(a);
-          const lo = Math.min(sel.start, sel.end);
-          const hi = Math.max(sel.start, sel.end);
-          const cur = extractRangeStyle(runs, a.style, lo, hi);
-          const patch: Partial<AnnotationStyle> =
-            kind === 'bold'
-              ? { fontWeight: cur.fontWeight === 'bold' ? 'normal' : 'bold' }
-              : kind === 'italic'
-              ? { fontStyle: cur.fontStyle === 'italic' ? 'normal' : 'italic' }
-              : { underline: !cur.underline };
-          if (hi > lo) {
-            const updated = applyStylePatchToRuns(runs, a.style, lo, hi, patch);
-            const hasStyledRuns = updated.runs.some((r) =>
-              Boolean(r.style && Object.keys(r.style).length > 0)
-            );
-            const nextA = {
-              ...a,
-              text: updated.text,
-              runs: hasStyledRuns ? updated.runs : undefined,
-            };
-            if (a.type === 'typewriter') {
-              return applyTypewriterLayoutAfterStyleChange(
-                a,
-                nextA,
-                pageDimensions[a.pageNumber],
-                Object.keys(patch)
-              );
-            }
-            return applyTextboxAutoGrow(
-              nextA,
-              pageDimensions[a.pageNumber],
-              Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
-            );
-          }
-          const nextA = { ...a, style: { ...a.style, ...patch } };
-          if (a.type === 'typewriter') {
-            return applyTypewriterLayoutAfterStyleChange(
-              a,
-              nextA,
-              pageDimensions[a.pageNumber],
-              Object.keys(patch)
-            );
-          }
-          return applyTextboxAutoGrow(
-            nextA,
-            pageDimensions[a.pageNumber],
-            Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
-          );
-        })
-      );
-    },
-    [pageDimensions, toolSnapSettings, commitAnnotationsEdit]
-  );
-
-  const handleChangeTextCase = useCallback(
-    (mode: TextCaseMode) => {
-      if (selectedAnnotationIds.length === 0) return;
-      const idSet = new Set(selectedAnnotationIds);
-      commitAnnotationsEdit((prev) =>
-        prev.map((a) => {
-          if (!idSet.has(a.id) || !isTextCapableToolOrType(a.type) || !a.text) return a;
-          const sel =
-            selectedAnnotationIds.length === 1 && richTextSelection?.annotId === a.id
-              ? richTextSelection
-              : null;
-          const updated = applyTextCaseToRuns(
-            a,
-            mode,
-            applyTextCase,
-            sel?.start,
-            sel?.end
-          );
-          const nextA = {
-            ...a,
-            text: updated.text,
-            runs: updated.runs,
-          };
-          if (a.type === 'typewriter') {
-            return applyTypewriterTextLayout(a, nextA, pageDimensions[a.pageNumber]);
-          }
-          return applyTextboxAutoGrow(
-            nextA,
-            pageDimensions[a.pageNumber],
-            Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
-          );
-        })
-      );
-    },
-    [selectedAnnotationIds, richTextSelection, pageDimensions, toolSnapSettings, commitAnnotationsEdit]
-  );
-
-  const handleToggleTextList = useCallback(
-    (listType: TextListType) => {
-      const before = annotationsRef.current;
-      handleUpdateStyle({ listType }, { skipHistory: true });
-      if (selectedAnnotationIds.length > 0) {
-        const idSet = new Set(selectedAnnotationIds);
-        setAnnotations((prev) =>
-          prev.map((a) => {
-            if (!idSet.has(a.id) || !isTextCapableToolOrType(a.type)) return a;
-            const updated = toggleListFormattingOnRuns(a, listType);
-            const nextA = { ...a, text: updated.text, runs: updated.runs };
-            if (a.type === 'typewriter') {
-              return applyTypewriterTextLayout(a, nextA, pageDimensions[a.pageNumber]);
-            }
-            return applyTextboxAutoGrow(
-              nextA,
-              pageDimensions[a.pageNumber],
-              Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
-            );
-          })
-        );
-        if (JSON.stringify(before) !== JSON.stringify(annotationsRef.current)) {
-          const prevUndo = undoStackRef.current;
-          const last = prevUndo[prevUndo.length - 1];
-          if (
-            !last ||
-            isStructuralUndoPayload(last) ||
-            JSON.stringify(last) !== JSON.stringify(before)
-          ) {
-            const discardedRedoKeys = collectStructuralBlobKeys(redoStackRef.current);
-            if (discardedRedoKeys.length > 0) {
-              void deleteUndoBlobs(discardedRedoKeys);
-            }
-            const { nextStack, evictedBlobKeys } = trimUndoRedoStack(
-              [...prevUndo, before.map(cloneAnnotationDeep)],
-              'oldest'
-            );
-            if (evictedBlobKeys.length > 0) {
-              void deleteUndoBlobs(evictedBlobKeys);
-            }
-            setUndoStack(nextStack);
-            setRedoStack([]);
-          }
-        }
-      }
-    },
-    [
-      selectedAnnotationIds,
-      handleUpdateStyle,
-      pageDimensions,
-      toolSnapSettings,
-      setAnnotations,
-      setUndoStack,
-      setRedoStack,
-    ]
-  );
-
-  const handleAlignSelected = useCallback(
-    (op: AlignOperation) => {
-      if (selectedAnnotationIds.length === 0) return;
-      commitAnnotationsEdit((prev) =>
-        alignAnnotations(prev, selectedAnnotationIds, op, treatAlignAsIndividuals)
-      );
-    },
-    [selectedAnnotationIds, treatAlignAsIndividuals, commitAnnotationsEdit]
-  );
-
   const handleUpdateToolSnap = useCallback(
     (tool: ToolId, patch: Partial<ToolSnapSettings>) => {
       setToolSnapSettings((prev) => {
@@ -10780,20 +8316,6 @@ export default function App() {
       setAdjustSnapModalState({ open: true, initialTool });
     },
     []
-  );
-
-  const handleNudgeStepChange = useCallback((pt: number) => {
-    setNudgeStepPt(pt);
-    saveNudgeStepPt(pt);
-  }, []);
-
-  const handleReorderSelected = useCallback(
-    (direction: LayerDirection) => {
-      if (selectedAnnotationIds.length === 0) return;
-      commitAnnotationsEdit((prev) => reorderAnnotations(prev, selectedAnnotationIds, direction));
-      setContextMenu(null);
-    },
-    [selectedAnnotationIds, commitAnnotationsEdit]
   );
 
   const handleDistanceScaleChange = (nextScale: DistanceScale) => {
@@ -10960,516 +8482,6 @@ export default function App() {
     ]
   );
 
-  const handleDuplicateSelected = () => {
-    if (selectedAnnotations.length === 0) return;
-    const clones: PdfAnnotation[] = selectedAnnotations.map((orig, idx) => {
-      const deep = cloneAnnotationDeep(orig);
-      return {
-        ...deep,
-        id: `annot-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
-        x: Math.min(0.85, deep.x + 0.025),
-        y: Math.min(0.85, deep.y + 0.025),
-        horizontalCenterLocked:
-          deep.horizontalCenterLocked !== undefined ? false : undefined,
-        x2: deep.x2 !== undefined ? Math.min(0.98, deep.x2 + 0.025) : undefined,
-        y2: deep.y2 !== undefined ? Math.min(0.98, deep.y2 + 0.025) : undefined,
-        pointerX: deep.pointerX !== undefined ? Math.min(0.98, deep.pointerX + 0.025) : undefined,
-        pointerY: deep.pointerY !== undefined ? Math.min(0.98, deep.pointerY + 0.025) : undefined,
-        createdAt: Date.now(),
-      };
-    });
-    recordHistory();
-    setAnnotations((prev) => [...prev, ...clones]);
-    setSelectedAnnotationIds(clones.map((c) => c.id));
-    pushClipboardItem({
-      kind: 'annotation',
-      annotation: clones[0],
-      annotations: clones,
-      label:
-        clones.length > 1
-          ? `${clones.length} Annotations`
-          : `Annotation (${formatToolOrTypeLabel(clones[0].type)})`,
-      timestamp: Date.now(),
-    });
-    showToast(`Duplicated ${clones.length} item(s) & copied to clipboard.`);
-  };
-
-  const armExternalPlainTextTypewriter = useCallback(
-    (text: string) => {
-      const san = sanitizeTextForWinAnsiDetailed(text, { preserveTabs: true });
-      const notice = formatSanitizationToast(san);
-      if (!san.text) {
-        if (notice) showToast(notice);
-        return;
-      }
-      setPendingCursorPaste(null);
-      typewriterFromSavedTextRef.current = false;
-      setSelectedAnnotationIds([]);
-      setLockedTool(null);
-      setPendingTypewriterText(san.text);
-      setActiveTool('typewriter');
-      setLastCreationTool('typewriter');
-      setActiveTab('home');
-      showToast(
-        notice
-          ? `${notice} — click anywhere on the PDF to place.`
-          : 'Plain text ready — click anywhere on the PDF to place.'
-      );
-    },
-    [showToast]
-  );
-
-  const armExternalImageBlob = useCallback(
-    (blob: Blob) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const dataUrl = typeof reader.result === 'string' ? reader.result : null;
-        if (!dataUrl) return;
-        loadImageElement(dataUrl)
-          .then((img) => {
-            const dim = pageDimensions[currentPage] || { width: 612, height: 792 };
-            const natW = Math.max(1, img.naturalWidth);
-            const natH = Math.max(1, img.naturalHeight);
-            let widthPt = natW * 0.75;
-            let heightPt = natH * 0.75;
-            const maxW = Math.max(100, dim.width * 0.75);
-            const maxH = Math.max(100, dim.height * 0.75);
-            const fitScale = Math.min(1, maxW / widthPt, maxH / heightPt);
-            widthPt *= fitScale;
-            heightPt *= fitScale;
-            if (widthPt < 24 && heightPt < 24) {
-              const upScale = 24 / Math.max(widthPt, heightPt);
-              widthPt *= upScale;
-              heightPt *= upScale;
-            }
-            setPendingTypewriterText(null);
-            setSelectedAnnotationIds([]);
-            setPendingCursorPaste({
-              kind: 'external-image',
-              imageDataUrl: dataUrl,
-              widthPt,
-              heightPt,
-            });
-            showToast('Image ready — click anywhere on a page to place.');
-          })
-          .catch(() => {
-            showToast('Could not read pasted image.');
-          });
-      };
-      reader.readAsDataURL(blob);
-    },
-    [currentPage, pageDimensions, showToast]
-  );
-
-  const performCopyOrCut = useCallback(
-    (isCut: boolean): boolean => {
-      const sel = window.getSelection();
-      const normalizedText = extractNormalizedTextLayerSelection(sel);
-      const winSel = normalizedText ?? sel?.toString() ?? '';
-      if (!isCut && winSel.trim().length > 0 && selectedAnnotations.length === 0) {
-        pushClipboardItem({
-          kind: 'text',
-          text: winSel,
-          label: 'Selected Text',
-          timestamp: Date.now(),
-        });
-        internalClipTrackRef.current = null;
-        if (textSelectCopyFormat === 'rich') {
-          const tabKey = activeDocTabId || 'default';
-          const styledHtml = buildStyledSelectionHtml(
-            sel,
-            (pNum) => getPageUniversalData(tabKey, pdfDocRevision, pNum)?.textItems
-          );
-          if (
-            styledHtml &&
-            typeof navigator !== 'undefined' &&
-            navigator.clipboard &&
-            typeof navigator.clipboard.write === 'function' &&
-            typeof ClipboardItem !== 'undefined'
-          ) {
-            void navigator.clipboard
-              .write([
-                new ClipboardItem({
-                  'text/plain': new Blob([winSel], { type: 'text/plain' }),
-                  'text/html': new Blob([styledHtml], { type: 'text/html' }),
-                }),
-              ])
-              .catch(() => {
-                void writeCleanClipboardPayload(winSel);
-              });
-          } else {
-            void writeCleanClipboardPayload(winSel);
-          }
-        } else if (
-          typeof navigator !== 'undefined' &&
-          navigator.clipboard &&
-          typeof navigator.clipboard.writeText === 'function'
-        ) {
-          void navigator.clipboard.writeText(winSel).catch(() => {
-            // Ignore clipboard errors
-          });
-        }
-        showToast('Copied selected text to clipboard.');
-        return true;
-      }
-
-      if (selectedAnnotations.length === 0) return false;
-
-      const clones = selectedAnnotations.map(cloneAnnotationDeep);
-      const sysText =
-        clones
-          .map((a) => (a.text || '').trim())
-          .filter(Boolean)
-          .join('\n') || '\u200B';
-      const track = {
-        kind: 'annotation' as const,
-        sysText,
-        wroteSysClipboard: false,
-        windowBlurredSinceCopy: false,
-      };
-      internalClipTrackRef.current = track;
-      if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(sysText).then(
-          () => {
-            if (internalClipTrackRef.current === track) {
-              track.wroteSysClipboard = true;
-            }
-          },
-          () => {}
-        );
-      }
-
-      pushClipboardItem({
-        kind: 'annotation',
-        annotation: clones[0],
-        annotations: clones,
-        label:
-          clones.length > 1
-            ? `${clones.length} Annotations`
-            : `Annotation (${formatToolOrTypeLabel(clones[0].type)})`,
-        timestamp: Date.now(),
-      });
-
-      if (isCut) {
-        const cutCount = clones.length;
-        handleDeleteAnnotations(selectedAnnotationIds);
-        if (lockedTool === null) setActiveTab('home');
-        setContextMenu(null);
-        showToast(`Cut ${cutCount} annotation${cutCount > 1 ? 's' : ''}.`);
-      } else {
-        showToast(`Copied ${clones.length} annotation${clones.length > 1 ? 's' : ''}.`);
-      }
-      return true;
-    },
-    [
-      activeDocTabId,
-      pdfDocRevision,
-      textSelectCopyFormat,
-      selectedAnnotations,
-      selectedAnnotationIds,
-      lockedTool,
-      handleDeleteAnnotations,
-      pushClipboardItem,
-      showToast,
-    ]
-  );
-
-  const executeInternalClipboardPaste = useCallback(
-    (forceCursor: boolean, overridePayload?: ClipboardPayload | null): boolean => {
-      const activeClip = overridePayload !== undefined ? overridePayload : clipboard;
-      if (!activeClip) return false;
-
-      if (activeClip.kind === 'text' && activeClip.text) {
-        armExternalPlainTextTypewriter(activeClip.text);
-        return true;
-      }
-
-      if (activeClip.kind === 'image' && activeClip.imageDataUrl) {
-        const dim = pageDimensions[currentPage] || { width: 612, height: 792 };
-        setPendingTypewriterText(null);
-        setSelectedAnnotationIds([]);
-        setPendingCursorPaste({
-          kind: 'external-image',
-          imageDataUrl: activeClip.imageDataUrl,
-          widthPt: activeClip.pdfWidth || Math.round(dim.width * 0.25),
-          heightPt: activeClip.pdfHeight || Math.round(dim.height * 0.16),
-        });
-        showToast('Snapshot ready — click anywhere on a page to place.');
-        return true;
-      }
-
-      if (activeClip.kind === 'annotation') {
-        const itemsToPaste =
-          activeClip.annotations && activeClip.annotations.length > 0
-            ? activeClip.annotations
-            : activeClip.annotation
-            ? [activeClip.annotation]
-            : [];
-        if (itemsToPaste.length === 0) return false;
-
-        if (itemsToPaste.length === 1 || forceCursor) {
-          setPendingTypewriterText(null);
-          setSelectedAnnotationIds([]);
-          setPendingCursorPaste({
-            kind: 'annotations',
-            items: itemsToPaste.map(cloneAnnotationDeep),
-            sourcePageNumber: itemsToPaste[0].pageNumber,
-          });
-          showToast(
-            itemsToPaste.length === 1
-              ? 'Click anywhere on a page to paste item.'
-              : `Click anywhere on a page to paste ${itemsToPaste.length} items.`
-          );
-          return true;
-        }
-
-        // Multi-item regular Ctrl+V paste: determine visible target page at viewport center
-        let targetPage = currentPage;
-        const vpEl = viewportRef.current;
-        if (vpEl) {
-          const vpRect = vpEl.getBoundingClientRect();
-          const vpCenterY = vpRect.top + vpRect.height / 2;
-          let bestDist = Infinity;
-          for (const [pStr, pgEl] of Object.entries(pageRefs.current)) {
-            if (!pgEl) continue;
-            const pr = pgEl.getBoundingClientRect();
-            if (vpCenterY >= pr.top && vpCenterY <= pr.bottom) {
-              targetPage = Number(pStr);
-              bestDist = 0;
-              break;
-            }
-            const d = vpCenterY < pr.top ? pr.top - vpCenterY : vpCenterY - pr.bottom;
-            if (d < bestDist) {
-              bestDist = d;
-              targetPage = Number(pStr);
-            }
-          }
-        }
-
-        const isSamePage = itemsToPaste.every((it) => it.pageNumber === targetPage);
-        const gb = getGroupBoundsNorm(itemsToPaste);
-        const gCx = (gb.minX + gb.maxX) / 2;
-        const gCy = (gb.minY + gb.maxY) / 2;
-        const now = Date.now();
-
-        if (isSamePage) {
-          // Same Page: keep exact left spacing (dx = 0) and inter-item spacing;
-          // vertically center pasted group on viewport center.
-          let targetCy = gCy;
-          const pgEl = pageRefs.current[targetPage];
-          if (vpEl && pgEl) {
-            const vpRect = vpEl.getBoundingClientRect();
-            const pgRect = pgEl.getBoundingClientRect();
-            if (pgRect.height > 1) {
-              const vpCenterY = vpRect.top + vpRect.height / 2;
-              targetCy = Math.max(0.02, Math.min(0.98, (vpCenterY - pgRect.top) / pgRect.height));
-            }
-          }
-          const dy = Math.max(-gb.minY, Math.min(1 - gb.maxY, targetCy - gCy));
-          const pasted = itemsToPaste.map((item, idx) =>
-            shiftAndCloneAnnotation(
-              item,
-              targetPage,
-              0,
-              dy,
-              `annot-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
-              now
-            )
-          );
-          recordHistory();
-          setAnnotations((prev) => [...prev, ...pasted]);
-          handleSelectAnnotations(pasted.map((p) => p.id));
-          showToast(`Pasted ${pasted.length} items onto Page ${targetPage}.`);
-        } else {
-          // Different Page: preserve exact relative coordinates from original page & auto-scroll viewport to center on group
-          const pasted = itemsToPaste.map((item, idx) =>
-            shiftAndCloneAnnotation(
-              item,
-              targetPage,
-              0,
-              0,
-              `annot-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
-              now
-            )
-          );
-          recordHistory();
-          setAnnotations((prev) => [...prev, ...pasted]);
-          handleSelectAnnotations(pasted.map((p) => p.id));
-          showToast(`Pasted ${pasted.length} items at exact coordinates on Page ${targetPage}.`);
-
-          requestAnimationFrame(() => {
-            const vpNow = viewportRef.current;
-            const pgNow = pageRefs.current[targetPage];
-            if (!vpNow || !pgNow) return;
-            const vpRect = vpNow.getBoundingClientRect();
-            const pgRect = pgNow.getBoundingClientRect();
-            const groupClientX = pgRect.left + gCx * pgRect.width;
-            const groupClientY = pgRect.top + gCy * pgRect.height;
-            const targetMaxPan = Math.max(0, (pgRect.width - vpNow.clientWidth) / 2);
-            const basePanX =
-              targetMaxPan > 0
-                ? Math.max(-targetMaxPan, Math.min(targetMaxPan, globalPanXRef.current))
-                : 0;
-            const nextPanX = Math.max(
-              -targetMaxPan,
-              Math.min(
-                targetMaxPan,
-                basePanX + (groupClientX - (vpRect.left + vpRect.width / 2))
-              )
-            );
-            globalPanXRef.current = nextPanX;
-            setGlobalPanX(nextPanX);
-            const scrollTop = vpNow.scrollTop + (groupClientY - (vpRect.top + vpRect.height / 2));
-            vpNow.scrollTo({
-              top: Math.max(0, scrollTop),
-              behavior: 'smooth',
-            });
-          });
-        }
-        return true;
-      }
-
-      return false;
-    },
-    [
-      clipboard,
-      currentPage,
-      pageDimensions,
-      armExternalPlainTextTypewriter,
-      handleSelectAnnotations,
-      showToast,
-    ]
-  );
-
-  const handlePlaceCursorPaste = useCallback(
-    (targetPage: number, normX: number, normY: number) => {
-      if (!pendingCursorPaste) return;
-      if (pendingCursorPaste.kind === 'external-image') {
-        const dim = pageDimensionsRef.current[targetPage] || { width: 612, height: 792 };
-        const wNorm = Math.min(0.95, pendingCursorPaste.widthPt / Math.max(1, dim.width));
-        const hNorm = Math.min(0.95, pendingCursorPaste.heightPt / Math.max(1, dim.height));
-        const xNorm = Math.max(0, Math.min(1 - wNorm, normX - wNorm / 2));
-        const yNorm = Math.max(0, Math.min(1 - hNorm, normY - hNorm / 2));
-        const id = `annot-paste-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        recordHistory();
-        setAnnotations((prev) => [
-          ...prev,
-          {
-            id,
-            type: 'image-stamp',
-            pageNumber: targetPage,
-            x: xNorm,
-            y: yNorm,
-            width: wNorm,
-            height: hNorm,
-            imageDataUrl: pendingCursorPaste.imageDataUrl,
-            style: { ...activeStyle },
-            createdAt: Date.now(),
-          },
-        ]);
-        handleSelectAnnotations([id]);
-        setPendingCursorPaste(null);
-        showToast(`Placed image on Page ${targetPage}.`);
-        return;
-      }
-
-      const items = pendingCursorPaste.items;
-      if (items.length === 0) {
-        setPendingCursorPaste(null);
-        return;
-      }
-      const gb = getGroupBoundsNorm(items);
-      const gCx = (gb.minX + gb.maxX) / 2;
-      const gCy = (gb.minY + gb.maxY) / 2;
-      const dx = Math.max(-gb.minX, Math.min(1 - gb.maxX, normX - gCx));
-      const dy = Math.max(-gb.minY, Math.min(1 - gb.maxY, normY - gCy));
-      const now = Date.now();
-      const pasted = items.map((item, idx) =>
-        shiftAndCloneAnnotation(
-          item,
-          targetPage,
-          dx,
-          dy,
-          `annot-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
-          now
-        )
-      );
-      recordHistory();
-      setAnnotations((prev) => [...prev, ...pasted]);
-      handleSelectAnnotations(pasted.map((p) => p.id));
-      setPendingCursorPaste(null);
-      showToast(`Pasted ${pasted.length} item${pasted.length > 1 ? 's' : ''} onto Page ${targetPage}.`);
-    },
-    [
-      pendingCursorPaste,
-      activeStyle,
-      handleSelectAnnotations,
-      recordHistory,
-      setAnnotations,
-      showToast,
-    ]
-  );
-
-  const handlePasteClipboard = () => {
-    setClipboardModalOpen(false);
-    executeInternalClipboardPaste(false);
-  };
-
-  const handleSelectClipboardHistoryItem = (item: ClipboardPayload) => {
-    setClipboard(item);
-    if (item.kind === 'image') {
-      internalClipTrackRef.current = {
-        kind: 'snapshot',
-        sysText: '\u200B',
-        wroteSysClipboard: false,
-        windowBlurredSinceCopy: false,
-      };
-    } else if (item.kind === 'annotation') {
-      const items = item.annotations?.length ? item.annotations : item.annotation ? [item.annotation] : [];
-      const sysText =
-        items
-          .map((a) => (a.text || '').trim())
-          .filter(Boolean)
-          .join('\n') || '\u200B';
-      internalClipTrackRef.current = {
-        kind: 'annotation',
-        sysText,
-        wroteSysClipboard: false,
-        windowBlurredSinceCopy: false,
-      };
-    } else {
-      internalClipTrackRef.current = null;
-    }
-  };
-
-  const handlePasteClipboardHistoryItem = (item: ClipboardPayload) => {
-    handleSelectClipboardHistoryItem(item);
-    setClipboardModalOpen(false);
-    executeInternalClipboardPaste(false, item);
-  };
-
-  const handleRemoveClipboardHistoryItem = (itemToRemove: ClipboardPayload) => {
-    setClipboardHistory((prev) => {
-      const next = prev.filter((item) =>
-        itemToRemove.id ? item.id !== itemToRemove.id : item.timestamp !== itemToRemove.timestamp
-      );
-      if (
-        clipboard &&
-        (itemToRemove.id
-          ? clipboard.id === itemToRemove.id
-          : clipboard.timestamp === itemToRemove.timestamp)
-      ) {
-        setClipboard(next[0] ?? null);
-      }
-      return next;
-    });
-  };
-
-  const handleClearClipboardHistory = () => {
-    setClipboardHistory([]);
-    setClipboard(null);
-  };
-
   // Close right-click context menu on outside click or scroll
   useEffect(() => {
     if (!contextMenu) return;
@@ -11504,119 +8516,6 @@ export default function App() {
     };
   }, []);
 
-  // Track window blur so stale system clipboard contents after switching apps are properly treated as external
-  useEffect(() => {
-    const onBlur = () => {
-      if (internalClipTrackRef.current) {
-        internalClipTrackRef.current.windowBlurredSinceCopy = true;
-      }
-    };
-    window.addEventListener('blur', onBlur);
-    return () => window.removeEventListener('blur', onBlur);
-  }, []);
-
-  // Native Paste Listener (handles external images, external plain text -> typewriter preview, internal Ctrl+V / Ctrl+Shift+V)
-  useEffect(() => {
-    const onPaste = (e: ClipboardEvent) => {
-      const targetEl = e.target as HTMLElement | null;
-      const tag = targetEl?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) {
-        lastPasteKeyRef.current.handled = true;
-        return;
-      }
-      if (
-        rotateModalOpen ||
-        pageModalMode !== null ||
-        signatureStampsModalScope !== null ||
-        fixScanModalOpen ||
-        ocrOptionsModalOpen ||
-        snapSettingsOpen ||
-        closeConfirmModalOpen ||
-        adjustSnapModalState.open ||
-        presetModalOpen ||
-        capListModalTool !== null ||
-        savedTextModalOpen
-      ) {
-        return;
-      }
-
-      lastPasteKeyRef.current.handled = true;
-      const wasShift =
-        Date.now() - lastPasteKeyRef.current.ts < 350 ? lastPasteKeyRef.current.shift : false;
-
-      if (clipboardModalOpen) {
-        setClipboardModalOpen(false);
-      }
-
-      const items = Array.from(e.clipboardData?.items || []);
-      const files = Array.from(e.clipboardData?.files || []);
-      let imageBlob: Blob | null = null;
-      for (const item of items) {
-        if (item.type.startsWith('image/')) {
-          imageBlob = item.getAsFile();
-          if (imageBlob) break;
-        }
-      }
-      if (!imageBlob) {
-        for (const file of files) {
-          if (file.type.startsWith('image/')) {
-            imageBlob = file;
-            break;
-          }
-        }
-      }
-      if (imageBlob) {
-        e.preventDefault();
-        armExternalImageBlob(imageBlob);
-        return;
-      }
-
-      const plainText = e.clipboardData?.getData('text/plain') || '';
-      const track = internalClipTrackRef.current;
-      const hasInternalAnnot =
-        clipboard?.kind === 'annotation' &&
-        ((clipboard.annotations && clipboard.annotations.length > 0) || Boolean(clipboard.annotation));
-      const hasInternalSnapshot = clipboard?.kind === 'image' && Boolean(clipboard.imageDataUrl);
-
-      const isExternalPlainText =
-        plainText.length > 0 &&
-        ((!hasInternalAnnot && !hasInternalSnapshot) ||
-          !track ||
-          (track.wroteSysClipboard && plainText !== track.sysText) ||
-          (!track.wroteSysClipboard && track.windowBlurredSinceCopy && plainText !== track.sysText));
-
-      if (isExternalPlainText) {
-        e.preventDefault();
-        armExternalPlainTextTypewriter(plainText);
-        return;
-      }
-
-      if (executeInternalClipboardPaste(wasShift)) {
-        e.preventDefault();
-      }
-    };
-
-    window.addEventListener('paste', onPaste);
-    return () => window.removeEventListener('paste', onPaste);
-  }, [
-    rotateModalOpen,
-    pageModalMode,
-    signatureStampsModalScope,
-    clipboardModalOpen,
-    fixScanModalOpen,
-    ocrOptionsModalOpen,
-    snapSettingsOpen,
-    closeConfirmModalOpen,
-    adjustSnapModalState.open,
-    presetModalOpen,
-    capListModalTool,
-    savedTextModalOpen,
-    clipboard,
-    armExternalImageBlob,
-    armExternalPlainTextTypewriter,
-    executeInternalClipboardPaste,
-  ]);
-
   // Global Escape key capture interception: prevent browser/host from exiting or closing on Esc
   useEffect(() => {
     const onCaptureEscape = (e: KeyboardEvent) => {
@@ -11632,9 +8531,6 @@ export default function App() {
     hoveredAnnotRef.current = null;
     isHoveringPdfTextRef.current = false;
     lastHandTargetRef.current = null;
-    activeZInspectRef.current = null;
-    lockedInspectReturnRef.current = null;
-    setIsInspectPeekActive(false);
   }, [activeDocTabId]);
 
   useEffect(() => {
@@ -12370,193 +9266,6 @@ export default function App() {
     selectAllTextOnCurrentPage,
     numPages,
     pdfDocRevision,
-  ]);
-
-  // Spring-Loaded Z Inspect Zoom across all tools (Tap <250ms to lock/toggle; Hold >=250ms to peek & restore exact view)
-  useEffect(() => {
-    const hasBlockingModalNow =
-      rotateModalOpen ||
-      pageModalMode !== null ||
-      signatureStampsModalScope !== null ||
-      clipboardModalOpen ||
-      fixScanModalOpen ||
-      ocrOptionsModalOpen ||
-      snapSettingsOpen ||
-      closeConfirmModalOpen ||
-      adjustSnapModalState.open ||
-      presetModalOpen ||
-      capListModalTool !== null ||
-      savedTextModalOpen ||
-      Boolean(formFieldPropsAnnotId) ||
-      Boolean(passwordPromptState) ||
-      Boolean(exportDiagnostic) ||
-      Boolean(exportSanitizationNotice) ||
-      printModalOpen ||
-      insertionModalOpen;
-
-    const releaseZInspect = (forceRestore: boolean) => {
-      const saved = activeZInspectRef.current;
-      if (!saved) return;
-      const heldMs = performance.now() - saved.startedAt;
-      activeZInspectRef.current = null;
-      setIsInspectPeekActive(false);
-
-      if (forceRestore || heldMs >= 250) {
-        pendingZoomAnchorRef.current = null;
-        if (scrollRafRef.current !== null) {
-          cancelAnimationFrame(scrollRafRef.current);
-          scrollRafRef.current = null;
-        }
-        pendingScrollRestoreRef.current = {
-          tabId: activeDocTabIdRef.current || '',
-          scrollLeft: saved.prevScrollLeft,
-          scrollTop: saved.prevScrollTop,
-          prevPage: saved.prevPage,
-        };
-        isWheelZoomRef.current = false;
-        scaleRef.current = saved.prevScale;
-        setFitMode(saved.prevFitMode);
-        setZoomMode(saved.prevZoomMode);
-        setScale(saved.prevScale);
-        setRenderScale(saved.prevScale);
-      }
-      if (!forceRestore) {
-        focusViewport();
-      }
-    };
-
-    const onKeyDownZInspect = (e: KeyboardEvent) => {
-      if (
-        e.key.toLowerCase() !== 'z' ||
-        e.ctrlKey ||
-        e.metaKey ||
-        e.altKey ||
-        e.shiftKey
-      ) {
-        return;
-      }
-      if (e.repeat) return;
-      if (numPages <= 0 || hasBlockingModalNow) return;
-
-      const targetEl = e.target as HTMLElement | null;
-      const activeEl = document.activeElement as HTMLElement | null;
-      const isEditable = (el: HTMLElement | null): boolean => {
-        if (!el) return false;
-        if (el.isContentEditable || Boolean(el.closest('[contenteditable="true"]'))) return true;
-        const t = el.tagName;
-        return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT';
-      };
-      if (isEditable(targetEl) || isEditable(activeEl)) return;
-
-      e.preventDefault();
-
-      if (Math.abs(scaleRef.current - inspectScale) <= 0.01) {
-        activeZInspectRef.current = null;
-        setIsInspectPeekActive(false);
-        const saved = lockedInspectReturnRef.current;
-        const returnFitMode: FitMode = saved ? saved.prevFitMode : 'fit-width';
-        const returnZoomMode: ZoomMode = saved ? saved.prevZoomMode : 'fit-width';
-        const minManual = getMinManualScale();
-        const returnScale =
-          saved && saved.prevScale > 0
-            ? Number(Math.max(minManual, Math.min(32.0, saved.prevScale)).toFixed(3))
-            : minManual;
-        captureViewportCenterZoomAnchor(returnScale, true);
-        isWheelZoomRef.current = false;
-        scaleRef.current = returnScale;
-        setFitMode(returnFitMode);
-        setZoomMode(returnZoomMode);
-        setScale(returnScale);
-        setRenderScale(returnScale);
-        focusViewport();
-        return;
-      }
-
-      const vp = viewportRef.current;
-      activeZInspectRef.current = {
-        startedAt: performance.now(),
-        prevScale: scaleRef.current,
-        prevFitMode: fitMode,
-        prevZoomMode: zoomMode,
-        prevScrollLeft: globalPanXRef.current,
-        prevScrollTop: vp ? vp.scrollTop : 0,
-        prevPage: currentPageRef.current,
-      };
-      lockedInspectReturnRef.current = {
-        prevScale: scaleRef.current,
-        prevFitMode: fitMode,
-        prevZoomMode: zoomMode,
-      };
-      setIsInspectPeekActive(true);
-      if (mouseInViewportRef.current) {
-        captureCursorOrCenterZoomAnchor(inspectScale, true);
-      } else {
-        captureViewportCenterZoomAnchor(inspectScale, true);
-      }
-      isWheelZoomRef.current = false;
-      scaleRef.current = inspectScale;
-      setFitMode('custom');
-      setZoomMode('custom');
-      setScale(inspectScale);
-      setRenderScale(inspectScale);
-      focusViewport();
-    };
-
-    const onKeyUpZInspect = (e: KeyboardEvent) => {
-      if (e.key.toLowerCase() === 'z' && activeZInspectRef.current !== null) {
-        releaseZInspect(false);
-      }
-    };
-
-    const onWindowBlurZInspect = () => {
-      if (activeZInspectRef.current !== null) {
-        releaseZInspect(true);
-      }
-    };
-
-    const onVisibilityChangeZInspect = () => {
-      if (activeZInspectRef.current !== null) {
-        releaseZInspect(true);
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDownZInspect);
-    window.addEventListener('keyup', onKeyUpZInspect);
-    window.addEventListener('blur', onWindowBlurZInspect);
-    document.addEventListener('visibilitychange', onVisibilityChangeZInspect);
-    return () => {
-      window.removeEventListener('keydown', onKeyDownZInspect);
-      window.removeEventListener('keyup', onKeyUpZInspect);
-      window.removeEventListener('blur', onWindowBlurZInspect);
-      document.removeEventListener('visibilitychange', onVisibilityChangeZInspect);
-    };
-  }, [
-    inspectScale,
-    fitMode,
-    zoomMode,
-    numPages,
-    rotateModalOpen,
-    pageModalMode,
-    signatureStampsModalScope,
-    clipboardModalOpen,
-    fixScanModalOpen,
-    ocrOptionsModalOpen,
-    snapSettingsOpen,
-    closeConfirmModalOpen,
-    adjustSnapModalState.open,
-    presetModalOpen,
-    capListModalTool,
-    savedTextModalOpen,
-    formFieldPropsAnnotId,
-    passwordPromptState,
-    exportDiagnostic,
-    exportSanitizationNotice,
-    printModalOpen,
-    insertionModalOpen,
-    getMinManualScale,
-    captureViewportCenterZoomAnchor,
-    captureCursorOrCenterZoomAnchor,
-    focusViewport,
   ]);
 
   // Mouse Back (button 3) & Forward (button 4) side-button shortcuts for Previous/Next View
@@ -13340,17 +10049,7 @@ export default function App() {
         onChangeTextSelectCopyFormat={handleChangeTextSelectCopyFormat}
         zoomMode={zoomMode}
         onZoomAction={applyZoomMode}
-        onSetZoomScale={(nextScale) => {
-          const minManual = getMinManualScale();
-          const clamped = Number(Math.max(minManual, Math.min(32.0, nextScale)).toFixed(3));
-          captureViewportCenterZoomAnchor(clamped);
-          isWheelZoomRef.current = false;
-          scaleRef.current = clamped;
-          setFitMode('custom');
-          setZoomMode('custom');
-          setScale(clamped);
-          setRenderScale(clamped);
-        }}
+        onSetZoomScale={handleSetZoomScale}
         onRotateCurrent={handleRotateCurrent}
         onOpenRotateModal={() => {
           if (!pdfBytes) return;
@@ -13477,46 +10176,7 @@ export default function App() {
         onUpdateInspectZoomSettings={handleUpdateInspectZoomSettings}
         inspectScale={inspectScale}
         onInspectZoom={handleInspectZoom}
-        onZoomStep={(delta) => {
-          const s = scaleRef.current;
-          const step =
-            delta > 0
-              ? s >= 16
-                ? 4
-                : s >= 8
-                ? 2
-                : s >= 4
-                ? 1
-                : s >= 2
-                ? 0.5
-                : s >= 1
-                ? 0.25
-                : s >= 0.5
-                ? 0.1
-                : 0.05
-              : -(s > 16
-                  ? 4
-                  : s > 8
-                  ? 2
-                  : s > 4
-                  ? 1
-                  : s > 2
-                  ? 0.5
-                  : s > 1
-                  ? 0.25
-                  : s > 0.5
-                  ? 0.1
-                  : 0.05);
-          const minManual = getMinManualScale();
-          const next = Number(Math.max(minManual, Math.min(32.0, s + step)).toFixed(3));
-          captureViewportCenterZoomAnchor(next);
-          isWheelZoomRef.current = false;
-          scaleRef.current = next;
-          setFitMode('custom');
-          setZoomMode('custom');
-          setScale(next);
-          setRenderScale(next);
-        }}
+        onZoomStep={handleZoomStep}
         nudgeStepPt={nudgeStepPt}
         onNudgeStepChange={handleNudgeStepChange}
         globalSnapEnabled={globalSnapEnabled}
