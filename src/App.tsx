@@ -29,9 +29,7 @@ import {
   AlignOperation,
   AnnotationStyle,
   AnnotationType,
-  BackgroundPageCacheProgress,
   BackgroundSanitizeProgress,
-  BackgroundSnapIndexProgress,
   ClipboardPayload,
   ColumnSelectionState,
   ColumnSelectMode,
@@ -69,9 +67,7 @@ import {
   PredefinedStamp,
   QuickTagSettings,
   RibbonTab,
-  PrintCustomPaperSize,
   PrintHistoryEntry,
-  PrintSettings,
   RichTextSelectionRange,
   SavedTextEntry,
   ScanColorMode,
@@ -107,7 +103,6 @@ import {
   buildSkewNotice,
   classifyExtractedTextPagesAsScan,
   estimateSkewFromOcrBlocks,
-  restorePdfPageFromSnapshot,
   restorePdfPagesFromSnapshot,
   straightenPdfPage,
   transformAnnotationsForArbitraryRotation,
@@ -130,7 +125,6 @@ import {
 import {
   DEFAULT_SNAP_OFFSET_SETTINGS,
   DEFAULT_SNAP_PROXIMITY,
-  DEFAULT_TOOL_SNAP,
   extractPageDebugData,
 } from './utils/snapEngine';
 import {
@@ -139,7 +133,6 @@ import {
   DEFAULT_QUICK_TAG_SETTINGS,
   PagesPanelState,
   SavedTextPinSettings,
-  getDefaultPrintSettingsForMode,
   loadBlueprintDistanceScale,
   loadBlueprintDistanceToolStyle,
   loadBlueprintMeasureSettings,
@@ -149,9 +142,7 @@ import {
   loadInspectZoomSettings,
   loadMeasureSettings,
   loadNudgeStepPt,
-  loadPageQueueHotkeys,
   loadPagesPanelState,
-  loadPrintDefaults,
   loadQuickTagSettings,
   loadSavedTextEntries,
   loadSavedTextPins,
@@ -165,7 +156,6 @@ import {
   loadToolPresets,
   loadToolSnapSettings,
   loadToolStyles,
-  normalizePageQueueHotkey,
   resolveOutputPdfFilename,
   saveBlueprintDistanceScale,
   saveBlueprintDistanceToolStyle,
@@ -176,7 +166,6 @@ import {
   saveInspectZoomSettings,
   saveMeasureSettings,
   saveNudgeStepPt,
-  savePageQueueHotkeys,
   savePagesPanelState,
   saveQuickTagSettings,
   saveSavedTextEntries,
@@ -243,10 +232,8 @@ import {
   cancelDocSnapTasks,
   evictSnapTargetsForBudget,
   getSnapCacheMemoryStats,
-  getSnapIndexProgress,
   invalidateDocSnapTargets,
   setSnapTargetRamPageCap,
-  subscribeSnapIndexProgress,
 } from './utils/snapTargetQueue';
 import { computeInspectZoomScale, pageRenderCache } from './utils/pageRenderCache';
 import {
@@ -259,7 +246,6 @@ import {
   sweepStaleUndoBlobs,
 } from './utils/undoBlobStore';
 import {
-  deletePersistedTab as deletePersistedTabRaw,
   extractTabStateForStorage,
   loadPersistedWorkspace,
   savePersistedSessionMeta as savePersistedSessionMetaRaw,
@@ -312,8 +298,6 @@ import { PdfPageCanvas } from './components/PdfPageCanvas';
 import { CachedGroupThumbnail, PagesFloatingPanel } from './components/PagesFloatingPanel';
 import { PageQueueWidget } from './components/PageQueueWidget';
 import {
-  formatPageRange,
-  normalizeQueuePages,
   remapPageQueuesOnExtract,
   remapPageQueuesOnReorder,
   sanitizePageQueues,
@@ -348,28 +332,9 @@ import {
 } from './utils/pageDataHub';
 import { FormatPresetModal } from './components/FormatPresetModal';
 import { SignatureStampsModal } from './components/SignatureStampsModal';
-import { BackgroundActivityPill } from './components/BackgroundActivityPill';
 import { ExportIndividualPdfsModal } from './components/ExportIndividualPdfsModal';
-import {
-  PrintStudioModal,
-  applyHighContrastBlackAndWhitePass,
-  applyPrintSubsetAndReverse,
-  computeEffectiveScalePct,
-  computeLargestRangePageSizeIn,
-  computePagePlacementOffsetIn,
-  computeTileGrid,
-  computeUniformFitScalePct,
-  detectInkBoundingBoxNorm,
-  filterAnnotationsForPrintWhat,
-  getPaperSpecById,
-  getSafePrinterMarginIn,
-  resolveEffectivePagePlacement,
-  resolvePageEffectiveScalePct,
-  resolveSheetDimensionsForPageIn,
-  type NormRect,
-} from './components/PrintStudioModal';
+import { PrintStudioModal } from './components/PrintStudioModal';
 import { loadImageElement } from './utils/signatureCleanup';
-import { drawAnnotationsOnThumbnailCanvas } from './utils/thumbnailAnnotations';
 import {
   type DesktopHardwareInfo,
   type DesktopOpenedFile,
@@ -377,7 +342,6 @@ import {
   dirnameFromPath,
   getDesktopBridge,
 } from './utils/desktopBridge';
-import { buildNativePrintPdfBytes } from './utils/nativePrintPdf';
 import {
   EmailCompressModal,
   type EmailExtractedSaveResult,
@@ -414,748 +378,44 @@ import {
   OverlayStackProvider,
   TOOLBAR_TIER_Z,
 } from './utils/uiStacking';
+import {
+  type BrowserFileSystemFileHandle,
+  DEFAULT_RAM_TARGET_MB,
+  DEFAULT_STAMPS,
+  DEFAULT_TAB_SCOPED_UI,
+  type PendingCloseAction,
+  RAM_TARGET_STORAGE_KEY,
+  type TabScopedUiState,
+  type WindowWithFileSavePicker,
+  clampRamTargetMb,
+  cloneAnnotationDeep,
+  cloneImportedPageGroupsSnapshot,
+  clonePageQueuesSnapshot,
+  collectStructuralBlobKeys,
+  computeAutoRamTargetMb,
+  deletePersistedTab,
+  findAffectedAnnotationPage,
+  getGroupBoundsNorm,
+  hasBlueprintPageDimensions,
+  loadInitialGeneralAppSettings,
+  mergePageDimensionsWithTolerance,
+  readFreshPageDimensionsFromDoc,
+  savePersistedSessionMeta,
+  savePersistedTabBinary,
+  savePersistedTabState,
+  shiftAndCloneAnnotation,
+  toolKeyForAnnotation,
+  trimUndoRedoStack,
+} from './utils/appHelpers';
+import {
+  BackgroundActivityPillHost,
+  PdfPageErrorBoundary,
+  VirtualizedPagePlaceholder,
+} from './components/AppViewportPrimitives';
+import { usePrintStudio } from './hooks/usePrintStudio';
+import { usePageQueueMode, type PageQueueActionDelegates } from './hooks/usePageQueueMode';
 
 void ensurePdfJsWorkerConfigured();
-
-// PORTABILITY-AUDIT [Linux, macOS]: File System Access API types for direct Save/Save As in Chromium browsers; unsupported browsers fall back to browser download.
-interface BrowserFileSystemWritable {
-  write: (data: Blob | Uint8Array | ArrayBuffer) => Promise<void>;
-  close: () => Promise<void>;
-}
-interface BrowserFileSystemFileHandle {
-  name?: string;
-  createWritable: () => Promise<BrowserFileSystemWritable>;
-}
-interface WindowWithFileSavePicker extends Window {
-  showSaveFilePicker?: (options?: {
-    suggestedName?: string;
-    types?: Array<{ description?: string; accept: Record<string, string[]> }>;
-  }) => Promise<BrowserFileSystemFileHandle>;
-}
-
-function isBlueprintPageDimension(
-  dim: { width: number; height: number } | undefined | null
-): boolean {
-  if (!dim) return false;
-  return Math.min(dim.width, dim.height) > 648 || Math.max(dim.width, dim.height) > 1044;
-}
-
-function hasBlueprintPageDimensions(
-  dims: Record<number, PageDimension> | undefined | null
-): boolean {
-  if (!dims) return false;
-  for (const dim of Object.values(dims)) {
-    if (isBlueprintPageDimension(dim)) return true;
-  }
-  return false;
-}
-
-function shouldOverwritePageDimension(
-  existing: PageDimension | undefined,
-  next: PageDimension
-): boolean {
-  if (!existing) return true;
-  return (
-    Math.abs(existing.width - next.width) > 1.5 ||
-    Math.abs(existing.height - next.height) > 1.5 ||
-    existing.rotation !== next.rotation
-  );
-}
-
-function mergePageDimensionsWithTolerance(
-  existingDims: Record<number, PageDimension> | undefined | null,
-  incomingDims: Record<number, PageDimension> | undefined | null
-): Record<number, PageDimension> {
-  const merged: Record<number, PageDimension> = { ...(existingDims || {}) };
-  if (!incomingDims) return merged;
-  for (const [kStr, next] of Object.entries(incomingDims)) {
-    const pNum = Number(kStr);
-    if (!next || next.width <= 0 || next.height <= 0) continue;
-    if (shouldOverwritePageDimension(merged[pNum], next)) {
-      merged[pNum] = next;
-    }
-  }
-  return merged;
-}
-
-/**
- * Reads authoritative scale-1 viewports directly from a freshly loaded PDF.js document
- * for the specified 1-based page numbers so React pageDimensions immediately match
- * deskewed, rotated, or reverted page bounds without waiting for lazy page metadata loads.
- */
-async function readFreshPageDimensionsFromDoc(
-  doc: PDFDocumentProxy,
-  pageNumbers: number[]
-): Promise<Record<number, PageDimension>> {
-  const uniquePages = Array.from(
-    new Set(pageNumbers.filter((p) => Number.isInteger(p) && p >= 1 && p <= doc.numPages))
-  );
-  const fresh: Record<number, PageDimension> = {};
-  await Promise.all(
-    uniquePages.map(async (pNum) => {
-      try {
-        const page = await doc.getPage(pNum);
-        const vp = page.getViewport({ scale: 1 });
-        if (vp.width > 0 && vp.height > 0) {
-          fresh[pNum] = {
-            pageNumber: pNum,
-            width: vp.width,
-            height: vp.height,
-            rotation: page.rotate || 0,
-          };
-        }
-      } catch {
-        // Non-fatal: PdfPageCanvas will fall back to querying page viewport directly
-      }
-    })
-  );
-  return fresh;
-}
-
-const RAM_TARGET_STORAGE_KEY = 'hezpdf_ram_target_mb_v1';
-const DEFAULT_RAM_TARGET_MB = 1024;
-const MIN_RAM_TARGET_MB = 256;
-const MAX_RAM_TARGET_MB = 3072;
-
-function clampRamTargetMb(mb: number): number {
-  if (!Number.isFinite(mb)) return DEFAULT_RAM_TARGET_MB;
-  return Math.max(MIN_RAM_TARGET_MB, Math.min(MAX_RAM_TARGET_MB, Math.round(mb)));
-}
-
-function computeAutoRamTargetMb(hw: DesktopHardwareInfo): number {
-  const ratio = hw.isIntegratedGpu ? 0.25 : 0.35;
-  const availMb = Math.max(0, hw.availRamBytes || 0) / (1024 * 1024);
-  const rawMb = Math.round(availMb * ratio);
-  return Math.max(512, Math.min(3072, rawMb));
-}
-
-function loadInitialGeneralAppSettings(): GeneralAppSettings {
-  const base = loadGeneralAppSettings();
-  const defaultRamBudgetMode: 'auto' | 'manual' = getDesktopBridge()?.getHardwareInfo
-    ? 'auto'
-    : 'manual';
-  const ramBudgetMode = base.ramBudgetMode ?? defaultRamBudgetMode;
-  try {
-    const savedRaw = localStorage.getItem(RAM_TARGET_STORAGE_KEY);
-    if (savedRaw !== null) {
-      const parsed = Number(savedRaw);
-      if (Number.isFinite(parsed) && parsed >= MIN_RAM_TARGET_MB) {
-        return { ...base, ramBudgetMode, pageCacheBudgetMb: clampRamTargetMb(parsed) };
-      }
-    }
-  } catch {
-    // ignore storage read errors
-  }
-  if (base.pageCacheBudgetMb !== 512) {
-    return {
-      ...base,
-      ramBudgetMode,
-      pageCacheBudgetMb: clampRamTargetMb(base.pageCacheBudgetMb),
-    };
-  }
-  return { ...base, ramBudgetMode, pageCacheBudgetMb: DEFAULT_RAM_TARGET_MB };
-}
-
-interface PdfPageErrorBoundaryProps {
-  resetKey: string;
-  pageNumber: number;
-  widthPx: number;
-  heightPx: number;
-  children: React.ReactNode;
-}
-
-interface PdfPageErrorBoundaryState {
-  hasError: boolean;
-  retryNonce: number;
-  lastResetKey: string;
-}
-
-class PdfPageErrorBoundary extends React.Component<
-  PdfPageErrorBoundaryProps,
-  PdfPageErrorBoundaryState
-> {
-  constructor(props: PdfPageErrorBoundaryProps) {
-    super(props);
-    this.state = {
-      hasError: false,
-      retryNonce: 0,
-      lastResetKey: props.resetKey,
-    };
-  }
-
-  static getDerivedStateFromError(): Partial<PdfPageErrorBoundaryState> {
-    return { hasError: true };
-  }
-
-  static getDerivedStateFromProps(
-    nextProps: PdfPageErrorBoundaryProps,
-    prevState: PdfPageErrorBoundaryState
-  ): Partial<PdfPageErrorBoundaryState> | null {
-    if (nextProps.resetKey !== prevState.lastResetKey) {
-      return {
-        hasError: false,
-        lastResetKey: nextProps.resetKey,
-      };
-    }
-    return null;
-  }
-
-  componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error(`Page ${this.props.pageNumber} render boundary caught error:`, error, info);
-  }
-
-  private handleRetry = (): void => {
-    this.setState((prev) => ({
-      hasError: false,
-      retryNonce: prev.retryNonce + 1,
-    }));
-  };
-
-  render(): React.ReactNode {
-    if (this.state.hasError) {
-      return (
-        <div
-          style={{ width: this.props.widthPx, height: this.props.heightPx }}
-          className="bg-white border border-slate-200 shadow-sm flex flex-col items-center justify-center gap-2.5 p-4 text-center select-none"
-        >
-          <p className="text-sm font-medium text-slate-700">
-            Page {this.props.pageNumber} failed to render
-          </p>
-          <button
-            type="button"
-            onClick={this.handleRetry}
-            className="px-3 py-1.5 text-xs font-medium rounded bg-blue-600 text-white hover:bg-blue-700 transition-colors cursor-pointer"
-          >
-            Retry
-          </button>
-        </div>
-      );
-    }
-    return (
-      <React.Fragment key={this.state.retryNonce}>
-        {this.props.children}
-      </React.Fragment>
-    );
-  }
-}
-
-interface VirtualizedPagePlaceholderProps {
-  tabId: string;
-  revision: number;
-  pageNumber: number;
-  widthPx: number;
-  heightPx: number;
-}
-
-const VirtualizedPagePlaceholder = React.memo<VirtualizedPagePlaceholderProps>(
-  ({ tabId, revision, pageNumber, widthPx, heightPx }) => {
-    const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-
-    // Revoke previous blob URL only after React commits a new src or unmounts the <img>
-    useEffect(() => {
-      if (!previewUrl) return;
-      return () => {
-        URL.revokeObjectURL(previewUrl);
-      };
-    }, [previewUrl]);
-
-    useEffect(() => {
-      let cancelled = false;
-      let applied = false;
-
-      const applyBlob = (blob: Blob | null): boolean => {
-        if (cancelled || applied || !blob || blob.size === 0) return false;
-        applied = true;
-        const url = URL.createObjectURL(blob);
-        setPreviewUrl(url);
-        return true;
-      };
-
-      const syncBlob = pageRenderCache.getCachedPreviewBlobSync(tabId, revision, pageNumber);
-      if (!applyBlob(syncBlob)) {
-        setPreviewUrl(null);
-        void pageRenderCache.getPreviewBlob(tabId, revision, pageNumber).then((blob) => {
-          applyBlob(blob);
-        });
-      }
-
-      const unsubscribe = pageRenderCache.subscribeCacheProgress((prog) => {
-        if (cancelled || applied || prog.tabId !== tabId) return;
-        const readyBlob = pageRenderCache.getCachedPreviewBlobSync(tabId, revision, pageNumber);
-        if (readyBlob) {
-          applyBlob(readyBlob);
-        }
-      });
-
-      return () => {
-        cancelled = true;
-        unsubscribe();
-      };
-    }, [tabId, revision, pageNumber]);
-
-    return (
-      <div
-        style={{ width: widthPx, height: heightPx }}
-        className="relative bg-white shadow-md border border-slate-300/80 overflow-hidden select-none flex items-center justify-center"
-        aria-label={`Page ${pageNumber}`}
-      >
-        {previewUrl ? (
-          <img
-            src={previewUrl}
-            alt={`Page ${pageNumber}`}
-            decoding="async"
-            draggable={false}
-            onError={() => setPreviewUrl(null)}
-            className="w-full h-full block object-contain pointer-events-none select-none"
-          />
-        ) : (
-          <span className="text-xs font-medium text-slate-400">Page {pageNumber}</span>
-        )}
-      </div>
-    );
-  }
-);
-
-const MAX_RAM_UNDO_ENTRIES = 50;
-const MAX_STRUCTURAL_UNDO_ENTRIES = 10;
-
-function collectStructuralBlobKeys(entries: UndoHistoryEntry[]): string[] {
-  const keys: string[] = [];
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    if (isStructuralUndoPayload(entry) && entry.blobKey) {
-      keys.push(entry.blobKey);
-    }
-  }
-  return keys;
-}
-
-function trimUndoRedoStack(
-  stack: UndoHistoryEntry[],
-  evictFrom: 'oldest' | 'newest'
-): { nextStack: UndoHistoryEntry[]; evictedBlobKeys: string[] } {
-  let structuralCount = 0;
-  let ramCount = 0;
-  const keepIndices = new Set<number>();
-  const evictedBlobKeys: string[] = [];
-
-  if (evictFrom === 'oldest') {
-    for (let i = stack.length - 1; i >= 0; i--) {
-      const entry = stack[i];
-      if (isStructuralUndoPayload(entry)) {
-        if (structuralCount < MAX_STRUCTURAL_UNDO_ENTRIES) {
-          structuralCount += 1;
-          keepIndices.add(i);
-        } else if (entry.blobKey) {
-          evictedBlobKeys.push(entry.blobKey);
-        }
-      } else if (ramCount < MAX_RAM_UNDO_ENTRIES) {
-        ramCount += 1;
-        keepIndices.add(i);
-      }
-    }
-  } else {
-    for (let i = 0; i < stack.length; i++) {
-      const entry = stack[i];
-      if (isStructuralUndoPayload(entry)) {
-        if (structuralCount < MAX_STRUCTURAL_UNDO_ENTRIES) {
-          structuralCount += 1;
-          keepIndices.add(i);
-        } else if (entry.blobKey) {
-          evictedBlobKeys.push(entry.blobKey);
-        }
-      } else if (ramCount < MAX_RAM_UNDO_ENTRIES) {
-        ramCount += 1;
-        keepIndices.add(i);
-      }
-    }
-  }
-
-  const nextStack = stack.filter((_, idx) => keepIndices.has(idx));
-  return { nextStack, evictedBlobKeys };
-}
-
-function clonePageQueuesSnapshot(queues: PageQueue[]): PageQueue[] {
-  return queues.map((q) => ({
-    ...q,
-    pages: [...q.pages],
-  }));
-}
-
-function cloneImportedPageGroupsSnapshot(groups: ImportedPageGroup[]): ImportedPageGroup[] {
-  return groups.map((g) => ({
-    ...g,
-    pageNumbers: [...g.pageNumbers],
-    pageIds: [...g.pageIds],
-  }));
-}
-
-function findAffectedAnnotationPage(
-  before: PdfAnnotation[],
-  after: PdfAnnotation[]
-): number | null {
-  const beforeMap = new Map<string, PdfAnnotation>();
-  for (let i = 0; i < before.length; i++) {
-    beforeMap.set(before[i].id, before[i]);
-  }
-  const afterMap = new Map<string, PdfAnnotation>();
-  for (let i = 0; i < after.length; i++) {
-    afterMap.set(after[i].id, after[i]);
-  }
-  for (let i = 0; i < after.length; i++) {
-    const a = after[i];
-    const b = beforeMap.get(a.id);
-    if (!b || JSON.stringify(b) !== JSON.stringify(a)) {
-      return a.pageNumber;
-    }
-  }
-  for (let i = 0; i < before.length; i++) {
-    const b = before[i];
-    if (!afterMap.has(b.id)) {
-      return b.pageNumber;
-    }
-  }
-  return null;
-}
-
-interface BackgroundActivityPillHostProps {
-  activeTabId: string | null;
-  hasDocument: boolean;
-  sanitizeProgress: BackgroundSanitizeProgress | null;
-  structuralUndoStatus?: string | null;
-  isCachePaused?: boolean;
-  onToggleCachePaused?: () => void;
-  getMemoryBreakdown?: () => MemoryBreakdownSnapshot;
-  onResetGpuCrashCap?: () => void;
-  manualOpen?: boolean;
-  onDismissManual?: () => void;
-  hardwareInfo?: DesktopHardwareInfo | null;
-  renderEngineStatus?: DesktopRenderEngineStatus | null;
-  ramBudgetMode?: 'auto' | 'manual';
-  onPopoverOpenChange?: (open: boolean) => void;
-}
-
-const BackgroundActivityPillHost: React.FC<BackgroundActivityPillHostProps> = React.memo(
-  ({
-    activeTabId,
-    hasDocument,
-    sanitizeProgress,
-    structuralUndoStatus = null,
-    isCachePaused,
-    onToggleCachePaused,
-    getMemoryBreakdown,
-    onResetGpuCrashCap,
-    manualOpen = false,
-    onDismissManual,
-    hardwareInfo = null,
-    renderEngineStatus = null,
-    ramBudgetMode,
-    onPopoverOpenChange,
-  }) => {
-    const tabKey = activeTabId || 'default';
-    const [cacheProgress, setCacheProgress] = useState<BackgroundPageCacheProgress | null>(() =>
-      hasDocument ? pageRenderCache.getProgress(tabKey) : null
-    );
-    const [snapProgress, setSnapProgress] = useState<BackgroundSnapIndexProgress | null>(() =>
-      hasDocument ? getSnapIndexProgress(tabKey) : null
-    );
-    const [memoryBreakdown, setMemoryBreakdown] = useState<MemoryBreakdownSnapshot | null>(() =>
-      hasDocument && getMemoryBreakdown ? getMemoryBreakdown() : null
-    );
-
-    useEffect(() => {
-      if (!hasDocument) {
-        setCacheProgress(null);
-        setSnapProgress(null);
-        setMemoryBreakdown(null);
-        return;
-      }
-      setCacheProgress(pageRenderCache.getProgress(tabKey));
-      setSnapProgress(getSnapIndexProgress(tabKey));
-      const refreshBreakdown = () => {
-        if (getMemoryBreakdown) {
-          setMemoryBreakdown(getMemoryBreakdown());
-        }
-      };
-      refreshBreakdown();
-
-      const unsubCache = pageRenderCache.subscribeCacheProgress((prog) => {
-        if (prog.tabId === tabKey) {
-          setCacheProgress(prog);
-          refreshBreakdown();
-        }
-      });
-      const unsubSnap = subscribeSnapIndexProgress((byDoc) => {
-        setSnapProgress(byDoc[tabKey] ?? getSnapIndexProgress(tabKey));
-        refreshBreakdown();
-      });
-      const pollId = window.setInterval(refreshBreakdown, 1200);
-      return () => {
-        unsubCache();
-        unsubSnap();
-        window.clearInterval(pollId);
-      };
-    }, [tabKey, hasDocument, getMemoryBreakdown]);
-
-    const handleResetGpuCap = useCallback(() => {
-      onResetGpuCrashCap?.();
-      if (getMemoryBreakdown) {
-        setMemoryBreakdown(getMemoryBreakdown());
-      }
-    }, [onResetGpuCrashCap, getMemoryBreakdown]);
-
-    return (
-      <div className="flex flex-col items-end gap-1.5">
-        {structuralUndoStatus && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="pointer-events-auto flex items-center gap-2 px-3 py-1.5 bg-white border border-blue-300 shadow-lg rounded-lg text-[11px] font-semibold text-slate-800 whitespace-nowrap select-none"
-          >
-            <span
-              aria-hidden="true"
-              className="w-2.5 h-2.5 rounded-full border-2 border-blue-600 border-t-transparent animate-spin shrink-0"
-            />
-            <span>{structuralUndoStatus}</span>
-          </div>
-        )}
-        <BackgroundActivityPill
-          sanitizeProgress={sanitizeProgress}
-          cacheProgress={cacheProgress}
-          snapProgress={snapProgress}
-          memoryBreakdown={memoryBreakdown}
-          onResetGpuCrashCap={onResetGpuCrashCap ? handleResetGpuCap : undefined}
-          hasDocument={hasDocument}
-          isCachePaused={isCachePaused}
-          onToggleCachePaused={onToggleCachePaused}
-          manualOpen={manualOpen}
-          onDismissManual={onDismissManual}
-          hardwareInfo={hardwareInfo}
-          renderEngineStatus={renderEngineStatus}
-          ramBudgetMode={ramBudgetMode}
-          onPopoverOpenChange={onPopoverOpenChange}
-        />
-      </div>
-    );
-  }
-);
-
-BackgroundActivityPillHost.displayName = 'BackgroundActivityPillHost';
-
-function toolKeyForAnnotation(annot: PdfAnnotation): ToolId {
-  if (annot.type === 'signature') return 'signature';
-  if (annot.type === 'image-stamp') return 'stamp';
-  if (annot.type === 'ink') return 'rect';
-  return annot.type;
-}
-
-function getAnnotBoundsNorm(a: PdfAnnotation): {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
-} {
-  if (a.type === 'line' || a.type === 'arrow' || a.type === 'distance') {
-    const x2 = a.x2 ?? a.x + a.width;
-    const y2 = a.y2 ?? a.y + a.height;
-    return {
-      minX: Math.min(a.x, x2),
-      minY: Math.min(a.y, y2),
-      maxX: Math.max(a.x, x2),
-      maxY: Math.max(a.y, y2),
-    };
-  }
-  if (a.type === 'callout' && a.pointerX !== undefined && a.pointerY !== undefined) {
-    return {
-      minX: Math.min(a.x, a.pointerX),
-      minY: Math.min(a.y, a.pointerY),
-      maxX: Math.max(a.x + a.width, a.pointerX),
-      maxY: Math.max(a.y + a.height, a.pointerY),
-    };
-  }
-  return {
-    minX: a.x,
-    minY: a.y,
-    maxX: a.x + a.width,
-    maxY: a.y + a.height,
-  };
-}
-
-function getGroupBoundsNorm(items: PdfAnnotation[]): {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
-} {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const item of items) {
-    const b = getAnnotBoundsNorm(item);
-    minX = Math.min(minX, b.minX);
-    minY = Math.min(minY, b.minY);
-    maxX = Math.max(maxX, b.maxX);
-    maxY = Math.max(maxY, b.maxY);
-  }
-  if (!Number.isFinite(minX)) {
-    return { minX: 0, minY: 0, maxX: 0.1, maxY: 0.1 };
-  }
-  return { minX, minY, maxX, maxY };
-}
-
-function cloneAnnotationDeep(a: PdfAnnotation): PdfAnnotation {
-  return {
-    ...a,
-    style: { ...a.style },
-    runs: a.runs
-      ? a.runs.map((r) => ({ ...r, style: r.style ? { ...r.style } : undefined }))
-      : undefined,
-    rects: a.rects ? a.rects.map((r) => ({ ...r })) : undefined,
-    inkPaths: a.inkPaths ? a.inkPaths.map((path) => path.map((pt) => ({ ...pt }))) : undefined,
-    distanceScale: a.distanceScale ? { ...a.distanceScale } : undefined,
-    measureSettings: a.measureSettings ? { ...a.measureSettings } : undefined,
-  };
-}
-
-function shiftAndCloneAnnotation(
-  a: PdfAnnotation,
-  targetPage: number,
-  dx: number,
-  dy: number,
-  newId: string,
-  timestamp: number
-): PdfAnnotation {
-  const cloned = cloneAnnotationDeep(a);
-  return {
-    ...cloned,
-    id: newId,
-    pageNumber: targetPage,
-    x: cloned.x + dx,
-    y: cloned.y + dy,
-    x2: cloned.x2 !== undefined ? cloned.x2 + dx : undefined,
-    y2: cloned.y2 !== undefined ? cloned.y2 + dy : undefined,
-    pointerX: cloned.pointerX !== undefined ? cloned.pointerX + dx : undefined,
-    pointerY: cloned.pointerY !== undefined ? cloned.pointerY + dy : undefined,
-    rects: cloned.rects ? cloned.rects.map((r) => ({ ...r, x: r.x + dx, y: r.y + dy })) : undefined,
-    inkPaths: cloned.inkPaths
-      ? cloned.inkPaths.map((path) => path.map((pt) => ({ x: pt.x + dx, y: pt.y + dy })))
-      : undefined,
-    createdAt: timestamp,
-  };
-}
-
-const DEFAULT_STAMPS: PredefinedStamp[] = [
-  {
-    id: 'stamp-wd2-check',
-    label: 'Checkmark',
-    kind: 'symbol-stamp',
-    symbolId: 'wd2-check',
-    color: '#0F172A',
-    borderColor: 'transparent',
-    fillColor: 'transparent',
-    textColor: '#0F172A',
-    borderOpacity: 0,
-    fillOpacity: 0,
-    textOpacity: 1,
-    borderWidth: 0,
-    visible: true,
-    defaultWidthPt: 48,
-    defaultHeightPt: 48,
-    centerOffsetX: 0.38,
-    writingLineOffsetY: 0.9,
-    cellCenterOffsetX: 0.36,
-    cellCenterOffsetY: 0.67,
-  },
-  {
-    id: 'stamp-date',
-    label: 'Today Date Stamp',
-    kind: 'text-stamp',
-    text: new Date().toISOString().slice(0, 10),
-    color: '#0F172A',
-    borderColor: '#0F172A',
-    fillColor: '#FFFFFF',
-    textColor: '#0F172A',
-    borderOpacity: 1,
-    fillOpacity: 1,
-    textOpacity: 1,
-    borderWidth: 2,
-  },
-  {
-    id: 'stamp-approved',
-    label: 'Approved Stamp',
-    kind: 'text-stamp',
-    text: 'APPROVED',
-    color: '#16A34A',
-    borderColor: '#16A34A',
-    fillColor: '#FFFFFF',
-    textColor: '#16A34A',
-    borderOpacity: 1,
-    fillOpacity: 1,
-    textOpacity: 1,
-    borderWidth: 2,
-  },
-];
-
-const detectIsSecondaryWindow = (): boolean =>
-  typeof window !== 'undefined' &&
-  (Boolean(getDesktopBridge()?.isSecondaryWindow) ||
-    new URLSearchParams(window.location.search).get('hez_window') === 'blank');
-
-const savePersistedSessionMeta: typeof savePersistedSessionMetaRaw = (...args) =>
-  detectIsSecondaryWindow() ? Promise.resolve() : savePersistedSessionMetaRaw(...args);
-
-const savePersistedTabBinary: typeof savePersistedTabBinaryRaw = (...args) =>
-  detectIsSecondaryWindow() ? Promise.resolve() : savePersistedTabBinaryRaw(...args);
-
-const savePersistedTabState: typeof savePersistedTabStateRaw = (...args) =>
-  detectIsSecondaryWindow() ? Promise.resolve() : savePersistedTabStateRaw(...args);
-
-const deletePersistedTab: typeof deletePersistedTabRaw = (...args) =>
-  detectIsSecondaryWindow() ? Promise.resolve() : deletePersistedTabRaw(...args);
-
-type PendingCloseAction =
-  | {
-      kind: 'window';
-      isLastWindow: boolean;
-      dirtyTabIds: string[];
-    }
-  | {
-      kind: 'tabs';
-      mode: 'single' | 'right' | 'other' | 'all';
-      targetTabId?: string;
-      dirtyTabIds: string[];
-    };
-
-interface TabScopedUiState {
-  pagesPanelOpen: boolean;
-  pageQueueOpen: boolean;
-  emailModalOpen: boolean;
-  rotateModalOpen: boolean;
-  pageModalMode: 'insert' | 'delete' | 'extract' | null;
-  exportIndividualModalState: { open: boolean; initialCustomRange?: string };
-  fixScanModalOpen: boolean;
-  ocrOptionsModalOpen: boolean;
-  searchOpen: boolean;
-  printModalOpen: boolean;
-  insertionModalOpen: boolean;
-  formFieldPropsAnnotId: string | null;
-}
-
-const DEFAULT_TAB_SCOPED_UI: TabScopedUiState = {
-  pagesPanelOpen: false,
-  pageQueueOpen: false,
-  emailModalOpen: false,
-  rotateModalOpen: false,
-  pageModalMode: null,
-  exportIndividualModalState: { open: false },
-  fixScanModalOpen: false,
-  ocrOptionsModalOpen: false,
-  searchOpen: false,
-  printModalOpen: false,
-  insertionModalOpen: false,
-  formFieldPropsAnnotId: null,
-};
 
 export default function App() {
   const isSecondaryWindow =
@@ -1400,31 +660,9 @@ export default function App() {
   const importedPageGroupsRef = useRef<ImportedPageGroup[]>(importedPageGroups);
   importedPageGroupsRef.current = importedPageGroups;
   const pagesAutoSplitByTabRef = useRef<Record<string, boolean>>({});
-  const [pageQueues, setPageQueues] = useState<PageQueue[]>([]);
-  const pageQueuesRef = useRef<PageQueue[]>(pageQueues);
-  pageQueuesRef.current = pageQueues;
-  const [activePageQueueId, setActivePageQueueId] = useState<string | null>(null);
-  const activePageQueueIdRef = useRef<string | null>(activePageQueueId);
-  activePageQueueIdRef.current = activePageQueueId;
   const [printHistory, setPrintHistory] = useState<PrintHistoryEntry[]>([]);
   const printHistoryRef = useRef<PrintHistoryEntry[]>(printHistory);
   printHistoryRef.current = printHistory;
-  const [pageQueueHotkeys, setPageQueueHotkeys] = useState<string[]>(() => loadPageQueueHotkeys());
-  const [autoAddOnScroll, setAutoAddOnScroll] = useState<boolean>(false);
-  const [autoAddAnchorPage, setAutoAddAnchorPage] = useState<number | null>(null);
-  const [lastAutoAddSkippedPage, setLastAutoAddSkippedPage] = useState<number | null>(null);
-  const [lastQueuedPage, setLastQueuedPage] = useState<number | null>(null);
-  const autoAddSessionRef = useRef<{
-    basePages: number[];
-    anchorPage: number;
-    excludedPages: Set<number>;
-  } | null>(null);
-  const resetAutoAddSession = useCallback(() => {
-    setAutoAddOnScroll(false);
-    autoAddSessionRef.current = null;
-    setAutoAddAnchorPage(null);
-    setLastAutoAddSkippedPage(null);
-  }, []);
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const isBusyRef = useRef<boolean>(false);
   isBusyRef.current = isBusy;
@@ -2106,45 +1344,6 @@ export default function App() {
   const [exportDiagnostic, setExportDiagnostic] = useState<ExportDiagnosticReport | null>(null);
   const [exportSanitizationNotice, setExportSanitizationNotice] =
     useState<ExportSanitizationSummary | null>(null);
-  const isPrintModalVisibleOnActiveTab = Boolean(printModalOpen && pdfDoc && numPages > 0);
-  const isPrintModalVisibleOnActiveTabRef = useRef<boolean>(false);
-  isPrintModalVisibleOnActiveTabRef.current = isPrintModalVisibleOnActiveTab;
-
-  const [printProgress, setPrintProgress] = useState<{ current: number; total: number } | null>(
-    null
-  );
-  const [isRenderingExactPrint, setIsRenderingExactPrint] = useState<boolean>(false);
-  const printAbortControllerRef = useRef<AbortController | null>(null);
-  const printSettingsByTabRef = useRef<Record<string, PrintSettings>>({});
-  const [activePrintSettings, setActivePrintSettings] = useState<PrintSettings>(() =>
-    getDefaultPrintSettingsForMode('default')
-  );
-  useEffect(() => {
-    return () => {
-      printAbortControllerRef.current?.abort();
-    };
-  }, []);
-  useEffect(() => {
-    getDesktopBridge()?.setWindowCloseDisabled?.(isPrintModalVisibleOnActiveTab);
-  }, [isPrintModalVisibleOnActiveTab]);
-  useEffect(() => {
-    return () => {
-      getDesktopBridge()?.setWindowCloseDisabled?.(false);
-    };
-  }, []);
-  const prevPrintActiveTabIdRef = useRef<string | null>(activeDocTabId);
-  useEffect(() => {
-    if (prevPrintActiveTabIdRef.current !== activeDocTabId) {
-      prevPrintActiveTabIdRef.current = activeDocTabId;
-      printAbortControllerRef.current?.abort();
-      if (activeDocTabId && tabUiByTabId[activeDocTabId]?.printModalOpen) {
-        const savedForTab = printSettingsByTabRef.current[activeDocTabId];
-        if (savedForTab) {
-          setActivePrintSettings({ ...savedForTab });
-        }
-      }
-    }
-  }, [activeDocTabId, tabUiByTabId]);
   const [passwordPromptState, setPasswordPromptState] = useState<{
     fileName: string;
     isRetry: boolean;
@@ -2444,9 +1643,6 @@ export default function App() {
       }
       if (syncAll || key === 'hezpdf.quickTagSettings.v1') {
         setQuickTagSettings(loadQuickTagSettings());
-      }
-      if (syncAll || key === 'hezpdf.pageQueueHotkeys.v1') {
-        setPageQueueHotkeys(loadPageQueueHotkeys());
       }
       if (syncAll || key === 'hezpdf.stamps.v1') {
         setStamps(loadStamps(DEFAULT_STAMPS));
@@ -2767,6 +1963,141 @@ export default function App() {
     }, duration);
     return () => clearTimeout(t);
   }, [toast, toastAction]);
+
+  // Wait for any in-flight background sanitization before mutating, saving, exporting, or printing
+  const awaitTabSanitizationIfPending = useCallback(
+    async (tabId: string | null, actionLabel: string): Promise<Uint8Array | null> => {
+      if (!tabId) return pdfBytesRef.current;
+      const pending = bgSanitizePromisesRef.current[tabId];
+      if (pending) {
+        showToast(`Finishing background PDF preparation before ${actionLabel}...`);
+        const finalized = await pending;
+        if (finalized) {
+          return finalized;
+        }
+      }
+      return pdfBytesRef.current;
+    },
+    [showToast]
+  );
+
+  const pageQueueDelegatesRef = useRef<PageQueueActionDelegates | null>(null);
+  const {
+    pageQueues,
+    setPageQueues,
+    pageQueuesRef,
+    activePageQueueId,
+    setActivePageQueueId,
+    activePageQueueIdRef,
+    pageQueueHotkeys,
+    autoAddOnScroll,
+    autoAddAnchorPage,
+    lastAutoAddSkippedPage,
+    setLastAutoAddSkippedPage,
+    lastQueuedPage,
+    setLastQueuedPage,
+    resetAutoAddSession,
+    pageQueueModeActive,
+    activePageQueue,
+    activeQueuePageSet,
+    otherQueueNamesByPage,
+    searchMatchingPages,
+    handleTogglePageQueueMode,
+    handleClosePageQueueMode,
+    handleSelectPageQueue,
+    handleCreatePageQueue,
+    handleCreateQueueWithPages,
+    handleSetQueuePages,
+    handleRenamePageQueue,
+    handleDeletePageQueue,
+    handleAddQueuePages,
+    handleToggleQueuePage,
+    handleTogglePageInQueue,
+    handleToggleQueuePagesGroup,
+    handleClearActiveQueue,
+    handleToggleAutoAddOnScroll,
+    handleUpdatePageQueueHotkeys,
+    handlePrintQueuedPages,
+    handleExtractQueuedPages,
+    handleRotateQueuedPages,
+    handleDeleteQueuedPages,
+  } = usePageQueueMode({
+    activeDocTabId,
+    tabUiByTabId,
+    setTabUiFieldForTab,
+    pdfDoc,
+    pdfBytes,
+    fileName,
+    numPages,
+    currentPage,
+    currentPageRef,
+    isBusy,
+    deskewJobsByTab,
+    searchOpen,
+    searchMatches,
+    setPrintModalOpen,
+    rotateModalOpen,
+    pageModalMode,
+    signatureStampsModalScope,
+    clipboardModalOpen,
+    fixScanModalOpen,
+    ocrOptionsModalOpen,
+    snapSettingsOpen,
+    adjustSnapModalOpen: adjustSnapModalState.open,
+    presetModalOpen,
+    capListModalTool,
+    savedTextModalOpen,
+    formFieldPropsAnnotId,
+    passwordPromptState,
+    exportDiagnostic,
+    exportSanitizationNotice,
+    printModalOpen,
+    insertionModalOpen,
+    showToast,
+    delegatesRef: pageQueueDelegatesRef,
+  });
+
+  const {
+    isPrintModalVisibleOnActiveTabRef,
+    printProgress,
+    isRenderingExactPrint,
+    printAbortControllerRef,
+    printSettingsByTabRef,
+    activePrintSettings,
+    setActivePrintSettings,
+    resolveInitialPrintSettingsForTab,
+    handleChangePrintSettings,
+    handlePrintPdf,
+    handleCancelHtmlPrint,
+    handleExecuteHtmlPrint,
+  } = usePrintStudio({
+    printModalOpen,
+    setPrintModalOpen,
+    setPrintModalOpenForTab,
+    activeDocTabId,
+    activeDocTabIdRef,
+    tabUiByTabId,
+    pdfDoc,
+    pdfBytes,
+    fileName,
+    numPages,
+    currentPage,
+    isBusy,
+    deskewJobsByTab,
+    pageQueues,
+    activePageQueueId,
+    annotations,
+    measureSettings,
+    distanceScale,
+    virtualWindowRef,
+    viewModeRef,
+    pdfDocRevisionRef,
+    printHistoryRef,
+    setPrintHistory,
+    setDocTabs,
+    awaitTabSanitizationIfPending,
+    showToast,
+  });
 
   // Lightweight localStorage persistence for desktop tab file paths (never writes in browser or secondary window mode)
   const TAB_FILE_PATHS_STORAGE_KEY = 'hezpdf_desktop_tab_file_paths_v1';
@@ -7619,23 +6950,6 @@ export default function App() {
     [requestPdfPassword, setAnnotations, showToast]
   );
 
-  // Wait for any in-flight background sanitization before mutating, saving, exporting, or printing
-  const awaitTabSanitizationIfPending = useCallback(
-    async (tabId: string | null, actionLabel: string): Promise<Uint8Array | null> => {
-      if (!tabId) return pdfBytesRef.current;
-      const pending = bgSanitizePromisesRef.current[tabId];
-      if (pending) {
-        showToast(`Finishing background PDF preparation before ${actionLabel}...`);
-        const finalized = await pending;
-        if (finalized) {
-          return finalized;
-        }
-      }
-      return pdfBytesRef.current;
-    },
-    [showToast]
-  );
-
   // Sample up to the first 5 pages for both text and raster-vs-vector paint operators so pure
   // vector drawings (e.g. CAD blueprints) are never misclassified as scanned PDFs.
   const assessPdfScanStatus = useCallback(async (bytes: Uint8Array) => {
@@ -11693,975 +11007,6 @@ export default function App() {
       return { saved: false };
     } finally {
       setIsBusy(false);
-    }
-  };
-
-  const resolveInitialPrintSettingsForTab = (tabId: string): PrintSettings => {
-    const existing = printSettingsByTabRef.current[tabId];
-    if (existing) {
-      return { ...existing };
-    }
-    const mode = viewModeRef.current;
-    const loaded = loadPrintDefaults(mode);
-    const nonEmptyQueues = pageQueues.filter((q) => q.pages.length > 0);
-    const preferredQueueId =
-      activePageQueueId && nonEmptyQueues.some((q) => q.id === activePageQueueId)
-        ? activePageQueueId
-        : nonEmptyQueues[0]?.id ?? '';
-    const clampedCurrent = Math.min(Math.max(1, currentPage), Math.max(1, numPages));
-    return {
-      ...loaded,
-      selectedQueueId:
-        loaded.selectedQueueId && nonEmptyQueues.some((q) => q.id === loaded.selectedQueueId)
-          ? loaded.selectedQueueId
-          : preferredQueueId,
-      customRange: loaded.customRange?.trim() ? loaded.customRange : String(clampedCurrent),
-    };
-  };
-
-  const handleChangePrintSettings = useCallback(
-    (next: PrintSettings) => {
-      setActivePrintSettings(next);
-      if (activeDocTabId) {
-        printSettingsByTabRef.current[activeDocTabId] = next;
-      }
-    },
-    [activeDocTabId]
-  );
-
-  // Open Print Studio modal (routes both top-bar Print button and Ctrl+P through HTML-iframe canvas print)
-  const handlePrintPdf = () => {
-    if (
-      !pdfDoc ||
-      !pdfBytes ||
-      !activeDocTabId ||
-      isBusy ||
-      isRenderingExactPrint ||
-      Boolean(deskewJobsByTab[activeDocTabId])
-    ) {
-      return;
-    }
-    const initial = resolveInitialPrintSettingsForTab(activeDocTabId);
-    printSettingsByTabRef.current[activeDocTabId] = initial;
-    setActivePrintSettings(initial);
-    setPrintModalOpen(true);
-  };
-
-  const handleCancelHtmlPrint = useCallback(() => {
-    printAbortControllerRef.current?.abort();
-  }, []);
-
-  // Universal memory-safe HTML-iframe canvas print pipeline (always opens native OS Print dialog, even when browser is set to "Download PDFs")
-  const handleExecuteHtmlPrint = async ({
-    pages,
-    settings,
-    customPaperSizes,
-  }: {
-    pages: number[];
-    settings: PrintSettings;
-    customPaperSizes: PrintCustomPaperSize[];
-  }) => {
-    if (!pdfDoc || !pdfBytes || !activeDocTabId || isRenderingExactPrint) return;
-    const printTargetTabId = activeDocTabId;
-    const pageCount = pdfDoc.numPages || numPages;
-    const isRegionMode = Boolean(settings.scope === 'region' && settings.printRegion);
-    const regionPageScope = settings.regionPageScope ?? 'current';
-    const validPages = Array.from(
-      new Set(pages.filter((p) => Number.isInteger(p) && p >= 1 && p <= pageCount))
-    ).sort((a, b) => a - b);
-    const targetPages =
-      isRegionMode && settings.printRegion && regionPageScope === 'current'
-        ? [Math.min(Math.max(1, settings.printRegion.pageNumber), pageCount)]
-        : applyPrintSubsetAndReverse(validPages, settings.subset, settings.reversePages);
-    if (targetPages.length === 0) return;
-
-    printAbortControllerRef.current?.abort();
-    const controller = new AbortController();
-    printAbortControllerRef.current = controller;
-    const { signal } = controller;
-
-    setIsRenderingExactPrint(true);
-    setPrintProgress({ current: 0, total: targetPages.length });
-
-    const createdBlobUrls: string[] = [];
-    const revokeAllBlobUrls = () => {
-      while (createdBlobUrls.length > 0) {
-        const url = createdBlobUrls.pop();
-        if (url) {
-          try {
-            URL.revokeObjectURL(url);
-          } catch {
-            // ignore revoke errors
-          }
-        }
-      }
-    };
-
-    const targetDpi =
-      settings.printAsImageDpi === 'auto'
-        ? targetPages.length <= 10
-          ? 240
-          : targetPages.length <= 30
-          ? 180
-          : 140
-        : settings.printAsImageDpi;
-    const desiredScale = targetDpi / 72;
-    const MAX_SIDE_PX = 4096;
-    const MAX_CANVAS_PIXELS = 200_000_000; // safely under Chromium's 268M pixel canvas limit
-    const marginIn = getSafePrinterMarginIn(settings.printerMarginIn);
-    const pagePlacement = resolveEffectivePagePlacement(settings);
-    const isFitScaleMode =
-      settings.scaleMode === 'reduce-to-fit' || settings.scaleMode === 'expand-to-fill';
-    let firstPageScalePct = computeEffectiveScalePct(settings);
-
-    interface RenderedPrintPageItem {
-      blobUrl: string;
-      paperWIn: number;
-      paperHIn: number;
-      scaledDocWIn: number;
-      scaledDocHIn: number;
-      isTile?: boolean;
-      tileLabel?: string;
-    }
-    const renderedPages: RenderedPrintPageItem[] = [];
-    let handedOffToIframe = false;
-
-    const recordPrintHistoryEntry = (
-      firstPaperWIn: number,
-      firstPaperHIn: number,
-      recordedScalePct: number
-    ) => {
-      const printedAt = Date.now();
-      const tabIdAtPrint = activeDocTabId;
-      const paperSpec = getPaperSpecById(settings.paperSizeId, customPaperSizes);
-      let sourceLabel = 'Print';
-      if (settings.scope === 'queue') {
-        const matchedQ = pageQueues.find((q) => q.id === settings.selectedQueueId);
-        if (matchedQ) {
-          const savedSorted = normalizeQueuePages(matchedQ.pages, pageCount);
-          const sameAsSaved =
-            savedSorted.length === validPages.length &&
-            savedSorted.every((p, idx) => p === validPages[idx]);
-          sourceLabel = sameAsSaved
-            ? `Page Queue: "${matchedQ.name}"`
-            : `Page Queue: "${matchedQ.name}" (modified)`;
-        } else {
-          sourceLabel = 'Page Queue';
-        }
-      } else if (settings.scope === 'region') {
-        if (regionPageScope === 'queue') {
-          const rq = pageQueues.find(
-            (q) => q.id === (settings.regionQueueId || settings.selectedQueueId)
-          );
-          sourceLabel = rq ? `Print region · Queue "${rq.name}"` : 'Print region';
-        } else {
-          sourceLabel = 'Print region';
-        }
-      } else if (settings.scope === 'current') {
-        sourceLabel = 'Current page';
-      } else if (settings.scope === 'all') {
-        sourceLabel = 'All pages';
-      } else {
-        sourceLabel = 'Custom pages';
-      }
-
-      let sheetNumbers: string[] | undefined;
-      if (viewModeRef.current === 'blueprint') {
-        const metaMap = getCachedBlueprintSheetMeta(tabIdAtPrint, pdfDocRevisionRef.current);
-        const collected: string[] = [];
-        for (const p of targetPages) {
-          const sn = metaMap.get(p)?.sheetNumber;
-          if (sn && sn.trim()) collected.push(sn.trim());
-        }
-        if (collected.length > 0) {
-          sheetNumbers = collected;
-        }
-      }
-
-      const historyEntry: PrintHistoryEntry = {
-        id: `ph-${printedAt}-${Math.random().toString(36).slice(2, 7)}`,
-        printedAt,
-        pages: [...targetPages],
-        pageRangeLabel: formatPageRange(targetPages) || targetPages.join(', '),
-        ...(sheetNumbers ? { sheetNumbers } : {}),
-        sourceLabel,
-        paperLabel: paperSpec.shortLabel || paperSpec.label,
-        paperWidthIn: Number(firstPaperWIn.toFixed(3)),
-        paperHeightIn: Number(firstPaperHIn.toFixed(3)),
-        effectiveScalePct: recordedScalePct,
-        settings: {
-          ...settings,
-          printRegion: settings.printRegion ? { ...settings.printRegion } : settings.printRegion,
-        },
-      };
-
-      const nextHistory = [historyEntry, ...printHistoryRef.current].slice(0, 100);
-      printHistoryRef.current = nextHistory;
-      if (activeDocTabIdRef.current === tabIdAtPrint) {
-        setPrintHistory(nextHistory);
-      }
-      setDocTabs((prevTabs) =>
-        prevTabs.map((t) => {
-          if (t.id !== tabIdAtPrint) return t;
-          const updatedTab: PdfDocumentTab = {
-            ...t,
-            printHistory: nextHistory,
-            updatedAt: printedAt,
-          };
-          void savePersistedTabState(extractTabStateForStorage(updatedTab));
-          return updatedTab;
-        })
-      );
-    };
-
-    try {
-      const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'printing');
-      if (!freshBytes || signal.aborted) {
-        revokeAllBlobUrls();
-        return;
-      }
-
-      // Desktop Direct Native Print path (builds print-ready vector PDF by default; raster PDF when printAsImage/B&W/Grayscale)
-      const desktop = getDesktopBridge();
-      if (desktop?.printPdfNative && settings.printerName) {
-        const built = await buildNativePrintPdfBytes({
-          pdfDoc,
-          workingPdfBytes: freshBytes,
-          targetPages,
-          settings,
-          customPaperSizes,
-          annotations,
-          measureSettings,
-          distanceScale,
-          virtualWindow: virtualWindowRef.current,
-          signal,
-          onProgress: (p) => setPrintProgress(p),
-        });
-
-        if (!built || signal.aborted) {
-          return;
-        }
-        if (built.sheetCount === 0) {
-          showToast('No pages were available to print.');
-          return;
-        }
-
-        const printResult = await desktop.printPdfNative({
-          pdfBytes: built.pdfBytes,
-          jobName: fileName || 'Document.pdf',
-          printerName: settings.printerName,
-          copies: Math.max(1, Math.min(999, Math.round(settings.copies ?? 1))),
-          collate: settings.collate ?? true,
-          duplex: settings.duplex ?? 'none',
-          ...(settings.paperTray ? { paperTray: settings.paperTray } : {}),
-          paperWidthIn: Number(built.firstPaperWIn.toFixed(4)),
-          paperHeightIn: Number(built.firstPaperHIn.toFixed(4)),
-          landscape: built.firstPaperWIn > built.firstPaperHIn,
-          choosePaperSourceByPdfSize: Boolean(settings.choosePaperSourceByPdfSize),
-          printAsImage: Boolean(settings.printAsImage || settings.blackAndWhite),
-          printAsImageDpi: built.resolvedNumericDpi,
-        });
-
-        if (printResult?.dispatched === true) {
-          recordPrintHistoryEntry(
-            built.firstPaperWIn,
-            built.firstPaperHIn,
-            built.firstPageScalePct
-          );
-          setPrintModalOpenForTab(printTargetTabId, false);
-          showToast(`Sent to ${settings.printerName}`);
-        } else if (printResult?.error) {
-          showToast(`Print failed: ${printResult.error}`);
-        }
-        return;
-      }
-
-      // Pre-scan target pages for largest-page sheet sizing and uniform consistent-scale calculation
-      const htmlRangeSamples: Array<{ widthIn: number; heightIn: number }> = [];
-      for (let i = 0; i < targetPages.length; i++) {
-        if (signal.aborted) break;
-        const pNum = targetPages[i];
-        let probePage: PDFPageProxy | null = null;
-        try {
-          probePage = await pdfDoc.getPage(pNum);
-          if (signal.aborted) break;
-          const probeVp = probePage.getViewport({ scale: 1 });
-          const baseWIn = Math.max(0.1, probeVp.width / 72);
-          const baseHIn = Math.max(0.1, probeVp.height / 72);
-          htmlRangeSamples.push({
-            widthIn:
-              isRegionMode && settings.printRegion
-                ? Math.max(0.05, baseWIn * settings.printRegion.width)
-                : baseWIn,
-            heightIn:
-              isRegionMode && settings.printRegion
-                ? Math.max(0.05, baseHIn * settings.printRegion.height)
-                : baseHIn,
-          });
-        } finally {
-          if (probePage) {
-            const win = virtualWindowRef.current;
-            if (pNum < win.start || pNum > win.end) {
-              try {
-                probePage.cleanup();
-              } catch {
-                // ignore cleanup errors
-              }
-            }
-          }
-        }
-      }
-      if (signal.aborted) {
-        revokeAllBlobUrls();
-        return;
-      }
-      const htmlLargestRangePageSizeIn = computeLargestRangePageSizeIn(
-        htmlRangeSamples,
-        settings.orientation,
-        settings.autoRotate
-      );
-      let htmlUniformFitScalePct: number | null = null;
-      if (isFitScaleMode && settings.consistentScaleAcrossPages && targetPages.length > 1) {
-        const uniformEntries = htmlRangeSamples.map((sample) => {
-          const sheet = resolveSheetDimensionsForPageIn(
-            sample.widthIn,
-            sample.heightIn,
-            settings,
-            customPaperSizes,
-            htmlLargestRangePageSizeIn
-          );
-          return {
-            docWIn: sample.widthIn,
-            docHIn: sample.heightIn,
-            paperWIn: sheet.paperWIn,
-            paperHIn: sheet.paperHIn,
-          };
-        });
-        htmlUniformFitScalePct = computeUniformFitScalePct(
-          uniformEntries,
-          marginIn,
-          settings.scaleMode === 'reduce-to-fit'
-        );
-      }
-
-      for (let i = 0; i < targetPages.length; i++) {
-        if (signal.aborted) break;
-
-        const pageNum = targetPages[i];
-        setPrintProgress({ current: i + 1, total: targetPages.length });
-
-        let page: PDFPageProxy | null = null;
-        const canvas = document.createElement('canvas');
-
-        try {
-          page = await pdfDoc.getPage(pageNum);
-          if (signal.aborted) break;
-
-          const baseVp = page.getViewport({ scale: 1 });
-          const fullDocWIn = Math.max(0.1, baseVp.width / 72);
-          const fullDocHIn = Math.max(0.1, baseVp.height / 72);
-
-          const pageAnnots = annotations.filter((a) => a.pageNumber === pageNum);
-          const { shouldRenderPdfPage, filteredAnnotations } = filterAnnotationsForPrintWhat(
-            pageAnnots,
-            settings.printWhat
-          );
-
-          // Determine sub-region crop (Print Region OR Fit-to-Content ink trim OR full page)
-          let normCrop: NormRect = { x: 0, y: 0, width: 1, height: 1 };
-          if (isRegionMode && settings.printRegion) {
-            normCrop = {
-              x: settings.printRegion.x,
-              y: settings.printRegion.y,
-              width: settings.printRegion.width,
-              height: settings.printRegion.height,
-            };
-          } else if (settings.fitToContent) {
-            const detectCanvas = document.createElement('canvas');
-            try {
-              const detectScale = Math.min(
-                1.5,
-                900 / Math.max(1, baseVp.width, baseVp.height)
-              );
-              const detectVp = page.getViewport({ scale: detectScale });
-              detectCanvas.width = Math.max(1, Math.round(detectVp.width));
-              detectCanvas.height = Math.max(1, Math.round(detectVp.height));
-              const dCtx = detectCanvas.getContext('2d', { willReadFrequently: true });
-              if (dCtx) {
-                dCtx.fillStyle = '#ffffff';
-                dCtx.fillRect(0, 0, detectCanvas.width, detectCanvas.height);
-                if (shouldRenderPdfPage) {
-                  const dTask = page.render({
-                    canvas: detectCanvas,
-                    canvasContext: dCtx,
-                    viewport: detectVp,
-                  });
-                  await dTask.promise;
-                }
-                if (!signal.aborted && filteredAnnotations.length > 0) {
-                  await drawAnnotationsOnThumbnailCanvas({
-                    ctx: dCtx,
-                    pageAnnotations: filteredAnnotations,
-                    canvasWidth: detectCanvas.width,
-                    canvasHeight: detectCanvas.height,
-                    baseWidthPt: baseVp.width,
-                    baseHeightPt: baseVp.height,
-                    measureSettings,
-                    distanceScale,
-                  });
-                }
-                if (!signal.aborted) {
-                  const detected = detectInkBoundingBoxNorm(detectCanvas, fullDocWIn, fullDocHIn);
-                  if (detected) {
-                    normCrop = detected;
-                  }
-                }
-              }
-            } finally {
-              detectCanvas.width = 0;
-              detectCanvas.height = 0;
-            }
-          }
-
-          if (signal.aborted) break;
-
-          const isCropped =
-            normCrop.x > 0.001 ||
-            normCrop.y > 0.001 ||
-            normCrop.width < 0.999 ||
-            normCrop.height < 0.999;
-
-          const cropWIn = Math.max(0.05, fullDocWIn * normCrop.width);
-          const cropHIn = Math.max(0.05, fullDocHIn * normCrop.height);
-          const cropWidthPt = Math.max(1, baseVp.width * normCrop.width);
-          const cropHeightPt = Math.max(1, baseVp.height * normCrop.height);
-
-          const { paperWIn, paperHIn } = resolveSheetDimensionsForPageIn(
-            cropWIn,
-            cropHIn,
-            settings,
-            customPaperSizes,
-            htmlLargestRangePageSizeIn
-          );
-          const pageScalePct = resolvePageEffectiveScalePct(
-            cropWIn,
-            cropHIn,
-            paperWIn,
-            paperHIn,
-            settings,
-            marginIn,
-            htmlUniformFitScalePct
-          );
-          if (renderedPages.length === 0) {
-            firstPageScalePct = pageScalePct;
-          }
-
-          // Scale based on the cropped region so detail boxes on huge blueprints print at full 240-300 DPI
-          const maxCropSidePt = Math.max(1, cropWidthPt, cropHeightPt);
-          const cropAreaPt = Math.max(1, cropWidthPt * cropHeightPt);
-          const renderScale = Math.min(
-            desiredScale,
-            MAX_SIDE_PX / maxCropSidePt,
-            Math.sqrt(MAX_CANVAS_PIXELS / cropAreaPt)
-          );
-
-          const fullScaledW = baseVp.width * renderScale;
-          const fullScaledH = baseVp.height * renderScale;
-          const originXPx = isCropped ? normCrop.x * fullScaledW : 0;
-          const originYPx = isCropped ? normCrop.y * fullScaledH : 0;
-
-          const vp = isCropped
-            ? page.getViewport({
-                scale: renderScale,
-                offsetX: -originXPx,
-                offsetY: -originYPx,
-              })
-            : page.getViewport({ scale: renderScale });
-
-          canvas.width = Math.max(
-            1,
-            Math.round(isCropped ? cropWidthPt * renderScale : vp.width)
-          );
-          canvas.height = Math.max(
-            1,
-            Math.round(isCropped ? cropHeightPt * renderScale : vp.height)
-          );
-          const ctx = canvas.getContext('2d', { willReadFrequently: settings.blackAndWhite });
-          if (!ctx) continue;
-
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-          if (shouldRenderPdfPage) {
-            const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
-            const onAbortRender = () => {
-              try {
-                renderTask.cancel();
-              } catch {
-                // ignore cancel errors
-              }
-            };
-            signal.addEventListener('abort', onAbortRender, { once: true });
-            try {
-              await renderTask.promise;
-            } catch (renderErr: unknown) {
-              if (
-                signal.aborted ||
-                (renderErr instanceof Error && renderErr.name === 'RenderingCancelledException')
-              ) {
-                break;
-              }
-              throw renderErr;
-            } finally {
-              signal.removeEventListener('abort', onAbortRender);
-            }
-          }
-
-          if (signal.aborted) break;
-
-          if (filteredAnnotations.length > 0) {
-            if (isCropped) {
-              ctx.save();
-              ctx.translate(-originXPx, -originYPx);
-              await drawAnnotationsOnThumbnailCanvas({
-                ctx,
-                pageAnnotations: filteredAnnotations,
-                canvasWidth: fullScaledW,
-                canvasHeight: fullScaledH,
-                baseWidthPt: baseVp.width,
-                baseHeightPt: baseVp.height,
-                measureSettings,
-                distanceScale,
-              });
-              ctx.restore();
-            } else {
-              await drawAnnotationsOnThumbnailCanvas({
-                ctx,
-                pageAnnotations: filteredAnnotations,
-                canvasWidth: canvas.width,
-                canvasHeight: canvas.height,
-                baseWidthPt: baseVp.width,
-                baseHeightPt: baseVp.height,
-                measureSettings,
-                distanceScale,
-              });
-            }
-          }
-
-          if (signal.aborted) break;
-
-          // Monochrome / Grayscale post-processing
-          if (settings.blackAndWhite) {
-            applyHighContrastBlackAndWhitePass(canvas, 228);
-          } else if (settings.grayscale) {
-            ctx.save();
-            ctx.globalCompositeOperation = 'saturation';
-            ctx.fillStyle = '#808080';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ctx.restore();
-          }
-
-          const scaledDocWIn = cropWIn * (pageScalePct / 100);
-          const scaledDocHIn = cropHIn * (pageScalePct / 100);
-          const tileGrid = settings.tileLargePages
-            ? computeTileGrid(
-                scaledDocWIn,
-                scaledDocHIn,
-                paperWIn,
-                paperHIn,
-                settings.tileOverlapIn,
-                marginIn
-              )
-            : null;
-
-          if (tileGrid && tileGrid.totalTiles > 1) {
-            // Slice rendered canvas into cols x rows tiles with configured overlap
-            for (let r = 0; r < tileGrid.rows; r++) {
-              if (signal.aborted) break;
-              for (let c = 0; c < tileGrid.cols; c++) {
-                if (signal.aborted) break;
-                const tileOriginXIn = c * tileGrid.stepW;
-                const tileOriginYIn = r * tileGrid.stepH;
-                const tileSliceWIn = Math.min(
-                  tileGrid.printableW,
-                  Math.max(0.01, scaledDocWIn - tileOriginXIn)
-                );
-                const tileSliceHIn = Math.min(
-                  tileGrid.printableH,
-                  Math.max(0.01, scaledDocHIn - tileOriginYIn)
-                );
-
-                const sx = Math.max(
-                  0,
-                  Math.min(canvas.width - 1, Math.round((tileOriginXIn / scaledDocWIn) * canvas.width))
-                );
-                const sy = Math.max(
-                  0,
-                  Math.min(
-                    canvas.height - 1,
-                    Math.round((tileOriginYIn / scaledDocHIn) * canvas.height)
-                  )
-                );
-                const sw = Math.max(
-                  1,
-                  Math.min(
-                    canvas.width - sx,
-                    Math.round((tileSliceWIn / scaledDocWIn) * canvas.width)
-                  )
-                );
-                const sh = Math.max(
-                  1,
-                  Math.min(
-                    canvas.height - sy,
-                    Math.round((tileSliceHIn / scaledDocHIn) * canvas.height)
-                  )
-                );
-
-                const tileCanvas = document.createElement('canvas');
-                try {
-                  tileCanvas.width = sw;
-                  tileCanvas.height = sh;
-                  const tCtx = tileCanvas.getContext('2d');
-                  if (!tCtx) continue;
-                  tCtx.fillStyle = '#ffffff';
-                  tCtx.fillRect(0, 0, sw, sh);
-                  tCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
-
-                  const tileBlob = await new Promise<Blob | null>((res) =>
-                    tileCanvas.toBlob(res, 'image/png')
-                  );
-                  if (signal.aborted) break;
-                  if (tileBlob) {
-                    const blobUrl = URL.createObjectURL(tileBlob);
-                    createdBlobUrls.push(blobUrl);
-                    const tileIndex = r * tileGrid.cols + c + 1;
-                    renderedPages.push({
-                      blobUrl,
-                      paperWIn,
-                      paperHIn,
-                      scaledDocWIn: tileSliceWIn,
-                      scaledDocHIn: tileSliceHIn,
-                      isTile: true,
-                      tileLabel: `Page ${pageNum} · Tile ${tileIndex}/${tileGrid.totalTiles} (R${
-                        r + 1
-                      }·C${c + 1})`,
-                    });
-                  }
-                } finally {
-                  tileCanvas.width = 0;
-                  tileCanvas.height = 0;
-                }
-              }
-            }
-          } else {
-            const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
-            if (signal.aborted) break;
-
-            if (blob) {
-              const blobUrl = URL.createObjectURL(blob);
-              createdBlobUrls.push(blobUrl);
-              renderedPages.push({
-                blobUrl,
-                paperWIn,
-                paperHIn,
-                scaledDocWIn,
-                scaledDocHIn,
-              });
-            }
-          }
-        } finally {
-          canvas.width = 0;
-          canvas.height = 0;
-          if (page) {
-            const win = virtualWindowRef.current;
-            if (pageNum < win.start || pageNum > win.end) {
-              try {
-                page.cleanup();
-              } catch {
-                // ignore cleanup errors
-              }
-            }
-          }
-        }
-
-        if (signal.aborted) break;
-        await new Promise<void>((r) => window.setTimeout(r, 0));
-      }
-
-      if (signal.aborted) {
-        revokeAllBlobUrls();
-        return;
-      }
-
-      if (renderedPages.length === 0) {
-        showToast('No pages were available to print.');
-        return;
-      }
-
-      // PORTABILITY-AUDIT [Linux, macOS]: Hidden text/html iframe contentWindow.print() with Blob URL PNG <img> elements.
-      const iframe = document.createElement('iframe');
-      iframe.style.position = 'fixed';
-      iframe.style.right = '0';
-      iframe.style.bottom = '0';
-      iframe.style.width = '0';
-      iframe.style.height = '0';
-      iframe.style.border = '0';
-      iframe.setAttribute('aria-hidden', 'true');
-      document.body.appendChild(iframe);
-
-      const printDoc = iframe.contentDocument;
-      const printWin = iframe.contentWindow;
-      if (!printDoc || !printWin) {
-        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-        revokeAllBlobUrls();
-        showToast('Could not open print frame.');
-        return;
-      }
-
-      printDoc.open();
-      printDoc.write(
-        '<!DOCTYPE html><html><head><title>Print Document</title></head><body></body></html>'
-      );
-      printDoc.close();
-
-      const firstPage = renderedPages[0];
-      const namedPageRules = renderedPages
-        .map(
-          (item, idx) =>
-            `@page hez-p-${idx} { size: ${item.paperWIn.toFixed(4)}in ${item.paperHIn.toFixed(
-              4
-            )}in; margin: 0; }`
-        )
-        .join('\n');
-
-      const styleEl = printDoc.createElement('style');
-      styleEl.textContent = `
-        @page {
-          size: ${firstPage.paperWIn.toFixed(4)}in ${firstPage.paperHIn.toFixed(4)}in;
-          margin: 0;
-        }
-        ${namedPageRules}
-        html, body {
-          margin: 0;
-          padding: 0;
-          background: #ffffff;
-        }
-        .hez-print-page {
-          position: relative;
-          margin: 0;
-          padding: 0;
-          background: #ffffff;
-          page-break-after: always;
-          break-after: page;
-          overflow: hidden;
-        }
-        .hez-print-page:last-child {
-          page-break-after: auto;
-          break-after: auto;
-        }
-        .hez-print-page img {
-          position: absolute;
-          display: block;
-          max-width: none;
-          max-height: none;
-          ${settings.grayscale && !settings.blackAndWhite ? 'filter: grayscale(1);' : ''}
-        }
-        .hez-crop-mark {
-          position: absolute;
-          width: 0.18in;
-          height: 0.18in;
-          pointer-events: none;
-          box-sizing: border-box;
-        }
-        .hez-tile-label {
-          position: absolute;
-          top: 0.06in;
-          left: ${Math.max(0.12, marginIn).toFixed(4)}in;
-          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-          font-size: 7pt;
-          color: #64748b;
-          pointer-events: none;
-        }
-      `;
-      printDoc.head.appendChild(styleEl);
-
-      const loadPromises: Promise<void>[] = [];
-      renderedPages.forEach((item, idx) => {
-        const wrapper = printDoc.createElement('div');
-        wrapper.className = 'hez-print-page';
-        wrapper.style.setProperty('page', `hez-p-${idx}`);
-        wrapper.style.width = `${item.paperWIn.toFixed(4)}in`;
-        wrapper.style.height = `${item.paperHIn.toFixed(4)}in`;
-
-        const img = printDoc.createElement('img');
-        img.src = item.blobUrl;
-        img.style.width = `${item.scaledDocWIn.toFixed(4)}in`;
-        img.style.height = `${item.scaledDocHIn.toFixed(4)}in`;
-        const placementOffset = item.isTile
-          ? { leftIn: marginIn, topIn: marginIn }
-          : computePagePlacementOffsetIn(
-              item.scaledDocWIn,
-              item.scaledDocHIn,
-              item.paperWIn,
-              item.paperHIn,
-              pagePlacement
-            );
-        img.style.left = `${placementOffset.leftIn.toFixed(4)}in`;
-        img.style.top = `${placementOffset.topIn.toFixed(4)}in`;
-        wrapper.appendChild(img);
-
-        if (item.isTile) {
-          // Subtle corner alignment / cut marks around the tile printable region
-          const m = marginIn;
-          const tileRight = Math.max(m, item.paperWIn - (m + item.scaledDocWIn));
-          const tileBottom = Math.max(m, item.paperHIn - (m + item.scaledDocHIn));
-          const tileCorners: Array<Record<string, string>> = [
-            {
-              left: `${m.toFixed(4)}in`,
-              top: `${m.toFixed(4)}in`,
-              borderTop: '0.6pt solid #334155',
-              borderLeft: '0.6pt solid #334155',
-            },
-            {
-              right: `${tileRight.toFixed(4)}in`,
-              top: `${m.toFixed(4)}in`,
-              borderTop: '0.6pt solid #334155',
-              borderRight: '0.6pt solid #334155',
-            },
-            {
-              left: `${m.toFixed(4)}in`,
-              bottom: `${tileBottom.toFixed(4)}in`,
-              borderBottom: '0.6pt solid #334155',
-              borderLeft: '0.6pt solid #334155',
-            },
-            {
-              right: `${tileRight.toFixed(4)}in`,
-              bottom: `${tileBottom.toFixed(4)}in`,
-              borderBottom: '0.6pt solid #334155',
-              borderRight: '0.6pt solid #334155',
-            },
-          ];
-          for (const styles of tileCorners) {
-            const mark = printDoc.createElement('div');
-            mark.className = 'hez-crop-mark';
-            Object.assign(mark.style, styles);
-            wrapper.appendChild(mark);
-          }
-          if (item.tileLabel) {
-            const lbl = printDoc.createElement('div');
-            lbl.className = 'hez-tile-label';
-            lbl.textContent = item.tileLabel;
-            wrapper.appendChild(lbl);
-          }
-        } else if (settings.bleedMarks) {
-          const insetX = Math.max(0.15, Math.min(item.paperWIn - 0.18, placementOffset.leftIn));
-          const insetRight = Math.max(
-            0.15,
-            Math.min(item.paperWIn - 0.18, item.paperWIn - (placementOffset.leftIn + item.scaledDocWIn))
-          );
-          const insetY = Math.max(0.15, Math.min(item.paperHIn - 0.18, placementOffset.topIn));
-          const insetBottom = Math.max(
-            0.15,
-            Math.min(item.paperHIn - 0.18, item.paperHIn - (placementOffset.topIn + item.scaledDocHIn))
-          );
-
-          const corners: Array<Record<string, string>> = [
-            {
-              left: `${insetX.toFixed(4)}in`,
-              top: `${insetY.toFixed(4)}in`,
-              borderTop: '0.75pt solid #000',
-              borderLeft: '0.75pt solid #000',
-            },
-            {
-              right: `${insetRight.toFixed(4)}in`,
-              top: `${insetY.toFixed(4)}in`,
-              borderTop: '0.75pt solid #000',
-              borderRight: '0.75pt solid #000',
-            },
-            {
-              left: `${insetX.toFixed(4)}in`,
-              bottom: `${insetBottom.toFixed(4)}in`,
-              borderBottom: '0.75pt solid #000',
-              borderLeft: '0.75pt solid #000',
-            },
-            {
-              right: `${insetRight.toFixed(4)}in`,
-              bottom: `${insetBottom.toFixed(4)}in`,
-              borderBottom: '0.75pt solid #000',
-              borderRight: '0.75pt solid #000',
-            },
-          ];
-          for (const styles of corners) {
-            const mark = printDoc.createElement('div');
-            mark.className = 'hez-crop-mark';
-            Object.assign(mark.style, styles);
-            wrapper.appendChild(mark);
-          }
-        }
-
-        printDoc.body.appendChild(wrapper);
-        loadPromises.push(
-          typeof img.decode === 'function'
-            ? img.decode().catch(() => undefined)
-            : new Promise<void>((resolve) => {
-                if (img.complete) {
-                  resolve();
-                } else {
-                  img.onload = () => resolve();
-                  img.onerror = () => resolve();
-                }
-              })
-        );
-      });
-
-      await Promise.all(loadPromises);
-
-      if (signal.aborted) {
-        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-        revokeAllBlobUrls();
-        return;
-      }
-
-      // Record this print job into per-tab Print History (newest first, capped at 100, saved to IndexedDB & .hez)
-      recordPrintHistoryEntry(firstPage.paperWIn, firstPage.paperHIn, firstPageScalePct);
-
-      setPrintModalOpenForTab(printTargetTabId, false);
-
-      let cleaned = false;
-      const cleanup = () => {
-        if (cleaned) return;
-        cleaned = true;
-        if (iframe.parentNode) {
-          iframe.parentNode.removeChild(iframe);
-        }
-        revokeAllBlobUrls();
-      };
-      const fallbackTimer = window.setTimeout(cleanup, 120000);
-      printWin.addEventListener(
-        'afterprint',
-        () => {
-          window.clearTimeout(fallbackTimer);
-          cleanup();
-        },
-        { once: true }
-      );
-      handedOffToIframe = true;
-      printWin.focus();
-      printWin.print();
-    } catch (err) {
-      if (!signal.aborted) {
-        console.error('Failed to prepare pages for printing:', err);
-        showToast('Failed to prepare document for printing.');
-      }
-      if (!handedOffToIframe) {
-        revokeAllBlobUrls();
-      }
-    } finally {
-      if (printAbortControllerRef.current === controller) {
-        printAbortControllerRef.current = null;
-      }
-      setIsRenderingExactPrint(false);
-      setPrintProgress(null);
     }
   };
 
@@ -21385,185 +19730,6 @@ export default function App() {
     handleNextView,
   ]);
 
-  // --- Page Queue Mode: derived state, gap-free auto-add, hotkeys, and batch operations ---
-  const pageQueueModeActive = Boolean(
-    activeDocTabId && pdfBytes && tabUiByTabId[activeDocTabId]?.pageQueueOpen
-  );
-
-  const activePageQueue = useMemo(() => {
-    if (pageQueues.length === 0) return null;
-    if (activePageQueueId) {
-      const found = pageQueues.find((q) => q.id === activePageQueueId);
-      if (found) return found;
-    }
-    return pageQueues[0];
-  }, [pageQueues, activePageQueueId]);
-
-  const activeQueuePageSet = useMemo(
-    () => new Set(activePageQueue?.pages || []),
-    [activePageQueue]
-  );
-
-  const otherQueueNamesByPage = useMemo(() => {
-    const map = new Map<number, string[]>();
-    if (!pageQueueModeActive || pageQueues.length <= 1) return map;
-    for (const q of pageQueues) {
-      if (activePageQueue && q.id === activePageQueue.id) continue;
-      for (const p of q.pages) {
-        const list = map.get(p);
-        if (list) list.push(q.name);
-        else map.set(p, [q.name]);
-      }
-    }
-    return map;
-  }, [pageQueueModeActive, pageQueues, activePageQueue]);
-
-  const searchMatchingPages = useMemo(() => {
-    if (!searchOpen || searchMatches.length === 0) return [];
-    return normalizeQueuePages(
-      searchMatches.map((m) => m.pageNumber),
-      numPages > 0 ? numPages : undefined
-    );
-  }, [searchOpen, searchMatches, numPages]);
-
-  const lastQueueShiftAnchorRef = useRef<number | null>(null);
-
-  const computeAutoAddPages = useCallback(
-    (
-      session: { basePages: number[]; anchorPage: number; excludedPages: Set<number> },
-      targetPage: number,
-      maxPages: number
-    ): number[] => {
-      const safeMax = Math.max(1, Math.floor(maxPages));
-      const anchor = Math.max(1, Math.min(safeMax, Math.floor(session.anchorPage)));
-      const target = Math.max(1, Math.min(safeMax, Math.floor(targetPage)));
-      const minP = Math.min(anchor, target);
-      const maxP = Math.max(anchor, target);
-      const combined: number[] = [...session.basePages];
-      for (let p = minP; p <= maxP; p++) {
-        combined.push(p);
-      }
-      const filtered =
-        session.excludedPages.size > 0
-          ? combined.filter((p) => !session.excludedPages.has(p))
-          : combined;
-      return normalizeQueuePages(filtered, safeMax);
-    },
-    []
-  );
-
-  const arePageListsEqual = (a: number[], b: number[]): boolean => {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (a[i] !== b[i]) return false;
-    }
-    return true;
-  };
-
-  const handleTogglePageQueueMode = useCallback(() => {
-    if (!activeDocTabId || !pdfBytes || numPages === 0) return;
-    const nextVal = !Boolean(tabUiByTabId[activeDocTabId]?.pageQueueOpen);
-    if (!nextVal) {
-      resetAutoAddSession();
-    } else if (!activePageQueueId && pageQueues.length > 0) {
-      setActivePageQueueId(pageQueues[0].id);
-    }
-    setTabUiFieldForTab(activeDocTabId, 'pageQueueOpen', nextVal);
-  }, [
-    activeDocTabId,
-    pdfBytes,
-    numPages,
-    tabUiByTabId,
-    activePageQueueId,
-    pageQueues,
-    resetAutoAddSession,
-    setTabUiFieldForTab,
-  ]);
-
-  const handleClosePageQueueMode = useCallback(() => {
-    if (!activeDocTabId) return;
-    resetAutoAddSession();
-    setTabUiFieldForTab(activeDocTabId, 'pageQueueOpen', false);
-  }, [activeDocTabId, resetAutoAddSession, setTabUiFieldForTab]);
-
-  const handleSelectPageQueue = useCallback(
-    (queueId: string) => {
-      setActivePageQueueId(queueId);
-      resetAutoAddSession();
-      setLastQueuedPage(null);
-      lastQueueShiftAnchorRef.current = null;
-    },
-    [resetAutoAddSession]
-  );
-
-  const handleCreatePageQueue = useCallback(
-    (rawName: string) => {
-      const trimmed = rawName.trim();
-      if (!trimmed) return;
-      const now = Date.now();
-      const nextQueue: PageQueue = {
-        id: `pq-${now}-${Math.random().toString(36).slice(2, 7)}`,
-        name: trimmed,
-        pages: [],
-        createdAt: now,
-        updatedAt: now,
-      };
-      setPageQueues((prev) => [...prev, nextQueue]);
-      setActivePageQueueId(nextQueue.id);
-      resetAutoAddSession();
-      setLastQueuedPage(null);
-      lastQueueShiftAnchorRef.current = null;
-    },
-    [resetAutoAddSession]
-  );
-
-  const handleCreateQueueWithPages = useCallback(
-    (rawName: string, pages: number[]): string | null => {
-      const trimmed = rawName.trim();
-      if (!trimmed) return null;
-      const cleanPages = normalizeQueuePages(pages, numPages > 0 ? numPages : undefined);
-      const now = Date.now();
-      const nextQueue: PageQueue = {
-        id: `pq-${now}-${Math.random().toString(36).slice(2, 7)}`,
-        name: trimmed,
-        pages: cleanPages,
-        createdAt: now,
-        updatedAt: now,
-      };
-      setPageQueues((prev) => [...prev, nextQueue]);
-      setActivePageQueueId(nextQueue.id);
-      resetAutoAddSession();
-      setLastQueuedPage(cleanPages.length > 0 ? cleanPages[cleanPages.length - 1] : null);
-      lastQueueShiftAnchorRef.current =
-        cleanPages.length > 0 ? cleanPages[cleanPages.length - 1] : null;
-      return nextQueue.id;
-    },
-    [numPages, resetAutoAddSession]
-  );
-
-  const handleSetQueuePages = useCallback(
-    (queueId: string, pages: number[]) => {
-      const cleanPages = normalizeQueuePages(pages, numPages > 0 ? numPages : undefined);
-      const now = Date.now();
-      if (activePageQueue?.id === queueId && autoAddOnScroll) {
-        resetAutoAddSession();
-      }
-      setPageQueues((prev) =>
-        prev.map((q) => {
-          if (q.id !== queueId) return q;
-          if (arePageListsEqual(q.pages, cleanPages)) return q;
-          return { ...q, pages: cleanPages, updatedAt: now };
-        })
-      );
-      if (activePageQueue?.id === queueId) {
-        const lastP = cleanPages.length > 0 ? cleanPages[cleanPages.length - 1] : null;
-        setLastQueuedPage(lastP);
-        lastQueueShiftAnchorRef.current = lastP;
-      }
-    },
-    [numPages, activePageQueue?.id, autoAddOnScroll, resetAutoAddSession]
-  );
-
   const handleDeletePrintHistoryEntry = useCallback((entryId: string) => {
     setPrintHistory((prev) => {
       const next = prev.filter((item) => item.id !== entryId);
@@ -21577,522 +19743,14 @@ export default function App() {
     setPrintHistory([]);
   }, []);
 
-  const handleRenamePageQueue = useCallback((queueId: string, nextName: string) => {
-    const trimmed = nextName.trim();
-    if (!trimmed) return;
-    const now = Date.now();
-    setPageQueues((prev) =>
-      prev.map((q) => (q.id === queueId ? { ...q, name: trimmed, updatedAt: now } : q))
-    );
-  }, []);
-
-  const handleDeletePageQueue = useCallback(
-    (queueId: string) => {
-      const target = pageQueues.find((q) => q.id === queueId);
-      if (!target) return;
-      const remaining = pageQueues.filter((q) => q.id !== queueId);
-      setPageQueues(remaining);
-      if (activePageQueue?.id === queueId) {
-        setActivePageQueueId(remaining[0]?.id ?? null);
-        resetAutoAddSession();
-        setLastQueuedPage(null);
-        lastQueueShiftAnchorRef.current = null;
-      }
-      showToast(`Deleted queue "${target.name}".`);
-    },
-    [pageQueues, activePageQueue, showToast, resetAutoAddSession]
-  );
-
-  const handleAddQueuePages = useCallback(
-    (pagesToAdd: number[]) => {
-      if (!activePageQueue || pagesToAdd.length === 0) return;
-      const maxP = numPages > 0 ? numPages : undefined;
-      const cleanAdd = normalizeQueuePages(pagesToAdd, maxP);
-      if (cleanAdd.length === 0) return;
-      const targetId = activePageQueue.id;
-      const now = Date.now();
-
-      const session = autoAddOnScroll ? autoAddSessionRef.current : null;
-      if (session && numPages > 0) {
-        for (const p of cleanAdd) {
-          session.excludedPages.delete(p);
-        }
-        session.basePages = normalizeQueuePages([...session.basePages, ...cleanAdd], numPages);
-        const nextPages = computeAutoAddPages(session, currentPageRef.current, numPages);
-        setPageQueues((prev) =>
-          prev.map((q) => {
-            if (q.id !== targetId) return q;
-            if (arePageListsEqual(q.pages, nextPages)) return q;
-            return { ...q, pages: nextPages, updatedAt: now };
-          })
-        );
-        const addSet = new Set(cleanAdd);
-        setLastAutoAddSkippedPage((prev) => (prev !== null && addSet.has(prev) ? null : prev));
-      } else {
-        setPageQueues((prev) =>
-          prev.map((q) => {
-            if (q.id !== targetId) return q;
-            const merged = normalizeQueuePages([...q.pages, ...cleanAdd], maxP);
-            if (arePageListsEqual(q.pages, merged)) return q;
-            return { ...q, pages: merged, updatedAt: now };
-          })
-        );
-      }
-
-      const lastAdded = cleanAdd[cleanAdd.length - 1];
-      setLastQueuedPage(lastAdded);
-      lastQueueShiftAnchorRef.current = lastAdded;
-    },
-    [activePageQueue, numPages, autoAddOnScroll, computeAutoAddPages]
-  );
-
-  const handleToggleQueuePage = useCallback(
-    (pageNum: number, shiftKey = false) => {
-      if (!activePageQueue || numPages <= 0) return;
-      const clamped = Math.max(1, Math.min(numPages, Math.floor(pageNum)));
-      const targetId = activePageQueue.id;
-      const now = Date.now();
-      const session = autoAddOnScroll ? autoAddSessionRef.current : null;
-
-      if (shiftKey && lastQueueShiftAnchorRef.current !== null) {
-        const anchor = Math.max(1, Math.min(numPages, lastQueueShiftAnchorRef.current));
-        const minP = Math.min(anchor, clamped);
-        const maxP = Math.max(anchor, clamped);
-        const rangePages: number[] = [];
-        for (let p = minP; p <= maxP; p++) rangePages.push(p);
-        const rangeSet = new Set(rangePages);
-        const clickedAlreadyIn = activePageQueue.pages.includes(clamped);
-
-        if (session) {
-          const cur = Math.max(1, Math.min(numPages, currentPageRef.current));
-          const activeMin = Math.min(session.anchorPage, cur);
-          const activeMax = Math.max(session.anchorPage, cur);
-          if (clickedAlreadyIn) {
-            for (const p of rangePages) {
-              session.excludedPages.add(p);
-            }
-            setLastAutoAddSkippedPage(clamped);
-          } else {
-            const extraBase: number[] = [];
-            for (const p of rangePages) {
-              session.excludedPages.delete(p);
-              if (p < activeMin || p > activeMax) {
-                extraBase.push(p);
-              }
-            }
-            if (extraBase.length > 0) {
-              session.basePages = normalizeQueuePages([...session.basePages, ...extraBase], numPages);
-            }
-            setLastAutoAddSkippedPage((prev) =>
-              prev !== null && rangeSet.has(prev) ? null : prev
-            );
-          }
-          const nextPages = computeAutoAddPages(session, cur, numPages);
-          setPageQueues((prev) =>
-            prev.map((q) => {
-              if (q.id !== targetId) return q;
-              if (arePageListsEqual(q.pages, nextPages)) return q;
-              return { ...q, pages: nextPages, updatedAt: now };
-            })
-          );
-        } else {
-          setPageQueues((prev) =>
-            prev.map((q) => {
-              if (q.id !== targetId) return q;
-              const nextPages = clickedAlreadyIn
-                ? q.pages.filter((p) => !rangeSet.has(p))
-                : normalizeQueuePages([...q.pages, ...rangePages], numPages);
-              return { ...q, pages: nextPages, updatedAt: now };
-            })
-          );
-        }
-        lastQueueShiftAnchorRef.current = clamped;
-        if (!clickedAlreadyIn) {
-          setLastQueuedPage(clamped);
-        }
-        return;
-      }
-
-      const alreadyIn = activePageQueue.pages.includes(clamped);
-      if (session) {
-        const cur = Math.max(1, Math.min(numPages, currentPageRef.current));
-        const activeMin = Math.min(session.anchorPage, cur);
-        const activeMax = Math.max(session.anchorPage, cur);
-        if (alreadyIn) {
-          session.excludedPages.add(clamped);
-          setLastAutoAddSkippedPage(clamped);
-        } else {
-          session.excludedPages.delete(clamped);
-          if (clamped < activeMin || clamped > activeMax) {
-            session.basePages = normalizeQueuePages([...session.basePages, clamped], numPages);
-          }
-          setLastAutoAddSkippedPage((prev) => (prev === clamped ? null : prev));
-        }
-        const nextPages = computeAutoAddPages(session, cur, numPages);
-        setPageQueues((prev) =>
-          prev.map((q) => {
-            if (q.id !== targetId) return q;
-            if (arePageListsEqual(q.pages, nextPages)) return q;
-            return { ...q, pages: nextPages, updatedAt: now };
-          })
-        );
-      } else {
-        setPageQueues((prev) =>
-          prev.map((q) => {
-            if (q.id !== targetId) return q;
-            const nextPages = alreadyIn
-              ? q.pages.filter((p) => p !== clamped)
-              : normalizeQueuePages([...q.pages, clamped], numPages);
-            return { ...q, pages: nextPages, updatedAt: now };
-          })
-        );
-      }
-      lastQueueShiftAnchorRef.current = clamped;
-      if (!alreadyIn) {
-        setLastQueuedPage(clamped);
-      }
-    },
-    [activePageQueue, numPages, autoAddOnScroll, computeAutoAddPages]
-  );
-
-  const handleTogglePageInQueue = useCallback(
-    (pageNum: number, queueId?: string) => {
-      if (numPages <= 0) return;
-      const clamped = Math.max(1, Math.min(numPages, Math.floor(pageNum)));
-      const now = Date.now();
-
-      if (pageQueues.length === 0) {
-        const nextQueue: PageQueue = {
-          id: `pq-${now}-${Math.random().toString(36).slice(2, 7)}`,
-          name: 'Print Queue',
-          pages: [clamped],
-          createdAt: now,
-          updatedAt: now,
-        };
-        setPageQueues([nextQueue]);
-        setActivePageQueueId(nextQueue.id);
-        setLastQueuedPage(clamped);
-        lastQueueShiftAnchorRef.current = clamped;
-        showToast(`Added Page ${clamped} to "${nextQueue.name}".`);
-        return;
-      }
-
-      const targetQueue = queueId
-        ? pageQueues.find((q) => q.id === queueId)
-        : activePageQueue ?? pageQueues[0];
-      if (!targetQueue) return;
-
-      if (activePageQueue && targetQueue.id === activePageQueue.id && autoAddOnScroll) {
-        handleToggleQueuePage(clamped, false);
-        return;
-      }
-
-      const alreadyIn = targetQueue.pages.includes(clamped);
-      setPageQueues((prev) =>
-        prev.map((q) => {
-          if (q.id !== targetQueue.id) return q;
-          const nextPages = alreadyIn
-            ? q.pages.filter((p) => p !== clamped)
-            : normalizeQueuePages([...q.pages, clamped], numPages);
-          return { ...q, pages: nextPages, updatedAt: now };
-        })
-      );
-      if (activePageQueue?.id === targetQueue.id) {
-        lastQueueShiftAnchorRef.current = clamped;
-        if (!alreadyIn) setLastQueuedPage(clamped);
-      }
-      showToast(
-        alreadyIn
-          ? `Removed Page ${clamped} from "${targetQueue.name}".`
-          : `Added Page ${clamped} to "${targetQueue.name}".`
-      );
-    },
-    [numPages, pageQueues, activePageQueue, autoAddOnScroll, handleToggleQueuePage, showToast]
-  );
-
-  const handleToggleQueuePagesGroup = useCallback(
-    (groupPages: number[]) => {
-      if (!activePageQueue || groupPages.length === 0 || numPages <= 0) return;
-      const cleanGroup = normalizeQueuePages(groupPages, numPages);
-      if (cleanGroup.length === 0) return;
-      const targetId = activePageQueue.id;
-      const groupSet = new Set(cleanGroup);
-      const allQueued = cleanGroup.every((p) => activePageQueue.pages.includes(p));
-      const now = Date.now();
-      const session = autoAddOnScroll ? autoAddSessionRef.current : null;
-
-      if (session) {
-        const cur = Math.max(1, Math.min(numPages, currentPageRef.current));
-        const activeMin = Math.min(session.anchorPage, cur);
-        const activeMax = Math.max(session.anchorPage, cur);
-        if (allQueued) {
-          for (const p of cleanGroup) {
-            session.excludedPages.add(p);
-          }
-          setLastAutoAddSkippedPage(cleanGroup[0]);
-        } else {
-          const extraBase: number[] = [];
-          for (const p of cleanGroup) {
-            session.excludedPages.delete(p);
-            if (p < activeMin || p > activeMax) {
-              extraBase.push(p);
-            }
-          }
-          if (extraBase.length > 0) {
-            session.basePages = normalizeQueuePages([...session.basePages, ...extraBase], numPages);
-          }
-          setLastAutoAddSkippedPage((prev) =>
-            prev !== null && groupSet.has(prev) ? null : prev
-          );
-        }
-        const nextPages = computeAutoAddPages(session, cur, numPages);
-        setPageQueues((prev) =>
-          prev.map((q) => {
-            if (q.id !== targetId) return q;
-            if (arePageListsEqual(q.pages, nextPages)) return q;
-            return { ...q, pages: nextPages, updatedAt: now };
-          })
-        );
-      } else {
-        setPageQueues((prev) =>
-          prev.map((q) => {
-            if (q.id !== targetId) return q;
-            const nextPages = allQueued
-              ? q.pages.filter((p) => !groupSet.has(p))
-              : normalizeQueuePages([...q.pages, ...cleanGroup], numPages);
-            return { ...q, pages: nextPages, updatedAt: now };
-          })
-        );
-      }
-
-      if (!allQueued) {
-        const lastP = cleanGroup[cleanGroup.length - 1];
-        setLastQueuedPage(lastP);
-        lastQueueShiftAnchorRef.current = lastP;
-      }
-    },
-    [activePageQueue, numPages, autoAddOnScroll, computeAutoAddPages]
-  );
-
-  const handleClearActiveQueue = useCallback(() => {
-    if (!activePageQueue || (activePageQueue.pages.length === 0 && !autoAddOnScroll)) return;
-    const targetId = activePageQueue.id;
-    const now = Date.now();
-    resetAutoAddSession();
-    setPageQueues((prev) =>
-      prev.map((q) => (q.id === targetId ? { ...q, pages: [], updatedAt: now } : q))
-    );
-    setLastQueuedPage(null);
-    lastQueueShiftAnchorRef.current = null;
-  }, [activePageQueue, autoAddOnScroll, resetAutoAddSession]);
-
-  const handleToggleAutoAddOnScroll = useCallback(() => {
-    if (!activePageQueue || numPages <= 0) return;
-    if (autoAddOnScroll) {
-      resetAutoAddSession();
-      return;
-    }
-    const cur = Math.max(1, Math.min(numPages, currentPageRef.current));
-    const session = {
-      basePages: [...activePageQueue.pages],
-      anchorPage: cur,
-      excludedPages: new Set<number>(),
-    };
-    autoAddSessionRef.current = session;
-    setAutoAddAnchorPage(cur);
-    setLastAutoAddSkippedPage(null);
-    setAutoAddOnScroll(true);
-
-    const nextPages = computeAutoAddPages(session, cur, numPages);
-    const targetId = activePageQueue.id;
-    const now = Date.now();
-    setPageQueues((list) =>
-      list.map((q) => {
-        if (q.id !== targetId) return q;
-        if (arePageListsEqual(q.pages, nextPages)) return q;
-        return { ...q, pages: nextPages, updatedAt: now };
-      })
-    );
-    setLastQueuedPage(cur);
-    lastQueueShiftAnchorRef.current = cur;
-  }, [activePageQueue, numPages, autoAddOnScroll, resetAutoAddSession, computeAutoAddPages]);
-
-  const handleUpdatePageQueueHotkeys = useCallback((nextKeys: string[]) => {
-    savePageQueueHotkeys(nextKeys);
-    setPageQueueHotkeys(loadPageQueueHotkeys());
-  }, []);
-
-  // Rubber-band Auto-Add on Scroll: recomputes inclusive [anchorPage .. currentPage] union basePages minus excludedPages
-  useEffect(() => {
-    if (!pageQueueModeActive || !autoAddOnScroll || !activePageQueue || numPages <= 0) return;
-    const session = autoAddSessionRef.current;
-    if (!session) return;
-    const nextPages = computeAutoAddPages(session, currentPage, numPages);
-    const targetId = activePageQueue.id;
-    const now = Date.now();
-    setPageQueues((prev) =>
-      prev.map((q) => {
-        if (q.id !== targetId) return q;
-        if (arePageListsEqual(q.pages, nextPages)) return q;
-        return { ...q, pages: nextPages, updatedAt: now };
-      })
-    );
-    if (nextPages.includes(currentPage)) {
-      setLastQueuedPage(currentPage);
-      lastQueueShiftAnchorRef.current = currentPage;
-    }
-  }, [
-    currentPage,
-    pageQueueModeActive,
-    autoAddOnScroll,
-    activePageQueue?.id,
-    numPages,
-    computeAutoAddPages,
-  ]);
-
-  // Customizable Page Queue toggle hotkeys (Enter, Q, P by default)
-  useEffect(() => {
-    if (!pageQueueModeActive || !activePageQueue || pageQueueHotkeys.length === 0) return;
-    const onQueueHotkey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-
-      const hasBlockingModal =
-        rotateModalOpen ||
-        pageModalMode !== null ||
-        signatureStampsModalScope !== null ||
-        clipboardModalOpen ||
-        fixScanModalOpen ||
-        ocrOptionsModalOpen ||
-        snapSettingsOpen ||
-        adjustSnapModalState.open ||
-        presetModalOpen ||
-        capListModalTool !== null ||
-        savedTextModalOpen ||
-        Boolean(formFieldPropsAnnotId) ||
-        Boolean(passwordPromptState) ||
-        Boolean(exportDiagnostic) ||
-        Boolean(exportSanitizationNotice) ||
-        printModalOpen ||
-        insertionModalOpen;
-      if (hasBlockingModal) return;
-
-      const targetEl = e.target as HTMLElement | null;
-      const activeEl = document.activeElement as HTMLElement | null;
-      const isEditable = (el: HTMLElement | null): boolean => {
-        if (!el) return false;
-        if (el.isContentEditable) return true;
-        const tag = el.tagName;
-        return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-      };
-      if (isEditable(targetEl) || isEditable(activeEl)) return;
-
-      if (
-        e.key === 'Enter' &&
-        (activeEl?.tagName === 'BUTTON' ||
-          activeEl?.tagName === 'A' ||
-          Boolean(targetEl?.closest('button, a')))
-      ) {
-        return;
-      }
-
-      const pressed = normalizePageQueueHotkey(e.key);
-      if (!pressed) return;
-      const matched = pageQueueHotkeys.some((k) => k.toLowerCase() === pressed.toLowerCase());
-      if (!matched) return;
-
-      e.preventDefault();
-      handleToggleQueuePage(currentPageRef.current, false);
-    };
-
-    window.addEventListener('keydown', onQueueHotkey);
-    return () => window.removeEventListener('keydown', onQueueHotkey);
-  }, [
-    pageQueueModeActive,
-    activePageQueue,
-    pageQueueHotkeys,
-    handleToggleQueuePage,
-    rotateModalOpen,
-    pageModalMode,
-    signatureStampsModalScope,
-    clipboardModalOpen,
-    fixScanModalOpen,
-    ocrOptionsModalOpen,
-    snapSettingsOpen,
-    adjustSnapModalState.open,
-    presetModalOpen,
-    capListModalTool,
-    savedTextModalOpen,
-    formFieldPropsAnnotId,
-    passwordPromptState,
-    exportDiagnostic,
-    exportSanitizationNotice,
-    printModalOpen,
-    insertionModalOpen,
-  ]);
-
-  // Open Print Studio immediately with the active/selected Page Queue preselected (never auto-executes printing)
-  const handlePrintQueuedPages = (pages: number[], queueName: string) => {
-    if (
-      !pdfDoc ||
-      !pdfBytes ||
-      !activeDocTabId ||
-      isBusy ||
-      isRenderingExactPrint ||
-      Boolean(deskewJobsByTab[activeDocTabId])
-    ) {
-      return;
-    }
-    const sortedPages = normalizeQueuePages(pages, numPages > 0 ? numPages : undefined);
-    if (sortedPages.length === 0) return;
-
-    const baseSettings = resolveInitialPrintSettingsForTab(activeDocTabId);
-    const matchedQueueId =
-      activePageQueueId ||
-      pageQueues.find((q) => q.name === queueName)?.id ||
-      baseSettings.selectedQueueId;
-    const queuePrintSettings: PrintSettings = {
-      ...baseSettings,
-      scope: 'queue',
-      selectedQueueId: matchedQueueId,
-    };
-    printSettingsByTabRef.current[activeDocTabId] = queuePrintSettings;
-    setActivePrintSettings(queuePrintSettings);
-    setPrintModalOpen(true);
-  };
-
-  const handleExtractQueuedPages = async (
-    pages: number[],
-    destination: 'new-tab' | 'export'
-  ) => {
-    const rangeStr = formatPageRange(pages);
-    if (!rangeStr) return;
-    await handleExtractPages(rangeStr, destination);
-  };
-
-  const handleRotateQueuedPages = async (pages: number[], deltaDeg: number) => {
-    const sortedPages = normalizeQueuePages(pages, numPages > 0 ? numPages : undefined);
-    if (sortedPages.length === 0) return;
-    await rotatePagesInternal(
-      sortedPages,
-      deltaDeg,
-      `Rotated ${sortedPages.length} queued page(s) by ${deltaDeg > 0 ? `+${deltaDeg}` : deltaDeg}°`
-    );
-  };
-
-  const handleDeleteQueuedPages = async (pages: number[], queueName: string) => {
-    const sortedPages = normalizeQueuePages(pages, numPages > 0 ? numPages : undefined);
-    if (sortedPages.length === 0) return;
-    if (sortedPages.length >= numPages) {
-      showToast('Cannot delete all pages from the document.');
-      return;
-    }
-    const rangeStr = formatPageRange(sortedPages);
-    const confirmed = window.confirm(
-      `Delete ${sortedPages.length} queued page${sortedPages.length === 1 ? '' : 's'} (${rangeStr}) from "${queueName}" in ${fileName || 'this document'}?`
-    );
-    if (!confirmed) return;
-    await handleDeletePages(rangeStr);
+  pageQueueDelegatesRef.current = {
+    isRenderingExactPrint,
+    printSettingsByTabRef,
+    setActivePrintSettings,
+    resolveInitialPrintSettingsForTab,
+    handleExtractPages,
+    rotatePagesInternal,
+    handleDeletePages,
   };
 
   useEffect(() => {
