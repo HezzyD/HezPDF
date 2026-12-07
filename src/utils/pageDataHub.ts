@@ -151,20 +151,26 @@ export function hydratePageUniversalDataFromDesktop(
         : 10;
     const x = Number(it.x) || 0;
     const y = Number(it.y) || 0;
+    const angleDeg = Number.isFinite(it.angleDeg) ? it.angleDeg : 0;
+    const rad = (-angleDeg * Math.PI) / 180;
+    const cosA = Math.cos(rad) * fontSizePt;
+    const sinA = Math.sin(rad) * fontSizePt;
+    const itemWidth = Number(it.width) || 0;
+    const itemRawWidth = Number(it.rawWidth) || itemWidth;
 
     textItems[i] = {
       str: it.str,
       strLower: it.str.toLowerCase(),
       x,
       y,
-      width: Number(it.width) || 0,
+      width: itemWidth,
       height: Number(it.height) || fontSizePt,
       fontSizePt,
-      angleDeg: Number.isFinite(it.angleDeg) ? it.angleDeg : 0,
+      angleDeg,
       fontName: it.fontName || '',
       hasEOL: Boolean(it.hasEOL),
-      transform: [fontSizePt, 0, 0, fontSizePt, x, pageH - y],
-      rawWidth: Number(it.rawWidth) || 0,
+      transform: [cosA, sinA, -sinA || 0, cosA, x, pageH - y],
+      rawWidth: itemRawWidth,
       ...(it.fontFamily ? { fontFamily: it.fontFamily } : {}),
       ...(it.isBold !== undefined ? { isBold: Boolean(it.isBold) } : {}),
       ...(it.isItalic !== undefined ? { isItalic: Boolean(it.isItalic) } : {}),
@@ -218,31 +224,37 @@ export function fetchPageUniversalDataViaDesktop(
   }
 
   const desktop = getDesktopBridge();
-  if (!desktop?.extractPageText || !pageRenderCache.isPdfiumDocRegistered(tabId, revision)) {
+  if (!desktop?.extractPageText) {
     return Promise.resolve(null);
   }
 
-  const pageKey = makePageKey(tabId, revision, pageNumber);
+  const pdfiumRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+  const pageKey = makePageKey(tabId, pdfiumRev, pageNumber);
   const inFlight = inFlightDesktopText.get(pageKey);
   if (inFlight) {
     return inFlight;
   }
 
   const extractFn = desktop.extractPageText;
-  const promise = extractFn({
-    docKey: tabId,
-    revision,
-    pageIndex: Math.max(0, pageNumber - 1),
-  })
-    .then((raw) => {
-      if (!raw) return null;
-      const hydrated = hydratePageUniversalDataFromDesktop(tabId, revision, {
-        ...raw,
-        pageNumber: raw.pageNumber || pageNumber,
-      });
-      notifyDocSubscribers(tabId, revision);
-      return hydrated;
-    })
+  const promise = (async () => {
+    await pageRenderCache.waitForPdfiumDocRegistered(tabId, pdfiumRev);
+    const activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+    const raw = await extractFn({
+      docKey: tabId,
+      revision: activeRev,
+      pageIndex: Math.max(0, pageNumber - 1),
+    });
+    if (!raw) return null;
+    const hydrated = hydratePageUniversalDataFromDesktop(tabId, revision, {
+      ...raw,
+      pageNumber: raw.pageNumber || pageNumber,
+    });
+    if (activeRev !== revision) {
+      storePageUniversalData(tabId, activeRev, hydrated);
+    }
+    notifyDocSubscribers(tabId, revision);
+    return hydrated;
+  })()
     .catch(() => null)
     .finally(() => {
       if (inFlightDesktopText.get(pageKey) === promise) {
@@ -677,7 +689,12 @@ export function startUniversalIndexPass(options: StartUniversalIndexPassOptions)
 
   const docKey = makeDocKey(tabId, revision);
   const desktop = getDesktopBridge();
-  if (desktop?.extractPageText && pageRenderCache.isPdfiumDocRegistered(tabId, revision)) {
+  if (
+    desktop?.extractPageText &&
+    (pageRenderCache.isPdfiumAvailable() ||
+      pageRenderCache.isPdfiumDocRegistered(tabId, revision) ||
+      Boolean(desktop.openPdfDiskFast || desktop.renderPageRgba))
+  ) {
     const currentActive = activePassByTab.get(tabId);
     if (currentActive) {
       currentActive.controller.abort();

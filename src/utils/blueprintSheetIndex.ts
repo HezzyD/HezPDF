@@ -2199,14 +2199,19 @@ async function runDesktopOutlineAndTitleBlockPass(
 
   const run = async (): Promise<boolean> => {
     const desktop = getDesktopBridge();
-    if (!desktop?.getDocOutlineAndLabels || !pageRenderCache.isPdfiumDocRegistered(tabId, revision)) {
+    if (!desktop?.getDocOutlineAndLabels) {
       return false;
     }
+
+    const initialPdfiumRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+    await pageRenderCache.waitForPdfiumDocRegistered(tabId, initialPdfiumRev);
+    if (signal?.aborted) return false;
+    const pdfiumRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
 
     let updated = false;
 
     if (!entry.outlineLoaded || !entry.pageLabelsLoaded) {
-      const res = await desktop.getDocOutlineAndLabels({ docKey: tabId, revision });
+      const res = await desktop.getDocOutlineAndLabels({ docKey: tabId, revision: pdfiumRev });
       if (signal?.aborted) return false;
       const outlines = Array.isArray(res?.outlines) ? res.outlines : [];
       const pageLabels = Array.isArray(res?.pageLabels) ? res.pageLabels : [];
@@ -2235,8 +2240,7 @@ async function runDesktopOutlineAndTitleBlockPass(
     if (
       !allTitledByOutline &&
       !entry.desktopTitleBlockBatchDone &&
-      desktop.extractTitleBlockTextBatch &&
-      pageRenderCache.isPdfiumDocRegistered(tabId, revision)
+      desktop.extractTitleBlockTextBatch
     ) {
       const missingPages: number[] = [];
       for (let p = 1; p <= numPages; p++) {
@@ -2256,10 +2260,11 @@ async function runDesktopOutlineAndTitleBlockPass(
         if (signal?.aborted) break;
         const batchPages = missingPages.slice(start, start + DESKTOP_TITLEBLOCK_BATCH_SIZE);
         const pageIndices = batchPages.map((p) => Math.max(0, p - 1));
+        const activeBatchRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
 
         const batchResults = await desktop.extractTitleBlockTextBatch({
           docKey: tabId,
-          revision,
+          revision: activeBatchRev,
           pageIndices,
         });
         if (signal?.aborted) break;
@@ -2340,7 +2345,7 @@ export async function loadBlueprintOutlineAndSampleSidebar(
   const desktop = getDesktopBridge();
 
   // Native PDFium desktop path: non-blocking outlines, page labels, and 10-page title-block batch streaming (zero PDF.js calls)
-  if (desktop?.getDocOutlineAndLabels && pageRenderCache.isPdfiumDocRegistered(tabId, revision)) {
+  if (desktop?.getDocOutlineAndLabels) {
     try {
       return await runDesktopOutlineAndTitleBlockPass(tabId, revision, numPages, entry, signal);
     } catch {
@@ -2871,7 +2876,6 @@ export async function runNeighborGuidedTitleBlockOcr(
     const desktop = getDesktopBridge();
     if (
       desktop?.getDocOutlineAndLabels &&
-      pageRenderCache.isPdfiumDocRegistered(tabId, revision) &&
       (!entry.outlineLoaded ||
         !entry.pageLabelsLoaded ||
         (!entry.desktopTitleBlockBatchDone && Boolean(desktop.extractTitleBlockTextBatch)))

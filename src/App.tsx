@@ -1819,6 +1819,8 @@ export default function App() {
     setSearchMatches,
     activeMatchIdx,
     setActiveMatchIdx,
+    isSearching,
+    lastCompletedQueryRef,
     searchFocusNonce,
     setSearchFocusNonce,
     searchHasUnocrdScannedPage,
@@ -10470,13 +10472,21 @@ export default function App() {
               }}
             />
           )}
-          {searchOpen && docTabs.length > 0 && pdfDoc && (
+          {searchOpen && docTabs.length > 0 && (pdfDoc || numPages > 0) && (
             <SearchHighlightBar
               query={searchQuery}
               onQueryChange={setSearchQuery}
-              matchCount={searchMatches.length}
+              matchCount={
+                !isSearching && lastCompletedQueryRef.current === searchQuery.trim()
+                  ? searchMatches.length
+                  : 0
+              }
               activeMatchIndex={activeMatchIdx}
-              matches={searchMatches}
+              matches={
+                !isSearching && lastCompletedQueryRef.current === searchQuery.trim()
+                  ? searchMatches
+                  : []
+              }
               activeIndex={activeMatchIdx}
               focusNonce={searchFocusNonce}
               showScannedOcrPrompt={searchHasUnocrdScannedPage}
@@ -10484,20 +10494,39 @@ export default function App() {
               onRunOcrForSearch={handleRunQuickOcr}
               onRunOcrModeForSearch={(mode) => handleRunOcrSpeedMode(mode)}
               onPrev={() => {
-                if (searchMatches.length === 0) return;
+                if (
+                  isSearching ||
+                  lastCompletedQueryRef.current !== searchQuery.trim() ||
+                  searchMatches.length === 0
+                ) {
+                  return;
+                }
                 const nextIdx =
                   (activeMatchIdx - 1 + searchMatches.length) % searchMatches.length;
                 setActiveMatchIdx(nextIdx);
                 scrollToSearchMatch(searchMatches[nextIdx]);
               }}
               onNext={() => {
-                if (searchMatches.length === 0) return;
+                if (
+                  isSearching ||
+                  lastCompletedQueryRef.current !== searchQuery.trim() ||
+                  searchMatches.length === 0
+                ) {
+                  return;
+                }
                 const nextIdx = (activeMatchIdx + 1) % searchMatches.length;
                 setActiveMatchIdx(nextIdx);
                 scrollToSearchMatch(searchMatches[nextIdx]);
               }}
               onJumpToMatchIndex={(index) => {
-                if (index < 0 || index >= searchMatches.length) return;
+                if (
+                  isSearching ||
+                  lastCompletedQueryRef.current !== searchQuery.trim() ||
+                  index < 0 ||
+                  index >= searchMatches.length
+                ) {
+                  return;
+                }
                 setActiveMatchIdx(index);
                 scrollToSearchMatch(searchMatches[index]);
               }}
@@ -10597,9 +10626,34 @@ export default function App() {
                   {(() => {
                     const activeTabKey = activeDocTabId || 'default';
                     const vpClientW = viewportSize.width || viewportRef.current?.clientWidth || 0;
+                    const activeDomSel =
+                      typeof window !== 'undefined' ? window.getSelection() : null;
+                    const hasActiveDomSelection = Boolean(
+                      activeDomSel && !activeDomSel.isCollapsed && activeDomSel.rangeCount > 0
+                    );
+                    const anchorEl =
+                      hasActiveDomSelection && activeDomSel?.anchorNode
+                        ? activeDomSel.anchorNode.nodeType === Node.ELEMENT_NODE
+                          ? (activeDomSel.anchorNode as HTMLElement)
+                          : activeDomSel.anchorNode.parentElement
+                        : null;
+                    const focusEl =
+                      hasActiveDomSelection && activeDomSel?.focusNode
+                        ? activeDomSel.focusNode.nodeType === Node.ELEMENT_NODE
+                          ? (activeDomSel.focusNode as HTMLElement)
+                          : activeDomSel.focusNode.parentElement
+                        : null;
                     return Array.from({ length: numPages }, (_, i) => i + 1).map((pageNum) => {
+                      const pageEl = pageRefs.current[pageNum];
+                      const hasSelectionOnPage = Boolean(
+                        hasActiveDomSelection &&
+                          pageEl &&
+                          ((anchorEl && pageEl.contains(anchorEl)) ||
+                            (focusEl && pageEl.contains(focusEl)))
+                      );
                       const isInVirtualWindow =
-                        pageNum >= virtualWindow.start && pageNum <= virtualWindow.end;
+                        (pageNum >= virtualWindow.start && pageNum <= virtualWindow.end) ||
+                        hasSelectionOnPage;
                       const dim = pageDimensions[pageNum] || pageDimensions[1] || {
                         width: 612,
                         height: 792,

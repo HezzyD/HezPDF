@@ -456,9 +456,10 @@ class PageRenderCacheManager {
     if (
       existing &&
       existing.revision === revision &&
-      existing.mode === mode &&
-      ((mode === 'path' && existing.path === trimmedPath) ||
-        (mode === 'bytes' && existing.bytesRef === bytes))
+      ((existing.mode === 'path' && existing.ready) ||
+        (existing.mode === mode &&
+          ((mode === 'path' && existing.path === trimmedPath) ||
+            (mode === 'bytes' && existing.bytesRef === bytes))))
     ) {
       return existing.ready ? true : existing.promise;
     }
@@ -545,6 +546,18 @@ class PageRenderCacheManager {
     }
   }
 
+  public getPdfiumDocRevision(docKey: string, fallbackRevision: number): number {
+    const entry = this.pdfiumRegisteredDocs.get(docKey);
+    if (entry && entry.revision > 0) {
+      return entry.revision;
+    }
+    const tabRev = this.tabRevisionById.get(docKey);
+    if (typeof tabRev === 'number' && tabRev > 0) {
+      return tabRev;
+    }
+    return fallbackRevision > 0 ? fallbackRevision : 1;
+  }
+
   public isPdfiumDocRegistered(docKey: string, revision: number): boolean {
     if (!this.pdfiumAvailable) return false;
     const entry = this.pdfiumRegisteredDocs.get(docKey);
@@ -553,7 +566,12 @@ class PageRenderCacheManager {
 
   public async waitForPdfiumDocRegistered(docKey: string, revision: number): Promise<boolean> {
     const immediateEntry = this.pdfiumRegisteredDocs.get(docKey);
-    if (this.pdfiumAvailable && immediateEntry && immediateEntry.revision === revision && immediateEntry.ready) {
+    if (
+      this.pdfiumAvailable &&
+      immediateEntry &&
+      (immediateEntry.revision === revision || revision <= 0) &&
+      immediateEntry.ready
+    ) {
       return true;
     }
     if (this.engineStatusInitPromise) {
@@ -561,11 +579,11 @@ class PageRenderCacheManager {
     }
     if (!this.pdfiumAvailable) return false;
     const entry = this.pdfiumRegisteredDocs.get(docKey);
-    if (!entry || entry.revision !== revision) return false;
-    if (entry.ready) return true;
+    if (!entry) return false;
+    if (entry.ready && (entry.revision === revision || entry.revision > 0)) return true;
     const ok = await entry.promise;
     const latest = this.pdfiumRegisteredDocs.get(docKey);
-    return Boolean(ok && latest && latest.revision === revision && latest.ready);
+    return Boolean(ok && latest && latest.ready);
   }
 
   public async renderPageToImageBitmapViaPdfium(

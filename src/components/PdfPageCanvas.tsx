@@ -1511,7 +1511,16 @@ const MemoizedTextSpanList = React.memo<MemoizedTextSpanListProps>(
               top: `${sp.topPct}%`,
               fontSize: `${sp.fontSizePt}px`,
               fontFamily: 'sans-serif',
-              transform: `scaleX(${sp.scaleX})${sp.angleDeg ? ` rotate(${sp.angleDeg}deg)` : ''}`,
+              ...(Math.abs(sp.angleDeg) > 1
+                ? {
+                    height: `${sp.fontSizePt}px`,
+                    lineHeight: 1,
+                    transformOrigin: '0% 100%',
+                    transform: `rotate(${sp.angleDeg}deg) scaleX(${sp.scaleX})`,
+                  }
+                : {
+                    transform: `scaleX(${sp.scaleX})${sp.angleDeg ? ` rotate(${sp.angleDeg}deg)` : ''}`,
+                  }),
             }}
           >
             {sp.str}
@@ -1547,7 +1556,16 @@ const MemoizedTextSpanList = React.memo<MemoizedTextSpanListProps>(
               top: `${sp.topPct}%`,
               fontSize: `${sp.fontSizePt}px`,
               fontFamily: 'sans-serif',
-              transform: `scaleX(${sp.scaleX})${sp.angleDeg ? ` rotate(${sp.angleDeg}deg)` : ''}`,
+              ...(Math.abs(sp.angleDeg) > 1
+                ? {
+                    height: `${sp.fontSizePt}px`,
+                    lineHeight: 1,
+                    transformOrigin: '0% 100%',
+                    transform: `rotate(${sp.angleDeg}deg) scaleX(${sp.scaleX})`,
+                  }
+                : {
+                    transform: `scaleX(${sp.scaleX})${sp.angleDeg ? ` rotate(${sp.angleDeg}deg)` : ''}`,
+                  }),
             }}
           >
             {sp.str}
@@ -3078,6 +3096,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const [hasHandTextSelection, setHasHandTextSelection] = useState<boolean>(false);
   const hasHandTextSelectionRef = useRef<boolean>(false);
   hasHandTextSelectionRef.current = hasHandTextSelection;
+  const [hasActiveLayerSelection, setHasActiveLayerSelection] = useState<boolean>(false);
+  const hasActiveLayerSelectionRef = useRef<boolean>(false);
+  hasActiveLayerSelectionRef.current = hasActiveLayerSelection;
   const handTextHoverTimerRef = useRef<number | null>(null);
   const hoveredTextSpanRef = useRef<HTMLElement | null>(null);
   const [isViewportHandPanning, setIsViewportHandPanning] = useState<boolean>(false);
@@ -3139,20 +3160,29 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       hasHandTextSelectionRef.current = false;
       setHasHandTextSelection(false);
     }
+    if (hasActiveLayerSelectionRef.current) {
+      hasActiveLayerSelectionRef.current = false;
+      setHasActiveLayerSelection(false);
+    }
     textLayerRef.current?.classList.remove('has-selection');
   }, []);
 
   const syncHandTextSelection = useCallback(() => {
+    const hasLayerSel = hasNonCollapsedSelectionInLayer();
+    if (hasLayerSel !== hasActiveLayerSelectionRef.current) {
+      hasActiveLayerSelectionRef.current = hasLayerSel;
+      setHasActiveLayerSelection(hasLayerSel);
+    }
     const next =
       activeToolRef.current === 'hand' &&
       !isViewportHandPanningRef.current &&
-      hasNonCollapsedSelectionInLayer();
+      hasLayerSel;
     if (next !== hasHandTextSelectionRef.current) {
       hasHandTextSelectionRef.current = next;
       setHasHandTextSelection(next);
     }
     if (textLayerRef.current) {
-      textLayerRef.current.classList.toggle('has-selection', next);
+      textLayerRef.current.classList.toggle('has-selection', next || hasLayerSel);
     }
   }, [hasNonCollapsedSelectionInLayer]);
 
@@ -3299,9 +3329,28 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   }, [allPageOcrBlocks, baseSize.height, baseSize.width, pageNumber, textSpans]);
 
   const visibleNativeSpans = useMemo<TextSpanItem[]>(() => {
+    const selectedKeys = new Set<string>();
+    const layerEl = textLayerRef.current;
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+    if (layerEl && sel && !sel.isCollapsed && sel.rangeCount > 0) {
+      const nativeNodes = layerEl.querySelectorAll<HTMLElement>('span[data-text-span="native"]');
+      for (let nIdx = 0; nIdx < nativeNodes.length; nIdx++) {
+        const node = nativeNodes[nIdx];
+        try {
+          if (sel.containsNode(node, true)) {
+            const itemIdxAttr = node.getAttribute('data-item-idx');
+            if (itemIdxAttr !== null) {
+              selectedKeys.add(`span-${pageNumber}-${itemIdxAttr}`);
+            }
+          }
+        } catch {
+          // ignore detached nodes
+        }
+      }
+    }
     const filtered =
       suppressedNativeKeys.size > 0
-        ? textSpans.filter((sp) => !suppressedNativeKeys.has(sp.key))
+        ? textSpans.filter((sp) => !suppressedNativeKeys.has(sp.key) || selectedKeys.has(sp.key))
         : textSpans;
     if (filtered.length === 0) return filtered;
     if (filtered.length === 1) {
@@ -3552,7 +3601,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     }
     const desktop = getDesktopBridge();
     const canUseDesktopText = Boolean(
-      desktop?.extractPageText && pageRenderCache.isPdfiumDocRegistered(docKey, docRevision)
+      desktop?.extractPageText &&
+        (pageRenderCache.isPdfiumAvailable() ||
+          pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) ||
+          Boolean(desktop.openPdfDiskFast || desktop.renderPageRgba))
     );
     if (!canUseDesktopText && (!pdfDoc || isPdfDocDestroyed(pdfDoc))) {
       return;
@@ -3577,11 +3629,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
         let page: PDFPageProxy | null = null;
 
-        if (
-          !hubData &&
-          desktop?.extractPageText &&
-          pageRenderCache.isPdfiumDocRegistered(docKey, docRevision)
-        ) {
+        if (!hubData && desktop?.extractPageText) {
           const desktopData = await fetchPageUniversalDataViaDesktop(
             docKey,
             docRevision,
@@ -3637,9 +3685,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         for (let idx = 0; idx < hubData.textItems.length; idx++) {
           const item = hubData.textItems[idx];
           if (!item.str) continue;
-          const fontHeight = Math.max(4, item.height);
+          const angleDeg = Number.isFinite(item.angleDeg) ? item.angleDeg : 0;
+          const isRotated = Math.abs(angleDeg) > 1;
+          const fontHeight = Math.max(
+            4,
+            isRotated && item.fontSizePt > 0 ? item.fontSizePt : item.height
+          );
+          const targetWidthPt =
+            item.rawWidth > 0 ? item.rawWidth : item.width > 0 ? item.width : 0;
           const leftPt = item.x;
-          const topPt = item.y - fontHeight * 0.85;
+          const topPt = isRotated ? item.y - fontHeight : item.y - fontHeight * 0.85;
 
           let scaleX = 1;
           let measuredWidth = 0;
@@ -3649,18 +3704,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               measureCtx.font = fontSpec;
               lastMeasureFont = fontSpec;
             }
-            if (item.rawWidth > 0) {
+            if (targetWidthPt > 0) {
               measuredWidth = measureCtx.measureText(item.str).width;
               if (measuredWidth > 0.5) {
-                scaleX = item.rawWidth / measuredWidth;
+                scaleX = targetWidthPt / measuredWidth;
               }
             }
           }
 
           const clampedScaleX = Math.max(0.2, Math.min(12, scaleX));
           const renderedWidthPt =
-            item.rawWidth > 0
-              ? item.rawWidth
+            targetWidthPt > 0
+              ? targetWidthPt
               : measureCtx
               ? (measuredWidth || measureCtx.measureText(item.str).width) * clampedScaleX
               : item.str.length * fontHeight * 0.52;
@@ -3673,7 +3728,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             topPct: (topPt / pageH) * 100,
             fontSizePt: fontHeight,
             scaleX: clampedScaleX,
-            angleDeg: Number.isFinite(item.angleDeg) ? item.angleDeg : 0,
+            angleDeg,
             widthPct: (renderedWidthPt / pageW) * 100,
             hasEOL: item.hasEOL,
           });
@@ -10289,6 +10344,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
     let settleTimer: number | null = null;
     const onScroll = () => {
+      if (hasActiveLayerSelectionRef.current || hasNonCollapsedSelectionInLayer()) {
+        return;
+      }
       if (!blueprintViewportMovingRef.current) {
         blueprintViewportMovingRef.current = true;
         setBlueprintViewportMoving(true);
@@ -10312,7 +10370,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         window.clearTimeout(settleTimer);
       }
     };
-  }, [isBlueprintMode, isPrimaryPage]);
+  }, [isBlueprintMode, isPrimaryPage, hasNonCollapsedSelectionInLayer]);
 
   const isBlueprintTextFastWake =
     activeTool === 'text-select' ||
@@ -10336,10 +10394,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     return () => window.clearTimeout(timer);
   }, [canMountBlueprintTextNow, isBlueprintTextFastWake, scale]);
 
+  const liveHasLayerSelection =
+    hasActiveLayerSelection || hasHandTextSelection || hasNonCollapsedSelectionInLayer();
+
   const shouldMountTextLayer = !isBlueprintMode
     ? true
-    : canMountBlueprintTextNow &&
-      (isBlueprintTextFastWake || (scale >= 0.75 && blueprintTextIdleReady));
+    : liveHasLayerSelection ||
+      (canMountBlueprintTextNow &&
+        (isBlueprintTextFastWake || (scale >= 0.75 && blueprintTextIdleReady)));
 
   const hasMountedTextSpans = useMemo(
     () =>
@@ -10381,12 +10443,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
   }, [cancelHandTextHover, clearPdfTextLayerSelection]);
 
-  // Keep active non-collapsed DOM text selection tracked in Hand mode so leaving the text span keeps it highlighted
+  // Keep active non-collapsed DOM text selection tracked in text layer so scrolling or leaving the text span keeps it highlighted and mounted
   useEffect(() => {
-    if (activeTool !== 'hand' || !hasMountedTextSpans) {
+    if (!hasMountedTextSpans) {
       if (hasHandTextSelectionRef.current) {
         hasHandTextSelectionRef.current = false;
         setHasHandTextSelection(false);
+      }
+      if (hasActiveLayerSelectionRef.current) {
+        hasActiveLayerSelectionRef.current = false;
+        setHasActiveLayerSelection(false);
       }
       textLayerRef.current?.classList.remove('has-selection');
       return;
