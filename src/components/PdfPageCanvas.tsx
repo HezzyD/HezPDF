@@ -3073,6 +3073,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const [isHandTextHoverSettled, setIsHandTextHoverSettled] = useState<boolean>(false);
   const isHandTextHoverSettledRef = useRef<boolean>(false);
   isHandTextHoverSettledRef.current = isHandTextHoverSettled;
+  const [hasHandTextSelection, setHasHandTextSelection] = useState<boolean>(false);
+  const hasHandTextSelectionRef = useRef<boolean>(false);
+  hasHandTextSelectionRef.current = hasHandTextSelection;
   const handTextHoverTimerRef = useRef<number | null>(null);
   const hoveredTextSpanRef = useRef<HTMLElement | null>(null);
   const [isViewportHandPanning, setIsViewportHandPanning] = useState<boolean>(false);
@@ -3080,6 +3083,76 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   isViewportHandPanningRef.current = isViewportHandPanning;
   const onHandTextHoverChangeRef = useRef(onHandTextHoverChange);
   onHandTextHoverChangeRef.current = onHandTextHoverChange;
+
+  const hasNonCollapsedSelectionInLayer = useCallback((): boolean => {
+    const layerEl = textLayerRef.current;
+    if (!layerEl) return false;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+    for (let i = 0; i < sel.rangeCount; i++) {
+      const range = sel.getRangeAt(i);
+      if (range.collapsed) continue;
+      try {
+        if (
+          layerEl.contains(range.startContainer) ||
+          layerEl.contains(range.endContainer) ||
+          range.intersectsNode(layerEl)
+        ) {
+          return true;
+        }
+      } catch {
+        // Ignore detached range nodes
+      }
+    }
+    return false;
+  }, []);
+
+  const clearPdfTextLayerSelection = useCallback(() => {
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+      const inTextLayer = (node: Node | null): boolean => {
+        if (!node) return false;
+        const el =
+          node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
+        return Boolean(el?.closest('.pdf-text-layer'));
+      };
+      let matches = inTextLayer(sel.anchorNode) || inTextLayer(sel.focusNode);
+      if (!matches) {
+        for (let i = 0; i < sel.rangeCount; i++) {
+          const range = sel.getRangeAt(i);
+          if (
+            !range.collapsed &&
+            (inTextLayer(range.startContainer) || inTextLayer(range.endContainer))
+          ) {
+            matches = true;
+            break;
+          }
+        }
+      }
+      if (matches) {
+        sel.removeAllRanges();
+      }
+    }
+    if (hasHandTextSelectionRef.current) {
+      hasHandTextSelectionRef.current = false;
+      setHasHandTextSelection(false);
+    }
+    textLayerRef.current?.classList.remove('has-selection');
+  }, []);
+
+  const syncHandTextSelection = useCallback(() => {
+    const next =
+      activeToolRef.current === 'hand' &&
+      !isViewportHandPanningRef.current &&
+      hasNonCollapsedSelectionInLayer();
+    if (next !== hasHandTextSelectionRef.current) {
+      hasHandTextSelectionRef.current = next;
+      setHasHandTextSelection(next);
+    }
+    if (textLayerRef.current) {
+      textLayerRef.current.classList.toggle('has-selection', next);
+    }
+  }, [hasNonCollapsedSelectionInLayer]);
 
   const cancelHandTextHover = useCallback(
     (resetSettled = true) => {
@@ -3089,14 +3162,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
       hoveredTextSpanRef.current = null;
       if (resetSettled && isHandTextHoverSettledRef.current) {
+        syncHandTextSelection();
         isHandTextHoverSettledRef.current = false;
         setIsHandTextHoverSettled(false);
         textLayerRef.current?.removeAttribute('data-hand-text-ready');
-        textLayerRef.current?.classList.remove('hand-text-ready');
+        textLayerRef.current?.classList.remove('hand-text-ready', 'selecting');
         onHandTextHoverChangeRef.current?.(pageNumberRef.current, false);
       }
     },
-    []
+    [syncHandTextSelection]
   );
 
   useEffect(() => {
@@ -3106,6 +3180,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         handTextHoverTimerRef.current = null;
       }
       hoveredTextSpanRef.current = null;
+      hasHandTextSelectionRef.current = false;
       if (isHandTextHoverSettledRef.current || isTextSelectingInHandRef.current) {
         isHandTextHoverSettledRef.current = false;
         isTextSelectingInHandRef.current = false;
@@ -8095,6 +8170,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const handleTextLayerMouseUp = useCallback(() => {
     isTextSelectingInHandRef.current = false;
     setIsTextSelectingInHand(false);
+    syncHandTextSelection();
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
     const textLayerEl = textLayerRef.current;
@@ -8205,6 +8281,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     onSelectAnnotations,
     pageNumber,
     pdfDoc,
+    syncHandTextSelection,
     textSelectCopyFormat,
     widthPx,
   ]);
@@ -9414,6 +9491,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         setEditingAnnotId(null);
         return;
       }
+      clearPdfTextLayerSelection();
+      if (hitTextSpan) {
+        e.preventDefault();
+      }
       cancelHandTextHover(true);
       if (selectedAnnotationIds.length > 0) {
         onSelectAnnotations([]);
@@ -9759,6 +9840,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     if (editingAnnotId === annot.id) return;
     e.stopPropagation();
     if (activeTool === 'hand') {
+      clearPdfTextLayerSelection();
       onHandInteractionTarget?.('annotation');
     }
 
@@ -10199,6 +10281,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       setIsViewportHandPanning(true);
       isTextSelectingInHandRef.current = false;
       setIsTextSelectingInHand(false);
+      clearPdfTextLayerSelection();
       cancelHandTextHover(true);
     };
     const onPanEnd = () => {
@@ -10216,7 +10299,24 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       vpEl.removeEventListener('hez-hand-pan-start', onPanStart);
       vpEl.removeEventListener('hez-hand-pan-end', onPanEnd);
     };
-  }, [cancelHandTextHover]);
+  }, [cancelHandTextHover, clearPdfTextLayerSelection]);
+
+  // Keep active non-collapsed DOM text selection tracked in Hand mode so leaving the text span keeps it highlighted
+  useEffect(() => {
+    if (activeTool !== 'hand' || !hasMountedTextSpans) {
+      if (hasHandTextSelectionRef.current) {
+        hasHandTextSelectionRef.current = false;
+        setHasHandTextSelection(false);
+      }
+      textLayerRef.current?.classList.remove('has-selection');
+      return;
+    }
+    syncHandTextSelection();
+    document.addEventListener('selectionchange', syncHandTextSelection);
+    return () => {
+      document.removeEventListener('selectionchange', syncHandTextSelection);
+    };
+  }, [activeTool, hasMountedTextSpans, syncHandTextSelection]);
 
   // Reset Hand text-hover / selection state when leaving Hand mode, unmounting text spans, or hovering an annotation
   useEffect(() => {
@@ -10248,6 +10348,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     const onWindowPointerUp = (e: PointerEvent) => {
       isTextSelectingInHandRef.current = false;
       setIsTextSelectingInHand(false);
+      syncHandTextSelection();
+      textLayerRef.current?.classList.remove('selecting');
       const targetEl = e.target as HTMLElement | null;
       const stillOnSpan =
         targetEl &&
@@ -10263,7 +10365,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       window.removeEventListener('pointerup', onWindowPointerUp);
       window.removeEventListener('pointercancel', onWindowPointerUp);
     };
-  }, [isTextSelectingInHand, cancelHandTextHover]);
+  }, [isTextSelectingInHand, cancelHandTextHover, syncHandTextSelection]);
 
   const handleHandTextPointerEvent = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -10329,7 +10431,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           textLayerRef.current?.setAttribute('data-hand-text-ready', 'true');
           textLayerRef.current?.classList.add('hand-text-ready');
           onHandTextHoverChangeRef.current?.(pageNumberRef.current, true);
-        }, 150);
+        }, 500);
       }
     },
     [
@@ -10351,6 +10453,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     !inspectorPickActive &&
     (isHandTextHoverSettled || isTextSelectingInHand);
 
+  const isHandTextSelectionPreserved =
+    activeTool === 'hand' &&
+    hasMountedTextSpans &&
+    !isViewportHandPanning &&
+    hasHandTextSelection;
+
   const cursorClass =
     inspectorPickActive || pendingCursorPaste || isColumnSelectArmed
       ? 'cursor-crosshair'
@@ -10368,8 +10476,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     activeTool === 'highlight' ? 'highlight-mode' : '',
     isHandTextModeActive ? 'hand-text-ready' : '',
     isTextSelectingInHand && isHandTextModeActive ? 'selecting' : '',
+    isHandTextSelectionPreserved ? 'has-selection' : '',
     activeTool === 'hand' && !isHandTextModeActive
-      ? '[&_span]:!cursor-inherit !select-none [&_span]:!select-none'
+      ? isHandTextSelectionPreserved
+        ? '[&_span]:!cursor-inherit'
+        : '[&_span]:!cursor-inherit !select-none [&_span]:!select-none'
       : '',
     activeTool === 'hand' && isViewportHandPanning
       ? '!pointer-events-none [&_span]:!pointer-events-none'
