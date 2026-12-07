@@ -20,6 +20,8 @@ import { createPdfJsLoadingTask } from '../utils/pdfJsConfig';
 import { extractTabStateForStorage } from '../utils/workspacePersistence';
 import { buildPageUniversalData, getPageUniversalData } from '../utils/pageDataHub';
 import { savePersistedTabState } from '../utils/appHelpers';
+import { getDesktopBridge } from '../utils/desktopBridge';
+import { pageRenderCache } from '../utils/pageRenderCache';
 
 export interface DocumentOcrAndSearchDelegates {
   jumpToPage: (
@@ -699,7 +701,14 @@ export function useDocumentOcrAndSearch({
 
   // Search & Highlight across all pages (Native PDF text + OCR text)
   useEffect(() => {
-    if (!searchOpen || !pdfDoc || !searchQuery.trim()) {
+    const desktop = getDesktopBridge();
+    const canUseDesktopSearch = Boolean(
+      activeDocTabId &&
+        desktop?.searchDocument &&
+        pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision)
+    );
+
+    if (!searchOpen || (!pdfDoc && !canUseDesktopSearch) || !searchQuery.trim()) {
       setSearchMatches([]);
       setActiveMatchIdx(0);
       setSearchHasUnocrdScannedPage(false);
@@ -707,7 +716,130 @@ export function useDocumentOcrAndSearch({
     }
 
     let cancelled = false;
-    const q = searchQuery.trim().toLowerCase();
+    const rawTrimmedQuery = searchQuery.trim();
+    const q = rawTrimmedQuery.toLowerCase();
+    const qNorm = q.replace(/\s+/g, ' ').trim();
+
+    function findOcrMatchesForPage(p: number, pageOcr: OcrResultBlock[]): SearchMatch[] {
+      const ocrHits: SearchMatch[] = [];
+      if (qNorm.length === 0 || pageOcr.length === 0) return ocrHits;
+
+      // 1. Per-block matches (captures every occurrence inside a multi-word block)
+      pageOcr.forEach((b, idx) => {
+        const normText = b.text.replace(/\s+/g, ' ').trim();
+        if (!normText) return;
+        const lowerText = normText.toLowerCase();
+        const len = Math.max(1, normText.length);
+        let pos = 0;
+        let occ = 0;
+        while (pos <= lowerText.length - qNorm.length) {
+          const hitIdx = lowerText.indexOf(qNorm, pos);
+          if (hitIdx === -1) break;
+          const startFrac = hitIdx / len;
+          const spanFrac = Math.max(0.015, qNorm.length / len);
+          const hitX = Math.max(0, Math.min(0.995, b.x + startFrac * b.width));
+          const hitW = Math.min(1 - hitX, Math.max(0.008, spanFrac * b.width));
+          ocrHits.push({
+            id: `match-ocr-${p}-${idx}-${occ}-${b.id}`,
+            pageNumber: p,
+            text: normText.slice(hitIdx, hitIdx + qNorm.length),
+            source: 'ocr',
+            x: hitX,
+            y: b.y,
+            width: hitW,
+            height: b.height,
+          });
+          occ++;
+          pos = hitIdx + Math.max(1, qNorm.length);
+        }
+      });
+
+      // 2. Multi-block same-line phrase matches (in case query spans adjacent OCR blocks)
+      if (qNorm.includes(' ') || pageOcr.length > 1) {
+        type OcrLineBucket = { items: typeof pageOcr; avgCy: number; avgH: number };
+        const sortedOcr = [...pageOcr].sort(
+          (a, b) => a.y + a.height * 0.5 - (b.y + b.height * 0.5) || a.x - b.x
+        );
+        const lines: OcrLineBucket[] = [];
+        for (const b of sortedOcr) {
+          const cy = b.y + b.height * 0.5;
+          const matchedLine =
+            typeof b.lineIndex === 'number'
+              ? lines.find((l) => l.items[0]?.lineIndex === b.lineIndex)
+              : lines.find(
+                  (l) => Math.abs(l.avgCy - cy) <= Math.max(l.avgH, b.height) * 0.55
+                );
+          if (matchedLine) {
+            matchedLine.items.push(b);
+            const n = matchedLine.items.length;
+            matchedLine.avgCy =
+              matchedLine.items.reduce((s, it) => s + it.y + it.height * 0.5, 0) / n;
+            matchedLine.avgH =
+              matchedLine.items.reduce((s, it) => s + it.height, 0) / n;
+          } else {
+            lines.push({ items: [b], avgCy: cy, avgH: b.height });
+          }
+        }
+
+        lines.forEach((line, lineIdx) => {
+          if (line.items.length < 2) return;
+          line.items.sort((a, b) => a.x - b.x);
+          const chunks: Array<{
+            b: (typeof pageOcr)[number];
+            normText: string;
+            start: number;
+            end: number;
+          }> = [];
+          let joined = '';
+          for (const b of line.items) {
+            const normText = b.text.replace(/\s+/g, ' ').trim();
+            if (!normText) continue;
+            if (joined.length > 0) joined += ' ';
+            const start = joined.length;
+            joined += normText;
+            chunks.push({ b, normText, start, end: joined.length });
+          }
+          const joinedLower = joined.toLowerCase();
+          let pos = 0;
+          let spanOcc = 0;
+          while (pos <= joinedLower.length - qNorm.length) {
+            const mStart = joinedLower.indexOf(qNorm, pos);
+            if (mStart === -1) break;
+            const mEnd = mStart + qNorm.length;
+            const covered = chunks.filter((c) => c.end > mStart && c.start < mEnd);
+            if (covered.length >= 2) {
+              const first = covered[0];
+              const last = covered[covered.length - 1];
+              const firstOffset = Math.max(0, mStart - first.start);
+              const lastOffset = Math.min(last.normText.length, mEnd - last.start);
+              const x0 =
+                first.b.x +
+                (firstOffset / Math.max(1, first.normText.length)) * first.b.width;
+              const x1 =
+                last.b.x +
+                (lastOffset / Math.max(1, last.normText.length)) * last.b.width;
+              const y0 = Math.min(...covered.map((c) => c.b.y));
+              const y1 = Math.max(...covered.map((c) => c.b.y + c.b.height));
+              ocrHits.push({
+                id: `match-ocr-span-${p}-${lineIdx}-${spanOcc}`,
+                pageNumber: p,
+                text: joined.slice(mStart, mEnd),
+                source: 'ocr',
+                x: Math.max(0, x0),
+                y: Math.max(0, y0),
+                width: Math.min(1 - Math.max(0, x0), Math.max(0.008, x1 - x0)),
+                height: Math.min(1 - Math.max(0, y0), Math.max(0.006, y1 - y0)),
+              });
+              spanOcc++;
+            }
+            pos = mStart + Math.max(1, qNorm.length);
+          }
+        });
+      }
+
+      ocrHits.sort((a, b) => a.y - b.y || a.x - b.x);
+      return ocrHits;
+    }
 
     async function runSearch() {
       const hits: SearchMatch[] = [];
@@ -715,11 +847,114 @@ export function useDocumentOcrAndSearch({
 
       const docTabKey = activeDocTabId || 'default';
 
-      for (let p = 1; p <= pdfDoc!.numPages; p++) {
+      if (
+        activeDocTabId &&
+        desktop?.searchDocument &&
+        pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision)
+      ) {
+        try {
+          const res = await desktop.searchDocument({
+            docKey: activeDocTabId,
+            revision: pdfDocRevision,
+            query: rawTrimmedQuery,
+            caseSensitive: false,
+          });
+          if (cancelled) return;
+
+          const nativeByPage = new Map<number, SearchMatch[]>();
+          const rawMatches = Array.isArray(res.matches) ? res.matches : [];
+          for (let idx = 0; idx < rawMatches.length; idx++) {
+            const m = rawMatches[idx];
+            const matchObj: SearchMatch = {
+              id: `match-nat-${m.pageNumber}-${idx}`,
+              pageNumber: m.pageNumber,
+              text: m.text,
+              source: 'native',
+              x: m.x,
+              y: m.y,
+              width: m.width,
+              height: m.height,
+            };
+            let list = nativeByPage.get(m.pageNumber);
+            if (!list) {
+              list = [];
+              nativeByPage.set(m.pageNumber, list);
+            }
+            list.push(matchObj);
+          }
+
+          const ocrByPage = new Map<number, OcrResultBlock[]>();
+          for (let i = 0; i < ocrBlocks.length; i++) {
+            const b = ocrBlocks[i];
+            let list = ocrByPage.get(b.pageNumber);
+            if (!list) {
+              list = [];
+              ocrByPage.set(b.pageNumber, list);
+            }
+            list.push(b);
+          }
+
+          const pagesWithHits = Array.from(
+            new Set<number>([...nativeByPage.keys(), ...ocrByPage.keys()])
+          ).sort((a, b) => a - b);
+
+          for (let i = 0; i < pagesWithHits.length; i++) {
+            const p = pagesWithHits[i];
+            const natList = nativeByPage.get(p);
+            if (natList && natList.length > 0) {
+              hits.push(...natList);
+            }
+            const pageOcr = ocrByPage.get(p);
+            if (pageOcr && pageOcr.length > 0) {
+              hits.push(...findOcrMatchesForPage(p, pageOcr));
+            }
+          }
+
+          const lowTextPages = Array.isArray(res.lowTextPages) ? res.lowTextPages : [];
+          for (let i = 0; i < lowTextPages.length; i++) {
+            const p = lowTextPages[i];
+            const pageMeta = ocrPageMetaRef.current[p];
+            const hasPageOcr = Boolean(ocrByPage.get(p)?.length);
+            if (!pageMeta?.ocrCompleted && !hasPageOcr) {
+              foundUnocrdScanned = true;
+              break;
+            }
+          }
+
+          if (!cancelled) {
+            setSearchHasUnocrdScannedPage(foundUnocrdScanned);
+            setSearchMatches(hits);
+            if (hits.length > 0) {
+              const curPage = currentPageRef.current;
+              const firstFromCurrent = hits.findIndex((m) => m.pageNumber >= curPage);
+              const startIdx = firstFromCurrent >= 0 ? firstFromCurrent : 0;
+              setActiveMatchIdx(startIdx);
+              scrollToSearchMatch(hits[startIdx]);
+            } else {
+              setActiveMatchIdx(0);
+            }
+          }
+          return;
+        } catch {
+          // Fall back cleanly to PDF.js search loop if desktop searchDocument fails
+          if (cancelled) return;
+        }
+      }
+
+      if (!pdfDoc) {
+        if (!cancelled) {
+          setSearchHasUnocrdScannedPage(false);
+          setSearchMatches([]);
+          setActiveMatchIdx(0);
+        }
+        return;
+      }
+
+      for (let p = 1; p <= pdfDoc.numPages; p++) {
         if (cancelled) return;
         let pageData = getPageUniversalData(docTabKey, pdfDocRevision, p);
         if (!pageData) {
-          const page = await pdfDoc!.getPage(p);
+          const page = await pdfDoc.getPage(p);
           if (cancelled) return;
           pageData = await buildPageUniversalData(page, p, docTabKey, pdfDocRevision);
 
@@ -760,126 +995,9 @@ export function useDocumentOcrAndSearch({
         }
 
         // Search recognized OCR blocks on this page (with multi-hit sub-rects & same-line phrase support)
-        const qNorm = q.replace(/\s+/g, ' ').trim();
         const pageOcr = ocrBlocks.filter((b) => b.pageNumber === p);
-        const ocrHits: SearchMatch[] = [];
-
         if (qNorm.length > 0 && pageOcr.length > 0) {
-          // 1. Per-block matches (captures every occurrence inside a multi-word block)
-          pageOcr.forEach((b, idx) => {
-            const normText = b.text.replace(/\s+/g, ' ').trim();
-            if (!normText) return;
-            const lowerText = normText.toLowerCase();
-            const len = Math.max(1, normText.length);
-            let pos = 0;
-            let occ = 0;
-            while (pos <= lowerText.length - qNorm.length) {
-              const hitIdx = lowerText.indexOf(qNorm, pos);
-              if (hitIdx === -1) break;
-              const startFrac = hitIdx / len;
-              const spanFrac = Math.max(0.015, qNorm.length / len);
-              const hitX = Math.max(0, Math.min(0.995, b.x + startFrac * b.width));
-              const hitW = Math.min(1 - hitX, Math.max(0.008, spanFrac * b.width));
-              ocrHits.push({
-                id: `match-ocr-${p}-${idx}-${occ}-${b.id}`,
-                pageNumber: p,
-                text: normText.slice(hitIdx, hitIdx + qNorm.length),
-                source: 'ocr',
-                x: hitX,
-                y: b.y,
-                width: hitW,
-                height: b.height,
-              });
-              occ++;
-              pos = hitIdx + Math.max(1, qNorm.length);
-            }
-          });
-
-          // 2. Multi-block same-line phrase matches (in case query spans adjacent OCR blocks)
-          if (qNorm.includes(' ') || pageOcr.length > 1) {
-            type OcrLineBucket = { items: typeof pageOcr; avgCy: number; avgH: number };
-            const sortedOcr = [...pageOcr].sort(
-              (a, b) => a.y + a.height * 0.5 - (b.y + b.height * 0.5) || a.x - b.x
-            );
-            const lines: OcrLineBucket[] = [];
-            for (const b of sortedOcr) {
-              const cy = b.y + b.height * 0.5;
-              const matchedLine =
-                typeof b.lineIndex === 'number'
-                  ? lines.find((l) => l.items[0]?.lineIndex === b.lineIndex)
-                  : lines.find(
-                      (l) => Math.abs(l.avgCy - cy) <= Math.max(l.avgH, b.height) * 0.55
-                    );
-              if (matchedLine) {
-                matchedLine.items.push(b);
-                const n = matchedLine.items.length;
-                matchedLine.avgCy =
-                  matchedLine.items.reduce((s, it) => s + it.y + it.height * 0.5, 0) / n;
-                matchedLine.avgH =
-                  matchedLine.items.reduce((s, it) => s + it.height, 0) / n;
-              } else {
-                lines.push({ items: [b], avgCy: cy, avgH: b.height });
-              }
-            }
-
-            lines.forEach((line, lineIdx) => {
-              if (line.items.length < 2) return;
-              line.items.sort((a, b) => a.x - b.x);
-              const chunks: Array<{
-                b: (typeof pageOcr)[number];
-                normText: string;
-                start: number;
-                end: number;
-              }> = [];
-              let joined = '';
-              for (const b of line.items) {
-                const normText = b.text.replace(/\s+/g, ' ').trim();
-                if (!normText) continue;
-                if (joined.length > 0) joined += ' ';
-                const start = joined.length;
-                joined += normText;
-                chunks.push({ b, normText, start, end: joined.length });
-              }
-              const joinedLower = joined.toLowerCase();
-              let pos = 0;
-              let spanOcc = 0;
-              while (pos <= joinedLower.length - qNorm.length) {
-                const mStart = joinedLower.indexOf(qNorm, pos);
-                if (mStart === -1) break;
-                const mEnd = mStart + qNorm.length;
-                const covered = chunks.filter((c) => c.end > mStart && c.start < mEnd);
-                if (covered.length >= 2) {
-                  const first = covered[0];
-                  const last = covered[covered.length - 1];
-                  const firstOffset = Math.max(0, mStart - first.start);
-                  const lastOffset = Math.min(last.normText.length, mEnd - last.start);
-                  const x0 =
-                    first.b.x +
-                    (firstOffset / Math.max(1, first.normText.length)) * first.b.width;
-                  const x1 =
-                    last.b.x +
-                    (lastOffset / Math.max(1, last.normText.length)) * last.b.width;
-                  const y0 = Math.min(...covered.map((c) => c.b.y));
-                  const y1 = Math.max(...covered.map((c) => c.b.y + c.b.height));
-                  ocrHits.push({
-                    id: `match-ocr-span-${p}-${lineIdx}-${spanOcc}`,
-                    pageNumber: p,
-                    text: joined.slice(mStart, mEnd),
-                    source: 'ocr',
-                    x: Math.max(0, x0),
-                    y: Math.max(0, y0),
-                    width: Math.min(1 - Math.max(0, x0), Math.max(0.008, x1 - x0)),
-                    height: Math.min(1 - Math.max(0, y0), Math.max(0.006, y1 - y0)),
-                  });
-                  spanOcc++;
-                }
-                pos = mStart + Math.max(1, qNorm.length);
-              }
-            });
-          }
-
-          ocrHits.sort((a, b) => a.y - b.y || a.x - b.x);
-          hits.push(...ocrHits);
+          hits.push(...findOcrMatchesForPage(p, pageOcr));
         }
 
         // Detect whether page is an un-OCR'd scanned page

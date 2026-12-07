@@ -1,5 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
+import { getDesktopBridge, type DesktopPageTextResult } from './desktopBridge';
+import { pageRenderCache } from './pageRenderCache';
 
 /**
  * Plain-data universal text item extracted once per page and shared across
@@ -49,6 +51,7 @@ export interface PageUniversalData {
   textItems: UniversalTextItem[];
   textStyles?: Record<string, UniversalTextStyle>;
   colorsHydrated?: boolean;
+  isTitleBlockOnly?: boolean;
 }
 
 export interface PageDataHubProgress {
@@ -83,6 +86,8 @@ const activePassByTab = new Map<string, { revision: number; controller: AbortCon
 
 /** Shared on-demand in-flight getOperatorList() promises keyed by `${tabId}:${revision}:${pageNumber}` */
 const inFlightOpLists = new Map<string, Promise<PDFOperatorListResult | null>>();
+/** Shared on-demand in-flight desktop extractPageText() promises keyed by `${tabId}:${revision}:${pageNumber}` */
+const inFlightDesktopText = new Map<string, Promise<PageUniversalData | null>>();
 /** Compact per-page image triage cache keyed by `${tabId}:${revision}:${pageNumber}` */
 const hasImagesByPage = new Map<string, boolean>();
 
@@ -123,6 +128,130 @@ export function storePageUniversalData(
 ): void {
   const map = getOrCreateDocMap(tabId, revision);
   map.set(data.pageNumber, data);
+}
+
+/**
+ * Converts a native PDFium DesktopPageTextResult into PageUniversalData and
+ * stores it in the Universal Page Data Hub for (tabId, revision).
+ */
+export function hydratePageUniversalDataFromDesktop(
+  tabId: string,
+  revision: number,
+  raw: DesktopPageTextResult
+): PageUniversalData {
+  const rawItems = Array.isArray(raw.textItems) ? raw.textItems : [];
+  const textItems: UniversalTextItem[] = new Array(rawItems.length);
+  const pageH = Number(raw.height) || 0;
+
+  for (let i = 0; i < rawItems.length; i++) {
+    const it = rawItems[i];
+    const fontSizePt =
+      typeof it.fontSizePt === 'number' && Number.isFinite(it.fontSizePt) && it.fontSizePt > 0
+        ? it.fontSizePt
+        : 10;
+    const x = Number(it.x) || 0;
+    const y = Number(it.y) || 0;
+
+    textItems[i] = {
+      str: it.str,
+      strLower: it.str.toLowerCase(),
+      x,
+      y,
+      width: Number(it.width) || 0,
+      height: Number(it.height) || fontSizePt,
+      fontSizePt,
+      angleDeg: Number.isFinite(it.angleDeg) ? it.angleDeg : 0,
+      fontName: it.fontName || '',
+      hasEOL: Boolean(it.hasEOL),
+      transform: [fontSizePt, 0, 0, fontSizePt, x, pageH - y],
+      rawWidth: Number(it.rawWidth) || 0,
+      ...(it.fontFamily ? { fontFamily: it.fontFamily } : {}),
+      ...(it.isBold !== undefined ? { isBold: Boolean(it.isBold) } : {}),
+      ...(it.isItalic !== undefined ? { isItalic: Boolean(it.isItalic) } : {}),
+      ...(it.color ? { color: it.color } : {}),
+    };
+  }
+
+  const nativeCharCount =
+    typeof raw.nativeCharCount === 'number' && Number.isFinite(raw.nativeCharCount)
+      ? raw.nativeCharCount
+      : textItems.reduce((sum, it) => sum + it.str.replace(/\s+/g, '').length, 0);
+
+  const data: PageUniversalData = {
+    pageNumber: raw.pageNumber,
+    width: Number(raw.width) || 0,
+    height: pageH,
+    rotation: Number(raw.rotation) || 0,
+    nativeCharCount,
+    hasNativeText:
+      typeof raw.hasNativeText === 'boolean'
+        ? raw.hasNativeText
+        : nativeCharCount >= NATIVE_TEXT_CHAR_THRESHOLD,
+    textItems,
+    colorsHydrated: Boolean(raw.colorsHydrated),
+  };
+
+  if (tabId) {
+    storePageUniversalData(tabId, revision, data);
+  }
+
+  return data;
+}
+
+/**
+ * Deduplicates concurrent on-demand desktop PDFium extractPageText requests for
+ * (tabId, revision, pageNumber) and caches the resulting PageUniversalData in the hub.
+ */
+export function fetchPageUniversalDataViaDesktop(
+  tabId: string,
+  revision: number,
+  pageNumber: number
+): Promise<PageUniversalData | null> {
+  const existingData = getPageUniversalData(tabId, revision, pageNumber);
+  if (
+    existingData &&
+    !existingData.isTitleBlockOnly &&
+    existingData.width > 0 &&
+    existingData.height > 0
+  ) {
+    return Promise.resolve(existingData);
+  }
+
+  const desktop = getDesktopBridge();
+  if (!desktop?.extractPageText || !pageRenderCache.isPdfiumDocRegistered(tabId, revision)) {
+    return Promise.resolve(null);
+  }
+
+  const pageKey = makePageKey(tabId, revision, pageNumber);
+  const inFlight = inFlightDesktopText.get(pageKey);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const extractFn = desktop.extractPageText;
+  const promise = extractFn({
+    docKey: tabId,
+    revision,
+    pageIndex: Math.max(0, pageNumber - 1),
+  })
+    .then((raw) => {
+      if (!raw) return null;
+      const hydrated = hydratePageUniversalDataFromDesktop(tabId, revision, {
+        ...raw,
+        pageNumber: raw.pageNumber || pageNumber,
+      });
+      notifyDocSubscribers(tabId, revision);
+      return hydrated;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (inFlightDesktopText.get(pageKey) === promise) {
+        inFlightDesktopText.delete(pageKey);
+      }
+    });
+
+  inFlightDesktopText.set(pageKey, promise);
+  return promise;
 }
 
 interface ParsedPdfFontMeta {
@@ -547,6 +676,19 @@ export function startUniversalIndexPass(options: StartUniversalIndexPassOptions)
   }
 
   const docKey = makeDocKey(tabId, revision);
+  const desktop = getDesktopBridge();
+  if (desktop?.extractPageText && pageRenderCache.isPdfiumDocRegistered(tabId, revision)) {
+    const currentActive = activePassByTab.get(tabId);
+    if (currentActive) {
+      currentActive.controller.abort();
+      activePassByTab.delete(tabId);
+    }
+    progressByDoc.set(docKey, { totalPages: numPages, isIndexing: false });
+    notifyDocSubscribers(tabId, revision);
+    onComplete?.();
+    return () => {};
+  }
+
   const existingMap = getOrCreateDocMap(tabId, revision);
 
   // If every page 1..numPages is already indexed for this (tabId, revision), finish immediately
@@ -1218,6 +1360,9 @@ export function clearPageDataHubTab(tabId: string): void {
   for (const key of Array.from(inFlightOpLists.keys())) {
     if (key.startsWith(prefix)) inFlightOpLists.delete(key);
   }
+  for (const key of Array.from(inFlightDesktopText.keys())) {
+    if (key.startsWith(prefix)) inFlightDesktopText.delete(key);
+  }
   for (const key of Array.from(hasImagesByPage.keys())) {
     if (key.startsWith(prefix)) hasImagesByPage.delete(key);
   }
@@ -1245,6 +1390,9 @@ export function clearPageDataHubRevision(tabId: string, keepRevision: number): v
   }
   for (const key of Array.from(inFlightOpLists.keys())) {
     if (key.startsWith(prefix) && !key.startsWith(keepPagePrefix)) inFlightOpLists.delete(key);
+  }
+  for (const key of Array.from(inFlightDesktopText.keys())) {
+    if (key.startsWith(prefix) && !key.startsWith(keepPagePrefix)) inFlightDesktopText.delete(key);
   }
   for (const key of Array.from(hasImagesByPage.keys())) {
     if (key.startsWith(prefix) && !key.startsWith(keepPagePrefix)) hasImagesByPage.delete(key);
@@ -1298,6 +1446,9 @@ export function evictInactivePageDataHubTabs(activeTabId: string | null): number
     const pagePrefix = `${docKey}:`;
     for (const key of Array.from(inFlightOpLists.keys())) {
       if (key.startsWith(pagePrefix)) inFlightOpLists.delete(key);
+    }
+    for (const key of Array.from(inFlightDesktopText.keys())) {
+      if (key.startsWith(pagePrefix)) inFlightDesktopText.delete(key);
     }
     for (const key of Array.from(hasImagesByPage.keys())) {
       if (key.startsWith(pagePrefix)) hasImagesByPage.delete(key);

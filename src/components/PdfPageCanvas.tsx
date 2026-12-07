@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
-import type { PDFDocumentProxy } from 'pdfjs-dist';
+import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import {
   ArrowLeftRight,
   Copy,
@@ -86,9 +86,11 @@ import {
   renderPageToImageBitmapViaPdfium,
   resolveInspectBackingScale,
 } from '../utils/pageRenderCache';
+import { getDesktopBridge } from '../utils/desktopBridge';
 import {
   buildPageUniversalData,
   ensurePageTextColors,
+  fetchPageUniversalDataViaDesktop,
   getPageUniversalData,
 } from '../utils/pageDataHub';
 import {
@@ -3548,7 +3550,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     if (hasPaintedPageKeyRef.current !== pageKey) {
       setCanvasPaintedNonce(0);
     }
-    if (!pdfDoc || isPdfDocDestroyed(pdfDoc)) {
+    const desktop = getDesktopBridge();
+    const canUseDesktopText = Boolean(
+      desktop?.extractPageText && pageRenderCache.isPdfiumDocRegistered(docKey, docRevision)
+    );
+    if (!canUseDesktopText && (!pdfDoc || isPdfDocDestroyed(pdfDoc))) {
       return;
     }
     let cancelled = false;
@@ -3565,29 +3571,53 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           if (cancelled) return;
         }
 
-        if (
-          cancelled ||
-          !pdfDoc ||
-          isPdfDocDestroyed(pdfDoc) ||
-          pageNumber < 1 ||
-          pageNumber > (pdfDoc.numPages || 0)
-        ) {
-          return;
-        }
-        const page = await pdfDoc.getPage(pageNumber);
-        if (cancelled) return;
-
-        const liveVp = page.getViewport({ scale: 1 });
-        const liveRot = page.rotate || 0;
         let hubData = getPageUniversalData(docKey, docRevision, pageNumber);
+        if (hubData?.isTitleBlockOnly) {
+          hubData = undefined;
+        }
+        let page: PDFPageProxy | null = null;
+
         if (
-          !hubData ||
-          Math.abs(hubData.width - liveVp.width) > 0.5 ||
-          Math.abs(hubData.height - liveVp.height) > 0.5 ||
-          (hubData.rotation || 0) !== liveRot
+          !hubData &&
+          desktop?.extractPageText &&
+          pageRenderCache.isPdfiumDocRegistered(docKey, docRevision)
         ) {
-          hubData = await buildPageUniversalData(page, pageNumber, docKey, docRevision);
+          const desktopData = await fetchPageUniversalDataViaDesktop(
+            docKey,
+            docRevision,
+            pageNumber
+          );
           if (cancelled) return;
+          if (desktopData) {
+            hubData = desktopData;
+          }
+        }
+
+        if (!hubData) {
+          if (
+            cancelled ||
+            !pdfDoc ||
+            isPdfDocDestroyed(pdfDoc) ||
+            pageNumber < 1 ||
+            pageNumber > (pdfDoc.numPages || 0)
+          ) {
+            return;
+          }
+          page = await pdfDoc.getPage(pageNumber);
+          if (cancelled) return;
+
+          const liveVp = page.getViewport({ scale: 1 });
+          const liveRot = page.rotate || 0;
+          hubData = getPageUniversalData(docKey, docRevision, pageNumber);
+          if (
+            !hubData ||
+            Math.abs(hubData.width - liveVp.width) > 0.5 ||
+            Math.abs(hubData.height - liveVp.height) > 0.5 ||
+            (hubData.rotation || 0) !== liveRot
+          ) {
+            hubData = await buildPageUniversalData(page, pageNumber, docKey, docRevision);
+            if (cancelled) return;
+          }
         }
 
         const pageW = Math.max(1, hubData.width);
@@ -3652,6 +3682,37 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         setTextSpans(nextSpans);
 
         // Triage & size-gated background raster line detection (auto-run only <= 9" x 14.5")
+        if (hubData.hasNativeText && !page) {
+          const minD = Math.min(hubData.width, hubData.height);
+          const maxD = Math.max(hubData.width, hubData.height);
+          const triage: PageTriageInfo = {
+            pageNumber,
+            widthPt: hubData.width,
+            heightPt: hubData.height,
+            hasNativeText: true,
+            nativeTextCharCount: hubData.nativeCharCount,
+            hasImages: false,
+            autoLineDetectEligible: minD <= 9.0 * 72 + 4 && maxD <= 14.5 * 72 + 4,
+          };
+          pageTriageRef.current = triage;
+          onPageTriageRef.current?.(triage);
+          pageRenderCache.setPagePureScan(docKey, docRevision, pageNumber, false);
+          return;
+        }
+
+        if (
+          !page &&
+          pdfDoc &&
+          !isPdfDocDestroyed(pdfDoc) &&
+          pageNumber >= 1 &&
+          pageNumber <= (pdfDoc.numPages || 0)
+        ) {
+          page = await pdfDoc.getPage(pageNumber);
+          if (cancelled) return;
+        }
+
+        if (!page) return;
+
         const engine = getOcrGeometryEngine();
         const triage = await engine.triagePage(page, { tabId: docKey, revision: docRevision });
         if (cancelled) return;
@@ -8256,8 +8317,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     if (activeTool === 'hand') {
       onHandInteractionTarget?.('text');
     }
+    const pageData = getPageUniversalData(docKey, docRevision, pageNumber);
     if (
       textSelectCopyFormat === 'rich' &&
+      !pageData?.colorsHydrated &&
       pdfDoc &&
       !isPdfDocDestroyed(pdfDoc) &&
       pageNumber >= 1 &&
@@ -8289,6 +8352,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   // Eagerly hydrate text colors & faux-bold rendering modes in background when Rich Text copy format is active
   useEffect(() => {
     if (textSelectCopyFormat !== 'rich' || !isPrimaryPage) return;
+    const pageData = getPageUniversalData(docKey, docRevision, pageNumber);
+    if (pageData?.colorsHydrated) return;
     if (!pdfDoc || isPdfDocDestroyed(pdfDoc) || pageNumber < 1 || pageNumber > (pdfDoc.numPages || 0)) return;
     let cancelled = false;
     void pdfDoc
@@ -9158,6 +9223,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
         void (async () => {
           let hubData = getPageUniversalData(docKey, docRevision, pageNumber);
+          if (!hubData || hubData.isTitleBlockOnly) {
+            hubData =
+              (await fetchPageUniversalDataViaDesktop(docKey, docRevision, pageNumber)) ??
+              undefined;
+          }
           if (
             !hubData &&
             pdfDoc &&
@@ -9901,6 +9971,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
     void (async () => {
       let hubData = getPageUniversalData(docKey, docRevision, pageNumber);
+      if (!hubData || hubData.isTitleBlockOnly) {
+        hubData =
+          (await fetchPageUniversalDataViaDesktop(docKey, docRevision, pageNumber)) ?? undefined;
+      }
       if (
         !hubData &&
         pdfDoc &&
@@ -9966,8 +10040,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       return;
     }
 
-    let hydratedTextItems = getPageUniversalData(docKey, docRevision, pageNumber)?.textItems;
+    let pageData = getPageUniversalData(docKey, docRevision, pageNumber);
+    if (!pageData || pageData.isTitleBlockOnly) {
+      pageData =
+        (await fetchPageUniversalDataViaDesktop(docKey, docRevision, pageNumber)) ?? undefined;
+    }
+    let hydratedTextItems = pageData?.textItems;
     if (
+      !pageData?.colorsHydrated &&
       pdfDoc &&
       !isPdfDocDestroyed(pdfDoc) &&
       pageNumber >= 1 &&

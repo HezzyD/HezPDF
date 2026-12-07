@@ -98,6 +98,53 @@ export interface DesktopHezExtractFastResult {
   hezInspectMs: number;
 }
 
+export interface DesktopPageTextItem {
+  str: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fontSizePt: number;
+  angleDeg: number;
+  fontName: string;
+  hasEOL: boolean;
+  rawWidth: number;
+  fontFamily?: string;
+  isBold?: boolean;
+  isItalic?: boolean;
+  color?: string;
+}
+
+export interface DesktopPageTextResult {
+  pageNumber: number;
+  width: number;
+  height: number;
+  rotation: number;
+  nativeCharCount: number;
+  hasNativeText: boolean;
+  colorsHydrated: boolean;
+  textItems: DesktopPageTextItem[];
+}
+
+export interface DesktopDocOutlineAndLabels {
+  outlines: Array<{ title: string; pageNumber: number }>;
+  pageLabels: Array<string | null>;
+}
+
+export interface DesktopSearchMatch {
+  pageNumber: number;
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopSearchDocumentResult {
+  matches: DesktopSearchMatch[];
+  lowTextPages: number[];
+}
+
 export interface HezPdfDesktopBridge {
   isDesktop: true;
   platform?: 'windows' | 'macos' | 'linux';
@@ -215,6 +262,26 @@ export interface HezPdfDesktopBridge {
     heightPx: number;
   }) => Promise<ArrayBuffer>;
   setRenderCacheBudgetMb?: (budgetMb: number) => Promise<void>;
+  extractPageText?: (params: {
+    docKey: string;
+    revision: number;
+    pageIndex: number;
+  }) => Promise<DesktopPageTextResult>;
+  extractTitleBlockTextBatch?: (params: {
+    docKey: string;
+    revision: number;
+    pageIndices: number[];
+  }) => Promise<DesktopPageTextResult[]>;
+  getDocOutlineAndLabels?: (params: {
+    docKey: string;
+    revision: number;
+  }) => Promise<DesktopDocOutlineAndLabels>;
+  searchDocument?: (params: {
+    docKey: string;
+    revision: number;
+    query: string;
+    caseSensitive?: boolean;
+  }) => Promise<DesktopSearchDocumentResult>;
 }
 
 declare global {
