@@ -102,11 +102,28 @@ export function useDocumentOcrAndSearch({
   delegatesRef,
 }: UseDocumentOcrAndSearchParams) {
   // Search & Highlight
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [searchQuery, setSearchQueryState] = useState<string>('');
   const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
   const [activeMatchIdx, setActiveMatchIdx] = useState<number>(0);
+  const [isSearching, setIsSearching] = useState<boolean>(false);
+  const lastCompletedQueryRef = useRef<string>('');
   const [searchFocusNonce, setSearchFocusNonce] = useState<number>(0);
   const [searchHasUnocrdScannedPage, setSearchHasUnocrdScannedPage] = useState<boolean>(false);
+
+  const setSearchQuery = useCallback<React.Dispatch<React.SetStateAction<string>>>(
+    (action) => {
+      setSearchQueryState((prev) => {
+        const next = typeof action === 'function' ? action(prev) : action;
+        if (next.trim() !== prev.trim()) {
+          setSearchMatches([]);
+          setActiveMatchIdx(0);
+          setIsSearching(Boolean(next.trim()));
+        }
+        return next;
+      });
+    },
+    []
+  );
 
   // Background OCR, Triage & Raster Line Detection
   const [ocrOptionsDefaultSpeedMode, setOcrOptionsDefaultSpeedMode] =
@@ -702,21 +719,25 @@ export function useDocumentOcrAndSearch({
   // Search & Highlight across all pages (Native PDF text + OCR text)
   useEffect(() => {
     const desktop = getDesktopBridge();
-    const canUseDesktopSearch = Boolean(
-      activeDocTabId &&
-        desktop?.searchDocument &&
-        pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision)
-    );
+    const canUseDesktopSearch = Boolean(activeDocTabId && desktop?.searchDocument);
 
-    if (!searchOpen || (!pdfDoc && !canUseDesktopSearch) || !searchQuery.trim()) {
+    const rawTrimmedQuery = searchQuery.trim();
+    if (!searchOpen || (!pdfDoc && !canUseDesktopSearch) || !rawTrimmedQuery) {
+      lastCompletedQueryRef.current = '';
+      setIsSearching(false);
       setSearchMatches([]);
       setActiveMatchIdx(0);
       setSearchHasUnocrdScannedPage(false);
       return;
     }
 
+    if (lastCompletedQueryRef.current !== rawTrimmedQuery) {
+      setSearchMatches([]);
+      setActiveMatchIdx(0);
+    }
+    setIsSearching(true);
+
     let cancelled = false;
-    const rawTrimmedQuery = searchQuery.trim();
     const q = rawTrimmedQuery.toLowerCase();
     const qNorm = q.replace(/\s+/g, ' ').trim();
 
@@ -847,15 +868,21 @@ export function useDocumentOcrAndSearch({
 
       const docTabKey = activeDocTabId || 'default';
 
-      if (
-        activeDocTabId &&
-        desktop?.searchDocument &&
-        pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision)
-      ) {
+      if (activeDocTabId && desktop?.searchDocument) {
         try {
+          const initialPdfiumRev = pageRenderCache.getPdfiumDocRevision(
+            activeDocTabId,
+            pdfDocRevision
+          );
+          await pageRenderCache.waitForPdfiumDocRegistered(activeDocTabId, initialPdfiumRev);
+          if (cancelled) return;
+          const activePdfiumRev = pageRenderCache.getPdfiumDocRevision(
+            activeDocTabId,
+            pdfDocRevision
+          );
           const res = await desktop.searchDocument({
             docKey: activeDocTabId,
-            revision: pdfDocRevision,
+            revision: activePdfiumRev,
             query: rawTrimmedQuery,
             caseSensitive: false,
           });
@@ -922,6 +949,8 @@ export function useDocumentOcrAndSearch({
           }
 
           if (!cancelled) {
+            lastCompletedQueryRef.current = rawTrimmedQuery;
+            setIsSearching(false);
             setSearchHasUnocrdScannedPage(foundUnocrdScanned);
             setSearchMatches(hits);
             if (hits.length > 0) {
@@ -935,7 +964,8 @@ export function useDocumentOcrAndSearch({
             }
           }
           return;
-        } catch {
+        } catch (err) {
+          console.warn('[Stage9A] desktop searchDocument fallback:', err);
           // Fall back cleanly to PDF.js search loop if desktop searchDocument fails
           if (cancelled) return;
         }
@@ -943,6 +973,8 @@ export function useDocumentOcrAndSearch({
 
       if (!pdfDoc) {
         if (!cancelled) {
+          lastCompletedQueryRef.current = rawTrimmedQuery;
+          setIsSearching(false);
           setSearchHasUnocrdScannedPage(false);
           setSearchMatches([]);
           setActiveMatchIdx(0);
@@ -1011,6 +1043,8 @@ export function useDocumentOcrAndSearch({
       }
 
       if (!cancelled) {
+        lastCompletedQueryRef.current = rawTrimmedQuery;
+        setIsSearching(false);
         setSearchHasUnocrdScannedPage(foundUnocrdScanned);
         setSearchMatches(hits);
         if (hits.length > 0) {
@@ -1069,6 +1103,8 @@ export function useDocumentOcrAndSearch({
     setSearchMatches,
     activeMatchIdx,
     setActiveMatchIdx,
+    isSearching,
+    lastCompletedQueryRef,
     searchFocusNonce,
     setSearchFocusNonce,
     searchHasUnocrdScannedPage,
