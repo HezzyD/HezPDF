@@ -1,11 +1,14 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
+import { getDesktopBridge } from './desktopBridge';
 import { getOcrGeometryEngine } from './ocrEngine';
+import { pageRenderCache } from './pageRenderCache';
 import { getCachedSnapTargets } from './snapTargetQueue';
 import {
   getAllPageUniversalData,
   getPageUniversalData,
   getSharedOperatorList,
+  hydratePageUniversalDataFromDesktop,
   type PageUniversalData,
 } from './pageDataHub';
 
@@ -166,6 +169,8 @@ interface DocSheetIndexEntry {
   boilerplateStrings: Set<string>;
   disciplineRepeatedStrings: Set<string>;
   boilerplateRightOffsetPt: number | null;
+  desktopTitleBlockBatchDone: boolean;
+  desktopPassPromise: Promise<boolean> | null;
 }
 
 interface RawTransformedTextItem {
@@ -346,6 +351,8 @@ function getOrCreateEntry(tabId: string, revision: number): DocSheetIndexEntry {
     boilerplateStrings: new Set<string>(),
     disciplineRepeatedStrings: new Set<string>(),
     boilerplateRightOffsetPt: null,
+    desktopTitleBlockBatchDone: false,
+    desktopPassPromise: null,
   };
   docCache.set(tabId, fresh);
   return fresh;
@@ -2098,6 +2105,225 @@ export function extractBlueprintSheetMetaFromHub(
   return changed || boilerplateBoundaryChanged;
 }
 
+const DESKTOP_TITLEBLOCK_BATCH_SIZE = 10;
+
+function applyDesktopOutlineAndLabelsToEntry(
+  entry: DocSheetIndexEntry,
+  outlines: Array<{ title: string; pageNumber: number }>,
+  pageLabels: Array<string | null>,
+  numPages: number
+): boolean {
+  let updatedAny = false;
+
+  if (!entry.outlineLoaded) {
+    entry.outlineLoaded = true;
+    for (let i = 0; i < outlines.length; i++) {
+      const item = outlines[i];
+      if (!item || typeof item.title !== 'string') continue;
+      const parsed = parseOutlineTitle(item.title);
+      if (!parsed) continue;
+      const pageNumber = Number(item.pageNumber);
+      if (!Number.isFinite(pageNumber) || pageNumber < 1 || pageNumber > numPages) continue;
+
+      const existing = entry.metaByPage.get(pageNumber);
+      const existingScore =
+        (existing?.sheetNumber ? 2 : 0) + (existing?.description ? 1 : 0);
+      const candidateScore =
+        (parsed.sheetNumber ? 2 : 0) + (parsed.description ? 1 : 0);
+
+      if (!existing || candidateScore > existingScore) {
+        entry.metaByPage.set(pageNumber, {
+          pageNumber,
+          sheetNumber: parsed.sheetNumber,
+          description: parsed.description,
+          source: 'outline',
+        });
+        updatedAny = true;
+      }
+    }
+  }
+
+  if (!entry.pageLabelsLoaded) {
+    entry.pageLabelsLoaded = true;
+    const limit = Math.min(pageLabels.length, numPages);
+    for (let i = 0; i < limit; i++) {
+      const pageNumber = i + 1;
+      const rawLabel = pageLabels[i];
+      const raw = typeof rawLabel === 'string' ? rawLabel.trim().replace(/\s+/g, ' ') : '';
+      if (!raw) continue;
+      if (raw === String(pageNumber)) continue;
+      if (/^\d+$/.test(raw) && Number(raw) === pageNumber) continue;
+
+      const parsed = parseOutlineTitle(raw);
+      if (!parsed || (!parsed.sheetNumber && !parsed.description)) continue;
+
+      entry.pageLabelFallbacks.set(pageNumber, parsed);
+
+      const existing = entry.metaByPage.get(pageNumber);
+      const nextSheet = existing?.sheetNumber ?? parsed.sheetNumber;
+      const nextDesc = existing?.description ?? parsed.description;
+      if (
+        !existing ||
+        existing.sheetNumber !== nextSheet ||
+        existing.description !== nextDesc
+      ) {
+        entry.metaByPage.set(pageNumber, {
+          pageNumber,
+          sheetNumber: nextSheet,
+          description: nextDesc,
+          source:
+            existing?.source === 'outline'
+              ? 'outline'
+              : nextSheet || nextDesc
+              ? 'titleblock'
+              : 'none',
+        });
+        updatedAny = true;
+      }
+    }
+  }
+
+  return updatedAny;
+}
+
+async function runDesktopOutlineAndTitleBlockPass(
+  tabId: string,
+  revision: number,
+  numPages: number,
+  entry: DocSheetIndexEntry,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (entry.desktopPassPromise) {
+    return entry.desktopPassPromise;
+  }
+
+  const run = async (): Promise<boolean> => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.getDocOutlineAndLabels || !pageRenderCache.isPdfiumDocRegistered(tabId, revision)) {
+      return false;
+    }
+
+    let updated = false;
+
+    if (!entry.outlineLoaded || !entry.pageLabelsLoaded) {
+      const res = await desktop.getDocOutlineAndLabels({ docKey: tabId, revision });
+      if (signal?.aborted) return false;
+      const outlines = Array.isArray(res?.outlines) ? res.outlines : [];
+      const pageLabels = Array.isArray(res?.pageLabels) ? res.pageLabels : [];
+      if (applyDesktopOutlineAndLabelsToEntry(entry, outlines, pageLabels, numPages)) {
+        updated = true;
+        notifyBlueprintSubscribers(tabId, revision);
+      }
+    }
+
+    // Check whether outlines already cover all pages with both sheetNumber and description
+    let allTitledByOutline = true;
+    for (let p = 1; p <= numPages; p++) {
+      const m = entry.metaByPage.get(p);
+      if (
+        !m ||
+        m.source !== 'outline' ||
+        !m.sheetNumber ||
+        !m.description ||
+        entry.outlineSuspiciousDescPages.has(p)
+      ) {
+        allTitledByOutline = false;
+        break;
+      }
+    }
+
+    if (
+      !allTitledByOutline &&
+      !entry.desktopTitleBlockBatchDone &&
+      desktop.extractTitleBlockTextBatch &&
+      pageRenderCache.isPdfiumDocRegistered(tabId, revision)
+    ) {
+      const missingPages: number[] = [];
+      for (let p = 1; p <= numPages; p++) {
+        const m = entry.metaByPage.get(p);
+        const completeOutline =
+          m &&
+          m.source === 'outline' &&
+          m.sheetNumber &&
+          m.description &&
+          !entry.outlineSuspiciousDescPages.has(p);
+        if (!completeOutline && !getPageUniversalData(tabId, revision, p)) {
+          missingPages.push(p);
+        }
+      }
+
+      for (let start = 0; start < missingPages.length; start += DESKTOP_TITLEBLOCK_BATCH_SIZE) {
+        if (signal?.aborted) break;
+        const batchPages = missingPages.slice(start, start + DESKTOP_TITLEBLOCK_BATCH_SIZE);
+        const pageIndices = batchPages.map((p) => Math.max(0, p - 1));
+
+        const batchResults = await desktop.extractTitleBlockTextBatch({
+          docKey: tabId,
+          revision,
+          pageIndices,
+        });
+        if (signal?.aborted) break;
+
+        const hydratedPageNums: number[] = [];
+        if (Array.isArray(batchResults)) {
+          for (let i = 0; i < batchResults.length; i++) {
+            const raw = batchResults[i];
+            if (!raw) continue;
+            const resolvedPageNum =
+              typeof raw.pageNumber === 'number' && raw.pageNumber >= 1
+                ? raw.pageNumber
+                : batchPages[i] ?? 0;
+            if (resolvedPageNum < 1 || resolvedPageNum > numPages) continue;
+
+            const existingHub = getPageUniversalData(tabId, revision, resolvedPageNum);
+            if (!existingHub || existingHub.isTitleBlockOnly) {
+              const hydrated = hydratePageUniversalDataFromDesktop(tabId, revision, {
+                ...raw,
+                pageNumber: resolvedPageNum,
+              });
+              hydrated.isTitleBlockOnly = true;
+            }
+            hydratedPageNums.push(resolvedPageNum);
+          }
+        }
+
+        if (hydratedPageNums.length > 0) {
+          const batchChanged = extractBlueprintSheetMetaFromHub(
+            tabId,
+            revision,
+            hydratedPageNums,
+            { forceRefine: false }
+          );
+          if (!batchChanged) {
+            notifyBlueprintSubscribers(tabId, revision);
+          }
+          updated = true;
+        }
+      }
+
+      if (!signal?.aborted) {
+        entry.desktopTitleBlockBatchDone = true;
+        const refined = extractBlueprintSheetMetaFromHub(tabId, revision, undefined, {
+          forceRefine: true,
+        });
+        if (refined) {
+          updated = true;
+        }
+      }
+    }
+
+    return updated;
+  };
+
+  const p = run().finally(() => {
+    if (entry.desktopPassPromise === p) {
+      entry.desktopPassPromise = null;
+    }
+  });
+  entry.desktopPassPromise = p;
+  return p;
+}
+
 /**
  * Step 1: Loads PDF bookmarks/outlines immediately (~10ms).
  * Step 2: Samples at most 1-2 pages per unique page size via getSharedOperatorList()
@@ -2111,6 +2337,18 @@ export async function loadBlueprintOutlineAndSampleSidebar(
   if (numPages <= 0 || signal?.aborted) return false;
 
   const entry = getOrCreateEntry(tabId, revision);
+  const desktop = getDesktopBridge();
+
+  // Native PDFium desktop path: non-blocking outlines, page labels, and 10-page title-block batch streaming (zero PDF.js calls)
+  if (desktop?.getDocOutlineAndLabels && pageRenderCache.isPdfiumDocRegistered(tabId, revision)) {
+    try {
+      return await runDesktopOutlineAndTitleBlockPass(tabId, revision, numPages, entry, signal);
+    } catch {
+      // Fall back cleanly to PDF.js path if desktop RPC fails
+      if (signal?.aborted) return false;
+    }
+  }
+
   let updated = false;
 
   // Step 1: Fast PDF bookmarks / outlines + Tier 1 PDF Page Labels (~10ms)
@@ -2630,6 +2868,31 @@ export async function runNeighborGuidedTitleBlockOcr(
   let anyUpdated = false;
 
   try {
+    const desktop = getDesktopBridge();
+    if (
+      desktop?.getDocOutlineAndLabels &&
+      pageRenderCache.isPdfiumDocRegistered(tabId, revision) &&
+      (!entry.outlineLoaded ||
+        !entry.pageLabelsLoaded ||
+        (!entry.desktopTitleBlockBatchDone && Boolean(desktop.extractTitleBlockTextBatch)))
+    ) {
+      try {
+        const desktopUpdated = await runDesktopOutlineAndTitleBlockPass(
+          tabId,
+          revision,
+          numPages,
+          entry,
+          signal
+        );
+        if (desktopUpdated) {
+          anyUpdated = true;
+        }
+        if (signal?.aborted) return anyUpdated;
+      } catch {
+        // Fall back to PDF.js path below
+      }
+    }
+
     // Ensure Tier 1 Page Labels are loaded in case Worker 2 finished before outline/labels
     if (!entry.pageLabelsLoaded) {
       const labelsUpdated = await loadDocumentPageLabels(pdfDoc, entry, numPages, signal);
