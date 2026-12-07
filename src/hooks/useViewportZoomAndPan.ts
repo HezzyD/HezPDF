@@ -18,6 +18,7 @@ import { computeInspectZoomScale, pageRenderCache } from '../utils/pageRenderCac
 export interface ViewportZoomAndPanDelegates {
   scheduleDebouncedViewHistoryCapture: () => void;
   activeEmptyTypewriterId: string | null;
+  isHandTextHoverActive?: boolean;
 }
 
 export interface UseViewportZoomAndPanParams {
@@ -1499,6 +1500,24 @@ export function useViewportZoomAndPan({
     if (activeTool !== 'hand' || e.button !== 0) return;
     const vp = viewportRef.current;
     if (!vp) return;
+
+    const textSpanEl = target?.closest<HTMLElement>('.pdf-text-layer span[data-text-span]');
+    const textLayerEl = textSpanEl?.closest<HTMLElement>('.pdf-text-layer');
+    const isStartingOverActiveSelectableText = Boolean(
+      textSpanEl &&
+        textLayerEl &&
+        !textLayerEl.classList.contains('disabled') &&
+        !textLayerEl.classList.contains('annot-hover') &&
+        (textLayerEl.getAttribute('data-hand-text-ready') === 'true' ||
+          textLayerEl.classList.contains('hand-text-ready') ||
+          textLayerEl.classList.contains('selecting') ||
+          delegatesRef.current.isHandTextHoverActive)
+    );
+    if (isStartingOverActiveSelectableText) {
+      panStateRef.current = null;
+      return;
+    }
+
     const pageContainer = target?.closest<HTMLElement>('[data-page-number]');
     const parsedDragPage = pageContainer
       ? Number(pageContainer.getAttribute('data-page-number'))
@@ -1525,6 +1544,8 @@ export function useViewportZoomAndPan({
       dragPageMaxPan,
       isLocalPan,
     };
+    vp.setAttribute('data-hand-panning', 'true');
+    vp.dispatchEvent(new CustomEvent('hez-hand-pan-start'));
   };
 
   const handleViewportPointerEnter = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1537,6 +1558,7 @@ export function useViewportZoomAndPan({
     lastViewportCursorClientRef.current = { clientX: e.clientX, clientY: e.clientY };
     const pan = panStateRef.current;
     if (!pan?.active) return;
+    e.preventDefault();
     panPendingPosRef.current = { clientX: e.clientX, clientY: e.clientY };
     if (panRafRef.current !== null) return;
     panRafRef.current = window.requestAnimationFrame(() => {
@@ -1593,19 +1615,47 @@ export function useViewportZoomAndPan({
     });
   };
 
-  const handleViewportPointerUp = () => {
+  const handleViewportPointerUp = useCallback(() => {
+    const wasActive = Boolean(panStateRef.current?.active);
     panStateRef.current = null;
     panPendingPosRef.current = null;
     if (panRafRef.current !== null) {
       window.cancelAnimationFrame(panRafRef.current);
       panRafRef.current = null;
     }
-  };
+    const vp = viewportRef.current;
+    if (vp && (wasActive || vp.hasAttribute('data-hand-panning'))) {
+      vp.removeAttribute('data-hand-panning');
+      vp.dispatchEvent(new CustomEvent('hez-hand-pan-end'));
+    }
+  }, []);
 
   const handleViewportPointerLeave = () => {
     mouseInViewportRef.current = false;
     handleViewportPointerUp();
   };
+
+  // Prevent accidental text selection from starting mid-drag during an active non-text hand-pan drag
+  useEffect(() => {
+    const onSelectStart = (e: Event) => {
+      if (panStateRef.current?.active) {
+        e.preventDefault();
+      }
+    };
+    const onWindowPointerUp = () => {
+      if (panStateRef.current?.active) {
+        handleViewportPointerUp();
+      }
+    };
+    document.addEventListener('selectstart', onSelectStart);
+    window.addEventListener('pointerup', onWindowPointerUp);
+    window.addEventListener('pointercancel', onWindowPointerUp);
+    return () => {
+      document.removeEventListener('selectstart', onSelectStart);
+      window.removeEventListener('pointerup', onWindowPointerUp);
+      window.removeEventListener('pointercancel', onWindowPointerUp);
+    };
+  }, [handleViewportPointerUp]);
 
   // Spring-Loaded Z Inspect Zoom across all tools (Tap <250ms to lock/toggle; Hold >=250ms to peek & restore exact view)
   useEffect(() => {
