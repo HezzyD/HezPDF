@@ -712,6 +712,8 @@ export default function App() {
   }, []);
   const hoveredAnnotRef = useRef<{ pageNumber: number; annotId: string } | null>(null);
   const isHoveringPdfTextRef = useRef<boolean>(false);
+  const hoveredTextPageRef = useRef<number | null>(null);
+  const [isHandTextHoverActive, setIsHandTextHoverActive] = useState<boolean>(false);
   const lastHandTargetRef = useRef<'annotation' | 'text' | null>(null);
   const handleHoveredAnnotChange = useCallback(
     (pageNum: number, annotId: string | null) => {
@@ -723,6 +725,17 @@ export default function App() {
     },
     []
   );
+  const handleHandTextHoverChange = useCallback((pageNum: number, hoveringText: boolean) => {
+    if (hoveringText) {
+      hoveredTextPageRef.current = pageNum;
+      isHoveringPdfTextRef.current = true;
+      setIsHandTextHoverActive(true);
+    } else if (hoveredTextPageRef.current === pageNum || hoveredTextPageRef.current === null) {
+      hoveredTextPageRef.current = null;
+      isHoveringPdfTextRef.current = false;
+      setIsHandTextHoverActive(false);
+    }
+  }, []);
   const handleHandInteractionTarget = useCallback((target: 'annotation' | 'text') => {
     lastHandTargetRef.current = target;
   }, []);
@@ -1709,7 +1722,10 @@ export default function App() {
   const viewportDelegatesRef = useRef<ViewportZoomAndPanDelegates>({
     scheduleDebouncedViewHistoryCapture: () => {},
     activeEmptyTypewriterId: null,
+    isHandTextHoverActive: false,
   });
+  viewportDelegatesRef.current.isHandTextHoverActive =
+    isHandTextHoverActive || isHoveringPdfTextRef.current;
 
   const {
     virtualWindow,
@@ -1808,6 +1824,7 @@ export default function App() {
     searchHasUnocrdScannedPage,
     setSearchHasUnocrdScannedPage,
     ocrOptionsDefaultSpeedMode,
+    setOcrOptionsDefaultSpeedMode,
     ocrBlocks,
     setOcrBlocks,
     ocrBlocksRef,
@@ -8529,25 +8546,49 @@ export default function App() {
 
   useEffect(() => {
     hoveredAnnotRef.current = null;
+    hoveredTextPageRef.current = null;
     isHoveringPdfTextRef.current = false;
+    setIsHandTextHoverActive(false);
     lastHandTargetRef.current = null;
   }, [activeDocTabId]);
 
   useEffect(() => {
     if (activeTool !== 'hand') {
+      hoveredTextPageRef.current = null;
       isHoveringPdfTextRef.current = false;
+      setIsHandTextHoverActive(false);
       return;
     }
     const onPointerMove = (e: PointerEvent) => {
       const el = e.target as HTMLElement | null;
-      isHoveringPdfTextRef.current = Boolean(
-        el?.closest('.pdf-text-layer span[data-text-span]')
+      const spanEl = el?.closest<HTMLElement>('.pdf-text-layer span[data-text-span]') ?? null;
+      const layerEl = spanEl?.closest<HTMLElement>('.pdf-text-layer') ?? null;
+      const isSettledReady = Boolean(
+        spanEl &&
+          layerEl &&
+          !layerEl.classList.contains('disabled') &&
+          !layerEl.classList.contains('annot-hover') &&
+          (layerEl.getAttribute('data-hand-text-ready') === 'true' ||
+            layerEl.classList.contains('hand-text-ready') ||
+            layerEl.classList.contains('selecting'))
       );
+      if (!spanEl && !el?.closest('.pdf-text-layer.selecting')) {
+        if (isHoveringPdfTextRef.current) {
+          hoveredTextPageRef.current = null;
+          isHoveringPdfTextRef.current = false;
+          setIsHandTextHoverActive(false);
+        }
+      } else if (isSettledReady && !isHoveringPdfTextRef.current) {
+        isHoveringPdfTextRef.current = true;
+        setIsHandTextHoverActive(true);
+      }
     };
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     return () => {
       window.removeEventListener('pointermove', onPointerMove);
+      hoveredTextPageRef.current = null;
       isHoveringPdfTextRef.current = false;
+      setIsHandTextHoverActive(false);
     };
   }, [activeTool]);
 
@@ -10498,7 +10539,11 @@ export default function App() {
                 onPointerUp={handleViewportPointerUp}
                 onPointerLeave={handleViewportPointerLeave}
                 className={`flex-1 overflow-x-hidden overflow-y-auto outline-none ${
-                  activeTool === 'hand' ? 'cursor-grab active:cursor-grabbing' : ''
+                  activeTool === 'hand'
+                    ? isHandTextHoverActive
+                      ? 'cursor-text'
+                      : 'cursor-grab active:cursor-grabbing'
+                    : ''
                 }`}
               >
               {pdfDoc ||
@@ -10684,6 +10729,7 @@ export default function App() {
                                 textSelectIncludeTextAnnots={textSelectIncludeTextAnnots}
                                 textSelectCopyFormat={textSelectCopyFormat}
                                 onHoveredAnnotChange={handleHoveredAnnotChange}
+                                onHandTextHoverChange={handleHandTextHoverChange}
                                 onHandInteractionTarget={handleHandInteractionTarget}
                               />
                             </PdfPageErrorBoundary>

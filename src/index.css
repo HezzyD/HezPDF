@@ -69,16 +69,29 @@
 
 .pdf-text-layer.hand-mode {
   pointer-events: none;
+  user-select: none;
+}
+
+.pdf-text-layer.hand-mode.hand-text-ready,
+.pdf-text-layer.hand-mode.selecting {
   user-select: text;
 }
 
 .pdf-text-layer.hand-mode.selecting {
   pointer-events: auto;
+  cursor: text;
 }
 
 .pdf-text-layer.hand-mode span {
   pointer-events: auto;
+  cursor: inherit;
+  user-select: none;
+}
+
+.pdf-text-layer.hand-mode.hand-text-ready span,
+.pdf-text-layer.hand-mode.selecting span {
   cursor: text;
+  user-select: text;
 }
 
 .pdf-text-layer.hand-mode.annot-hover,
