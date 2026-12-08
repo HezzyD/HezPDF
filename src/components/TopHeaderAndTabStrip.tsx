@@ -24,6 +24,8 @@ import { getDesktopBridge } from '../utils/desktopBridge';
 import { isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
 import { type PendingCloseAction, hasBlueprintPageDimensions } from '../utils/appHelpers';
 import { OVERLAY_TIER_Z, OverlayPortal, TOOLBAR_TIER_Z } from '../utils/uiStacking';
+import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 import { UndoRedoControls } from './UndoRedoControls';
 
 export interface TopHeaderAndTabStripProps {
@@ -173,6 +175,18 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
   const tabContextMenuRef = useRef<HTMLDivElement | null>(null);
   const [tabStripWidth, setTabStripWidth] = useState<number>(0);
   const tabTextMeasureCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+
+  const {
+    panelRef: closeConfirmPanelRef,
+    touchingEdges: closeConfirmTouchingEdges,
+    handleHeaderPointerDown: handleCloseConfirmHeaderPointerDown,
+    panelPositionStyle: closeConfirmPositionStyle,
+  } = useDraggableModalWindow({
+    id: 'unsaved-close-confirm-modal',
+    open: closeConfirmModalOpen,
+    defaultSize: { width: 448, height: 240 },
+    persistAnchor: false,
+  });
 
   // Close active-tab view mode switcher dropdown on outside click or Escape
   useEffect(() => {
@@ -1023,7 +1037,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
       </header>
 
       <OverlayPortal id="unsaved-close-confirm-modal" open={closeConfirmModalOpen}>
-        {({ zIndex }) => {
+        {({ zIndex, bringToFront }) => {
           const pendingDirtySet = new Set(pendingCloseAction?.dirtyTabIds ?? []);
           const unsavedTabs = docTabs.filter(
             (t) => pendingDirtySet.has(t.id) && Boolean(t.pdfBytes)
@@ -1031,38 +1045,38 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
           const isTabClosePrompt = pendingCloseAction?.kind === 'tabs';
           return (
             <div
+              ref={closeConfirmPanelRef}
               role="dialog"
-              aria-modal="true"
+              aria-modal="false"
               aria-labelledby="unsaved-close-modal-title"
-              style={{ zIndex }}
-              className="fixed top-[44px] inset-x-0 bottom-0 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
-              onMouseDown={(e) => {
-                if (e.target === e.currentTarget && !closeConfirmSaving) {
-                  handleConfirmCloseCancel();
-                }
-              }}
+              data-overlay-floating="true"
+              onPointerDownCapture={bringToFront}
+              style={{ ...closeConfirmPositionStyle, zIndex }}
+              className="fixed pointer-events-auto w-[min(448px,calc(100vw-24px))] bg-white border border-slate-200/90 rounded-xl shadow-2xl ring-1 ring-slate-900/15 overflow-hidden"
             >
-              <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden">
-                <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50/80">
-                  <div className="flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
-                    <h2
-                      id="unsaved-close-modal-title"
-                      className="text-sm font-semibold text-slate-900"
-                    >
-                      Unsaved Changes
-                    </h2>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={closeConfirmSaving}
-                    onClick={handleConfirmCloseCancel}
-                    aria-label="Cancel"
-                    className="p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 rounded transition-colors disabled:opacity-40"
+              <div
+                onPointerDown={handleCloseConfirmHeaderPointerDown}
+                className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50/80 cursor-grab active:cursor-grabbing select-none"
+              >
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                  <h2
+                    id="unsaved-close-modal-title"
+                    className="text-sm font-semibold text-slate-900"
                   >
-                    <X className="w-4 h-4" />
-                  </button>
+                    Unsaved Changes
+                  </h2>
                 </div>
+                <button
+                  type="button"
+                  disabled={closeConfirmSaving}
+                  onClick={handleConfirmCloseCancel}
+                  aria-label="Cancel"
+                  className="p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 rounded transition-colors disabled:opacity-40"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
 
                 <div className="px-4 py-3.5 space-y-3">
                   <p className="text-xs text-slate-700 leading-relaxed">
@@ -1121,7 +1135,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                     {closeConfirmSaving ? 'Saving...' : 'Save'}
                   </button>
                 </div>
-              </div>
+                <UiSnapTouchSeams touchingEdges={closeConfirmTouchingEdges} />
             </div>
           );
         }}

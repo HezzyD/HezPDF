@@ -39,6 +39,8 @@ import {
 } from '../utils/styleCapabilities';
 import { PresetShapePreview } from './PresetShapePreview';
 import { OverlayPortal } from '../utils/uiStacking';
+import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 
 interface FormatPresetModalProps {
   presets: FormatPreset[];
@@ -217,6 +219,18 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   );
   const [expandedOverrides, setExpandedOverrides] = useState<boolean>(false);
   const [advancedBlendingOpen, setAdvancedBlendingOpen] = useState<boolean>(false);
+
+  const {
+    panelRef: modalPanelRef,
+    touchingEdges: modalTouchingEdges,
+    handleHeaderPointerDown,
+    panelPositionStyle,
+  } = useDraggableModalWindow({
+    id: 'format-preset-modal',
+    open: true,
+    defaultSize: { width: expandedOverrides ? 896 : 448, height: 540 },
+    persistAnchor: false,
+  });
 
   useEffect(() => {
     if (colorTab === 'border' && !allowBorder) {
@@ -822,21 +836,24 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
     <OverlayPortal id="format-preset-modal">
       {({ zIndex, bringToFront }) => (
         <div
+          ref={modalPanelRef}
+          role="dialog"
+          aria-modal="false"
+          data-overlay-floating="true"
           onPointerDownCapture={bringToFront}
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) onClose();
-          }}
-          style={{ zIndex }}
-          className="fixed top-[44px] inset-x-0 bottom-0 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4"
+          style={{ ...panelPositionStyle, zIndex }}
+          className={`fixed pointer-events-auto bg-white rounded-lg border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 overflow-hidden flex ${
+            expandedOverrides
+              ? 'w-[min(896px,calc(100vw-24px))]'
+              : 'w-[min(448px,calc(100vw-24px))]'
+          }`}
         >
-      <div
-        className={`bg-white rounded-lg border border-slate-200 shadow-2xl overflow-hidden flex transition-all ${
-          expandedOverrides ? 'w-full max-w-4xl' : 'w-full max-w-md'
-        }`}
-      >
         {/* Left / Primary Color & Presets Panel */}
         <div className={`flex flex-col ${expandedOverrides ? 'w-[420px] border-r border-slate-200 shrink-0' : 'w-full'}`}>
-          <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50">
+          <div
+            onPointerDown={handleHeaderPointerDown}
+            className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
+          >
             <div className="flex items-center gap-2">
               <Palette className="w-4 h-4 text-blue-600" />
               <h3 className="text-sm font-semibold text-slate-900">
@@ -1541,7 +1558,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         {/* Right / Expanded Preset Override Submenu */}
         {expandedOverrides && (
           <div className="flex-1 flex flex-col bg-slate-50/40 min-w-0">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50">
+            <div
+              onPointerDown={handleHeaderPointerDown}
+              className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
+            >
               <div className="min-w-0">
                 <h4 className="text-sm font-semibold text-slate-900 truncate">
                   Override Settings — {selectedPreset.name}
@@ -1631,7 +1651,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             </div>
           </div>
         )}
-      </div>
+        <UiSnapTouchSeams touchingEdges={modalTouchingEdges} />
         </div>
       )}
     </OverlayPortal>

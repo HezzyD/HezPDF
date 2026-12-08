@@ -35,6 +35,7 @@ import {
 } from '../utils/splitPdfExport';
 import { OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
 import { getDesktopBridge } from '../utils/desktopBridge';
+import { getViewportAndRibbonBounds } from '../utils/uiSnapRegistry';
 import { useUiPanelSnap } from '../hooks/useUiPanelSnap';
 
 type ExportScopeMode = 'all' | 'queue' | 'custom';
@@ -86,14 +87,18 @@ function computeCenteredPosition(
   width: number,
   height: number
 ): { x: number; y: number } {
-  if (typeof window === 'undefined') {
-    return { x: 240, y: 64 };
-  }
-  const winW = window.innerWidth;
-  const winH = window.innerHeight;
-  const x = Math.round((winW - width) / 2);
-  const y = Math.max(16, Math.round((winH - height) / 2));
-  return { x, y };
+  const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
+  const topBound = ribbonBottom > 0 ? ribbonBottom : 36;
+  const availH = Math.max(120, vh - topBound);
+  const rawX = Math.round((vw - width) / 2);
+  const rawY = Math.round(topBound + (availH - height) / 2);
+  const maxX = Math.max(0, vw - width);
+  const minY = Math.min(topBound, Math.max(0, vh - height));
+  const maxY = Math.max(minY, vh - height);
+  return {
+    x: Math.round(Math.max(0, Math.min(maxX, rawX))),
+    y: Math.round(Math.max(minY, Math.min(maxY, rawY))),
+  };
 }
 
 export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps> = ({
@@ -812,7 +817,7 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
             zIndex: Math.max(zIndex, OVERLAY_TIER_Z.BASE),
           }}
           onPointerDownCapture={bringToFront}
-          className="fixed pointer-events-auto bg-white border border-slate-300 rounded-xl shadow-2xl flex flex-col overflow-hidden outline-none"
+          className="fixed pointer-events-auto bg-white border border-slate-300 rounded-xl shadow-2xl ring-1 ring-slate-900/15 flex flex-col overflow-hidden outline-none"
         >
           {/* Draggable Header */}
           <div

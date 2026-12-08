@@ -2122,6 +2122,54 @@ export default function App() {
     showToast,
   });
 
+  // Tab-switch safety guardrail: because workspace modals are modeless and the tab strip
+  // remains accessible, auto-close document-scoped operation modals whenever the active
+  // document tab changes (switch or close) so an operation can never target stale pages.
+  const prevGuardedActiveTabIdRef = useRef<string | null>(activeDocTabId);
+  useEffect(() => {
+    const prevTabId = prevGuardedActiveTabIdRef.current;
+    prevGuardedActiveTabIdRef.current = activeDocTabId;
+    if (prevTabId === activeDocTabId) return;
+
+    const tabsToClean = [prevTabId, activeDocTabId].filter(
+      (id): id is string => typeof id === 'string' && id.length > 0
+    );
+    if (tabsToClean.length === 0) return;
+
+    setTabUiByTabId((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const tid of tabsToClean) {
+        const cur = next[tid];
+        if (!cur) continue;
+        const shouldClosePrint = cur.printModalOpen && !isRenderingExactPrint;
+        const needsReset =
+          cur.pageModalMode !== null ||
+          cur.rotateModalOpen ||
+          cur.exportIndividualModalState.open ||
+          shouldClosePrint ||
+          cur.ocrOptionsModalOpen ||
+          cur.fixScanModalOpen ||
+          cur.insertionModalOpen ||
+          cur.formFieldPropsAnnotId !== null;
+        if (!needsReset) continue;
+        changed = true;
+        next[tid] = {
+          ...cur,
+          pageModalMode: null,
+          rotateModalOpen: false,
+          exportIndividualModalState: { open: false },
+          printModalOpen: shouldClosePrint ? false : cur.printModalOpen,
+          ocrOptionsModalOpen: false,
+          fixScanModalOpen: false,
+          insertionModalOpen: false,
+          formFieldPropsAnnotId: null,
+        };
+      }
+      return changed ? next : prev;
+    });
+  }, [activeDocTabId, isRenderingExactPrint]);
+
   // Lightweight localStorage persistence for desktop tab file paths (never writes in browser or secondary window mode)
   const TAB_FILE_PATHS_STORAGE_KEY = 'hezpdf_desktop_tab_file_paths_v1';
   const loadPersistedTabFilePaths = useCallback((): Record<string, string> => {
@@ -11810,6 +11858,7 @@ export default function App() {
       {/* MODALS */}
       {rotateModalOpen && (
         <RotatePagesModal
+          key={activeDocTabId || 'no-tab'}
           currentPage={currentPage}
           numPages={numPages}
           onClose={() => setRotateModalOpen(false)}
@@ -11907,6 +11956,7 @@ export default function App() {
 
       {pageModalMode && (
         <PageActionModal
+          key={`${activeDocTabId || 'no-tab'}-${pageModalMode}`}
           mode={pageModalMode}
           currentPage={currentPage}
           numPages={numPages}
@@ -11941,6 +11991,7 @@ export default function App() {
 
       {exportIndividualModalState.open && pdfBytes && numPages > 0 && (
         <ExportIndividualPdfsModal
+          key={activeDocTabId || 'no-tab'}
           open={exportIndividualModalState.open}
           numPages={numPages}
           isBlueprintMode={viewMode === 'blueprint'}
@@ -11960,6 +12011,7 @@ export default function App() {
 
       {insertionModalOpen && insertionMode && (
         <InsertionModeModal
+          key={activeDocTabId || 'no-tab'}
           currentPage={currentPage}
           numPages={numPages}
           importedGroupCount={importedPageGroups.length}
@@ -11996,6 +12048,7 @@ export default function App() {
       )}
 
       <PrintStudioModal
+        key={activeDocTabId || 'no-tab'}
         open={printModalOpen && hasActiveDoc && numPages > 0}
         pdfDoc={pdfDoc}
         tabId={activeDocTabId || 'default'}
@@ -12081,6 +12134,7 @@ export default function App() {
 
       {ocrOptionsModalOpen && activeDocTabId && (
         <OcrOptionsModal
+          key={activeDocTabId}
           currentPage={currentPage}
           numPages={numPages}
           defaultSpeedMode={ocrOptionsDefaultSpeedMode}
@@ -12102,6 +12156,7 @@ export default function App() {
           .map(([pStr]) => Number(pStr));
         return (
           <FixScanModal
+            key={activeDocTabId}
             currentPage={currentPage}
             numPages={numPages}
             ocrPageMeta={ocrPageMeta}
