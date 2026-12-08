@@ -4755,6 +4755,7 @@ export default function App() {
     deskewBatchSummaryByTab,
     setDeskewBatchSummaryByTab,
     isRevertingStraighten,
+    rotationActivityStatus,
     cancelDeskewJobForTab,
     runWithDeskewPdfLock,
     rotatePagesInternal,
@@ -11775,7 +11776,7 @@ export default function App() {
               sanitizeProgress={
                 activeDocTabId ? bgSanitizeProgressByTab[activeDocTabId] ?? null : null
               }
-              structuralUndoStatus={structuralUndoStatus}
+              structuralUndoStatus={structuralUndoStatus || rotationActivityStatus}
               isCachePaused={userCachePaused}
               onToggleCachePaused={handleToggleCachePaused}
               getMemoryBreakdown={getLiveMemoryBreakdown}

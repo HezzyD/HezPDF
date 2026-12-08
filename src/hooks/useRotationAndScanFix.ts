@@ -226,6 +226,7 @@ export function useRotationAndScanFix({
     Record<string, DeskewBatchSummary>
   >({});
   const [isRevertingStraighten, setIsRevertingStraighten] = useState<boolean>(false);
+  const [rotationActivityStatus, setRotationActivityStatus] = useState<string | null>(null);
   const deskewJobAbortRefs = useRef<Record<string, AbortController>>({});
   const deskewKeepAllWhenDoneByTabRef = useRef<Record<string, boolean>>({});
   const deskewRevertedPagesByTabRef = useRef<Record<string, Set<number>>>({});
@@ -269,6 +270,9 @@ export function useRotationAndScanFix({
     if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
     const targetSet = new Set(targetPages);
     setIsBusy(true);
+    setRotationActivityStatus(
+      targetPages.length === 1 ? 'Rotating page...' : `Rotating ${targetPages.length} pages...`
+    );
     let pushedUndo: StructuralUndoPayload | null = null;
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'rotating pages');
@@ -290,6 +294,8 @@ export function useRotationAndScanFix({
           preDetectedLinesByPage: detectedLinesByPageRef.current,
         });
       }
+      // Yield one animation frame so the BackgroundActivityPill paints before pdf-lib runs
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
       const next = await rotatePdfPages(freshBytes, targetPages, delta);
       const nextAnnots = rotateAnnotationsForPages(annotationsRef.current, targetPages, delta, {
         recalculateMeasureText: measureSettings.recalculateOnRotate,
@@ -429,6 +435,7 @@ export function useRotationAndScanFix({
       showToast('Could not rotate selected page(s).');
       return false;
     } finally {
+      setRotationActivityStatus(null);
       setIsBusy(false);
     }
   };
@@ -3095,6 +3102,7 @@ export function useRotationAndScanFix({
     deskewBatchSummaryByTab,
     setDeskewBatchSummaryByTab,
     isRevertingStraighten,
+    rotationActivityStatus,
     cancelDeskewJobForTab,
     runWithDeskewPdfLock,
     rotatePagesInternal,

@@ -129,6 +129,32 @@ interface WarmZoomTileEntry {
   lastUsedAt: number;
 }
 
+export interface CachedGpuZoomTileEntry {
+  key: string;
+  gx: number;
+  gy: number;
+  bitmap: ImageBitmap;
+  xPt: number;
+  yPt: number;
+  wPt: number;
+  hPt: number;
+  tileScale: number;
+  byteSize: number;
+  lastUsedAt: number;
+  isInspectPin?: boolean;
+}
+
+interface GpuZoomTilePoolEntry {
+  poolKey: string;
+  tabId: string;
+  revision: number;
+  pageNumber: number;
+  scale: number;
+  scaleKey: string;
+  isInspect: boolean;
+  tile: CachedGpuZoomTileEntry;
+}
+
 export interface ExternalRamStats {
   textHubBytes: number;
   snapBytes: number;
@@ -272,10 +298,12 @@ class PageRenderCacheManager {
     string,
     { tabId: string; revision: number; pageNumber: number; fileName: string }
   >();
+  private gpuZoomTilePool = new Map<string, GpuZoomTilePoolEntry>();
   private pureScanByKey = new Map<string, boolean>();
   private l1BytesTotal = 0;
   private l2BytesTotal = 0;
   private warmTileBytesTotal = 0;
+  private gpuZoomTileBytesTotal = 0;
   private budgetBytes = DEFAULT_BUDGET_MB * 1024 * 1024;
 
   // Tauri-ready VRAM & L2 Resolution limits + Adaptive GPU pool
@@ -900,7 +928,8 @@ class PageRenderCacheManager {
         // ignore
       }
     }
-    this.clearWarmTilesForTab(tabId);
+    // Keep warm & GPU zoom tiles across tab switches / PDF.js worker eviction;
+    // they are cleared on tab close/invalidation, document mutation, or global LRU eviction.
   }
 
   private getDocumentsAndEngineBytes(): number {
@@ -1160,8 +1189,26 @@ class PageRenderCacheManager {
     const protectedSet = this.getEffectiveProtectedKeys(extraProtectedKeys);
     const effectiveL1CapBytes = this.getEffectiveL1CapBytes();
 
-    // 1. Enforce GPU pool ceiling independently (Display + Scratch + Active Zoom Tiles + L1 <= usableGpuBytes)
-    while (this.l1BytesTotal > effectiveL1CapBytes) {
+    // 1. Enforce GPU pool ceiling independently (Display + Scratch + Active/Stashed Zoom Tiles + L1 <= usableGpuBytes)
+    while (this.l1BytesTotal + this.gpuZoomTileBytesTotal > effectiveL1CapBytes) {
+      // 1a. First consider oldest unprotected stashed GPU zoom tile (preferring inactive tabs),
+      // spilling it to the warm CPU WebP cache so switching back remains fast even under VRAM pressure.
+      let oldestPoolKey: string | null = null;
+      let oldestPoolTime = Infinity;
+      for (const [k, entry] of this.gpuZoomTilePool.entries()) {
+        const pageKey = makePageKey(entry.tabId, entry.revision, entry.pageNumber);
+        if (protectedSet.has(pageKey)) continue;
+        // Slightly prioritize evicting inactive-tab stashed tiles before active-tab tiles
+        const effectiveTs =
+          entry.tabId === this.activeTabIdForBudget
+            ? entry.tile.lastUsedAt + 60_000
+            : entry.tile.lastUsedAt;
+        if (effectiveTs < oldestPoolTime) {
+          oldestPoolTime = effectiveTs;
+          oldestPoolKey = k;
+        }
+      }
+
       let oldestL1Key: string | null = null;
       let oldestL1Time = Infinity;
       for (const [k, entry] of this.l1Map.entries()) {
@@ -1170,6 +1217,35 @@ class PageRenderCacheManager {
           oldestL1Time = entry.lastUsedAt;
           oldestL1Key = k;
         }
+      }
+
+      if (!oldestPoolKey && !oldestL1Key) break;
+
+      if (oldestPoolKey && (!oldestL1Key || oldestPoolTime <= oldestL1Time)) {
+        const poolEntry = this.gpuZoomTilePool.get(oldestPoolKey);
+        if (!poolEntry) break;
+        this.gpuZoomTilePool.delete(oldestPoolKey);
+        this.gpuZoomTileBytesTotal = Math.max(
+          0,
+          this.gpuZoomTileBytesTotal - poolEntry.tile.byteSize
+        );
+        if (poolEntry.tile.bitmap.width > 0 && poolEntry.tile.bitmap.height > 0) {
+          const warmKey = `${poolEntry.tabId}::${poolEntry.revision}::${poolEntry.pageNumber}::${poolEntry.scaleKey}::${poolEntry.tile.gx}:${poolEntry.tile.gy}`;
+          void this.putWarmZoomTileFromBitmap(
+            warmKey,
+            poolEntry.tabId,
+            poolEntry.revision,
+            poolEntry.pageNumber,
+            poolEntry.tile.bitmap
+          );
+        } else {
+          try {
+            poolEntry.tile.bitmap.close();
+          } catch {
+            // ignore
+          }
+        }
+        continue;
       }
 
       if (!oldestL1Key) break;
@@ -1803,6 +1879,157 @@ class PageRenderCacheManager {
     }
   }
 
+  /**
+   * Stashes live GPU zoom/inspect tiles into the cross-tab LRU pool (transferring bitmap ownership)
+   * so switching away from a zoomed tab and switching back restores sharp tiles synchronously at 0ms.
+   */
+  public stashGpuZoomTiles(
+    tabId: string,
+    revision: number,
+    pageNumber: number,
+    scale: number,
+    tiles: Iterable<CachedGpuZoomTileEntry>,
+    isInspect = false
+  ): void {
+    if (!tabId || pageNumber < 1 || scale <= 0) return;
+    if (this.getTabRevision(tabId) !== revision) {
+      for (const tile of tiles) {
+        try {
+          tile.bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    const scaleKey = scale.toFixed(4);
+    const kind = isInspect ? 'inspect' : 'zoom';
+    const now = Date.now();
+    let addedAny = false;
+    for (const tile of tiles) {
+      if (!tile || !tile.bitmap || tile.bitmap.width <= 0 || tile.bitmap.height <= 0) {
+        try {
+          tile?.bitmap?.close();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      const poolKey = `${tabId}::${revision}::${pageNumber}::${scaleKey}::${kind}::${tile.gx}:${tile.gy}`;
+      const existing = this.gpuZoomTilePool.get(poolKey);
+      if (existing) {
+        this.gpuZoomTileBytesTotal = Math.max(
+          0,
+          this.gpuZoomTileBytesTotal - existing.tile.byteSize
+        );
+        if (existing.tile.bitmap !== tile.bitmap) {
+          try {
+            existing.tile.bitmap.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      const byteSize = Math.max(
+        1,
+        tile.byteSize || tile.bitmap.width * tile.bitmap.height * 4
+      );
+      this.gpuZoomTilePool.set(poolKey, {
+        poolKey,
+        tabId,
+        revision,
+        pageNumber,
+        scale,
+        scaleKey,
+        isInspect,
+        tile: {
+          ...tile,
+          byteSize,
+          lastUsedAt: now,
+        },
+      });
+      this.gpuZoomTileBytesTotal += byteSize;
+      addedAny = true;
+    }
+    if (addedAny) {
+      this.enforceBudget();
+    }
+  }
+
+  /**
+   * Synchronously transfers all matching stashed GPU zoom/inspect tiles back to a mounting
+   * PdfPageCanvas for instant 0ms composite paint on tab switch.
+   */
+  public takeGpuZoomTiles(
+    tabId: string,
+    revision: number,
+    pageNumber: number,
+    scale: number,
+    isInspect = false
+  ): CachedGpuZoomTileEntry[] {
+    if (!tabId || pageNumber < 1 || scale <= 0 || this.gpuZoomTilePool.size === 0) {
+      return [];
+    }
+    const now = performance.now();
+    const taken: CachedGpuZoomTileEntry[] = [];
+    for (const [poolKey, entry] of this.gpuZoomTilePool.entries()) {
+      if (
+        entry.tabId === tabId &&
+        entry.revision === revision &&
+        entry.pageNumber === pageNumber &&
+        entry.isInspect === isInspect &&
+        Math.abs(entry.scale - scale) <= 0.005
+      ) {
+        this.gpuZoomTilePool.delete(poolKey);
+        this.gpuZoomTileBytesTotal = Math.max(
+          0,
+          this.gpuZoomTileBytesTotal - entry.tile.byteSize
+        );
+        if (entry.tile.bitmap.width > 0 && entry.tile.bitmap.height > 0) {
+          taken.push({
+            ...entry.tile,
+            lastUsedAt: now,
+          });
+        }
+      }
+    }
+    return taken;
+  }
+
+  private clearGpuZoomTilesForTab(tabId: string): void {
+    for (const [k, entry] of this.gpuZoomTilePool.entries()) {
+      if (entry.tabId === tabId) {
+        this.gpuZoomTilePool.delete(k);
+        this.gpuZoomTileBytesTotal = Math.max(
+          0,
+          this.gpuZoomTileBytesTotal - entry.tile.byteSize
+        );
+        try {
+          entry.tile.bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private clearGpuZoomTilesForPages(tabId: string, pageSet: Set<number>): void {
+    for (const [k, entry] of this.gpuZoomTilePool.entries()) {
+      if (entry.tabId === tabId && pageSet.has(entry.pageNumber)) {
+        this.gpuZoomTilePool.delete(k);
+        this.gpuZoomTileBytesTotal = Math.max(
+          0,
+          this.gpuZoomTileBytesTotal - entry.tile.byteSize
+        );
+        try {
+          entry.tile.bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   private clearWarmTilesForTab(tabId: string): void {
     for (const [k, entry] of this.warmTileMap.entries()) {
       if (entry.tabId === tabId) {
@@ -1885,6 +2112,7 @@ class PageRenderCacheManager {
       void this.deleteOpfsFiles(opfsToDelete);
     }
 
+    this.clearGpuZoomTilesForTab(tabId);
     this.clearWarmTilesForTab(tabId);
 
     for (const k of this.pureScanByKey.keys()) {
@@ -2003,6 +2231,43 @@ class PageRenderCacheManager {
     }
     for (let i = 0; i < l3Staged.length; i++) {
       this.l3Keys.set(l3Staged[i][0], l3Staged[i][1]);
+    }
+
+    // 3b. Re-key stashed GPU zoom tiles via two-phase staging
+    const gpuTileEntries = Array.from(this.gpuZoomTilePool.entries())
+      .filter(([, entry]) => entry.tabId === tabId)
+      .sort((a, b) => b[1].pageNumber - a[1].pageNumber);
+    const gpuTileStaged: Array<[string, GpuZoomTilePoolEntry]> = [];
+    for (let i = 0; i < gpuTileEntries.length; i++) {
+      const [k, entry] = gpuTileEntries[i];
+      this.gpuZoomTilePool.delete(k);
+      const newPage = entry.revision === oldRev ? mapPage(entry.pageNumber) : null;
+      if (newPage === null) {
+        this.gpuZoomTileBytesTotal = Math.max(
+          0,
+          this.gpuZoomTileBytesTotal - entry.tile.byteSize
+        );
+        try {
+          entry.tile.bitmap.close();
+        } catch {
+          // ignore
+        }
+      } else {
+        const kind = entry.isInspect ? 'inspect' : 'zoom';
+        const newKey = `${tabId}::${nextRev}::${newPage}::${entry.scaleKey}::${kind}::${entry.tile.gx}:${entry.tile.gy}`;
+        gpuTileStaged.push([
+          newKey,
+          {
+            ...entry,
+            poolKey: newKey,
+            revision: nextRev,
+            pageNumber: newPage,
+          },
+        ]);
+      }
+    }
+    for (let i = 0; i < gpuTileStaged.length; i++) {
+      this.gpuZoomTilePool.set(gpuTileStaged[i][0], gpuTileStaged[i][1]);
     }
 
     // 4. Re-key warm zoom tiles (RAM + OPFS spilled) via two-phase staging
@@ -2340,6 +2605,7 @@ class PageRenderCacheManager {
       }
     }
 
+    this.clearGpuZoomTilesForPages(tabId, pageSet);
     for (const [k, entry] of this.warmTileMap.entries()) {
       if (entry.tabId === tabId && pageSet.has(entry.pageNumber)) {
         this.warmTileMap.delete(k);
@@ -3507,7 +3773,8 @@ class PageRenderCacheManager {
       documentsAndEngineBytes + l2PreviewsBytes + warmZoomTilesBytes + textAndSnapBytes;
 
     const displayAndScratchBytes = this.getExternalGpuBytesTotal('zoom-tiles');
-    const activeZoomTilesBytes = this.externalGpuBytesByBucket.get('zoom-tiles') ?? 0;
+    const activeZoomTilesBytes =
+      (this.externalGpuBytesByBucket.get('zoom-tiles') ?? 0) + this.gpuZoomTileBytesTotal;
     const l1BitmapsBytes = this.l1BytesTotal;
     const gpuUsedBytes = displayAndScratchBytes + activeZoomTilesBytes + l1BitmapsBytes;
 
