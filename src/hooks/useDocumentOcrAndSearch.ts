@@ -42,6 +42,7 @@ export interface DocumentOcrAndSearchDelegates {
     label?: string,
     delayMs?: number
   ) => void;
+  centerHorizontalPanOnMatch?: (pageNum: number, matchEl: HTMLElement) => void;
 }
 
 export interface UseDocumentOcrAndSearchParams {
@@ -232,17 +233,11 @@ export function useDocumentOcrAndSearch({
       const isPageMounted = match.pageNumber >= win.start && match.pageNumber <= win.end;
       const selector = `[data-search-match-id="${CSS.escape(match.id)}"]`;
 
-      const findScrollableAncestor = (el: HTMLElement): HTMLElement | null => {
+      const findHorizontalScrollContainer = (el: HTMLElement): HTMLElement | null => {
         let curr: HTMLElement | null = el.parentElement;
         while (curr && curr !== document.body && curr !== document.documentElement) {
           const style = window.getComputedStyle(curr);
-          const overflow = `${style.overflow} ${style.overflowX} ${style.overflowY}`;
-          if (
-            /(auto|scroll|overlay)/.test(overflow) &&
-            (curr.scrollWidth > curr.clientWidth ||
-              curr.scrollHeight > curr.clientHeight ||
-              curr.clientWidth > 0)
-          ) {
+          if (/(auto|scroll|overlay)/.test(style.overflowX) && curr.scrollWidth > curr.clientWidth + 1) {
             return curr;
           }
           curr = curr.parentElement;
@@ -250,31 +245,70 @@ export function useDocumentOcrAndSearch({
         return null;
       };
 
-      const attemptScroll = (): boolean => {
+      const findVerticalScrollContainer = (el: HTMLElement): HTMLElement | null => {
+        let curr: HTMLElement | null = el.parentElement;
+        while (curr && curr !== document.body && curr !== document.documentElement) {
+          const style = window.getComputedStyle(curr);
+          if (/(auto|scroll|overlay)/.test(style.overflowY) && curr.scrollHeight > curr.clientHeight + 1) {
+            return curr;
+          }
+          curr = curr.parentElement;
+        }
+        return null;
+      };
+
+      const attemptScroll = (behavior: ScrollBehavior): boolean => {
         if (searchScrollNonceRef.current !== nonce) return true;
         const matchEl = document.querySelector<HTMLElement>(selector);
         if (matchEl) {
-          const container = findScrollableAncestor(matchEl);
-          if (container) {
-            const matchRect = matchEl.getBoundingClientRect();
-            const containerRect = container.getBoundingClientRect();
-            container.scrollTo({
-              left: Math.max(
-                0,
-                container.scrollLeft +
-                  (matchRect.left - containerRect.left) -
-                  (containerRect.width - matchRect.width) / 2
-              ),
-              top: Math.max(
-                0,
-                container.scrollTop +
-                  (matchRect.top - containerRect.top) -
-                  (containerRect.height - matchRect.height) / 2
-              ),
-              behavior: 'smooth',
-            });
+          delegatesRef.current?.centerHorizontalPanOnMatch?.(match.pageNumber, matchEl);
+
+          const hContainer = findHorizontalScrollContainer(matchEl);
+          const vContainer = findVerticalScrollContainer(matchEl);
+          const matchRect = matchEl.getBoundingClientRect();
+
+          let targetLeft = 0;
+          if (hContainer) {
+            const hRect = hContainer.getBoundingClientRect();
+            const maxLeft = Math.max(0, hContainer.scrollWidth - hContainer.clientWidth);
+            targetLeft = Math.max(
+              0,
+              Math.min(
+                maxLeft,
+                hContainer.scrollLeft +
+                  (matchRect.left - hRect.left) -
+                  (hRect.width - matchRect.width) / 2
+              )
+            );
+          }
+
+          let targetTop = 0;
+          if (vContainer) {
+            const vRect = vContainer.getBoundingClientRect();
+            const maxTop = Math.max(0, vContainer.scrollHeight - vContainer.clientHeight);
+            targetTop = Math.max(
+              0,
+              Math.min(
+                maxTop,
+                vContainer.scrollTop +
+                  (matchRect.top - vRect.top) -
+                  (vRect.height - matchRect.height) / 2
+              )
+            );
+          }
+
+          if (hContainer && vContainer && hContainer === vContainer) {
+            hContainer.scrollTo({ left: targetLeft, top: targetTop, behavior });
           } else {
-            matchEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+            if (hContainer) {
+              hContainer.scrollTo({ left: targetLeft, behavior });
+            }
+            if (vContainer) {
+              vContainer.scrollTo({ top: targetTop, behavior });
+            }
+            if (!hContainer && !vContainer) {
+              matchEl.scrollIntoView({ behavior, block: 'center', inline: 'center' });
+            }
           }
           return true;
         }
@@ -285,20 +319,20 @@ export function useDocumentOcrAndSearch({
         if (match.pageNumber !== currentPageRef.current) {
           setCurrentPage(match.pageNumber);
         }
-        if (!attemptScroll()) {
+        if (!attemptScroll('smooth')) {
           requestAnimationFrame(() => {
-            if (!attemptScroll()) {
-              window.setTimeout(attemptScroll, 90);
+            if (!attemptScroll('smooth')) {
+              window.setTimeout(() => attemptScroll('smooth'), 90);
             }
           });
         }
       } else {
         delegatesRef.current?.jumpToPage(match.pageNumber, { skipHistory: true });
         requestAnimationFrame(() => {
-          if (!attemptScroll()) {
+          if (!attemptScroll('auto')) {
             window.setTimeout(() => {
-              if (!attemptScroll()) {
-                window.setTimeout(attemptScroll, 110);
+              if (!attemptScroll('auto')) {
+                window.setTimeout(() => attemptScroll('auto'), 110);
               }
             }, 90);
           }
@@ -1497,19 +1531,38 @@ export function useDocumentOcrAndSearch({
           const it = textItems[i];
           if (it.strLower.includes(qCoreLower)) {
             const h = Math.max(9, it.fontSizePt);
-            const xNorm = Math.max(0, Math.min(1, it.x / pageW));
-            const yNorm = Math.max(0, Math.min(1, (it.y - h) / pageH));
             const itemW = it.rawWidth > 0 ? it.rawWidth : it.width;
-            hits.push({
-              id: `match-nat-${p}-${i}`,
-              pageNumber: p,
-              text: it.str,
-              source: 'native',
-              x: xNorm,
-              y: yNorm,
-              width: Math.min(1 - xNorm, Math.max(0.02, itemW / pageW)),
-              height: Math.min(1 - yNorm, (h * 1.2) / pageH),
-            });
+            const angleDeg = Number.isFinite(it.angleDeg) ? it.angleDeg : 0;
+            const isVertical = Math.abs(Math.abs(angleDeg) - 90) <= 45;
+            if (isVertical) {
+              const xPt = angleDeg < 0 ? it.x - h : it.x;
+              const yPt = angleDeg < 0 ? it.y - itemW : it.y;
+              const xNorm = Math.max(0, Math.min(1, xPt / pageW));
+              const yNorm = Math.max(0, Math.min(1, yPt / pageH));
+              hits.push({
+                id: `match-nat-${p}-${i}`,
+                pageNumber: p,
+                text: it.str,
+                source: 'native',
+                x: xNorm,
+                y: yNorm,
+                width: Math.min(1 - xNorm, (h * 1.2) / pageW),
+                height: Math.min(1 - yNorm, Math.max(0.02, itemW / pageH)),
+              });
+            } else {
+              const xNorm = Math.max(0, Math.min(1, it.x / pageW));
+              const yNorm = Math.max(0, Math.min(1, (it.y - h) / pageH));
+              hits.push({
+                id: `match-nat-${p}-${i}`,
+                pageNumber: p,
+                text: it.str,
+                source: 'native',
+                x: xNorm,
+                y: yNorm,
+                width: Math.min(1 - xNorm, Math.max(0.02, itemW / pageW)),
+                height: Math.min(1 - yNorm, (h * 1.2) / pageH),
+              });
+            }
           }
         }
 

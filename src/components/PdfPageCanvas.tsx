@@ -1519,6 +1519,7 @@ const MemoizedTextSpanList = React.memo<MemoizedTextSpanListProps>(
                     transform: `rotate(${sp.angleDeg}deg) scaleX(${sp.scaleX})`,
                   }
                 : {
+                    transformOrigin: '0% 0%',
                     transform: `scaleX(${sp.scaleX})${sp.angleDeg ? ` rotate(${sp.angleDeg}deg)` : ''}`,
                   }),
             }}
@@ -1564,6 +1565,7 @@ const MemoizedTextSpanList = React.memo<MemoizedTextSpanListProps>(
                     transform: `rotate(${sp.angleDeg}deg) scaleX(${sp.scaleX})`,
                   }
                 : {
+                    transformOrigin: '0% 0%',
                     transform: `scaleX(${sp.scaleX})${sp.angleDeg ? ` rotate(${sp.angleDeg}deg)` : ''}`,
                   }),
             }}
@@ -3723,7 +3725,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             itemIdx: idx,
             str: item.str,
             leftPct: (item.x / pageW) * 100,
-            topPct: ((item.y - fontHeight * 0.85) / pageH) * 100,
+            topPct: ((item.y - (isRotated ? fontHeight : fontHeight * 0.85)) / pageH) * 100,
             fontSizePt: fontHeight,
             scaleX: clampedScaleX,
             angleDeg,

@@ -3705,6 +3705,36 @@ export default function App() {
     jumpToPage,
     recordViewHistorySnapshot,
     scheduleDiscreteDestinationCapture,
+    centerHorizontalPanOnMatch: (pageNum: number, matchEl: HTMLElement) => {
+      const vp = viewportRef.current;
+      const pageEl =
+        matchEl.closest<HTMLElement>('[data-page-number]') ||
+        pageRefs.current[pageNum] ||
+        null;
+      if (!vp || !pageEl) return;
+      const pageRect = pageEl.getBoundingClientRect();
+      const matchRect = matchEl.getBoundingClientRect();
+      if (pageRect.width <= 0) return;
+
+      const targetMaxPan = Math.max(0, (pageRect.width - vp.clientWidth) / 2);
+      const matchCenterInPagePx = matchRect.left + matchRect.width / 2 - pageRect.left;
+      const desiredPanX = matchCenterInPagePx - pageRect.width / 2;
+      const nextPanX =
+        targetMaxPan > 0.5
+          ? Math.max(-targetMaxPan, Math.min(targetMaxPan, desiredPanX))
+          : 0;
+
+      clearLocalPanByPage();
+      globalPanXRef.current = nextPanX;
+      setGlobalPanX(nextPanX);
+      vp.scrollLeft = 0;
+      if (activeDocTabIdRef.current) {
+        tabScrollMapRef.current[activeDocTabIdRef.current] = {
+          left: nextPanX,
+          top: vp.scrollTop,
+        };
+      }
+    },
   };
 
   // Restore a saved ViewHistoryEntry by index without recording duplicate history entries
