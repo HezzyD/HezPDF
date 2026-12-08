@@ -107,14 +107,25 @@ export function useDocumentOcrAndSearch({
   const [activeMatchIdx, setActiveMatchIdx] = useState<number>(0);
   const [isSearching, setIsSearching] = useState<boolean>(false);
   const lastCompletedQueryRef = useRef<string>('');
+  const pendingEnterJumpRef = useRef<boolean>(false);
+  const [searchIndexProgress, setSearchIndexProgress] = useState<{
+    indexedPages: number;
+    totalPages: number;
+    done: boolean;
+  } | null>(null);
   const [searchFocusNonce, setSearchFocusNonce] = useState<number>(0);
   const [searchHasUnocrdScannedPage, setSearchHasUnocrdScannedPage] = useState<boolean>(false);
+
+  const queueJumpOnSearchReady = useCallback(() => {
+    pendingEnterJumpRef.current = true;
+  }, []);
 
   const setSearchQuery = useCallback<React.Dispatch<React.SetStateAction<string>>>(
     (action) => {
       setSearchQueryState((prev) => {
         const next = typeof action === 'function' ? action(prev) : action;
         if (next !== prev) {
+          pendingEnterJumpRef.current = false;
           setSearchMatches([]);
           setActiveMatchIdx(0);
           setIsSearching(next.trim().length > 0);
@@ -755,34 +766,78 @@ export function useDocumentOcrAndSearch({
     }
   };
 
-  // Pre-warm native Rust search index immediately when Search opens (Ctrl+F)
+  // Reset searchIndexProgress and queued Enter on tab or revision change
+  useEffect(() => {
+    setSearchIndexProgress(null);
+    pendingEnterJumpRef.current = false;
+  }, [activeDocTabId, pdfDocRevision]);
+
+  // Pre-warm native Rust search index and subscribe to indexing progress ONLY when Search opens (Ctrl+F)
   useEffect(() => {
     if (!searchOpen || !activeDocTabId) return;
     const desktop = getDesktopBridge();
-    if (!desktop?.prewarmSearchIndex) return;
+    if (!desktop?.prewarmSearchIndex && !desktop?.onSearchIndexProgress) return;
     let cancelled = false;
-    void (async () => {
-      try {
-        const initialPdfiumRev = pageRenderCache.getPdfiumDocRevision(
-          activeDocTabId,
-          pdfDocRevision
-        );
-        await pageRenderCache.waitForPdfiumDocRegistered(activeDocTabId, initialPdfiumRev);
-        if (cancelled) return;
-        const activePdfiumRev = pageRenderCache.getPdfiumDocRevision(
-          activeDocTabId,
-          pdfDocRevision
-        );
-        void desktop.prewarmSearchIndex?.({
-          docKey: activeDocTabId,
-          revision: activePdfiumRev,
+    let unlistenProgress: (() => void) | null = null;
+
+    if (desktop.onSearchIndexProgress) {
+      void desktop
+        .onSearchIndexProgress((payload) => {
+          if (cancelled) return;
+          const activePdfiumRev = pageRenderCache.getPdfiumDocRevision(
+            activeDocTabId,
+            pdfDocRevision
+          );
+          if (payload.docKey !== activeDocTabId || payload.revision !== activePdfiumRev) {
+            return;
+          }
+          setSearchIndexProgress({
+            indexedPages: payload.indexedPages,
+            totalPages: payload.totalPages,
+            done: payload.done,
+          });
+        })
+        .then((unlisten) => {
+          if (cancelled) {
+            unlisten();
+          } else {
+            unlistenProgress = unlisten;
+          }
+        })
+        .catch(() => {
+          // ignore progress listener errors
         });
-      } catch {
-        // ignore prewarm errors
-      }
-    })();
+    }
+
+    if (desktop.prewarmSearchIndex) {
+      void (async () => {
+        try {
+          const initialPdfiumRev = pageRenderCache.getPdfiumDocRevision(
+            activeDocTabId,
+            pdfDocRevision
+          );
+          await pageRenderCache.waitForPdfiumDocRegistered(activeDocTabId, initialPdfiumRev);
+          if (cancelled) return;
+          const activePdfiumRev = pageRenderCache.getPdfiumDocRevision(
+            activeDocTabId,
+            pdfDocRevision
+          );
+          void desktop.prewarmSearchIndex?.({
+            docKey: activeDocTabId,
+            revision: activePdfiumRev,
+          });
+        } catch {
+          // ignore prewarm errors
+        }
+      })();
+    }
+
     return () => {
       cancelled = true;
+      if (unlistenProgress) {
+        unlistenProgress();
+        unlistenProgress = null;
+      }
     };
   }, [searchOpen, activeDocTabId, pdfDocRevision]);
 
@@ -794,6 +849,7 @@ export function useDocumentOcrAndSearch({
     const hasNonEmptyQuery = searchQuery.trim().length > 0;
     if (!searchOpen || (!pdfDoc && !canUseDesktopSearch) || !hasNonEmptyQuery) {
       lastCompletedQueryRef.current = '';
+      pendingEnterJumpRef.current = false;
       setIsSearching(false);
       setSearchMatches([]);
       setActiveMatchIdx(0);
@@ -1361,8 +1417,19 @@ export function useDocumentOcrAndSearch({
           }
 
           if (!cancelled) {
+            const hadPendingEnter = pendingEnterJumpRef.current;
+            pendingEnterJumpRef.current = false;
             lastCompletedQueryRef.current = searchQuery;
             setIsSearching(false);
+            setSearchIndexProgress((prev) =>
+              prev && !prev.done
+                ? {
+                    ...prev,
+                    indexedPages: prev.totalPages || prev.indexedPages,
+                    done: true,
+                  }
+                : prev
+            );
             setSearchHasUnocrdScannedPage(foundUnocrdScanned);
             setSearchMatches(hits);
             if (hits.length > 0) {
@@ -1371,6 +1438,11 @@ export function useDocumentOcrAndSearch({
               const startIdx = firstFromCurrent >= 0 ? firstFromCurrent : 0;
               setActiveMatchIdx(startIdx);
               scrollToSearchMatch(hits[startIdx]);
+              if (hadPendingEnter) {
+                requestAnimationFrame(() => {
+                  scrollToSearchMatch(hits[startIdx]);
+                });
+              }
             } else {
               setActiveMatchIdx(0);
             }
@@ -1455,6 +1527,8 @@ export function useDocumentOcrAndSearch({
       }
 
       if (!cancelled) {
+        const hadPendingEnter = pendingEnterJumpRef.current;
+        pendingEnterJumpRef.current = false;
         lastCompletedQueryRef.current = searchQuery;
         setIsSearching(false);
         setSearchHasUnocrdScannedPage(foundUnocrdScanned);
@@ -1465,6 +1539,11 @@ export function useDocumentOcrAndSearch({
           const startIdx = firstFromCurrent >= 0 ? firstFromCurrent : 0;
           setActiveMatchIdx(startIdx);
           scrollToSearchMatch(hits[startIdx]);
+          if (hadPendingEnter) {
+            requestAnimationFrame(() => {
+              scrollToSearchMatch(hits[startIdx]);
+            });
+          }
         } else {
           setActiveMatchIdx(0);
         }
@@ -1517,6 +1596,9 @@ export function useDocumentOcrAndSearch({
     setActiveMatchIdx,
     isSearching,
     lastCompletedQueryRef,
+    searchIndexProgress,
+    pendingEnterJumpRef,
+    queueJumpOnSearchReady,
     searchFocusNonce,
     setSearchFocusNonce,
     searchHasUnocrdScannedPage,
