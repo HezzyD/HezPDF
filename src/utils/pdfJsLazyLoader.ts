@@ -174,6 +174,28 @@ export async function ensurePdfJsDocForTab(
     return existingInFlight;
   }
 
+  const effectiveReason = reason?.trim() || 'on-demand';
+  let genericCallerSnippet = '';
+  if (!reason || effectiveReason === 'on-demand') {
+    const rawStack = new Error().stack;
+    if (rawStack) {
+      const frames = rawStack
+        .split('\n')
+        .slice(1)
+        .map((line) => line.trim())
+        .filter(
+          (line) =>
+            line.length > 0 &&
+            !line.includes('pdfJsLazyLoader') &&
+            !line.includes('ensurePdfJsDoc')
+        )
+        .slice(0, 2);
+      if (frames.length > 0) {
+        genericCallerSnippet = `\n  ${frames.join('\n  ')}`;
+      }
+    }
+  }
+
   let loadPromise: Promise<PDFDocumentProxy | null> | null = null;
   loadPromise = (async (): Promise<PDFDocumentProxy | null> => {
     try {
@@ -189,7 +211,13 @@ export async function ensurePdfJsDocForTab(
       }
 
       if (getDesktopBridge()) {
-        console.info('[Stage9B-2] Lazy-loaded PDF.js on demand for:', reason || 'on-demand');
+        if (genericCallerSnippet) {
+          console.info(
+            `[Stage9B-2] Lazy-loaded PDF.js on demand for: ${effectiveReason}${genericCallerSnippet}`
+          );
+        } else {
+          console.info('[Stage9B-2] Lazy-loaded PDF.js on demand for:', effectiveReason);
+        }
       }
 
       const loadStart = performance.now();

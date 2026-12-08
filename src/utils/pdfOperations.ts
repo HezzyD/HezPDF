@@ -530,7 +530,11 @@ export async function rotatePdfPages(
       page.setRotation(degrees(next));
     }
   });
-  return pdfDoc.save({ useObjectStreams: false });
+  return pdfDoc.save({
+    useObjectStreams: false,
+    addDefaultPage: false,
+    updateFieldAppearances: false,
+  });
 }
 
 /**

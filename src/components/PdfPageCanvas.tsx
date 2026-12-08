@@ -3076,7 +3076,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     bottomPt: number;
   } | null>(null);
   const zoomTileCacheRef = useRef<Map<string, ZoomTileCacheEntry>>(new Map());
+  const zoomTileCacheMetaRef = useRef<{
+    tabId: string;
+    revision: number;
+    pageNumber: number;
+    scale: number;
+  } | null>(null);
   const inspectTileCacheRef = useRef<Map<string, ZoomTileCacheEntry>>(new Map());
+  const inspectTileCacheMetaRef = useRef<{
+    tabId: string;
+    revision: number;
+    pageNumber: number;
+    scale: number;
+  } | null>(null);
   const inspectCacheScopeRef = useRef<string>('');
   const inspectCacheScaleRef = useRef<number>(0);
   const inspectCacheDocRef = useRef<PDFDocumentProxy | null>(null);
@@ -4450,10 +4462,20 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       const canvas = canvasRef.current;
       if (!canvas) return;
       const liveDocAtStart = pdfDocRef.current;
-      const canRenderViaPdfium =
+      const desktopPdfiumAvailable =
+        pageRenderCache.isPdfiumAvailable() || Boolean(getDesktopBridge()?.renderPageRgba);
+      let pdfiumRegistered =
         pageNumber >= 1 &&
         Boolean(docKey) &&
-        pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) &&
+        pageRenderCache.isPdfiumDocRegistered(docKey, docRevision);
+      let canRenderViaPdfium =
+        pdfiumRegistered &&
+        baseSizeRef.current.width > 0 &&
+        baseSizeRef.current.height > 0;
+      const canAwaitPdfium =
+        desktopPdfiumAvailable &&
+        pageNumber >= 1 &&
+        Boolean(docKey) &&
         baseSizeRef.current.width > 0 &&
         baseSizeRef.current.height > 0;
       const hasValidPdfDoc =
@@ -4461,7 +4483,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         !isPdfDocDestroyed(liveDocAtStart) &&
         pageNumber >= 1 &&
         pageNumber <= (liveDocAtStart.numPages || 0);
-      if (!hasValidPdfDoc && !canRenderViaPdfium) {
+      if (!hasValidPdfDoc && !canRenderViaPdfium && !canAwaitPdfium) {
         return;
       }
 
@@ -4546,21 +4568,41 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       let localScratch: LocalForegroundScratchCanvas | null = null;
       let pdfiumBitmap: ImageBitmap | null = null;
       let releaseForegroundSlot: (() => void) | null = null;
+      let pdfiumRegistrationFailed = false;
       try {
         let page: pdfjsLib.PDFPageProxy | null = null;
         let baseVp: { width: number; height: number } = {
           width: baseSizeRef.current.width,
           height: baseSizeRef.current.height,
         };
-        if (!canRenderViaPdfium && liveDocAtStart !== null) {
+        if (desktopPdfiumAvailable && !pdfiumRegistered && Boolean(docKey) && pageNumber >= 1) {
+          const registeredAfterWait = await pageRenderCache.waitForPdfiumDocRegistered(
+            docKey,
+            docRevision
+          );
+          if (cancelSignal.cancelled) return;
+          if (registeredAfterWait) {
+            pdfiumRegistered = true;
+            baseVp = {
+              width: baseSizeRef.current.width,
+              height: baseSizeRef.current.height,
+            };
+            canRenderViaPdfium = baseVp.width > 0 && baseVp.height > 0;
+          } else {
+            pdfiumRegistrationFailed = true;
+          }
+        }
+        const liveDocForMeta = pdfDocRef.current;
+        const allowPdfJsMetaFallback = !desktopPdfiumAvailable || pdfiumRegistrationFailed;
+        if (!canRenderViaPdfium && allowPdfJsMetaFallback && liveDocForMeta !== null) {
           if (
-            isPdfDocDestroyed(liveDocAtStart) ||
+            isPdfDocDestroyed(liveDocForMeta) ||
             pageNumber < 1 ||
-            pageNumber > (liveDocAtStart.numPages || 0)
+            pageNumber > (liveDocForMeta.numPages || 0)
           ) {
             return;
           }
-          page = await liveDocAtStart.getPage(pageNumber);
+          page = await liveDocForMeta.getPage(pageNumber);
           if (cancelSignal.cancelled) return;
           const liveVp = page.getViewport({ scale: 1 });
           baseVp = { width: liveVp.width, height: liveVp.height };
@@ -4798,6 +4840,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const baseRenderStart = performance.now();
 
         let renderedViaPdfium = false;
+        let pdfiumExplicitlyFailed = pdfiumRegistrationFailed;
         if (await pageRenderCache.waitForPdfiumDocRegistered(docKey, docRevision)) {
           if (cancelSignal.cancelled) return;
           try {
@@ -4889,6 +4932,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             if (isPdfiumRevisionMismatchError(pdfiumErr)) {
               return;
             }
+            pdfiumExplicitlyFailed = true;
             if (!cancelSignal.cancelled) {
               const context = `base-page p${pageNumber} (${docKey} r${docRevision})`;
               console.warn('[HezPDF][PDFium fallback]', context, pdfiumErr);
@@ -4898,7 +4942,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               }
             }
           }
-        } else if (pageRenderCache.isPdfiumAvailable() && !cancelSignal.cancelled) {
+        } else if (desktopPdfiumAvailable && !cancelSignal.cancelled) {
+          pdfiumExplicitlyFailed = true;
           const context = `base-page p${pageNumber}`;
           pageRenderCache.warnPdfiumDocNotRegistered(docKey, docRevision, context);
           pageRenderCache.recordPdfJsFallback(`PDFium skipped - doc not registered (${context})`);
@@ -4908,10 +4953,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
 
         if (!renderedViaPdfium) {
-          const fallbackDoc =
-            (pdfDocRef.current && !isPdfDocDestroyed(pdfDocRef.current)
+          if (desktopPdfiumAvailable && !pdfiumExplicitlyFailed) {
+            return;
+          }
+          const liveFallbackDoc =
+            pdfDocRef.current && !isPdfDocDestroyed(pdfDocRef.current)
               ? pdfDocRef.current
-              : null) ?? (await ensurePdfJsDoc(docKey, `base-page-render-fallback:p${pageNumber}`));
+              : null;
+          const fallbackDoc = desktopPdfiumAvailable
+            ? liveFallbackDoc
+            : liveFallbackDoc ??
+              (await ensurePdfJsDoc(docKey, `base-page-render-fallback:p${pageNumber}`));
           if (
             cancelSignal.cancelled ||
             !fallbackDoc ||
@@ -5151,22 +5203,55 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           void pageRenderCache.cancelPdfiumPrefetch(docKeyRef.current);
         }
       }
-      for (const entry of zoomTileCacheRef.current.values()) {
-        try {
-          entry.bitmap.close();
-        } catch {
-          // ignore
+      if (zoomTileCacheRef.current.size > 0) {
+        const meta = zoomTileCacheMetaRef.current;
+        if (meta && meta.revision === pageRenderCache.getTabRevision(meta.tabId)) {
+          pageRenderCache.stashGpuZoomTiles(
+            meta.tabId,
+            meta.revision,
+            meta.pageNumber,
+            meta.scale,
+            zoomTileCacheRef.current.values(),
+            false
+          );
+        } else {
+          for (const entry of zoomTileCacheRef.current.values()) {
+            try {
+              entry.bitmap.close();
+            } catch {
+              // ignore
+            }
+          }
         }
+        zoomTileCacheRef.current.clear();
       }
-      zoomTileCacheRef.current.clear();
-      for (const entry of inspectTileCacheRef.current.values()) {
-        try {
-          entry.bitmap.close();
-        } catch {
-          // ignore
+      zoomTileCacheMetaRef.current = null;
+      if (inspectTileCacheRef.current.size > 0) {
+        const inspectMeta = inspectTileCacheMetaRef.current;
+        if (
+          inspectMeta &&
+          inspectMeta.revision === pageRenderCache.getTabRevision(inspectMeta.tabId)
+        ) {
+          pageRenderCache.stashGpuZoomTiles(
+            inspectMeta.tabId,
+            inspectMeta.revision,
+            inspectMeta.pageNumber,
+            inspectMeta.scale,
+            inspectTileCacheRef.current.values(),
+            true
+          );
+        } else {
+          for (const entry of inspectTileCacheRef.current.values()) {
+            try {
+              entry.bitmap.close();
+            } catch {
+              // ignore
+            }
+          }
         }
+        inspectTileCacheRef.current.clear();
       }
-      inspectTileCacheRef.current.clear();
+      inspectTileCacheMetaRef.current = null;
       inspectCacheScopeRef.current = '';
       inspectCacheScaleRef.current = 0;
       inspectCacheDocRef.current = null;
@@ -5242,17 +5327,35 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     const getActiveTileMap = () =>
       isAtInspectScale ? inspectTileCacheRef.current : zoomTileCacheRef.current;
 
-    const clearInspectTileCache = () => {
+    const clearInspectTileCache = (preserveAcrossTabSwitch = false) => {
       if (inspectTileCacheRef.current.size > 0) {
-        for (const entry of inspectTileCacheRef.current.values()) {
-          try {
-            entry.bitmap.close();
-          } catch {
-            // ignore
+        const prevMeta = inspectTileCacheMetaRef.current;
+        const canStash =
+          preserveAcrossTabSwitch &&
+          prevMeta &&
+          (prevMeta.tabId !== docKey || prevMeta.pageNumber !== pageNumber || !isPrimaryPage) &&
+          prevMeta.revision === pageRenderCache.getTabRevision(prevMeta.tabId);
+        if (canStash && prevMeta) {
+          pageRenderCache.stashGpuZoomTiles(
+            prevMeta.tabId,
+            prevMeta.revision,
+            prevMeta.pageNumber,
+            prevMeta.scale,
+            inspectTileCacheRef.current.values(),
+            true
+          );
+        } else {
+          for (const entry of inspectTileCacheRef.current.values()) {
+            try {
+              entry.bitmap.close();
+            } catch {
+              // ignore
+            }
           }
         }
         inspectTileCacheRef.current.clear();
       }
+      inspectTileCacheMetaRef.current = null;
       inspectCacheScopeRef.current = '';
       inspectCacheScaleRef.current = 0;
       inspectCacheDocRef.current = null;
@@ -5323,15 +5426,27 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             inspectCacheDocRef.current === pdfDocRef.current)));
 
     if (!inspectScopeValid) {
-      clearInspectTileCache();
+      clearInspectTileCache(true);
       if (isPrimaryPage && backingInspectScale > 0) {
         inspectCacheScopeRef.current = inspectScope;
         inspectCacheScaleRef.current = backingInspectScale;
         inspectCacheDocRef.current = pdfDocRef.current;
+        inspectTileCacheMetaRef.current = {
+          tabId: docKey,
+          revision: docRevision,
+          pageNumber,
+          scale: backingInspectScale,
+        };
       }
     } else if (isPrimaryPage && backingInspectScale > 0) {
       inspectCacheScopeRef.current = inspectScope;
       inspectCacheScaleRef.current = backingInspectScale;
+      inspectTileCacheMetaRef.current = {
+        tabId: docKey,
+        revision: docRevision,
+        pageNumber,
+        scale: backingInspectScale,
+      };
       if (pdfDocRef.current !== null) {
         inspectCacheDocRef.current = pdfDocRef.current;
       }
@@ -5341,6 +5456,36 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           Math.round(pageRenderCache.getAvailableZoomTileBudgetBytes() * 0.3)
         );
         trimInspectTileCacheToBudget(persistentInspectBudget);
+      }
+    }
+
+    if (
+      isPrimaryPage &&
+      backingInspectScale > 0 &&
+      inspectTileCacheRef.current.size === 0 &&
+      Boolean(docKey)
+    ) {
+      const restoredInspectTiles = pageRenderCache.takeGpuZoomTiles(
+        docKey,
+        docRevision,
+        pageNumber,
+        backingInspectScale,
+        true
+      );
+      if (restoredInspectTiles.length > 0) {
+        for (let i = 0; i < restoredInspectTiles.length; i++) {
+          const tile = restoredInspectTiles[i];
+          if (tile.bitmap.width > 0 && tile.bitmap.height > 0) {
+            inspectTileCacheRef.current.set(tile.key, tile);
+          }
+        }
+        inspectTileCacheMetaRef.current = {
+          tabId: docKey,
+          revision: docRevision,
+          pageNumber,
+          scale: backingInspectScale,
+        };
+        reportZoomTilesGpuBytes();
       }
     }
 
@@ -5356,15 +5501,38 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       fallbackMipmapTilesRef.current = [];
     };
 
-    const clearZoomTileCache = (alsoClearFallbacks = true) => {
-      for (const entry of zoomTileCacheRef.current.values()) {
-        try {
-          entry.bitmap.close();
-        } catch {
-          // ignore
+    const clearZoomTileCache = (alsoClearFallbacks = true, preserveAcrossTabSwitch = false) => {
+      if (zoomTileCacheRef.current.size > 0) {
+        const prevMeta = zoomTileCacheMetaRef.current;
+        const canStash =
+          preserveAcrossTabSwitch &&
+          prevMeta &&
+          (prevMeta.tabId !== docKey ||
+            prevMeta.pageNumber !== pageNumber ||
+            !isPrimaryPage ||
+            !tileModeActive) &&
+          prevMeta.revision === pageRenderCache.getTabRevision(prevMeta.tabId);
+        if (canStash && prevMeta) {
+          pageRenderCache.stashGpuZoomTiles(
+            prevMeta.tabId,
+            prevMeta.revision,
+            prevMeta.pageNumber,
+            prevMeta.scale,
+            zoomTileCacheRef.current.values(),
+            false
+          );
+        } else {
+          for (const entry of zoomTileCacheRef.current.values()) {
+            try {
+              entry.bitmap.close();
+            } catch {
+              // ignore
+            }
+          }
         }
+        zoomTileCacheRef.current.clear();
       }
-      zoomTileCacheRef.current.clear();
+      zoomTileCacheMetaRef.current = null;
       if (alsoClearFallbacks) {
         clearFallbackMipmaps();
       }
@@ -5398,7 +5566,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         prefetchSettleTimerRef.current = null;
       }
       prefetchedTileKeysRef.current.clear();
-      clearZoomTileCache(true);
+      clearZoomTileCache(true, true);
       zoomTileCacheScopeRef.current = '';
       zoomTileCachePageKeyRef.current = '';
       zoomTileCacheDocRef.current = null;
@@ -5415,8 +5583,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       zoomTileCacheDocRef.current = pdfDocRef.current;
     }
     if (!isPrimaryPage) {
-      clearInspectTileCache();
-      clearZoomTileCache(true);
+      clearInspectTileCache(true);
+      clearZoomTileCache(true, true);
       zoomTileCacheScopeRef.current = '';
       zoomTileCachePageKeyRef.current = '';
       zoomTileCacheDocRef.current = null;
@@ -5469,11 +5637,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         zoomTileCacheScopeRef.current = cacheScope;
         zoomTileCachePageKeyRef.current = pageKey;
         zoomTileCacheDocRef.current = pdfDocRef.current;
+        zoomTileCacheMetaRef.current = {
+          tabId: docKey,
+          revision: docRevision,
+          pageNumber,
+          scale: effectiveRenderScale,
+        };
         reportZoomTilesGpuBytes();
       } else {
         const docChanged =
           zoomTileCacheDocRef.current !== null && zoomTileCacheDocRef.current !== pdfDocRef.current;
-        clearZoomTileCache(true);
+        clearZoomTileCache(true, true);
         if (docChanged) {
           hideTileImperatively();
         } else {
@@ -5482,6 +5656,40 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         zoomTileCacheScopeRef.current = cacheScope;
         zoomTileCachePageKeyRef.current = pageKey;
         zoomTileCacheDocRef.current = pdfDocRef.current;
+        zoomTileCacheMetaRef.current = {
+          tabId: docKey,
+          revision: docRevision,
+          pageNumber,
+          scale: effectiveRenderScale,
+        };
+      }
+    }
+
+    // Synchronously restore stashed GPU zoom tiles on mount / tab switch back to a zoomed tab
+    if (isPrimaryPage && Boolean(docKey)) {
+      zoomTileCacheMetaRef.current = {
+        tabId: docKey,
+        revision: docRevision,
+        pageNumber,
+        scale: effectiveRenderScale,
+      };
+      if (zoomTileCacheRef.current.size === 0) {
+        const restoredZoomTiles = pageRenderCache.takeGpuZoomTiles(
+          docKey,
+          docRevision,
+          pageNumber,
+          effectiveRenderScale,
+          false
+        );
+        if (restoredZoomTiles.length > 0) {
+          for (let i = 0; i < restoredZoomTiles.length; i++) {
+            const tile = restoredZoomTiles[i];
+            if (tile.bitmap.width > 0 && tile.bitmap.height > 0) {
+              zoomTileCacheRef.current.set(tile.key, tile);
+            }
+          }
+          reportZoomTilesGpuBytes();
+        }
       }
     }
 
@@ -7486,8 +7694,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     tryCompositeCachedTilesRef.current = tryCompositeCachedTiles;
     cancelActiveTileJobRef.current = cancelActiveTileJob;
 
+    // Immediately composite any matching GPU zoom tiles synchronously on mount / tab switch
+    const mountCompositeStatus = isPrimaryPageRef.current ? tryCompositeCachedTiles() : 'none';
     if (isZoomSettled) {
-      void runTileRender();
+      if (mountCompositeStatus === 'full') {
+        scheduleTileRingPrefetch();
+      } else {
+        void runTileRender();
+      }
     }
 
     return () => {
@@ -7561,11 +7775,27 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
     if (!inspectScopeValid) {
       if (inspectTileCacheRef.current.size > 0) {
-        for (const entry of inspectTileCacheRef.current.values()) {
-          try {
-            entry.bitmap.close();
-          } catch {
-            // ignore
+        const prevMeta = inspectTileCacheMetaRef.current;
+        const canStash =
+          prevMeta &&
+          (prevMeta.tabId !== docKey || prevMeta.pageNumber !== pageNumber || !isPrimaryPage) &&
+          prevMeta.revision === pageRenderCache.getTabRevision(prevMeta.tabId);
+        if (canStash && prevMeta) {
+          pageRenderCache.stashGpuZoomTiles(
+            prevMeta.tabId,
+            prevMeta.revision,
+            prevMeta.pageNumber,
+            prevMeta.scale,
+            inspectTileCacheRef.current.values(),
+            true
+          );
+        } else {
+          for (const entry of inspectTileCacheRef.current.values()) {
+            try {
+              entry.bitmap.close();
+            } catch {
+              // ignore
+            }
           }
         }
         inspectTileCacheRef.current.clear();
@@ -7576,11 +7806,51 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         isPrimaryPage && backingInspectScale > 0 ? backingInspectScale : 0;
       inspectCacheDocRef.current =
         isPrimaryPage && backingInspectScale > 0 ? pdfDocRef.current : null;
+      inspectTileCacheMetaRef.current =
+        isPrimaryPage && backingInspectScale > 0
+          ? { tabId: docKey, revision: docRevision, pageNumber, scale: backingInspectScale }
+          : null;
     } else if (isPrimaryPage && backingInspectScale > 0) {
       inspectCacheScopeRef.current = inspectScope;
       inspectCacheScaleRef.current = backingInspectScale;
+      inspectTileCacheMetaRef.current = {
+        tabId: docKey,
+        revision: docRevision,
+        pageNumber,
+        scale: backingInspectScale,
+      };
       if (pdfDocRef.current !== null) {
         inspectCacheDocRef.current = pdfDocRef.current;
+      }
+    }
+
+    if (
+      isPrimaryPage &&
+      backingInspectScale > 0 &&
+      inspectTileCacheRef.current.size === 0 &&
+      Boolean(docKey)
+    ) {
+      const restoredInspectTiles = pageRenderCache.takeGpuZoomTiles(
+        docKey,
+        docRevision,
+        pageNumber,
+        backingInspectScale,
+        true
+      );
+      if (restoredInspectTiles.length > 0) {
+        for (let i = 0; i < restoredInspectTiles.length; i++) {
+          const tile = restoredInspectTiles[i];
+          if (tile.bitmap.width > 0 && tile.bitmap.height > 0) {
+            inspectTileCacheRef.current.set(tile.key, tile);
+          }
+        }
+        inspectTileCacheMetaRef.current = {
+          tabId: docKey,
+          revision: docRevision,
+          pageNumber,
+          scale: backingInspectScale,
+        };
+        reportZoomTilesGpuBytes();
       }
     }
 
