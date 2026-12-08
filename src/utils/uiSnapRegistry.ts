@@ -188,6 +188,25 @@ export function getViewportAndRibbonBounds(): {
   return { vw, vh, ribbonBottom };
 }
 
+export const OFFSCREEN_GRABBER_MIN_X_PX = 80;
+export const OFFSCREEN_GRABBER_MIN_TOP_PX = 44;
+
+export function getOffscreenGrabberBounds(
+  width: number,
+  height: number
+): { minX: number; maxX: number; minY: number; maxY: number } {
+  const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const visibleGrabX = Math.min(safeW, OFFSCREEN_GRABBER_MIN_X_PX);
+  const minX = -(safeW - visibleGrabX);
+  const maxX = Math.max(minX, vw - visibleGrabX);
+  const minY = Math.max(0, ribbonBottom);
+  const visibleGrabTop = Math.min(safeH, OFFSCREEN_GRABBER_MIN_TOP_PX);
+  const maxY = Math.max(minY, vh - visibleGrabTop);
+  return { minX, maxX, minY, maxY };
+}
+
 export function registerUiSnapTarget(target: UiSnapRegisteredTarget): void {
   const existing = targets.get(target.id);
   const r = target.rect;
@@ -380,16 +399,6 @@ function buildYCandidateLines(params: {
     perpEnd: vw,
     distance: Math.abs(rawTop - ribbonBottom),
   });
-  if (ribbonBottom > 0) {
-    out.push({
-      linePos: 0,
-      draggedEdge: 'min',
-      snappedOrigin: 0,
-      perpStart: 0,
-      perpEnd: vw,
-      distance: Math.abs(rawTop - 0),
-    });
-  }
   out.push({
     linePos: vh,
     draggedEdge: 'max',
@@ -579,10 +588,12 @@ export function computeDragSnapPosition(params: {
 
   const settings = loadUiSnapSettings();
   const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
+  const { minX, maxX, minY, maxY } = getOffscreenGrabberBounds(width, height);
 
-  const clampX = (xVal: number) => Math.round(Math.max(0, Math.min(Math.max(0, vw - width), xVal)));
-  const clampY = (yVal: number) =>
-    Math.round(Math.max(0, Math.min(Math.max(0, vh - Math.min(height, 48)), yVal)));
+  // Windows off-screen grabber rule: edge snap locks flush first; pushing past breakaway
+  // hysteresis allows partial off-screen placement while keeping a reachable grabber.
+  const clampX = (xVal: number) => Math.round(Math.max(minX, Math.min(maxX, xVal)));
+  const clampY = (yVal: number) => Math.round(Math.max(minY, Math.min(maxY, yVal)));
 
   if (!settings.uiSnapEnabled || ctrlKey) {
     return {
@@ -725,7 +736,6 @@ export function computeGentleOpenNudge(params: {
   }
 
   const radius = settings.uiSnapRadiusPx;
-  const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
   let nextX = x;
   let nextY = y;
 
@@ -770,9 +780,10 @@ export function computeGentleOpenNudge(params: {
     }
   }
 
+  const { minX, maxX, minY, maxY } = getOffscreenGrabberBounds(width, height);
   return {
-    x: Math.round(Math.max(0, Math.min(Math.max(0, vw - width), nextX))),
-    y: Math.round(Math.max(ribbonBottom, Math.min(Math.max(ribbonBottom, vh - height), nextY))),
+    x: Math.round(Math.max(minX, Math.min(maxX, nextX))),
+    y: Math.round(Math.max(minY, Math.min(maxY, nextY))),
   };
 }
 
@@ -921,13 +932,13 @@ export function savePreferredAnchor(id: string, anchor: UiPreferredAnchor): void
 
 export function computePreferredAnchorFromRect(rect: UiSnapRect): UiPreferredAnchor {
   const { vw, vh } = getViewportAndRibbonBounds();
-  const distLeft = Math.max(0, rect.x);
-  const distRight = Math.max(0, vw - (rect.x + rect.width));
+  const distLeft = rect.x;
+  const distRight = vw - (rect.x + rect.width);
   const anchorX: 'left' | 'right' = distRight < distLeft ? 'right' : 'left';
   const offsetX = anchorX === 'left' ? distLeft : distRight;
 
-  const distTop = Math.max(0, rect.y);
-  const distBottom = Math.max(0, vh - (rect.y + rect.height));
+  const distTop = rect.y;
+  const distBottom = vh - (rect.y + rect.height);
   const anchorY: 'top' | 'bottom' = distBottom < distTop ? 'bottom' : 'top';
   const offsetY = anchorY === 'top' ? distTop : distBottom;
 
@@ -944,19 +955,28 @@ export function resolvePositionFromPreferredAnchor(
   width: number,
   height: number
 ): { x: number; y: number } {
-  const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
+  const { vw, vh } = getViewportAndRibbonBounds();
   const safeW = Math.max(1, width);
   const safeH = Math.max(1, height);
+  const { minX, maxX, minY, maxY } = getOffscreenGrabberBounds(safeW, safeH);
 
   const rawX = anchor.anchorX === 'left' ? anchor.offsetX : vw - safeW - anchor.offsetX;
   const rawY = anchor.anchorY === 'top' ? anchor.offsetY : vh - safeH - anchor.offsetY;
 
-  const maxX = Math.max(0, vw - safeW);
-  const minY = Math.min(ribbonBottom, Math.max(0, vh - safeH));
-  const maxY = Math.max(minY, vh - safeH);
+  // Push panels inward when the window shrinks so they never become unreachable,
+  // and bounce back out to preferredAnchor when expanded. Preserve intentional
+  // partial off-screen placement (negative offset) within grabber bounds.
+  const clampedX =
+    anchor.offsetX >= 0 && vw >= safeW
+      ? Math.max(0, Math.min(vw - safeW, rawX))
+      : Math.max(minX, Math.min(maxX, rawX));
+  const clampedY =
+    anchor.offsetY >= 0 && vh - minY >= safeH
+      ? Math.max(minY, Math.min(vh - safeH, rawY))
+      : Math.max(minY, Math.min(maxY, rawY));
 
   return {
-    x: Math.round(Math.max(0, Math.min(maxX, rawX))),
-    y: Math.round(Math.max(minY, Math.min(maxY, rawY))),
+    x: Math.round(clampedX),
+    y: Math.round(clampedY),
   };
 }
