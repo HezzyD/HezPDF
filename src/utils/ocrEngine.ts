@@ -17,7 +17,10 @@ import {
   getCachedPageHasImages,
   getPageUniversalData,
   getSharedOperatorList,
+  setCachedPageHasImages,
 } from './pageDataHub';
+import { getDesktopBridge } from './desktopBridge';
+import { pageRenderCache } from './pageRenderCache';
 
 // Orientation-independent 9" x 14.5" size threshold in PDF points (72 pt/in)
 export const AUTO_LINE_DETECT_MAX_SHORT_PT = 9 * 72; // 648 pt
@@ -32,6 +35,44 @@ export function isAutoLineDetectEligibleSize(widthPt: number, heightPt: number):
 export interface PageTriageContext {
   tabId?: string;
   revision?: number;
+}
+
+async function resolveDesktopPageHasImages(
+  tabId: string,
+  revision: number,
+  pageNumber: number
+): Promise<boolean | undefined> {
+  const desktop = getDesktopBridge();
+  if (
+    !desktop?.extractPageVectorLines ||
+    !(
+      pageRenderCache.isPdfiumAvailable() ||
+      pageRenderCache.isPdfiumDocRegistered(tabId, revision) ||
+      Boolean(desktop.openPdfDiskFast || desktop.renderPageRgba)
+    )
+  ) {
+    return undefined;
+  }
+  try {
+    let activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+    await pageRenderCache.waitForPdfiumDocRegistered(tabId, activeRev);
+    activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+    const vecRes = await desktop.extractPageVectorLines({
+      docKey: tabId,
+      revision: activeRev,
+      pageIndex: Math.max(0, pageNumber - 1),
+      priority: 'high',
+    });
+    if (!vecRes) return undefined;
+    const hasImages = Boolean(vecRes.hasImages);
+    setCachedPageHasImages(tabId, revision, pageNumber, hasImages);
+    if (activeRev !== revision) {
+      setCachedPageHasImages(tabId, activeRev, pageNumber, hasImages);
+    }
+    return hasImages;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function computePageTriage(
@@ -58,8 +99,11 @@ export async function computePageTriage(
         };
       }
 
-      // Non-native-text page: reuse hub dimensions/charCount and check cached/shared operator list for images
+      // Non-native-text page: reuse hub dimensions/charCount and check desktop vector-lines or cached/shared operator list for images
       let hasImages = getCachedPageHasImages(tabId, revision, page.pageNumber);
+      if (hasImages === undefined) {
+        hasImages = await resolveDesktopPageHasImages(tabId, revision, page.pageNumber);
+      }
       if (hasImages === undefined) {
         await getSharedOperatorList(tabId, revision, page.pageNumber, page);
         hasImages = getCachedPageHasImages(tabId, revision, page.pageNumber) ?? false;
@@ -78,9 +122,12 @@ export async function computePageTriage(
   }
 
   const vp = page.getViewport({ scale: 1 });
-  const cachedHasImages = hasHubKey
+  let cachedHasImages = hasHubKey
     ? getCachedPageHasImages(tabId, revision, page.pageNumber)
     : undefined;
+  if (hasHubKey && cachedHasImages === undefined) {
+    cachedHasImages = await resolveDesktopPageHasImages(tabId, revision, page.pageNumber);
+  }
 
   const [textContent, opList] = await Promise.all([
     page.getTextContent().catch(() => ({ items: [] as unknown[] })),

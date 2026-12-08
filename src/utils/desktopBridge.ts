@@ -153,6 +153,24 @@ export interface DesktopSearchIndexProgress {
   done: boolean;
 }
 
+export interface DesktopVectorLine {
+  orientation: 'h' | 'v';
+  posPt: number;
+  startPt: number;
+  endPt: number;
+  source: 'vector';
+  origin: 'vector';
+  thicknessPt: number;
+}
+
+export interface DesktopPageVectorLinesResult {
+  pageNumber: number;
+  width: number;
+  height: number;
+  hasImages: boolean;
+  vectorLines: DesktopVectorLine[];
+}
+
 export interface HezPdfDesktopBridge {
   isDesktop: true;
   platform?: 'windows' | 'macos' | 'linux';
@@ -275,6 +293,12 @@ export interface HezPdfDesktopBridge {
     revision: number;
     pageIndex: number;
   }) => Promise<DesktopPageTextResult>;
+  extractPageVectorLines?: (params: {
+    docKey: string;
+    revision: number;
+    pageIndex: number;
+    priority?: 'high' | 'low';
+  }) => Promise<DesktopPageVectorLinesResult>;
   extractTitleBlockTextBatch?: (params: {
     docKey: string;
     revision: number;

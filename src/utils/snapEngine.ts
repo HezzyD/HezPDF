@@ -25,6 +25,7 @@ import {
   getTypewriterBorderPt,
   normalizeTypewriterRotationDeg,
 } from './typewriterLayout';
+import type { UniversalTextItem } from './pageDataHub';
 
 export { getTypewriterBaselineOffsetPt };
 
@@ -1030,22 +1031,25 @@ function estimateFallbackTextWidthPt(
 }
 
 /**
- * Extracts zoom-invariant snap targets in PDF User Space (Points at scale=1):
- * 1) Text-Line metrics (Writing Line, Below Text, actual cap-height Top of Text) & Text-Chunk start/end edges.
- *    Note: Repeating underscore/dash/dot text items are reclassified as Line-Equivalent Elements and routed to vectorLines.
- * 2) Horizontal and vertical vector lines from PDF path operators (constructPath / moveTo / lineTo / rectangle)
- *    plus column/row grid lines derived from adjacent aligned text blocks.
+ * Pure-data snap target builder shared between native PDFium desktop extraction
+ * and browser PDF.js extraction:
+ * - Step 1: Prose text lines, textChunks, and underscore/dash/dot line-equiv-text extraction
+ * - Step 3: text-grid column derivation from vertically aligned rawTextRuns
+ * - Step 4: deduplicateVectorLineSnapTargets(vectorLines) + >= 8pt vector speckle filter
  */
-export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSnapTargets> {
-  const baseVp = page.getViewport({ scale: 1 });
-  const pageW = baseVp.width;
-  const pageH = baseVp.height;
-
+export function buildPageSnapTargetsFromData(params: {
+  pageW: number;
+  pageH: number;
+  textItems: UniversalTextItem[];
+  textStyles?: Record<string, { ascent?: number; descent?: number; fontFamily?: string }>;
+  vectorLines: VectorLineSnapTarget[];
+}): PageSnapTargets {
+  const { pageW, pageH, textItems, textStyles } = params;
   const textLines: PageSnapTargets['textLines'] = [];
   const textChunks: TextChunkSnapTarget[] = [];
   const vectorLines: VectorLineSnapTarget[] = [];
 
-  // 1. Extract text line metrics & natural chunk edges from PDF.js text content
+  // 1. Extract text line metrics & natural chunk edges from UniversalTextItem[]
   const rawTextRuns: Array<{
     xMin: number;
     xMax: number;
@@ -1064,27 +1068,65 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
   }> = [];
 
   try {
-    const textContent = await page.getTextContent();
-    const styles = (textContent.styles || {}) as Record<string, PdfTextStyleInfo>;
+    const styles = (textStyles || {}) as Record<string, PdfTextStyleInfo>;
 
-    for (const item of textContent.items) {
-      if (!('str' in item) || !item.str || !item.str.trim()) continue;
-      const tx = pdfjsLib.Util.transform(baseVp.transform, item.transform);
-      if (!isValidPdfTextTransform(item.transform, tx, pageW, pageH)) continue;
+    for (const item of textItems) {
+      if (!item || !item.str || !item.str.trim()) continue;
+      const x = item.x;
+      const baselineY = item.y;
+      const fontSize =
+        typeof item.fontSizePt === 'number' && Number.isFinite(item.fontSizePt) && item.fontSizePt > 0
+          ? item.fontSizePt
+          : item.height;
+      const angleDeg = typeof item.angleDeg === 'number' ? item.angleDeg : 0;
+      if (
+        !Number.isFinite(x) ||
+        !Number.isFinite(baselineY) ||
+        !Number.isFinite(fontSize) ||
+        !Number.isFinite(angleDeg) ||
+        fontSize <= 0.1 ||
+        fontSize > 2000
+      ) {
+        continue;
+      }
+      if (x < -pageW || x > pageW * 2 || baselineY < -pageH || baselineY > pageH * 2) {
+        continue;
+      }
 
-      const fontSize = Math.hypot(tx[2], tx[3]);
-      const baselineY = tx[5];
-      const styleInfo = item.fontName ? styles[item.fontName] : undefined;
-      const isBold = isBoldFontWeightHint(item.fontName, styleInfo?.fontFamily);
-      const rawItemWidth =
-        typeof item.width === 'number' && Number.isFinite(item.width) && item.width > 0
+      const styleFromMap = item.fontName ? styles[item.fontName] : undefined;
+      const styleInfo: PdfTextStyleInfo | undefined =
+        styleFromMap || item.fontFamily
+          ? {
+              ascent: styleFromMap?.ascent,
+              descent: styleFromMap?.descent,
+              fontFamily: styleFromMap?.fontFamily || item.fontFamily,
+            }
+          : undefined;
+      const isBold =
+        typeof item.isBold === 'boolean'
+          ? item.isBold
+          : isBoldFontWeightHint(item.fontName, styleInfo?.fontFamily);
+
+      const hasExplicitWidth =
+        (typeof item.rawWidth === 'number' && Number.isFinite(item.rawWidth) && item.rawWidth > 0) ||
+        (item.rawWidth === undefined &&
+          typeof item.width === 'number' &&
+          Number.isFinite(item.width) &&
+          item.width > 0);
+      const runW =
+        hasExplicitWidth &&
+        typeof item.width === 'number' &&
+        Number.isFinite(item.width) &&
+        item.width > 0
           ? item.width
+          : typeof item.rawWidth === 'number' &&
+            Number.isFinite(item.rawWidth) &&
+            item.rawWidth > 0
+          ? item.rawWidth
           : estimateFallbackTextWidthPt(item.str, fontSize, item.fontName, styleInfo, isBold);
-      const xScale = Math.hypot(item.transform[0], item.transform[1]);
-      const fallbackRatio = xScale > 0 ? Math.hypot(tx[0], tx[1]) / xScale : 1;
-      const runW = rawItemWidth * (Number.isFinite(fallbackRatio) && fallbackRatio > 0 ? fallbackRatio : 1);
-      const x1 = tx[4];
-      const x2 = tx[4] + runW;
+
+      const x1 = x;
+      const x2 = x + runW;
       const rawXMin = Math.max(0, Math.min(x1, x2));
       const rawXMax = Math.min(pageW, Math.max(x1, x2));
       if (rawXMax - rawXMin <= 0.1) continue;
@@ -1218,6 +1260,153 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
     // Graceful fallback if text extraction fails
   }
 
+  // Append caller-supplied vector lines (from PDFium or PDF.js operator list)
+  if (Array.isArray(params.vectorLines)) {
+    for (let i = 0; i < params.vectorLines.length; i++) {
+      vectorLines.push({ ...params.vectorLines[i] });
+    }
+  }
+
+  // 3. Derive column grid boundaries from vertically aligned adjacent text blocks
+  if (rawTextRuns.length >= 3) {
+    type ColBucket = { xSum: number; count: number; minY: number; maxY: number };
+    const colBucketMap = new Map<number, ColBucket>();
+    for (const run of rawTextRuns) {
+      const key = Math.round(run.xMin / 2);
+      let bucket: ColBucket | undefined;
+      for (let k = key - 1; k <= key + 1; k++) {
+        const candidate = colBucketMap.get(k);
+        if (candidate && Math.abs(candidate.xSum / candidate.count - run.xMin) <= 2) {
+          bucket = candidate;
+          break;
+        }
+      }
+      if (bucket) {
+        bucket.xSum += run.xMin;
+        bucket.count += 1;
+        bucket.minY = Math.min(bucket.minY, run.ascenderY);
+        bucket.maxY = Math.max(bucket.maxY, run.descenderY);
+      } else {
+        colBucketMap.set(key, {
+          xSum: run.xMin,
+          count: 1,
+          minY: run.ascenderY,
+          maxY: run.descenderY,
+        });
+      }
+    }
+
+    // Pre-bucket vertical vector line X positions for O(1) near-vector checks
+    const vertPosBuckets = new Map<number, number[]>();
+    for (let i = 0; i < vectorLines.length; i++) {
+      const vl = vectorLines[i];
+      if (vl.orientation !== 'v') continue;
+      const vb = Math.floor(vl.posPt / 2.5);
+      let arr = vertPosBuckets.get(vb);
+      if (!arr) {
+        arr = [];
+        vertPosBuckets.set(vb, arr);
+      }
+      arr.push(vl.posPt);
+    }
+
+    for (const b of colBucketMap.values()) {
+      if (b.count >= 3 && b.maxY - b.minY >= 24) {
+        const xPt = b.xSum / b.count;
+        const vb = Math.floor(xPt / 2.5);
+        let hasNearVector = false;
+        for (let k = vb - 1; k <= vb + 1 && !hasNearVector; k++) {
+          const positions = vertPosBuckets.get(k);
+          if (!positions) continue;
+          for (let j = 0; j < positions.length; j++) {
+            if (Math.abs(positions[j] - xPt) <= 2.5) {
+              hasNearVector = true;
+              break;
+            }
+          }
+        }
+        if (!hasNearVector) {
+          vectorLines.push({
+            orientation: 'v',
+            posPt: xPt,
+            startPt: b.minY,
+            endPt: b.maxY,
+            source: 'text-grid',
+            origin: 'text-grid',
+          });
+        }
+      }
+    }
+  }
+
+  // 4. Deduplicate identical/collinear/overlapping vector segments and drop isolated <8pt vector speckles
+  const deduped = deduplicateVectorLineSnapTargets(vectorLines).filter(
+    (vl) => vl.origin !== 'vector' || vl.endPt - vl.startPt >= 8
+  );
+
+  return { textLines, textChunks, vectorLines: deduped };
+}
+
+/**
+ * Extracts zoom-invariant snap targets in PDF User Space (Points at scale=1):
+ * 1) Text-Line metrics (Writing Line, Below Text, actual cap-height Top of Text) & Text-Chunk start/end edges.
+ *    Note: Repeating underscore/dash/dot text items are reclassified as Line-Equivalent Elements and routed to vectorLines.
+ * 2) Horizontal and vertical vector lines from PDF path operators (constructPath / moveTo / lineTo / rectangle)
+ *    plus column/row grid lines derived from adjacent aligned text blocks.
+ */
+export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSnapTargets> {
+  const baseVp = page.getViewport({ scale: 1 });
+  const pageW = baseVp.width;
+  const pageH = baseVp.height;
+
+  const textItems: UniversalTextItem[] = [];
+  let textStyles: Record<string, PdfTextStyleInfo> | undefined;
+  const rawVectorLines: VectorLineSnapTarget[] = [];
+
+  try {
+    const textContent = await page.getTextContent();
+    const styles = (textContent.styles || {}) as Record<string, PdfTextStyleInfo>;
+    textStyles = styles;
+
+    for (const item of textContent.items) {
+      if (!('str' in item) || !item.str || !item.str.trim()) continue;
+      const tx = pdfjsLib.Util.transform(baseVp.transform, item.transform);
+      if (!isValidPdfTextTransform(item.transform, tx, pageW, pageH)) continue;
+
+      const fontSize = Math.hypot(tx[2], tx[3]);
+      const baselineY = tx[5];
+      const styleInfo = item.fontName ? styles[item.fontName] : undefined;
+      const isBold = isBoldFontWeightHint(item.fontName, styleInfo?.fontFamily);
+      const rawItemWidth =
+        typeof item.width === 'number' && Number.isFinite(item.width) && item.width > 0
+          ? item.width
+          : estimateFallbackTextWidthPt(item.str, fontSize, item.fontName, styleInfo, isBold);
+      const xScale = Math.hypot(item.transform[0], item.transform[1]);
+      const fallbackRatio = xScale > 0 ? Math.hypot(tx[0], tx[1]) / xScale : 1;
+      const runW = rawItemWidth * (Number.isFinite(fallbackRatio) && fallbackRatio > 0 ? fallbackRatio : 1);
+      const angleDegRaw = (Math.atan2(tx[1], tx[0]) * 180) / Math.PI;
+      const angleDeg = Number.isFinite(angleDegRaw) ? angleDegRaw : 0;
+
+      textItems.push({
+        str: item.str,
+        strLower: item.str.toLowerCase(),
+        x: tx[4],
+        y: baselineY,
+        width: runW,
+        height: fontSize,
+        fontSizePt: fontSize,
+        angleDeg,
+        fontName: item.fontName || '',
+        hasEOL: Boolean('hasEOL' in item && item.hasEOL),
+        transform: item.transform,
+        rawWidth: runW,
+        isBold,
+      });
+    }
+  } catch {
+    // Graceful fallback if text extraction fails
+  }
+
   // 2. Extract horizontal and vertical vector lines from PDF.js operator list
   try {
     const opList = await page.getOperatorList();
@@ -1251,7 +1440,7 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
         const s = Math.max(0, Math.min(x1, x2));
         const e = Math.min(pageW, Math.max(x1, x2));
         if (posPt >= 2 && posPt <= pageH - 2 && e - s >= 6) {
-          vectorLines.push({
+          rawVectorLines.push({
             orientation: 'h',
             posPt,
             startPt: s,
@@ -1268,7 +1457,7 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
         const s = Math.max(0, Math.min(y1, y2));
         const e = Math.min(pageH, Math.max(y1, y2));
         if (posPt >= 2 && posPt <= pageW - 2 && e - s >= 6) {
-          vectorLines.push({
+          rawVectorLines.push({
             orientation: 'v',
             posPt,
             startPt: s,
@@ -1523,84 +1712,13 @@ export async function extractPageSnapTargets(page: PDFPageProxy): Promise<PageSn
     // Graceful fallback if operator parsing encounters exotic stream
   }
 
-  // 3. Derive column grid boundaries from vertically aligned adjacent text blocks
-  if (rawTextRuns.length >= 3) {
-    type ColBucket = { xSum: number; count: number; minY: number; maxY: number };
-    const colBucketMap = new Map<number, ColBucket>();
-    for (const run of rawTextRuns) {
-      const key = Math.round(run.xMin / 2);
-      let bucket: ColBucket | undefined;
-      for (let k = key - 1; k <= key + 1; k++) {
-        const candidate = colBucketMap.get(k);
-        if (candidate && Math.abs(candidate.xSum / candidate.count - run.xMin) <= 2) {
-          bucket = candidate;
-          break;
-        }
-      }
-      if (bucket) {
-        bucket.xSum += run.xMin;
-        bucket.count += 1;
-        bucket.minY = Math.min(bucket.minY, run.ascenderY);
-        bucket.maxY = Math.max(bucket.maxY, run.descenderY);
-      } else {
-        colBucketMap.set(key, {
-          xSum: run.xMin,
-          count: 1,
-          minY: run.ascenderY,
-          maxY: run.descenderY,
-        });
-      }
-    }
-
-    // Pre-bucket vertical vector line X positions for O(1) near-vector checks
-    const vertPosBuckets = new Map<number, number[]>();
-    for (let i = 0; i < vectorLines.length; i++) {
-      const vl = vectorLines[i];
-      if (vl.orientation !== 'v') continue;
-      const vb = Math.floor(vl.posPt / 2.5);
-      let arr = vertPosBuckets.get(vb);
-      if (!arr) {
-        arr = [];
-        vertPosBuckets.set(vb, arr);
-      }
-      arr.push(vl.posPt);
-    }
-
-    for (const b of colBucketMap.values()) {
-      if (b.count >= 3 && b.maxY - b.minY >= 24) {
-        const xPt = b.xSum / b.count;
-        const vb = Math.floor(xPt / 2.5);
-        let hasNearVector = false;
-        for (let k = vb - 1; k <= vb + 1 && !hasNearVector; k++) {
-          const positions = vertPosBuckets.get(k);
-          if (!positions) continue;
-          for (let j = 0; j < positions.length; j++) {
-            if (Math.abs(positions[j] - xPt) <= 2.5) {
-              hasNearVector = true;
-              break;
-            }
-          }
-        }
-        if (!hasNearVector) {
-          vectorLines.push({
-            orientation: 'v',
-            posPt: xPt,
-            startPt: b.minY,
-            endPt: b.maxY,
-            source: 'text-grid',
-            origin: 'text-grid',
-          });
-        }
-      }
-    }
-  }
-
-  // Deduplicate identical/collinear/overlapping vector segments and drop isolated <8pt vector speckles
-  const deduped = deduplicateVectorLineSnapTargets(vectorLines).filter(
-    (vl) => vl.origin !== 'vector' || vl.endPt - vl.startPt >= 8
-  );
-
-  return { textLines, textChunks, vectorLines: deduped };
+  return buildPageSnapTargetsFromData({
+    pageW,
+    pageH,
+    textItems,
+    textStyles,
+    vectorLines: rawVectorLines,
+  });
 }
 
 /**
