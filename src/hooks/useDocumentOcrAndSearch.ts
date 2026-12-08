@@ -310,6 +310,10 @@ export function useDocumentOcrAndSearch({
               matchEl.scrollIntoView({ behavior, block: 'center', inline: 'center' });
             }
           }
+          const pdfVp = matchEl.closest<HTMLElement>('[data-pdf-viewport="true"]');
+          if (pdfVp && !hContainer && pdfVp.scrollLeft !== 0) {
+            pdfVp.scrollLeft = 0;
+          }
           return true;
         }
         return false;
