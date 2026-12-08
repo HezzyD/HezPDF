@@ -781,8 +781,8 @@ export function useDocumentOcrAndSearch({
     let unlistenProgress: (() => void) | null = null;
 
     if (desktop.onSearchIndexProgress) {
-      void desktop
-        .onSearchIndexProgress((payload) => {
+      void Promise.resolve(
+        desktop.onSearchIndexProgress((payload) => {
           if (cancelled) return;
           const activePdfiumRev = pageRenderCache.getPdfiumDocRevision(
             activeDocTabId,
@@ -797,11 +797,14 @@ export function useDocumentOcrAndSearch({
             done: payload.done,
           });
         })
+      )
         .then((unlisten) => {
-          if (cancelled) {
-            unlisten();
-          } else {
-            unlistenProgress = unlisten;
+          if (typeof unlisten === 'function') {
+            if (cancelled) {
+              unlisten();
+            } else {
+              unlistenProgress = unlisten;
+            }
           }
         })
         .catch(() => {
