@@ -1074,10 +1074,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     persistAnchor: false,
   });
 
-  // Also release any cached preview document if modal becomes hidden
+  // Release cached preview PDF doc while this tab is hidden (preserving previewState so it reopens on return)
   useEffect(() => {
     if (!isVisible) {
-      setPreviewState(null);
       destroyPreviewCachedDoc();
     }
   }, [isVisible, destroyPreviewCachedDoc]);
@@ -6740,7 +6739,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     </OverlayPortal>
     {previewState && (
       <AttachmentPreviewModal
-        isOpen={Boolean(previewState)}
+        isOpen={isVisible && Boolean(previewState)}
         source={previewState.source}
         items={previewItems}
         initialItemId={previewState.initialItemId}
