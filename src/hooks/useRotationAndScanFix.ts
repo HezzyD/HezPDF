@@ -290,13 +290,27 @@ export function useRotationAndScanFix({
         });
       }
       const next = await rotatePdfPages(freshBytes, targetPages, delta);
-      setAnnotations((prev) =>
-        rotateAnnotationsForPages(prev, targetPages, delta, {
-          recalculateMeasureText: measureSettings.recalculateOnRotate,
-          defaultMeasureSettings: measureSettings,
-          pageDimensions,
-        })
-      );
+      const nextAnnots = rotateAnnotationsForPages(annotationsRef.current, targetPages, delta, {
+        recalculateMeasureText: measureSettings.recalculateOnRotate,
+        defaultMeasureSettings: measureSettings,
+        pageDimensions: pageDimensionsRef.current,
+      });
+      const normDelta = (((Math.round(delta / 90) * 90) % 360) + 360) % 360;
+      const swapsAxes = Math.abs(delta % 180) === 90 || normDelta === 90 || normDelta === 270;
+      const immediateDims: Record<number, PageDimension> = { ...pageDimensionsRef.current };
+      targetPages.forEach((p) => {
+        const existing = immediateDims[p];
+        if (!existing) return;
+        immediateDims[p] = {
+          ...existing,
+          width: swapsAxes ? existing.height : existing.width,
+          height: swapsAxes ? existing.width : existing.height,
+          rotation: (((existing.rotation + normDelta) % 360) + 360) % 360,
+        };
+      });
+      pageDimensionsRef.current = immediateDims;
+      setPageDimensions(immediateDims);
+      setAnnotations(nextAnnots);
       setOcrBlocks((prev) => prev.filter((b) => !targetSet.has(b.pageNumber)));
       setOcrPageMeta((prev) => {
         const copy = { ...prev };
@@ -320,30 +334,26 @@ export function useRotationAndScanFix({
           'forward'
         );
         nextRev = pageRenderCache.getTabRevision(activeDocTabId);
+        clearBlueprintSheetMetaCache(activeDocTabId);
         clearPageDataHubRevision(activeDocTabId, nextRev);
         invalidateDocSnapTargets(activeDocTabId);
+        if (pageRenderCache.isPdfiumAvailable()) {
+          await pageRenderCache.registerPdfiumDocument({
+            docKey: activeDocTabId,
+            revision: nextRev,
+            filePath: null,
+            bytes: next,
+            useDiskPath: false,
+          });
+        }
         freshDims = await readFreshPageDimensionsFromDoc(reloadedDoc, targetPages);
       }
-      setPageDimensions((prev) => {
-        const nextDims = { ...prev };
-        const normDelta = (((Math.round(delta / 90) * 90) % 360) + 360) % 360;
-        const swapsAxes = normDelta === 90 || normDelta === 270;
-        targetPages.forEach((p) => {
-          if (freshDims[p]) {
-            nextDims[p] = freshDims[p];
-            return;
-          }
-          const existing = nextDims[p];
-          if (!existing) return;
-          nextDims[p] = {
-            ...existing,
-            width: swapsAxes ? existing.height : existing.width,
-            height: swapsAxes ? existing.width : existing.height,
-            rotation: (((existing.rotation + normDelta) % 360) + 360) % 360,
-          };
-        });
-        return nextDims;
-      });
+      const mergedDims: Record<number, PageDimension> = {
+        ...immediateDims,
+        ...freshDims,
+      };
+      pageDimensionsRef.current = mergedDims;
+      setPageDimensions(mergedDims);
       if (reloadedDoc && nextRev !== null) {
         pdfDocForBytesRef.current = next;
         pdfBytesRef.current = next;
@@ -351,6 +361,31 @@ export function useRotationAndScanFix({
         setPdfDocRevision(nextRev);
       }
       setPdfBytes(next);
+      if (activeDocTabId) {
+        setDocTabs((prevTabs) =>
+          prevTabs.map((t) => {
+            if (t.id !== activeDocTabId) return t;
+            const nextOcrMeta = { ...t.ocrPageMeta };
+            const nextDetectedLines = { ...t.detectedLinesByPage };
+            targetPages.forEach((p) => {
+              delete nextOcrMeta[p];
+              delete nextDetectedLines[p];
+            });
+            return {
+              ...t,
+              pdfBytes: next,
+              ...(reloadedDoc ? { pdfDoc: reloadedDoc } : {}),
+              ...(nextRev !== null ? { pdfDocRevision: nextRev } : {}),
+              annotations: nextAnnots,
+              pageDimensions: { ...t.pageDimensions, ...mergedDims },
+              ocrBlocks: t.ocrBlocks.filter((b) => !targetSet.has(b.pageNumber)),
+              ocrPageMeta: nextOcrMeta,
+              detectedLinesByPage: nextDetectedLines,
+              searchMatches: [],
+            };
+          })
+        );
+      }
       if (activeDocTabId) {
         const tabHist = (pageTransformHistoryByTabRef.current[activeDocTabId] ??= {});
         const normManual = (((Math.round(delta / 90) * 90) % 360) + 360) % 360;
@@ -497,6 +532,20 @@ export function useRotationAndScanFix({
           });
         }
       }
+      const immediateDims: Record<number, PageDimension> = { ...pageDimensionsRef.current };
+      for (const { pageNumber, revDelta } of revertEntries) {
+        const existing = immediateDims[pageNumber];
+        if (!existing) continue;
+        const swapsAxes = Math.abs(revDelta % 180) === 90 || revDelta === 90 || revDelta === 270;
+        immediateDims[pageNumber] = {
+          ...existing,
+          width: swapsAxes ? existing.height : existing.width,
+          height: swapsAxes ? existing.width : existing.height,
+          rotation: (((existing.rotation + revDelta) % 360) + 360) % 360,
+        };
+      }
+      pageDimensionsRef.current = immediateDims;
+      setPageDimensions(immediateDims);
       setAnnotations(nextAnnots);
       setOcrBlocks((prev) => prev.filter((b) => !targetSet.has(b.pageNumber)));
       setOcrPageMeta((prev) => {
@@ -518,35 +567,56 @@ export function useRotationAndScanFix({
         'forward'
       );
       const nextRev = pageRenderCache.getTabRevision(targetTabId);
+      clearBlueprintSheetMetaCache(targetTabId);
       clearPageDataHubRevision(targetTabId, nextRev);
       invalidateDocSnapTargets(targetTabId);
+      if (pageRenderCache.isPdfiumAvailable()) {
+        await pageRenderCache.registerPdfiumDocument({
+          docKey: targetTabId,
+          revision: nextRev,
+          filePath: null,
+          bytes: nextBytes,
+          useDiskPath: false,
+        });
+      }
       const freshDims = await readFreshPageDimensionsFromDoc(reloadedDoc, targetPages);
 
-      setPageDimensions((prev) => {
-        const nextDims = { ...prev };
-        for (const { pageNumber, revDelta } of revertEntries) {
-          if (freshDims[pageNumber]) {
-            nextDims[pageNumber] = freshDims[pageNumber];
-            continue;
-          }
-          const existing = nextDims[pageNumber];
-          if (!existing) continue;
-          const swapsAxes = revDelta === 90 || revDelta === 270;
-          nextDims[pageNumber] = {
-            ...existing,
-            width: swapsAxes ? existing.height : existing.width,
-            height: swapsAxes ? existing.width : existing.height,
-            rotation: (((existing.rotation + revDelta) % 360) + 360) % 360,
-          };
-        }
-        return nextDims;
-      });
+      const mergedDims: Record<number, PageDimension> = {
+        ...immediateDims,
+        ...freshDims,
+      };
+      pageDimensionsRef.current = mergedDims;
+      setPageDimensions(mergedDims);
 
       pdfDocForBytesRef.current = nextBytes;
       pdfBytesRef.current = nextBytes;
       setPdfDoc(reloadedDoc);
       setPdfDocRevision(nextRev);
       setPdfBytes(nextBytes);
+
+      setDocTabs((prevTabs) =>
+        prevTabs.map((t) => {
+          if (t.id !== targetTabId) return t;
+          const nextOcrMeta = { ...t.ocrPageMeta };
+          const nextDetectedLines = { ...t.detectedLinesByPage };
+          targetPages.forEach((p) => {
+            delete nextOcrMeta[p];
+            delete nextDetectedLines[p];
+          });
+          return {
+            ...t,
+            pdfBytes: nextBytes,
+            pdfDoc: reloadedDoc,
+            pdfDocRevision: nextRev,
+            annotations: nextAnnots,
+            pageDimensions: { ...t.pageDimensions, ...mergedDims },
+            ocrBlocks: t.ocrBlocks.filter((b) => !targetSet.has(b.pageNumber)),
+            ocrPageMeta: nextOcrMeta,
+            detectedLinesByPage: nextDetectedLines,
+            searchMatches: [],
+          };
+        })
+      );
 
       setDeskewDiagnosticsByTab((prev) => {
         const existingTab = prev[targetTabId];

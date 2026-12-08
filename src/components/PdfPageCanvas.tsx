@@ -3004,6 +3004,31 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   });
   const baseSizeRef = useRef(baseSize);
   baseSizeRef.current = baseSize;
+  const lastInitialDimsRef = useRef<{
+    width?: number;
+    height?: number;
+    docRevision?: number;
+  }>({
+    width: initialWidthPt,
+    height: initialHeightPt,
+    docRevision,
+  });
+  if (
+    typeof initialWidthPt === 'number' &&
+    initialWidthPt > 0 &&
+    typeof initialHeightPt === 'number' &&
+    initialHeightPt > 0 &&
+    (lastInitialDimsRef.current.width !== initialWidthPt ||
+      lastInitialDimsRef.current.height !== initialHeightPt ||
+      lastInitialDimsRef.current.docRevision !== docRevision)
+  ) {
+    lastInitialDimsRef.current = {
+      width: initialWidthPt,
+      height: initialHeightPt,
+      docRevision,
+    };
+    baseSizeRef.current = { width: initialWidthPt, height: initialHeightPt };
+  }
 
   // Keep DOM wrapper dimensions synchronized immediately when parent updates pageDimensions
   // (e.g. after Deskew, Rotate, or Structural Undo/Redo changes a page's aspect ratio).
@@ -3014,6 +3039,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       typeof initialHeightPt === 'number' &&
       initialHeightPt > 0
     ) {
+      baseSizeRef.current = { width: initialWidthPt, height: initialHeightPt };
       setBaseSize((prev) =>
         Math.abs(prev.width - initialWidthPt) > 0.25 ||
         Math.abs(prev.height - initialHeightPt) > 0.25
@@ -3021,7 +3047,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           : prev
       );
     }
-  }, [initialWidthPt, initialHeightPt]);
+  }, [initialWidthPt, initialHeightPt, docRevision]);
   const tileRectPctRef = useRef<{
     leftPct: number;
     topPct: number;
@@ -4417,6 +4443,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         if (hasPaintedDocRef.current === null && curDoc !== null) {
           hasPaintedDocRef.current = curDoc;
         }
+        if (
+          canvas.width > 0 &&
+          canvas.height > 0 &&
+          baseSizeRef.current.width > 0 &&
+          baseSizeRef.current.height > 0
+        ) {
+          const curAspect = canvas.width / Math.max(1, canvas.height);
+          const expectedAspect =
+            baseSizeRef.current.width / Math.max(1, baseSizeRef.current.height);
+          if (Math.abs(curAspect - expectedAspect) / Math.max(0.01, expectedAspect) > 0.02) {
+            return false;
+          }
+        }
         return hasPaintedDocRef.current === curDoc || hasPaintedDocRef.current === null;
       };
 
@@ -4964,6 +5003,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     maxTileDpr,
     docKey,
     docRevision,
+    baseSize.width,
+    baseSize.height,
     computeVisiblePageSlicePt,
     reportLiveDisplayCanvasGpuBytes,
     prefetchAdjacentPagesAtZoom,

@@ -3683,6 +3683,9 @@ export default function App() {
         } else {
           destEl.scrollIntoView({ behavior: 'auto', block: 'start' });
         }
+        if (vp && vp.scrollLeft !== 0) {
+          vp.scrollLeft = 0;
+        }
         if (isOutsideWindow && vp) {
           jumpProgrammaticScrollTopRef.current = vp.scrollTop;
         }
