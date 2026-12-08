@@ -6739,6 +6739,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     </OverlayPortal>
     {previewState && (
       <AttachmentPreviewModal
+        key={`attachment-preview-${activeTabId}`}
         isOpen={isVisible && Boolean(previewState)}
         source={previewState.source}
         items={previewItems}

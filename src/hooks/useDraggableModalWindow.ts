@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  getOffscreenGrabberBounds,
   getViewportAndRibbonBounds,
   type UiFlatCorners,
   type UiTouchingEdges,
@@ -140,13 +141,10 @@ export function useDraggableModalWindow(
       if (isDraggingRef.current) return;
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
+      const { minX, maxX, minY, maxY } = getOffscreenGrabberBounds(rect.width, rect.height);
       const cur = positionRef.current;
-      const maxX = Math.max(0, vw - rect.width);
-      const minY = Math.min(ribbonBottom > 0 ? ribbonBottom : 36, Math.max(0, vh - rect.height));
-      const maxY = Math.max(minY, vh - rect.height);
-      const nextX = Math.round(Math.max(0, Math.min(maxX, cur.x)));
-      const nextY = Math.round(Math.max(0, Math.min(maxY, cur.y)));
+      const nextX = Math.round(Math.max(minX, Math.min(maxX, cur.x)));
+      const nextY = Math.round(Math.max(minY, Math.min(maxY, cur.y)));
       if (nextX !== cur.x || nextY !== cur.y) {
         setPosition({ x: nextX, y: nextY });
       }

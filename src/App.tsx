@@ -2405,7 +2405,8 @@ export default function App() {
       if (
         target.closest('[data-saved-text-widget="true"]') ||
         target.closest('[data-saved-text-trigger="true"]') ||
-        savedTextModalOpen
+        savedTextModalOpen ||
+        signatureStampsModalScope !== null
       ) {
         return;
       }
@@ -2415,7 +2416,7 @@ export default function App() {
     return () => {
       window.removeEventListener('mousedown', onMouseDown);
     };
-  }, [savedTextWidget.open, activeSavedTextPin, savedTextModalOpen]);
+  }, [savedTextWidget.open, activeSavedTextPin, savedTextModalOpen, signatureStampsModalScope]);
 
   // Pages floating panel outside-click closing when unpinned
   useEffect(() => {
@@ -10827,9 +10828,6 @@ export default function App() {
             savedTextPopulatedAnnotIdRef.current = null;
             setSavedTextSelectionResetNonce((n) => n + 1);
           }
-          if (!(savedTextWidget.isDetached && savedTextPins.detached)) {
-            setSavedTextWidget((prev) => (prev.open ? { ...prev, open: false } : prev));
-          }
           setSignatureStampsModalScope('signature');
         }}
         onOpenStampsModal={() => {
@@ -10842,9 +10840,6 @@ export default function App() {
           if (savedTextPopulatedAnnotIdRef.current) {
             savedTextPopulatedAnnotIdRef.current = null;
             setSavedTextSelectionResetNonce((n) => n + 1);
-          }
-          if (!(savedTextWidget.isDetached && savedTextPins.detached)) {
-            setSavedTextWidget((prev) => (prev.open ? { ...prev, open: false } : prev));
           }
           setSignatureStampsModalScope('stamp');
         }}
@@ -11956,7 +11951,7 @@ export default function App() {
       {/* MODALS */}
       {rotateModalOpen && (
         <RotatePagesModal
-          key={activeDocTabId || 'no-tab'}
+          key={`rotate-pages-${activeDocTabId || 'no-tab'}`}
           currentPage={currentPage}
           numPages={numPages}
           onClose={() => setRotateModalOpen(false)}
@@ -12020,7 +12015,7 @@ export default function App() {
 
         return (
           <EmailCompressModal
-            key={tab.id}
+            key={`email-compress-${tab.id}`}
             isVisible={isActive}
             activeTabId={tab.id}
             fileName={(isActive ? fileName : tab.fileName) || 'Document.pdf'}
@@ -12054,7 +12049,7 @@ export default function App() {
 
       {pageModalMode && (
         <PageActionModal
-          key={`${activeDocTabId || 'no-tab'}-${pageModalMode}`}
+          key={`page-action-${activeDocTabId || 'no-tab'}-${pageModalMode}`}
           mode={pageModalMode}
           currentPage={currentPage}
           numPages={numPages}
@@ -12089,7 +12084,7 @@ export default function App() {
 
       {exportIndividualModalState.open && pdfBytes && numPages > 0 && (
         <ExportIndividualPdfsModal
-          key={activeDocTabId || 'no-tab'}
+          key={`export-individual-${activeDocTabId || 'no-tab'}`}
           open={exportIndividualModalState.open}
           numPages={numPages}
           isBlueprintMode={viewMode === 'blueprint'}
@@ -12109,7 +12104,7 @@ export default function App() {
 
       {insertionModalOpen && insertionMode && (
         <InsertionModeModal
-          key={activeDocTabId || 'no-tab'}
+          key={`insertion-mode-${activeDocTabId || 'no-tab'}`}
           currentPage={currentPage}
           numPages={numPages}
           importedGroupCount={importedPageGroups.length}
@@ -12133,7 +12128,7 @@ export default function App() {
 
       {exportDiagnostic && (
         <ExportDiagnosticModal
-          key={activeUiTabKey}
+          key={`export-diagnostic-${activeUiTabKey}`}
           report={exportDiagnostic}
           onClose={() => setExportDiagnostic(null)}
         />
@@ -12141,14 +12136,14 @@ export default function App() {
 
       {exportSanitizationNotice && (
         <ExportSanitizationModal
-          key={activeUiTabKey}
+          key={`export-sanitization-${activeUiTabKey}`}
           summary={exportSanitizationNotice}
           onClose={() => setExportSanitizationNotice(null)}
         />
       )}
 
       <PrintStudioModal
-        key={activeDocTabId || 'no-tab'}
+        key={`print-studio-${activeDocTabId || 'no-tab'}`}
         open={printModalOpen && hasActiveDoc && numPages > 0}
         pdfDoc={pdfDoc}
         tabId={activeDocTabId || 'default'}
@@ -12184,7 +12179,7 @@ export default function App() {
 
       {signatureStampsModalScope && (
         <SignatureStampsModal
-          key={`${activeUiTabKey}-${signatureStampsModalScope}`}
+          key={`signature-stamps-${activeUiTabKey}-${signatureStampsModalScope}`}
           scope={signatureStampsModalScope}
           stamps={stamps}
           activeStampId={
@@ -12216,7 +12211,7 @@ export default function App() {
 
       {clipboardModalOpen && (
         <ClipboardModal
-          key={activeUiTabKey}
+          key={`clipboard-${activeUiTabKey}`}
           clipboard={clipboard}
           history={clipboardHistory}
           onClose={() => setClipboardModalOpen(false)}
@@ -12236,7 +12231,7 @@ export default function App() {
 
       {ocrOptionsModalOpen && activeDocTabId && (
         <OcrOptionsModal
-          key={activeDocTabId}
+          key={`ocr-options-${activeDocTabId}`}
           currentPage={currentPage}
           numPages={numPages}
           defaultSpeedMode={ocrOptionsDefaultSpeedMode}
@@ -12258,7 +12253,7 @@ export default function App() {
           .map(([pStr]) => Number(pStr));
         return (
           <FixScanModal
-            key={activeDocTabId}
+            key={`fix-scan-${activeDocTabId}`}
             currentPage={currentPage}
             numPages={numPages}
             ocrPageMeta={ocrPageMeta}
@@ -12276,7 +12271,7 @@ export default function App() {
 
       {snapSettingsOpen && (
         <SnapSettingsModal
-          key={activeUiTabKey}
+          key={`snap-settings-${activeUiTabKey}`}
           proximity={snapProximity}
           onChange={handleUpdateSnapProximity}
           onResetDefaults={() => handleUpdateSnapProximity({ ...DEFAULT_SNAP_PROXIMITY })}
@@ -12419,7 +12414,7 @@ export default function App() {
       )}
       {presetModalOpen && !isSignatureFormatContext && (
         <FormatPresetModal
-          key={activeUiTabKey}
+          key={`format-preset-${activeUiTabKey}`}
           presets={activePresets}
           activePresetId={activePresetId}
           activeTool={presetScopeTool}
@@ -12444,7 +12439,7 @@ export default function App() {
 
       {capListModalTool && (
         <LineCapListModal
-          key={`${activeUiTabKey}-${capListModalTool}`}
+          key={`line-cap-list-${activeUiTabKey}-${capListModalTool}`}
           initialTool={capListModalTool}
           toolLineCapLists={toolLineCapLists}
           onUpdateToolCapList={handleUpdateToolCapList}
@@ -12454,7 +12449,7 @@ export default function App() {
 
       {savedTextModalOpen && (
         <SavedTextListModal
-          key={activeUiTabKey}
+          key={`saved-text-list-${activeUiTabKey}`}
           entries={savedTextEntries}
           onChangeEntries={setSavedTextEntries}
           onOpenAdjustSnap={() => handleOpenAdjustSnapModal('typewriter')}
@@ -12464,7 +12459,7 @@ export default function App() {
 
       {adjustSnapModalState.open && (
         <AdjustSnapModal
-          key={activeUiTabKey}
+          key={`adjust-snap-${activeUiTabKey}`}
           offsets={snapOffsetSettings}
           initialTool={adjustSnapModalState.initialTool}
           previewFontFamily={toolStyles.typewriter?.fontFamily || activeStyle.fontFamily}
@@ -12484,7 +12479,7 @@ export default function App() {
 
       {savedTextWidget.open && (
         <SavedTextFloatingWidget
-          key={activeUiTabKey}
+          key={`saved-text-widget-${activeUiTabKey}`}
           entries={savedTextEntries}
           position={
             savedTextWidget.isDetached
@@ -12542,6 +12537,7 @@ export default function App() {
 
       {pagesPanelOpen && pdfBytes && docTabs.length > 0 && (
         <PagesFloatingPanel
+          key={`pages-panel-${activeDocTabId || 'no-tab'}`}
           open={pagesPanelOpen}
           pdfDoc={pdfDoc}
           isPdfDocReady={Boolean(
@@ -12632,6 +12628,7 @@ export default function App() {
 
       {pageQueueModeActive && pdfBytes && docTabs.length > 0 && (
         <PageQueueWidget
+          key={`page-queue-${activeDocTabId || 'no-tab'}`}
           open={pageQueueModeActive}
           queues={pageQueues}
           activeQueue={activePageQueue}
@@ -12671,7 +12668,7 @@ export default function App() {
           if (!targetAnnot) return null;
           return (
             <FormFieldPropertiesModal
-              key={`${activeDocTabId || 'no-tab'}-${targetAnnot.id}`}
+              key={`form-field-props-${activeDocTabId || 'no-tab'}-${targetAnnot.id}`}
               annotation={targetAnnot}
               pageDimensionsPt={pageDimensions[targetAnnot.pageNumber] || { width: 612, height: 792 }}
               onSave={(patch) => handleUpdateAnnotation(targetAnnot.id, patch)}
