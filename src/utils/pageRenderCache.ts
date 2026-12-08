@@ -2817,7 +2817,15 @@ class PageRenderCacheManager {
 
   public configureBackgroundPrerender(config: BackgroundPrerenderConfig | null): void {
     const prev = this.prerenderConfig;
+    const tabOrRevisionChanged =
+      !config ||
+      !prev ||
+      prev.tabId !== config.tabId ||
+      prev.revision !== config.revision;
     this.prerenderConfig = config;
+    if (tabOrRevisionChanged) {
+      this.prerenderStage = 'idle';
+    }
 
     if (
       prev &&
@@ -2847,10 +2855,7 @@ class PageRenderCacheManager {
     }
 
     const docChanged =
-      !config ||
-      !prev ||
-      prev.tabId !== config.tabId ||
-      prev.revision !== config.revision ||
+      tabOrRevisionChanged ||
       prev.pdfDoc !== config.pdfDoc;
 
     if (!config || config.paused || docChanged) {
@@ -2859,10 +2864,20 @@ class PageRenderCacheManager {
 
     if (!config || config.paused || config.numPages <= 0) {
       this.prerenderStage = 'idle';
+      if (prev && (!config || prev.tabId !== config.tabId)) {
+        this.emitProgress(prev.tabId, true);
+      }
       if (config) {
         this.emitProgress(config.tabId, true);
       }
       return;
+    }
+
+    if (tabOrRevisionChanged) {
+      if (prev && prev.tabId !== config.tabId) {
+        this.emitProgress(prev.tabId, true);
+      }
+      this.emitProgress(config.tabId, true);
     }
 
     if (this.activeForegroundRenders === 0) {
@@ -3025,6 +3040,15 @@ class PageRenderCacheManager {
 
         // Stage 2: L2 crisp JPEG/WebP previews for ALL pages (local ±2 window first, then blueprint discipline order or outward order)
         const pdfiumReadyForL2 = await this.waitForPdfiumDocRegistered(cfg.tabId, cfg.revision);
+        if (
+          !this.prerenderConfig ||
+          this.prerenderConfig.paused ||
+          this.prerenderConfig.tabId !== cfg.tabId ||
+          this.prerenderConfig.revision !== cfg.revision ||
+          this.prerenderConfig.pdfDoc !== cfg.pdfDoc
+        ) {
+          continue;
+        }
         const l2ParallelCount = pdfiumReadyForL2
           ? Math.max(1, Math.min(4, this.renderEngineStatus?.backgroundWorkers ?? 1))
           : 1;
@@ -3036,7 +3060,11 @@ class PageRenderCacheManager {
           }
         }
 
-        if (uncachedL2Pages.length > 0) {
+        if (
+          uncachedL2Pages.length > 0 &&
+          this.prerenderConfig.tabId === cfg.tabId &&
+          this.prerenderConfig.revision === cfg.revision
+        ) {
           this.prerenderStage = 'l2-previews';
           this.emitProgress(cfg.tabId, false);
           if (pdfiumReadyForL2 && l2ParallelCount > 1) {
@@ -4094,8 +4122,15 @@ class PageRenderCacheManager {
     }
 
     const isActiveTab = this.prerenderConfig?.tabId === tabId;
+    const l2FullyCached = totalPages > 0 && l2OrL3Pages.size >= totalPages;
+    const effectiveStage =
+      !isActiveTab ||
+      this.prerenderConfig?.paused ||
+      (this.prerenderStage === 'l2-previews' && l2FullyCached)
+        ? 'idle'
+        : this.prerenderStage;
     const isRunning = Boolean(
-      isActiveTab && this.prerenderStage !== 'idle' && !this.prerenderConfig?.paused
+      isActiveTab && !this.prerenderConfig?.paused && effectiveStage !== 'idle'
     );
 
     return {
@@ -4106,7 +4141,7 @@ class PageRenderCacheManager {
       l3SpilledPages,
       ramUsedBytes: this.getRamUsedBytes(),
       ramBudgetBytes: this.budgetBytes,
-      stage: isActiveTab ? this.prerenderStage : 'idle',
+      stage: effectiveStage,
       isRunning,
     };
   }
