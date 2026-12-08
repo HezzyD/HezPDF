@@ -114,10 +114,10 @@ export function useDocumentOcrAndSearch({
     (action) => {
       setSearchQueryState((prev) => {
         const next = typeof action === 'function' ? action(prev) : action;
-        if (next.trim() !== prev.trim()) {
+        if (next !== prev) {
           setSearchMatches([]);
           setActiveMatchIdx(0);
-          setIsSearching(Boolean(next.trim()));
+          setIsSearching(next.trim().length > 0);
         }
         return next;
       });
@@ -221,11 +221,50 @@ export function useDocumentOcrAndSearch({
       const isPageMounted = match.pageNumber >= win.start && match.pageNumber <= win.end;
       const selector = `[data-search-match-id="${CSS.escape(match.id)}"]`;
 
+      const findScrollableAncestor = (el: HTMLElement): HTMLElement | null => {
+        let curr: HTMLElement | null = el.parentElement;
+        while (curr && curr !== document.body && curr !== document.documentElement) {
+          const style = window.getComputedStyle(curr);
+          const overflow = `${style.overflow} ${style.overflowX} ${style.overflowY}`;
+          if (
+            /(auto|scroll|overlay)/.test(overflow) &&
+            (curr.scrollWidth > curr.clientWidth ||
+              curr.scrollHeight > curr.clientHeight ||
+              curr.clientWidth > 0)
+          ) {
+            return curr;
+          }
+          curr = curr.parentElement;
+        }
+        return null;
+      };
+
       const attemptScroll = (): boolean => {
         if (searchScrollNonceRef.current !== nonce) return true;
         const matchEl = document.querySelector<HTMLElement>(selector);
         if (matchEl) {
-          matchEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+          const container = findScrollableAncestor(matchEl);
+          if (container) {
+            const matchRect = matchEl.getBoundingClientRect();
+            const containerRect = container.getBoundingClientRect();
+            container.scrollTo({
+              left: Math.max(
+                0,
+                container.scrollLeft +
+                  (matchRect.left - containerRect.left) -
+                  (containerRect.width - matchRect.width) / 2
+              ),
+              top: Math.max(
+                0,
+                container.scrollTop +
+                  (matchRect.top - containerRect.top) -
+                  (containerRect.height - matchRect.height) / 2
+              ),
+              behavior: 'smooth',
+            });
+          } else {
+            matchEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+          }
           return true;
         }
         return false;
@@ -716,13 +755,44 @@ export function useDocumentOcrAndSearch({
     }
   };
 
+  // Pre-warm native Rust search index immediately when Search opens (Ctrl+F)
+  useEffect(() => {
+    if (!searchOpen || !activeDocTabId) return;
+    const desktop = getDesktopBridge();
+    if (!desktop?.prewarmSearchIndex) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const initialPdfiumRev = pageRenderCache.getPdfiumDocRevision(
+          activeDocTabId,
+          pdfDocRevision
+        );
+        await pageRenderCache.waitForPdfiumDocRegistered(activeDocTabId, initialPdfiumRev);
+        if (cancelled) return;
+        const activePdfiumRev = pageRenderCache.getPdfiumDocRevision(
+          activeDocTabId,
+          pdfDocRevision
+        );
+        void desktop.prewarmSearchIndex?.({
+          docKey: activeDocTabId,
+          revision: activePdfiumRev,
+        });
+      } catch {
+        // ignore prewarm errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [searchOpen, activeDocTabId, pdfDocRevision]);
+
   // Search & Highlight across all pages (Native PDF text + OCR text)
   useEffect(() => {
     const desktop = getDesktopBridge();
     const canUseDesktopSearch = Boolean(activeDocTabId && desktop?.searchDocument);
 
-    const rawTrimmedQuery = searchQuery.trim();
-    if (!searchOpen || (!pdfDoc && !canUseDesktopSearch) || !rawTrimmedQuery) {
+    const hasNonEmptyQuery = searchQuery.trim().length > 0;
+    if (!searchOpen || (!pdfDoc && !canUseDesktopSearch) || !hasNonEmptyQuery) {
       lastCompletedQueryRef.current = '';
       setIsSearching(false);
       setSearchMatches([]);
@@ -731,52 +801,376 @@ export function useDocumentOcrAndSearch({
       return;
     }
 
-    if (lastCompletedQueryRef.current !== rawTrimmedQuery) {
+    if (lastCompletedQueryRef.current !== searchQuery) {
       setSearchMatches([]);
       setActiveMatchIdx(0);
     }
     setIsSearching(true);
 
     let cancelled = false;
-    const q = rawTrimmedQuery.toLowerCase();
-    const qNorm = q.replace(/\s+/g, ' ').trim();
+    const hasLeadingSpace = /^\s/.test(searchQuery);
+    const hasTrailingSpace = /\s$/.test(searchQuery);
+    const qCoreLower = searchQuery.trim().toLowerCase();
+    const qNorm = qCoreLower.replace(/\s+/g, ' ');
+
+    const OCR_CHAR_EXPAND_MAP: Record<string, string> = {
+      '\uFB00': 'ff',
+      '\uFB01': 'fi',
+      '\uFB02': 'fl',
+      '\uFB03': 'ffi',
+      '\uFB04': 'ffl',
+      '\uFB05': 'st',
+      '\uFB06': 'st',
+      '\u00BC': '1/4',
+      '\u00BD': '1/2',
+      '\u00BE': '3/4',
+      '\u2153': '1/3',
+      '\u2154': '2/3',
+      '\u215B': '1/8',
+      '\u215C': '3/8',
+      '\u215D': '5/8',
+      '\u215E': '7/8',
+      '\u2018': "'",
+      '\u2019': "'",
+      '\u201A': "'",
+      '\u201B': "'",
+      '\u2032': "'",
+      '\u2035': "'",
+      '\u00B4': "'",
+      '\u0060': "'",
+      '\u201C': '"',
+      '\u201D': '"',
+      '\u201E': '"',
+      '\u201F': '"',
+      '\u2033': '"',
+      '\u2036': '"',
+      '\u2010': '-',
+      '\u2011': '-',
+      '\u2012': '-',
+      '\u2013': '-',
+      '\u2014': '-',
+      '\u2015': '-',
+      '\u2212': '-',
+      '\uFE58': '-',
+      '\uFE63': '-',
+      '\uFF0D': '-',
+      '\u00AD': '-',
+    };
+
+    function foldOcrChar(ch: string): string {
+      const lower = ch.toLowerCase();
+      if (lower === 'o' || lower === '0') return '0';
+      if (lower === 'l' || lower === 'i' || lower === '1') return '1';
+      return lower;
+    }
+
+    function normalizeOcrStringWithMap(raw: string): {
+      norm: string;
+      normToRawStart: number[];
+      normToRawEnd: number[];
+    } {
+      let norm = '';
+      const normToRawStart: number[] = [];
+      const normToRawEnd: number[] = [];
+      let prevWasSpace = false;
+
+      for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i];
+        if (/\s/.test(ch) || ch === '\u00A0') {
+          if (!prevWasSpace && norm.length > 0) {
+            norm += ' ';
+            normToRawStart.push(i);
+            normToRawEnd.push(i + 1);
+            prevWasSpace = true;
+          } else if (prevWasSpace && normToRawEnd.length > 0) {
+            normToRawEnd[normToRawEnd.length - 1] = i + 1;
+          }
+          continue;
+        }
+        prevWasSpace = false;
+        const expanded = OCR_CHAR_EXPAND_MAP[ch] ?? ch;
+        for (let k = 0; k < expanded.length; k++) {
+          norm += foldOcrChar(expanded[k]);
+          normToRawStart.push(i);
+          normToRawEnd.push(i + 1);
+        }
+      }
+
+      if (norm.endsWith(' ')) {
+        norm = norm.slice(0, -1);
+        normToRawStart.pop();
+        normToRawEnd.pop();
+      }
+      return { norm, normToRawStart, normToRawEnd };
+    }
+
+    function normalizeOcrQueryText(qStr: string): string {
+      return normalizeOcrStringWithMap(qStr.trim()).norm;
+    }
+
+    const NUMERAL_TO_WORD: Record<string, string> = {
+      '0': 'zero',
+      '1': 'one',
+      '2': 'two',
+      '3': 'three',
+      '4': 'four',
+      '5': 'five',
+      '6': 'six',
+      '7': 'seven',
+      '8': 'eight',
+      '9': 'nine',
+      '10': 'ten',
+      '11': 'eleven',
+      '12': 'twelve',
+      '13': 'thirteen',
+      '14': 'fourteen',
+      '15': 'fifteen',
+      '16': 'sixteen',
+      '17': 'seventeen',
+      '18': 'eighteen',
+      '19': 'nineteen',
+      '20': 'twenty',
+      '30': 'thirty',
+      '40': 'forty',
+      '50': 'fifty',
+      '60': 'sixty',
+      '70': 'seventy',
+      '80': 'eighty',
+      '90': 'ninety',
+      '100': 'hundred',
+      '1st': 'first',
+      '2nd': 'second',
+      '3rd': 'third',
+      '4th': 'fourth',
+      '5th': 'fifth',
+      '6th': 'sixth',
+      '7th': 'seventh',
+      '8th': 'eighth',
+      '9th': 'ninth',
+      '10th': 'tenth',
+      '11th': 'eleventh',
+      '12th': 'twelfth',
+    };
+
+    const TENS_WORDS: Record<number, string> = {
+      20: 'twenty',
+      30: 'thirty',
+      40: 'forty',
+      50: 'fifty',
+      60: 'sixty',
+      70: 'seventy',
+      80: 'eighty',
+      90: 'ninety',
+    };
+    for (let t = 20; t <= 90; t += 10) {
+      for (let u = 1; u <= 9; u++) {
+        const numKey = String(t + u);
+        NUMERAL_TO_WORD[numKey] = `${TENS_WORDS[t]}-${NUMERAL_TO_WORD[String(u)]}`;
+      }
+    }
+
+    const WORD_TO_NUMERAL: Record<string, string> = {};
+    for (const [numStr, wordStr] of Object.entries(NUMERAL_TO_WORD)) {
+      WORD_TO_NUMERAL[wordStr] = numStr;
+      if (wordStr.includes('-')) {
+        WORD_TO_NUMERAL[wordStr.replace(/-/g, ' ')] = numStr;
+      }
+    }
+
+    type OcrQueryVariant = {
+      patternRegex: RegExp;
+      requireLeadingWordBoundary: boolean;
+      requireTrailingWordBoundary: boolean;
+    };
+
+    function isOcrWordChar(ch: string | undefined): boolean {
+      if (!ch) return false;
+      return /[a-z0-9]/i.test(ch);
+    }
+
+    function escapeRegExpChar(ch: string): string {
+      return ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function buildTolerantOcrPattern(normQuery: string): RegExp | null {
+      if (!normQuery) return null;
+      let pattern = '';
+      for (let i = 0; i < normQuery.length; i++) {
+        const ch = normQuery[i];
+        if (ch === ' ' || ch === '-') {
+          pattern += '[\\s\\-]*';
+        } else {
+          pattern += escapeRegExpChar(ch);
+          const nextCh = normQuery[i + 1];
+          if (nextCh && nextCh !== ' ' && nextCh !== '-') {
+            pattern += '(?:-\\s*)?';
+          }
+        }
+      }
+      try {
+        return new RegExp(pattern, 'g');
+      } catch {
+        return null;
+      }
+    }
+
+    function buildOcrQueryVariants(rawQueryStr: string): OcrQueryVariant[] {
+      const trimmed = rawQueryStr.trim();
+      if (!trimmed) return [];
+      const variants: OcrQueryVariant[] = [];
+      const seenNorm = new Set<string>();
+
+      const addVariant = (
+        qText: string,
+        reqLead: boolean,
+        reqTrail: boolean
+      ) => {
+        const normQ = normalizeOcrQueryText(qText);
+        if (!normQ) return;
+        const key = `${normQ}|${reqLead ? 1 : 0}|${reqTrail ? 1 : 0}`;
+        if (seenNorm.has(key)) return;
+        seenNorm.add(key);
+        const rx = buildTolerantOcrPattern(normQ);
+        if (rx) {
+          variants.push({
+            patternRegex: rx,
+            requireLeadingWordBoundary: reqLead,
+            requireTrailingWordBoundary: reqTrail,
+          });
+        }
+      };
+
+      // 1. Primary query with explicit leading/trailing space word-boundary rules
+      addVariant(trimmed, hasLeadingSpace, hasTrailingSpace);
+
+      // 2. Numeral <-> spelled-out-word expansions (with word boundaries on converted variants)
+      const lowerTrimmed = trimmed.toLowerCase().replace(/\s+/g, ' ');
+      if (NUMERAL_TO_WORD[lowerTrimmed]) {
+        addVariant(NUMERAL_TO_WORD[lowerTrimmed], true, true);
+      }
+      if (WORD_TO_NUMERAL[lowerTrimmed]) {
+        addVariant(WORD_TO_NUMERAL[lowerTrimmed], true, true);
+      }
+
+      const tokens = lowerTrimmed.split(/(\s+|-)/);
+      if (tokens.length > 1) {
+        let changedToWords = false;
+        const wordTokens = tokens.map((tok) => {
+          if (NUMERAL_TO_WORD[tok]) {
+            changedToWords = true;
+            return NUMERAL_TO_WORD[tok];
+          }
+          return tok;
+        });
+        if (changedToWords) {
+          addVariant(wordTokens.join(''), true, true);
+        }
+
+        let changedToNums = false;
+        const numTokens = tokens.map((tok) => {
+          if (WORD_TO_NUMERAL[tok]) {
+            changedToNums = true;
+            return WORD_TO_NUMERAL[tok];
+          }
+          return tok;
+        });
+        if (changedToNums) {
+          addVariant(numTokens.join(''), true, true);
+        }
+      }
+
+      return variants;
+    }
+
+    const ocrQueryVariants = buildOcrQueryVariants(searchQuery);
+
+    function findVariantSpansInRawText(
+      rawText: string,
+      variants: OcrQueryVariant[]
+    ): Array<{ rawStart: number; rawEnd: number }> {
+      if (!rawText || variants.length === 0) return [];
+      const { norm, normToRawStart, normToRawEnd } = normalizeOcrStringWithMap(rawText);
+      if (!norm) return [];
+
+      const spans: Array<{ rawStart: number; rawEnd: number }> = [];
+      const seenSpan = new Set<string>();
+
+      for (let vIdx = 0; vIdx < variants.length; vIdx++) {
+        const variant = variants[vIdx];
+        const rx = variant.patternRegex;
+        rx.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = rx.exec(norm)) !== null) {
+          const mStart = match.index;
+          const mLen = match[0].length;
+          if (mLen === 0) {
+            rx.lastIndex = mStart + 1;
+            continue;
+          }
+          const mEnd = mStart + mLen;
+
+          if (variant.requireLeadingWordBoundary) {
+            const prevCh = mStart > 0 ? norm[mStart - 1] : undefined;
+            if (isOcrWordChar(prevCh)) {
+              rx.lastIndex = mStart + 1;
+              continue;
+            }
+          }
+          if (variant.requireTrailingWordBoundary) {
+            const nextCh = mEnd < norm.length ? norm[mEnd] : undefined;
+            if (isOcrWordChar(nextCh)) {
+              rx.lastIndex = mStart + 1;
+              continue;
+            }
+          }
+
+          const rawStart = normToRawStart[mStart] ?? 0;
+          const rawEnd = normToRawEnd[mEnd - 1] ?? rawText.length;
+          const spanKey = `${rawStart}:${rawEnd}`;
+          if (!seenSpan.has(spanKey) && rawEnd > rawStart) {
+            seenSpan.add(spanKey);
+            spans.push({ rawStart, rawEnd });
+          }
+          rx.lastIndex = mStart + Math.max(1, mLen);
+        }
+      }
+
+      spans.sort((a, b) => a.rawStart - b.rawStart || a.rawEnd - b.rawEnd);
+      return spans;
+    }
 
     function findOcrMatchesForPage(p: number, pageOcr: OcrResultBlock[]): SearchMatch[] {
       const ocrHits: SearchMatch[] = [];
-      if (qNorm.length === 0 || pageOcr.length === 0) return ocrHits;
+      if (ocrQueryVariants.length === 0 || pageOcr.length === 0) return ocrHits;
 
       // 1. Per-block matches (captures every occurrence inside a multi-word block)
       pageOcr.forEach((b, idx) => {
         const normText = b.text.replace(/\s+/g, ' ').trim();
         if (!normText) return;
-        const lowerText = normText.toLowerCase();
         const len = Math.max(1, normText.length);
-        let pos = 0;
-        let occ = 0;
-        while (pos <= lowerText.length - qNorm.length) {
-          const hitIdx = lowerText.indexOf(qNorm, pos);
-          if (hitIdx === -1) break;
-          const startFrac = hitIdx / len;
-          const spanFrac = Math.max(0.015, qNorm.length / len);
+        const spans = findVariantSpansInRawText(normText, ocrQueryVariants);
+        for (let occ = 0; occ < spans.length; occ++) {
+          const { rawStart, rawEnd } = spans[occ];
+          const spanLen = Math.max(1, rawEnd - rawStart);
+          const startFrac = rawStart / len;
+          const spanFrac = Math.max(0.015, spanLen / len);
           const hitX = Math.max(0, Math.min(0.995, b.x + startFrac * b.width));
           const hitW = Math.min(1 - hitX, Math.max(0.008, spanFrac * b.width));
           ocrHits.push({
             id: `match-ocr-${p}-${idx}-${occ}-${b.id}`,
             pageNumber: p,
-            text: normText.slice(hitIdx, hitIdx + qNorm.length),
+            text: normText.slice(rawStart, rawEnd),
             source: 'ocr',
             x: hitX,
             y: b.y,
             width: hitW,
             height: b.height,
           });
-          occ++;
-          pos = hitIdx + Math.max(1, qNorm.length);
         }
       });
 
-      // 2. Multi-block same-line phrase matches (in case query spans adjacent OCR blocks)
-      if (qNorm.includes(' ') || pageOcr.length > 1) {
+      // 2. Multi-block same-line & cross-line-break phrase matches
+      if (pageOcr.length > 1) {
         type OcrLineBucket = { items: typeof pageOcr; avgCy: number; avgH: number };
         const sortedOcr = [...pageOcr].sort(
           (a, b) => a.y + a.height * 0.5 - (b.y + b.height * 0.5) || a.x - b.x
@@ -802,60 +1196,78 @@ export function useDocumentOcrAndSearch({
           }
         }
 
-        lines.forEach((line, lineIdx) => {
-          if (line.items.length < 2) return;
+        lines.forEach((line) => {
           line.items.sort((a, b) => a.x - b.x);
-          const chunks: Array<{
-            b: (typeof pageOcr)[number];
-            normText: string;
-            start: number;
-            end: number;
-          }> = [];
-          let joined = '';
-          for (const b of line.items) {
-            const normText = b.text.replace(/\s+/g, ' ').trim();
-            if (!normText) continue;
-            if (joined.length > 0) joined += ' ';
-            const start = joined.length;
-            joined += normText;
-            chunks.push({ b, normText, start, end: joined.length });
-          }
-          const joinedLower = joined.toLowerCase();
-          let pos = 0;
-          let spanOcc = 0;
-          while (pos <= joinedLower.length - qNorm.length) {
-            const mStart = joinedLower.indexOf(qNorm, pos);
-            if (mStart === -1) break;
-            const mEnd = mStart + qNorm.length;
-            const covered = chunks.filter((c) => c.end > mStart && c.start < mEnd);
-            if (covered.length >= 2) {
-              const first = covered[0];
-              const last = covered[covered.length - 1];
-              const firstOffset = Math.max(0, mStart - first.start);
-              const lastOffset = Math.min(last.normText.length, mEnd - last.start);
-              const x0 =
-                first.b.x +
-                (firstOffset / Math.max(1, first.normText.length)) * first.b.width;
-              const x1 =
-                last.b.x +
-                (lastOffset / Math.max(1, last.normText.length)) * last.b.width;
-              const y0 = Math.min(...covered.map((c) => c.b.y));
-              const y1 = Math.max(...covered.map((c) => c.b.y + c.b.height));
-              ocrHits.push({
-                id: `match-ocr-span-${p}-${lineIdx}-${spanOcc}`,
-                pageNumber: p,
-                text: joined.slice(mStart, mEnd),
-                source: 'ocr',
-                x: Math.max(0, x0),
-                y: Math.max(0, y0),
-                width: Math.min(1 - Math.max(0, x0), Math.max(0.008, x1 - x0)),
-                height: Math.min(1 - Math.max(0, y0), Math.max(0.006, y1 - y0)),
-              });
-              spanOcc++;
-            }
-            pos = mStart + Math.max(1, qNorm.length);
-          }
         });
+
+        const orderedBlocks: Array<(typeof pageOcr)[number]> = [];
+        for (const line of lines) {
+          for (const b of line.items) {
+            orderedBlocks.push(b);
+          }
+        }
+
+        const chunks: Array<{
+          b: (typeof pageOcr)[number];
+          normText: string;
+          start: number;
+          end: number;
+        }> = [];
+        let joined = '';
+        for (const b of orderedBlocks) {
+          const normText = b.text.replace(/\s+/g, ' ').trim();
+          if (!normText) continue;
+          if (joined.length > 0) {
+            joined += ' ';
+          }
+          const start = joined.length;
+          joined += normText;
+          chunks.push({ b, normText, start, end: joined.length });
+        }
+
+        const multiSpans = findVariantSpansInRawText(joined, ocrQueryVariants);
+        let spanOcc = 0;
+        for (let sIdx = 0; sIdx < multiSpans.length; sIdx++) {
+          const { rawStart: mStart, rawEnd: mEnd } = multiSpans[sIdx];
+          const covered = chunks.filter((c) => c.end > mStart && c.start < mEnd);
+          if (covered.length >= 2) {
+            const first = covered[0];
+            const last = covered[covered.length - 1];
+            const firstOffset = Math.max(0, mStart - first.start);
+            const lastOffset = Math.min(last.normText.length, mEnd - last.start);
+            const x0 =
+               covered.length === 2 &&
+              Math.abs(
+                first.b.y + first.b.height * 0.5 - (last.b.y + last.b.height * 0.5)
+              ) <=
+                Math.max(first.b.height, last.b.height) * 0.65
+                ? first.b.x +
+                  (firstOffset / Math.max(1, first.normText.length)) * first.b.width
+                : Math.min(...covered.map((c) => c.b.x));
+            const x1 =
+              covered.length === 2 &&
+              Math.abs(
+                first.b.y + first.b.height * 0.5 - (last.b.y + last.b.height * 0.5)
+              ) <=
+                Math.max(first.b.height, last.b.height) * 0.65
+                ? last.b.x +
+                  (lastOffset / Math.max(1, last.normText.length)) * last.b.width
+                : Math.max(...covered.map((c) => c.b.x + c.b.width));
+            const y0 = Math.min(...covered.map((c) => c.b.y));
+            const y1 = Math.max(...covered.map((c) => c.b.y + c.b.height));
+            ocrHits.push({
+              id: `match-ocr-span-${p}-${spanOcc}`,
+              pageNumber: p,
+              text: joined.slice(mStart, mEnd),
+              source: 'ocr',
+              x: Math.max(0, x0),
+              y: Math.max(0, y0),
+              width: Math.min(1 - Math.max(0, x0), Math.max(0.008, x1 - x0)),
+              height: Math.min(1 - Math.max(0, y0), Math.max(0.006, y1 - y0)),
+            });
+            spanOcc++;
+          }
+        }
       }
 
       ocrHits.sort((a, b) => a.y - b.y || a.x - b.x);
@@ -883,7 +1295,7 @@ export function useDocumentOcrAndSearch({
           const res = await desktop.searchDocument({
             docKey: activeDocTabId,
             revision: activePdfiumRev,
-            query: rawTrimmedQuery,
+            query: searchQuery,
             caseSensitive: false,
           });
           if (cancelled) return;
@@ -949,7 +1361,7 @@ export function useDocumentOcrAndSearch({
           }
 
           if (!cancelled) {
-            lastCompletedQueryRef.current = rawTrimmedQuery;
+            lastCompletedQueryRef.current = searchQuery;
             setIsSearching(false);
             setSearchHasUnocrdScannedPage(foundUnocrdScanned);
             setSearchMatches(hits);
@@ -973,7 +1385,7 @@ export function useDocumentOcrAndSearch({
 
       if (!pdfDoc) {
         if (!cancelled) {
-          lastCompletedQueryRef.current = rawTrimmedQuery;
+          lastCompletedQueryRef.current = searchQuery;
           setIsSearching(false);
           setSearchHasUnocrdScannedPage(false);
           setSearchMatches([]);
@@ -1008,7 +1420,7 @@ export function useDocumentOcrAndSearch({
 
         for (let i = 0; i < textItems.length; i++) {
           const it = textItems[i];
-          if (it.strLower.includes(q)) {
+          if (it.strLower.includes(qCoreLower)) {
             const h = Math.max(9, it.fontSizePt);
             const xNorm = Math.max(0, Math.min(1, it.x / pageW));
             const yNorm = Math.max(0, Math.min(1, (it.y - h) / pageH));
@@ -1043,7 +1455,7 @@ export function useDocumentOcrAndSearch({
       }
 
       if (!cancelled) {
-        lastCompletedQueryRef.current = rawTrimmedQuery;
+        lastCompletedQueryRef.current = searchQuery;
         setIsSearching(false);
         setSearchHasUnocrdScannedPage(foundUnocrdScanned);
         setSearchMatches(hits);

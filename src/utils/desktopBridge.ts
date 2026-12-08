@@ -282,6 +282,7 @@ export interface HezPdfDesktopBridge {
     query: string;
     caseSensitive?: boolean;
   }) => Promise<DesktopSearchDocumentResult>;
+  prewarmSearchIndex?: (params: { docKey: string; revision: number }) => Promise<void>;
 }
 
 declare global {

@@ -10477,13 +10477,13 @@ export default function App() {
               query={searchQuery}
               onQueryChange={setSearchQuery}
               matchCount={
-                !isSearching && lastCompletedQueryRef.current === searchQuery.trim()
+                !isSearching && lastCompletedQueryRef.current === searchQuery
                   ? searchMatches.length
                   : 0
               }
               activeMatchIndex={activeMatchIdx}
               matches={
-                !isSearching && lastCompletedQueryRef.current === searchQuery.trim()
+                !isSearching && lastCompletedQueryRef.current === searchQuery
                   ? searchMatches
                   : []
               }
@@ -10496,7 +10496,7 @@ export default function App() {
               onPrev={() => {
                 if (
                   isSearching ||
-                  lastCompletedQueryRef.current !== searchQuery.trim() ||
+                  lastCompletedQueryRef.current !== searchQuery ||
                   searchMatches.length === 0
                 ) {
                   return;
@@ -10509,7 +10509,7 @@ export default function App() {
               onNext={() => {
                 if (
                   isSearching ||
-                  lastCompletedQueryRef.current !== searchQuery.trim() ||
+                  lastCompletedQueryRef.current !== searchQuery ||
                   searchMatches.length === 0
                 ) {
                   return;
@@ -10521,7 +10521,7 @@ export default function App() {
               onJumpToMatchIndex={(index) => {
                 if (
                   isSearching ||
-                  lastCompletedQueryRef.current !== searchQuery.trim() ||
+                  lastCompletedQueryRef.current !== searchQuery ||
                   index < 0 ||
                   index >= searchMatches.length
                 ) {
