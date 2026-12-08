@@ -1,6 +1,8 @@
 import { PDFDocument } from 'pdf-lib';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
+  ExportDiagnosticReport,
+  ExportSanitizationSummary,
   GeneralAppSettings,
   ImportedPageGroup,
   PageDimension,
@@ -533,6 +535,16 @@ export interface TabScopedUiState {
   printModalOpen: boolean;
   insertionModalOpen: boolean;
   formFieldPropsAnnotId: string | null;
+  presetModalOpen: boolean;
+  capListModalTool: ToolId | null;
+  savedTextModalOpen: boolean;
+  savedTextWidgetOpen: boolean;
+  signatureStampsModalScope: 'signature' | 'stamp' | null;
+  clipboardModalOpen: boolean;
+  snapSettingsOpen: boolean;
+  adjustSnapModalState: { open: boolean; initialTool: 'typewriter' | 'signature' };
+  exportDiagnostic: ExportDiagnosticReport | null;
+  exportSanitizationNotice: ExportSanitizationSummary | null;
 }
 
 export const DEFAULT_TAB_SCOPED_UI: TabScopedUiState = {
@@ -548,4 +560,14 @@ export const DEFAULT_TAB_SCOPED_UI: TabScopedUiState = {
   printModalOpen: false,
   insertionModalOpen: false,
   formFieldPropsAnnotId: null,
+  presetModalOpen: false,
+  capListModalTool: null,
+  savedTextModalOpen: false,
+  savedTextWidgetOpen: false,
+  signatureStampsModalScope: null,
+  clipboardModalOpen: false,
+  snapSettingsOpen: false,
+  adjustSnapModalState: { open: false, initialTool: 'typewriter' },
+  exportDiagnostic: null,
+  exportSanitizationNotice: null,
 };

@@ -348,9 +348,13 @@ export default function App() {
   const activeDocTabIdRef = useRef<string | null>(activeDocTabId);
   activeDocTabIdRef.current = activeDocTabId;
 
-  // Per-tab document-scoped modal & drawer open states (preserved across tab switches, cleaned up on tab close)
+  // Per-tab modal & floating-panel open states (preserved across tab switches, cleaned up on tab close)
+  const EMPTY_WORKSPACE_TAB_UI_KEY = '__empty_workspace__';
   const [tabUiByTabId, setTabUiByTabId] = useState<Record<string, TabScopedUiState>>({});
-  const activeTabUi = (activeDocTabId && tabUiByTabId[activeDocTabId]) || DEFAULT_TAB_SCOPED_UI;
+  const tabUiByTabIdRef = useRef<Record<string, TabScopedUiState>>(tabUiByTabId);
+  tabUiByTabIdRef.current = tabUiByTabId;
+  const activeUiTabKey = activeDocTabId || EMPTY_WORKSPACE_TAB_UI_KEY;
+  const activeTabUi = tabUiByTabId[activeUiTabKey] || DEFAULT_TAB_SCOPED_UI;
 
   const setTabUiFieldForTab = useCallback(
     <K extends keyof TabScopedUiState>(
@@ -460,6 +464,113 @@ export default function App() {
       setPrintModalOpenForTab(activeDocTabIdRef.current, open);
     },
     [setPrintModalOpenForTab]
+  );
+
+  const presetModalOpen = activeTabUi.presetModalOpen;
+  const setPresetModalOpen: React.Dispatch<React.SetStateAction<boolean>> = useCallback(
+    (v) =>
+      setTabUiFieldForTab(
+        activeDocTabIdRef.current || EMPTY_WORKSPACE_TAB_UI_KEY,
+        'presetModalOpen',
+        v
+      ),
+    [setTabUiFieldForTab]
+  );
+
+  const capListModalTool = activeTabUi.capListModalTool;
+  const setCapListModalTool: React.Dispatch<React.SetStateAction<ToolId | null>> = useCallback(
+    (v) =>
+      setTabUiFieldForTab(
+        activeDocTabIdRef.current || EMPTY_WORKSPACE_TAB_UI_KEY,
+        'capListModalTool',
+        v
+      ),
+    [setTabUiFieldForTab]
+  );
+
+  const savedTextModalOpen = activeTabUi.savedTextModalOpen;
+  const setSavedTextModalOpen: React.Dispatch<React.SetStateAction<boolean>> = useCallback(
+    (v) =>
+      setTabUiFieldForTab(
+        activeDocTabIdRef.current || EMPTY_WORKSPACE_TAB_UI_KEY,
+        'savedTextModalOpen',
+        v
+      ),
+    [setTabUiFieldForTab]
+  );
+
+  const signatureStampsModalScope = activeTabUi.signatureStampsModalScope;
+  const setSignatureStampsModalScope: React.Dispatch<
+    React.SetStateAction<'signature' | 'stamp' | null>
+  > = useCallback(
+    (v) =>
+      setTabUiFieldForTab(
+        activeDocTabIdRef.current || EMPTY_WORKSPACE_TAB_UI_KEY,
+        'signatureStampsModalScope',
+        v
+      ),
+    [setTabUiFieldForTab]
+  );
+
+  const clipboardModalOpen = activeTabUi.clipboardModalOpen;
+  const setClipboardModalOpen: React.Dispatch<React.SetStateAction<boolean>> = useCallback(
+    (v) =>
+      setTabUiFieldForTab(
+        activeDocTabIdRef.current || EMPTY_WORKSPACE_TAB_UI_KEY,
+        'clipboardModalOpen',
+        v
+      ),
+    [setTabUiFieldForTab]
+  );
+
+  const snapSettingsOpen = activeTabUi.snapSettingsOpen;
+  const setSnapSettingsOpen: React.Dispatch<React.SetStateAction<boolean>> = useCallback(
+    (v) =>
+      setTabUiFieldForTab(
+        activeDocTabIdRef.current || EMPTY_WORKSPACE_TAB_UI_KEY,
+        'snapSettingsOpen',
+        v
+      ),
+    [setTabUiFieldForTab]
+  );
+
+  const adjustSnapModalState = activeTabUi.adjustSnapModalState;
+  const setAdjustSnapModalState: React.Dispatch<
+    React.SetStateAction<{ open: boolean; initialTool: 'typewriter' | 'signature' }>
+  > = useCallback(
+    (v) =>
+      setTabUiFieldForTab(
+        activeDocTabIdRef.current || EMPTY_WORKSPACE_TAB_UI_KEY,
+        'adjustSnapModalState',
+        v
+      ),
+    [setTabUiFieldForTab]
+  );
+
+  const exportDiagnostic = activeTabUi.exportDiagnostic;
+  const setExportDiagnostic: React.Dispatch<
+    React.SetStateAction<ExportDiagnosticReport | null>
+  > = useCallback(
+    (v) =>
+      setTabUiFieldForTab(
+        activeDocTabIdRef.current || EMPTY_WORKSPACE_TAB_UI_KEY,
+        'exportDiagnostic',
+        v
+      ),
+    [setTabUiFieldForTab]
+  );
+
+  const exportSanitizationNotice = activeTabUi.exportSanitizationNotice;
+  const setExportSanitizationNotice: React.Dispatch<
+    React.SetStateAction<ExportSanitizationSummary | null>
+  > = useCallback(
+    (v) =>
+      setTabUiFieldForTab(
+        activeDocTabIdRef.current || EMPTY_WORKSPACE_TAB_UI_KEY,
+        'exportSanitizationNotice',
+        v
+      ),
+    [setTabUiFieldForTab]
   );
   const [isRestoringWorkspace, setIsRestoringWorkspace] = useState<boolean>(
     () => !isSecondaryWindow && loadGeneralAppSettings().restoreTabsOnStartup
@@ -804,27 +915,74 @@ export default function App() {
     saveSavedTextPins(savedTextPins);
   }, [savedTextPins]);
 
-  const [presetModalOpen, setPresetModalOpen] = useState<boolean>(false);
-  const [capListModalTool, setCapListModalTool] = useState<ToolId | null>(null);
-  const [savedTextModalOpen, setSavedTextModalOpen] = useState<boolean>(false);
   const [pendingTypewriterText, setPendingTypewriterText] = useState<string | null>(null);
   const [selectedSavedChunk, setSelectedSavedChunk] =
     useState<SelectedSavedTextSelection | null>(null);
-  const [savedTextWidget, setSavedTextWidget] = useState<{
-    open: boolean;
+  const [savedTextWidgetLayout, setSavedTextWidgetLayout] = useState<{
     isDetached: boolean;
     x: number;
     y: number;
     anchorX: number;
     anchorY: number;
   }>({
-    open: false,
     isDetached: false,
     x: 160,
     y: 120,
     anchorX: 160,
     anchorY: 120,
   });
+  const savedTextWidgetLayoutRef = useRef(savedTextWidgetLayout);
+  savedTextWidgetLayoutRef.current = savedTextWidgetLayout;
+  const savedTextWidget = useMemo(
+    () => ({
+      ...savedTextWidgetLayout,
+      open: activeTabUi.savedTextWidgetOpen,
+    }),
+    [savedTextWidgetLayout, activeTabUi.savedTextWidgetOpen]
+  );
+  const setSavedTextWidget: React.Dispatch<
+    React.SetStateAction<{
+      open: boolean;
+      isDetached: boolean;
+      x: number;
+      y: number;
+      anchorX: number;
+      anchorY: number;
+    }>
+  > = useCallback(
+    (valueOrUpdater) => {
+      const tabKey = activeDocTabIdRef.current || EMPTY_WORKSPACE_TAB_UI_KEY;
+      const curTabUi = tabUiByTabIdRef.current[tabKey] || DEFAULT_TAB_SCOPED_UI;
+      const prevCombined = {
+        ...savedTextWidgetLayoutRef.current,
+        open: curTabUi.savedTextWidgetOpen,
+      };
+      const nextCombined =
+        typeof valueOrUpdater === 'function' ? valueOrUpdater(prevCombined) : valueOrUpdater;
+
+      if (
+        nextCombined.isDetached !== prevCombined.isDetached ||
+        nextCombined.x !== prevCombined.x ||
+        nextCombined.y !== prevCombined.y ||
+        nextCombined.anchorX !== prevCombined.anchorX ||
+        nextCombined.anchorY !== prevCombined.anchorY
+      ) {
+        const nextLayout = {
+          isDetached: nextCombined.isDetached,
+          x: nextCombined.x,
+          y: nextCombined.y,
+          anchorX: nextCombined.anchorX,
+          anchorY: nextCombined.anchorY,
+        };
+        savedTextWidgetLayoutRef.current = nextLayout;
+        setSavedTextWidgetLayout(nextLayout);
+      }
+      if (nextCombined.open !== curTabUi.savedTextWidgetOpen) {
+        setTabUiFieldForTab(tabKey, 'savedTextWidgetOpen', nextCombined.open);
+      }
+    },
+    [setTabUiFieldForTab]
+  );
   const activeSavedTextPin = savedTextWidget.isDetached
     ? savedTextPins.detached
     : savedTextPins.docked;
@@ -1124,13 +1282,8 @@ export default function App() {
   // Modals (per-tab open states stored in tabUiByTabId)
   const [exportSheetMetaVersion, setExportSheetMetaVersion] = useState<number>(0);
   const universalIndexCompletedKeyRef = useRef<string | null>(null);
-  const [signatureStampsModalScope, setSignatureStampsModalScope] = useState<
-    'signature' | 'stamp' | null
-  >(null);
   const [openSignatureDropdownNonce, setOpenSignatureDropdownNonce] = useState<number>(0);
   const [openStampDropdownNonce, setOpenStampDropdownNonce] = useState<number>(0);
-  const [clipboardModalOpen, setClipboardModalOpen] = useState<boolean>(false);
-  const [snapSettingsOpen, setSnapSettingsOpen] = useState<boolean>(false);
   const [snapModalTab, setSnapModalTab] = useState<
     'general' | 'proximity' | 'groups' | 'inspector' | 'ocr' | 'performance'
   >(() => {
@@ -1165,10 +1318,6 @@ export default function App() {
     }, 3000);
     return () => window.clearInterval(id);
   }, [isHardwareTelemetryWatchOpen, refreshDesktopHardwareInfo]);
-  const [adjustSnapModalState, setAdjustSnapModalState] = useState<{
-    open: boolean;
-    initialTool: 'typewriter' | 'signature';
-  }>({ open: false, initialTool: 'typewriter' });
   const [activeDebugHighlight, setActiveDebugHighlight] =
     useState<DebugHighlightSelection | null>(null);
   const [insertionMode, setInsertionMode] = useState<boolean>(false);
@@ -1192,9 +1341,6 @@ export default function App() {
   const [pendingInsertPlacement, setPendingInsertPlacement] = useState<
     'start' | 'after-current' | 'end'
   >('end');
-  const [exportDiagnostic, setExportDiagnostic] = useState<ExportDiagnosticReport | null>(null);
-  const [exportSanitizationNotice, setExportSanitizationNotice] =
-    useState<ExportSanitizationSummary | null>(null);
   const [passwordPromptState, setPasswordPromptState] = useState<{
     fileName: string;
     isRetry: boolean;
@@ -2122,54 +2268,6 @@ export default function App() {
     showToast,
   });
 
-  // Tab-switch safety guardrail: because workspace modals are modeless and the tab strip
-  // remains accessible, auto-close document-scoped operation modals whenever the active
-  // document tab changes (switch or close) so an operation can never target stale pages.
-  const prevGuardedActiveTabIdRef = useRef<string | null>(activeDocTabId);
-  useEffect(() => {
-    const prevTabId = prevGuardedActiveTabIdRef.current;
-    prevGuardedActiveTabIdRef.current = activeDocTabId;
-    if (prevTabId === activeDocTabId) return;
-
-    const tabsToClean = [prevTabId, activeDocTabId].filter(
-      (id): id is string => typeof id === 'string' && id.length > 0
-    );
-    if (tabsToClean.length === 0) return;
-
-    setTabUiByTabId((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const tid of tabsToClean) {
-        const cur = next[tid];
-        if (!cur) continue;
-        const shouldClosePrint = cur.printModalOpen && !isRenderingExactPrint;
-        const needsReset =
-          cur.pageModalMode !== null ||
-          cur.rotateModalOpen ||
-          cur.exportIndividualModalState.open ||
-          shouldClosePrint ||
-          cur.ocrOptionsModalOpen ||
-          cur.fixScanModalOpen ||
-          cur.insertionModalOpen ||
-          cur.formFieldPropsAnnotId !== null;
-        if (!needsReset) continue;
-        changed = true;
-        next[tid] = {
-          ...cur,
-          pageModalMode: null,
-          rotateModalOpen: false,
-          exportIndividualModalState: { open: false },
-          printModalOpen: shouldClosePrint ? false : cur.printModalOpen,
-          ocrOptionsModalOpen: false,
-          fixScanModalOpen: false,
-          insertionModalOpen: false,
-          formFieldPropsAnnotId: null,
-        };
-      }
-      return changed ? next : prev;
-    });
-  }, [activeDocTabId, isRenderingExactPrint]);
-
   // Lightweight localStorage persistence for desktop tab file paths (never writes in browser or secondary window mode)
   const TAB_FILE_PATHS_STORAGE_KEY = 'hezpdf_desktop_tab_file_paths_v1';
   const loadPersistedTabFilePaths = useCallback((): Record<string, string> => {
@@ -2482,7 +2580,6 @@ export default function App() {
       setRichTextSelection(null);
       setSearchMatches([]);
       setSearchHasUnocrdScannedPage(false);
-      setSnapSettingsOpen(false);
       setActiveDebugHighlight(null);
       setContextMenu(null);
       setPendingCursorPaste(null);
@@ -12035,6 +12132,7 @@ export default function App() {
 
       {exportDiagnostic && (
         <ExportDiagnosticModal
+          key={activeUiTabKey}
           report={exportDiagnostic}
           onClose={() => setExportDiagnostic(null)}
         />
@@ -12042,6 +12140,7 @@ export default function App() {
 
       {exportSanitizationNotice && (
         <ExportSanitizationModal
+          key={activeUiTabKey}
           summary={exportSanitizationNotice}
           onClose={() => setExportSanitizationNotice(null)}
         />
@@ -12084,6 +12183,7 @@ export default function App() {
 
       {signatureStampsModalScope && (
         <SignatureStampsModal
+          key={`${activeUiTabKey}-${signatureStampsModalScope}`}
           scope={signatureStampsModalScope}
           stamps={stamps}
           activeStampId={
@@ -12115,6 +12215,7 @@ export default function App() {
 
       {clipboardModalOpen && (
         <ClipboardModal
+          key={activeUiTabKey}
           clipboard={clipboard}
           history={clipboardHistory}
           onClose={() => setClipboardModalOpen(false)}
@@ -12174,6 +12275,7 @@ export default function App() {
 
       {snapSettingsOpen && (
         <SnapSettingsModal
+          key={activeUiTabKey}
           proximity={snapProximity}
           onChange={handleUpdateSnapProximity}
           onResetDefaults={() => handleUpdateSnapProximity({ ...DEFAULT_SNAP_PROXIMITY })}
@@ -12316,6 +12418,7 @@ export default function App() {
       )}
       {presetModalOpen && !isSignatureFormatContext && (
         <FormatPresetModal
+          key={activeUiTabKey}
           presets={activePresets}
           activePresetId={activePresetId}
           activeTool={presetScopeTool}
@@ -12340,6 +12443,7 @@ export default function App() {
 
       {capListModalTool && (
         <LineCapListModal
+          key={`${activeUiTabKey}-${capListModalTool}`}
           initialTool={capListModalTool}
           toolLineCapLists={toolLineCapLists}
           onUpdateToolCapList={handleUpdateToolCapList}
@@ -12349,6 +12453,7 @@ export default function App() {
 
       {savedTextModalOpen && (
         <SavedTextListModal
+          key={activeUiTabKey}
           entries={savedTextEntries}
           onChangeEntries={setSavedTextEntries}
           onOpenAdjustSnap={() => handleOpenAdjustSnapModal('typewriter')}
@@ -12358,6 +12463,7 @@ export default function App() {
 
       {adjustSnapModalState.open && (
         <AdjustSnapModal
+          key={activeUiTabKey}
           offsets={snapOffsetSettings}
           initialTool={adjustSnapModalState.initialTool}
           previewFontFamily={toolStyles.typewriter?.fontFamily || activeStyle.fontFamily}
@@ -12377,6 +12483,7 @@ export default function App() {
 
       {savedTextWidget.open && (
         <SavedTextFloatingWidget
+          key={activeUiTabKey}
           entries={savedTextEntries}
           position={
             savedTextWidget.isDetached
@@ -12563,6 +12670,7 @@ export default function App() {
           if (!targetAnnot) return null;
           return (
             <FormFieldPropertiesModal
+              key={`${activeDocTabId || 'no-tab'}-${targetAnnot.id}`}
               annotation={targetAnnot}
               pageDimensionsPt={pageDimensions[targetAnnot.pageNumber] || { width: 612, height: 792 }}
               onSave={(patch) => handleUpdateAnnotation(targetAnnot.id, patch)}
