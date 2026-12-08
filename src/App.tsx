@@ -1821,6 +1821,8 @@ export default function App() {
     setActiveMatchIdx,
     isSearching,
     lastCompletedQueryRef,
+    searchIndexProgress,
+    queueJumpOnSearchReady,
     searchFocusNonce,
     setSearchFocusNonce,
     searchHasUnocrdScannedPage,
@@ -10488,6 +10490,12 @@ export default function App() {
                   : []
               }
               activeIndex={activeMatchIdx}
+              isSearching={
+                isSearching ||
+                (searchQuery.trim().length > 0 && lastCompletedQueryRef.current !== searchQuery)
+              }
+              searchIndexProgress={searchIndexProgress}
+              onQueueEnterJump={queueJumpOnSearchReady}
               focusNonce={searchFocusNonce}
               showScannedOcrPrompt={searchHasUnocrdScannedPage}
               ocrRunningForSearch={Boolean(activeDocTabId && ocrJobsByTab[activeDocTabId])}
@@ -10497,8 +10505,12 @@ export default function App() {
                 if (
                   isSearching ||
                   lastCompletedQueryRef.current !== searchQuery ||
-                  searchMatches.length === 0
+                  Boolean(searchIndexProgress && !searchIndexProgress.done)
                 ) {
+                  queueJumpOnSearchReady();
+                  return;
+                }
+                if (searchMatches.length === 0) {
                   return;
                 }
                 const nextIdx =
@@ -10510,8 +10522,12 @@ export default function App() {
                 if (
                   isSearching ||
                   lastCompletedQueryRef.current !== searchQuery ||
-                  searchMatches.length === 0
+                  Boolean(searchIndexProgress && !searchIndexProgress.done)
                 ) {
+                  queueJumpOnSearchReady();
+                  return;
+                }
+                if (searchMatches.length === 0) {
                   return;
                 }
                 const nextIdx = (activeMatchIdx + 1) % searchMatches.length;

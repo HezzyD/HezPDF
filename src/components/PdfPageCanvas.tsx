@@ -3693,14 +3693,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           );
           const targetWidthPt =
             item.rawWidth > 0 ? item.rawWidth : item.width > 0 ? item.width : 0;
-          const angleRad = (angleDeg * Math.PI) / 180;
-          const rotatedDescentShiftPt = isRotated ? fontHeight * 0.18 : 0;
-          const leftPt = isRotated
-            ? item.x + Math.sin(angleRad) * rotatedDescentShiftPt
-            : item.x;
-          const topPt = isRotated
-            ? item.y - fontHeight - Math.cos(angleRad) * rotatedDescentShiftPt
-            : item.y - fontHeight * 0.85;
 
           let scaleX = 1;
           let measuredWidth = 0;
@@ -3730,8 +3722,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             key: `span-${pageNumber}-${idx}`,
             itemIdx: idx,
             str: item.str,
-            leftPct: (leftPt / pageW) * 100,
-            topPct: (topPt / pageH) * 100,
+            leftPct: (item.x / pageW) * 100,
+            topPct: ((item.y - fontHeight * 0.85) / pageH) * 100,
             fontSizePt: fontHeight,
             scaleX: clampedScaleX,
             angleDeg,

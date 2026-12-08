@@ -145,6 +145,14 @@ export interface DesktopSearchDocumentResult {
   lowTextPages: number[];
 }
 
+export interface DesktopSearchIndexProgress {
+  docKey: string;
+  revision: number;
+  indexedPages: number;
+  totalPages: number;
+  done: boolean;
+}
+
 export interface HezPdfDesktopBridge {
   isDesktop: true;
   platform?: 'windows' | 'macos' | 'linux';
@@ -283,6 +291,9 @@ export interface HezPdfDesktopBridge {
     caseSensitive?: boolean;
   }) => Promise<DesktopSearchDocumentResult>;
   prewarmSearchIndex?: (params: { docKey: string; revision: number }) => Promise<void>;
+  onSearchIndexProgress?: (
+    cb: (payload: DesktopSearchIndexProgress) => void
+  ) => Promise<() => void>;
 }
 
 declare global {

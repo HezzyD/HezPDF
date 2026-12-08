@@ -1671,6 +1671,13 @@ export const SearchHighlightBar: React.FC<{
   activeMatchIndex: number;
   matches?: SearchMatch[];
   activeIndex?: number;
+  isSearching?: boolean;
+  searchIndexProgress?: {
+    indexedPages: number;
+    totalPages: number;
+    done: boolean;
+  } | null;
+  onQueueEnterJump?: () => void;
   onPrev: () => void;
   onNext: () => void;
   onJumpToMatchIndex?: (index: number) => void;
@@ -1693,6 +1700,9 @@ export const SearchHighlightBar: React.FC<{
   activeMatchIndex,
   matches = [],
   activeIndex,
+  isSearching = false,
+  searchIndexProgress = null,
+  onQueueEnterJump,
   onPrev,
   onNext,
   onJumpToMatchIndex,
@@ -1715,6 +1725,13 @@ export const SearchHighlightBar: React.FC<{
 
   const effectiveActiveIndex = activeIndex ?? activeMatchIndex;
   const effectiveMatchCount = matches.length > 0 ? matches.length : matchCount;
+  const hasActiveQuery = query.trim().length > 0;
+  const isIndexingIncomplete = Boolean(
+    searchIndexProgress && !searchIndexProgress.done && searchIndexProgress.totalPages > 0
+  );
+  const isSearchInFlight =
+    hasActiveQuery &&
+    (Boolean(isSearching) || Boolean(searchIndexProgress && !searchIndexProgress.done));
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -1804,7 +1821,7 @@ export const SearchHighlightBar: React.FC<{
       style={{ zIndex: BASE_TIER_Z.SEARCH_BAR }}
       className="absolute top-3 right-5 flex flex-col items-end gap-1"
     >
-      <div className="flex items-center gap-1 bg-white border border-slate-300 shadow-lg rounded-md px-2.5 py-1.5">
+      <div className="relative flex items-center gap-1 bg-white border border-slate-300 shadow-lg rounded-md px-2.5 py-1.5">
         <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
         <input
           ref={inputRef}
@@ -1814,8 +1831,19 @@ export const SearchHighlightBar: React.FC<{
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
-              if (e.shiftKey) onPrev();
-              else onNext();
+              if (isSearchInFlight) {
+                if (onQueueEnterJump) {
+                  onQueueEnterJump();
+                } else if (e.shiftKey) {
+                  onPrev();
+                } else {
+                  onNext();
+                }
+              } else if (e.shiftKey) {
+                onPrev();
+              } else {
+                onNext();
+              }
             } else if (e.key === 'Escape') {
               if (pagesDropdownOpen) {
                 e.preventDefault();
@@ -1834,7 +1862,7 @@ export const SearchHighlightBar: React.FC<{
           <button
             type="button"
             onClick={handlePrevMatchingPage}
-            disabled={matchingPages.length <= 1}
+            disabled={isSearchInFlight || matchingPages.length <= 1}
             title="Previous page with matches"
             aria-label="Previous page with matches"
             className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-30"
@@ -1844,7 +1872,7 @@ export const SearchHighlightBar: React.FC<{
           <button
             type="button"
             onClick={onPrev}
-            disabled={effectiveMatchCount === 0}
+            disabled={isSearchInFlight || effectiveMatchCount === 0}
             title="Previous match (Shift+Enter)"
             aria-label="Previous match"
             className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-30"
@@ -1852,30 +1880,44 @@ export const SearchHighlightBar: React.FC<{
             <ChevronLeft className="w-3.5 h-3.5" />
           </button>
 
-          {/* Clickable center counter with matching-pages dropdown */}
+          {/* Clickable center counter with matching-pages dropdown (or inline spinner status) */}
           <div ref={dropdownWrapRef} className="relative">
-            <button
-              type="button"
-              disabled={effectiveMatchCount === 0}
-              onClick={() => setPagesDropdownOpen((prev) => !prev)}
-              title={
-                effectiveMatchCount > 0
-                  ? 'Click to list matching pages'
-                  : 'No matching pages'
-              }
-              aria-expanded={pagesDropdownOpen}
-              className={`px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums min-w-[46px] text-center transition-colors disabled:opacity-50 disabled:cursor-default ${
-                pagesDropdownOpen
-                  ? 'bg-amber-100 text-amber-900 font-semibold ring-1 ring-amber-300'
-                  : effectiveMatchCount > 0
-                  ? 'text-slate-700 hover:bg-slate-100 hover:text-slate-950 cursor-pointer'
-                  : 'text-slate-400'
-              }`}
-            >
-              {effectiveMatchCount > 0
-                ? `${effectiveActiveIndex + 1}/${effectiveMatchCount}`
-                : '0/0'}
-            </button>
+            {isSearchInFlight ? (
+              <div
+                aria-live="polite"
+                className="flex items-center justify-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums min-w-[46px] text-slate-600 whitespace-nowrap select-none"
+              >
+                <Loader2 className="w-3 h-3 animate-spin text-blue-600 shrink-0" />
+                <span>
+                  {isIndexingIncomplete && searchIndexProgress
+                    ? `Indexing ${searchIndexProgress.indexedPages}/${searchIndexProgress.totalPages}…`
+                    : 'Searching…'}
+                </span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={effectiveMatchCount === 0}
+                onClick={() => setPagesDropdownOpen((prev) => !prev)}
+                title={
+                  effectiveMatchCount > 0
+                    ? 'Click to list matching pages'
+                    : 'No matching pages'
+                }
+                aria-expanded={pagesDropdownOpen}
+                className={`px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums min-w-[46px] text-center transition-colors disabled:opacity-50 disabled:cursor-default ${
+                  pagesDropdownOpen
+                    ? 'bg-amber-100 text-amber-900 font-semibold ring-1 ring-amber-300'
+                    : effectiveMatchCount > 0
+                    ? 'text-slate-700 hover:bg-slate-100 hover:text-slate-950 cursor-pointer'
+                    : 'text-slate-400'
+                }`}
+              >
+                {effectiveMatchCount > 0
+                  ? `${effectiveActiveIndex + 1}/${effectiveMatchCount}`
+                  : '0/0'}
+              </button>
+            )}
 
             {pagesDropdownOpen && matchingPages.length > 0 && (
               <div className="absolute right-0 top-full mt-1.5 w-64 max-h-72 overflow-y-auto bg-white border border-slate-300 rounded-lg shadow-xl py-1 z-50">
@@ -1944,7 +1986,7 @@ export const SearchHighlightBar: React.FC<{
           <button
             type="button"
             onClick={onNext}
-            disabled={effectiveMatchCount === 0}
+            disabled={isSearchInFlight || effectiveMatchCount === 0}
             title="Next match (Enter)"
             aria-label="Next match"
             className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-30"
@@ -1954,7 +1996,7 @@ export const SearchHighlightBar: React.FC<{
           <button
             type="button"
             onClick={handleNextMatchingPage}
-            disabled={matchingPages.length <= 1}
+            disabled={isSearchInFlight || matchingPages.length <= 1}
             title="Next page with matches"
             aria-label="Next page with matches"
             className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-30"
@@ -1988,7 +2030,7 @@ export const SearchHighlightBar: React.FC<{
         <button
           type="button"
           onClick={onConvertMatchesToHighlights}
-          disabled={effectiveMatchCount === 0}
+          disabled={isSearchInFlight || effectiveMatchCount === 0}
           title="Convert all matches into persistent Highlight annotations"
           className="flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-amber-100 hover:bg-amber-200 text-amber-900 rounded disabled:opacity-40 whitespace-nowrap"
         >
@@ -2004,6 +2046,31 @@ export const SearchHighlightBar: React.FC<{
         >
           <X className="w-3.5 h-3.5" />
         </button>
+
+        {/* 2 px bottom indexing progress bar */}
+        {searchIndexProgress && searchIndexProgress.totalPages > 0 && (
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden rounded-b-md transition-opacity duration-300 ${
+              searchIndexProgress.done ? 'opacity-0' : 'opacity-100'
+            }`}
+          >
+            <div
+              className="h-full bg-blue-600 transition-[width] duration-150 ease-out"
+              style={{
+                width: `${Math.max(
+                  0,
+                  Math.min(
+                    100,
+                    (searchIndexProgress.indexedPages /
+                      Math.max(1, searchIndexProgress.totalPages)) *
+                      100
+                  )
+                )}%`,
+              }}
+            />
+          </div>
+        )}
       </div>
 
       {showScannedOcrPrompt && (
