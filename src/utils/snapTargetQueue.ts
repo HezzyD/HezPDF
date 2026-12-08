@@ -1,7 +1,14 @@
 import type { PDFPageProxy } from 'pdfjs-dist';
 import type { BackgroundSnapIndexProgress, PageSnapTargets } from '../types/pdf';
-import { extractPageSnapTargets } from './snapEngine';
-import { getPageUniversalData, getSharedOperatorList } from './pageDataHub';
+import { buildPageSnapTargetsFromData, extractPageSnapTargets } from './snapEngine';
+import { getDesktopBridge } from './desktopBridge';
+import { pageRenderCache } from './pageRenderCache';
+import {
+  fetchPageUniversalDataViaDesktop,
+  getPageUniversalData,
+  getSharedOperatorList,
+  setCachedPageHasImages,
+} from './pageDataHub';
 
 const DEFAULT_MAX_RAM_PAGES_PER_DOC = 12;
 const SNAP_OPFS_DIR_NAME = 'hezpdf-snap-cache';
@@ -431,46 +438,100 @@ async function drainNextTask(): Promise<void> {
     }
 
     if (!hydratedFromOpfs && !next.cancelled) {
-      const page = await next.getPage();
-      if (!next.cancelled) {
-        const hubAwarePage = new Proxy(page, {
-          get(target, prop, receiver) {
-            if (prop === 'getTextContent') {
-              return async () => {
-                const hubData = getPageUniversalData(next.docKey, next.revision, next.pageNumber);
-                if (hubData) {
-                  return {
-                    items: hubData.textItems.map((it) => ({
-                      str: it.str,
-                      dir: 'ltr',
-                      transform: it.transform,
-                      width: it.rawWidth,
-                      height: it.height,
-                      fontName: it.fontName,
-                      hasEOL: it.hasEOL,
-                    })),
-                    styles: hubData.textStyles || {},
-                  };
-                }
-                return target.getTextContent();
-              };
+      let extractedViaDesktop = false;
+      const desktop = getDesktopBridge();
+      if (
+        desktop?.extractPageVectorLines &&
+        (pageRenderCache.isPdfiumAvailable() ||
+          pageRenderCache.isPdfiumDocRegistered(next.docKey, next.revision) ||
+          Boolean(desktop.openPdfDiskFast || desktop.renderPageRgba))
+      ) {
+        try {
+          let activeRev = pageRenderCache.getPdfiumDocRevision(next.docKey, next.revision);
+          await pageRenderCache.waitForPdfiumDocRegistered(next.docKey, activeRev);
+          activeRev = pageRenderCache.getPdfiumDocRevision(next.docKey, next.revision);
+          const [hubData, vecRes] = await Promise.all([
+            fetchPageUniversalDataViaDesktop(next.docKey, next.revision, next.pageNumber),
+            desktop.extractPageVectorLines({
+              docKey: next.docKey,
+              revision: activeRev,
+              pageIndex: Math.max(0, next.pageNumber - 1),
+              priority: next.priority,
+            }),
+          ]);
+          if (vecRes && !next.cancelled) {
+            setCachedPageHasImages(
+              next.docKey,
+              next.revision,
+              next.pageNumber,
+              Boolean(vecRes.hasImages)
+            );
+            if (activeRev !== next.revision) {
+              setCachedPageHasImages(
+                next.docKey,
+                activeRev,
+                next.pageNumber,
+                Boolean(vecRes.hasImages)
+              );
             }
-            if (prop === 'getOperatorList') {
-              return async () => {
-                const opList = await getSharedOperatorList(
-                  next.docKey,
-                  next.revision,
-                  next.pageNumber,
-                  target
-                );
-                return opList ?? { fnArray: [], argsArray: [] };
-              };
-            }
-            const value = Reflect.get(target, prop, receiver);
-            return typeof value === 'function' ? value.bind(target) : value;
-          },
-        });
-        extracted = await extractPageSnapTargets(hubAwarePage);
+            const pageW = Number(vecRes.width) || hubData?.width || 612;
+            const pageH = Number(vecRes.height) || hubData?.height || 792;
+            extracted = buildPageSnapTargetsFromData({
+              pageW,
+              pageH,
+              textItems: hubData?.textItems ?? [],
+              textStyles: hubData?.textStyles,
+              vectorLines: Array.isArray(vecRes.vectorLines) ? vecRes.vectorLines : [],
+            });
+            extractedViaDesktop = true;
+          }
+        } catch (err) {
+          console.warn('[Stage9B] desktop extractPageVectorLines fallback:', err);
+        }
+      }
+
+      if (!extractedViaDesktop && !next.cancelled) {
+        const page = await next.getPage();
+        if (!next.cancelled) {
+          const hubAwarePage = new Proxy(page, {
+            get(target, prop, receiver) {
+              if (prop === 'getTextContent') {
+                return async () => {
+                  const hubData = getPageUniversalData(next.docKey, next.revision, next.pageNumber);
+                  if (hubData) {
+                    return {
+                      items: hubData.textItems.map((it) => ({
+                        str: it.str,
+                        dir: 'ltr',
+                        transform: it.transform,
+                        width: it.rawWidth,
+                        height: it.height,
+                        fontName: it.fontName,
+                        hasEOL: it.hasEOL,
+                      })),
+                      styles: hubData.textStyles || {},
+                    };
+                  }
+                  return target.getTextContent();
+                };
+              }
+              if (prop === 'getOperatorList') {
+                return async () => {
+                  const opList = await getSharedOperatorList(
+                    next.docKey,
+                    next.revision,
+                    next.pageNumber,
+                    target
+                  );
+                  return opList ?? { fnArray: [], argsArray: [] };
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
+          });
+          extracted = await extractPageSnapTargets(hubAwarePage);
+        }
       }
     }
   } catch {

@@ -1001,6 +1001,15 @@ export function getCachedPageHasImages(
   return hasImagesByPage.get(makePageKey(tabId, revision, pageNumber));
 }
 
+export function setCachedPageHasImages(
+  tabId: string,
+  revision: number,
+  pageNumber: number,
+  hasImages: boolean
+): void {
+  hasImagesByPage.set(makePageKey(tabId, revision, pageNumber), Boolean(hasImages));
+}
+
 function rgbBytesToHexOrUndefined(r: number, g: number, b: number): string | undefined {
   const cr = Math.max(0, Math.min(255, Math.round(r)));
   const cg = Math.max(0, Math.min(255, Math.round(g)));
