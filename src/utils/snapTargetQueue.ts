@@ -394,16 +394,30 @@ function scheduleDrain(): void {
   }
 }
 
+function extractErrorMessage(err: unknown): string {
+  return err instanceof Error
+    ? err.message
+    : typeof err === 'string'
+    ? err
+    : err && typeof err === 'object' && 'message' in err
+    ? String((err as { message?: unknown }).message ?? '')
+    : String(err ?? '');
+}
+
 function isDocClosedOrNotOpenError(err: unknown): boolean {
-  const msg =
-    err instanceof Error
-      ? err.message
-      : typeof err === 'string'
-      ? err
-      : err && typeof err === 'object' && 'message' in err
-      ? String((err as { message?: unknown }).message ?? '')
-      : String(err ?? '');
-  return /document\s*closed|doc_not_open/i.test(msg);
+  const msg = extractErrorMessage(err);
+  return /document\s*closed|doc_not_open|revision\s*mismatch/i.test(msg);
+}
+
+function parseRegisteredRevisionFromMismatchError(err: unknown): number | null {
+  const msg = extractErrorMessage(err);
+  if (!/revision\s*mismatch/i.test(msg)) return null;
+  const match = msg.match(
+    /(?:expected|registered|active|current|doc(?:ument)?\s*(?:has|is)?\s*rev(?:ision)?)\s*[:=#]?\s*(\d+)/i
+  );
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
 async function drainNextTask(): Promise<void> {
@@ -490,8 +504,15 @@ async function drainNextTask(): Promise<void> {
               throw firstErr;
             }
 
-            const latestRev = pageRenderCache.getPdfiumDocRevision(next.docKey, next.revision);
-            const revChanged = latestRev !== activeRev;
+            const cacheRev = pageRenderCache.getPdfiumDocRevision(next.docKey, next.revision);
+            const parsedErrRev = parseRegisteredRevisionFromMismatchError(firstErr);
+            const latestRev =
+              cacheRev !== activeRev
+                ? cacheRev
+                : parsedErrRev !== null && parsedErrRev !== activeRev
+                ? parsedErrRev
+                : cacheRev;
+            const revChanged = latestRev !== activeRev || latestRev !== next.revision;
             const regSettled = pageRenderCache.isPdfiumDocRegistered(next.docKey, latestRev);
 
             if (revChanged || !regSettled) {
@@ -499,7 +520,16 @@ async function drainNextTask(): Promise<void> {
               if (next.cancelled) {
                 return;
               }
-              activeRev = pageRenderCache.getPdfiumDocRevision(next.docKey, next.revision);
+              const settledCacheRev = pageRenderCache.getPdfiumDocRevision(
+                next.docKey,
+                next.revision
+              );
+              activeRev =
+                settledCacheRev !== activeRev
+                  ? settledCacheRev
+                  : parsedErrRev !== null && parsedErrRev !== activeRev
+                  ? parsedErrRev
+                  : settledCacheRev;
               try {
                 [hubData, vecRes] = await runDesktopExtract(activeRev);
               } catch (retryErr) {
@@ -542,7 +572,8 @@ async function drainNextTask(): Promise<void> {
             extractedViaDesktop = true;
           }
         } catch (err) {
-          if (next.cancelled) {
+          if (next.cancelled || isDocClosedOrNotOpenError(err)) {
+            next.cancelled = true;
             return;
           }
           console.warn('[Stage9B] desktop extractPageVectorLines fallback:', err);

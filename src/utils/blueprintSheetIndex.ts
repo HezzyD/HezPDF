@@ -2352,14 +2352,20 @@ export async function loadBlueprintOutlineAndSampleSidebar(
     try {
       return await runDesktopOutlineAndTitleBlockPass(tabId, revision, numPages, entry, signal);
     } catch {
-      // Fall back cleanly to PDF.js path if desktop RPC fails
-      if (signal?.aborted) return false;
+      // Never wake PDF.js in the background on desktop when PDFium is active
+      if (signal?.aborted || pageRenderCache.isPdfiumAvailable()) return false;
     }
+  }
+
+  if (pageRenderCache.isPdfiumAvailable() && (!pdfDoc || isPdfDocDestroyed(pdfDoc))) {
+    return false;
   }
 
   const activePdfDoc =
     (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-    (options.ensurePdfJsDoc ? await options.ensurePdfJsDoc() : await ensurePdfJsDoc(tabId));
+    (options.ensurePdfJsDoc
+      ? await options.ensurePdfJsDoc()
+      : await ensurePdfJsDoc(tabId, 'blueprint-outline-fallback'));
   if (!activePdfDoc || isPdfDocDestroyed(activePdfDoc) || signal?.aborted) {
     return false;
   }
@@ -2924,9 +2930,16 @@ export async function runNeighborGuidedTitleBlockOcr(
       return anyUpdated;
     }
 
+    // On desktop with PDFium active, do not lazily wake PDF.js in the background on tab open
+    if (pageRenderCache.isPdfiumAvailable() && (!pdfDoc || isPdfDocDestroyed(pdfDoc))) {
+      return anyUpdated;
+    }
+
     const activePdfDoc =
       (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-      (options.ensurePdfJsDoc ? await options.ensurePdfJsDoc() : await ensurePdfJsDoc(tabId));
+      (options.ensurePdfJsDoc
+        ? await options.ensurePdfJsDoc()
+        : await ensurePdfJsDoc(tabId, 'blueprint-titleblock-ocr-fallback'));
     if (!activePdfDoc || isPdfDocDestroyed(activePdfDoc) || signal?.aborted) {
       return anyUpdated;
     }

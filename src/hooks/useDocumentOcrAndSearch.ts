@@ -674,7 +674,7 @@ export function useDocumentOcrAndSearch({
 
   // Form Field Recognition: combines native text + OCR text blocks + detected raster lines
   const handleRunFormRecognition = async () => {
-    const doc = pdfDoc ?? (await ensurePdfJsDoc(activeDocTabId));
+    const doc = pdfDoc ?? (await ensurePdfJsDoc(activeDocTabId, 'form-field-recognition'));
     if (!doc) return;
     setIsBusy(true);
     try {
@@ -1520,7 +1520,7 @@ export function useDocumentOcrAndSearch({
         }
       }
 
-      const docForSearch = pdfDoc ?? (await ensurePdfJsDoc(activeDocTabId));
+      const docForSearch = pdfDoc ?? (await ensurePdfJsDoc(activeDocTabId, 'document-search-fallback'));
       if (!docForSearch) {
         if (!cancelled) {
           lastCompletedQueryRef.current = searchQuery;

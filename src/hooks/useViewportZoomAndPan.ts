@@ -157,6 +157,7 @@ export function useViewportZoomAndPan({
   const [isInspectPeekActive, setIsInspectPeekActive] = useState<boolean>(false);
   const activeZInspectRef = useRef<{
     startedAt: number;
+    downEventTimeStamp: number;
     prevScale: number;
     prevFitMode: FitMode;
     prevZoomMode: ZoomMode;
@@ -1686,14 +1687,25 @@ export function useViewportZoomAndPan({
 
   // Spring-Loaded Z Inspect Zoom across all tools (Tap <250ms to lock/toggle; Hold >=250ms to peek & restore exact view)
   useEffect(() => {
-    const releaseZInspect = (forceRestore: boolean) => {
+    const TAP_THRESHOLD_MS = 250;
+    const releaseZInspect = (forceRestore: boolean, upEventTimeStamp?: number) => {
       const saved = activeZInspectRef.current;
       if (!saved) return;
-      const heldMs = performance.now() - saved.startedAt;
+      const hasNativeTimestamps =
+        typeof upEventTimeStamp === 'number' &&
+        Number.isFinite(upEventTimeStamp) &&
+        upEventTimeStamp > 0 &&
+        typeof saved.downEventTimeStamp === 'number' &&
+        Number.isFinite(saved.downEventTimeStamp) &&
+        saved.downEventTimeStamp > 0 &&
+        upEventTimeStamp >= saved.downEventTimeStamp;
+      const heldMs = hasNativeTimestamps
+        ? upEventTimeStamp - saved.downEventTimeStamp
+        : performance.now() - saved.startedAt;
       activeZInspectRef.current = null;
       setIsInspectPeekActive(false);
 
-      if (forceRestore || heldMs >= 250) {
+      if (forceRestore || heldMs >= TAP_THRESHOLD_MS) {
         pendingZoomAnchorRef.current = null;
         if (scrollRafRef.current !== null) {
           cancelAnimationFrame(scrollRafRef.current);
@@ -1767,6 +1779,7 @@ export function useViewportZoomAndPan({
       const vp = viewportRef.current;
       activeZInspectRef.current = {
         startedAt: performance.now(),
+        downEventTimeStamp: e.timeStamp,
         prevScale: scaleRef.current,
         prevFitMode: fitMode,
         prevZoomMode: zoomMode,
@@ -1795,8 +1808,11 @@ export function useViewportZoomAndPan({
     };
 
     const onKeyUpZInspect = (e: KeyboardEvent) => {
-      if (e.key.toLowerCase() === 'z' && activeZInspectRef.current !== null) {
-        releaseZInspect(false);
+      if (
+        (e.key.toLowerCase() === 'z' || e.code === 'KeyZ') &&
+        activeZInspectRef.current !== null
+      ) {
+        releaseZInspect(false, e.timeStamp);
       }
     };
 

@@ -3319,7 +3319,7 @@ export const SnapSettingsModal: React.FC<{
     }
     setLoadingDebug(true);
     try {
-      const doc = pdfDoc ?? (await ensurePdfJsDoc());
+      const doc = pdfDoc ?? (await ensurePdfJsDoc(undefined, 'debug-inspector-snapshot'));
       if (!doc) {
         setSnapshot(null);
         return;

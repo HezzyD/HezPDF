@@ -1708,7 +1708,7 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
         }
 
         if (!decodedBitmap) {
-          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-region-preview'));
           if (cancelled || !doc) return;
           page = await doc.getPage(pageNumber);
           if (cancelled) return;
@@ -1890,7 +1890,7 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
         const tempCanvas = document.createElement('canvas');
 
         try {
-          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-tiled-preview'));
           if (cancelled || !doc) return;
           page = await doc.getPage(pageNumber);
           if (cancelled) return;
@@ -4314,7 +4314,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         }
 
         if (baseWidthPt <= 0 || baseHeightPt <= 0) {
-          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-ink-bounds-dims'));
           if (!doc) {
             return { box: null, pageWIn: fullDocWIn, pageHIn: fullDocHIn };
           }
@@ -4366,7 +4366,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         if (!decodedBitmap) {
           if (shouldRenderPdfPage) {
             if (!page) {
-              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-ink-bounds-render'));
               if (!doc) return { box: null, pageWIn: pWIn, pageHIn: pHIn };
               page = await doc.getPage(targetPageNum);
             }
@@ -4530,7 +4530,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         }
 
         if (baseWidthPt <= 0 || baseHeightPt <= 0) {
-          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-preview-dims'));
           if (cancelled || !doc) return;
           page = await doc.getPage(activePreviewPage);
           if (cancelled) return;
@@ -4585,7 +4585,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
           if (shouldRenderPdfPage) {
             if (!page) {
-              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-preview-crop'));
               if (cancelled || !doc) return;
               page = await doc.getPage(activePreviewPage);
               if (cancelled) return;
@@ -4675,7 +4675,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         if (!decodedBitmap) {
           if (shouldRenderPdfPage) {
             if (!page) {
-              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-preview-render'));
               if (cancelled || !doc) return;
               page = await doc.getPage(activePreviewPage);
               if (cancelled) return;
