@@ -3,6 +3,7 @@ import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import { getDesktopBridge } from './desktopBridge';
 import { getOcrGeometryEngine } from './ocrEngine';
 import { pageRenderCache } from './pageRenderCache';
+import { ensurePdfJsDoc, isPdfDocDestroyed } from './pdfJsLazyLoader';
 import { getCachedSnapTargets } from './snapTargetQueue';
 import {
   getAllPageUniversalData,
@@ -101,21 +102,23 @@ export function extractDisciplinePrefix(
 }
 
 export interface LoadBlueprintOutlineAndSidebarOptions {
-  pdfDoc: PDFDocumentProxy;
+  pdfDoc: PDFDocumentProxy | null;
   tabId: string;
   revision: number;
   numPages: number;
   signal?: AbortSignal;
   isPageProtected?: (pageNumber: number) => boolean;
+  ensurePdfJsDoc?: () => Promise<PDFDocumentProxy | null>;
 }
 
 export interface RunNeighborGuidedTitleBlockOcrOptions {
-  pdfDoc: PDFDocumentProxy;
+  pdfDoc: PDFDocumentProxy | null;
   tabId: string;
   revision: number;
   numPages: number;
   signal?: AbortSignal;
   isPageProtected?: (pageNumber: number) => boolean;
+  ensurePdfJsDoc?: () => Promise<PDFDocumentProxy | null>;
 }
 
 interface TitleBlockRegionBox {
@@ -2354,12 +2357,19 @@ export async function loadBlueprintOutlineAndSampleSidebar(
     }
   }
 
+  const activePdfDoc =
+    (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
+    (options.ensurePdfJsDoc ? await options.ensurePdfJsDoc() : await ensurePdfJsDoc(tabId));
+  if (!activePdfDoc || isPdfDocDestroyed(activePdfDoc) || signal?.aborted) {
+    return false;
+  }
+
   let updated = false;
 
   // Step 1: Fast PDF bookmarks / outlines + Tier 1 PDF Page Labels (~10ms)
   const [outlineUpdated, labelsUpdated] = await Promise.all([
-    loadDocumentOutlines(pdfDoc, entry, numPages, signal),
-    loadDocumentPageLabels(pdfDoc, entry, numPages, signal),
+    loadDocumentOutlines(activePdfDoc, entry, numPages, signal),
+    loadDocumentPageLabels(activePdfDoc, entry, numPages, signal),
   ]);
   if (signal?.aborted) return false;
   if (outlineUpdated || labelsUpdated) {
@@ -2395,7 +2405,8 @@ export async function loadBlueprintOutlineAndSampleSidebar(
     const samplePageNum = candidateSamples[i];
     let page: PDFPageProxy | null = null;
     try {
-      page = await pdfDoc.getPage(samplePageNum);
+      if (isPdfDocDestroyed(activePdfDoc)) break;
+      page = await activePdfDoc.getPage(samplePageNum);
       if (signal?.aborted) break;
       const baseVp = page.getViewport({ scale: 1 });
       const sizeKey = makeSizeKey(baseVp.width, baseVp.height);
@@ -2897,18 +2908,8 @@ export async function runNeighborGuidedTitleBlockOcr(
       }
     }
 
-    // Ensure Tier 1 Page Labels are loaded in case Worker 2 finished before outline/labels
-    if (!entry.pageLabelsLoaded) {
-      const labelsUpdated = await loadDocumentPageLabels(pdfDoc, entry, numPages, signal);
-      if (labelsUpdated) {
-        anyUpdated = true;
-        notifyBlueprintSubscribers(tabId, revision);
-      }
-      if (signal?.aborted) return anyUpdated;
-    }
-
     // Collect pages still missing sheetNumber or description (skipping already-completed pages)
-    const missingPages: number[] = [];
+    let missingPages: number[] = [];
     for (let p = 1; p <= numPages; p++) {
       if (entry.fallbackOcrCompletedPages.has(p)) continue;
       const meta = entry.metaByPage.get(p);
@@ -2917,6 +2918,35 @@ export async function runNeighborGuidedTitleBlockOcr(
         continue;
       }
       missingPages.push(p);
+    }
+
+    if (missingPages.length === 0 && entry.pageLabelsLoaded) {
+      return anyUpdated;
+    }
+
+    const activePdfDoc =
+      (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
+      (options.ensurePdfJsDoc ? await options.ensurePdfJsDoc() : await ensurePdfJsDoc(tabId));
+    if (!activePdfDoc || isPdfDocDestroyed(activePdfDoc) || signal?.aborted) {
+      return anyUpdated;
+    }
+
+    // Ensure Tier 1 Page Labels are loaded in case Worker 2 finished before outline/labels
+    if (!entry.pageLabelsLoaded) {
+      const labelsUpdated = await loadDocumentPageLabels(activePdfDoc, entry, numPages, signal);
+      if (labelsUpdated) {
+        anyUpdated = true;
+        notifyBlueprintSubscribers(tabId, revision);
+        missingPages = missingPages.filter((p) => {
+          const meta = entry.metaByPage.get(p);
+          if (meta && meta.sheetNumber && meta.description) {
+            entry.fallbackOcrCompletedPages.add(p);
+            return false;
+          }
+          return true;
+        });
+      }
+      if (signal?.aborted) return anyUpdated;
     }
 
     if (missingPages.length === 0) return anyUpdated;
@@ -2936,7 +2966,8 @@ export async function runNeighborGuidedTitleBlockOcr(
 
       let page: PDFPageProxy | null = null;
       try {
-        page = await pdfDoc.getPage(pageNum);
+        if (isPdfDocDestroyed(activePdfDoc)) break;
+        page = await activePdfDoc.getPage(pageNum);
         if (signal?.aborted) break;
 
         const baseVp = page.getViewport({ scale: 1 });

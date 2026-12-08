@@ -36,6 +36,7 @@ import {
 import { createPdfJsLoadingTask } from '../utils/pdfJsConfig';
 import { invalidateDocSnapTargets } from '../utils/snapTargetQueue';
 import { pageRenderCache } from '../utils/pageRenderCache';
+import { ensurePdfJsDoc } from '../utils/pdfJsLazyLoader';
 import { extractTabStateForStorage } from '../utils/workspacePersistence';
 import {
   parsePageRange,
@@ -2575,7 +2576,10 @@ export function useRotationAndScanFix({
       setIsBusy(true);
       let tempLoadingTask: ReturnType<typeof createPdfJsLoadingTask> | null = null;
       try {
-        let docForLines = pdfDoc;
+        let docForLines =
+          !params.runOrientation
+            ? pdfDoc ?? (await ensurePdfJsDoc(targetTabId))
+            : null;
         if (params.runOrientation || !docForLines) {
           tempLoadingTask = createPdfJsLoadingTask(latestBytes);
           docForLines = await tempLoadingTask.promise;

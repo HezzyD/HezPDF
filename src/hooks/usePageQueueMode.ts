@@ -15,6 +15,7 @@ import {
   savePageQueueHotkeys,
 } from '../utils/settingsPersistence';
 import { formatPageRange, normalizeQueuePages } from '../utils/pageQueues';
+import { hasActiveDocument } from '../utils/pdfJsLazyLoader';
 import type { TabScopedUiState } from '../utils/appHelpers';
 
 export interface PageQueueActionDelegates {
@@ -786,7 +787,7 @@ export function usePageQueueMode({
     const delegates = delegatesRef.current;
     if (
       !delegates ||
-      !pdfDoc ||
+      !hasActiveDocument({ pdfDoc, numPages, tabId: activeDocTabId }) ||
       !pdfBytes ||
       !activeDocTabId ||
       isBusy ||

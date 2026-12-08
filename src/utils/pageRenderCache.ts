@@ -139,7 +139,7 @@ export interface ExternalRamStats {
 export interface BackgroundPrerenderConfig {
   tabId: string;
   revision: number;
-  pdfDoc: PDFDocumentProxy;
+  pdfDoc: PDFDocumentProxy | null;
   numPages: number;
   currentPage: number;
   activeScale: number;
@@ -2959,11 +2959,19 @@ class PageRenderCacheManager {
       let vp: pdfjsLib.PageViewport | null = null;
 
       if (!pdfiumReady || baseWidth <= 0 || baseHeight <= 0) {
-        page = await cfg.pdfDoc.getPage(pageNumber);
-        if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
-        const baseVp = page.getViewport({ scale: 1 });
-        baseWidth = baseVp.width;
-        baseHeight = baseVp.height;
+        if (cfg.pdfDoc) {
+          page = await cfg.pdfDoc.getPage(pageNumber);
+          if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
+          const baseVp = page.getViewport({ scale: 1 });
+          baseWidth = baseVp.width;
+          baseHeight = baseVp.height;
+        } else if (pdfiumReady) {
+          const fallbackDim = cfg.pageDimensions?.[1] || { width: 612, height: 792 };
+          baseWidth = baseWidth > 0 ? baseWidth : fallbackDim.width;
+          baseHeight = baseHeight > 0 ? baseHeight : fallbackDim.height;
+        } else {
+          return;
+        }
       }
 
       const maxDim = Math.max(1, baseWidth, baseHeight);
@@ -3124,6 +3132,7 @@ class PageRenderCacheManager {
       if (!blob) {
         if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
         if (!page) {
+          if (!cfg.pdfDoc) return;
           page = await cfg.pdfDoc.getPage(pageNumber);
           if (!this.isConfigStillMatching(cfg, epochAtStart)) return;
         }
@@ -3237,22 +3246,53 @@ class PageRenderCacheManager {
     let pdfiumBitmap: ImageBitmap | null = null;
 
     try {
-      page = await cfg.pdfDoc.getPage(pageNumber);
+      const pdfiumReady =
+        this.isPdfiumAvailable() && (await this.waitForPdfiumDocRegistered(cfg.tabId, cfg.revision));
       if (!this.isConfigStillMatching(cfg, epochAtStart)) return 'aborted';
 
-      const baseVp = page.getViewport({ scale: 1 });
-      const maxDim = Math.max(1, baseVp.width, baseVp.height);
+      const hubData = getPageUniversalData(cfg.tabId, cfg.revision, pageNumber);
+      const cfgDim = cfg.pageDimensions?.[pageNumber];
+      let baseWidth =
+        cfgDim && cfgDim.width > 0
+          ? cfgDim.width
+          : hubData && hubData.width > 0
+            ? hubData.width
+            : 0;
+      let baseHeight =
+        cfgDim && cfgDim.height > 0
+          ? cfgDim.height
+          : hubData && hubData.height > 0
+            ? hubData.height
+            : 0;
+
+      if (!pdfiumReady || baseWidth <= 0 || baseHeight <= 0) {
+        if (cfg.pdfDoc) {
+          page = await cfg.pdfDoc.getPage(pageNumber);
+          if (!this.isConfigStillMatching(cfg, epochAtStart)) return 'aborted';
+          const baseVp = page.getViewport({ scale: 1 });
+          baseWidth = baseVp.width;
+          baseHeight = baseVp.height;
+        } else if (pdfiumReady) {
+          const fallbackDim = cfg.pageDimensions?.[1] || { width: 612, height: 792 };
+          baseWidth = baseWidth > 0 ? baseWidth : fallbackDim.width;
+          baseHeight = baseHeight > 0 ? baseHeight : fallbackDim.height;
+        } else {
+          return 'aborted';
+        }
+      }
+
+      const maxDim = Math.max(1, baseWidth, baseHeight);
       const rawRenderScale = cfg.activeScale * dpr;
       const singlePassMaxDimPx = this.resolveSinglePassMaxDimPx(
-        baseVp.width,
-        baseVp.height,
+        baseWidth,
+        baseHeight,
         rawRenderScale,
         MAX_CANVAS_DIM_PX
       );
       let cappedAtMaxDim = maxDim * rawRenderScale > singlePassMaxDimPx;
       let safeRenderScale = cappedAtMaxDim ? singlePassMaxDimPx / maxDim : rawRenderScale;
-      const checkW = Math.max(1, Math.round(baseVp.width * safeRenderScale));
-      const checkH = Math.max(1, Math.round(baseVp.height * safeRenderScale));
+      const checkW = Math.max(1, Math.round(baseWidth * safeRenderScale));
+      const checkH = Math.max(1, Math.round(baseHeight * safeRenderScale));
       if (checkW * checkH > PDFIUM_SINGLE_PASS_MAX_PIXELS) {
         cappedAtMaxDim = maxDim * rawRenderScale > MAX_CANVAS_DIM_PX;
         safeRenderScale = cappedAtMaxDim ? MAX_CANVAS_DIM_PX / maxDim : rawRenderScale;
@@ -3272,9 +3312,9 @@ class PageRenderCacheManager {
         }
       }
 
-      const vp = page.getViewport({ scale: safeRenderScale });
-      const targetW = Math.max(1, Math.round(vp.width));
-      const targetH = Math.max(1, Math.round(vp.height));
+      let vp: pdfjsLib.PageViewport | null = page ? page.getViewport({ scale: safeRenderScale }) : null;
+      const targetW = Math.max(1, Math.round(vp ? vp.width : baseWidth * safeRenderScale));
+      const targetH = Math.max(1, Math.round(vp ? vp.height : baseHeight * safeRenderScale));
       const estimatedBytes = targetW * targetH * 4;
       const existingBytes = existing ? existing.byteSize : 0;
 
@@ -3284,7 +3324,7 @@ class PageRenderCacheManager {
       }
 
       // Primary desktop pixel producer: multi-process C++ PDFium ('fg' tier)
-      if (await this.waitForPdfiumDocRegistered(cfg.tabId, cfg.revision)) {
+      if (pdfiumReady) {
         if (!this.isConfigStillMatching(cfg, epochAtStart)) return 'aborted';
         try {
           pdfiumBitmap = await this.renderPageToImageBitmapViaPdfium({
@@ -3331,6 +3371,14 @@ class PageRenderCacheManager {
       }
 
       if (!this.isConfigStillMatching(cfg, epochAtStart)) return 'aborted';
+      if (!page) {
+        if (!cfg.pdfDoc) return 'aborted';
+        page = await cfg.pdfDoc.getPage(pageNumber);
+        if (!this.isConfigStillMatching(cfg, epochAtStart)) return 'aborted';
+      }
+      if (!vp) {
+        vp = page.getViewport({ scale: safeRenderScale });
+      }
 
       let offscreen: OffscreenCanvas | null = null;
       let offCtx: OffscreenCanvasRenderingContext2D | null = null;

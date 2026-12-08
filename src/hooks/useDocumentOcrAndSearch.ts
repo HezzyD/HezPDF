@@ -22,6 +22,7 @@ import { buildPageUniversalData, getPageUniversalData } from '../utils/pageDataH
 import { savePersistedTabState } from '../utils/appHelpers';
 import { getDesktopBridge } from '../utils/desktopBridge';
 import { pageRenderCache } from '../utils/pageRenderCache';
+import { ensurePdfJsDoc, hasActiveDocument } from '../utils/pdfJsLazyLoader';
 
 export interface DocumentOcrAndSearchDelegates {
   jumpToPage: (
@@ -596,7 +597,17 @@ export function useDocumentOcrAndSearch({
 
   // Trigger OCR: <= 5 pages runs 'accurate' automatically; > 5 pages prompts for range & speed
   const handleRunQuickOcr = useCallback(() => {
-    if (!pdfDoc || !activeDocTabId) return;
+    if (
+      !activeDocTabId ||
+      !hasActiveDocument({
+        pdfDoc,
+        numPages,
+        tabId: activeDocTabId,
+        revision: pdfDocRevision,
+      })
+    ) {
+      return;
+    }
     if (ocrJobsByTab[activeDocTabId]) {
       showToast('OCR is already running in the background for this document.');
       return;
@@ -611,6 +622,7 @@ export function useDocumentOcrAndSearch({
   }, [
     pdfDoc,
     activeDocTabId,
+    pdfDocRevision,
     ocrJobsByTab,
     numPages,
     startBackgroundOcrJob,
@@ -621,7 +633,17 @@ export function useDocumentOcrAndSearch({
   // Run an explicit OCR speed tier across the document (<=5 pages runs all pages; >5 pages opens options modal unless targetPages specified)
   const handleRunOcrSpeedMode = useCallback(
     (mode: OcrSpeedMode, targetPages?: number[]) => {
-      if (!pdfDoc || !activeDocTabId) return;
+      if (
+        !activeDocTabId ||
+        !hasActiveDocument({
+          pdfDoc,
+          numPages,
+          tabId: activeDocTabId,
+          revision: pdfDocRevision,
+        })
+      ) {
+        return;
+      }
       if (ocrJobsByTab[activeDocTabId]) {
         showToast('OCR is already running in the background for this document.');
         return;
@@ -641,6 +663,7 @@ export function useDocumentOcrAndSearch({
     [
       pdfDoc,
       activeDocTabId,
+      pdfDocRevision,
       ocrJobsByTab,
       numPages,
       startBackgroundOcrJob,
@@ -651,10 +674,11 @@ export function useDocumentOcrAndSearch({
 
   // Form Field Recognition: combines native text + OCR text blocks + detected raster lines
   const handleRunFormRecognition = async () => {
-    if (!pdfDoc) return;
+    const doc = pdfDoc ?? (await ensurePdfJsDoc(activeDocTabId));
+    if (!doc) return;
     setIsBusy(true);
     try {
-      const page = await pdfDoc.getPage(currentPage);
+      const page = await doc.getPage(currentPage);
       const vp = page.getViewport({ scale: 1 });
       const textContent = await page.getTextContent();
 
@@ -1496,7 +1520,8 @@ export function useDocumentOcrAndSearch({
         }
       }
 
-      if (!pdfDoc) {
+      const docForSearch = pdfDoc ?? (await ensurePdfJsDoc(activeDocTabId));
+      if (!docForSearch) {
         if (!cancelled) {
           lastCompletedQueryRef.current = searchQuery;
           setIsSearching(false);
@@ -1507,11 +1532,11 @@ export function useDocumentOcrAndSearch({
         return;
       }
 
-      for (let p = 1; p <= pdfDoc.numPages; p++) {
+      for (let p = 1; p <= docForSearch.numPages; p++) {
         if (cancelled) return;
         let pageData = getPageUniversalData(docTabKey, pdfDocRevision, p);
         if (!pageData) {
-          const page = await pdfDoc.getPage(p);
+          const page = await docForSearch.getPage(p);
           if (cancelled) return;
           pageData = await buildPageUniversalData(page, p, docTabKey, pdfDocRevision);
 

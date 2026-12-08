@@ -11,6 +11,7 @@ import {
   type DesktopHardwareInfo,
   type DesktopRenderEngineStatus,
 } from '../utils/desktopBridge';
+import { useUiPanelSnap } from '../hooks/useUiPanelSnap';
 
 export interface BackgroundActivityPillProps {
   sanitizeProgress: BackgroundSanitizeProgress | null;
@@ -214,6 +215,24 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
       (hasActiveWork || hasSanitizeError || isCachePaused || manualOpen || autoVisible);
     const showManualDismiss = Boolean(manualOpen && !hasActiveWork);
 
+    const {
+      touchingEdges,
+      flatCorners,
+      beginDrag,
+      applyDrag,
+      endDrag,
+    } = useUiPanelSnap({
+      id: 'background-activity-pill',
+      enabled: isVisible,
+      panelRef: rootRef,
+      isModalWithBackdrop: false,
+      defaultSize: { width: hasActiveWork ? 256 : 168, height: 34 },
+      position: dragPos,
+      onPositionChange: (pos) => {
+        setDragPos(pos);
+      },
+    });
+
     // Track document open/close transitions
     useEffect(() => {
       const wasOpen = prevHasDocumentRef.current;
@@ -278,7 +297,7 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
       };
     }, [popoverOpen]);
 
-    // Clamp dragged position on window resize and when pill width/mode changes
+    // Clamp dragged position when pill width/mode changes while open
     const reclampDraggedPosition = useCallback(() => {
       setDragPos((prev) => {
         if (!prev || !rootRef.current) return prev;
@@ -288,12 +307,6 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
         return clamped;
       });
     }, []);
-
-    useEffect(() => {
-      if (!dragPos) return;
-      window.addEventListener('resize', reclampDraggedPosition);
-      return () => window.removeEventListener('resize', reclampDraggedPosition);
-    }, [dragPos, reclampDraggedPosition]);
 
     useLayoutEffect(() => {
       if (!isVisible || !dragPos) return;
@@ -351,14 +364,14 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
           st.active = true;
           suppressNextClickRef.current = true;
           setIsDragging(true);
+          beginDrag(st.origLeft, st.origTop);
         }
-        const nextPos = clampPositionToViewport(
+        const snappedPos = applyDrag(
           st.origLeft + dx,
           st.origTop + dy,
-          st.width,
-          st.height
+          moveEvent.ctrlKey
         );
-        setDragPos(nextPos);
+        setDragPos(snappedPos);
       };
 
       const finishDrag = (endEvent: PointerEvent) => {
@@ -370,6 +383,7 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
         window.removeEventListener('pointerup', finishDrag);
         window.removeEventListener('pointercancel', finishDrag);
         if (wasActive) {
+          endDrag();
           setIsDragging(false);
           window.setTimeout(() => {
             suppressNextClickRef.current = false;
@@ -380,7 +394,7 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
       window.addEventListener('pointermove', handlePointerMove);
       window.addEventListener('pointerup', finishDrag);
       window.addEventListener('pointercancel', finishDrag);
-    }, []);
+    }, [beginDrag, applyDrag, endDrag]);
 
     const handleTogglePopover = useCallback(() => {
       if (suppressNextClickRef.current) {
@@ -753,7 +767,13 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
         {hasActiveWork && activeTaskRows.length > 0 ? (
           <div
             onPointerDown={handlePillPointerDown}
-            className={`w-64 flex items-stretch bg-white border border-slate-300 shadow-lg rounded-lg overflow-hidden hover:border-blue-400 transition-colors select-none touch-none ${
+            style={{
+              ...(flatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
+              ...(flatCorners.tr ? { borderTopRightRadius: 0 } : {}),
+              ...(flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+              ...(flatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
+            }}
+            className={`relative w-64 flex items-stretch bg-white border border-slate-300 shadow-lg rounded-lg overflow-hidden hover:border-blue-400 transition-colors select-none touch-none ${
               isDragging ? 'ring-1 ring-blue-300 shadow-xl' : ''
             }`}
           >
@@ -810,7 +830,13 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
         ) : (
           <div
             onPointerDown={handlePillPointerDown}
-            className={`flex items-stretch bg-white border border-slate-300 shadow-md rounded-lg overflow-hidden hover:border-blue-400 transition-colors select-none touch-none ${
+            style={{
+              ...(flatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
+              ...(flatCorners.tr ? { borderTopRightRadius: 0 } : {}),
+              ...(flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+              ...(flatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
+            }}
+            className={`relative flex items-stretch bg-white border border-slate-300 shadow-md rounded-lg overflow-hidden hover:border-blue-400 transition-colors select-none touch-none ${
               isDragging ? 'ring-1 ring-blue-300 shadow-lg' : ''
             }`}
           >
@@ -878,6 +904,32 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
               </button>
             )}
           </div>
+        )}
+
+        {/* Persistent muted accent seam line along any touching edge */}
+        {touchingEdges.top && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-20"
+          />
+        )}
+        {touchingEdges.bottom && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-20"
+          />
+        )}
+        {touchingEdges.left && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 bottom-0 left-0 w-[1.5px] bg-blue-500/60 z-20"
+          />
+        )}
+        {touchingEdges.right && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 bottom-0 right-0 w-[1.5px] bg-blue-500/60 z-20"
+          />
         )}
       </div>
     );

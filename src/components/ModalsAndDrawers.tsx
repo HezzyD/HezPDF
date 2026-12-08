@@ -110,6 +110,7 @@ import {
   type DesktopHardwareInfo,
   type DesktopRenderEngineStatus,
 } from '../utils/desktopBridge';
+import { ensurePdfJsDoc } from '../utils/pdfJsLazyLoader';
 import { getOcrGeometryEngine } from '../utils/ocrEngine';
 import { getOcrModelConfig, inspectOcrAssetCache } from '../utils/ocrModelConfig';
 import { buildNormalizedOcrTextLayout } from '../utils/ocrTextLayout';
@@ -140,6 +141,13 @@ import {
   DEFAULT_GENERAL_APP_SETTINGS,
   resolveOutputPdfFilename,
 } from '../utils/settingsPersistence';
+import {
+  DEFAULT_UI_SNAP_SETTINGS,
+  loadUiSnapSettings,
+  saveUiSnapSettings,
+  subscribeUiSnapSettings,
+  type UiSnapSettings,
+} from '../utils/uiSnapRegistry';
 import {
   AppUpdateState,
   checkAndStageUpdateSilently,
@@ -182,6 +190,7 @@ import {
 } from '../utils/savedText';
 import { MsPaintColorPicker } from './MsPaintColorPicker';
 import { BASE_TIER_Z, OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
+import { useUiPanelSnap } from '../hooks/useUiPanelSnap';
 
 interface ModalShellProps {
   title: string;
@@ -1433,87 +1442,114 @@ function clampFloatingDragOffset(
   };
 }
 
-function useDraggableFloatingPosition(resetKey?: string | number) {
+function useDraggableFloatingPosition(
+  id: string,
+  resetKey?: string | number,
+  defaultSize = { width: 288, height: 140 }
+) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [offset, setOffset] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
-  const offsetRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
-  offsetRef.current = offset;
   const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  const {
+    touchingEdges,
+    flatCorners,
+    beginDrag,
+    applyDrag,
+    endDrag,
+  } = useUiPanelSnap({
+    id,
+    enabled: true,
+    panelRef: containerRef,
+    isModalWithBackdrop: false,
+    persistAnchor: false,
+    defaultSize,
+    position: dragPos,
+    onPositionChange: (pos) => {
+      setDragPos(pos);
+    },
+  });
 
   useEffect(() => {
     dragCleanupRef.current?.();
     dragCleanupRef.current = null;
     setIsDragging(false);
-    setOffset({ dx: 0, dy: 0 });
+    setDragPos(null);
   }, [resetKey]);
 
   useEffect(() => {
-    const handleResize = () => {
-      const el = containerRef.current;
-      const cur = offsetRef.current;
-      if (!el || (cur.dx === 0 && cur.dy === 0)) return;
-      const clamped = clampFloatingDragOffset(el.getBoundingClientRect(), cur, cur.dx, cur.dy);
-      if (clamped.dx !== cur.dx || clamped.dy !== cur.dy) {
-        setOffset(clamped);
-      }
-    };
-    window.addEventListener('resize', handleResize);
     return () => {
-      window.removeEventListener('resize', handleResize);
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
     };
   }, []);
 
-  const handleDragPointerDown = useCallback((e: React.PointerEvent<HTMLElement>) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest('button, a, input, select, textarea, [data-no-drag="true"]')) {
-      return;
-    }
-    const el = containerRef.current;
-    if (!el) return;
+  const handleDragPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, a, input, select, textarea, [data-no-drag="true"]')) {
+        return;
+      }
+      const el = containerRef.current;
+      if (!el) return;
 
-    e.preventDefault();
-    dragCleanupRef.current?.();
+      e.preventDefault();
+      dragCleanupRef.current?.();
 
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const startOffset = offsetRef.current;
-    const rect = el.getBoundingClientRect();
-    setIsDragging(true);
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const rect = el.getBoundingClientRect();
+      const origLeft = rect.left;
+      const origTop = rect.top;
+      setIsDragging(true);
+      beginDrag(origLeft, origTop);
 
-    const onPointerMove = (moveEvent: PointerEvent) => {
-      const rawDx = startOffset.dx + (moveEvent.clientX - startX);
-      const rawDy = startOffset.dy + (moveEvent.clientY - startY);
-      setOffset(clampFloatingDragOffset(rect, startOffset, rawDx, rawDy));
-    };
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        const rawX = origLeft + (moveEvent.clientX - startX);
+        const rawY = origTop + (moveEvent.clientY - startY);
+        const snapped = applyDrag(rawX, rawY, moveEvent.ctrlKey);
+        setDragPos(snapped);
+      };
 
-    const stopDragging = () => {
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', stopDragging);
-      window.removeEventListener('pointercancel', stopDragging);
-      dragCleanupRef.current = null;
-      setIsDragging(false);
-    };
+      const stopDragging = () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', stopDragging);
+        window.removeEventListener('pointercancel', stopDragging);
+        dragCleanupRef.current = null;
+        endDrag();
+        setIsDragging(false);
+      };
 
-    dragCleanupRef.current = stopDragging;
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', stopDragging);
-    window.addEventListener('pointercancel', stopDragging);
-  }, []);
+      dragCleanupRef.current = stopDragging;
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', stopDragging);
+      window.addEventListener('pointercancel', stopDragging);
+    },
+    [beginDrag, applyDrag, endDrag]
+  );
+
+  const seamShadows: string[] = [];
+  if (touchingEdges.top) seamShadows.push('inset 0 1.5px 0 0 rgba(37, 99, 235, 0.6)');
+  if (touchingEdges.bottom) seamShadows.push('inset 0 -1.5px 0 0 rgba(37, 99, 235, 0.6)');
+  if (touchingEdges.left) seamShadows.push('inset 1.5px 0 0 0 rgba(37, 99, 235, 0.6)');
+  if (touchingEdges.right) seamShadows.push('inset -1.5px 0 0 0 rgba(37, 99, 235, 0.6)');
 
   const dragStyle: React.CSSProperties = {
     zIndex: BASE_TIER_Z.SEARCH_BAR,
-    ...(offset.dx !== 0 || offset.dy !== 0
-      ? { transform: `translate3d(${offset.dx}px, ${offset.dy}px, 0)` }
-      : {}),
+    ...(dragPos ? { left: dragPos.x, top: dragPos.y, right: 'auto', bottom: 'auto' } : {}),
+    ...(flatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
+    ...(flatCorners.tr ? { borderTopRightRadius: 0 } : {}),
+    ...(flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+    ...(flatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
+    ...(seamShadows.length > 0 ? { boxShadow: seamShadows.join(', ') } : {}),
   };
 
   return {
     containerRef,
     isDragging,
+    hasMoved: dragPos !== null,
     handleDragPointerDown,
     dragStyle,
   };
@@ -1525,8 +1561,8 @@ export const OcrProgressCard: React.FC<{
   stacked?: boolean;
   onCancel: () => void;
 }> = ({ job, dragResetKey, stacked = false, onCancel }) => {
-  const { containerRef, isDragging, handleDragPointerDown, dragStyle } =
-    useDraggableFloatingPosition(dragResetKey);
+  const { containerRef, isDragging, hasMoved, handleDragPointerDown, dragStyle } =
+    useDraggableFloatingPosition('ocr-progress-card', dragResetKey, { width: 288, height: 132 });
   const pct =
     job.totalCount > 0 ? Math.min(100, Math.round((job.completedCount / job.totalCount) * 100)) : 0;
   return (
@@ -1534,7 +1570,11 @@ export const OcrProgressCard: React.FC<{
       ref={containerRef}
       style={dragStyle}
       className={`${
-        stacked ? 'relative pointer-events-auto' : 'fixed bottom-4 right-5'
+        hasMoved
+          ? 'fixed pointer-events-auto'
+          : stacked
+          ? 'relative pointer-events-auto'
+          : 'fixed bottom-4 right-5 pointer-events-auto'
       } w-72 bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 ${
         isDragging ? 'select-none ring-1 ring-blue-300' : ''
       }`}
@@ -1595,8 +1635,8 @@ export const DeskewProgressCard: React.FC<{
   stacked?: boolean;
   onCancel: () => void;
 }> = ({ job, dragResetKey, stacked = false, onCancel }) => {
-  const { containerRef, isDragging, handleDragPointerDown, dragStyle } =
-    useDraggableFloatingPosition(dragResetKey);
+  const { containerRef, isDragging, hasMoved, handleDragPointerDown, dragStyle } =
+    useDraggableFloatingPosition('deskew-progress-card', dragResetKey, { width: 288, height: 132 });
   const pct =
     job.totalCount > 0 ? Math.min(100, Math.round((job.completedCount / job.totalCount) * 100)) : 0;
   return (
@@ -1604,7 +1644,11 @@ export const DeskewProgressCard: React.FC<{
       ref={containerRef}
       style={dragStyle}
       className={`${
-        stacked ? 'relative pointer-events-auto' : 'fixed bottom-4 right-5'
+        hasMoved
+          ? 'fixed pointer-events-auto'
+          : stacked
+          ? 'relative pointer-events-auto'
+          : 'fixed bottom-4 right-5 pointer-events-auto'
       } w-72 bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 ${
         isDragging ? 'select-none ring-1 ring-blue-300' : ''
       }`}
@@ -2136,8 +2180,8 @@ export const StraightenInspectionBar: React.FC<{
   onCyclePage,
   onRunOcr,
 }) => {
-  const { containerRef, isDragging, handleDragPointerDown, dragStyle } =
-    useDraggableFloatingPosition(dragResetKey);
+  const { containerRef, isDragging, hasMoved, handleDragPointerDown, dragStyle } =
+    useDraggableFloatingPosition('straighten-inspection-bar', dragResetKey, { width: 320, height: 168 });
   const totalItems = inspection.items.length;
   const safeIndex = Math.max(0, Math.min(totalItems - 1, inspection.activeIndex));
   const item = inspection.items[safeIndex];
@@ -2160,7 +2204,7 @@ export const StraightenInspectionBar: React.FC<{
     <div
       ref={containerRef}
       style={dragStyle}
-      className={`fixed bottom-4 left-5 w-80 max-w-[calc(100vw-2.5rem)] bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 text-xs text-slate-800 ${
+      className={`fixed ${hasMoved ? '' : 'bottom-4 left-5'} w-80 max-w-[calc(100vw-2.5rem)] bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 text-xs text-slate-800 ${
         isDragging ? 'select-none ring-1 ring-blue-300' : ''
       }`}
     >
@@ -3103,6 +3147,7 @@ export const SnapSettingsModal: React.FC<{
   ]);
 
   // Unified floating window geometry (session-only; resets on full reload)
+  const settingsWindowRef = useRef<HTMLDivElement | null>(null);
   const [windowRect, setWindowRect] = useState<SettingsWindowRect>(() =>
     lastSnapSettingsWindowRect
       ? clampSettingsWindowRect(lastSnapSettingsWindowRect)
@@ -3125,13 +3170,43 @@ export const SnapSettingsModal: React.FC<{
   } | null>(null);
   const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
 
+  const {
+    touchingEdges: settingsTouchingEdges,
+    flatCorners: settingsFlatCorners,
+    beginDrag: beginSettingsDrag,
+    applyDrag: applySettingsDrag,
+    endDrag: endSettingsDrag,
+    commitCurrentAnchor: commitSettingsAnchor,
+  } = useUiPanelSnap({
+    id: 'snap-settings-modal',
+    enabled: true,
+    panelRef: settingsWindowRef,
+    isModalWithBackdrop: false,
+    persistAnchor: false,
+    defaultSize: { width: windowRect.width, height: windowRect.height },
+    position: { x: windowRect.x, y: windowRect.y },
+    onPositionChange: (pos) => {
+      setWindowRect((prev) =>
+        prev.x === pos.x && prev.y === pos.y
+          ? prev
+          : { ...prev, x: pos.x, y: pos.y }
+      );
+    },
+  });
+
   useEffect(() => {
     lastSnapSettingsWindowRect = windowRect;
   }, [windowRect]);
 
   useEffect(() => {
     const handleViewportResize = () => {
-      setWindowRect((prev) => clampSettingsWindowRect(prev));
+      setWindowRect((prev) => {
+        const clamped = clampSettingsWindowRect(prev);
+        if (clamped.width === prev.width && clamped.height === prev.height) {
+          return prev;
+        }
+        return { ...prev, width: clamped.width, height: clamped.height };
+      });
     };
     window.addEventListener('resize', handleViewportResize);
     return () => window.removeEventListener('resize', handleViewportResize);
@@ -3140,15 +3215,22 @@ export const SnapSettingsModal: React.FC<{
   const inspectPageNumber = activeDebugHighlight?.pageNumber ?? currentPage;
   const pageRasterLines = detectedLinesByPage[inspectPageNumber] || [];
 
+  const hasDocLoaded = Boolean(pdfDoc || numPages > 0);
+
   const loadDebugSnapshot = useCallback(async () => {
-    if (!pdfDoc) {
+    if (!hasDocLoaded) {
       setSnapshot(null);
       return;
     }
     setLoadingDebug(true);
     try {
-      const safePage = Math.max(1, Math.min(pdfDoc.numPages, inspectPageNumber));
-      const page = await pdfDoc.getPage(safePage);
+      const doc = pdfDoc ?? (await ensurePdfJsDoc());
+      if (!doc) {
+        setSnapshot(null);
+        return;
+      }
+      const safePage = Math.max(1, Math.min(doc.numPages, inspectPageNumber));
+      const page = await doc.getPage(safePage);
       const data = await extractPageDebugData(page, detectedLinesByPage[safePage] || []);
       setSnapshot(data);
     } catch {
@@ -3156,7 +3238,7 @@ export const SnapSettingsModal: React.FC<{
     } finally {
       setLoadingDebug(false);
     }
-  }, [pdfDoc, inspectPageNumber, detectedLinesByPage]);
+  }, [hasDocLoaded, pdfDoc, inspectPageNumber, detectedLinesByPage]);
 
   const refreshOcrCacheStatus = useCallback(async () => {
     setLoadingOcrCache(true);
@@ -3211,29 +3293,35 @@ export const SnapSettingsModal: React.FC<{
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest('button')) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    const rect = settingsWindowRef.current?.getBoundingClientRect();
+    const origX = rect ? rect.left : windowRect.x;
+    const origY = rect ? rect.top : windowRect.y;
     dragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      origX: windowRect.x,
-      origY: windowRect.y,
+      origX,
+      origY,
     };
+    beginSettingsDrag(origX, origY);
   };
 
   const handleHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const d = dragRef.current;
     if (!d) return;
-    setWindowRect((prev) =>
-      clampSettingsWindowRect({
-        ...prev,
-        x: d.origX + (e.clientX - d.startX),
-        y: d.origY + (e.clientY - d.startY),
-      })
-    );
+    const rawX = d.origX + (e.clientX - d.startX);
+    const rawY = d.origY + (e.clientY - d.startY);
+    const snapped = applySettingsDrag(rawX, rawY, e.ctrlKey);
+    setWindowRect((prev) => ({
+      ...prev,
+      x: snapped.x,
+      y: snapped.y,
+    }));
   };
 
   const handleHeaderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragRef.current) return;
     dragRef.current = null;
+    endSettingsDrag();
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
@@ -3243,7 +3331,9 @@ export const SnapSettingsModal: React.FC<{
 
   const handleHeaderDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button')) return;
-    setWindowRect(computeDefaultSettingsWindowRect());
+    const nextRect = computeDefaultSettingsWindowRect();
+    setWindowRect(nextRect);
+    commitSettingsAnchor(nextRect);
   };
 
   const handleResizePointerDown =
@@ -3313,6 +3403,7 @@ export const SnapSettingsModal: React.FC<{
     if (!resizeRef.current) return;
     e.stopPropagation();
     resizeRef.current = null;
+    commitSettingsAnchor();
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
@@ -3337,6 +3428,10 @@ export const SnapSettingsModal: React.FC<{
     textEdgeRadiusPx: formatPxDraft(proximity.textEdgeRadiusPx),
     lineSnapRadiusPx: formatPxDraft(proximity.lineSnapRadiusPx),
   }));
+  const [uiSnapSettings, setUiSnapSettings] = useState<UiSnapSettings>(() => loadUiSnapSettings());
+  useEffect(() => {
+    return subscribeUiSnapSettings((next) => setUiSnapSettings(next));
+  }, []);
   const focusedProximityKeyRef = useRef<keyof SnapProximitySettings | null>(null);
 
   useEffect(() => {
@@ -5386,17 +5481,17 @@ export const SnapSettingsModal: React.FC<{
             </div>
             <button
               type="button"
-              disabled={!pdfDoc || !onToggleActivityMonitor}
+              disabled={!hasDocLoaded || !onToggleActivityMonitor}
               onClick={() => onToggleActivityMonitor?.()}
               title={
-                !pdfDoc
+                !hasDocLoaded
                   ? 'Open a PDF document to view the Activity Monitor'
                   : activityMonitorManualOpen
                   ? 'Hide the floating Activity Monitor'
                   : 'Show the floating Activity Monitor'
               }
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border transition-colors shrink-0 ${
-                !pdfDoc || !onToggleActivityMonitor
+                !hasDocLoaded || !onToggleActivityMonitor
                   ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
                   : activityMonitorManualOpen
                   ? 'bg-slate-800 text-white border-slate-800 hover:bg-slate-700 cursor-pointer'
@@ -6173,6 +6268,70 @@ export const SnapSettingsModal: React.FC<{
             })}
           </div>
 
+          {/* Floating Panels & Modals Subsection */}
+          <div className="pt-1 space-y-2">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 px-0.5">
+              Floating Panels &amp; Modals
+            </div>
+            <div className="p-2.5 rounded-md border border-slate-200 bg-white space-y-2.5">
+              <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={uiSnapSettings.uiSnapEnabled}
+                  onChange={(e) => {
+                    const updated = saveUiSnapSettings({ uiSnapEnabled: e.target.checked });
+                    setUiSnapSettings(updated);
+                  }}
+                  className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900">
+                    Snap Floating Panels &amp; Modals
+                  </div>
+                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                    Magnetically snap floating panels, pills, and windows flush at 0 px against
+                    each other, viewport edges, and the bottom of the top ribbon. Hold{' '}
+                    <span className="font-mono font-medium text-slate-700">Ctrl</span> while
+                    dragging to bypass snapping, or push past the snap edge to overlap deliberately.
+                  </div>
+                </div>
+              </label>
+
+              <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900">
+                    UI Snap Distance (px)
+                  </div>
+                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                    Trigger distance in screen pixels (4–24 px) for magnetic edge-to-edge panel
+                    snapping.
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <input
+                    type="range"
+                    min={4}
+                    max={24}
+                    step={1}
+                    disabled={!uiSnapSettings.uiSnapEnabled}
+                    aria-label="UI Snap Distance (px)"
+                    value={uiSnapSettings.uiSnapRadiusPx}
+                    onChange={(e) => {
+                      const updated = saveUiSnapSettings({
+                        uiSnapRadiusPx: Number(e.target.value),
+                      });
+                      setUiSnapSettings(updated);
+                    }}
+                    className="w-28 accent-blue-600 cursor-pointer disabled:opacity-45"
+                  />
+                  <span className="w-11 text-right text-xs font-mono font-semibold tabular-nums text-slate-800">
+                    {uiSnapSettings.uiSnapRadiusPx} px
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
         </div>
       ) : activeTab === 'inspector' ? (
         <div className="flex-1 min-h-0 flex flex-col px-4 py-3 gap-2.5 overflow-hidden">
@@ -6247,7 +6406,7 @@ export const SnapSettingsModal: React.FC<{
               <button
                 type="button"
                 onClick={loadDebugSnapshot}
-                disabled={loadingDebug || !pdfDoc}
+                disabled={loadingDebug || !hasDocLoaded}
                 className="flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 disabled:opacity-40"
               >
                 <RefreshCw className={`w-3 h-3 ${loadingDebug ? 'animate-spin' : ''}`} />
@@ -6300,7 +6459,7 @@ export const SnapSettingsModal: React.FC<{
           </div>
 
           {/* Parsed Elements List */}
-          {!pdfDoc ? (
+          {!hasDocLoaded ? (
             <div className="flex-1 min-h-0 flex items-center justify-center p-6 text-center text-xs text-slate-500 border border-slate-200 rounded-md bg-slate-50/50">
               Load a PDF document to inspect raw text and vector elements.
             </div>
@@ -6585,7 +6744,7 @@ export const SnapSettingsModal: React.FC<{
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={!pdfDoc || Boolean(activeOcrJob)}
+                  disabled={!hasDocLoaded || Boolean(activeOcrJob)}
                   onClick={() => onRunPageOcr('fast')}
                   className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 disabled:opacity-40 whitespace-nowrap"
                 >
@@ -6593,7 +6752,7 @@ export const SnapSettingsModal: React.FC<{
                 </button>
                 <button
                   type="button"
-                  disabled={!pdfDoc || Boolean(activeOcrJob)}
+                  disabled={!hasDocLoaded || Boolean(activeOcrJob)}
                   onClick={() => onRunPageOcr('accurate')}
                   className="px-2 py-0.5 rounded border border-blue-300 bg-blue-50 hover:bg-blue-100 text-[11px] font-medium text-blue-800 disabled:opacity-40 whitespace-nowrap"
                 >
@@ -7201,7 +7360,11 @@ export const SnapSettingsModal: React.FC<{
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
-            onClick={onResetDefaults}
+            onClick={() => {
+              onResetDefaults();
+              const resetUi = saveUiSnapSettings(DEFAULT_UI_SNAP_SETTINGS);
+              setUiSnapSettings(resetUi);
+            }}
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
           >
             <RotateCcw className="w-3.5 h-3.5" />
@@ -7321,6 +7484,7 @@ export const SnapSettingsModal: React.FC<{
     <OverlayPortal id="snap-settings-modal">
       {({ zIndex, bringToFront }) => (
         <div
+          ref={settingsWindowRef}
           data-overlay-floating="true"
           onPointerDownCapture={bringToFront}
           style={{
@@ -7328,6 +7492,10 @@ export const SnapSettingsModal: React.FC<{
             top: windowRect.y,
             width: windowRect.width,
             height: windowRect.height,
+            ...(settingsFlatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
+            ...(settingsFlatCorners.tr ? { borderTopRightRadius: 0 } : {}),
+            ...(settingsFlatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+            ...(settingsFlatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
             zIndex,
           }}
           className="fixed bg-white rounded-lg border border-slate-300 shadow-2xl overflow-hidden flex flex-col"
@@ -7366,6 +7534,32 @@ export const SnapSettingsModal: React.FC<{
 
           {/* Pinned Footer Controls */}
           {pinnedFooter}
+
+          {/* Persistent muted accent seam line along any touching edge */}
+          {settingsTouchingEdges.top && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {settingsTouchingEdges.bottom && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {settingsTouchingEdges.left && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 bottom-0 left-0 w-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {settingsTouchingEdges.right && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 bottom-0 right-0 w-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
 
           {/* Edge & Corner Resize Handles */}
           <div
@@ -9822,36 +10016,57 @@ export const SavedTextFloatingWidget: React.FC<{
     }
   };
 
+  const {
+    touchingEdges: savedTextTouchingEdges,
+    flatCorners: savedTextFlatCorners,
+    beginDrag: beginSavedTextDrag,
+    applyDrag: applySavedTextDrag,
+    endDrag: endSavedTextDrag,
+  } = useUiPanelSnap({
+    id: 'saved-text-floating-widget',
+    enabled: isDetached,
+    panelRef: widgetRef,
+    isModalWithBackdrop: false,
+    persistAnchor: true,
+    defaultSize: { width: 328, height: effectiveCollapsed ? 38 : 260 },
+    position: isDetached ? { x: position.left, y: position.top } : null,
+    onPositionChange: (pos) => {
+      onDragMove(pos.x, pos.y);
+    },
+  });
+
   const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button')) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = widgetRef.current?.getBoundingClientRect();
+    const origX = rect ? rect.left : position.left;
+    const origY = rect ? rect.top : position.top;
     dragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      origX: rect ? rect.left : position.left,
-      origY: rect ? rect.top : position.top,
+      origX,
+      origY,
     };
+    beginSavedTextDrag(origX, origY);
   };
 
   const handleHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragRef.current) return;
-    const width = widgetRef.current?.offsetWidth || 320;
-    const height = widgetRef.current?.offsetHeight || 220;
     const dx = e.clientX - dragRef.current.startX;
     const dy = e.clientY - dragRef.current.startY;
-    const nextX = Math.max(8, Math.min(window.innerWidth - width - 8, dragRef.current.origX + dx));
-    const nextY = Math.max(
-      8,
-      Math.min(window.innerHeight - Math.min(height, 140) - 8, dragRef.current.origY + dy)
+    const snapped = applySavedTextDrag(
+      dragRef.current.origX + dx,
+      dragRef.current.origY + dy,
+      e.ctrlKey
     );
-    onDragMove(nextX, nextY);
+    onDragMove(snapped.x, snapped.y);
   };
 
   const handleHeaderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (dragRef.current) {
       dragRef.current = null;
+      endSavedTextDrag();
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {
@@ -9894,6 +10109,20 @@ export const SavedTextFloatingWidget: React.FC<{
         onPointerUp={handleHeaderPointerUp}
         onPointerCancel={handleHeaderPointerUp}
         title="Drag anywhere to float above the PDF workspace"
+        style={
+          isDetached
+            ? {
+                ...(savedTextFlatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
+                ...(savedTextFlatCorners.tr ? { borderTopRightRadius: 0 } : {}),
+                ...(effectiveCollapsed && savedTextFlatCorners.bl
+                  ? { borderBottomLeftRadius: 0 }
+                  : {}),
+                ...(effectiveCollapsed && savedTextFlatCorners.br
+                  ? { borderBottomRightRadius: 0 }
+                  : {}),
+              }
+            : undefined
+        }
         className={`pointer-events-auto opacity-100 flex items-center justify-between px-2.5 py-1.5 bg-slate-100 border border-slate-300 shadow-md cursor-grab active:cursor-grabbing ${
           effectiveCollapsed ? 'rounded-lg' : 'rounded-t-lg'
         }`}
@@ -9983,6 +10212,14 @@ export const SavedTextFloatingWidget: React.FC<{
       {/* Content Container: collapses away when eye toggle is active while armed */}
       {!effectiveCollapsed && (
       <div
+        style={
+          isDetached
+            ? {
+                ...(savedTextFlatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
+                ...(savedTextFlatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+              }
+            : undefined
+        }
         className={`bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl overflow-hidden transition-opacity duration-150 ${
           isClickThroughArmed ? 'opacity-75 pointer-events-none' : 'opacity-100 pointer-events-auto'
         }`}
@@ -10482,6 +10719,31 @@ export const SavedTextFloatingWidget: React.FC<{
           </button>
         </div>
       </div>
+      )}
+      {/* Persistent muted accent seam line along any touching edge (undocked floating mode) */}
+      {isDetached && savedTextTouchingEdges.top && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-30"
+        />
+      )}
+      {isDetached && savedTextTouchingEdges.bottom && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-30"
+        />
+      )}
+      {isDetached && savedTextTouchingEdges.left && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 bottom-0 left-0 w-[1.5px] bg-blue-500/60 z-30"
+        />
+      )}
+      {isDetached && savedTextTouchingEdges.right && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 bottom-0 right-0 w-[1.5px] bg-blue-500/60 z-30"
+        />
       )}
         </div>
       )}

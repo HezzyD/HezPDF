@@ -216,6 +216,7 @@ import { TopHeaderAndTabStrip } from './components/TopHeaderAndTabStrip';
 import { PdfPageCanvas } from './components/PdfPageCanvas';
 import { CachedGroupThumbnail, PagesFloatingPanel } from './components/PagesFloatingPanel';
 import { PageQueueWidget } from './components/PageQueueWidget';
+import { UiSnapSeamOverlay } from './components/UiSnapSeamOverlay';
 import { sanitizePageQueues } from './utils/pageQueues';
 import {
   DEFAULT_BLUEPRINT_CACHE_SORT_ORDER,
@@ -232,10 +233,19 @@ import {
   clearPageDataHubRevision,
   clearPageDataHubTab,
   evictInactivePageDataHubTabs,
+  fetchPageUniversalDataViaDesktop,
   getPageDataHubMemoryBytes,
   getPageUniversalData,
   startUniversalIndexPass,
 } from './utils/pageDataHub';
+import {
+  ensurePdfJsDocForTab,
+  hasActiveDocument,
+  isDesktopPdfiumActiveForDoc,
+  isPdfDocDestroyed,
+  registerActivePdfJsDocLoader,
+  releaseLazyPdfJsDocForTab,
+} from './utils/pdfJsLazyLoader';
 import { FormatPresetModal } from './components/FormatPresetModal';
 import { SignatureStampsModal } from './components/SignatureStampsModal';
 import { ExportIndividualPdfsModal } from './components/ExportIndividualPdfsModal';
@@ -1473,6 +1483,85 @@ export default function App() {
   const backgroundHydratingTabsRef = useRef<Set<string>>(new Set());
   const docTabsRef = useRef<PdfDocumentTab[]>(docTabs);
   docTabsRef.current = docTabs;
+
+  const isDesktopPdfiumActive = Boolean(
+    getDesktopBridge() &&
+      (renderEngineStatus?.pdfiumAvailable ||
+        pageRenderCache.isPdfiumAvailable() ||
+        isDesktopPdfiumActiveForDoc(activeDocTabId, pdfDocRevision))
+  );
+  const hasActiveDoc = hasActiveDocument({
+    pdfDoc,
+    numPages,
+    tabId: activeDocTabId,
+    revision: pdfDocRevision,
+    isDesktopPdfiumActive,
+  });
+  const hasActiveDocNow = useCallback((): boolean => {
+    const tabId = activeDocTabIdRef.current;
+    const rev = pdfDocRevisionRef.current;
+    return hasActiveDocument({
+      pdfDoc: pdfDocRef.current,
+      numPages: numPagesRef.current,
+      tabId,
+      revision: rev,
+      isDesktopPdfiumActive: isDesktopPdfiumActiveForDoc(tabId, rev),
+    });
+  }, []);
+
+  const ensurePdfJsDoc = useCallback(
+    async (requestedTabId?: string | null): Promise<PDFDocumentProxy | null> => {
+      const targetTabId = requestedTabId || activeDocTabIdRef.current;
+      if (!targetTabId) {
+        return pdfDocRef.current && !isPdfDocDestroyed(pdfDocRef.current)
+          ? pdfDocRef.current
+          : null;
+      }
+      const isTargetActive = targetTabId === activeDocTabIdRef.current;
+      if (isTargetActive && pdfDocRef.current && !isPdfDocDestroyed(pdfDocRef.current)) {
+        return pdfDocRef.current;
+      }
+      const targetTab = docTabsRef.current.find((t) => t.id === targetTabId) || null;
+      const revision = isTargetActive
+        ? pdfDocRevisionRef.current
+        : Math.max(pageRenderCache.getTabRevision(targetTabId), 0);
+      const diskEntry = diskSyncedBytesByTabRef.current[targetTabId];
+      const bytesInRam = isTargetActive
+        ? pdfBytesRef.current ?? targetTab?.pdfBytes ?? diskEntry?.bytes ?? null
+        : targetTab?.pdfBytes ?? diskEntry?.bytes ?? null;
+      const diskPath =
+        targetTab?.filePath?.trim() || diskEntry?.filePath?.trim() || null;
+
+      return ensurePdfJsDocForTab({
+        tabId: targetTabId,
+        docRevision: revision,
+        currentPdfDoc: isTargetActive ? pdfDocRef.current : null,
+        getPdfBytes: () => bytesInRam,
+        getFilePath: () => diskPath,
+        onDocLoaded: (loadedDoc, resolvedBytes) => {
+          if (activeDocTabIdRef.current === targetTabId && pdfDocRevisionRef.current === revision) {
+            pdfDocRef.current = loadedDoc;
+            pdfDocForBytesRef.current = resolvedBytes;
+            setPdfDoc(loadedDoc);
+            setNumPages((prev) => (prev > 0 ? prev : loadedDoc.numPages));
+          }
+        },
+      });
+    },
+    []
+  );
+
+  useEffect(() => {
+    registerActivePdfJsDocLoader((targetTabId) => ensurePdfJsDoc(targetTabId));
+    return () => {
+      registerActivePdfJsDocLoader(null);
+    };
+  }, [ensurePdfJsDoc]);
+
+  useEffect(() => {
+    if (!activeDocTabId) return;
+    releaseLazyPdfJsDocForTab(activeDocTabId, { nextRevision: pdfDocRevision });
+  }, [activeDocTabId, pdfDocRevision]);
 
   // Per-tab View History (Previous View / Next View)
   const MAX_VIEW_HISTORY_ENTRIES = 60;
@@ -3150,8 +3239,8 @@ export default function App() {
 
   // Blueprint Mode: immediate outline + page labels + 1-2 sample-page sidebar detection & debounced IndexedDB persistence
   useEffect(() => {
-    if (viewMode !== 'blueprint' || !pdfDoc || !activeDocTabId) return;
-    const totalPages = pdfDoc.numPages;
+    if (viewMode !== 'blueprint' || !hasActiveDoc || !activeDocTabId) return;
+    const totalPages = pdfDoc?.numPages || numPages;
     if (totalPages <= 0) return;
 
     const tabId = activeDocTabId;
@@ -3167,6 +3256,7 @@ export default function App() {
 
     void loadBlueprintOutlineAndSampleSidebar({
       pdfDoc,
+      ensurePdfJsDoc: () => ensurePdfJsDoc(tabId),
       tabId,
       revision,
       numPages: totalPages,
@@ -3182,6 +3272,7 @@ export default function App() {
         extractBlueprintSheetMetaFromHub(tabId, revision, undefined, { forceRefine: true });
         void runNeighborGuidedTitleBlockOcr({
           pdfDoc,
+          ensurePdfJsDoc: () => ensurePdfJsDoc(tabId),
           tabId,
           revision,
           numPages: totalPages,
@@ -3213,7 +3304,7 @@ export default function App() {
         window.clearTimeout(persistTimer);
       }
     };
-  }, [viewMode, pdfDoc, activeDocTabId, pdfDocRevision]);
+  }, [viewMode, hasActiveDoc, pdfDoc, numPages, activeDocTabId, pdfDocRevision, ensurePdfJsDoc]);
 
   // Keep floating Export Individual PDFs widget synced live if background OCR finishes while it is open
   useEffect(() => {
@@ -3342,7 +3433,7 @@ export default function App() {
 
   // Drive progressive 3-tier background page pre-rendering (L2 previews -> L1 RAM budget)
   useEffect(() => {
-    if (!activeDocTabId || !pdfDoc || numPages <= 0) {
+    if (!activeDocTabId || !hasActiveDoc || numPages <= 0) {
       pageRenderCache.configureBackgroundPrerender(null);
       return;
     }
@@ -3372,6 +3463,7 @@ export default function App() {
     });
   }, [
     activeDocTabId,
+    hasActiveDoc,
     pdfDoc,
     pdfDocRevision,
     numPages,
@@ -3424,9 +3516,8 @@ export default function App() {
       centerXNorm: number;
       centerYNorm: number;
     } | null => {
-      const livePdfDoc = pdfDocRef.current;
       const liveNumPages = numPagesRef.current;
-      if (!livePdfDoc || liveNumPages < 1) return null;
+      if (!hasActiveDocNow() || liveNumPages < 1) return null;
       const requestedPage = overridePageNumber ?? currentPageRef.current;
       const targetPage = Math.min(Math.max(1, requestedPage), liveNumPages);
       const currentScale = scaleRef.current || 1;
@@ -3508,7 +3599,7 @@ export default function App() {
       if (isRestoringViewRef.current || isHydratingTabRef.current) return;
       if (mode === 'debounced' && pendingScrollRestoreRef.current !== null) return;
       const tabId = activeDocTabIdRef.current;
-      if (!tabId || !pdfDocRef.current || numPagesRef.current < 1) return;
+      if (!tabId || !hasActiveDocNow() || numPagesRef.current < 1) return;
 
       const snapshot = buildViewHistoryEntry(label, overridePageNumber);
       if (!snapshot) return;
@@ -3557,7 +3648,7 @@ export default function App() {
         setTabViewHistory(tabId, nextEntries, curIndex);
       }
     },
-    [buildViewHistoryEntry, setTabViewHistory]
+    [buildViewHistoryEntry, hasActiveDocNow, setTabViewHistory]
   );
 
   const scheduleDebouncedViewHistoryCapture = useCallback(() => {
@@ -3566,7 +3657,7 @@ export default function App() {
       isHydratingTabRef.current ||
       pendingScrollRestoreRef.current !== null ||
       !activeDocTabIdRef.current ||
-      !pdfDocRef.current
+      !hasActiveDocNow()
     ) {
       return;
     }
@@ -3577,7 +3668,7 @@ export default function App() {
       viewHistoryScrollDebounceRef.current = null;
       recordViewHistorySnapshot('debounced');
     }, 700);
-  }, [recordViewHistorySnapshot]);
+  }, [hasActiveDocNow, recordViewHistorySnapshot]);
   viewportDelegatesRef.current.scheduleDebouncedViewHistoryCapture =
     scheduleDebouncedViewHistoryCapture;
 
@@ -3744,7 +3835,7 @@ export default function App() {
   const restoreViewHistoryIndex = useCallback(
     (targetIndex: number) => {
       const tabId = activeDocTabIdRef.current;
-      if (!tabId || !pdfDocRef.current) return;
+      if (!tabId || !hasActiveDocNow()) return;
       const bucket = viewHistoryByTabRef.current[tabId];
       if (!bucket || targetIndex < 0 || targetIndex >= bucket.entries.length) return;
       const entry = bucket.entries[targetIndex];
@@ -3755,7 +3846,7 @@ export default function App() {
       const restoreNonce = ++viewHistoryRestoreNonceRef.current;
       setTabViewHistory(tabId, bucket.entries, targetIndex);
 
-      const safeNumPages = Math.max(1, numPagesRef.current || pdfDocRef.current.numPages || 1);
+      const safeNumPages = Math.max(1, numPagesRef.current || pdfDocRef.current?.numPages || 1);
       const targetPage = Math.max(1, Math.min(safeNumPages, entry.pageNumber));
       const restoredScale = Number(Math.max(0.05, Math.min(32.0, entry.scale)).toFixed(3));
 
@@ -3831,7 +3922,7 @@ export default function App() {
         });
       });
     },
-    [clearViewHistoryTimers, jumpToPage, setTabViewHistory, clearLocalPanByPage]
+    [clearViewHistoryTimers, hasActiveDocNow, jumpToPage, setTabViewHistory, clearLocalPanByPage]
   );
 
   const handlePreviousView = useCallback(() => {
@@ -3857,17 +3948,18 @@ export default function App() {
 
   // Debounced view-history recording on scale changes and initial document settle
   useEffect(() => {
-    if (!pdfDoc || numPages < 1 || !activeDocTabId) return;
+    if (!hasActiveDoc || numPages < 1 || !activeDocTabId) return;
     if (isRestoringViewRef.current || isHydratingTabRef.current) return;
     scheduleDebouncedViewHistoryCapture();
-  }, [scale, pdfDoc, numPages, activeDocTabId, scheduleDebouncedViewHistoryCapture]);
+  }, [scale, hasActiveDoc, numPages, activeDocTabId, scheduleDebouncedViewHistoryCapture]);
 
   // Two-way Debug Inspector: click an element on the PDF canvas -> select & scroll to its row
   const handleDebugCanvasPick = useCallback(
     async (pageNumber: number, xPt: number, yPt: number) => {
-      if (!pdfDoc) return;
       try {
-        const page = await pdfDoc.getPage(pageNumber);
+        const doc = pdfDoc ?? (await ensurePdfJsDoc());
+        if (!doc || isPdfDocDestroyed(doc)) return;
+        const page = await doc.getPage(pageNumber);
         const data = await extractPageDebugData(
           page,
           detectedLinesByPageRef.current[pageNumber] || []
@@ -4508,6 +4600,7 @@ export default function App() {
         cancelDeskewJobForTab(tabId);
         cancelDocSnapTasks(tabId);
         invalidateDocSnapTargets(tabId);
+        releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
         pageRenderCache.destroyTabPdfDoc(tabId);
         pageRenderCache.invalidateTab(tabId);
         pageRenderCache.unregisterPdfiumDocument(tabId);
@@ -8665,24 +8758,33 @@ export default function App() {
   }, [activeTool, clearActivePdfTextLayerSelection]);
 
   const copyEntireDocumentText = useCallback(async () => {
-    const doc = pdfDocRef.current;
-    if (!doc || numPages <= 0) return;
+    if (!hasActiveDocNow() || numPages <= 0) return;
 
     const docTabKey = activeDocTabId || 'default';
     const pageTexts: string[] = [];
+    let doc: PDFDocumentProxy | null = pdfDocRef.current;
 
     for (let p = 1; p <= numPages; p++) {
       let pageData = getPageUniversalData(docTabKey, pdfDocRevision, p);
+      if (!pageData || pageData.isTitleBlockOnly) {
+        pageData =
+          (await fetchPageUniversalDataViaDesktop(docTabKey, pdfDocRevision, p)) ?? undefined;
+      }
       if (!pageData) {
         try {
-          const page = await doc.getPage(p);
-          pageData = await buildPageUniversalData(page, p, docTabKey, pdfDocRevision);
-          const win = virtualWindowRef.current;
-          if (p < win.start || p > win.end) {
-            try {
-              page.cleanup();
-            } catch {
-              // ignore cleanup errors
+          if (!doc || isPdfDocDestroyed(doc)) {
+            doc = await ensurePdfJsDoc(docTabKey);
+          }
+          if (doc && !isPdfDocDestroyed(doc) && p >= 1 && p <= (doc.numPages || 0)) {
+            const page = await doc.getPage(p);
+            pageData = await buildPageUniversalData(page, p, docTabKey, pdfDocRevision);
+            const win = virtualWindowRef.current;
+            if (p < win.start || p > win.end) {
+              try {
+                page.cleanup();
+              } catch {
+                // ignore cleanup errors
+              }
             }
           }
         } catch {
@@ -9038,7 +9140,7 @@ export default function App() {
           e.preventDefault();
           return;
         }
-        if (hasBlockingModal || !pdfDoc || !pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
+        if (hasBlockingModal || !hasActiveDoc || !pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
           return;
         }
         e.preventDefault();
@@ -9068,7 +9170,7 @@ export default function App() {
       }
 
       if (isMod && lowerKey === 'f') {
-        if (hasBlockingModal || !pdfDoc) {
+        if (hasBlockingModal || !hasActiveDoc) {
           return;
         }
         e.preventDefault();
@@ -9115,7 +9217,7 @@ export default function App() {
         if (isEditableNavFocus(targetEl) || isEditableNavFocus(activeEl)) {
           return;
         }
-        if (hasBlockingModal || !pdfDocRef.current) {
+        if (hasBlockingModal || !hasActiveDocNow()) {
           return;
         }
         e.preventDefault();
@@ -9140,7 +9242,7 @@ export default function App() {
       }
 
       if (isMod && lowerKey === 'a' && !e.shiftKey) {
-        if (hasBlockingModal || !pdfDoc) {
+        if (hasBlockingModal || !hasActiveDoc) {
           return;
         }
         e.preventDefault();
@@ -9406,7 +9508,7 @@ export default function App() {
       insertionModalOpen;
 
     const canHandleMouseNav = (button: number): boolean => {
-      if (hasBlockingModalNow || !pdfDocRef.current) return false;
+      if (hasBlockingModalNow || !hasActiveDocNow()) return false;
       const tabId = activeDocTabIdRef.current;
       if (!tabId) return false;
       const bucket = viewHistoryByTabRef.current[tabId];
@@ -10200,7 +10302,7 @@ export default function App() {
         ocrRunning={Boolean(activeDocTabId && ocrJobsByTab[activeDocTabId])}
         deskewRunning={Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId])}
         onToggleSearchBar={() => {
-          if (!pdfDoc) return;
+          if (!hasActiveDoc) return;
           setSearchOpen((v) => {
             const next = !v;
             if (next) setSearchFocusNonce((n) => n + 1);
@@ -10662,10 +10764,7 @@ export default function App() {
                     : ''
                 }`}
               >
-              {pdfDoc ||
-              (numPages > 0 &&
-                activeDocTabId &&
-                pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision)) ? (
+              {hasActiveDoc ? (
                 <div
                   style={{ transformOrigin: 'top left' }}
                   className={`w-full flex flex-col items-center justify-start gap-6 ${
@@ -11538,7 +11637,7 @@ export default function App() {
       )}
 
       <PrintStudioModal
-        open={printModalOpen && Boolean(pdfDoc) && numPages > 0}
+        open={printModalOpen && hasActiveDoc && numPages > 0}
         pdfDoc={pdfDoc}
         tabId={activeDocTabId || 'default'}
         docRevision={pdfDocRevision}
@@ -11792,7 +11891,7 @@ export default function App() {
             });
           }}
           onRunPageOcr={(mode) => {
-            if (!pdfDoc || !activeDocTabId) return;
+            if (!hasActiveDoc || !activeDocTabId) return;
             if (ocrJobsByTab[activeDocTabId]) {
               showToast('OCR is already running in the background for this document.');
               return;
@@ -11923,7 +12022,10 @@ export default function App() {
         <PagesFloatingPanel
           open={pagesPanelOpen}
           pdfDoc={pdfDoc}
-          isPdfDocReady={Boolean(pdfDoc && pdfBytes && pdfDocForBytesRef.current === pdfBytes)}
+          isPdfDocReady={Boolean(
+            (pdfDoc && pdfBytes && pdfDocForBytesRef.current === pdfBytes) ||
+              (isDesktopPdfiumActive && numPages > 0)
+          )}
           pdfDocRevision={pdfDocRevision}
           pageTransformRevision={pageTransformRevision}
           activeDocTabId={activeDocTabId}
@@ -12073,6 +12175,7 @@ export default function App() {
           }}
         />
       )}
+      <UiSnapSeamOverlay />
       </div>
     </OverlayStackProvider>
   );

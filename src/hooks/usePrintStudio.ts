@@ -39,6 +39,7 @@ import {
 import { drawAnnotationsOnThumbnailCanvas } from '../utils/thumbnailAnnotations';
 import { getDesktopBridge } from '../utils/desktopBridge';
 import { buildNativePrintPdfBytes } from '../utils/nativePrintPdf';
+import { ensurePdfJsDoc, hasActiveDocument } from '../utils/pdfJsLazyLoader';
 import { savePersistedTabState, type TabScopedUiState } from '../utils/appHelpers';
 
 export interface UsePrintStudioParams {
@@ -101,7 +102,16 @@ export function usePrintStudio({
   awaitTabSanitizationIfPending,
   showToast,
 }: UsePrintStudioParams) {
-  const isPrintModalVisibleOnActiveTab = Boolean(printModalOpen && pdfDoc && numPages > 0);
+  const isPrintModalVisibleOnActiveTab = Boolean(
+    printModalOpen &&
+      hasActiveDocument({
+        pdfDoc,
+        numPages,
+        tabId: activeDocTabId,
+        revision: pdfDocRevisionRef.current,
+      }) &&
+      numPages > 0
+  );
   const isPrintModalVisibleOnActiveTabRef = useRef<boolean>(false);
   isPrintModalVisibleOnActiveTabRef.current = isPrintModalVisibleOnActiveTab;
 
@@ -181,7 +191,12 @@ export function usePrintStudio({
   // Open Print Studio modal (routes both top-bar Print button and Ctrl+P through HTML-iframe canvas print)
   const handlePrintPdf = () => {
     if (
-      !pdfDoc ||
+      !hasActiveDocument({
+        pdfDoc,
+        numPages,
+        tabId: activeDocTabId,
+        revision: pdfDocRevisionRef.current,
+      }) ||
       !pdfBytes ||
       !activeDocTabId ||
       isBusy ||
@@ -210,9 +225,11 @@ export function usePrintStudio({
     settings: PrintSettings;
     customPaperSizes: PrintCustomPaperSize[];
   }) => {
-    if (!pdfDoc || !pdfBytes || !activeDocTabId || isRenderingExactPrint) return;
+    if (!pdfBytes || !activeDocTabId || isRenderingExactPrint) return;
     const printTargetTabId = activeDocTabId;
-    const pageCount = pdfDoc.numPages || numPages;
+    const doc = pdfDoc ?? (await ensurePdfJsDoc(printTargetTabId));
+    if (!doc) return;
+    const pageCount = doc.numPages || numPages;
     const isRegionMode = Boolean(settings.scope === 'region' && settings.printRegion);
     const regionPageScope = settings.regionPageScope ?? 'current';
     const validPages = Array.from(
@@ -374,7 +391,7 @@ export function usePrintStudio({
       const desktop = getDesktopBridge();
       if (desktop?.printPdfNative && settings.printerName) {
         const built = await buildNativePrintPdfBytes({
-          pdfDoc,
+          pdfDoc: doc,
           workingPdfBytes: freshBytes,
           targetPages,
           settings,
@@ -432,7 +449,7 @@ export function usePrintStudio({
         const pNum = targetPages[i];
         let probePage: PDFPageProxy | null = null;
         try {
-          probePage = await pdfDoc.getPage(pNum);
+          probePage = await doc.getPage(pNum);
           if (signal.aborted) break;
           const probeVp = probePage.getViewport({ scale: 1 });
           const baseWIn = Math.max(0.1, probeVp.width / 72);
@@ -503,7 +520,7 @@ export function usePrintStudio({
         const canvas = document.createElement('canvas');
 
         try {
-          page = await pdfDoc.getPage(pageNum);
+          page = await doc.getPage(pageNum);
           if (signal.aborted) break;
 
           const baseVp = page.getViewport({ scale: 1 });

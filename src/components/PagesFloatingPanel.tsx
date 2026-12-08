@@ -39,6 +39,7 @@ import {
   drawAnnotationsOnThumbnailCanvas,
 } from '../utils/thumbnailAnnotations';
 import { pageRenderCache } from '../utils/pageRenderCache';
+import { ensurePdfJsDoc } from '../utils/pdfJsLazyLoader';
 import {
   DISCIPLINE_TRADE_LABELS,
   extractDisciplinePrefix,
@@ -62,6 +63,7 @@ import {
   MIN_PAGES_PANEL_WIDTH,
 } from '../utils/settingsPersistence';
 import { OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
+import { useUiPanelSnap } from '../hooks/useUiPanelSnap';
 
 export interface CachedGroupThumbnail {
   dataUrl: string;
@@ -690,29 +692,22 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     onLinkGroupIds(groupIdsToLink);
   };
 
-  // Track viewport bounds and clamp undocked panel position when window resizes
+  // Track viewport bounds on window resize (undocked position anchor memory is managed by useUiPanelSnap)
   useEffect(() => {
     if (!open) return;
     const handleWindowResize = () => {
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      setViewportBounds({ w, h });
-      if (isDetached) {
-        const panelW = panelRef.current?.offsetWidth || width || DEFAULT_PAGES_PANEL_WIDTH;
-        const clampedX = Math.max(8, Math.min(Math.max(8, w - panelW - 8), position.x));
-        const clampedY = Math.max(8, Math.min(Math.max(8, h - 52), position.y));
-        if (clampedX !== position.x || clampedY !== position.y) {
-          onDragMove(clampedX, clampedY);
-        }
-      }
+      setViewportBounds({
+        w: window.innerWidth,
+        h: window.innerHeight,
+      });
     };
     window.addEventListener('resize', handleWindowResize);
     return () => window.removeEventListener('resize', handleWindowResize);
-  }, [open, isDetached, position.x, position.y, width, onDragMove]);
+  }, [open]);
 
   // Render and cache lightweight top-25% thumbnails (PDF page + live annotations) in Default Mode
   useEffect(() => {
-    if (!open || isCollapsed || isBlueprintMode || !pdfDoc || !isPdfDocReady) return;
+    if (!open || isCollapsed || isBlueprintMode || !isPdfDocReady) return;
 
     const missing = cardMetaList.filter(
       (item): item is typeof item & { firstPage: number; cacheKey: string } =>
@@ -726,38 +721,83 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     let activeTask: RenderTask | null = null;
 
     const run = async () => {
+      let lazyDoc: PDFDocumentProxy | null = pdfDoc;
       for (const item of missing) {
         if (cancelled) break;
         if (thumbnailCache.has(item.cacheKey)) continue;
-        if (item.firstPage < 1 || item.firstPage > pdfDoc.numPages) continue;
+        if (item.firstPage < 1 || (pdfDoc && item.firstPage > pdfDoc.numPages)) continue;
 
         try {
-          const page = await pdfDoc.getPage(item.firstPage);
-          if (cancelled) break;
-
-          const baseVp = page.getViewport({ scale: 1 });
-          const targetWidth = 264;
-          const thumbScale = Math.max(
-            0.2,
-            Math.min(0.85, targetWidth / Math.max(1, baseVp.width))
-          );
-          const vp = page.getViewport({ scale: thumbScale });
-
           const canvas = document.createElement('canvas');
-          canvas.width = Math.max(1, Math.round(vp.width));
-          canvas.height = Math.max(1, Math.round(vp.height));
           const ctx = canvas.getContext('2d');
           if (!ctx) continue;
 
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          const dim = pageDimensions[item.firstPage] || pageDimensions[1];
+          let baseW = dim?.width || 612;
+          let baseH = dim?.height || 792;
+          let renderedFromPreview = false;
 
-          const task = page.render({ canvas, canvasContext: ctx, viewport: vp });
-          activeTask = task;
-          await task.promise;
-          activeTask = null;
-
+          const previewBlob = await pageRenderCache.getPreviewBlob(
+            cacheTabId,
+            pdfDocRevision,
+            item.firstPage
+          );
           if (cancelled) break;
+
+          if (previewBlob && typeof createImageBitmap === 'function') {
+            try {
+              const bmp = await createImageBitmap(previewBlob);
+              if (cancelled) {
+                bmp.close();
+                break;
+              }
+              const targetWidth = 264;
+              const scaleRatio = targetWidth / Math.max(1, bmp.width);
+              canvas.width = Math.max(1, Math.round(bmp.width * scaleRatio));
+              canvas.height = Math.max(1, Math.round(bmp.height * scaleRatio));
+              ctx.fillStyle = '#FFFFFF';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+              bmp.close();
+              renderedFromPreview = true;
+            } catch {
+              renderedFromPreview = false;
+            }
+          }
+
+          if (!renderedFromPreview) {
+            if (!lazyDoc) {
+              lazyDoc = await ensurePdfJsDoc(activeDocTabId);
+              if (cancelled) break;
+            }
+            if (!lazyDoc || item.firstPage > lazyDoc.numPages) continue;
+
+            const page = await lazyDoc.getPage(item.firstPage);
+            if (cancelled) break;
+
+            const baseVp = page.getViewport({ scale: 1 });
+            baseW = baseVp.width;
+            baseH = baseVp.height;
+            const targetWidth = 264;
+            const thumbScale = Math.max(
+              0.2,
+              Math.min(0.85, targetWidth / Math.max(1, baseVp.width))
+            );
+            const vp = page.getViewport({ scale: thumbScale });
+
+            canvas.width = Math.max(1, Math.round(vp.width));
+            canvas.height = Math.max(1, Math.round(vp.height));
+
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            const task = page.render({ canvas, canvasContext: ctx, viewport: vp });
+            activeTask = task;
+            await task.promise;
+            activeTask = null;
+
+            if (cancelled) break;
+          }
 
           if (item.pageAnnots.length > 0) {
             await drawAnnotationsOnThumbnailCanvas({
@@ -765,8 +805,8 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
               pageAnnotations: item.pageAnnots,
               canvasWidth: canvas.width,
               canvasHeight: canvas.height,
-              baseWidthPt: baseVp.width,
-              baseHeightPt: baseVp.height,
+              baseWidthPt: baseW,
+              baseHeightPt: baseH,
               measureSettings,
               distanceScale,
             });
@@ -1557,6 +1597,14 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
       setIsResizing(false);
       if (committed) {
         onResizeRef.current?.(committed);
+        if (isDetached) {
+          commitCurrentAnchor({
+            x: committed.x ?? position.x,
+            y: position.y,
+            width: committed.width,
+            height: isCollapsed ? 38 : committed.height,
+          });
+        }
       }
     };
 
@@ -1610,6 +1658,28 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     setIsResizing(true);
   };
 
+  const {
+    touchingEdges,
+    flatCorners,
+    beginDrag,
+    applyDrag,
+    endDrag,
+    commitCurrentAnchor,
+  } = useUiPanelSnap({
+    id: 'pages-floating-panel',
+    enabled: open && isDetached,
+    panelRef,
+    isModalWithBackdrop: false,
+    defaultSize: {
+      width: effectiveWidth,
+      height: isCollapsed ? 38 : effectiveHeight,
+    },
+    position: isDetached ? { x: activeLeft, y: position.y } : null,
+    onPositionChange: (pos) => {
+      onDragMove(pos.x, pos.y);
+    },
+  });
+
   const handleResetPanelSize = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
@@ -1617,6 +1687,14 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
       width: DEFAULT_PAGES_PANEL_WIDTH,
       height: DEFAULT_PAGES_PANEL_HEIGHT,
     });
+    if (isDetached) {
+      commitCurrentAnchor({
+        x: position.x,
+        y: position.y,
+        width: DEFAULT_PAGES_PANEL_WIDTH,
+        height: isCollapsed ? 38 : DEFAULT_PAGES_PANEL_HEIGHT,
+      });
+    }
   };
 
   const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1625,33 +1703,33 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = panelRef.current?.getBoundingClientRect();
+    const origX = rect ? rect.left : position.x;
+    const origY = rect ? rect.top : position.y;
     headerDragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      origX: rect ? rect.left : position.x,
-      origY: rect ? rect.top : position.y,
+      origX,
+      origY,
     };
+    beginDrag(origX, origY);
   };
 
   const handleHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!headerDragRef.current) return;
-    const panelW = panelRef.current?.offsetWidth || effectiveWidth;
     const dx = e.clientX - headerDragRef.current.startX;
     const dy = e.clientY - headerDragRef.current.startY;
-    const nextX = Math.max(
-      8,
-      Math.min(Math.max(8, window.innerWidth - panelW - 8), headerDragRef.current.origX + dx)
+    const snapped = applyDrag(
+      headerDragRef.current.origX + dx,
+      headerDragRef.current.origY + dy,
+      e.ctrlKey
     );
-    const nextY = Math.max(
-      8,
-      Math.min(Math.max(8, window.innerHeight - 48), headerDragRef.current.origY + dy)
-    );
-    onDragMove(nextX, nextY);
+    onDragMove(snapped.x, snapped.y);
   };
 
   const handleHeaderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (headerDragRef.current) {
       headerDragRef.current = null;
+      endDrag();
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {
@@ -1849,6 +1927,16 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
             onPointerUp={handleHeaderPointerUp}
             onPointerCancel={handleHeaderPointerUp}
             title="Drag to move Pages panel"
+            style={
+              isDetached
+                ? {
+                    ...(flatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
+                    ...(flatCorners.tr ? { borderTopRightRadius: 0 } : {}),
+                    ...(isCollapsed && flatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
+                    ...(isCollapsed && flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+                  }
+                : undefined
+            }
             className={`shrink-0 flex items-center justify-between px-2.5 py-1.5 bg-slate-100 border border-slate-300 shadow-md cursor-grab active:cursor-grabbing ${
               isCollapsed ? 'rounded-lg' : 'rounded-t-lg'
             }`}
@@ -1970,7 +2058,17 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
 
           {/* Panel Body (hidden when collapsed via Eye button) */}
           {!isCollapsed && (
-            <div className="flex-1 min-h-0 flex flex-col bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl overflow-hidden">
+            <div
+              style={
+                isDetached
+                  ? {
+                      ...(flatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
+                      ...(flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+                    }
+                  : undefined
+              }
+              className="flex-1 min-h-0 flex flex-col bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl overflow-hidden"
+            >
               {/* Pinned Blueprint Discipline Quick-Jump Strip (Blueprint Mode only, once sheet numbers exist) */}
               {isBlueprintMode && disciplineButtons.length > 0 && (
                 <div
@@ -3313,6 +3411,32 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                 </svg>
               </div>
             </>
+          )}
+
+          {/* Persistent muted accent seam line along any touching edge (undocked floating mode) */}
+          {isDetached && touchingEdges.top && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {isDetached && touchingEdges.bottom && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {isDetached && touchingEdges.left && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 bottom-0 left-0 w-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {isDetached && touchingEdges.right && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 bottom-0 right-0 w-[1.5px] bg-blue-500/60 z-30"
+            />
           )}
 
           {/* Floating drag ghost indicator while dragging a group card or stack */}
