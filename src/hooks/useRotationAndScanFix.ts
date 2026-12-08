@@ -2660,7 +2660,7 @@ export function useRotationAndScanFix({
       try {
         let docForLines =
           !params.runOrientation
-            ? pdfDoc ?? (await ensurePdfJsDoc(targetTabId))
+            ? pdfDoc ?? (await ensurePdfJsDoc(targetTabId, 'scan-fix-detect-lines'))
             : null;
         if (params.runOrientation || !docForLines) {
           tempLoadingTask = createPdfJsLoadingTask(latestBytes);

@@ -1657,7 +1657,10 @@ export default function App() {
   }, []);
 
   const ensurePdfJsDoc = useCallback(
-    async (requestedTabId?: string | null, reason?: string): Promise<PDFDocumentProxy | null> => {
+    async function ensurePdfJsDocCallback(
+      requestedTabId?: string | null,
+      reason?: string
+    ): Promise<PDFDocumentProxy | null> {
       const targetTabId = requestedTabId || activeDocTabIdRef.current;
       if (!targetTabId) {
         return pdfDocRef.current && !isPdfDocDestroyed(pdfDocRef.current)
@@ -1700,7 +1703,9 @@ export default function App() {
   );
 
   useEffect(() => {
-    registerActivePdfJsDocLoader((targetTabId, reason) => ensurePdfJsDoc(targetTabId, reason));
+    registerActivePdfJsDocLoader(function activePdfJsDocLoaderProxy(targetTabId, reason) {
+      return ensurePdfJsDoc(targetTabId, reason);
+    });
     return () => {
       registerActivePdfJsDocLoader(null);
     };
@@ -3462,6 +3467,7 @@ export default function App() {
           extractBlueprintSheetMetaFromHub(tabId, revision, undefined, { forceRefine: true });
           void runNeighborGuidedTitleBlockOcr({
             pdfDoc,
+            ensurePdfJsDoc: () => ensurePdfJsDoc(tabId, 'blueprint-titleblock-ocr-fallback'),
             tabId,
             revision,
             numPages: totalPages,
@@ -3514,7 +3520,7 @@ export default function App() {
         extractBlueprintSheetMetaFromHub(tabId, revision, undefined, { forceRefine: true });
         void runNeighborGuidedTitleBlockOcr({
           pdfDoc,
-          ensurePdfJsDoc: () => ensurePdfJsDoc(tabId),
+          ensurePdfJsDoc: () => ensurePdfJsDoc(tabId, 'blueprint-titleblock-ocr-fallback'),
           tabId,
           revision,
           numPages: totalPages,
@@ -4199,7 +4205,7 @@ export default function App() {
   const handleDebugCanvasPick = useCallback(
     async (pageNumber: number, xPt: number, yPt: number) => {
       try {
-        const doc = pdfDoc ?? (await ensurePdfJsDoc());
+        const doc = pdfDoc ?? (await ensurePdfJsDoc(activeDocTabIdRef.current, 'debug-canvas-pick'));
         if (!doc || isPdfDocDestroyed(doc)) return;
         const page = await doc.getPage(pageNumber);
         const data = await extractPageDebugData(
@@ -9279,7 +9285,7 @@ export default function App() {
       if (!pageData) {
         try {
           if (!doc || isPdfDocDestroyed(doc)) {
-            doc = await ensurePdfJsDoc(docTabKey);
+            doc = await ensurePdfJsDoc(docTabKey, 'copy-entire-document-text-fallback');
           }
           if (doc && !isPdfDocDestroyed(doc) && p >= 1 && p <= (doc.numPages || 0)) {
             const page = await doc.getPage(p);

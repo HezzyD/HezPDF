@@ -187,7 +187,8 @@ export async function ensurePdfJsDocForTab(
           (line) =>
             line.length > 0 &&
             !line.includes('pdfJsLazyLoader') &&
-            !line.includes('ensurePdfJsDoc')
+            !line.includes('ensurePdfJsDoc') &&
+            !line.includes('activePdfJsDocLoaderProxy')
         )
         .slice(0, 2);
       if (frames.length > 0) {

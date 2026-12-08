@@ -227,7 +227,7 @@ export function usePrintStudio({
   }) => {
     if (!pdfBytes || !activeDocTabId || isRenderingExactPrint) return;
     const printTargetTabId = activeDocTabId;
-    const doc = pdfDoc ?? (await ensurePdfJsDoc(printTargetTabId));
+    const doc = pdfDoc ?? (await ensurePdfJsDoc(printTargetTabId, 'print-studio-html-print'));
     if (!doc) return;
     const pageCount = doc.numPages || numPages;
     const isRegionMode = Boolean(settings.scope === 'region' && settings.printRegion);

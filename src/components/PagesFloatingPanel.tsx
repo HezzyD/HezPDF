@@ -765,9 +765,50 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
             }
           }
 
+          if (!renderedFromPreview && pageRenderCache.isPdfiumAvailable()) {
+            try {
+              let pdfiumRev = pageRenderCache.getPdfiumDocRevision(cacheTabId, pdfDocRevision);
+              await pageRenderCache.waitForPdfiumDocRegistered(cacheTabId, pdfiumRev);
+              if (cancelled) break;
+              pdfiumRev = pageRenderCache.getPdfiumDocRevision(cacheTabId, pdfDocRevision);
+              const targetWidth = 264;
+              const thumbScale = Math.max(
+                0.2,
+                Math.min(0.85, targetWidth / Math.max(1, baseW))
+              );
+              const renderW = Math.max(1, Math.round(baseW * thumbScale));
+              const renderH = Math.max(1, Math.round(baseH * thumbScale));
+              const bmp = await pageRenderCache.renderPageToImageBitmapViaPdfium({
+                docKey: cacheTabId,
+                revision: pdfiumRev,
+                pageIndex: Math.max(0, item.firstPage - 1),
+                widthPx: renderW,
+                heightPx: renderH,
+                tier: 'l2',
+              });
+              if (cancelled) {
+                bmp.close();
+                break;
+              }
+              canvas.width = Math.max(1, bmp.width);
+              canvas.height = Math.max(1, bmp.height);
+              ctx.fillStyle = '#FFFFFF';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+              bmp.close();
+              renderedFromPreview = true;
+            } catch {
+              if (cancelled) break;
+              continue;
+            }
+          }
+
           if (!renderedFromPreview) {
+            if (pageRenderCache.isPdfiumAvailable()) {
+              continue;
+            }
             if (!lazyDoc) {
-              lazyDoc = await ensurePdfJsDoc(activeDocTabId);
+              lazyDoc = await ensurePdfJsDoc(activeDocTabId, 'pages-panel-thumbnail-fallback');
               if (cancelled) break;
             }
             if (!lazyDoc || item.firstPage > lazyDoc.numPages) continue;
