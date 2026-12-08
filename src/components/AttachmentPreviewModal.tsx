@@ -23,6 +23,8 @@ import { getDesktopBridge } from '../utils/desktopBridge';
 import { isCompressibleImageFileName } from '../utils/pdfCompression';
 import { createPdfJsLoadingTask, ensurePdfJsWorkerConfigured } from '../utils/pdfJsConfig';
 import { OverlayPortal } from '../utils/uiStacking';
+import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 
 export type PreviewSourceContext = 'step3' | 'step4' | 'final';
 export type PreviewCompressionTier = 'original' | 'basic' | 'strong-color' | 'strong-gray';
@@ -99,15 +101,6 @@ const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 8.0;
 const MAX_CANVAS_SIDE_PX = 8192;
 const MAX_CANVAS_AREA_PX = 24_000_000;
-const DEFAULT_TITLEBAR_BOTTOM_PX = 36;
-
-function measureTitlebarBottomPx(): number {
-  if (typeof document === 'undefined') return DEFAULT_TITLEBAR_BOTTOM_PX;
-  const titlebar = document.querySelector<HTMLElement>('[data-hezpdf-titlebar="true"]');
-  if (!titlebar) return DEFAULT_TITLEBAR_BOTTOM_PX;
-  const bottom = titlebar.getBoundingClientRect().bottom;
-  return Number.isFinite(bottom) && bottom > 0 ? bottom : DEFAULT_TITLEBAR_BOTTOM_PX;
-}
 
 function formatPreviewMb(bytes?: number | null): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—';
@@ -409,30 +402,18 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
   const [textPreview, setTextPreview] = useState<{ content: string; truncated: boolean } | null>(null);
   const [resolvedByteSize, setResolvedByteSize] = useState<number | null>(null);
 
-  // Dynamically align modal backdrop flush with bottom of the top tab bar
-  const [backdropTopPx, setBackdropTopPx] = useState<number>(() => measureTitlebarBottomPx());
-
-  useLayoutEffect(() => {
-    if (!isOpen) return;
-    const updateTop = () => {
-      setBackdropTopPx(measureTitlebarBottomPx());
-    };
-    updateTop();
-    const titlebar =
-      typeof document !== 'undefined'
-        ? document.querySelector<HTMLElement>('[data-hezpdf-titlebar="true"]')
-        : null;
-    let ro: ResizeObserver | null = null;
-    if (titlebar && typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(updateTop);
-      ro.observe(titlebar);
-    }
-    window.addEventListener('resize', updateTop);
-    return () => {
-      ro?.disconnect();
-      window.removeEventListener('resize', updateTop);
-    };
-  }, [isOpen]);
+  // Modeless draggable & magnetic snapping window
+  const {
+    panelRef: modalPanelRef,
+    touchingEdges: modalTouchingEdges,
+    handleHeaderPointerDown,
+    panelPositionStyle,
+  } = useDraggableModalWindow({
+    id: 'attachment-preview-modal',
+    open: isOpen,
+    defaultSize: { width: 1040, height: 740 },
+    persistAnchor: false,
+  });
 
   // Preserve scroll/page when switching compression tiers on the same item
   const pendingScrollRestoreRef = useRef<{
@@ -1321,17 +1302,19 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
     <OverlayPortal id="attachment-preview-modal" open={isOpen}>
       {({ zIndex, bringToFront }) => (
         <div
-          style={{ top: `${backdropTopPx}px`, zIndex }}
-          onMouseDown={bringToFront}
-          onClick={handleClose}
-          className="fixed inset-x-0 bottom-0 p-4 bg-slate-900/50 backdrop-blur-[1px] flex flex-col items-center justify-center"
+          ref={modalPanelRef}
+          role="dialog"
+          aria-modal="false"
+          data-overlay-floating="true"
+          style={{ ...panelPositionStyle, zIndex }}
+          onPointerDownCapture={bringToFront}
+          className="fixed pointer-events-auto w-[min(1040px,calc(100vw-32px))] h-[min(780px,calc(100vh-116px))] bg-white rounded-xl shadow-2xl ring-1 ring-slate-900/15 border border-slate-200/90 flex flex-col overflow-hidden"
         >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full h-full bg-white rounded-xl shadow-2xl border border-slate-200 flex flex-col overflow-hidden"
-          >
             {/* Top Bar: Attachment Switcher (if 2+) + Active Filename + Page/Zoom Controls + Close */}
-            <div className="px-3.5 py-2 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3 shrink-0 min-h-[46px]">
+            <div
+              onPointerDown={handleHeaderPointerDown}
+              className="px-3.5 py-2 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3 shrink-0 min-h-[46px] cursor-grab active:cursor-grabbing select-none"
+            >
               {/* Left: Attachment switcher or single filename */}
               <div className="flex items-center gap-1.5 min-w-0 flex-1">
                 {items.length >= 2 ? (
@@ -1870,7 +1853,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
               )}
               </div>
             </div>
-          </div>
+          <UiSnapTouchSeams touchingEdges={modalTouchingEdges} />
         </div>
       )}
     </OverlayPortal>

@@ -50,6 +50,8 @@ import {
 import { StampSymbolSvg } from './StampSymbolSvg';
 import { MsPaintColorPicker } from './MsPaintColorPicker';
 import { OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
+import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 
 interface SignatureStampsModalProps {
   scope: 'signature' | 'stamp';
@@ -491,6 +493,17 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
 }) => {
   const [mode, setMode] = useState<ModalMode>('list');
   const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const {
+    panelRef: modalPanelRef,
+    touchingEdges: modalTouchingEdges,
+    handleHeaderPointerDown,
+    panelPositionStyle,
+  } = useDraggableModalWindow({
+    id: 'signature-stamps-modal',
+    open: true,
+    defaultSize: { width: 672, height: 560 },
+    persistAnchor: false,
+  });
   const scopedItems = useMemo(
     () =>
       stamps.filter((s) =>
@@ -915,12 +928,13 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
     if (!picPreviewFullscreen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         setPicPreviewFullscreen(false);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [picPreviewFullscreen]);
 
   const picPreviewTransform = useMemo(() => {
@@ -1683,27 +1697,32 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
     }
   })();
 
-  const maxWidthClass =
+  const widthClass =
     mode === 'sig-picture' || mode === 'sig-type' || mode === 'list'
-      ? 'max-w-2xl'
+      ? 'w-[min(672px,calc(100vw-24px))]'
       : mode === 'sig-calibrate' || mode === 'add-stamp' || mode === 'edit-item'
-      ? 'max-w-xl'
-      : 'max-w-lg';
+      ? 'w-[min(576px,calc(100vw-24px))]'
+      : 'w-[min(512px,calc(100vw-24px))]';
 
   return (
     <OverlayPortal id="signature-stamps-modal">
       {({ zIndex, bringToFront }) => (
         <div
+          ref={modalPanelRef}
+          role="dialog"
+          aria-modal="false"
+          data-overlay-floating="true"
           onPointerDownCapture={bringToFront}
-          style={{ zIndex }}
-          className="fixed top-[44px] inset-x-0 bottom-0 bg-slate-900/45 backdrop-blur-[1px] flex items-center justify-center p-4"
+          style={{ ...panelPositionStyle, zIndex }}
+          className={`fixed pointer-events-auto ${widthClass} bg-white rounded-lg border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 overflow-hidden flex flex-col max-h-[calc(100vh-48px)]`}
         >
-      <div
-        className={`w-full ${maxWidthClass} bg-white rounded-lg border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]`}
-      >
         {/* Header */}
-        <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50 shrink-0">
+        <div
+          onPointerDown={handleHeaderPointerDown}
+          className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50 shrink-0 cursor-grab active:cursor-grabbing select-none"
+        >
           <div className="flex items-center gap-2 min-w-0">
+            <GripHorizontal className="w-4 h-4 text-slate-400 shrink-0" />
             {scope === 'stamp' && mode === 'list' ? (
               <Stamp className="w-4 h-4 text-blue-600 shrink-0" />
             ) : (
@@ -4289,7 +4308,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
             );
           })()}
         </div>
-      </div>
+        <UiSnapTouchSeams touchingEdges={modalTouchingEdges} />
         </div>
       )}
     </OverlayPortal>

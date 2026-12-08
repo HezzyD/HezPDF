@@ -59,6 +59,8 @@ import { parsePageRange } from '../utils/pdfOperations';
 import { pageRenderCache } from '../utils/pageRenderCache';
 import { drawAnnotationsOnThumbnailCanvas } from '../utils/thumbnailAnnotations';
 import { OverlayPortal } from '../utils/uiStacking';
+import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 import { type DesktopPrinterInfo, getDesktopBridge } from '../utils/desktopBridge';
 import { ensurePdfJsDoc, isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
 
@@ -3251,6 +3253,18 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 }) => {
   const modeKey = isBlueprintMode ? 'blueprint' : 'default';
 
+  const {
+    panelRef: modalPanelRef,
+    touchingEdges: modalTouchingEdges,
+    handleHeaderPointerDown,
+    panelPositionStyle,
+  } = useDraggableModalWindow({
+    id: 'print-studio-modal',
+    open,
+    defaultSize: { width: 860, height: 640 },
+    persistAnchor: false,
+  });
+
   const queuesWithPages = useMemo(
     () => pageQueues.filter((q) => q.pages.length > 0),
     [pageQueues]
@@ -5148,18 +5162,20 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       <OverlayPortal id="print-studio-modal" open={open}>
         {({ zIndex, bringToFront }) => (
           <div
+            ref={modalPanelRef}
+            role="dialog"
+            aria-modal="false"
+            aria-labelledby="hez-print-studio-title"
+            data-overlay-floating="true"
             onPointerDownCapture={bringToFront}
-            style={{ zIndex }}
-            className="fixed inset-x-0 bottom-0 top-[36px] bg-slate-900/45 backdrop-blur-[1px] flex items-center justify-center p-3"
+            style={{ ...panelPositionStyle, zIndex }}
+            className="fixed pointer-events-auto w-[min(860px,calc(100vw-24px))] max-h-[calc(100vh-64px)] bg-white rounded-xl border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 flex flex-col overflow-hidden"
           >
+            {/* Modal Top Bar */}
             <div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="hez-print-studio-title"
-              className="w-[min(860px,calc(100vw-24px))] max-h-full bg-white rounded-xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+              onPointerDown={handleHeaderPointerDown}
+              className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
             >
-              {/* Modal Top Bar */}
-              <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-200 bg-slate-50">
                 <div className="flex items-center gap-2 min-w-0">
                   <Printer className="w-4 h-4 text-blue-600 shrink-0" />
                   <h2
@@ -7258,7 +7274,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                   </div>
                 </div>
               </div>
-            </div>
+            <UiSnapTouchSeams touchingEdges={modalTouchingEdges} />
           </div>
         )}
       </OverlayPortal>

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   X,
@@ -191,6 +191,8 @@ import {
 import { MsPaintColorPicker } from './MsPaintColorPicker';
 import { BASE_TIER_Z, OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
 import { useUiPanelSnap } from '../hooks/useUiPanelSnap';
+import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 
 interface ModalShellProps {
   title: string;
@@ -200,39 +202,112 @@ interface ModalShellProps {
   overlayId?: string;
 }
 
+function resolveModalShellDimensions(maxWidth: string): {
+  widthClass: string;
+  defaultWidth: number;
+} {
+  switch (maxWidth) {
+    case 'max-w-sm':
+      return { widthClass: 'w-[min(384px,calc(100vw-24px))]', defaultWidth: 384 };
+    case 'max-w-md':
+      return { widthClass: 'w-[min(448px,calc(100vw-24px))]', defaultWidth: 448 };
+    case 'max-w-lg':
+      return { widthClass: 'w-[min(512px,calc(100vw-24px))]', defaultWidth: 512 };
+    case 'max-w-xl':
+      return { widthClass: 'w-[min(576px,calc(100vw-24px))]', defaultWidth: 576 };
+    case 'max-w-2xl':
+      return { widthClass: 'w-[min(672px,calc(100vw-24px))]', defaultWidth: 672 };
+    case 'max-w-3xl':
+      return { widthClass: 'w-[min(768px,calc(100vw-24px))]', defaultWidth: 768 };
+    case 'max-w-4xl':
+      return { widthClass: 'w-[min(896px,calc(100vw-24px))]', defaultWidth: 896 };
+    default:
+      return { widthClass: `w-[calc(100vw-24px)] ${maxWidth}`, defaultWidth: 480 };
+  }
+}
+
 const ModalShell: React.FC<ModalShellProps> = ({
   title,
   onClose,
   children,
   maxWidth = 'max-w-md',
   overlayId,
-}) => (
-  <OverlayPortal id={overlayId}>
-    {({ zIndex, bringToFront }) => (
-      <div
-        onPointerDownCapture={bringToFront}
-        style={{ zIndex }}
-        className="fixed top-[44px] inset-x-0 bottom-0 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4"
-      >
-        <div
-          className={`w-full ${maxWidth} bg-white rounded-lg border border-slate-200 shadow-xl overflow-hidden`}
-        >
-          <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50">
-            <h3 className="text-sm font-semibold text-slate-900">{title}</h3>
-            <button
-              type="button"
-              onClick={onClose}
-              className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70 transition-colors"
+}) => {
+  const reactId = useId();
+  const snapId = overlayId || `modal-shell-${reactId}`;
+  const { widthClass, defaultWidth } = resolveModalShellDimensions(maxWidth);
+  const isTopmostRef = useRef(true);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const {
+    panelRef,
+    touchingEdges,
+    handleHeaderPointerDown,
+    panelPositionStyle,
+  } = useDraggableModalWindow({
+    id: snapId,
+    open: true,
+    defaultSize: { width: defaultWidth, height: 340 },
+    persistAnchor: false,
+  });
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const activeInside = Boolean(
+        panelRef.current &&
+          document.activeElement &&
+          panelRef.current.contains(document.activeElement)
+      );
+      if (!isTopmostRef.current && !activeInside) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current();
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [panelRef]);
+
+  return (
+    <OverlayPortal id={overlayId}>
+      {({ zIndex, bringToFront, isTopmost }) => {
+        isTopmostRef.current = isTopmost;
+        return (
+          <div
+            ref={panelRef}
+            role="dialog"
+            aria-modal="false"
+            data-overlay-floating="true"
+            onPointerDownCapture={bringToFront}
+            style={{ ...panelPositionStyle, zIndex }}
+            className={`fixed pointer-events-auto ${widthClass} max-h-[calc(100vh-48px)] bg-white rounded-lg border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 overflow-hidden flex flex-col`}
+          >
+            <div
+              onPointerDown={handleHeaderPointerDown}
+              className="shrink-0 flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
             >
-              <X className="w-4 h-4" />
-            </button>
+              <div className="flex items-center gap-2 min-w-0">
+                <GripHorizontal className="w-4 h-4 text-slate-400 shrink-0" />
+                <h3 className="text-sm font-semibold text-slate-900 truncate">{title}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label={`Close ${title}`}
+                className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70 transition-colors shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 min-h-0 overflow-y-auto">{children}</div>
+            <UiSnapTouchSeams touchingEdges={touchingEdges} />
           </div>
-          <div className="p-4">{children}</div>
-        </div>
-      </div>
-    )}
-  </OverlayPortal>
-);
+        );
+      }}
+    </OverlayPortal>
+  );
+};
 
 // =========================================================================
 // 1. ROTATE PAGES MODAL
@@ -246,9 +321,16 @@ export const RotatePagesModal: React.FC<{
   const [angle, setAngle] = useState<number>(180);
   const [scope, setScope] = useState<'current' | 'all' | 'custom'>('current');
   const [customRange, setCustomRange] = useState<string>(`${currentPage}`);
+  const customRangeEditedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (!customRangeEditedRef.current) {
+      setCustomRange(`${Math.min(Math.max(1, currentPage), Math.max(1, numPages))}`);
+    }
+  }, [currentPage, numPages]);
 
   return (
-    <ModalShell title="Rotate Pages" onClose={onClose}>
+    <ModalShell title="Rotate Pages" onClose={onClose} overlayId="rotate-pages-modal">
       <div className="space-y-4">
         <div>
           <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -312,7 +394,10 @@ export const RotatePagesModal: React.FC<{
                 type="text"
                 value={customRange}
                 onFocus={() => setScope('custom')}
-                onChange={(e) => setCustomRange(e.target.value)}
+                onChange={(e) => {
+                  customRangeEditedRef.current = true;
+                  setCustomRange(e.target.value);
+                }}
                 placeholder="e.g. 1, 2-3"
                 className="flex-1 px-2 py-1 border border-slate-300 rounded font-mono text-xs focus:outline-none focus:border-blue-500"
               />
@@ -373,7 +458,14 @@ export const PageActionModal: React.FC<{
 }) => {
   const [position, setPosition] = useState<'before' | 'after'>('after');
   const [range, setRange] = useState<string>(`${currentPage}`);
+  const rangeEditedRef = useRef<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!rangeEditedRef.current) {
+      setRange(`${Math.min(Math.max(1, currentPage), Math.max(1, numPages))}`);
+    }
+  }, [currentPage, numPages]);
 
   const parsedExtractPages = useMemo(
     () => (mode === 'extract' ? parsePageRange(range, numPages) : []),
@@ -392,7 +484,7 @@ export const PageActionModal: React.FC<{
   };
 
   return (
-    <ModalShell title={titles[mode]} onClose={onClose}>
+    <ModalShell title={titles[mode]} onClose={onClose} overlayId={`page-action-modal-${mode}`}>
       {mode === 'insert' && (
         <div className="space-y-4">
           <div>
@@ -483,7 +575,10 @@ export const PageActionModal: React.FC<{
             <input
               type="text"
               value={range}
-              onChange={(e) => setRange(e.target.value)}
+              onChange={(e) => {
+                rangeEditedRef.current = true;
+                setRange(e.target.value);
+              }}
               className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
             />
           </div>

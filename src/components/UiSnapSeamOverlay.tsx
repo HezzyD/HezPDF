@@ -4,8 +4,46 @@ import {
   getUiSnapActiveDragSeams,
   subscribeUiSnapRegistry,
   type UiSnapSeamSegment,
+  type UiTouchingEdges,
 } from '../utils/uiSnapRegistry';
 import { OVERLAY_TIER_Z } from '../utils/uiStacking';
+
+/**
+ * Persistent muted accent seam bars rendered inside any snapped floating window
+ * without overriding its Tailwind elevation shadow/ring.
+ */
+export const UiSnapTouchSeams: React.FC<{ touchingEdges: UiTouchingEdges }> = React.memo(
+  ({ touchingEdges }) => (
+    <>
+      {touchingEdges.top && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-40"
+        />
+      )}
+      {touchingEdges.bottom && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-40"
+        />
+      )}
+      {touchingEdges.left && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 bottom-0 left-0 w-[1.5px] bg-blue-500/60 z-40"
+        />
+      )}
+      {touchingEdges.right && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 bottom-0 right-0 w-[1.5px] bg-blue-500/60 z-40"
+        />
+      )}
+    </>
+  )
+);
+
+UiSnapTouchSeams.displayName = 'UiSnapTouchSeams';
 
 /**
  * Lightweight portal overlay mounted once at the top level of App.tsx.

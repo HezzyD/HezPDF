@@ -129,6 +129,7 @@ export function useOverlayLayer(id?: string, isOpen = true): {
   overlayId: string;
   zIndex: number;
   bringToFront: () => void;
+  isTopmost: boolean;
 } {
   const autoId = useId();
   const overlayId = id || `overlay-${autoId}`;
@@ -149,12 +150,13 @@ export function useOverlayLayer(id?: string, isOpen = true): {
   // Before useLayoutEffect registers a newly opened overlay, reserve the next top slot
   // so frame-0 renders immediately above all currently open overlays without flicker.
   const zIndex = idx >= 0 ? OVERLAY_TIER_Z.BASE + idx : OVERLAY_TIER_Z.BASE + order.length;
+  const isTopmost = idx < 0 || idx === order.length - 1;
 
   const handleBringToFront = useCallback(() => {
     bringToFront(overlayId);
   }, [bringToFront, overlayId]);
 
-  return { overlayId, zIndex, bringToFront: handleBringToFront };
+  return { overlayId, zIndex, bringToFront: handleBringToFront, isTopmost };
 }
 
 export interface OverlayPortalProps {
@@ -164,6 +166,7 @@ export interface OverlayPortalProps {
     overlayId: string;
     zIndex: number;
     bringToFront: () => void;
+    isTopmost: boolean;
   }) => React.ReactNode;
 }
 
@@ -173,11 +176,11 @@ export interface OverlayPortalProps {
  * in dynamic open-order & click-to-front stacking.
  */
 export const OverlayPortal: React.FC<OverlayPortalProps> = ({ id, open = true, children }) => {
-  const { overlayId, zIndex, bringToFront } = useOverlayLayer(id, open);
+  const { overlayId, zIndex, bringToFront, isTopmost } = useOverlayLayer(id, open);
 
   if (!open || typeof document === 'undefined') {
     return null;
   }
 
-  return createPortal(children({ overlayId, zIndex, bringToFront }), document.body);
+  return createPortal(children({ overlayId, zIndex, bringToFront, isTopmost }), document.body);
 };
