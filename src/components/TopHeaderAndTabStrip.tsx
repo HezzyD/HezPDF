@@ -21,6 +21,7 @@ import {
   PdfDocumentTab,
 } from '../types/pdf';
 import { getDesktopBridge } from '../utils/desktopBridge';
+import { isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
 import { type PendingCloseAction, hasBlueprintPageDimensions } from '../utils/appHelpers';
 import { OVERLAY_TIER_Z, OverlayPortal, TOOLBAR_TIER_Z } from '../utils/uiStacking';
 import { UndoRedoControls } from './UndoRedoControls';
@@ -437,7 +438,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
               isBusy ||
               isRenderingExactPrint ||
               Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId]) ||
-              !pdfDoc ||
+              (!pdfDoc && !isDesktopPdfiumActiveForDoc(activeDocTabId)) ||
               !pdfBytes ||
               !activeDocTabId
             }

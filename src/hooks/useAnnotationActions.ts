@@ -93,11 +93,13 @@ import {
   findAffectedAnnotationPage,
   getGroupBoundsNorm,
   readFreshPageDimensionsFromDoc,
+  inspectPdfPageCountAndDimensionsFromBytes,
   savePersistedTabBinary,
   shiftAndCloneAnnotation,
   toolKeyForAnnotation,
   trimUndoRedoStack,
 } from '../utils/appHelpers';
+import { releaseLazyPdfJsDocForTab } from '../utils/pdfJsLazyLoader';
 
 export interface AnnotationContextMenuState {
   x: number;
@@ -690,14 +692,19 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         return false;
       }
 
-      let nextDoc: PDFDocumentProxy;
-      try {
-        nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, targetBytes);
-      } catch (err) {
-        console.error('Failed to reload PDF during structural undo/redo:', err);
-        void deleteUndoBlob(oppositeBlobKey);
-        showToast(`Could not ${isUndo ? 'undo' : 'redo'} "${entry.label}".`);
-        return false;
+      const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
+      let nextDoc: PDFDocumentProxy | null = null;
+      if (skipEagerPdfJs) {
+        releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
+      } else {
+        try {
+          nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, targetBytes);
+        } catch (err) {
+          console.error('Failed to reload PDF during structural undo/redo:', err);
+          void deleteUndoBlob(oppositeBlobKey);
+          showToast(`Could not ${isUndo ? 'undo' : 'redo'} "${entry.label}".`);
+          return false;
+        }
       }
 
       if (activeDocTabIdRef.current !== tabId) {
@@ -712,6 +719,15 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         isUndo ? 'reverse' : 'forward'
       );
       const nextRev = pageRenderCache.getTabRevision(tabId);
+      if (skipEagerPdfJs) {
+        await pageRenderCache.registerPdfiumDocument({
+          docKey: tabId,
+          revision: nextRev,
+          filePath: null,
+          bytes: targetBytes,
+          useDiskPath: false,
+        });
+      }
       clearPageDataHubRevision(tabId, nextRev);
       invalidateDocSnapTargets(tabId);
       if (
@@ -772,11 +788,15 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       // Re-fetch authoritative page viewports for deskewed/rotated pages so Undo/Redo never stretches a page
       const freshRestoredDims =
         entry.cacheOp.kind === 'deskew' || entry.cacheOp.kind === 'rotate'
-          ? await readFreshPageDimensionsFromDoc(nextDoc, entry.cacheOp.pages)
+          ? await readFreshPageDimensionsFromDoc(nextDoc, entry.cacheOp.pages, targetBytes)
           : {};
 
       // Commit reloaded document and restored state atomically
-      const totalPages = nextDoc.numPages;
+      let totalPages = nextDoc?.numPages ?? Object.keys(entry.pageDimensions || {}).length;
+      if (!totalPages || totalPages < 1) {
+        const inspected = await inspectPdfPageCountAndDimensionsFromBytes(targetBytes);
+        totalPages = Math.max(1, inspected.numPages);
+      }
       const clampedFocusPage = Math.max(
         1,
         Math.min(totalPages, entry.focusPage || currentPageRef.current || 1)

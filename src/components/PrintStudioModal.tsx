@@ -60,6 +60,7 @@ import { pageRenderCache } from '../utils/pageRenderCache';
 import { drawAnnotationsOnThumbnailCanvas } from '../utils/thumbnailAnnotations';
 import { OverlayPortal } from '../utils/uiStacking';
 import { type DesktopPrinterInfo, getDesktopBridge } from '../utils/desktopBridge';
+import { ensurePdfJsDoc, isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
 
 export const PRINTABLE_MARGIN_IN = 0.18;
 const FALLBACK_DOC_W_IN = 8.5;
@@ -1626,7 +1627,8 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
 
   // Render fast base page image for instant 60 FPS CSS zoom & pan
   useEffect(() => {
-    if (!open || !pdfDoc || pageNumber < 1) return;
+    const canRender = Boolean(pdfDoc || isDesktopPdfiumActiveForDoc(tabId, docRevision));
+    if (!open || !canRender || pageNumber < 1) return;
     let cancelled = false;
     let baseRenderTask: { cancel: () => void; promise: Promise<void> } | null = null;
     setLoadingPage(true);
@@ -1704,7 +1706,9 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
         }
 
         if (!decodedBitmap) {
-          page = await pdfDoc.getPage(pageNumber);
+          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+          if (cancelled || !doc) return;
+          page = await doc.getPage(pageNumber);
           if (cancelled) return;
           const vp1 = page.getViewport({ scale: 1 });
           baseWidthPt = vp1.width;
@@ -1826,7 +1830,8 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
 
   // Debounced crisp visible-slice canvas render (~120ms after zoom/scroll settles, matching main viewport sharpness from 25% to 3200%)
   useEffect(() => {
-    if (!open || !pdfDoc || pageNumber < 1) return;
+    const canRender = Boolean(pdfDoc || isDesktopPdfiumActiveForDoc(tabId, docRevision));
+    if (!open || !canRender || pageNumber < 1) return;
     let cancelled = false;
 
     const timerId = window.setTimeout(() => {
@@ -1883,7 +1888,9 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
         const tempCanvas = document.createElement('canvas');
 
         try {
-          page = await pdfDoc.getPage(pageNumber);
+          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+          if (cancelled || !doc) return;
+          page = await doc.getPage(pageNumber);
           if (cancelled) return;
 
           const baseVp = page.getViewport({ scale: 1 });
@@ -4268,7 +4275,8 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       targetPageNum: number,
       targetPrintWhat: PrintWhatMode
     ): Promise<{ box: NormRect | null; pageWIn: number; pageHIn: number }> => {
-      if (!pdfDoc || targetPageNum < 1 || targetPageNum > numPages) {
+      const canRender = Boolean(pdfDoc || isDesktopPdfiumActiveForDoc(tabId, docRevision));
+      if (!canRender || targetPageNum < 1 || targetPageNum > numPages) {
         return { box: null, pageWIn: fullDocWIn, pageHIn: fullDocHIn };
       }
       const pAnnots = annotations.filter((a) => a.pageNumber === targetPageNum);
@@ -4292,7 +4300,11 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         }
 
         if (baseWidthPt <= 0 || baseHeightPt <= 0) {
-          page = await pdfDoc.getPage(targetPageNum);
+          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+          if (!doc) {
+            return { box: null, pageWIn: fullDocWIn, pageHIn: fullDocHIn };
+          }
+          page = await doc.getPage(targetPageNum);
           const vp1 = page.getViewport({ scale: 1 });
           baseWidthPt = vp1.width;
           baseHeightPt = vp1.height;
@@ -4340,7 +4352,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         if (!decodedBitmap) {
           if (shouldRenderPdfPage) {
             if (!page) {
-              page = await pdfDoc.getPage(targetPageNum);
+              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+              if (!doc) return { box: null, pageWIn: pWIn, pageHIn: pHIn };
+              page = await doc.getPage(targetPageNum);
             }
             const vp = page.getViewport({ scale: sampleScale });
             canvas.width = Math.max(1, Math.round(vp.width));
@@ -4424,7 +4438,8 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
   // Auto-detect ink box for active preview page whenever fitToContent is enabled
   useEffect(() => {
-    if (!open || !settings.fitToContent || settings.scope === 'region' || !pdfDoc) return;
+    const canRender = Boolean(pdfDoc || isDesktopPdfiumActiveForDoc(tabId, docRevision));
+    if (!open || !settings.fitToContent || settings.scope === 'region' || !canRender) return;
     if (
       detectedInkBox &&
       detectedInkBox.page === activePreviewPage &&
@@ -4447,13 +4462,16 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     settings.scope,
     settings.printWhat,
     pdfDoc,
+    tabId,
+    docRevision,
     activePreviewPage,
     detectedInkBox,
     sampleInkBoundingBoxForPage,
   ]);
 
   useEffect(() => {
-    if (!open || !pdfDoc || activePreviewPage < 1 || activePreviewPage > numPages) {
+    const canRender = Boolean(pdfDoc || isDesktopPdfiumActiveForDoc(tabId, docRevision));
+    if (!open || !canRender || activePreviewPage < 1 || activePreviewPage > numPages) {
       return;
     }
 
@@ -4498,7 +4516,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         }
 
         if (baseWidthPt <= 0 || baseHeightPt <= 0) {
-          page = await pdfDoc.getPage(activePreviewPage);
+          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+          if (cancelled || !doc) return;
+          page = await doc.getPage(activePreviewPage);
           if (cancelled) return;
           const vp1 = page.getViewport({ scale: 1 });
           baseWidthPt = vp1.width;
@@ -4551,7 +4571,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
           if (shouldRenderPdfPage) {
             if (!page) {
-              page = await pdfDoc.getPage(activePreviewPage);
+              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+              if (cancelled || !doc) return;
+              page = await doc.getPage(activePreviewPage);
               if (cancelled) return;
             }
             const vp = page.getViewport({
@@ -4639,7 +4661,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         if (!decodedBitmap) {
           if (shouldRenderPdfPage) {
             if (!page) {
-              page = await pdfDoc.getPage(activePreviewPage);
+              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId));
+              if (cancelled || !doc) return;
+              page = await doc.getPage(activePreviewPage);
               if (cancelled) return;
             }
             const vp = page.getViewport({ scale: renderScale });

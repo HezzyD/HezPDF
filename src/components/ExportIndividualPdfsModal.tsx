@@ -35,6 +35,7 @@ import {
 } from '../utils/splitPdfExport';
 import { OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
 import { getDesktopBridge } from '../utils/desktopBridge';
+import { useUiPanelSnap } from '../hooks/useUiPanelSnap';
 
 type ExportScopeMode = 'all' | 'queue' | 'custom';
 
@@ -189,25 +190,28 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
     startHeight: number;
   } | null>(null);
 
-  // OS-style header-only clamping: user can drag mostly off-screen while keeping header reachable
-  const clampPosition = useCallback((x: number, y: number): { x: number; y: number } => {
-    if (typeof window === 'undefined') return { x, y };
-    const winW = window.innerWidth;
-    const winH = window.innerHeight;
-    const rect = widgetRef.current?.getBoundingClientRect();
-    const w =
-      rect?.width && rect.width > 0
-        ? rect.width
-        : Math.min(sizeRef.current.width, Math.max(320, winW - 24));
-    const minX = -(w - 120);
-    const maxX = winW - 120;
-    const minY = 8;
-    const maxY = Math.max(8, winH - 48);
-    return {
-      x: Math.max(minX, Math.min(maxX, Math.round(x))),
-      y: Math.max(minY, Math.min(maxY, Math.round(y))),
-    };
-  }, []);
+  const {
+    touchingEdges,
+    flatCorners,
+    beginDrag,
+    applyDrag,
+    endDrag,
+    commitCurrentAnchor,
+  } = useUiPanelSnap({
+    id: 'export-individual-pdfs-modal',
+    enabled: open,
+    panelRef: widgetRef,
+    isModalWithBackdrop: false,
+    persistAnchor: false,
+    defaultSize: {
+      width: size.width,
+      height: size.height ?? 560,
+    },
+    position,
+    onPositionChange: (pos) => {
+      setPosition(pos);
+    },
+  });
 
   // True viewport centering + mode defaults ONLY when open transitions false -> true
   useEffect(() => {
@@ -249,27 +253,23 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
         rect?.height && rect.height > 0
           ? rect.height
           : Math.min(DEFAULT_MAX_AUTO_HEIGHT, Math.max(340, winH - 32));
-      setPosition(computeCenteredPosition(w, h));
+      const centered = computeCenteredPosition(w, h);
+      setPosition(centered);
+      commitCurrentAnchor({ x: centered.x, y: centered.y, width: w, height: h });
     });
 
     return () => window.cancelAnimationFrame(rafId);
-  }, [open, isBlueprintMode, initialCustomRange]);
+  }, [open, isBlueprintMode, initialCustomRange, commitCurrentAnchor]);
 
-  // Track window resize & keep header reachable without fighting manual off-screen parking
+  // Track viewport size on window resize (position anchor memory is managed by useUiPanelSnap)
   useEffect(() => {
     if (!open) return;
     const handleResize = () => {
-      const winW = window.innerWidth;
-      const winH = window.innerHeight;
-      setViewportSize({ w: winW, h: winH });
-      setPosition((prev) => {
-        const clamped = clampPosition(prev.x, prev.y);
-        return clamped.x === prev.x && clamped.y === prev.y ? prev : clamped;
-      });
+      setViewportSize({ w: window.innerWidth, h: window.innerHeight });
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, [open, clampPosition]);
+  }, [open]);
 
   // Header drag listeners
   useEffect(() => {
@@ -279,10 +279,12 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
       if (!drag) return;
       const nextX = drag.origX + (e.clientX - drag.startX);
       const nextY = drag.origY + (e.clientY - drag.startY);
-      setPosition(clampPosition(nextX, nextY));
+      const snapped = applyDrag(nextX, nextY, e.ctrlKey);
+      setPosition(snapped);
     };
     const handleMouseUp = () => {
       dragRef.current = null;
+      endDrag();
       setIsDragging(false);
     };
     window.addEventListener('mousemove', handleMouseMove);
@@ -291,7 +293,7 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [isDragging, clampPosition]);
+  }, [isDragging, applyDrag, endDrag]);
 
   // Bottom-right corner resize pointer listeners
   useEffect(() => {
@@ -316,6 +318,7 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
       if (!rs || e.pointerId !== rs.pointerId) return;
       resizeRef.current = null;
       setIsResizing(false);
+      commitCurrentAnchor();
     };
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
@@ -325,19 +328,23 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
     };
-  }, [isResizing]);
+  }, [isResizing, commitCurrentAnchor]);
 
   const handleHeaderMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest('button, input, select, textarea, a')) return;
     e.preventDefault();
+    const rect = widgetRef.current?.getBoundingClientRect();
+    const origX = rect ? rect.left : position.x;
+    const origY = rect ? rect.top : position.y;
     dragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      origX: position.x,
-      origY: position.y,
+      origX,
+      origY,
     };
+    beginDrag(origX, origY);
     setIsDragging(true);
   };
 
@@ -798,6 +805,10 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
             top: `${position.y}px`,
             width: `${effectiveWidth}px`,
             ...effectiveHeightStyle,
+            ...(flatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
+            ...(flatCorners.tr ? { borderTopRightRadius: 0 } : {}),
+            ...(flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+            ...(flatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
             zIndex: Math.max(zIndex, OVERLAY_TIER_Z.BASE),
           }}
           onPointerDownCapture={bringToFront}
@@ -1860,6 +1871,32 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
               </svg>
             </div>
           </div>
+
+          {/* Persistent muted accent seam line along any touching edge */}
+          {touchingEdges.top && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {touchingEdges.bottom && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {touchingEdges.left && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 bottom-0 left-0 w-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {touchingEdges.right && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 bottom-0 right-0 w-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
         </div>
       )}
     </OverlayPortal>

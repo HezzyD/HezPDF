@@ -1,3 +1,4 @@
+import { PDFDocument } from 'pdf-lib';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   GeneralAppSettings,
@@ -11,6 +12,7 @@ import {
   isStructuralUndoPayload,
 } from '../types/pdf';
 import { type DesktopHardwareInfo, getDesktopBridge } from './desktopBridge';
+import { isPdfDocDestroyed } from './pdfJsLazyLoader';
 import { loadGeneralAppSettings } from './settingsPersistence';
 import {
   deletePersistedTab as deletePersistedTabRaw,
@@ -81,14 +83,87 @@ export function mergePageDimensionsWithTolerance(
 }
 
 /**
+ * Inspects PDF bytes in-process via pdf-lib without spawning a PDF.js worker.
+ * Used on desktop when PDFium is active (`pdfDoc === null`) to obtain authoritative
+ * page count and page dimensions from in-memory bytes (e.g. tab restore, structural mutations).
+ */
+export async function inspectPdfPageCountAndDimensionsFromBytes(
+  bytes: Uint8Array,
+  options?: { pageNumbers?: number[]; populateAllDimensions?: boolean }
+): Promise<{
+  numPages: number;
+  pageDimensions: Record<number, PageDimension>;
+}> {
+  const pdfLibDoc = await PDFDocument.load(bytes, {
+    ignoreEncryption: true,
+    throwOnInvalidObject: false,
+    updateMetadata: false,
+  });
+  const totalPages = Math.max(0, pdfLibDoc.getPageCount());
+  const dims: Record<number, PageDimension> = {};
+  const targetPages =
+    options?.pageNumbers && options.pageNumbers.length > 0
+      ? Array.from(
+          new Set(
+            options.pageNumbers.filter((p) => Number.isInteger(p) && p >= 1 && p <= totalPages)
+          )
+        )
+      : options?.populateAllDimensions
+      ? Array.from({ length: totalPages }, (_, i) => i + 1)
+      : [];
+
+  for (const pNum of targetPages) {
+    try {
+      const page = pdfLibDoc.getPage(pNum - 1);
+      const { width: rawW, height: rawH } = page.getSize();
+      const rot = (((page.getRotation().angle % 360) + 360) % 360);
+      const swaps = rot === 90 || rot === 270;
+      const width = swaps ? rawH : rawW;
+      const height = swaps ? rawW : rawH;
+      if (width > 0 && height > 0) {
+        dims[pNum] = {
+          pageNumber: pNum,
+          width,
+          height,
+          rotation: rot,
+        };
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return {
+    numPages: totalPages,
+    pageDimensions: dims,
+  };
+}
+
+/**
  * Reads authoritative scale-1 viewports directly from a freshly loaded PDF.js document
+ * (or from `fallbackBytes` via pdf-lib when `doc` is null on desktop PDFium mode)
  * for the specified 1-based page numbers so React pageDimensions immediately match
  * deskewed, rotated, or reverted page bounds without waiting for lazy page metadata loads.
  */
 export async function readFreshPageDimensionsFromDoc(
-  doc: PDFDocumentProxy,
-  pageNumbers: number[]
+  doc: PDFDocumentProxy | null,
+  pageNumbers: number[],
+  fallbackBytes?: Uint8Array | null
 ): Promise<Record<number, PageDimension>> {
+  if (!doc || isPdfDocDestroyed(doc)) {
+    if (fallbackBytes && fallbackBytes.byteLength > 0 && pageNumbers.length > 0) {
+      try {
+        const inspected = await inspectPdfPageCountAndDimensionsFromBytes(fallbackBytes, {
+          pageNumbers,
+        });
+        return inspected.pageDimensions;
+      } catch {
+        return {};
+      }
+    }
+    return {};
+  }
+
   const uniquePages = Array.from(
     new Set(pageNumbers.filter((p) => Number.isInteger(p) && p >= 1 && p <= doc.numPages))
   );

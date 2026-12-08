@@ -394,6 +394,18 @@ function scheduleDrain(): void {
   }
 }
 
+function isDocClosedOrNotOpenError(err: unknown): boolean {
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+      ? err
+      : err && typeof err === 'object' && 'message' in err
+      ? String((err as { message?: unknown }).message ?? '')
+      : String(err ?? '');
+  return /document\s*closed|doc_not_open/i.test(msg);
+}
+
 async function drainNextTask(): Promise<void> {
   if (activeTask) return;
 
@@ -446,19 +458,63 @@ async function drainNextTask(): Promise<void> {
           pageRenderCache.isPdfiumDocRegistered(next.docKey, next.revision) ||
           Boolean(desktop.openPdfDiskFast || desktop.renderPageRgba))
       ) {
-        try {
-          let activeRev = pageRenderCache.getPdfiumDocRevision(next.docKey, next.revision);
-          await pageRenderCache.waitForPdfiumDocRegistered(next.docKey, activeRev);
-          activeRev = pageRenderCache.getPdfiumDocRevision(next.docKey, next.revision);
-          const [hubData, vecRes] = await Promise.all([
+        const extractVectorLines = desktop.extractPageVectorLines;
+        const runDesktopExtract = async (rev: number) =>
+          Promise.all([
             fetchPageUniversalDataViaDesktop(next.docKey, next.revision, next.pageNumber),
-            desktop.extractPageVectorLines({
+            extractVectorLines({
               docKey: next.docKey,
-              revision: activeRev,
+              revision: rev,
               pageIndex: Math.max(0, next.pageNumber - 1),
               priority: next.priority,
             }),
           ]);
+
+        try {
+          let activeRev = pageRenderCache.getPdfiumDocRevision(next.docKey, next.revision);
+          await pageRenderCache.waitForPdfiumDocRegistered(next.docKey, activeRev);
+          if (next.cancelled) {
+            return;
+          }
+          activeRev = pageRenderCache.getPdfiumDocRevision(next.docKey, next.revision);
+
+          let hubData: Awaited<ReturnType<typeof fetchPageUniversalDataViaDesktop>>;
+          let vecRes: Awaited<ReturnType<typeof extractVectorLines>>;
+          try {
+            [hubData, vecRes] = await runDesktopExtract(activeRev);
+          } catch (firstErr) {
+            if (next.cancelled) {
+              return;
+            }
+            if (!isDocClosedOrNotOpenError(firstErr)) {
+              throw firstErr;
+            }
+
+            const latestRev = pageRenderCache.getPdfiumDocRevision(next.docKey, next.revision);
+            const revChanged = latestRev !== activeRev;
+            const regSettled = pageRenderCache.isPdfiumDocRegistered(next.docKey, latestRev);
+
+            if (revChanged || !regSettled) {
+              await pageRenderCache.waitForPdfiumDocRegistered(next.docKey, latestRev);
+              if (next.cancelled) {
+                return;
+              }
+              activeRev = pageRenderCache.getPdfiumDocRevision(next.docKey, next.revision);
+              try {
+                [hubData, vecRes] = await runDesktopExtract(activeRev);
+              } catch (retryErr) {
+                if (next.cancelled || isDocClosedOrNotOpenError(retryErr)) {
+                  next.cancelled = true;
+                  return;
+                }
+                throw retryErr;
+              }
+            } else {
+              next.cancelled = true;
+              return;
+            }
+          }
+
           if (vecRes && !next.cancelled) {
             setCachedPageHasImages(
               next.docKey,
@@ -486,6 +542,9 @@ async function drainNextTask(): Promise<void> {
             extractedViaDesktop = true;
           }
         } catch (err) {
+          if (next.cancelled) {
+            return;
+          }
           console.warn('[Stage9B] desktop extractPageVectorLines fallback:', err);
         }
       }

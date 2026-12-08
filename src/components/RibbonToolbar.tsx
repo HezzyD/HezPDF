@@ -2520,6 +2520,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   return (
     <div
       data-ribbon-toolbar="true"
+      data-ui-snap-ribbon="true"
       onMouseDownCapture={handleToolbarMouseDownCapture}
       style={{ zIndex: TOOLBAR_TIER_Z.RIBBON }}
       className="relative bg-white border-b border-slate-200 select-none shrink-0"

@@ -33,6 +33,7 @@ import {
   normalizePageQueueHotkey,
 } from '../utils/settingsPersistence';
 import { OverlayPortal } from '../utils/uiStacking';
+import { useUiPanelSnap } from '../hooks/useUiPanelSnap';
 
 interface PageQueueWidgetProps {
   open: boolean;
@@ -118,14 +119,34 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
     origY: number;
   } | null>(null);
 
-  const [position, setPosition] = useState<{ x: number; y: number }>(() => {
-    const winH = typeof window !== 'undefined' ? window.innerHeight : 800;
-    return {
-      x: 16,
-      y: Math.max(84, winH - 430),
-    };
-  });
   const [isCollapsed, setIsCollapsed] = useState(false);
+
+  const {
+    renderedPos,
+    touchingEdges,
+    flatCorners,
+    beginDrag,
+    applyDrag,
+    endDrag,
+  } = useUiPanelSnap({
+    id: 'page-queue-widget',
+    enabled: open,
+    panelRef: widgetRef,
+    isModalWithBackdrop: false,
+    defaultSize: { width: WIDGET_WIDTH, height: 380 },
+    defaultPosition: () => {
+      const winH = typeof window !== 'undefined' ? window.innerHeight : 800;
+      return {
+        x: 16,
+        y: Math.max(84, winH - 430),
+      };
+    },
+  });
+
+  const position = renderedPos ?? {
+    x: 16,
+    y: Math.max(84, (typeof window !== 'undefined' ? window.innerHeight : 800) - 430),
+  };
   const [hotkeysOpen, setHotkeysOpen] = useState(false);
   const [isCapturingKey, setIsCapturingKey] = useState(false);
   const [extractMenuOpen, setExtractMenuOpen] = useState(false);
@@ -162,21 +183,6 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
       setFormMode('none');
       setNameDraft('');
     }
-  }, [open]);
-
-  // Keep widget clamped within viewport on resize
-  useEffect(() => {
-    if (!open) return;
-    const clampPosition = () => {
-      const w = widgetRef.current?.offsetWidth || WIDGET_WIDTH;
-      const h = widgetRef.current?.offsetHeight || 380;
-      setPosition((prev) => ({
-        x: Math.max(8, Math.min(Math.max(8, window.innerWidth - w - 8), prev.x)),
-        y: Math.max(8, Math.min(Math.max(8, window.innerHeight - Math.min(h, 56) - 8), prev.y)),
-      }));
-    };
-    window.addEventListener('resize', clampPosition);
-    return () => window.removeEventListener('resize', clampPosition);
   }, [open]);
 
   // Close Extract popover on outside click
@@ -329,27 +335,28 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = widgetRef.current?.getBoundingClientRect();
+    const origX = rect ? rect.left : position.x;
+    const origY = rect ? rect.top : position.y;
     dragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      origX: rect ? rect.left : position.x,
-      origY: rect ? rect.top : position.y,
+      origX,
+      origY,
     };
+    beginDrag(origX, origY);
   };
 
   const handleHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragRef.current) return;
-    const w = widgetRef.current?.offsetWidth || WIDGET_WIDTH;
     const dx = e.clientX - dragRef.current.startX;
     const dy = e.clientY - dragRef.current.startY;
-    const nextX = Math.max(8, Math.min(Math.max(8, window.innerWidth - w - 8), dragRef.current.origX + dx));
-    const nextY = Math.max(8, Math.min(Math.max(8, window.innerHeight - 52), dragRef.current.origY + dy));
-    setPosition({ x: nextX, y: nextY });
+    applyDrag(dragRef.current.origX + dx, dragRef.current.origY + dy, e.ctrlKey);
   };
 
   const handleHeaderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (dragRef.current) {
       dragRef.current = null;
+      endDrag();
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {
@@ -446,6 +453,12 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
             onPointerUp={handleHeaderPointerUp}
             onPointerCancel={handleHeaderPointerUp}
             title="Drag to move Page Queue widget"
+            style={{
+              ...(flatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
+              ...(flatCorners.tr ? { borderTopRightRadius: 0 } : {}),
+              ...(isCollapsed && flatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
+              ...(isCollapsed && flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+            }}
             className={`shrink-0 flex items-start justify-between gap-2 px-2.5 py-1.5 bg-slate-900 text-white border border-slate-700 shadow-lg cursor-grab active:cursor-grabbing ${
               isCollapsed ? 'rounded-lg' : 'rounded-t-lg'
             }`}
@@ -517,7 +530,13 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
           </div>
 
           {!isCollapsed && (
-            <div className="bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl p-2.5 space-y-2.5 text-xs text-slate-800">
+            <div
+              style={{
+                ...(flatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
+                ...(flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+              }}
+              className="bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl p-2.5 space-y-2.5 text-xs text-slate-800"
+            >
               {/* Customizable Hotkeys Section */}
               {hotkeysOpen && (
                 <div className="rounded-md border border-slate-200 bg-slate-50 p-2 space-y-1.5">
@@ -1031,6 +1050,31 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
                 </>
               )}
             </div>
+          )}
+          {/* Persistent muted accent seam line along any touching edge */}
+          {touchingEdges.top && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {touchingEdges.bottom && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {touchingEdges.left && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 bottom-0 left-0 w-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {touchingEdges.right && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 bottom-0 right-0 w-[1.5px] bg-blue-500/60 z-30"
+            />
           )}
         </div>
       )}
