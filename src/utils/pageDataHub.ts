@@ -63,7 +63,7 @@ export interface PageDataHubProgress {
 export interface StartUniversalIndexPassOptions {
   tabId: string;
   revision: number;
-  pdfBytes: Uint8Array;
+  pdfBytes?: Uint8Array | null;
   numPages: number;
   onBatchReady?: (batchPageNumbers: number[]) => void;
   onComplete?: () => void;
@@ -683,7 +683,7 @@ class Uint8ArrayRangeTransport extends pdfjsLib.PDFDataRangeTransport {
 export function startUniversalIndexPass(options: StartUniversalIndexPassOptions): () => void {
   const { tabId, revision, pdfBytes, numPages, onBatchReady, onComplete } = options;
 
-  if (!tabId || !pdfBytes || pdfBytes.byteLength === 0 || numPages <= 0) {
+  if (!tabId || numPages <= 0) {
     return () => {};
   }
 
@@ -703,6 +703,10 @@ export function startUniversalIndexPass(options: StartUniversalIndexPassOptions)
     progressByDoc.set(docKey, { totalPages: numPages, isIndexing: false });
     notifyDocSubscribers(tabId, revision);
     onComplete?.();
+    return () => {};
+  }
+
+  if (!pdfBytes || pdfBytes.byteLength === 0) {
     return () => {};
   }
 

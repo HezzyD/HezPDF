@@ -37,6 +37,8 @@ import {
   ensurePdfJsWorkerConfigured,
   wasPdfJsPasswordCancelled,
 } from './pdfJsConfig';
+import { getDesktopBridge } from './desktopBridge';
+import { pageRenderCache } from './pageRenderCache';
 import {
   PdfPasswordCancelledError,
   PdfPasswordPromptFn,
@@ -1128,7 +1130,11 @@ export async function exportPdfWithHezProject(params: {
 
 export async function loadPdfOrHezProject(
   incomingBytes: Uint8Array,
-  options?: { onPasswordPrompt?: PdfPasswordPromptFn; deferSanitization?: boolean }
+  options?: {
+    onPasswordPrompt?: PdfPasswordPromptFn;
+    deferSanitization?: boolean;
+    knownPageCount?: number;
+  }
 ): Promise<ExtractedHezProject> {
   let effectivePasswordPrompt: PdfPasswordPromptFn | undefined = options?.onPasswordPrompt;
 
@@ -1148,8 +1154,62 @@ export async function loadPdfOrHezProject(
 
   let probePdfJsMs = 0;
 
-  // Non-.hez PDF fast-open path: probe with PDF.js and defer sanitization + native /Annots ingestion to background
+  // Non-.hez PDF fast-open path: probe and defer sanitization + native /Annots ingestion to background
   if (options?.deferSanitization) {
+    const desktop = getDesktopBridge();
+    const isDesktopPdfium = Boolean(
+      desktop &&
+        (pageRenderCache.isPdfiumAvailable() ||
+          desktop.openPdfDiskFast ||
+          desktop.registerPdfDocBytes)
+    );
+
+    if (isDesktopPdfium) {
+      let desktopPageCount =
+        typeof options?.knownPageCount === 'number' && options.knownPageCount > 0
+          ? options.knownPageCount
+          : 0;
+      if (desktopPageCount <= 0) {
+        try {
+          const probePdfLib = await PDFDocument.load(incomingBytes, {
+            ignoreEncryption: false,
+            throwOnInvalidObject: false,
+            updateMetadata: false,
+          });
+          desktopPageCount = probePdfLib.getPageCount();
+        } catch {
+          desktopPageCount = 0;
+        }
+      }
+
+      if (desktopPageCount > 0) {
+        return {
+          hasHezProject: false,
+          isHezProject: false,
+          cleanPdfBytes: incomingBytes,
+          project: null,
+          originalRawPdfBytes: incomingBytes,
+          workingPdfBytes: incomingBytes,
+          pageCount: desktopPageCount,
+          annotations: [],
+          ocrBlocks: [],
+          ocrPageMeta: {},
+          detectedLinesByPage: {},
+          importedPageGroups: undefined,
+          pageQueues: [],
+          activePageQueueId: null,
+          printHistory: [],
+          userModifications: undefined,
+          sanitization: undefined,
+          needsBackgroundSanitization: true,
+          timings: {
+            hezInspectMs,
+            probePdfJsMs: 0,
+          },
+        };
+      }
+    }
+
     let capturedPassword: string | null = null;
     let promptedForPassword = false;
     const probePasswordPrompt: PdfPasswordPromptFn | undefined = options?.onPasswordPrompt

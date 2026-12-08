@@ -36,7 +36,7 @@ import {
 import { createPdfJsLoadingTask } from '../utils/pdfJsConfig';
 import { invalidateDocSnapTargets } from '../utils/snapTargetQueue';
 import { pageRenderCache } from '../utils/pageRenderCache';
-import { ensurePdfJsDoc } from '../utils/pdfJsLazyLoader';
+import { ensurePdfJsDoc, releaseLazyPdfJsDocForTab } from '../utils/pdfJsLazyLoader';
 import { extractTabStateForStorage } from '../utils/workspacePersistence';
 import {
   parsePageRange,
@@ -328,7 +328,12 @@ export function useRotationAndScanFix({
       let nextRev: number | null = null;
       let freshDims: Record<number, PageDimension> = {};
       if (activeDocTabId) {
-        reloadedDoc = await pageRenderCache.getOrLoadTabPdfDoc(activeDocTabId, next);
+        const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
+        if (skipEagerPdfJs) {
+          releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
+        } else {
+          reloadedDoc = await pageRenderCache.getOrLoadTabPdfDoc(activeDocTabId, next);
+        }
         await pageRenderCache.applyStructuralCacheTransform(
           activeDocTabId,
           { kind: 'rotate', pages: targetPages },
@@ -338,7 +343,7 @@ export function useRotationAndScanFix({
         clearBlueprintSheetMetaCache(activeDocTabId);
         clearPageDataHubRevision(activeDocTabId, nextRev);
         invalidateDocSnapTargets(activeDocTabId);
-        if (pageRenderCache.isPdfiumAvailable()) {
+        if (skipEagerPdfJs) {
           await pageRenderCache.registerPdfiumDocument({
             docKey: activeDocTabId,
             revision: nextRev,
@@ -347,7 +352,7 @@ export function useRotationAndScanFix({
             useDiskPath: false,
           });
         }
-        freshDims = await readFreshPageDimensionsFromDoc(reloadedDoc, targetPages);
+        freshDims = await readFreshPageDimensionsFromDoc(reloadedDoc, targetPages, next);
       }
       const mergedDims: Record<number, PageDimension> = {
         ...immediateDims,
@@ -355,7 +360,7 @@ export function useRotationAndScanFix({
       };
       pageDimensionsRef.current = mergedDims;
       setPageDimensions(mergedDims);
-      if (reloadedDoc && nextRev !== null) {
+      if (nextRev !== null) {
         pdfDocForBytesRef.current = next;
         pdfBytesRef.current = next;
         setPdfDoc(reloadedDoc);
@@ -561,7 +566,13 @@ export function useRotationAndScanFix({
       });
       setSearchMatches([]);
 
-      const reloadedDoc = await pageRenderCache.getOrLoadTabPdfDoc(targetTabId, nextBytes);
+      const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
+      if (skipEagerPdfJs) {
+        releaseLazyPdfJsDocForTab(targetTabId, { destroyInCache: true });
+      }
+      const reloadedDoc = skipEagerPdfJs
+        ? null
+        : await pageRenderCache.getOrLoadTabPdfDoc(targetTabId, nextBytes);
       await pageRenderCache.applyStructuralCacheTransform(
         targetTabId,
         { kind: 'rotate', pages: targetPages },
@@ -571,7 +582,7 @@ export function useRotationAndScanFix({
       clearBlueprintSheetMetaCache(targetTabId);
       clearPageDataHubRevision(targetTabId, nextRev);
       invalidateDocSnapTargets(targetTabId);
-      if (pageRenderCache.isPdfiumAvailable()) {
+      if (skipEagerPdfJs) {
         await pageRenderCache.registerPdfiumDocument({
           docKey: targetTabId,
           revision: nextRev,
@@ -580,7 +591,7 @@ export function useRotationAndScanFix({
           useDiskPath: false,
         });
       }
-      const freshDims = await readFreshPageDimensionsFromDoc(reloadedDoc, targetPages);
+      const freshDims = await readFreshPageDimensionsFromDoc(reloadedDoc, targetPages, nextBytes);
 
       const mergedDims: Record<number, PageDimension> = {
         ...immediateDims,
@@ -1182,16 +1193,31 @@ export function useRotationAndScanFix({
                       : await doc.save({ useObjectStreams: false });
                   workingBytes = commitBytes;
                   pendingBinaryPersistBytes = commitBytes;
-                  const nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, commitBytes);
+                  const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
+                  if (skipEagerPdfJs) {
+                    releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
+                  }
+                  const nextDoc = skipEagerPdfJs
+                    ? null
+                    : await pageRenderCache.getOrLoadTabPdfDoc(tabId, commitBytes);
                   await pageRenderCache.applyStructuralCacheTransform(
                     tabId,
                     { kind: 'deskew', pages: [pNum] },
                     'forward'
                   );
                   const nextRev = pageRenderCache.getTabRevision(tabId);
+                  if (skipEagerPdfJs) {
+                    await pageRenderCache.registerPdfiumDocument({
+                      docKey: tabId,
+                      revision: nextRev,
+                      filePath: null,
+                      bytes: commitBytes,
+                      useDiskPath: false,
+                    });
+                  }
                   clearPageDataHubRevision(tabId, nextRev);
                   invalidateDocSnapTargets(tabId);
-                  const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, [pNum]);
+                  const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, [pNum], commitBytes);
                   if (freshDims[pNum]) {
                     workingDimensions[pNum] = freshDims[pNum];
                   }
@@ -1599,16 +1625,31 @@ export function useRotationAndScanFix({
                 }
                 workingBytes = commitBytes;
                 pendingBinaryPersistBytes = commitBytes;
-                const nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, commitBytes);
+                const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
+                if (skipEagerPdfJs) {
+                  releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
+                }
+                const nextDoc = skipEagerPdfJs
+                  ? null
+                  : await pageRenderCache.getOrLoadTabPdfDoc(tabId, commitBytes);
                 await pageRenderCache.applyStructuralCacheTransform(
                   tabId,
                   { kind: 'deskew', pages: [pNum] },
                   'forward'
                 );
                 const nextRev = pageRenderCache.getTabRevision(tabId);
+                if (skipEagerPdfJs) {
+                  await pageRenderCache.registerPdfiumDocument({
+                    docKey: tabId,
+                    revision: nextRev,
+                    filePath: null,
+                    bytes: commitBytes,
+                    useDiskPath: false,
+                  });
+                }
                 clearPageDataHubRevision(tabId, nextRev);
                 invalidateDocSnapTargets(tabId);
-                const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, [pNum]);
+                const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, [pNum], commitBytes);
                 if (freshDims[pNum]) {
                   workingDimensions[pNum] = freshDims[pNum];
                 }
@@ -2140,16 +2181,31 @@ export function useRotationAndScanFix({
         }
 
         setSearchMatches([]);
-        const nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, nextBytes);
+        const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
+        if (skipEagerPdfJs) {
+          releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
+        }
+        const nextDoc = skipEagerPdfJs
+          ? null
+          : await pageRenderCache.getOrLoadTabPdfDoc(tabId, nextBytes);
         await pageRenderCache.applyStructuralCacheTransform(
           tabId,
           { kind: 'deskew', pages: [pNum] },
           'forward'
         );
         const nextRev = pageRenderCache.getTabRevision(tabId);
+        if (skipEagerPdfJs) {
+          await pageRenderCache.registerPdfiumDocument({
+            docKey: tabId,
+            revision: nextRev,
+            filePath: null,
+            bytes: nextBytes,
+            useDiskPath: false,
+          });
+        }
         clearPageDataHubRevision(tabId, nextRev);
         invalidateDocSnapTargets(tabId);
-        const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, [pNum]);
+        const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, [pNum], nextBytes);
         if (freshDims[pNum]) {
           setPageDimensions((prev) => ({
             ...prev,
@@ -2373,17 +2429,36 @@ export function useRotationAndScanFix({
         }
 
         setSearchMatches([]);
-        const nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(tabId, nextBytes);
+        const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
+        if (skipEagerPdfJs) {
+          releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
+        }
+        const nextDoc = skipEagerPdfJs
+          ? null
+          : await pageRenderCache.getOrLoadTabPdfDoc(tabId, nextBytes);
         await pageRenderCache.applyStructuralCacheTransform(
           tabId,
           { kind: 'deskew', pages: sortedRevertedPages },
           'forward'
         );
         const nextRev = pageRenderCache.getTabRevision(tabId);
+        if (skipEagerPdfJs) {
+          await pageRenderCache.registerPdfiumDocument({
+            docKey: tabId,
+            revision: nextRev,
+            filePath: null,
+            bytes: nextBytes,
+            useDiskPath: false,
+          });
+        }
         clearBlueprintSheetMetaCache(tabId);
         clearPageDataHubRevision(tabId, nextRev);
         invalidateDocSnapTargets(tabId);
-        const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, sortedRevertedPages);
+        const freshDims = await readFreshPageDimensionsFromDoc(
+          nextDoc,
+          sortedRevertedPages,
+          nextBytes
+        );
         if (Object.keys(freshDims).length > 0) {
           setPageDimensions((prev) => ({ ...prev, ...freshDims }));
         }
@@ -2821,17 +2896,32 @@ export function useRotationAndScanFix({
           return copy;
         });
         setSearchMatches([]);
-        const nextDoc = await pageRenderCache.getOrLoadTabPdfDoc(targetTabId, nextBytes);
+        const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
+        if (skipEagerPdfJs) {
+          releaseLazyPdfJsDocForTab(targetTabId, { destroyInCache: true });
+        }
+        const nextDoc = skipEagerPdfJs
+          ? null
+          : await pageRenderCache.getOrLoadTabPdfDoc(targetTabId, nextBytes);
         await pageRenderCache.applyStructuralCacheTransform(
           targetTabId,
           { kind: 'deskew', pages: [...targetPages] },
           'forward'
         );
         const nextRev = pageRenderCache.getTabRevision(targetTabId);
+        if (skipEagerPdfJs) {
+          await pageRenderCache.registerPdfiumDocument({
+            docKey: targetTabId,
+            revision: nextRev,
+            filePath: null,
+            bytes: nextBytes,
+            useDiskPath: false,
+          });
+        }
         clearBlueprintSheetMetaCache(targetTabId);
         clearPageDataHubRevision(targetTabId, nextRev);
         invalidateDocSnapTargets(targetTabId);
-        const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, targetPages);
+        const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, targetPages, nextBytes);
         if (Object.keys(freshDims).length > 0) {
           setPageDimensions((prev) => ({ ...prev, ...freshDims }));
         }

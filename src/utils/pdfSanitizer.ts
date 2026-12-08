@@ -7,6 +7,8 @@ import {
   isCanvasCompletelyBlankWhite,
   wasPdfJsPasswordCancelled,
 } from './pdfJsConfig';
+import { getDesktopBridge } from './desktopBridge';
+import { pageRenderCache } from './pageRenderCache';
 
 import type {
   SanitizerWorkerRequest,
@@ -308,6 +310,13 @@ async function verifySanitizedImagesWithPdfJs(
   onProgress?: SanitizeProgressCallback
 ): Promise<void> {
   if (typeof document === 'undefined') return;
+  const desktop = getDesktopBridge();
+  if (
+    desktop &&
+    (pageRenderCache.isPdfiumAvailable() || desktop.renderPageRgba || desktop.openPdfDiskFast)
+  ) {
+    return;
+  }
 
   // Only verify pages carrying special compression streams (JBIG2 / JPX / CCITT / JBIG2Globals);
   // standard JPEG/PNG photos on blueprints and documents skip offscreen canvas verification.

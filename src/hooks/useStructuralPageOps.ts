@@ -33,6 +33,7 @@ import { exportPdfWithHezProject, loadPdfOrHezProject } from '../utils/hezProjec
 import { PdfPasswordCancelledError } from '../utils/pdfSanitizer';
 import { invalidateDocSnapTargets } from '../utils/snapTargetQueue';
 import { pageRenderCache } from '../utils/pageRenderCache';
+import { releaseLazyPdfJsDocForTab } from '../utils/pdfJsLazyLoader';
 import { deleteUndoBlobs } from '../utils/undoBlobStore';
 import { extractTabStateForStorage } from '../utils/workspacePersistence';
 import {
@@ -599,9 +600,24 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           { kind: 'insert', insertAtPage: shiftFrom, insertedCount: 1 },
           'forward'
         );
+        const nextRev = pageRenderCache.getTabRevision(activeDocTabId);
         clearBlueprintSheetMetaCache(activeDocTabId);
-        clearPageDataHubRevision(activeDocTabId, pageRenderCache.getTabRevision(activeDocTabId));
+        clearPageDataHubRevision(activeDocTabId, nextRev);
         invalidateDocSnapTargets(activeDocTabId);
+        if (pageRenderCache.isPdfiumAvailable()) {
+          releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
+          await pageRenderCache.registerPdfiumDocument({
+            docKey: activeDocTabId,
+            revision: nextRev,
+            filePath: null,
+            bytes: next,
+            useDiskPath: false,
+          });
+          pdfDocForBytesRef.current = next;
+          setPdfDoc(null);
+          setPdfDocRevision(nextRev);
+          setNumPages(prevTotal + 1);
+        }
       }
       setOriginalRawPdfBytes(nextOriginal);
       setPdfBytes(next);
@@ -765,9 +781,24 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           { kind: 'insert', insertAtPage: shiftFrom, insertedCount },
           'forward'
         );
+        const nextRev = pageRenderCache.getTabRevision(activeDocTabId);
         clearBlueprintSheetMetaCache(activeDocTabId);
-        clearPageDataHubRevision(activeDocTabId, pageRenderCache.getTabRevision(activeDocTabId));
+        clearPageDataHubRevision(activeDocTabId, nextRev);
         invalidateDocSnapTargets(activeDocTabId);
+        if (pageRenderCache.isPdfiumAvailable()) {
+          releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
+          await pageRenderCache.registerPdfiumDocument({
+            docKey: activeDocTabId,
+            revision: nextRev,
+            filePath: null,
+            bytes,
+            useDiskPath: false,
+          });
+          pdfDocForBytesRef.current = bytes;
+          setPdfDoc(null);
+          setPdfDocRevision(nextRev);
+          setNumPages(prevTotal + insertedCount);
+        }
       }
       setOriginalRawPdfBytes(nextOriginal);
       setPdfBytes(bytes);
@@ -1020,9 +1051,24 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           { kind: 'insert', insertAtPage, insertedCount: totalInserted },
           'forward'
         );
+        const nextRev = pageRenderCache.getTabRevision(activeDocTabId);
         clearBlueprintSheetMetaCache(activeDocTabId);
-        clearPageDataHubRevision(activeDocTabId, pageRenderCache.getTabRevision(activeDocTabId));
+        clearPageDataHubRevision(activeDocTabId, nextRev);
         invalidateDocSnapTargets(activeDocTabId);
+        if (pageRenderCache.isPdfiumAvailable()) {
+          releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
+          await pageRenderCache.registerPdfiumDocument({
+            docKey: activeDocTabId,
+            revision: nextRev,
+            filePath: null,
+            bytes: mergeResult.bytes,
+            useDiskPath: false,
+          });
+          pdfDocForBytesRef.current = mergeResult.bytes;
+          setPdfDoc(null);
+          setPdfDocRevision(nextRev);
+          setNumPages(prevTotal + totalInserted);
+        }
       }
       setOriginalRawPdfBytes(nextOriginal);
       setPdfBytes(mergeResult.bytes);
@@ -1201,9 +1247,24 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           { kind: 'delete', deletedPages: sortedTargets },
           'forward'
         );
+        const nextRev = pageRenderCache.getTabRevision(activeDocTabId);
         clearBlueprintSheetMetaCache(activeDocTabId);
-        clearPageDataHubRevision(activeDocTabId, pageRenderCache.getTabRevision(activeDocTabId));
+        clearPageDataHubRevision(activeDocTabId, nextRev);
         invalidateDocSnapTargets(activeDocTabId);
+        if (pageRenderCache.isPdfiumAvailable()) {
+          releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
+          await pageRenderCache.registerPdfiumDocument({
+            docKey: activeDocTabId,
+            revision: nextRev,
+            filePath: null,
+            bytes: next,
+            useDiskPath: false,
+          });
+          pdfDocForBytesRef.current = next;
+          setPdfDoc(null);
+          setPdfDocRevision(nextRev);
+          setNumPages(Math.max(1, prevTotal - sortedTargets.length));
+        }
       }
       setOriginalRawPdfBytes(nextOriginal);
       setPdfBytes(next);
@@ -1749,31 +1810,49 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
 
         // Reload extracted bytes into the active tab and clear stale caches
         if (activeDocTabId) {
-          const reloadedDoc = await pageRenderCache.getOrLoadTabPdfDoc(
-            activeDocTabId,
-            extractedBaseBytes
-          );
+          const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
+          if (skipEagerPdfJs) {
+            releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
+          }
+          const reloadedDoc = skipEagerPdfJs
+            ? null
+            : await pageRenderCache.getOrLoadTabPdfDoc(
+                activeDocTabId,
+                extractedBaseBytes
+              );
           await pageRenderCache.applyStructuralCacheTransform(
             activeDocTabId,
             { kind: 'delete', deletedPages: removedPages },
             'forward'
           );
           const nextRev = pageRenderCache.getTabRevision(activeDocTabId);
+          if (skipEagerPdfJs) {
+            await pageRenderCache.registerPdfiumDocument({
+              docKey: activeDocTabId,
+              revision: nextRev,
+              filePath: null,
+              bytes: extractedBaseBytes,
+              useDiskPath: false,
+            });
+          }
           clearBlueprintSheetMetaCache(activeDocTabId);
           clearPageDataHubRevision(activeDocTabId, nextRev);
           invalidateDocSnapTargets(activeDocTabId);
           getOcrGeometryEngine().clearDocCache(activeDocTabId);
 
+          const resolvedRemainingPages =
+            reloadedDoc?.numPages ??
+            Math.max(1, Object.keys(remappedPageDimensions).length);
           pdfDocForBytesRef.current = extractedBaseBytes;
           pdfBytesRef.current = extractedBaseBytes;
           originalRawPdfBytesRef.current = nextOriginal;
           setPdfDoc(reloadedDoc);
           setPdfDocRevision(nextRev);
-          setNumPages(reloadedDoc.numPages);
+          setNumPages(resolvedRemainingPages);
           setCurrentPage(1);
           setVirtualWindow({
             start: 1,
-            end: Math.min(reloadedDoc.numPages, 3),
+            end: Math.min(resolvedRemainingPages, 3),
           });
         }
 
@@ -2167,9 +2246,23 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           { kind: 'reorder', newOrderFromOld: newOrderOldPages },
           'forward'
         );
+        const nextRev = pageRenderCache.getTabRevision(activeDocTabId);
         clearBlueprintSheetMetaCache(activeDocTabId);
-        clearPageDataHubRevision(activeDocTabId, pageRenderCache.getTabRevision(activeDocTabId));
+        clearPageDataHubRevision(activeDocTabId, nextRev);
         invalidateDocSnapTargets(activeDocTabId);
+        if (pageRenderCache.isPdfiumAvailable()) {
+          releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
+          await pageRenderCache.registerPdfiumDocument({
+            docKey: activeDocTabId,
+            revision: nextRev,
+            filePath: null,
+            bytes: nextBytes,
+            useDiskPath: false,
+          });
+          pdfDocForBytesRef.current = nextBytes;
+          setPdfDoc(null);
+          setPdfDocRevision(nextRev);
+        }
       }
       setOriginalRawPdfBytes(nextOriginal);
       setPdfBytes(nextBytes);
@@ -2410,9 +2503,23 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       );
       if (activeDocTabId) {
         pageRenderCache.invalidateTab(activeDocTabId);
+        const nextRev = pageRenderCache.getTabRevision(activeDocTabId);
         clearBlueprintSheetMetaCache(activeDocTabId);
-        clearPageDataHubRevision(activeDocTabId, pageRenderCache.getTabRevision(activeDocTabId));
+        clearPageDataHubRevision(activeDocTabId, nextRev);
         invalidateDocSnapTargets(activeDocTabId);
+        if (pageRenderCache.isPdfiumAvailable()) {
+          releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
+          await pageRenderCache.registerPdfiumDocument({
+            docKey: activeDocTabId,
+            revision: nextRev,
+            filePath: null,
+            bytes: flattened,
+            useDiskPath: false,
+          });
+          pdfDocForBytesRef.current = flattened;
+          setPdfDoc(null);
+          setPdfDocRevision(nextRev);
+        }
       }
       setPdfBytes(flattened);
       if (activeDocTabId) {

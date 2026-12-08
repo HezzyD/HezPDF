@@ -109,6 +109,7 @@ export interface EnsurePdfJsDocForTabParams {
   getPdfBytes: () => Uint8Array | null | undefined;
   getFilePath?: () => string | null | undefined;
   onDocLoaded?: (doc: PDFDocumentProxy, bytes: Uint8Array, revision: number) => void;
+  reason?: string;
 }
 
 /**
@@ -122,7 +123,7 @@ export interface EnsurePdfJsDocForTabParams {
 export async function ensurePdfJsDocForTab(
   params: EnsurePdfJsDocForTabParams
 ): Promise<PDFDocumentProxy | null> {
-  const { tabId, docRevision, currentPdfDoc, getPdfBytes, getFilePath, onDocLoaded } = params;
+  const { tabId, docRevision, currentPdfDoc, getPdfBytes, getFilePath, onDocLoaded, reason } = params;
 
   if (currentPdfDoc && !isPdfDocDestroyed(currentPdfDoc)) {
     const existingBytes = getPdfBytes();
@@ -185,6 +186,10 @@ export async function ensurePdfJsDocForTab(
       }
       if (!targetBytes || targetBytes.byteLength === 0) {
         return null;
+      }
+
+      if (getDesktopBridge()) {
+        console.info('[Stage9B-2] Lazy-loaded PDF.js on demand for:', reason || 'on-demand');
       }
 
       const loadStart = performance.now();
@@ -270,20 +275,21 @@ export function releaseLazyPdfJsDocForTab(
 }
 
 let activeTabPdfJsDocLoader:
-  | ((targetTabId?: string | null) => Promise<PDFDocumentProxy | null>)
+  | ((targetTabId?: string | null, reason?: string) => Promise<PDFDocumentProxy | null>)
   | null = null;
 
 export function registerActivePdfJsDocLoader(
-  loader: ((targetTabId?: string | null) => Promise<PDFDocumentProxy | null>) | null
+  loader: ((targetTabId?: string | null, reason?: string) => Promise<PDFDocumentProxy | null>) | null
 ): void {
   activeTabPdfJsDocLoader = loader;
 }
 
 export async function ensurePdfJsDoc(
-  targetTabId?: string | null
+  targetTabId?: string | null,
+  reason?: string
 ): Promise<PDFDocumentProxy | null> {
   if (!activeTabPdfJsDocLoader) {
     return null;
   }
-  return activeTabPdfJsDocLoader(targetTabId);
+  return activeTabPdfJsDocLoader(targetTabId, reason);
 }

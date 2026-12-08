@@ -87,7 +87,7 @@ import {
   resolveInspectBackingScale,
 } from '../utils/pageRenderCache';
 import { getDesktopBridge } from '../utils/desktopBridge';
-import { ensurePdfJsDoc } from '../utils/pdfJsLazyLoader';
+import { ensurePdfJsDoc, isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
 import {
   buildPageUniversalData,
   ensurePageTextColors,
@@ -3764,28 +3764,36 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         setTextSpans(nextSpans);
 
         // Triage & size-gated background raster line detection (auto-run only <= 9" x 14.5")
-        if (hubData.hasNativeText && !page) {
+        if (!page && (hubData.hasNativeText || isDesktopPdfiumActiveForDoc(docKey, docRevision))) {
           const minD = Math.min(hubData.width, hubData.height);
           const maxD = Math.max(hubData.width, hubData.height);
+          const hasImages = !hubData.hasNativeText;
           const triage: PageTriageInfo = {
             pageNumber,
             widthPt: hubData.width,
             heightPt: hubData.height,
-            hasNativeText: true,
+            hasNativeText: hubData.hasNativeText,
             nativeTextCharCount: hubData.nativeCharCount,
-            hasImages: false,
+            hasImages,
             autoLineDetectEligible: minD <= 9.0 * 72 + 4 && maxD <= 14.5 * 72 + 4,
           };
           pageTriageRef.current = triage;
           onPageTriageRef.current?.(triage);
-          pageRenderCache.setPagePureScan(docKey, docRevision, pageNumber, false);
+          const latestCachedSnap = getCachedSnapTargets(docKey, docRevision, pageNumber);
+          const isPureScan = Boolean(
+            triage.hasImages &&
+              !triage.hasNativeText &&
+              latestCachedSnap !== null &&
+              latestCachedSnap.vectorLines.length === 0
+          );
+          pageRenderCache.setPagePureScan(docKey, docRevision, pageNumber, isPureScan);
           return;
         }
 
         if (!page) {
           const docForTriage =
             (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-            (await ensurePdfJsDoc(docKey));
+            (await ensurePdfJsDoc(docKey, 'page-triage-fallback'));
           if (cancelled) return;
           if (
             docForTriage &&
@@ -3887,7 +3895,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       getPage: async () => {
         const doc =
           (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-          (await ensurePdfJsDoc(docKey));
+          (await ensurePdfJsDoc(docKey, 'snap-targets-fallback'));
         if (!doc || isPdfDocDestroyed(doc) || pageNumber < 1 || pageNumber > (doc.numPages || 0)) {
           throw new Error('PDF document destroyed or page out of bounds');
         }
@@ -3945,7 +3953,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       getPage: async () => {
         const doc =
           (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-          (await ensurePdfJsDoc(docKey));
+          (await ensurePdfJsDoc(docKey, 'snap-targets-high-priority-fallback'));
         if (!doc || isPdfDocDestroyed(doc) || pageNumber < 1 || pageNumber > (doc.numPages || 0)) {
           throw new Error('PDF document destroyed or page out of bounds');
         }
@@ -4903,7 +4911,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           const fallbackDoc =
             (pdfDocRef.current && !isPdfDocDestroyed(pdfDocRef.current)
               ? pdfDocRef.current
-              : null) ?? (await ensurePdfJsDoc(docKey));
+              : null) ?? (await ensurePdfJsDoc(docKey, `base-page-render-fallback:p${pageNumber}`));
           if (
             cancelSignal.cancelled ||
             !fallbackDoc ||
@@ -7009,7 +7017,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   const fallbackDoc =
                     (pdfDocRef.current && !isPdfDocDestroyed(pdfDocRef.current)
                       ? pdfDocRef.current
-                      : null) ?? (await ensurePdfJsDoc(docKey));
+                      : null) ?? (await ensurePdfJsDoc(docKey, `zoom-tile-chunk-fallback:p${pageNumber}`));
                   if (
                     isCancelled() ||
                     !fallbackDoc ||
@@ -7331,7 +7339,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               const fallbackDoc =
                 (pdfDocRef.current && !isPdfDocDestroyed(pdfDocRef.current)
                   ? pdfDocRef.current
-                  : null) ?? (await ensurePdfJsDoc(docKey));
+                  : null) ?? (await ensurePdfJsDoc(docKey, `zoom-tile-render-fallback:p${pageNumber}`));
               if (
                 isCancelled() ||
                 !fallbackDoc ||
@@ -8459,12 +8467,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       onHandInteractionTarget?.('text');
     }
     const pageData = getPageUniversalData(docKey, docRevision, pageNumber);
-    if (textSelectCopyFormat === 'rich' && !pageData?.colorsHydrated) {
+    if (textSelectCopyFormat === 'rich' && !pageData?.colorsHydrated && pdfDoc && !isPdfDocDestroyed(pdfDoc)) {
       void (async () => {
         try {
-          const doc =
-            (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-            (await ensurePdfJsDoc(docKey));
+          const doc = pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null;
           if (!doc || isPdfDocDestroyed(doc) || pageNumber < 1 || pageNumber > (doc.numPages || 0)) {
             return;
           }
@@ -8494,14 +8500,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   // Eagerly hydrate text colors & faux-bold rendering modes in background when Rich Text copy format is active
   useEffect(() => {
     if (textSelectCopyFormat !== 'rich' || !isPrimaryPage) return;
+    if (!pdfDoc || isPdfDocDestroyed(pdfDoc)) return;
     const pageData = getPageUniversalData(docKey, docRevision, pageNumber);
     if (pageData?.colorsHydrated) return;
     let cancelled = false;
     void (async () => {
       try {
-        const doc =
-          (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-          (await ensurePdfJsDoc(docKey));
+        const doc = pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null;
         if (
           cancelled ||
           !doc ||
@@ -9385,7 +9390,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             try {
               const doc =
                 (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-                (await ensurePdfJsDoc(docKey));
+                (await ensurePdfJsDoc(docKey, 'column-select-text-fallback'));
               if (doc && !isPdfDocDestroyed(doc) && pageNumber >= 1 && pageNumber <= (doc.numPages || 0)) {
                 const page = await doc.getPage(pageNumber);
                 hubData = await buildPageUniversalData(page, pageNumber, docKey, docRevision);
@@ -10131,7 +10136,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         try {
           const doc =
             (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-            (await ensurePdfJsDoc(docKey));
+            (await ensurePdfJsDoc(docKey, 'column-merge-text-fallback'));
           if (doc && !isPdfDocDestroyed(doc) && pageNumber >= 1 && pageNumber <= (doc.numPages || 0)) {
             const page = await doc.getPage(pageNumber);
             hubData = await buildPageUniversalData(page, pageNumber, docKey, docRevision);
@@ -10201,7 +10206,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       try {
         const doc =
           (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-          (await ensurePdfJsDoc(docKey));
+          (await ensurePdfJsDoc(docKey, 'rich-column-copy'));
         if (doc && !isPdfDocDestroyed(doc) && pageNumber >= 1 && pageNumber <= (doc.numPages || 0)) {
           const page = await doc.getPage(pageNumber);
           hydratedTextItems = await ensurePageTextColors(page, docKey, docRevision, pageNumber);
@@ -10303,7 +10308,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     }
     const doc =
       (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-      (await ensurePdfJsDoc(docKey));
+      (await ensurePdfJsDoc(docKey, 'column-ocr'));
     if (
       !doc ||
       isPdfDocDestroyed(doc) ||
