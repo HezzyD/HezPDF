@@ -358,21 +358,16 @@ export function saveCachedPrinterMarginInfo(info: ActivePrinterMarginInfo): void
   }
 }
 
-export function resolveEffectivePrintMarginsIn(
-  settings: DocumentPrintMarginSettings,
+export function resolvePrinterDetectedMarginsIn(
   printerInfo?: ActivePrinterMarginInfo | null
 ): PrintMarginSidesIn {
-  if (settings.source === 'custom') {
-    return sanitizePrintMarginSides(settings.customMarginsIn);
-  }
-
   const uniformFallback = clampPrintMarginIn(
     printerInfo?.printerMarginIn,
     DEFAULT_PRINTABLE_MARGIN_IN
   );
 
   const hw = printerInfo?.hardwareMarginIn;
-  if (hw && !printerInfo?.userOverrodePrinterMargin) {
+  if (hw) {
     const hasAnyValid =
       (typeof hw.top === 'number' && Number.isFinite(hw.top) && hw.top >= 0) ||
       (typeof hw.right === 'number' && Number.isFinite(hw.right) && hw.right >= 0) ||
@@ -396,6 +391,36 @@ export function resolveEffectivePrintMarginsIn(
   };
 }
 
+export function resolveCustomMarginsForSwitch(
+  settings: DocumentPrintMarginSettings
+): PrintMarginSidesIn {
+  const raw = settings?.customMarginsIn;
+  const hasSavedCustom =
+    Boolean(raw) &&
+    typeof raw.top === 'number' &&
+    Number.isFinite(raw.top) &&
+    typeof raw.right === 'number' &&
+    Number.isFinite(raw.right) &&
+    typeof raw.bottom === 'number' &&
+    Number.isFinite(raw.bottom) &&
+    typeof raw.left === 'number' &&
+    Number.isFinite(raw.left);
+  if (hasSavedCustom) {
+    return sanitizePrintMarginSides(raw);
+  }
+  return sanitizePrintMarginSides(loadDefaultPrintMarginSettings().customMarginsIn);
+}
+
+export function resolveEffectivePrintMarginsIn(
+  settings: DocumentPrintMarginSettings,
+  printerInfo?: ActivePrinterMarginInfo | null
+): PrintMarginSidesIn {
+  if (settings.source === 'custom') {
+    return sanitizePrintMarginSides(settings.customMarginsIn);
+  }
+  return resolvePrinterDetectedMarginsIn(printerInfo);
+}
+
 export function resolveEffectivePrintMarginsPt(
   settings: DocumentPrintMarginSettings,
   printerInfo?: ActivePrinterMarginInfo | null
@@ -407,6 +432,18 @@ export function resolveEffectivePrintMarginsPt(
     bottom: m.bottom * 72,
     left: m.left * 72,
   };
+}
+
+export function arePrintMarginSidesEqual(
+  a: PrintMarginSidesIn,
+  b: PrintMarginSidesIn
+): boolean {
+  return (
+    Math.abs(a.top - b.top) < 0.0005 &&
+    Math.abs(a.right - b.right) < 0.0005 &&
+    Math.abs(a.bottom - b.bottom) < 0.0005 &&
+    Math.abs(a.left - b.left) < 0.0005
+  );
 }
 
 export function arePrintMarginsUniform(margins: PrintMarginSidesIn): boolean {

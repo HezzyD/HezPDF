@@ -47,8 +47,11 @@ import type {
 import {
   type ActivePrinterMarginInfo,
   DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
+  DEFAULT_PRINTABLE_MARGIN_IN,
   formatPrintMarginsSummary,
+  resolveCustomMarginsForSwitch,
   resolveEffectivePrintMarginsIn,
+  resolvePrinterDetectedMarginsIn,
   saveCachedPrinterMarginInfo,
 } from '../utils/printMarginSettings';
 import { PrintMarginInputsGrid } from './PrintMarginInputsGrid';
@@ -3572,11 +3575,8 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   const scaleInputFocusedRef = useRef<boolean>(false);
   const [scaleFromPrintRegion, setScaleFromPrintRegion] = useState<boolean>(false);
 
-  // Free-typing local draft for Printer Margin (in)
+  // Legacy uniform margin fallback value (kept synced with unified 4-margin state)
   const marginIn = getSafePrinterMarginIn(settings.printerMarginIn);
-  const [marginDraft, setMarginDraft] = useState<string>(() => formatScaleNumber(marginIn));
-  const marginInputFocusedRef = useRef<boolean>(false);
-  const userEditedMarginInSessionRef = useRef<boolean>(false);
 
   // Native desktop printer discovery state (progressive enhancement; empty in browser mode)
   const desktopBridge = getDesktopBridge();
@@ -3703,7 +3703,6 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     lastSyncedQueueIdRef.current = '';
     lastSyncedQueueRangeRef.current = '';
     setScaleDraft(formatScaleNumber(settings.customScalePct));
-    setMarginDraft(formatScaleNumber(getSafePrinterMarginIn(settings.printerMarginIn)));
 
     const initialRasterPref = getEffectivePrintAsImagePreference(settings.printerName);
     setPrintAsImageRememberScope(initialRasterPref.scope);
@@ -3717,7 +3716,6 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     setModalPosition,
     commitCurrentAnchor,
     settings.customScalePct,
-    settings.printerMarginIn,
     settings.printerName,
     settings.printAsImage,
   ]);
@@ -3746,13 +3744,6 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     }
   }, [settings.customScalePct]);
 
-  // Sync marginDraft when printerMarginIn changes externally (preset load or printer auto-fill)
-  useEffect(() => {
-    if (!marginInputFocusedRef.current) {
-      setMarginDraft(formatScaleNumber(marginIn));
-    }
-  }, [marginIn]);
-
   // Sync copiesDraft when copies changes externally
   useEffect(() => {
     if (!copiesInputFocusedRef.current) {
@@ -3763,11 +3754,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   // Fetch native desktop printers when Print Studio opens (if desktop bridge provides listPrinters)
   useEffect(() => {
     if (!open) {
-      userEditedMarginInSessionRef.current = false;
       lastSyncedPrinterRef.current = '';
       return;
     }
-    userEditedMarginInSessionRef.current = false;
     lastSyncedPrinterRef.current = '';
     const desktop = getDesktopBridge();
     if (!desktop?.listPrinters) {
@@ -3814,8 +3803,6 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       return;
     }
     lastSyncedPrinterRef.current = targetName;
-    // Reset manual margin override flag on printer change so switching printers always picks up the new hardware margin
-    userEditedMarginInSessionRef.current = false;
 
     const cur = settingsRef.current;
     const patch: Partial<PrintSettings> = {};
@@ -3830,19 +3817,6 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       (!selectedDesktopPrinter.trays || !selectedDesktopPrinter.trays.includes(cur.paperTray))
     ) {
       patch.paperTray = '';
-    }
-    if (selectedDesktopPrinter.hardwareMarginIn) {
-      const m = selectedDesktopPrinter.hardwareMarginIn;
-      const vals = [m.top, m.right, m.bottom, m.left].filter(
-        (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
-      );
-      if (vals.length > 0) {
-        const maxMargin = getSafePrinterMarginIn(Number(Math.max(...vals).toFixed(3)));
-        setMarginDraft(formatScaleNumber(maxMargin));
-        if (Math.abs(getSafePrinterMarginIn(cur.printerMarginIn) - maxMargin) > 0.0005) {
-          patch.printerMarginIn = maxMargin;
-        }
-      }
     }
     const rasterPref = getEffectivePrintAsImagePreference(targetName);
     setPrintAsImageRememberScope(rasterPref.scope);
@@ -3868,10 +3842,10 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     () => ({
       printerName: selectedDesktopPrinter?.name || settings.printerName || null,
       hardwareMarginIn: selectedDesktopPrinter?.hardwareMarginIn ?? null,
-      printerMarginIn: marginIn,
-      userOverrodePrinterMargin: userEditedMarginInSessionRef.current,
+      printerMarginIn: detectedHardwareMarginIn ?? DEFAULT_PRINTABLE_MARGIN_IN,
+      userOverrodePrinterMargin: false,
     }),
-    [selectedDesktopPrinter, settings.printerName, marginIn]
+    [selectedDesktopPrinter, settings.printerName, detectedHardwareMarginIn]
   );
 
   useEffect(() => {
@@ -3880,10 +3854,39 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     onActivePrinterMarginInfoChange?.(activePrinterMarginInfo);
   }, [open, activePrinterMarginInfo, onActivePrinterMarginInfoChange]);
 
+  const printerDetectedMarginsIn = useMemo<PrintMarginSidesIn>(
+    () => resolvePrinterDetectedMarginsIn(activePrinterMarginInfo),
+    [activePrinterMarginInfo]
+  );
+
   const resolvedMarginsIn = useMemo<PrintMarginSidesIn>(
     () => resolveEffectivePrintMarginsIn(printMarginSettings, activePrinterMarginInfo),
     [printMarginSettings, activePrinterMarginInfo]
   );
+
+  const effectiveUniformMarginIn = useMemo<number>(
+    () =>
+      getSafePrinterMarginIn(
+        Math.max(
+          resolvedMarginsIn.top,
+          resolvedMarginsIn.right,
+          resolvedMarginsIn.bottom,
+          resolvedMarginsIn.left
+        )
+      ),
+    [resolvedMarginsIn]
+  );
+
+  // Keep PrintSettings.printerMarginIn synced with the unified resolved margins for printing & Print Region
+  useEffect(() => {
+    if (!open) return;
+    if (Math.abs(marginIn - effectiveUniformMarginIn) > 0.0005) {
+      onChangeSettingsRef.current({
+        ...settingsRef.current,
+        printerMarginIn: effectiveUniformMarginIn,
+      });
+    }
+  }, [open, marginIn, effectiveUniformMarginIn]);
 
   const driverPaperSizes = useMemo<PrintCustomPaperSize[]>(() => {
     const raw = selectedDesktopPrinter?.paperSizes;
@@ -5316,12 +5319,24 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     });
   };
 
-  // Update editable printer margin in real time (synced between Print Region overlay & Advanced panel)
+  // Update margin in real time from Print Region inline chip (synced with unified 4-margin state)
   const handleChangePrinterMarginIn = (nextMargin: number) => {
-    userEditedMarginInSessionRef.current = true;
     const clamped = getSafePrinterMarginIn(nextMargin);
-    setMarginDraft(formatScaleNumber(clamped));
     updateSettings({ printerMarginIn: clamped });
+    onChangePrintMarginSettings?.({
+      ...printMarginSettings,
+      source: 'custom',
+      customMarginsIn: {
+        top: clamped,
+        right: clamped,
+        bottom: clamped,
+        left: clamped,
+      },
+      linkTopBottom: true,
+      linkLeftRight: true,
+      linkAll: true,
+      customLinked: true,
+    });
   };
 
   // Switch active native desktop printer (margin, tray & duplex sync automatically via lastSyncedPrinterRef effect)
@@ -5667,9 +5682,6 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                               }
                               setScaleFromPrintRegion(false);
                               setScaleDraft(formatScaleNumber(cloned.customScalePct));
-                              setMarginDraft(
-                                formatScaleNumber(getSafePrinterMarginIn(cloned.printerMarginIn))
-                              );
                               onChangeSettings(cloned);
                               setLeftPaneView('settings');
                             };
@@ -6862,131 +6874,86 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                             Print Margins
                           </div>
                           <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-2.5">
-                            <div className="space-y-1">
-                              <div className="flex items-center justify-between gap-2">
-                                <label
-                                  htmlFor="hez-studio-printer-margin"
-                                  className="text-[11px] font-medium text-slate-700"
+                            {/* Margin Source Selector: From Printer vs Custom */}
+                            <div className="space-y-1.5">
+                              <div className="grid grid-cols-2 gap-1 p-0.5 rounded-md bg-white border border-slate-200">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onChangePrintMarginSettings?.({
+                                      ...printMarginSettings,
+                                      source: 'printer',
+                                    })
+                                  }
+                                  className={`py-1 px-2 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                                    printMarginSettings.source === 'printer'
+                                      ? 'bg-blue-50 text-blue-700 shadow-2xs border border-blue-200/80'
+                                      : 'text-slate-600 hover:text-slate-900'
+                                  }`}
                                 >
-                                  Printer Margin (in)
-                                </label>
-                                <div className="relative flex items-center">
-                                  <input
-                                    id="hez-studio-printer-margin"
-                                    type="number"
-                                    step="any"
-                                    min="0"
-                                    max="2"
-                                    value={marginDraft}
-                                    onFocus={(e) => {
-                                      marginInputFocusedRef.current = true;
-                                      e.currentTarget.select();
-                                    }}
-                                    onChange={(e) => {
-                                      const raw = e.target.value;
-                                      setMarginDraft(raw);
-                                      const parsed = parseFloat(raw);
-                                      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
-                                        userEditedMarginInSessionRef.current = true;
-                                        updateSettings({
-                                          printerMarginIn: Math.round(parsed * 1000) / 1000,
-                                        });
-                                      }
-                                    }}
-                                    onBlur={() => {
-                                      marginInputFocusedRef.current = false;
-                                      const parsed = parseFloat(marginDraft);
-                                      if (Number.isFinite(parsed) && parsed >= 0) {
-                                        userEditedMarginInSessionRef.current = true;
-                                        const clamped = Math.max(
-                                          0,
-                                          Math.min(2, Math.round(parsed * 1000) / 1000)
-                                        );
-                                        setMarginDraft(formatScaleNumber(clamped));
-                                        updateSettings({ printerMarginIn: clamped });
-                                      } else {
-                                        setMarginDraft(formatScaleNumber(marginIn));
-                                      }
-                                    }}
-                                    aria-label="Printer margin in inches"
-                                    className="w-[72px] pl-2 pr-4 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                                  />
-                                  <span className="absolute right-1.5 text-[11px] text-slate-400 pointer-events-none">
-                                    &quot;
-                                  </span>
-                                </div>
+                                  From Printer
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onChangePrintMarginSettings?.({
+                                      ...printMarginSettings,
+                                      source: 'custom',
+                                      customMarginsIn:
+                                        resolveCustomMarginsForSwitch(printMarginSettings),
+                                    })
+                                  }
+                                  className={`py-1 px-2 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                                    printMarginSettings.source === 'custom'
+                                      ? 'bg-blue-50 text-blue-700 shadow-2xs border border-blue-200/80'
+                                      : 'text-slate-600 hover:text-slate-900'
+                                  }`}
+                                >
+                                  Custom
+                                </button>
                               </div>
-                              {detectedHardwareMarginIn !== null && (
-                                <p className="text-[11px] text-blue-700/90 leading-snug">
-                                  Detected from printer: {formatScaleNumber(detectedHardwareMarginIn)}
-                                  &quot;
-                                </p>
-                              )}
+
+                              <p className="text-[11px] text-blue-700/90 leading-snug tabular-nums">
+                                Margin detected from printer:{' '}
+                                {formatPrintMarginsSummary(printerDetectedMarginsIn)}
+                              </p>
                             </div>
 
-                            {/* Margin Source Selector: From Printer vs Custom */}
-                            <div className="grid grid-cols-2 gap-1 p-0.5 rounded-md bg-white border border-slate-200">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onChangePrintMarginSettings?.({
-                                    ...printMarginSettings,
-                                    source: 'printer',
-                                  })
+                            {/* Unified 3-Chain-Link 4-Margin Grid (always visible under From Printer & Custom) */}
+                            <div className="p-2 rounded-md bg-white border border-slate-200">
+                              <PrintMarginInputsGrid
+                                margins={
+                                  printMarginSettings.source === 'custom'
+                                    ? printMarginSettings.customMarginsIn
+                                    : printerDetectedMarginsIn
                                 }
-                                className={`py-1 px-2 text-[11px] font-medium rounded transition-colors cursor-pointer ${
-                                  printMarginSettings.source === 'printer'
-                                    ? 'bg-blue-50 text-blue-700 shadow-2xs border border-blue-200/80'
-                                    : 'text-slate-600 hover:text-slate-900'
-                                }`}
-                              >
-                                From Printer
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
+                                linkTopBottom={printMarginSettings.linkTopBottom}
+                                linkLeftRight={printMarginSettings.linkLeftRight}
+                                linkAll={printMarginSettings.linkAll}
+                                onChangeMargins={(nextMargins) =>
                                   onChangePrintMarginSettings?.({
                                     ...printMarginSettings,
                                     source: 'custom',
+                                    customMarginsIn: nextMargins,
                                   })
                                 }
-                                className={`py-1 px-2 text-[11px] font-medium rounded transition-colors cursor-pointer ${
-                                  printMarginSettings.source === 'custom'
-                                    ? 'bg-blue-50 text-blue-700 shadow-2xs border border-blue-200/80'
-                                    : 'text-slate-600 hover:text-slate-900'
-                                }`}
-                              >
-                                Custom
-                              </button>
+                                onChangeLinks={(nextLinks, syncedMargins) =>
+                                  onChangePrintMarginSettings?.({
+                                    ...printMarginSettings,
+                                    ...(syncedMargins
+                                      ? {
+                                          source: 'custom',
+                                          customMarginsIn: syncedMargins,
+                                        }
+                                      : {}),
+                                    linkTopBottom: nextLinks.linkTopBottom,
+                                    linkLeftRight: nextLinks.linkLeftRight,
+                                    linkAll: nextLinks.linkAll,
+                                    customLinked: nextLinks.linkAll,
+                                  })
+                                }
+                              />
                             </div>
-
-                            {/* Custom 3-Chain-Link Margin Grid */}
-                            {printMarginSettings.source === 'custom' && (
-                              <div className="p-2 rounded-md bg-white border border-slate-200">
-                                <PrintMarginInputsGrid
-                                  margins={printMarginSettings.customMarginsIn}
-                                  linkTopBottom={printMarginSettings.linkTopBottom}
-                                  linkLeftRight={printMarginSettings.linkLeftRight}
-                                  linkAll={printMarginSettings.linkAll}
-                                  onChangeMargins={(nextMargins) =>
-                                    onChangePrintMarginSettings?.({
-                                      ...printMarginSettings,
-                                      customMarginsIn: nextMargins,
-                                    })
-                                  }
-                                  onChangeLinks={(nextLinks, syncedMargins) =>
-                                    onChangePrintMarginSettings?.({
-                                      ...printMarginSettings,
-                                      linkTopBottom: nextLinks.linkTopBottom,
-                                      linkLeftRight: nextLinks.linkLeftRight,
-                                      linkAll: nextLinks.linkAll,
-                                      customLinked: nextLinks.linkAll,
-                                      ...(syncedMargins ? { customMarginsIn: syncedMargins } : {}),
-                                    })
-                                  }
-                                />
-                              </div>
-                            )}
 
                             {/* Print Margin Checkboxes */}
                             <div className="space-y-1.5 pt-2 border-t border-slate-200/80">
@@ -7510,7 +7477,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                       docHIn={docHIn}
                       paperWIn={paperWIn}
                       paperHIn={paperHIn}
-                      printerMarginIn={marginIn}
+                      printerMarginIn={effectiveUniformMarginIn}
                       marginsIn={resolvedMarginsIn}
                       effectiveScalePct={effectiveScalePct}
                       pagePlacement={effectivePagePlacement}
@@ -7955,7 +7922,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                 docHIn={docHIn}
                 paperWIn={paperWIn}
                 paperHIn={paperHIn}
-                printerMarginIn={marginIn}
+                printerMarginIn={effectiveUniformMarginIn}
                 marginsIn={resolvedMarginsIn}
                 effectiveScalePct={effectiveScalePct}
                 pagePlacement={effectivePagePlacement}
@@ -8026,7 +7993,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         paperSizeId={settings.paperSizeId}
         customPaperSizes={customPaperSizes}
         driverPaperSizes={driverPaperSizes}
-        printerMarginIn={marginIn}
+        printerMarginIn={effectiveUniformMarginIn}
         marginsIn={resolvedMarginsIn}
         orientation={settings.orientation}
         autoRotate={settings.autoRotate}

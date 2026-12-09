@@ -3,6 +3,7 @@ import { Link, Unlink } from 'lucide-react';
 import type { PrintMarginEdge, PrintMarginLinkState, PrintMarginSidesIn } from '../types/pdf';
 import {
   applyPrintMarginValueWithLinks,
+  arePrintMarginSidesEqual,
   clampPrintMarginIn,
   formatPrintMarginIn,
   normalizePrintMarginLinks,
@@ -28,7 +29,7 @@ const SIDE_META: Record<PrintMarginEdge, { label: string; aria: string }> = {
 };
 
 const LINK_BUTTON_ACTIVE_CLASS =
-  'bg-blue-50 border-blue-500 text-blue-700 hover:bg-blue-100';
+  'bg-blue-50 border-blue-700 text-blue-700 hover:bg-blue-100';
 const LINK_BUTTON_INACTIVE_CLASS =
   'bg-white border-slate-300 text-slate-400 hover:text-slate-700 hover:bg-slate-50';
 
@@ -82,7 +83,9 @@ export const PrintMarginInputsGrid: React.FC<PrintMarginInputsGridProps> = ({
     const parsed = parseFloat(trimmed);
     if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
       const nextMargins = applyPrintMarginValueWithLinks(margins, links, side, parsed);
-      onChangeMargins(nextMargins);
+      if (!arePrintMarginSidesEqual(nextMargins, margins)) {
+        onChangeMargins(nextMargins);
+      }
     }
   };
 
@@ -93,7 +96,9 @@ export const PrintMarginInputsGrid: React.FC<PrintMarginInputsGridProps> = ({
       recordEditedSide(side);
       const clamped = clampPrintMarginIn(parsed, margins[side]);
       const nextMargins = applyPrintMarginValueWithLinks(margins, links, side, clamped);
-      onChangeMargins(nextMargins);
+      if (!arePrintMarginSidesEqual(nextMargins, margins)) {
+        onChangeMargins(nextMargins);
+      }
       setDrafts({
         top: formatPrintMarginIn(nextMargins.top),
         right: formatPrintMarginIn(nextMargins.right),
@@ -155,7 +160,7 @@ export const PrintMarginInputsGrid: React.FC<PrintMarginInputsGridProps> = ({
                 e.currentTarget.blur();
               }
             }}
-            className={`w-full pl-1.5 pr-4 ${inputHeightClass} text-right font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500 disabled:bg-slate-100 disabled:text-slate-400 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none`}
+            className={`w-full pl-1.5 pr-4 ${inputHeightClass} text-right font-mono tabular-nums bg-white border border-slate-300 hover:border-blue-700/50 rounded-md focus:outline-none focus:border-blue-700 focus:ring-2 focus:ring-blue-700/20 active:border-blue-700 transition-colors disabled:bg-slate-100 disabled:text-slate-400 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none`}
           />
           <span className="absolute right-1.5 text-[10px] text-slate-400 pointer-events-none">
             &quot;
@@ -165,9 +170,9 @@ export const PrintMarginInputsGrid: React.FC<PrintMarginInputsGridProps> = ({
     );
   };
 
-  const tbStroke = links.linkTopBottom ? '#2563EB' : '#94A3B8';
-  const lrStroke = links.linkLeftRight ? '#2563EB' : '#94A3B8';
-  const allStroke = links.linkAll ? '#2563EB' : '#94A3B8';
+  const tbStroke = links.linkTopBottom ? '#1D4ED8' : '#94A3B8';
+  const lrStroke = links.linkLeftRight ? '#1D4ED8' : '#94A3B8';
+  const allStroke = links.linkAll ? '#1D4ED8' : '#94A3B8';
 
   return (
     <div className="grid grid-cols-[1fr_28px_1fr] items-stretch">
