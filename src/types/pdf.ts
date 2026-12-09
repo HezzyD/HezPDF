@@ -654,6 +654,7 @@ export interface ToolSnapOffsetPreference {
 export interface SnapOffsetSettings {
   typewriter: ToolSnapOffsetPreference;
   signature: ToolSnapOffsetPreference;
+  typewriterTabIndentIn: number; // Smart-alignment Tab distance from left edge of writing line (in inches)
 }
 
 export interface SnapProximitySettings {

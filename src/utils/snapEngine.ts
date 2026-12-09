@@ -19,6 +19,7 @@ import {
   VectorLineSnapTarget,
 } from '../types/pdf';
 import { expandTabsInString, measureSingleLineWithTabs } from './richText';
+import { normalizeToStandardPdfFontFamily } from './styleCapabilities';
 import {
   computeTypewriterFitScale,
   getTypewriterBaselineOffsetPt,
@@ -34,7 +35,19 @@ export const SCREEN_SNAP_THRESHOLD_PX = 10;
 export const DEFAULT_SNAP_OFFSET_SETTINGS: SnapOffsetSettings = {
   typewriter: { underscoreOffsetPct: 0, vectorOffsetPct: 0 },
   signature: { underscoreOffsetPct: 0, vectorOffsetPct: 0 },
+  typewriterTabIndentIn: 0.25,
 };
+
+export function resolveTypewriterTabIndentPt(
+  snapOffsetSettings?: SnapOffsetSettings
+): number {
+  const rawIn = snapOffsetSettings?.typewriterTabIndentIn;
+  const inches =
+    typeof rawIn === 'number' && Number.isFinite(rawIn)
+      ? Math.max(0, Math.min(4, rawIn))
+      : DEFAULT_SNAP_OFFSET_SETTINGS.typewriterTabIndentIn;
+  return inches * 72;
+}
 
 export const SIGNATURE_REF_TEXT_HEIGHT_PT = 15; // 12pt * 1.25 standard line height
 
@@ -3097,6 +3110,7 @@ export function solveTextAnnotationMoveSnap(params: {
   spaceBefore?: number;
   baselinePaddingPct?: number;
   textAlign?: 'left' | 'center' | 'right' | 'justify';
+  borderPt?: number;
   pageWidthPt: number;
   pageHeightPt: number;
   scale: number;
@@ -3125,6 +3139,7 @@ export function solveTextAnnotationMoveSnap(params: {
     lineHeight = 1,
     spaceBefore = 0,
     textAlign = 'left',
+    borderPt = 0,
     pageWidthPt,
     pageHeightPt,
     scale,
@@ -3266,13 +3281,12 @@ export function solveTextAnnotationMoveSnap(params: {
     if (targetMatch.mode === 'writing-line' && smartAlign && useBaseline) {
       const lineStartPt = targetLine.startPt;
       const lineEndPt = targetLine.endPt;
-      const lineLenPt = Math.max(4, lineEndPt - lineStartPt);
       const lineMidPt = (lineStartPt + lineEndPt) / 2;
-      const tabOffsetPt = (fontSizePt / 12) * 18;
+      const tabOffsetPt = resolveTypewriterTabIndentPt(snapOffsetSettings);
       const tabXPt = lineStartPt + tabOffsetPt;
-      const centerZoneStartPt = lineStartPt + lineLenPt * 0.25;
       const minCenterClearancePt = Math.max(6, fontSizePt * 0.5);
-      const tabValid = tabXPt <= centerZoneStartPt - minCenterClearancePt;
+      const tabValid = tabOffsetPt > 0 && tabXPt <= lineMidPt - minCenterClearancePt;
+      const textEdgeInsetPt = 2 + Math.max(0, borderPt);
 
       let bestAnchorSnap: {
         dist: number;
@@ -3291,11 +3305,26 @@ export function solveTextAnnotationMoveSnap(params: {
       if (textAlign === 'center') {
         considerStop(xPt + wPt / 2, lineMidPt, lineMidPt - wPt / 2, 'Center');
       } else if (textAlign === 'right') {
-        considerStop(xPt + wPt, lineEndPt, lineEndPt - wPt, 'Right');
+        considerStop(
+          xPt + wPt - textEdgeInsetPt,
+          lineEndPt,
+          lineEndPt + textEdgeInsetPt - wPt,
+          'Right'
+        );
       } else {
-        considerStop(xPt, lineStartPt, lineStartPt, 'Left');
+        considerStop(
+          xPt + textEdgeInsetPt,
+          lineStartPt,
+          lineStartPt - textEdgeInsetPt,
+          'Left'
+        );
         if (tabValid) {
-          considerStop(xPt, tabXPt, tabXPt, 'Tab');
+          considerStop(
+            xPt + textEdgeInsetPt,
+            tabXPt,
+            tabXPt - textEdgeInsetPt,
+            'Tab'
+          );
         }
       }
 
@@ -3454,16 +3483,20 @@ export function measureTypewriterTextWidthPt(
     const longest = expandedLines.reduce((m, l) => Math.max(m, l.length), 0);
     return Math.max(8, longest * fontSizePt * 0.56 * charScale);
   }
-  const fStyle = options?.fontStyle === 'italic' ? 'italic' : 'normal';
-  const fWeight = options?.fontWeight === 'bold' ? 'bold' : 'normal';
-  ctx.font = `${fStyle} ${fWeight} ${fontSizePt}px ${fontFamily || 'Helvetica, Arial, sans-serif'}`;
-  const tabStopWidth = Math.max(1, (ctx.measureText(' ').width + extraWord + extraChar) * 4 * charScale);
+  const fStyle = options?.fontStyle === 'italic' ? 'italic ' : '';
+  const fWeight = options?.fontWeight === 'bold' ? 'bold ' : '';
+  const resolvedFamily = normalizeToStandardPdfFontFamily(fontFamily);
+  ctx.font = `${fStyle}${fWeight}${fontSizePt}px ${resolvedFamily}`;
+  const tabStopWidth = Math.max(
+    8,
+    Math.max(2, ctx.measureText(' ').width) * 4 * charScale + extraWord * 4 + extraChar * 4
+  );
   let maxW = 0;
   for (const line of rawLines) {
     const w = measureSingleLineWithTabs(line, tabStopWidth, (chunk) => {
       const baseW = ctx.measureText(chunk).width;
       const spaceCount = (chunk.match(/ /g) || []).length;
-      return (baseW + Math.max(0, chunk.length - 1) * extraChar + spaceCount * extraWord) * charScale;
+      return baseW * charScale + Math.max(0, chunk.length - 1) * extraChar + spaceCount * extraWord;
     });
     if (w > maxW) maxW = w;
   }
@@ -3537,6 +3570,7 @@ export function solveSmartTypewriterSnap(params: {
   wordSpacing?: number;
   customPlaceholderText?: string;
   strokeWidth?: number;
+  borderPt?: number;
   targets: PageSnapTargets;
   useBaseline: boolean;
   useBelowText: boolean;
@@ -3567,6 +3601,7 @@ export function solveSmartTypewriterSnap(params: {
     wordSpacing,
     customPlaceholderText,
     strokeWidth = 1,
+    borderPt = 0,
     targets,
     useBaseline,
     useBelowText,
@@ -3631,7 +3666,13 @@ export function solveSmartTypewriterSnap(params: {
           wordSpacing,
         }
       );
-      const sampleW = Math.max(hasCustomText ? 8 : 16, Math.ceil(measuredPreviewW) + 5);
+      const boxBorderPt = Math.max(0, borderPt);
+      const padXPt = 4;
+      const caretBufferPt = Math.max(8, fontSizePt * 0.55);
+      const sampleW = Math.max(
+        24,
+        Math.ceil(measuredPreviewW) + padXPt + boxBorderPt * 2 + caretBufferPt
+      );
       const maxSymW = Math.max(8, Math.min(anchorXPt, pageWidthPt - anchorXPt) * 2);
       const boxWidthPt = Math.min(maxSymW, sampleW);
       const boxLeftPt = Math.max(0, anchorXPt - boxWidthPt / 2);
@@ -3799,19 +3840,23 @@ export function solveSmartTypewriterSnap(params: {
     });
 
     if (targetMatch.mode === 'writing-line' && smartAlign && useBaseline) {
-      const relX = Math.max(0, Math.min(1, (rawXPt - lineStartPt) / lineLenPt));
+      const lineMidPt = (lineStartPt + lineEndPt) / 2;
+      const tabOffsetPt = resolveTypewriterTabIndentPt(snapOffsetSettings);
+      const tabXPt = lineStartPt + tabOffsetPt;
+      const minCenterClearancePt = Math.max(6, fontSizePt * 0.5);
+      const tabValid = tabOffsetPt > 0 && tabXPt < lineMidPt - minCenterClearancePt;
+      const leftZoneEndPt = tabValid
+        ? Math.max(
+            lineStartPt + lineLenPt * 0.25,
+            Math.min(lineMidPt - minCenterClearancePt, tabXPt + 12)
+          )
+        : lineStartPt + lineLenPt * 0.25;
+      const rightZoneStartPt = lineStartPt + lineLenPt * 0.75;
 
-      if (relX <= 0.25) {
-        // Left 25% -> Left-Justified (with font-scaled 18pt quarter-inch tab stop)
+      if (rawXPt <= leftZoneEndPt) {
+        // Left zone -> Left-Justified (with persisted inch Tab stop)
         textAlign = 'left';
-        const tabOffsetPt = (fontSizePt / 12) * 18;
-        const tabXPt = lineStartPt + tabOffsetPt;
-        const centerZoneStartPt = lineStartPt + lineLenPt * 0.25;
-        const minCenterClearancePt = Math.max(6, fontSizePt * 0.5);
-        const tabAllowed =
-          tabXPt <= centerZoneStartPt - minCenterClearancePt &&
-          rawXPt >= tabXPt &&
-          rawXPt <= centerZoneStartPt - 2;
+        const tabAllowed = tabValid && rawXPt >= tabXPt;
 
         if (tabAllowed) {
           zone = 'tab';
@@ -3841,8 +3886,8 @@ export function solveSmartTypewriterSnap(params: {
           labelPlacement: 'below',
           labelAlign: 'start',
         });
-      } else if (relX < 0.75) {
-        // Middle 50% -> Center-Justified at target line midpoint
+      } else if (rawXPt < rightZoneStartPt) {
+        // Middle zone -> Center-Justified at target line midpoint
         textAlign = 'center';
         zone = 'center';
         anchorXPt = (lineStartPt + lineEndPt) / 2;
@@ -4021,23 +4066,30 @@ export function solveSmartTypewriterSnap(params: {
       wordSpacing,
     }
   );
+  const boxBorderPt = Math.max(0, borderPt);
+  const padSidePt = 2;
+  const padXPt = padSidePt * 2;
+  const textEdgeInsetPt = padSidePt + boxBorderPt;
+  const caretBufferPt = Math.max(8, fontSizePt * 0.55);
   const sampleW = Math.max(
-    hasCustomText ? 8 : 16,
-    Math.ceil(measuredPreviewW) + 5
+    24,
+    Math.ceil(measuredPreviewW) + padXPt + boxBorderPt * 2 + caretBufferPt
   );
   let boxLeftPt = anchorXPt;
   let boxWidthPt = sampleW;
 
   if (textAlign === 'left') {
-    boxLeftPt = Math.max(0, Math.min(pageWidthPt - 8, anchorXPt));
+    boxLeftPt = Math.max(0, Math.min(pageWidthPt - 8, anchorXPt - textEdgeInsetPt));
     boxWidthPt = Math.min(pageWidthPt - boxLeftPt, sampleW);
   } else if (textAlign === 'center') {
     const maxSymW = Math.max(8, Math.min(anchorXPt, pageWidthPt - anchorXPt) * 2);
     boxWidthPt = Math.min(maxSymW, sampleW);
     boxLeftPt = Math.max(0, anchorXPt - boxWidthPt / 2);
   } else {
-    boxWidthPt = Math.min(Math.max(8, anchorXPt), sampleW);
-    boxLeftPt = Math.max(0, anchorXPt - boxWidthPt);
+    // Right-aligned: inner right text edge sits flush at anchorXPt
+    const targetRightEdgePt = Math.min(pageWidthPt, anchorXPt + textEdgeInsetPt);
+    boxWidthPt = Math.min(Math.max(8, targetRightEdgePt), sampleW);
+    boxLeftPt = Math.max(0, targetRightEdgePt - boxWidthPt);
   }
 
   const previewLineCount = Math.max(1, (placeholderText || '').split('\n').length);

@@ -105,6 +105,21 @@ export function isTypewriterEmptyOrPhantomNewline(text?: string): boolean {
   return cleaned.length === 0 || cleaned === '\n';
 }
 
+/**
+ * Bottom vertical clearance (in PDF pt at scale 1) below the last line so glyph descenders
+ * (`y`, `j`, `g`, `p`, `q`) and the editing caret are never clipped when `lineHeight` is tight
+ * (e.g. 1.0), without shifting the top edge or line-1 baseline.
+ */
+export function getTypewriterDescenderBufferPt(
+  fontSizePt: number,
+  lineHeight = 1
+): number {
+  const safeFont = Math.max(4, fontSizePt || 12);
+  const lh = Math.max(0.8, lineHeight || 1);
+  const extraRatio = Math.max(0.14, 1.28 - lh);
+  return Math.max(2.5, safeFont * extraRatio);
+}
+
 export function computeTypewriterInitialHeightPt(
   style: AnnotationStyle,
   text?: string
@@ -112,12 +127,14 @@ export function computeTypewriterInitialHeightPt(
   const fontSizePt = Math.max(4, style.fontSize || 12);
   const lh = Math.max(0.8, style.lineHeight ?? 1);
   const borderPt = getTypewriterBorderPt(style);
+  const descenderPadPt = getTypewriterDescenderBufferPt(fontSizePt, lh);
   const lineCount = isTypewriterEmptyOrPhantomNewline(text)
     ? 1
     : Math.max(1, (text || '').split('\n').length);
   return Math.max(
     6,
     lineCount * (fontSizePt * lh + (style.spaceBefore ?? 0) + (style.spaceAfter ?? 0)) +
+      descenderPadPt +
       borderPt * 2
   );
 }
@@ -274,7 +291,11 @@ export function measureTypewriterContentAtScale1Pt(annot: PdfAnnotation): {
   const spaceAfterPt = style.spaceAfter ?? 0;
 
   if (isTypewriterEmptyOrPhantomNewline(annot.text)) {
-    const singleLineH = Math.max(4, effBaseFontPt * lh + spaceBeforePt + spaceAfterPt);
+    const descenderPadPt = getTypewriterDescenderBufferPt(effBaseFontPt, lh);
+    const singleLineH = Math.max(
+      4,
+      effBaseFontPt * lh + spaceBeforePt + spaceAfterPt + descenderPadPt
+    );
     return { contentW: indentPt, contentH: singleLineH, lineCount: 1 };
   }
 
@@ -283,6 +304,7 @@ export function measureTypewriterContentAtScale1Pt(annot: PdfAnnotation): {
   const lineCount = Math.max(1, runLines.length);
 
   let totalLinesH = 0;
+  let lastLineMaxFontPt = effBaseFontPt;
   for (const line of runLines) {
     let maxLineFontPt = effBaseFontPt;
     for (const seg of line) {
@@ -296,8 +318,13 @@ export function measureTypewriterContentAtScale1Pt(annot: PdfAnnotation): {
       }
     }
     totalLinesH += maxLineFontPt * lh;
+    lastLineMaxFontPt = maxLineFontPt;
   }
-  const contentH = Math.max(4, totalLinesH + lineCount * (spaceBeforePt + spaceAfterPt));
+  const descenderPadPt = getTypewriterDescenderBufferPt(lastLineMaxFontPt, lh);
+  const contentH = Math.max(
+    4,
+    totalLinesH + lineCount * (spaceBeforePt + spaceAfterPt) + descenderPadPt
+  );
 
   const domW = measureContentWidthDomPt(annot);
   const canvasW = measureContentWidthCanvasPt(annot);
@@ -429,7 +456,7 @@ function measurePlaceholderFloorWidthPt(annot: PdfAnnotation): number {
     ctx.font = `${fStyle}${fWeight}${fontPt}px ${normalizeToStandardPdfFontFamily(annot.style.fontFamily)}`;
     sampleW = ctx.measureText('Sample').width;
   }
-  return Math.max(24, Math.ceil(sampleW) + 5 + borderPt * 2);
+  return Math.max(24, Math.ceil(sampleW) + 8 + borderPt * 2);
 }
 
 export function normalizeTypewriterRotationDeg(deg?: number): 0 | 90 | 180 | 270 {
@@ -614,7 +641,7 @@ export function computeTypewriterTypingPatch(
   const borderPt = getTypewriterBorderPt(nextAnnot.style);
   const padXPt = 4;
   const effFontPt = getMaxTypewriterFontPt(nextAnnot) * activeScale;
-  const caretBufferPt = Math.max(4, effFontPt * 0.45);
+  const caretBufferPt = Math.max(8, effFontPt * 0.55);
 
   const prevContent = measureTypewriterContentAtScale1Pt(prevAnnot);
   const nextContent = measureTypewriterContentAtScale1Pt(nextAnnot);
@@ -885,7 +912,7 @@ export function applyTypewriterLayoutAfterStyleChange(
   const borderPt = getTypewriterBorderPt(resetShrinkAnnot.style);
   const content = measureTypewriterContentAtScale1Pt(resetShrinkAnnot);
   const effFontPt = getMaxTypewriterFontPt(resetShrinkAnnot);
-  const caretBufferPt = Math.max(4, effFontPt * 0.45);
+  const caretBufferPt = Math.max(8, effFontPt * 0.55);
   const minEmptyWPt = measurePlaceholderFloorWidthPt(resetShrinkAnnot);
 
   const targetWPt = Math.max(
@@ -961,7 +988,7 @@ export function computeTypewriterFitBoxPatch(
   const padXPt = 4;
   const content = measureTypewriterContentAtScale1Pt(annot);
   const effFontPt = getMaxTypewriterFontPt(annot);
-  const caretBufferPt = Math.max(4, effFontPt * 0.45);
+  const caretBufferPt = Math.max(8, effFontPt * 0.55);
   const emptyMinWPt = measurePlaceholderFloorWidthPt(annot);
 
   const hasText = Boolean((annot.text || '').length);
