@@ -318,6 +318,12 @@ export interface HezPdfDesktopBridge {
   onSearchIndexProgress?: (
     cb: (payload: DesktopSearchIndexProgress) => void
   ) => Promise<() => void>;
+  // TODO(linux): fallback when clipboard sequence tracking is unavailable
+  getClipboardSequenceNumber?: () => Promise<number | null>;
+}
+
+interface TauriInternalsInvokeLike {
+  invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 }
 
 declare global {
@@ -326,10 +332,42 @@ declare global {
   }
 }
 
+export async function getClipboardSequenceNumber(): Promise<number | null> {
+  if (typeof window === 'undefined') return null;
+  const bridge = window.__HEZPDF_DESKTOP__;
+  // TODO(linux): fallback when clipboard sequence tracking is unavailable
+  if (bridge?.platform && bridge.platform !== 'windows') {
+    return null;
+  }
+  const invoke =
+    (window as unknown as { __TAURI_INTERNALS__?: TauriInternalsInvokeLike }).__TAURI_INTERNALS__
+      ?.invoke ??
+    (window as unknown as { __TAURI__?: { core?: TauriInternalsInvokeLike } }).__TAURI__?.core
+      ?.invoke;
+  if (typeof invoke !== 'function') {
+    return null;
+  }
+  try {
+    const seq = await invoke<number | null>('get_clipboard_sequence_number');
+    return typeof seq === 'number' && Number.isFinite(seq) ? seq : null;
+  } catch {
+    return null;
+  }
+}
+
+export const desktopBridge: {
+  getClipboardSequenceNumber?: () => Promise<number | null>;
+} = {
+  getClipboardSequenceNumber,
+};
+
 export function getDesktopBridge(): HezPdfDesktopBridge | null {
   if (typeof window === 'undefined') return null;
   const bridge = window.__HEZPDF_DESKTOP__;
   if (bridge && bridge.isDesktop === true) {
+    if (typeof bridge.getClipboardSequenceNumber !== 'function') {
+      bridge.getClipboardSequenceNumber = getClipboardSequenceNumber;
+    }
     return bridge;
   }
   return null;

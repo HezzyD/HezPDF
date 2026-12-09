@@ -3714,10 +3714,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 type="button"
                 title={
                   activeTool === 'text-select' && columnSelectMode === 'single'
-                    ? 'Column Select active — Drag a rectangle to extract a column (Esc to return to standard Text Select)'
+                    ? 'Area Select active — Drag a rectangle to extract text (Esc to return to standard Text Select)'
                     : activeTool === 'text-select' && columnSelectMode === 'multi'
                     ? 'Select Multiple Columns active — Drag across tables to auto-split or add columns (Esc to exit)'
-                    : 'Select Text — Drag to select text, or hold Alt + drag for Column Select'
+                    : 'Select Text — Drag over text to select, or drag blank space / hold Alt + drag for Area Select'
                 }
                 onClick={() => {
                   setTextColumnMenuOpen(false);
@@ -3741,13 +3741,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <span>Text</span>
                 {activeTool === 'text-select' && columnSelectMode !== 'none' && (
                   <span className="inline-flex items-center justify-center px-1 h-[13px] rounded bg-blue-600 text-white text-[9px] font-bold leading-none">
-                    {columnSelectMode === 'multi' ? 'M' : 'C'}
+                    {columnSelectMode === 'multi' ? 'M' : 'A'}
                   </span>
                 )}
               </button>
               <button
                 type="button"
-                aria-label="Text and column selection modes"
+                aria-label="Text and area selection modes"
                 title="Text Selection Mode, Copy Format & Options"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -3838,7 +3838,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         </svg>
                       </span>
                       <span className="flex-1 font-medium text-[11.5px] leading-tight">
-                        Column Select
+                        Area Select
                       </span>
                       {activeTool === 'text-select' && columnSelectMode === 'single' ? (
                         <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
@@ -3980,7 +3980,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         type="button"
                         role="menuitemcheckbox"
                         aria-checked={textSelectIncludeTextAnnots}
-                        title="Applies to Standard Text & Column Select"
+                        title="Applies to Standard Text & Area Select"
                         onClick={() => {
                           onToggleTextSelectIncludeTextAnnots?.();
                         }}
@@ -4000,7 +4000,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             Include Typewriter &amp; Textbox
                           </div>
                           <div className="mt-0.5 text-[10px] leading-snug text-slate-400">
-                            Applies to Standard Text &amp; Column Select
+                            Applies to Standard Text &amp; Area Select
                           </div>
                         </div>
                       </button>
