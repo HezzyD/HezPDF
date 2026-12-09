@@ -21,7 +21,6 @@ import type {
   PdfDocumentTab,
   PrintHistoryEntry,
   SearchMatch,
-  StraightenInspectionState,
   StructuralCacheOp,
   StructuralUndoPayload,
   UndoHistoryEntry,
@@ -175,9 +174,6 @@ export interface UseStructuralPageOpsParams {
     >
   >;
   setPageTransformRevision: React.Dispatch<React.SetStateAction<number>>;
-  setStraightenInspectionByTab: React.Dispatch<
-    React.SetStateAction<Record<string, StraightenInspectionState | null>>
-  >;
   setIsBusy: React.Dispatch<React.SetStateAction<boolean>>;
   setPageModalMode: React.Dispatch<
     React.SetStateAction<'insert' | 'delete' | 'extract' | null>
@@ -314,7 +310,6 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     setPrevOcrDiagnosticsByTab,
     pageTransformHistoryByTabRef,
     setPageTransformRevision,
-    setStraightenInspectionByTab,
     setIsBusy,
     setPageModalMode,
     setInsertionModalOpen,
@@ -390,9 +385,6 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       );
       setPageTransformRevision((n) => n + 1);
     }
-    setStraightenInspectionByTab((prev) =>
-      prev[tabId] ? { ...prev, [tabId]: null } : prev
-    );
   };
 
   const shiftAuxiliaryMetadataOnDelete = (
@@ -444,9 +436,6 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       );
       setPageTransformRevision((n) => n + 1);
     }
-    setStraightenInspectionByTab((prev) =>
-      prev[tabId] ? { ...prev, [tabId]: null } : prev
-    );
   };
 
   const remapAuxiliaryMetadataOnReorder = (
@@ -495,9 +484,6 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       pageTransformHistoryByTabRef.current[tabId] = remapRecordOnPageMap(tabHist, pageMap);
       setPageTransformRevision((n) => n + 1);
     }
-    setStraightenInspectionByTab((prev) =>
-      prev[tabId] ? { ...prev, [tabId]: null } : prev
-    );
   };
 
   // Page operations (Insert Blank / Merge / Insert Placement / Delete / Extract)

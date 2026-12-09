@@ -153,6 +153,9 @@ export function useDocumentOcrAndSearch({
   const ocrJobsByTabRef = useRef<Record<string, OcrJobState>>(ocrJobsByTab);
   ocrJobsByTabRef.current = ocrJobsByTab;
   const [postOcrHeadsUpByTab, setPostOcrHeadsUpByTab] = useState<Record<string, boolean>>({});
+  const [autoScanCompletePillByTab, setAutoScanCompletePillByTab] = useState<
+    Record<string, boolean>
+  >({});
   const [ocrDiagnosticsByTab, setOcrDiagnosticsByTab] = useState<
     Record<string, Record<number, OcrRunDiagnostics>>
   >({});
@@ -400,7 +403,8 @@ export function useDocumentOcrAndSearch({
       targetTabId: string,
       targetPages: number[],
       speedMode: OcrSpeedMode,
-      explicitSourceBytes?: Uint8Array
+      explicitSourceBytes?: Uint8Array,
+      options?: { fromAutoScan?: boolean }
     ) => {
       const targetTab =
         activeDocTabIdRef.current === targetTabId
@@ -420,6 +424,12 @@ export function useDocumentOcrAndSearch({
         delete next[targetTabId];
         return next;
       });
+      setAutoScanCompletePillByTab((prev) => {
+        if (!prev[targetTabId]) return prev;
+        const next = { ...prev };
+        delete next[targetTabId];
+        return next;
+      });
 
       setOcrJobsByTab((prev) => ({
         ...prev,
@@ -431,6 +441,7 @@ export function useDocumentOcrAndSearch({
           totalCount: sortedPages.length,
           activePageNumber: sortedPages[0] ?? null,
           status: 'running',
+          fromAutoScan: Boolean(options?.fromAutoScan),
         },
       }));
 
@@ -558,6 +569,9 @@ export function useDocumentOcrAndSearch({
 
         if (!abortCtrl.signal.aborted) {
           setPostOcrHeadsUpByTab((prev) => ({ ...prev, [targetTabId]: true }));
+          if (options?.fromAutoScan) {
+            setAutoScanCompletePillByTab((prev) => ({ ...prev, [targetTabId]: true }));
+          }
           showToast(
             `OCR completed for ${completedPagesCount} page${completedPagesCount === 1 ? '' : 's'}. Recognized text is now selectable & searchable.`
           );
@@ -1707,6 +1721,8 @@ export function useDocumentOcrAndSearch({
     ocrJobsByTabRef,
     postOcrHeadsUpByTab,
     setPostOcrHeadsUpByTab,
+    autoScanCompletePillByTab,
+    setAutoScanCompletePillByTab,
     ocrDiagnosticsByTab,
     setOcrDiagnosticsByTab,
     prevOcrDiagnosticsByTab,

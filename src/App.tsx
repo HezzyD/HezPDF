@@ -53,7 +53,6 @@ import {
   SearchMatch,
   SnapOffsetSettings,
   SnapProximitySettings,
-  StraightenInspectionState,
   TextSelectCopyFormat,
   ToolActivePresetMap,
   ToolCapLinkSettingsMap,
@@ -230,6 +229,16 @@ import { PdfPageCanvas } from './components/PdfPageCanvas';
 import { CachedGroupThumbnail, PagesFloatingPanel } from './components/PagesFloatingPanel';
 import { PageQueueWidget } from './components/PageQueueWidget';
 import { UiSnapSeamOverlay } from './components/UiSnapSeamOverlay';
+import { PageSizePillPopover, PageSizeSeamRow } from './components/PageSizeSeamPills';
+import {
+  PageSizePillPrefs,
+  doPageSizesDiffer,
+  formatPageSizeLabel,
+  loadPageSizePillPrefs,
+  mergePageSizePillPrefs,
+  pageDimensionToInches,
+  savePageSizePillPrefs,
+} from './utils/pageSizeFormat';
 import { sanitizePageQueues } from './utils/pageQueues';
 import {
   DEFAULT_BLUEPRINT_CACHE_SORT_ORDER,
@@ -294,7 +303,6 @@ import {
   SearchHighlightBar,
   SelectedSavedTextSelection,
   SnapSettingsModal,
-  StraightenInspectionBar,
 } from './components/ModalsAndDrawers';
 import {
   BASE_TIER_Z,
@@ -440,6 +448,7 @@ export default function App() {
     (v) => setTabUiFieldForTab(activeDocTabIdRef.current, 'fixScanModalOpen', v),
     [setTabUiFieldForTab]
   );
+  const [fixScanModalInitialMode, setFixScanModalInitialMode] = useState<'run' | 'revert'>('run');
 
   const ocrOptionsModalOpen = activeTabUi.ocrOptionsModalOpen;
   const setOcrOptionsModalOpen: React.Dispatch<React.SetStateAction<boolean>> = useCallback(
@@ -686,6 +695,31 @@ export default function App() {
   const [pageDimensions, setPageDimensions] = useState<Record<number, PageDimension>>({});
   const pageDimensionsRef = useRef<Record<number, PageDimension>>(pageDimensions);
   pageDimensionsRef.current = pageDimensions;
+  const [pageSizePillPrefs, setPageSizePillPrefs] = useState<PageSizePillPrefs>(() =>
+    loadPageSizePillPrefs()
+  );
+  const [pageSizePopover, setPageSizePopover] = useState<{
+    pillId: string;
+    anchorRect: DOMRect;
+  } | null>(null);
+  const handleChangePageSizePillPrefs = useCallback((patch: Partial<PageSizePillPrefs>) => {
+    setPageSizePillPrefs((prev) => {
+      const next = mergePageSizePillPrefs(prev, patch);
+      savePageSizePillPrefs(next);
+      return next;
+    });
+  }, []);
+  const handlePageSizePillClick = useCallback((anchorRect: DOMRect, pillId: string) => {
+    setPageSizePopover((prev) =>
+      prev && prev.pillId === pillId ? null : { pillId, anchorRect }
+    );
+  }, []);
+  const handleClosePageSizePopover = useCallback(() => {
+    setPageSizePopover(null);
+  }, []);
+  useEffect(() => {
+    setPageSizePopover(null);
+  }, [activeDocTabId]);
   const [importedPageGroups, setImportedPageGroups] = useState<ImportedPageGroup[]>([]);
   const importedPageGroupsRef = useRef<ImportedPageGroup[]>(importedPageGroups);
   importedPageGroupsRef.current = importedPageGroups;
@@ -1621,9 +1655,6 @@ export default function App() {
   const handleToggleCachePaused = useCallback(() => {
     setUserCachePaused((p) => !p);
   }, []);
-  const [straightenInspectionByTab, setStraightenInspectionByTab] = useState<
-    Record<string, StraightenInspectionState | null>
-  >({});
   const [deskewJobsByTab, setDeskewJobsByTab] = useState<Record<string, DeskewJobState>>({});
   const deskewJobsByTabRef = useRef<Record<string, DeskewJobState>>(deskewJobsByTab);
   deskewJobsByTabRef.current = deskewJobsByTab;
@@ -1997,7 +2028,6 @@ export default function App() {
     setSavedTextSelectionResetNonce,
     typewriterFromSavedTextRef,
     setPendingTypewriterText,
-    setStraightenInspectionByTab,
     clipboardModalOpen,
     setClipboardModalOpen,
     rotateModalOpen,
@@ -2160,6 +2190,8 @@ export default function App() {
     ocrJobsByTabRef,
     postOcrHeadsUpByTab,
     setPostOcrHeadsUpByTab,
+    autoScanCompletePillByTab,
+    setAutoScanCompletePillByTab,
     ocrDiagnosticsByTab,
     setOcrDiagnosticsByTab,
     prevOcrDiagnosticsByTab,
@@ -4870,7 +4902,6 @@ export default function App() {
     setDeskewDiagnosticsByTab,
     deskewBatchSummaryByTab,
     setDeskewBatchSummaryByTab,
-    isRevertingStraighten,
     rotationActivityStatus,
     cancelDeskewJobForTab,
     runWithDeskewPdfLock,
@@ -4878,12 +4909,6 @@ export default function App() {
     handleRotateCurrent,
     handleRevertAutoRotate,
     estimateAndStraightenPages,
-    handleToggleKeepAllWhenDone,
-    handleCycleStraightenPage,
-    handleKeepStraighten,
-    handleKeepAllStraighten,
-    handleRevertStraighten,
-    handleRevertAllStraighten,
     handleApplyRotateModal,
     handleRunFixScan,
     handleRevertScanFix,
@@ -4931,14 +4956,11 @@ export default function App() {
     setIsBusy,
     setRotateModalOpen,
     setFixScanModalOpen,
-    straightenInspectionByTab,
-    setStraightenInspectionByTab,
     deskewJobsByTab,
     setDeskewJobsByTab,
     pageTransformHistoryByTabRef,
     setPageTransformRevision,
     handleUndoRef,
-    jumpToPage,
     showToast,
     cancelOcrJobForTab,
     handleDetectedRasterLines,
@@ -5001,7 +5023,7 @@ export default function App() {
       setOcrJobsByTab(omitClosedTabs);
       setDeskewJobsByTab(omitClosedTabs);
       setPostOcrHeadsUpByTab(omitClosedTabs);
-      setStraightenInspectionByTab(omitClosedTabs);
+      setAutoScanCompletePillByTab(omitClosedTabs);
       setDeskewDiagnosticsByTab(omitClosedTabs);
       setDeskewBatchSummaryByTab(omitClosedTabs);
       setDirtyTabIds(omitClosedTabs);
@@ -5010,6 +5032,48 @@ export default function App() {
     },
     [cancelOcrJobForTab, cancelDeskewJobForTab, deletePersistedTabFilePath]
   );
+
+  const hasRevertableAutoScanEditsForActiveTab = useMemo(() => {
+    if (!activeDocTabId || !originalRawPdfBytes) return false;
+    void pageTransformRevision;
+    const activeDeskewDiags = deskewDiagnosticsByTab[activeDocTabId] || {};
+    const activeTabHist = pageTransformHistoryByTabRef.current[activeDocTabId] || {};
+    return (
+      Object.values(activeDeskewDiags).some(
+        (d) =>
+          !d.reverted &&
+          (d.outcome === 'straightened' ||
+            d.coarseRotationAppliedDeg !== 0 ||
+            Boolean(d.colorModeApplied && d.colorModeApplied !== 'none'))
+      ) ||
+      Object.values(activeTabHist).some(
+        (entry) =>
+          entry.coarseDeg !== 0 ||
+          Boolean(entry.isDeskewed) ||
+          Boolean(entry.isColorCleaned)
+      )
+    );
+  }, [activeDocTabId, deskewDiagnosticsByTab, originalRawPdfBytes, pageTransformRevision]);
+
+  useEffect(() => {
+    if (!activeDocTabId) return;
+    if (!autoScanCompletePillByTab[activeDocTabId]) return;
+    if (ocrJobsByTab[activeDocTabId]) return;
+    if (!hasRevertableAutoScanEditsForActiveTab) {
+      setAutoScanCompletePillByTab((prev) => {
+        if (!prev[activeDocTabId]) return prev;
+        const next = { ...prev };
+        delete next[activeDocTabId];
+        return next;
+      });
+    }
+  }, [
+    activeDocTabId,
+    autoScanCompletePillByTab,
+    hasRevertableAutoScanEditsForActiveTab,
+    ocrJobsByTab,
+    setAutoScanCompletePillByTab,
+  ]);
 
   // Reset active workspace state to clean landing drop zone when zero tabs remain
   const resetWorkspaceToCleanEmpty = useCallback(() => {
@@ -5825,8 +5889,13 @@ export default function App() {
       if (!res || res.cancelled) return;
       if (!docTabsRef.current.some((t) => t.id === tab.id)) return;
 
+      const autoScanModifiedPages =
+        res.straightenedCount > 0 || res.coarseRotatedCount > 0 || res.colorCleanedCount > 0;
+
       if (assessment.numPages <= 5) {
-        void startBackgroundOcrJob(tab.id, allPages, 'fast', res.workingBytes);
+        void startBackgroundOcrJob(tab.id, allPages, 'fast', res.workingBytes, {
+          fromAutoScan: autoScanModifiedPages,
+        });
       } else if (activeDocTabIdRef.current === tab.id) {
         setOcrOptionsDefaultSpeedMode('fast');
         setOcrOptionsModalOpen(true);
@@ -8361,7 +8430,6 @@ export default function App() {
     setPrevOcrDiagnosticsByTab,
     pageTransformHistoryByTabRef,
     setPageTransformRevision,
-    setStraightenInspectionByTab,
     setIsBusy,
     setPageModalMode,
     setInsertionModalOpen,
@@ -10979,6 +11047,7 @@ export default function App() {
         }}
         onOpenFixScanModal={() => {
           if (!pdfBytes) return;
+          setFixScanModalInitialMode('run');
           setFixScanModalOpen(true);
         }}
         ocrRunning={Boolean(activeDocTabId && ocrJobsByTab[activeDocTabId])}
@@ -11450,12 +11519,26 @@ export default function App() {
                 <div
                   style={{ transformOrigin: 'top left' }}
                   className={`w-full flex flex-col items-center justify-start gap-6 ${
-                    fitMode === 'fit-width' ? 'p-2' : 'p-12'
+                    fitMode === 'fit-width'
+                      ? pageSizePillPrefs.showFirstAndLast
+                        ? 'px-2 py-8'
+                        : 'p-2'
+                      : 'p-12'
                   }`}
                 >
                   {(() => {
                     const activeTabKey = activeDocTabId || 'default';
                     const vpClientW = viewportSize.width || viewportRef.current?.clientWidth || 0;
+                    const compactSeamPadding = fitMode === 'fit-width';
+                    const activeSeamPillId = pageSizePopover?.pillId ?? null;
+                    const firstPageSizeIn =
+                      pageSizePillPrefs.showFirstAndLast && numPages >= 1
+                        ? pageDimensionToInches(pageDimensions[1])
+                        : null;
+                    const lastPageSizeIn =
+                      pageSizePillPrefs.showFirstAndLast && numPages >= 1
+                        ? pageDimensionToInches(pageDimensions[numPages])
+                        : null;
                     const activeDomSel =
                       typeof window !== 'undefined' ? window.getSelection() : null;
                     const hasActiveDomSelection = Boolean(
@@ -11473,7 +11556,22 @@ export default function App() {
                           ? (activeDomSel.focusNode as HTMLElement)
                           : activeDomSel.focusNode.parentElement
                         : null;
-                    return Array.from({ length: numPages }, (_, i) => i + 1).map((pageNum) => {
+                    return (
+                      <>
+                        {firstPageSizeIn && (
+                          <PageSizeSeamRow
+                            key={`${activeTabKey}-seam-top`}
+                            seamKey="top"
+                            variant="top"
+                            compactHorizontalPadding={compactSeamPadding}
+                            position={pageSizePillPrefs.position}
+                            bottomLabel={formatPageSizeLabel(firstPageSizeIn, pageSizePillPrefs)}
+                            bottomPageNumber={1}
+                            activePillId={activeSeamPillId}
+                            onPillClick={handlePageSizePillClick}
+                          />
+                        )}
+                        {Array.from({ length: numPages }, (_, i) => i + 1).map((pageNum) => {
                       const pageEl = pageRefs.current[pageNum];
                       const hasSelectionOnPage = Boolean(
                         hasActiveDomSelection &&
@@ -11526,9 +11624,17 @@ export default function App() {
                               transform: `translate3d(${-pagePanX}px, 0, 0)`,
                             }
                           : basePageWrapperStyle;
+                      const curSizeIn = pageDimensionToInches(pageDimensions[pageNum]);
+                      const nextSizeIn =
+                        pageNum < numPages
+                          ? pageDimensionToInches(pageDimensions[pageNum + 1])
+                          : null;
+                      const showBetweenSeam = Boolean(
+                        curSizeIn && nextSizeIn && doPageSizesDiffer(curSizeIn, nextSizeIn)
+                      );
                       return (
+                        <React.Fragment key={`${activeDocTabId}-${pageNum}`}>
                         <div
-                          key={`${activeDocTabId}-${pageNum}`}
                           data-page-number={pageNum}
                           ref={(el) => {
                             pageRefs.current[pageNum] = el;
@@ -11671,8 +11777,38 @@ export default function App() {
                             />
                           )}
                         </div>
+                        {showBetweenSeam && curSizeIn && nextSizeIn && (
+                          <PageSizeSeamRow
+                            seamKey={`between-${pageNum}-${pageNum + 1}`}
+                            variant="between"
+                            compactHorizontalPadding={compactSeamPadding}
+                            position={pageSizePillPrefs.position}
+                            topLabel={formatPageSizeLabel(curSizeIn, pageSizePillPrefs)}
+                            bottomLabel={formatPageSizeLabel(nextSizeIn, pageSizePillPrefs)}
+                            topPageNumber={pageNum}
+                            bottomPageNumber={pageNum + 1}
+                            activePillId={activeSeamPillId}
+                            onPillClick={handlePageSizePillClick}
+                          />
+                        )}
+                        </React.Fragment>
                       );
-                    });
+                    })}
+                        {lastPageSizeIn && (
+                          <PageSizeSeamRow
+                            key={`${activeTabKey}-seam-bottom`}
+                            seamKey="bottom"
+                            variant="bottom"
+                            compactHorizontalPadding={compactSeamPadding}
+                            position={pageSizePillPrefs.position}
+                            topLabel={formatPageSizeLabel(lastPageSizeIn, pageSizePillPrefs)}
+                            topPageNumber={numPages}
+                            activePillId={activeSeamPillId}
+                            onPillClick={handlePageSizePillClick}
+                          />
+                        )}
+                      </>
+                    );
                   })()}
                 </div>
               ) : (
@@ -11681,6 +11817,12 @@ export default function App() {
                 </div>
               )}
               </div>
+              <PageSizePillPopover
+                anchorRect={pageSizePopover?.anchorRect ?? null}
+                prefs={pageSizePillPrefs}
+                onChangePrefs={handleChangePageSizePillPrefs}
+                onClose={handleClosePageSizePopover}
+              />
 
               {(() => {
                 const vpClientW = viewportSize.width || viewportRef.current?.clientWidth || 0;
@@ -11928,26 +12070,57 @@ export default function App() {
           {/* Unified Bottom-Right Non-Blocking Progress Stack (OCR, Deskew, Background Activity Pill) */}
           <div
             style={{ zIndex: BASE_TIER_Z.SEARCH_BAR }}
-            className={`pointer-events-none fixed right-5 flex flex-col items-end gap-2 ${
-              activeDocTabId && straightenInspectionByTab[activeDocTabId]
-                ? 'bottom-44 lg:bottom-4'
-                : 'bottom-4'
-            }`}
+            className="pointer-events-none fixed right-5 bottom-4 flex flex-col items-end gap-2"
           >
-            {activeDocTabId && ocrJobsByTab[activeDocTabId] && (
-              <OcrProgressCard
-                stacked={true}
-                job={ocrJobsByTab[activeDocTabId]}
-                dragResetKey={`${activeDocTabId}:${floatingWindowResetNonce}`}
-                onCancel={() => cancelOcrJobForTab(activeDocTabId)}
-              />
-            )}
+            {activeDocTabId &&
+              (ocrJobsByTab[activeDocTabId] ||
+                (autoScanCompletePillByTab[activeDocTabId] &&
+                  hasRevertableAutoScanEditsForActiveTab)) && (() => {
+                const activeOcrJob = ocrJobsByTab[activeDocTabId] ?? null;
+                const isCompletedAutoScanPill = Boolean(
+                  !activeOcrJob &&
+                    autoScanCompletePillByTab[activeDocTabId] &&
+                    hasRevertableAutoScanEditsForActiveTab
+                );
+                const canUndoAutoScanEdits = Boolean(
+                  hasRevertableAutoScanEditsForActiveTab &&
+                    (activeOcrJob?.fromAutoScan || isCompletedAutoScanPill)
+                );
+                return (
+                  <OcrProgressCard
+                    stacked={true}
+                    job={activeOcrJob}
+                    completedAutoScan={isCompletedAutoScanPill}
+                    dragResetKey={`${activeDocTabId}:${floatingWindowResetNonce}`}
+                    onCancel={() => cancelOcrJobForTab(activeDocTabId)}
+                    onUndoScanEdits={
+                      canUndoAutoScanEdits
+                        ? () => {
+                            setFixScanModalInitialMode('revert');
+                            setFixScanModalOpen(true);
+                          }
+                        : undefined
+                    }
+                    onDismissCompleted={
+                      isCompletedAutoScanPill
+                        ? () => {
+                            setAutoScanCompletePillByTab((prev) => {
+                              if (!prev[activeDocTabId]) return prev;
+                              const next = { ...prev };
+                              delete next[activeDocTabId];
+                              return next;
+                            });
+                          }
+                        : undefined
+                    }
+                  />
+                );
+              })()}
 
             {activeDocTabId && deskewJobsByTab[activeDocTabId] && (
               <DeskewProgressCard
                 stacked={true}
                 job={deskewJobsByTab[activeDocTabId]}
-                hasInspectionBar={Boolean(straightenInspectionByTab[activeDocTabId])}
                 dragResetKey={`${activeDocTabId}:${floatingWindowResetNonce}`}
                 onCancel={() => cancelDeskewJobForTab(activeDocTabId)}
               />
@@ -11975,31 +12148,6 @@ export default function App() {
             />
           </div>
 
-          {/* Non-blocking Scan Straightening Inspection Bar (Cycle / Keep / Revert / Keep All When Done / Keep All / Revert All / Run OCR) */}
-          {activeDocTabId && straightenInspectionByTab[activeDocTabId] && (() => {
-            const insp = straightenInspectionByTab[activeDocTabId]!;
-            const activeJob = deskewJobsByTab[activeDocTabId];
-            return (
-              <StraightenInspectionBar
-                inspection={insp}
-                isBusy={isRevertingStraighten}
-                isBatchRunning={Boolean(activeJob)}
-                keepAllWhenDone={Boolean(activeJob?.keepAllWhenDone)}
-                ocrRunning={Boolean(ocrJobsByTab[activeDocTabId])}
-                dragResetKey={`${activeDocTabId}:${floatingWindowResetNonce}`}
-                onKeep={handleKeepStraighten}
-                onRevert={() => void handleRevertStraighten()}
-                onKeepAll={handleKeepAllStraighten}
-                onRevertAll={() => void handleRevertAllStraighten()}
-                onToggleKeepAllWhenDone={handleToggleKeepAllWhenDone}
-                onCyclePage={handleCycleStraightenPage}
-                onRunOcr={(mode) => {
-                  void handleRunOcrSpeedMode(mode);
-                }}
-              />
-            );
-          })()}
-
           {/* Toast notification */}
           {toast && (
             <OverlayPortal id="app-toast">
@@ -12008,11 +12156,7 @@ export default function App() {
                   style={{ zIndex: OVERLAY_TIER_Z.TOAST }}
                   className={`${
                     toastAction ? 'pointer-events-auto flex items-center gap-2.5' : 'pointer-events-none'
-                  } fixed left-1/2 -translate-x-1/2 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-md shadow-lg ${
-                    activeDocTabId && straightenInspectionByTab[activeDocTabId]
-                      ? 'bottom-44 lg:bottom-4'
-                      : 'bottom-4'
-                  }`}
+                  } fixed left-1/2 -translate-x-1/2 bottom-4 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-md shadow-lg`}
                 >
                   <span>{toast}</span>
                   {toastAction && (
@@ -12452,6 +12596,7 @@ export default function App() {
         return (
           <FixScanModal
             key={`fix-scan-${activeDocTabId}`}
+            initialMode={fixScanModalInitialMode}
             currentPage={currentPage}
             numPages={numPages}
             ocrPageMeta={ocrPageMeta}
@@ -12460,7 +12605,10 @@ export default function App() {
             colorCleanedPages={colorCleanedPages}
             hasOriginalBytes={Boolean(originalRawPdfBytes)}
             isBusy={isBusy || Boolean(deskewJobsByTab[activeDocTabId])}
-            onClose={() => setFixScanModalOpen(false)}
+            onClose={() => {
+              setFixScanModalOpen(false);
+              setFixScanModalInitialMode('run');
+            }}
             onRunFixScan={handleRunFixScan}
             onRevertScanFix={handleRevertScanFix}
           />

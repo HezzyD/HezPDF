@@ -538,43 +538,6 @@ export interface PageOrientationEstimate {
   }>;
 }
 
-export interface StraightenInspectionItem {
-  pageNumber: number;
-  skewDeg: number;
-  appliedCorrectionDeg: number;
-  coarseRotationAppliedDeg: 0 | 90 | 180 | 270;
-  severity: 'mild' | 'significant';
-  source: 'lines' | 'text-geometry';
-  confidence: number;
-  lineCountUsed: number;
-  ocrBlockCountUsed: number;
-  preLineAngleDeg: number | null;
-  preTextAngleDeg: number | null;
-  postLineAngleDeg: number | null;
-  postTextAngleDeg: number | null;
-  notice: string;
-  colorCleaned?: boolean;
-  colorModeApplied?: ScanColorMode;
-  previousPageAnnotations: PdfAnnotation[];
-  previousPageDimension?: PageDimension;
-  previousDetectedLines: VectorLineSnapTarget[];
-  previousOcrBlocks: OcrResultBlock[];
-  previousOcrPageMeta?: OcrPageState;
-}
-
-export interface StraightenInspectionState {
-  items: StraightenInspectionItem[];
-  activeIndex: number;
-  keptPageNumbers: number[];
-  revertedPageNumbers: number[];
-  previousPdfBytes: Uint8Array;
-  previousAllAnnotations: PdfAnnotation[];
-  previousAllPageDimensions: Record<number, PageDimension>;
-  previousAllOcrBlocks: OcrResultBlock[];
-  previousAllOcrPageMeta: Record<number, OcrPageState>;
-  previousAllDetectedLines: Record<number, VectorLineSnapTarget[]>;
-}
-
 export interface OcrJobState {
   jobId: string;
   tabId: string;
@@ -583,6 +546,7 @@ export interface OcrJobState {
   totalCount: number;
   activePageNumber: number | null;
   status: 'running' | 'cancelling';
+  fromAutoScan?: boolean;
 }
 
 export interface PredefinedStamp {
