@@ -442,8 +442,8 @@ export const PageActionModal: React.FC<{
   onInsertBlank: (position: 'before' | 'after') => void;
   onMergePdf: (file: File, position: 'before' | 'after') => void;
   onStartInsertionMode?: () => void;
-  onDeletePages: (range: string) => void;
-  onExtractPages: (range: string, destination: 'new-tab' | 'export' | 'overwrite') => void;
+  onDeletePages: (range: string) => void | Promise<void>;
+  onExtractPages: (range: string, destination: 'new-tab' | 'export' | 'overwrite') => void | Promise<void>;
   onExtractPerPage?: (rangeStr: string) => void;
 }> = ({
   mode,
@@ -461,14 +461,50 @@ export const PageActionModal: React.FC<{
 }) => {
   const [position, setPosition] = useState<'before' | 'after'>('after');
   const [range, setRange] = useState<string>(`${currentPage}`);
+  const [activeAction, setActiveAction] = useState<'delete' | 'new-tab' | 'export' | 'overwrite' | null>(null);
   const rangeEditedRef = useRef<boolean>(false);
+  const justFocusedRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const isProcessing = activeAction !== null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!rangeEditedRef.current) {
       setRange(`${Math.min(Math.max(1, currentPage), Math.max(1, numPages))}`);
     }
   }, [currentPage, numPages]);
+
+  const handleConfirmDelete = async () => {
+    if (isProcessing) return;
+    setActiveAction('delete');
+    try {
+      await onDeletePages(range);
+    } finally {
+      if (mountedRef.current) {
+        setActiveAction(null);
+      }
+    }
+  };
+
+  const handleConfirmExtract = async (destination: 'new-tab' | 'export' | 'overwrite') => {
+    if (isProcessing) return;
+    setActiveAction(destination);
+    try {
+      await onExtractPages(range, destination);
+    } finally {
+      if (mountedRef.current) {
+        setActiveAction(null);
+      }
+    }
+  };
 
   const parsedExtractPages = useMemo(
     () => (mode === 'extract' ? parsePageRange(range, numPages) : []),
@@ -487,7 +523,13 @@ export const PageActionModal: React.FC<{
   };
 
   return (
-    <ModalShell title={titles[mode]} onClose={onClose} overlayId={`page-action-modal-${mode}`}>
+    <ModalShell
+      title={titles[mode]}
+      onClose={() => {
+        if (!isProcessing) onClose();
+      }}
+      overlayId={`page-action-modal-${mode}`}
+    >
       {mode === 'insert' && (
         <div className="space-y-4">
           <div>
@@ -571,37 +613,72 @@ export const PageActionModal: React.FC<{
               ? `Specify which pages to remove from the ${numPages}-page document. At least 1 page must remain.`
               : `Specify which pages to extract from the ${numPages}-page document. All annotations and formatting on those pages are preserved.`}
           </p>
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">
-              Page Range (e.g. 1 or 1-2, 3)
-            </label>
-            <input
-              type="text"
-              value={range}
-              onChange={(e) => {
-                rangeEditedRef.current = true;
-                setRange(e.target.value);
-              }}
-              className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
-            />
+          <div className="space-y-2">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Page Range (e.g. 1 or 1-2, 3)
+              </label>
+              <input
+                type="text"
+                value={range}
+                disabled={isProcessing}
+                onFocus={(e) => {
+                  justFocusedRef.current = true;
+                  e.currentTarget.select();
+                }}
+                onMouseUp={(e) => {
+                  if (justFocusedRef.current) {
+                    e.preventDefault();
+                    justFocusedRef.current = false;
+                  }
+                }}
+                onBlur={() => {
+                  justFocusedRef.current = false;
+                }}
+                onKeyDown={() => {
+                  justFocusedRef.current = false;
+                }}
+                onChange={(e) => {
+                  rangeEditedRef.current = true;
+                  setRange(e.target.value);
+                }}
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:border-blue-500 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
+              />
+            </div>
+            <div className="flex items-center justify-between px-2.5 py-1.5 rounded-md bg-slate-100 border border-slate-200">
+              <span className="text-xs font-semibold text-slate-900 tabular-nums">
+                Current page: {currentPage} of {numPages}
+              </span>
+            </div>
           </div>
 
           {mode === 'delete' ? (
             <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
               <button
                 type="button"
+                disabled={isProcessing}
                 onClick={onClose}
-                className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md"
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={() => onDeletePages(range)}
-                className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white rounded-md bg-red-600 hover:bg-red-700"
+                disabled={isProcessing}
+                onClick={() => void handleConfirmDelete()}
+                className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white rounded-md bg-red-600 hover:bg-red-700 disabled:opacity-75 disabled:cursor-not-allowed"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Delete Pages</span>
+                {activeAction === 'delete' ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>Deleting...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete Pages</span>
+                  </>
+                )}
               </button>
             </div>
           ) : (
@@ -609,26 +686,47 @@ export const PageActionModal: React.FC<{
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  onClick={() => onExtractPages(range, 'new-tab')}
-                  className="flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold text-white rounded-md bg-blue-600 hover:bg-blue-700 shadow-sm transition-colors"
+                  disabled={isProcessing}
+                  onClick={() => void handleConfirmExtract('new-tab')}
+                  className="flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold text-white rounded-md bg-blue-600 hover:bg-blue-700 shadow-sm transition-colors disabled:opacity-75 disabled:cursor-not-allowed"
                 >
-                  <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>Extract to New Tab</span>
+                  {activeAction === 'new-tab' ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span>Extracting...</span>
+                    </>
+                  ) : (
+                    <>
+                      <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>Extract to New Tab</span>
+                    </>
+                  )}
                 </button>
                 <button
                   type="button"
-                  onClick={() => onExtractPages(range, 'export')}
-                  className="flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold text-white rounded-md bg-blue-600 hover:bg-blue-700 shadow-sm transition-colors"
+                  disabled={isProcessing}
+                  onClick={() => void handleConfirmExtract('export')}
+                  className="flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold text-white rounded-md bg-blue-600 hover:bg-blue-700 shadow-sm transition-colors disabled:opacity-75 disabled:cursor-not-allowed"
                 >
-                  <FileOutput className="w-3.5 h-3.5 shrink-0" />
-                  <span>Export Pages</span>
+                  {activeAction === 'export' ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span>Extracting...</span>
+                    </>
+                  ) : (
+                    <>
+                      <FileOutput className="w-3.5 h-3.5 shrink-0" />
+                      <span>Export Pages</span>
+                    </>
+                  )}
                 </button>
               </div>
               {onExtractPerPage && (
                 <button
                   type="button"
+                  disabled={isProcessing}
                   onClick={() => onExtractPerPage(range)}
-                  className="w-full flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold text-slate-800 rounded-md border border-slate-300 bg-white hover:border-blue-400 hover:text-blue-700 hover:bg-blue-50/50 transition-colors cursor-pointer"
+                  className="w-full flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold text-slate-800 rounded-md border border-slate-300 bg-white hover:border-blue-400 hover:text-blue-700 hover:bg-blue-50/50 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <FolderOutput className="w-3.5 h-3.5 shrink-0" />
                   <span>Split / Batch Export...</span>
@@ -638,11 +736,21 @@ export const PageActionModal: React.FC<{
                 <div className="pt-1.5 border-t border-slate-100 space-y-1">
                   <button
                     type="button"
-                    onClick={() => onExtractPages(range, 'overwrite')}
-                    className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 text-xs font-semibold text-amber-900 rounded-md border border-amber-300 bg-amber-50/80 hover:bg-amber-100 hover:border-amber-400 transition-colors cursor-pointer"
+                    disabled={isProcessing}
+                    onClick={() => void handleConfirmExtract('overwrite')}
+                    className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 text-xs font-semibold text-amber-900 rounded-md border border-amber-300 bg-amber-50/80 hover:bg-amber-100 hover:border-amber-400 transition-colors cursor-pointer disabled:opacity-75 disabled:cursor-not-allowed"
                   >
-                    <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                    <span>Overwrite Original File</span>
+                    {activeAction === 'overwrite' ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 text-amber-700 animate-spin shrink-0" />
+                        <span>Extracting...</span>
+                      </>
+                    ) : (
+                      <>
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        <span>Overwrite Original File</span>
+                      </>
+                    )}
                   </button>
                   <p className="text-[11px] text-amber-800/90 text-center leading-snug px-1">
                     Replaces {sourceFileName || 'original file'} on disk — unextracted pages will be
@@ -653,8 +761,9 @@ export const PageActionModal: React.FC<{
               <div className="flex justify-end">
                 <button
                   type="button"
+                  disabled={isProcessing}
                   onClick={onClose}
-                  className="px-3 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
+                  className="px-3 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Cancel
                 </button>
@@ -3582,7 +3691,7 @@ export const SnapSettingsModal: React.FC<{
   ]);
 
   const fields: Array<{
-    key: keyof SnapProximitySettings;
+    key: PxRadiusKey | InchReachKey;
     label: string;
     unit: 'px' | 'in';
     min: number;
@@ -6293,6 +6402,33 @@ export const SnapSettingsModal: React.FC<{
                 <span className="font-medium text-blue-700">Snapped lock</span>
               </div>
             </div>
+          </div>
+
+          {/* Print Margins Snap Toggle */}
+          <div className="p-2.5 rounded-md border border-amber-200/90 bg-amber-50/40">
+            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={proximity.snapToPrintMargins !== false}
+                onChange={(e) =>
+                  onChange({
+                    ...proximity,
+                    snapToPrintMargins: e.target.checked,
+                  })
+                }
+                className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-amber-600 focus:ring-amber-500 accent-amber-600 cursor-pointer"
+              />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900">
+                  Print Margins
+                </div>
+                <div className="text-[11px] text-slate-600 leading-snug mt-0.5">
+                  Snap objects (Text Boxes, Typewriter, Shapes, Stamps, Signatures, and Images) to
+                  the active printable page margin guides. Independent of Text Box Auto-Grow
+                  clamping; hold <span className="font-mono text-[10px] px-1 py-0.2 bg-white border border-slate-200 rounded">Ctrl</span> to temporarily bypass.
+                </div>
+              </div>
+            </label>
           </div>
 
           <div className="space-y-2.5">

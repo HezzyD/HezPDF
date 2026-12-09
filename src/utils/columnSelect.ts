@@ -347,7 +347,7 @@ export function collectColumnTextAtoms(
 
       const rawLines = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
       const visualLines: string[] = [];
-      const shouldWrap = isTextbox && !annot.style.autoGrowRight;
+      const shouldWrap = isTextbox;
       const maxCharsPerLine = shouldWrap
         ? Math.max(1, Math.floor(contentWidth / estCharW))
         : Infinity;

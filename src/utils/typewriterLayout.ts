@@ -1013,8 +1013,8 @@ export function computeTypewriterFitBoxPatch(
       nextXPt = Math.max(0, Math.min(localPageW - nextWPt, centerPt - nextWPt / 2));
     } else if (align === 'right') {
       const rightPt = curXPt + curWPt;
-      nextWPt = Math.min(localPageW, desiredWPt);
-      nextXPt = Math.max(0, Math.min(localPageW - nextWPt, rightPt - nextWPt));
+      nextWPt = Math.min(rightPt, desiredWPt);
+      nextXPt = Math.max(0, rightPt - nextWPt);
     } else {
       const availRight = Math.max(curWPt, localPageW - curXPt);
       if (desiredWPt <= availRight) {

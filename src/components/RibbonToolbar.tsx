@@ -83,6 +83,7 @@ import {
   ColumnSelectMode,
   DistanceScale,
   DistanceUnit,
+  DocumentPrintMarginSettings,
   FormatPreset,
   FractionPrecision,
   InspectZoomSettings,
@@ -108,6 +109,13 @@ import {
   ViewHistoryEntry,
   ZoomMode,
 } from '../types/pdf';
+import {
+  ActivePrinterMarginInfo,
+  DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
+  formatPrintMarginsSummary,
+  resolveEffectivePrintMarginsIn,
+} from '../utils/printMarginSettings';
+import { PrintMarginInputsGrid } from './PrintMarginInputsGrid';
 import {
   DEFAULT_MEASURE_SETTINGS,
   getCapLinkSettingsForTool,
@@ -278,6 +286,12 @@ interface RibbonToolbarProps {
   onToggleTextSelectIncludeTextAnnots?: () => void;
   textSelectCopyFormat?: TextSelectCopyFormat;
   onChangeTextSelectCopyFormat?: (format: TextSelectCopyFormat) => void;
+  printMarginSettings?: DocumentPrintMarginSettings;
+  onChangePrintMarginSettings?: (next: DocumentPrintMarginSettings) => void;
+  usePrintMarginsAsDefault?: boolean;
+  onToggleUsePrintMarginsAsDefault?: (useAsDefault: boolean) => void;
+  activePrinterMarginInfo?: ActivePrinterMarginInfo | null;
+  onOpenPrintMarginSettings?: () => void;
 }
 
 interface LargeButtonProps {
@@ -996,6 +1010,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onToggleTextSelectIncludeTextAnnots,
   textSelectCopyFormat = 'plain',
   onChangeTextSelectCopyFormat,
+  printMarginSettings = DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
+  onChangePrintMarginSettings,
+  usePrintMarginsAsDefault = true,
+  onToggleUsePrintMarginsAsDefault,
+  activePrinterMarginInfo,
+  onOpenPrintMarginSettings,
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -1073,6 +1093,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [measureAdvPos, setMeasureAdvPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [capAdvOpen, setCapAdvOpen] = useState(false);
   const [capAdvPos, setCapAdvPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [autoGrowMarginOpen, setAutoGrowMarginOpen] = useState(false);
+  const [autoGrowMarginPos, setAutoGrowMarginPos] = useState<{ top: number; left: number }>({
+    top: 0,
+    left: 0,
+  });
   const [sigDropOpen, setSigDropOpen] = useState(false);
   const [sigDropPos, setSigDropPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [stampDropOpen, setStampDropOpen] = useState(false);
@@ -1134,6 +1159,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const moreAlignMenuRef = useRef<HTMLDivElement | null>(null);
   const measureAdvMenuRef = useRef<HTMLDivElement | null>(null);
   const capAdvMenuRef = useRef<HTMLDivElement | null>(null);
+  const autoGrowMarginMenuRef = useRef<HTMLDivElement | null>(null);
   const typewriterSplitRef = useRef<HTMLDivElement | null>(null);
   const pagesSplitRef = useRef<HTMLDivElement | null>(null);
   const homeSavedTextBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -1350,6 +1376,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     moreAlignOpen ||
     measureAdvOpen ||
     capAdvOpen ||
+    autoGrowMarginOpen ||
     sigDropOpen ||
     stampDropOpen ||
     quickTagOpen;
@@ -1495,6 +1522,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setCapAdvOpen(false);
       }
       if (
+        autoGrowMarginOpen &&
+        !autoGrowMarginMenuRef.current?.contains(target) &&
+        !target.closest('[data-autogrow-margin-trigger="true"]')
+      ) {
+        setAutoGrowMarginOpen(false);
+      }
+      if (
         sigDropOpen &&
         !sigWrapRef.current?.contains(target) &&
         !sigMenuRef.current?.contains(target)
@@ -1545,6 +1579,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setMoreAlignOpen(false);
         setMeasureAdvOpen(false);
         setCapAdvOpen(false);
+        setAutoGrowMarginOpen(false);
         setSigDropOpen(false);
         setStampDropOpen(false);
       }
@@ -1577,6 +1612,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     moreAlignOpen,
     measureAdvOpen,
     capAdvOpen,
+    autoGrowMarginOpen,
     sigDropOpen,
     stampDropOpen,
   ]);
@@ -1592,6 +1628,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     setSnapDropOpen(false);
     setMeasureAdvOpen(false);
     setCapAdvOpen(false);
+    setAutoGrowMarginOpen(false);
     if (skipNextStampDropCloseRef.current) {
       skipNextStampDropCloseRef.current = false;
     } else {
@@ -6227,6 +6264,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     selectedTextboxes.some((a) => Boolean(a.style.autoGrowDown)) &&
                     !autoGrowDownOn;
 
+                  const toggleAutoGrowMarginPopover = (el: HTMLElement) => {
+                    if (autoGrowMarginOpen) {
+                      setAutoGrowMarginOpen(false);
+                      return;
+                    }
+                    setAutoGrowMarginPos(computeFixedPos(el, 296));
+                    setAutoGrowMarginOpen(true);
+                  };
+
                   return (
                     <RibbonGroup label="Auto Grow">
                       <div
@@ -6234,69 +6280,113 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           formatDisabled ? 'opacity-40 pointer-events-none' : ''
                         }`}
                       >
-                        <button
-                          type="button"
-                          disabled={formatDisabled}
-                          aria-pressed={autoGrowRightOn}
-                          title="Auto Grow Sides — Expands width based on horizontal text alignment (Left: right, Right: left, Center: both sides equally)"
-                          onClick={() => onUpdateStyle({ autoGrowRight: !autoGrowRightOn })}
-                          className={`flex items-center gap-1.5 h-[24px] px-2 rounded border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                            autoGrowRightOn
-                              ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold shadow-2xs'
-                              : autoGrowRightMixed
-                              ? 'bg-amber-50 border-amber-400 text-amber-800'
-                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400'
-                          }`}
-                        >
-                          <span
-                            className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 ${
+                        {/* Split Button: Auto Grow Sides + Margin Caret */}
+                        <div className="flex items-stretch shrink-0">
+                          <button
+                            type="button"
+                            disabled={formatDisabled}
+                            aria-pressed={autoGrowRightOn}
+                            title="Auto Grow Sides — Expands width based on horizontal text alignment (Left: right, Right: left, Center: both sides equally)"
+                            onClick={() => onUpdateStyle({ autoGrowRight: !autoGrowRightOn })}
+                            className={`flex items-center gap-1.5 h-[24px] px-2 rounded-l border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 flex-1 ${
                               autoGrowRightOn
-                                ? 'bg-blue-600 border-blue-600 text-white'
+                                ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold shadow-2xs'
                                 : autoGrowRightMixed
-                                ? 'bg-amber-500 border-amber-500 text-white'
-                                : 'bg-white border-slate-400'
+                                ? 'bg-amber-50 border-amber-400 text-amber-800'
+                                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400'
                             }`}
                           >
-                            {autoGrowRightOn && <Check className="w-2.5 h-2.5 stroke-[3]" />}
-                            {!autoGrowRightOn && autoGrowRightMixed && (
-                              <span className="w-1.5 h-0.5 bg-white rounded-full" />
-                            )}
-                          </span>
-                          <MoveHorizontal className="w-3.5 h-3.5 shrink-0" />
-                          <span>Auto Grow Sides</span>
-                        </button>
+                            <span
+                              className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 ${
+                                autoGrowRightOn
+                                  ? 'bg-blue-600 border-blue-600 text-white'
+                                  : autoGrowRightMixed
+                                  ? 'bg-amber-500 border-amber-500 text-white'
+                                  : 'bg-white border-slate-400'
+                              }`}
+                            >
+                              {autoGrowRightOn && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                              {!autoGrowRightOn && autoGrowRightMixed && (
+                                <span className="w-1.5 h-0.5 bg-white rounded-full" />
+                              )}
+                            </span>
+                            <MoveHorizontal className="w-3.5 h-3.5 shrink-0" />
+                            <span>Auto Grow Sides</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={formatDisabled}
+                            data-autogrow-margin-trigger="true"
+                            aria-expanded={autoGrowMarginOpen}
+                            title="Print Margin Settings for Auto Grow"
+                            onClick={(e) => toggleAutoGrowMarginPopover(e.currentTarget)}
+                            className={`flex items-center justify-center h-[24px] w-[19px] rounded-r border border-l-0 transition-colors shrink-0 ${
+                              autoGrowMarginOpen
+                                ? 'bg-amber-100 border-amber-400 text-amber-800'
+                                : autoGrowRightOn
+                                ? 'bg-blue-50 border-blue-500 text-blue-700 hover:bg-blue-100'
+                                : autoGrowRightMixed
+                                ? 'bg-amber-50 border-amber-400 text-amber-800 hover:bg-amber-100'
+                                : 'bg-white border-slate-300 text-slate-500 hover:bg-slate-100 hover:text-slate-700'
+                            }`}
+                          >
+                            <ChevronDown className="w-3 h-3" />
+                          </button>
+                        </div>
 
-                        <button
-                          type="button"
-                          disabled={formatDisabled}
-                          aria-pressed={autoGrowDownOn}
-                          title="Auto Grow Height — Expands height based on vertical text alignment (Top: down, Bottom: up, Middle: up and down equally)"
-                          onClick={() => onUpdateStyle({ autoGrowDown: !autoGrowDownOn })}
-                          className={`flex items-center gap-1.5 h-[24px] px-2 rounded border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                            autoGrowDownOn
-                              ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold shadow-2xs'
-                              : autoGrowDownMixed
-                              ? 'bg-amber-50 border-amber-400 text-amber-800'
-                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400'
-                          }`}
-                        >
-                          <span
-                            className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 ${
+                        {/* Split Button: Auto Grow Height + Margin Caret */}
+                        <div className="flex items-stretch shrink-0">
+                          <button
+                            type="button"
+                            disabled={formatDisabled}
+                            aria-pressed={autoGrowDownOn}
+                            title="Auto Grow Height — Expands height based on vertical text alignment (Top: down, Bottom: up, Middle: up and down equally)"
+                            onClick={() => onUpdateStyle({ autoGrowDown: !autoGrowDownOn })}
+                            className={`flex items-center gap-1.5 h-[24px] px-2 rounded-l border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 flex-1 ${
                               autoGrowDownOn
-                                ? 'bg-blue-600 border-blue-600 text-white'
+                                ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold shadow-2xs'
                                 : autoGrowDownMixed
-                                ? 'bg-amber-500 border-amber-500 text-white'
-                                : 'bg-white border-slate-400'
+                                ? 'bg-amber-50 border-amber-400 text-amber-800'
+                                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400'
                             }`}
                           >
-                            {autoGrowDownOn && <Check className="w-2.5 h-2.5 stroke-[3]" />}
-                            {!autoGrowDownOn && autoGrowDownMixed && (
-                              <span className="w-1.5 h-0.5 bg-white rounded-full" />
-                            )}
-                          </span>
-                          <ArrowUpDown className="w-3.5 h-3.5 shrink-0" />
-                          <span>Auto Grow Height</span>
-                        </button>
+                            <span
+                              className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 ${
+                                autoGrowDownOn
+                                  ? 'bg-blue-600 border-blue-600 text-white'
+                                  : autoGrowDownMixed
+                                  ? 'bg-amber-500 border-amber-500 text-white'
+                                  : 'bg-white border-slate-400'
+                              }`}
+                            >
+                              {autoGrowDownOn && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                              {!autoGrowDownOn && autoGrowDownMixed && (
+                                <span className="w-1.5 h-0.5 bg-white rounded-full" />
+                              )}
+                            </span>
+                            <ArrowUpDown className="w-3.5 h-3.5 shrink-0" />
+                            <span>Auto Grow Height</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={formatDisabled}
+                            data-autogrow-margin-trigger="true"
+                            aria-expanded={autoGrowMarginOpen}
+                            title="Print Margin Settings for Auto Grow"
+                            onClick={(e) => toggleAutoGrowMarginPopover(e.currentTarget)}
+                            className={`flex items-center justify-center h-[24px] w-[19px] rounded-r border border-l-0 transition-colors shrink-0 ${
+                              autoGrowMarginOpen
+                                ? 'bg-amber-100 border-amber-400 text-amber-800'
+                                : autoGrowDownOn
+                                ? 'bg-blue-50 border-blue-500 text-blue-700 hover:bg-blue-100'
+                                : autoGrowDownMixed
+                                ? 'bg-amber-50 border-amber-400 text-amber-800 hover:bg-amber-100'
+                                : 'bg-white border-slate-300 text-slate-500 hover:bg-slate-100 hover:text-slate-700'
+                            }`}
+                          >
+                            <ChevronDown className="w-3 h-3" />
+                          </button>
+                        </div>
                       </div>
                     </RibbonGroup>
                   );
@@ -7042,6 +7132,219 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           </div>
         </div>
         )}
+      </OverlayPortal>
+
+      {/* Auto-Grow Print Margin Settings Popover */}
+      <OverlayPortal
+        id="ribbon-autogrow-margin-popover"
+        open={autoGrowMarginOpen && ctx.showTextboxAutoGrow}
+      >
+        {({ zIndex, bringToFront }) => {
+          const resolvedMarginsIn = resolveEffectivePrintMarginsIn(
+            printMarginSettings,
+            activePrinterMarginInfo
+          );
+          const marginSummary = formatPrintMarginsSummary(resolvedMarginsIn);
+          const subDisabled = !printMarginSettings.respectPrintMargins;
+
+          return (
+            <div
+              ref={autoGrowMarginMenuRef}
+              onPointerDownCapture={bringToFront}
+              style={{
+                top: Math.min(autoGrowMarginPos.top, window.innerHeight - 360),
+                left: Math.max(8, Math.min(autoGrowMarginPos.left, window.innerWidth - 304)),
+                zIndex,
+              }}
+              className="fixed w-[296px] bg-white border border-slate-200 rounded-lg shadow-2xl p-3 space-y-2.5 text-left whitespace-normal"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <div className="flex items-center gap-1.5">
+                  <SquareDashed className="w-3.5 h-3.5 text-amber-600" />
+                  <span className="text-xs font-semibold text-slate-900">
+                    Print Margin Bounds
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAutoGrowMarginOpen(false)}
+                  className="text-[11px] font-medium text-slate-500 hover:text-slate-800 px-1.5 py-0.5 rounded hover:bg-slate-100"
+                >
+                  Done
+                </button>
+              </div>
+
+              {/* 1. Primary Toggle: Respect print margins */}
+              <label className="flex items-start gap-2 cursor-pointer select-none p-1.5 rounded hover:bg-slate-50 border border-slate-100">
+                <input
+                  type="checkbox"
+                  checked={printMarginSettings.respectPrintMargins}
+                  onChange={(e) =>
+                    onChangePrintMarginSettings?.({
+                      ...printMarginSettings,
+                      respectPrintMargins: e.target.checked,
+                    })
+                  }
+                  className="w-3.5 h-3.5 mt-0.5 accent-amber-600 rounded shrink-0"
+                />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-slate-800">
+                    Respect print margins
+                  </div>
+                  <div className="text-[10px] text-slate-500 leading-snug">
+                    Clamp Text Box Auto-Grow at the printable page margins instead of the paper edge.
+                  </div>
+                </div>
+              </label>
+
+              {/* 2. Source & Margin Sub-settings (disabled when respectPrintMargins is off) */}
+              <div
+                aria-disabled={subDisabled}
+                className={`space-y-2 rounded-md border border-slate-200 bg-slate-50/70 p-2 transition-opacity ${
+                  subDisabled ? 'opacity-50 pointer-events-none select-none' : ''
+                }`}
+              >
+                <div className="grid grid-cols-2 gap-1 bg-slate-200/70 p-0.5 rounded">
+                  <button
+                    type="button"
+                    disabled={subDisabled}
+                    onClick={() =>
+                      onChangePrintMarginSettings?.({
+                        ...printMarginSettings,
+                        source: 'printer',
+                      })
+                    }
+                    className={`px-2 py-1 text-[11px] font-medium rounded transition-colors ${
+                      printMarginSettings.source === 'printer'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    From Printer
+                  </button>
+                  <button
+                    type="button"
+                    disabled={subDisabled}
+                    onClick={() =>
+                      onChangePrintMarginSettings?.({
+                        ...printMarginSettings,
+                        source: 'custom',
+                      })
+                    }
+                    className={`px-2 py-1 text-[11px] font-medium rounded transition-colors ${
+                      printMarginSettings.source === 'custom'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Custom
+                  </button>
+                </div>
+
+                {printMarginSettings.source === 'printer' ? (
+                  <div className="space-y-1.5 text-[11px] text-slate-700 px-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 shrink-0">Printer:</span>
+                      <span
+                        className="font-medium text-slate-800 truncate"
+                        title={activePrinterMarginInfo?.printerName || 'System Default Printer'}
+                      >
+                        {activePrinterMarginInfo?.printerName || 'System Default Printer'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 shrink-0">Active Margin:</span>
+                      <span className="font-mono font-semibold text-amber-700">
+                        {marginSummary}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={subDisabled}
+                      onClick={() => {
+                        setAutoGrowMarginOpen(false);
+                        onOpenPrintMarginSettings?.();
+                      }}
+                      className="text-[11px] font-medium text-blue-600 hover:text-blue-800 hover:underline pt-0.5"
+                    >
+                      Set printer in Print dialog...
+                    </button>
+                  </div>
+                ) : (
+                  <PrintMarginInputsGrid
+                    margins={printMarginSettings.customMarginsIn}
+                    linkTopBottom={printMarginSettings.linkTopBottom}
+                    linkLeftRight={printMarginSettings.linkLeftRight}
+                    linkAll={printMarginSettings.linkAll}
+                    disabled={subDisabled}
+                    compact
+                    onChangeMargins={(nextMargins) =>
+                      onChangePrintMarginSettings?.({
+                        ...printMarginSettings,
+                        customMarginsIn: nextMargins,
+                      })
+                    }
+                    onChangeLinks={(nextLinks, syncedMargins) =>
+                      onChangePrintMarginSettings?.({
+                        ...printMarginSettings,
+                        linkTopBottom: nextLinks.linkTopBottom,
+                        linkLeftRight: nextLinks.linkLeftRight,
+                        linkAll: nextLinks.linkAll,
+                        customLinked: nextLinks.linkAll,
+                        ...(syncedMargins ? { customMarginsIn: syncedMargins } : {}),
+                      })
+                    }
+                  />
+                )}
+              </div>
+
+              {/* 3. Always show margins (always enabled) */}
+              <div className="border-t border-slate-100 pt-2 space-y-1.5">
+                <label className="flex items-center gap-2 cursor-pointer select-none px-1 py-0.5 rounded hover:bg-slate-50">
+                  <input
+                    type="checkbox"
+                    checked={printMarginSettings.alwaysShowMargins}
+                    onChange={(e) =>
+                      onChangePrintMarginSettings?.({
+                        ...printMarginSettings,
+                        alwaysShowMargins: e.target.checked,
+                      })
+                    }
+                    className="w-3.5 h-3.5 accent-amber-600 rounded shrink-0"
+                  />
+                  <span className="text-[11px] font-medium text-slate-700">
+                    Always show margins
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-2 cursor-pointer select-none px-1 py-0.5 rounded hover:bg-slate-50">
+                  <input
+                    type="checkbox"
+                    checked={usePrintMarginsAsDefault}
+                    onChange={(e) => onToggleUsePrintMarginsAsDefault?.(e.target.checked)}
+                    className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
+                  />
+                  <span className="text-[11px] font-medium text-slate-700">
+                    Use as default for new documents
+                  </span>
+                </label>
+
+                <div className="pt-1 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAutoGrowMarginOpen(false);
+                      onOpenPrintMarginSettings?.();
+                    }}
+                    className="text-[11px] font-medium text-blue-600 hover:text-blue-800 hover:underline px-1"
+                  >
+                    Open Print Margin settings...
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        }}
       </OverlayPortal>
       {/* Line Caps Advanced Settings Popover */}
       <OverlayPortal id="ribbon-cap-adv-popover" open={capAdvOpen && ctx.showLineCaps}>

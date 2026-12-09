@@ -13,6 +13,7 @@ import {
 } from 'pdf-lib';
 import {
   DistanceScale,
+  DocumentPrintMarginSettings,
   DocumentViewMode,
   ExportSanitizationSummary,
   FitMode,
@@ -27,6 +28,7 @@ import {
   VectorLineSnapTarget,
   ZoomMode,
 } from '../types/pdf';
+import { sanitizeDocumentPrintMarginSettings } from './printMarginSettings';
 import { normalizeImportedPageGroups } from './pageGroups';
 import { sanitizePageQueues } from './pageQueues';
 import { ingestPdfAnnotations } from './pdfIngestion';
@@ -74,6 +76,7 @@ export interface HezUserModifications {
   pageQueues?: PageQueue[];
   activePageQueueId?: string | null;
   printHistory?: PrintHistoryEntry[];
+  printMarginSettings?: DocumentPrintMarginSettings;
   viewMode?: DocumentViewMode;
   viewModeUserOverridden?: boolean;
   modifiedAt: number;
@@ -106,6 +109,7 @@ export interface HezProjectPayload {
   pageQueues?: PageQueue[];
   activePageQueueId?: string | null;
   printHistory?: PrintHistoryEntry[];
+  printMarginSettings?: DocumentPrintMarginSettings;
   userModifications: HezUserModifications;
 }
 
@@ -131,6 +135,7 @@ export interface ExtractedHezProject {
   pageQueues?: PageQueue[];
   activePageQueueId?: string | null;
   printHistory?: PrintHistoryEntry[];
+  printMarginSettings?: DocumentPrintMarginSettings;
   userModifications?: Partial<HezUserModifications>;
   sanitization?: SanitizedPdfResult;
   needsBackgroundSanitization?: boolean;
@@ -527,6 +532,12 @@ function hydrateExtractedFieldsFromPayload(
     ? parsed.userModifications.printHistory
     : [];
   const printHistory = sanitizePrintHistory(rawPrintHistory);
+  const rawPrintMarginSettings =
+    parsed.printMarginSettings ?? parsed.userModifications?.printMarginSettings;
+  const printMarginSettings =
+    rawPrintMarginSettings && typeof rawPrintMarginSettings === 'object'
+      ? sanitizeDocumentPrintMarginSettings(rawPrintMarginSettings)
+      : undefined;
 
   return {
     annotations,
@@ -537,6 +548,7 @@ function hydrateExtractedFieldsFromPayload(
     pageQueues,
     activePageQueueId,
     printHistory,
+    printMarginSettings,
     userModifications: parsed.userModifications,
   };
 }
@@ -962,6 +974,7 @@ export async function exportPdfWithHezProject(params: {
   pageQueues?: PageQueue[];
   activePageQueueId?: string | null;
   printHistory?: PrintHistoryEntry[];
+  printMarginSettings?: DocumentPrintMarginSettings;
   userModifications: HezUserModifications;
   stepLogs?: string[];
   exportSanitizationOut?: ExportSanitizationSummary;
@@ -978,6 +991,7 @@ export async function exportPdfWithHezProject(params: {
     pageQueues,
     activePageQueueId,
     printHistory,
+    printMarginSettings,
     userModifications,
     stepLogs,
     exportSanitizationOut,
@@ -1069,6 +1083,11 @@ export async function exportPdfWithHezProject(params: {
   const resolvedPrintHistory = sanitizePrintHistory(
     printHistory ?? userModifications.printHistory ?? []
   );
+  const rawResolvedMarginSettings =
+    printMarginSettings ?? userModifications.printMarginSettings;
+  const resolvedPrintMarginSettings = rawResolvedMarginSettings
+    ? sanitizeDocumentPrintMarginSettings(rawResolvedMarginSettings)
+    : undefined;
 
   const payload: HezProjectPayload = {
     magic: HEZ_MAGIC,
@@ -1087,11 +1106,17 @@ export async function exportPdfWithHezProject(params: {
     pageQueues: resolvedPageQueues,
     activePageQueueId: resolvedActiveQueueId,
     printHistory: resolvedPrintHistory,
+    ...(resolvedPrintMarginSettings
+      ? { printMarginSettings: resolvedPrintMarginSettings }
+      : {}),
     userModifications: {
       ...userModifications,
       pageQueues: resolvedPageQueues,
       activePageQueueId: resolvedActiveQueueId,
       printHistory: resolvedPrintHistory,
+      ...(resolvedPrintMarginSettings
+        ? { printMarginSettings: resolvedPrintMarginSettings }
+        : {}),
     },
   };
 
