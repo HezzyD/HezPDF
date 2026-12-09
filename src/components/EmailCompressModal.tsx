@@ -974,6 +974,17 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   const [isFastTracking, setIsFastTracking] = useState<boolean>(false);
   const [copiedToClipboard, setCopiedToClipboard] = useState<boolean>(false);
   const [isDraggingOut, setIsDraggingOut] = useState<boolean>(false);
+  const isDraggingOutRef = useRef<boolean>(false);
+  const lastDragOutEndAtRef = useRef<number>(0);
+  const INTERNAL_ATTACHMENT_DRAG_SENTINEL = 'application/x-hezpdf-internal-attachment';
+  const isInternalDragOutActive = useCallback((dt?: DataTransfer | null): boolean => {
+    if (isDraggingOutRef.current) return true;
+    if (Date.now() - lastDragOutEndAtRef.current < 400) return true;
+    if (dt?.types && Array.from(dt.types).includes(INTERNAL_ATTACHMENT_DRAG_SENTINEL)) {
+      return true;
+    }
+    return false;
+  }, []);
   const [isSavingCompressedCopy, setIsSavingCompressedCopy] = useState<boolean>(false);
   const [isStagingFinalAdditions, setIsStagingFinalAdditions] = useState<boolean>(false);
   const [finalError, setFinalError] = useState<string | null>(null);
@@ -1057,9 +1068,28 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       scopeBuildAbortRef.current?.abort();
       dragGestureCleanupRef.current?.();
       dragGestureCleanupRef.current = null;
+      isDraggingOutRef.current = false;
       destroyPreviewCachedDoc();
     };
   }, [destroyPreviewCachedDoc]);
+
+  // Ensure internal drag-out flag always resets on pointerup / dragend / drop
+  useEffect(() => {
+    if (!isDraggingOut) return;
+    const handleGlobalDragOutEnd = () => {
+      lastDragOutEndAtRef.current = Date.now();
+      isDraggingOutRef.current = false;
+      setIsDraggingOut(false);
+    };
+    window.addEventListener('pointerup', handleGlobalDragOutEnd, true);
+    window.addEventListener('dragend', handleGlobalDragOutEnd, true);
+    window.addEventListener('drop', handleGlobalDragOutEnd, true);
+    return () => {
+      window.removeEventListener('pointerup', handleGlobalDragOutEnd, true);
+      window.removeEventListener('dragend', handleGlobalDragOutEnd, true);
+      window.removeEventListener('drop', handleGlobalDragOutEnd, true);
+    };
+  }, [isDraggingOut]);
 
   // Modeless draggable & magnetic snapping window
   const {
@@ -2178,7 +2208,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
   const handleDroppedDesktopItemsAsAttachments = useCallback(
     async (items: Array<{ path: string; isDir: boolean; name: string }>) => {
-      if (isAnyBlockingWork) return;
+      if (isAnyBlockingWork || isInternalDragOutActive()) return;
       setStep3Error(null);
       setModalDropNotice(null);
 
@@ -2191,11 +2221,14 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       }
 
       const currentList = step3AttachmentsRef.current;
+      const stagedList = stagedFilesRef.current;
       const queuedFiles = step1QueuedAttachmentsRef.current;
       const queuedTabs = step1QueuedOpenTabsRef.current;
 
       const existingPaths = new Set([
         ...currentList.map((a) => normalizePathForCompare(a.savedPath)).filter(Boolean),
+        ...stagedList.map((f) => normalizePathForCompare(f.actualPath)).filter(Boolean),
+        ...stagedList.map((f) => normalizePathForCompare(f.savedPath)).filter(Boolean),
         ...queuedFiles.map((a) => normalizePathForCompare(a.savedPath)).filter(Boolean),
         ...queuedTabs.map((t) => normalizePathForCompare(t.originalFilePath)).filter(Boolean),
       ]);
@@ -2351,6 +2384,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       beginExtraTabPipeline,
       step,
       showAllSettings,
+      isInternalDragOutActive,
     ]
   );
 
@@ -2360,6 +2394,19 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       e.stopPropagation();
       browserDragDepthRef.current = 0;
       setIsModalDragHovering(false);
+
+      // Immediately ignore and reject self-dragged attachments from this modal
+      if (isInternalDragOutActive(e.dataTransfer)) {
+        lastDragOutEndAtRef.current = Date.now();
+        isDraggingOutRef.current = false;
+        setIsDraggingOut(false);
+        return;
+      }
+
+      // Only accept genuine external file drops
+      if (!e.dataTransfer?.types || !Array.from(e.dataTransfer.types).includes('Files')) {
+        return;
+      }
 
       if (isAnyBlockingWork) return;
 
@@ -2399,21 +2446,32 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       }
 
       const currentList = step3AttachmentsRef.current;
+      const stagedList = stagedFilesRef.current;
       const queuedFiles = step1QueuedAttachmentsRef.current;
       const existingKeys = new Set([
         ...currentList.map((a) => `${a.name.trim().toLowerCase()}::${a.originalSizeBytes}`),
+        ...stagedList.map((f) => `${f.name.trim().toLowerCase()}::${f.sizeBytes}`),
         ...queuedFiles.map((a) => `${a.name.trim().toLowerCase()}::${a.originalSizeBytes}`),
+      ]);
+      const existingPaths = new Set([
+        ...currentList.map((a) => normalizePathForCompare(a.savedPath)).filter(Boolean),
+        ...stagedList.map((f) => normalizePathForCompare(f.actualPath)).filter(Boolean),
+        ...stagedList.map((f) => normalizePathForCompare(f.savedPath)).filter(Boolean),
+        ...queuedFiles.map((a) => normalizePathForCompare(a.savedPath)).filter(Boolean),
       ]);
       const additions: ConfiguredAttachment[] = [];
       const duplicateNames: string[] = [];
 
       for (const f of files) {
         const key = `${f.name.trim().toLowerCase()}::${f.size}`;
-        if (existingKeys.has(key)) {
+        const droppedFilePath = (f as File & { path?: string }).path;
+        const normDroppedPath = droppedFilePath ? normalizePathForCompare(droppedFilePath) : '';
+        if (existingKeys.has(key) || (normDroppedPath && existingPaths.has(normDroppedPath))) {
           duplicateNames.push(f.name);
           continue;
         }
         existingKeys.add(key);
+        if (normDroppedPath) existingPaths.add(normDroppedPath);
 
         const isPdf = f.name.toLowerCase().endsWith('.pdf') || f.type === 'application/pdf';
         const isImg = !isPdf && isCompressibleImageFileName(f.name);
@@ -2504,7 +2562,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
         }
       }
     },
-    [isAnyBlockingWork, desktop, step, showAllSettings]
+    [isAnyBlockingWork, desktop, step, showAllSettings, isInternalDragOutActive]
   );
 
   // Subscribe to desktop.onNativeFileDrag while modal is visible for step-aware highlight banner
@@ -2516,6 +2574,11 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     }
     if (!desktop?.onNativeFileDrag) return;
     const unsubscribe = desktop.onNativeFileDrag((evt) => {
+      // Ignore native hover events caused by dragging attachments OUT of this modal
+      if (isInternalDragOutActive()) {
+        setIsModalDragHovering(false);
+        return;
+      }
       if (evt.type === 'leave') {
         setIsModalDragHovering(false);
       } else if (evt.type === 'enter' || evt.type === 'over') {
@@ -2526,7 +2589,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       unsubscribe?.();
       setIsModalDragHovering(false);
     };
-  }, [isVisible, desktop]);
+  }, [isVisible, desktop, isInternalDragOutActive]);
 
   // Keep desktop.onDesktopRawDrop subscribed across ALL steps while visible (always returns true so nothing leaks to App.tsx)
   useEffect(() => {
@@ -2534,6 +2597,11 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     const unsubscribe = desktop.onDesktopRawDrop((items) => {
       browserDragDepthRef.current = 0;
       setIsModalDragHovering(false);
+
+      // Immediately ignore and reject self-dragged attachments dropped back onto this modal
+      if (isInternalDragOutActive()) {
+        return true;
+      }
 
       if (!items || items.length === 0) return true;
 
@@ -2588,6 +2656,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     activeTarget.originalFilePath,
     editingExternalAttachment,
     handleDroppedDesktopItemsAsAttachments,
+    isInternalDragOutActive,
   ]);
 
   // =========================================================================
@@ -4114,6 +4183,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   const handleStartNativeDrag = async () => {
     if (!desktop?.startFileDrag || readyPaths.length === 0) return;
     setFinalError(null);
+    isDraggingOutRef.current = true;
+    browserDragDepthRef.current = 0;
+    setIsModalDragHovering(false);
     setIsDraggingOut(true);
     try {
       await desktop.startFileDrag(readyPaths);
@@ -4121,6 +4193,8 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       console.error('startFileDrag failed:', err);
       setFinalError('Could not start native file drag.');
     } finally {
+      lastDragOutEndAtRef.current = Date.now();
+      isDraggingOutRef.current = false;
       setIsDraggingOut(false);
     }
   };
@@ -5049,6 +5123,14 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           data-overlay-floating="true"
           onPointerDownCapture={bringToFront}
           onDragEnter={(e) => {
+            if (isInternalDragOutActive(e.dataTransfer)) {
+              e.preventDefault();
+              e.stopPropagation();
+              if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+              browserDragDepthRef.current = 0;
+              setIsModalDragHovering(false);
+              return;
+            }
             if (!e.dataTransfer?.types?.includes('Files')) return;
             e.preventDefault();
             e.stopPropagation();
@@ -5056,6 +5138,14 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             setIsModalDragHovering(true);
           }}
           onDragOver={(e) => {
+            if (isInternalDragOutActive(e.dataTransfer)) {
+              e.preventDefault();
+              e.stopPropagation();
+              if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+              browserDragDepthRef.current = 0;
+              setIsModalDragHovering(false);
+              return;
+            }
             if (!e.dataTransfer?.types?.includes('Files')) return;
             e.preventDefault();
             e.stopPropagation();
@@ -5468,12 +5558,17 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
                       {/* Inline Editable Filename */}
                       <div className="space-y-1">
-                        <label
-                          htmlFor={`hez-email-filename-${activeTabId}`}
-                          className="block text-xs font-semibold text-slate-700"
-                        >
-                          Filename
-                        </label>
+                        <div>
+                          <label
+                            htmlFor={`hez-email-filename-${activeTabId}`}
+                            className="block text-xs font-semibold text-slate-700"
+                          >
+                            Filename
+                          </label>
+                          <p className="text-[11px] text-slate-500 leading-snug">
+                            Visible to recipient &amp; saved on your PC.
+                          </p>
+                        </div>
                         <div className="relative">
                           <input
                             id={`hez-email-filename-${activeTabId}`}
@@ -5534,7 +5629,14 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
                       {/* Folder Crumbs */}
                       <div className="space-y-2">
-                        <span className="block text-xs font-semibold text-slate-700">Folder</span>
+                        <div>
+                          <span className="block text-xs font-semibold text-slate-700">
+                            Save Folder
+                          </span>
+                          <p className="text-[11px] text-slate-500 leading-snug">
+                            Private (recipient won&apos;t see it) — save where you can find it.
+                          </p>
+                        </div>
 
                         <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-2.5">
                           {folderCrumbs.length > 0 ? (
@@ -6424,73 +6526,100 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                         ))}
                       </div>
 
-                      {/* Blue Copy Button */}
-                      {canDesktopCopy ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyToClipboard()}
-                          className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer"
-                        >
-                          {finalStepEntrySource === 'fast-track' || copiedToClipboard ? (
-                            <Check className="w-4 h-4 shrink-0" />
-                          ) : (
-                            <Copy className="w-4 h-4 shrink-0" />
-                          )}
-                          <span>{copyButtonLabel}</span>
-                        </button>
-                      ) : (
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => void handleDownloadStaged()}
-                            className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer"
-                          >
-                            <Download className="w-4 h-4 shrink-0" />
-                            <span>
-                              Download {fileCount} {fileCount === 1 ? 'File' : 'Files'}
-                            </span>
-                          </button>
-                          {canUseWebShare && (
-                            <button
-                              type="button"
-                              onClick={() => void handleWebShare()}
-                              className="inline-flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold cursor-pointer"
-                            >
-                              <Share2 className="w-4 h-4 shrink-0" />
-                              <span>Share</span>
-                            </button>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Drag Box (onMouseDown + 5px threshold, NO HTML5 draggable) */}
-                      <div
-                        onMouseDown={handleDragBoxMouseDown}
-                        className={`rounded-xl border-2 border-dashed px-4 py-6 text-center select-none transition-colors ${
-                          canDesktopDrag
-                            ? isDraggingOut
-                              ? 'border-blue-500 bg-blue-50 cursor-grabbing'
-                              : 'border-slate-300 bg-slate-50/80 hover:border-blue-400 hover:bg-blue-50/40 cursor-grab'
-                            : 'border-slate-200 bg-slate-50/50 opacity-70'
-                        }`}
-                      >
-                        <div className="flex items-center justify-center gap-2 text-xs font-semibold text-slate-800">
-                          <GripVertical className="w-4 h-4 text-slate-400 shrink-0" />
-                          <span>
-                            {isCloudUploadFinal
-                              ? fileCount === 1
-                                ? 'Drag this file onto Google Drive, OneDrive, or any website to upload.'
-                                : `Drag these ${fileCount} files onto Google Drive, OneDrive, or any website to upload.`
-                              : fileCount === 1
-                              ? 'Drag this file onto any compose window to attach.'
-                              : `Drag these ${fileCount} files onto any compose window to attach.`}
+                      {/* Option 1: Primary Email Action Button */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center">
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-blue-50 text-blue-700 border border-blue-200">
+                            Option 1
                           </span>
                         </div>
-                        <p className="mt-1 text-[11px] text-slate-500">
-                          {isCloudUploadFinal
-                            ? 'You can also drop it into Windows Explorer or any desktop app.'
-                            : 'Also works for uploading files to websites/cloud.'}
-                        </p>
+                        {canDesktopCopy ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyToClipboard()}
+                            className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer"
+                          >
+                            {finalStepEntrySource === 'fast-track' || copiedToClipboard ? (
+                              <Check className="w-4 h-4 shrink-0" />
+                            ) : (
+                              <Copy className="w-4 h-4 shrink-0" />
+                            )}
+                            <span>{copyButtonLabel}</span>
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleDownloadStaged()}
+                              className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer"
+                            >
+                              <Download className="w-4 h-4 shrink-0" />
+                              <span>
+                                Download {fileCount} {fileCount === 1 ? 'File' : 'Files'}
+                              </span>
+                            </button>
+                            {canUseWebShare && (
+                              <button
+                                type="button"
+                                onClick={() => void handleWebShare()}
+                                className="inline-flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold cursor-pointer"
+                              >
+                                <Share2 className="w-4 h-4 shrink-0" />
+                                <span>Share</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Option 2: Drag Box (onMouseDown + 5px threshold, NO HTML5 draggable) */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center">
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-slate-100 text-slate-700 border border-slate-200">
+                            Option 2
+                          </span>
+                        </div>
+                        <div
+                          onMouseDown={handleDragBoxMouseDown}
+                          onDragStart={(e) => {
+                            isDraggingOutRef.current = true;
+                            setIsDraggingOut(true);
+                            e.dataTransfer?.setData(INTERNAL_ATTACHMENT_DRAG_SENTINEL, '1');
+                            if (canDesktopDrag) {
+                              e.preventDefault();
+                            }
+                          }}
+                          onDragEnd={() => {
+                            lastDragOutEndAtRef.current = Date.now();
+                            isDraggingOutRef.current = false;
+                            setIsDraggingOut(false);
+                          }}
+                          className={`rounded-xl border-2 border-dashed px-4 py-6 text-center select-none transition-colors ${
+                            canDesktopDrag
+                              ? isDraggingOut
+                                ? 'border-blue-500 bg-blue-50 cursor-grabbing'
+                                : 'border-slate-300 bg-slate-50/80 hover:border-blue-400 hover:bg-blue-50/40 cursor-grab'
+                              : 'border-slate-200 bg-slate-50/50 opacity-70'
+                          }`}
+                        >
+                          <div className="flex items-center justify-center gap-2 text-xs font-semibold text-slate-800">
+                            <GripVertical className="w-4 h-4 text-slate-400 shrink-0" />
+                            <span>
+                              {isCloudUploadFinal
+                                ? fileCount === 1
+                                  ? 'Drag this file onto Google Drive, OneDrive, or any website to upload.'
+                                  : `Drag these ${fileCount} files onto Google Drive, OneDrive, or any website to upload.`
+                                : `If your email draft is visible on screen: Click this text and drag onto the email draft to attach ${fileCount} ${
+                                    fileCount === 1 ? 'file' : 'files'
+                                  }.`}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-[11px] text-slate-500">
+                            {isCloudUploadFinal
+                              ? 'You can also drop it into Windows Explorer or any desktop app.'
+                              : 'Also works for uploading files to websites/cloud.'}
+                          </p>
+                        </div>
                       </div>
 
                       {/* Save Compressed Copy Banner — ONLY if Basic/Strong compression was run */}

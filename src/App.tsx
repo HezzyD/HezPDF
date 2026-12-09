@@ -10035,12 +10035,16 @@ export default function App() {
         if (columnSelection && columnSelection.columns.length > 0) {
           e.preventDefault();
           const grid = buildAlignedColumnGrid(columnSelection);
-          void copyColumnSelectionToClipboard(grid, 'plain').then((res) => {
+          void copyColumnSelectionToClipboard(grid, textSelectCopyFormat).then((res) => {
             if (res.ok) {
               showToast(
-                `Copied for Excel (${res.rowCount} ${res.rowCount === 1 ? 'row' : 'rows'}${
-                  res.colCount > 1 ? ` × ${res.colCount} cols` : ''
-                })`
+                textSelectCopyFormat === 'rich'
+                  ? `Copied Rich Table (${res.rowCount} ${res.rowCount === 1 ? 'row' : 'rows'}${
+                      res.colCount > 1 ? ` × ${res.colCount} cols` : ''
+                    })`
+                  : `Copied for Excel (${res.rowCount} ${res.rowCount === 1 ? 'row' : 'rows'}${
+                      res.colCount > 1 ? ` × ${res.colCount} cols` : ''
+                    })`
               );
             } else {
               showToast('Unable to copy to clipboard.');
@@ -10161,6 +10165,7 @@ export default function App() {
     selectAllTextOnCurrentPage,
     numPages,
     pdfDocRevision,
+    textSelectCopyFormat,
   ]);
 
   // Mouse Back (button 3) & Forward (button 4) side-button shortcuts for Previous/Next View
@@ -11646,6 +11651,7 @@ export default function App() {
                                 onColumnSelectionToast={showToast}
                                 textSelectIncludeTextAnnots={textSelectIncludeTextAnnots}
                                 textSelectCopyFormat={textSelectCopyFormat}
+                                onChangeTextSelectCopyFormat={handleChangeTextSelectCopyFormat}
                                 onHoveredAnnotChange={handleHoveredAnnotChange}
                                 onHandTextHoverChange={handleHandTextHoverChange}
                                 onHandInteractionTarget={handleHandInteractionTarget}
