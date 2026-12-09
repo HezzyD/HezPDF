@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import type {
   DistanceScale,
+  DocumentPrintMarginSettings,
   MeasureSettings,
   NamedPrintPreset,
   PageDimension,
@@ -35,6 +36,7 @@ import type {
   PdfAnnotation,
   PrintCustomPaperSize,
   PrintHistoryEntry,
+  PrintMarginSidesIn,
   PrintOrientationMode,
   PrintPagePlacement,
   PrintRegionNorm,
@@ -42,6 +44,14 @@ import type {
   PrintSubsetMode,
   PrintWhatMode,
 } from '../types/pdf';
+import {
+  type ActivePrinterMarginInfo,
+  DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
+  formatPrintMarginsSummary,
+  resolveEffectivePrintMarginsIn,
+  saveCachedPrinterMarginInfo,
+} from '../utils/printMarginSettings';
+import { PrintMarginInputsGrid } from './PrintMarginInputsGrid';
 import {
   BUILTIN_PRINT_PAPER_SIZES,
   type PrintAsImageRememberScope,
@@ -59,7 +69,11 @@ import { parsePageRange } from '../utils/pdfOperations';
 import { pageRenderCache } from '../utils/pageRenderCache';
 import { drawAnnotationsOnThumbnailCanvas } from '../utils/thumbnailAnnotations';
 import { OverlayPortal } from '../utils/uiStacking';
-import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import {
+  computeCenteredBelowRibbonPosition,
+  useDraggableModalWindow,
+} from '../hooks/useDraggableModalWindow';
+import { getViewportAndRibbonBounds } from '../utils/uiSnapRegistry';
 import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 import { type DesktopPrinterInfo, getDesktopBridge } from '../utils/desktopBridge';
 import { ensurePdfJsDoc, isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
@@ -68,6 +82,40 @@ export const PRINTABLE_MARGIN_IN = 0.18;
 const FALLBACK_DOC_W_IN = 8.5;
 const FALLBACK_DOC_H_IN = 11;
 const INK_WHITE_THRESHOLD = 245;
+
+const PRINT_STUDIO_MIN_WIDTH = 360;
+const PRINT_STUDIO_MIN_HEIGHT = 420;
+const PRINT_STUDIO_DEFAULT_WIDTH = 860;
+const PRINT_STUDIO_DEFAULT_HEIGHT = 680;
+const PRINT_STUDIO_STACK_BREAKPOINT = 780;
+
+type PrintStudioResizeDir = 'e' | 's' | 'w' | 'n' | 'se' | 'sw' | 'ne' | 'nw';
+
+function computePrintStudioViewportMetrics(): {
+  vw: number;
+  vh: number;
+  topBound: number;
+  maxWidth: number;
+  maxHeight: number;
+  initialWidth: number;
+  initialHeight: number;
+} {
+  const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
+  const topBound = ribbonBottom > 0 ? ribbonBottom : 36;
+  const maxWidth = Math.max(280, vw - 24);
+  const maxHeight = Math.max(300, vh - topBound - 16);
+  const targetW = Math.min(PRINT_STUDIO_DEFAULT_WIDTH, Math.round(vw * 0.94));
+  const targetH = Math.min(PRINT_STUDIO_DEFAULT_HEIGHT, Math.round((vh - topBound) * 0.92));
+  const initialWidth = Math.max(
+    Math.min(PRINT_STUDIO_MIN_WIDTH, maxWidth),
+    Math.min(maxWidth, targetW)
+  );
+  const initialHeight = Math.max(
+    Math.min(PRINT_STUDIO_MIN_HEIGHT, maxHeight),
+    Math.min(maxHeight, targetH)
+  );
+  return { vw, vh, topBound, maxWidth, maxHeight, initialWidth, initialHeight };
+}
 
 export function getSafePrinterMarginIn(marginIn: number | undefined | null): number {
   if (typeof marginIn !== 'number' || !Number.isFinite(marginIn)) {
@@ -351,17 +399,32 @@ export function resolveSheetDimensionsForPageIn(
   );
 }
 
+function normalizeMarginSidesIn(
+  marginIn: number | PrintMarginSidesIn | undefined | null
+): PrintMarginSidesIn {
+  if (marginIn && typeof marginIn === 'object') {
+    return {
+      top: getSafePrinterMarginIn(marginIn.top),
+      right: getSafePrinterMarginIn(marginIn.right),
+      bottom: getSafePrinterMarginIn(marginIn.bottom),
+      left: getSafePrinterMarginIn(marginIn.left),
+    };
+  }
+  const uniform = getSafePrinterMarginIn(marginIn);
+  return { top: uniform, right: uniform, bottom: uniform, left: uniform };
+}
+
 export function computeSinglePageFitScalePct(
   docWIn: number,
   docHIn: number,
   paperWIn: number,
   paperHIn: number,
-  marginIn: number,
+  marginIn: number | PrintMarginSidesIn,
   clampTo100: boolean
 ): number {
-  const safeMargin = getSafePrinterMarginIn(marginIn);
-  const availW = Math.max(0.5, paperWIn - safeMargin * 2);
-  const availH = Math.max(0.5, paperHIn - safeMargin * 2);
+  const m = normalizeMarginSidesIn(marginIn);
+  const availW = Math.max(0.5, paperWIn - (m.left + m.right));
+  const availH = Math.max(0.5, paperHIn - (m.top + m.bottom));
   const rawPct =
     Math.min(availW / Math.max(0.05, docWIn), availH / Math.max(0.05, docHIn)) * 100;
   const floored3 = Math.floor(rawPct * 1000) / 1000;
@@ -371,7 +434,7 @@ export function computeSinglePageFitScalePct(
 
 export function computeUniformFitScalePct(
   pageEntries: Array<{ docWIn: number; docHIn: number; paperWIn: number; paperHIn: number }>,
-  marginIn: number,
+  marginIn: number | PrintMarginSidesIn,
   clampTo100: boolean
 ): number {
   if (pageEntries.length === 0) return 100;
@@ -398,7 +461,7 @@ export function resolvePageEffectiveScalePct(
   paperWIn: number,
   paperHIn: number,
   settings: Pick<PrintSettings, 'scaleMode' | 'customScalePct' | 'consistentScaleAcrossPages'>,
-  marginIn: number,
+  marginIn: number | PrintMarginSidesIn,
   uniformFitScalePct?: number | null
 ): number {
   if (settings.scaleMode === 'original') return 100;
@@ -442,11 +505,11 @@ export function computeTileGrid(
   paperWIn: number,
   paperHIn: number,
   tileOverlapIn: number,
-  marginIn = PRINTABLE_MARGIN_IN
+  marginIn: number | PrintMarginSidesIn = PRINTABLE_MARGIN_IN
 ): TileGridInfo {
-  const safeMargin = getSafePrinterMarginIn(marginIn);
-  const printableW = Math.max(0.5, paperWIn - safeMargin * 2);
-  const printableH = Math.max(0.5, paperHIn - safeMargin * 2);
+  const m = normalizeMarginSidesIn(marginIn);
+  const printableW = Math.max(0.5, paperWIn - (m.left + m.right));
+  const printableH = Math.max(0.5, paperHIn - (m.top + m.bottom));
   const safeOverlap = Number.isFinite(tileOverlapIn) ? Math.max(0, tileOverlapIn) : 0.25;
   const overlap = Math.min(safeOverlap, Math.min(printableW, printableH) * 0.45);
   const stepW = Math.max(0.25, printableW - overlap);
@@ -636,6 +699,7 @@ interface PaperPreviewSurfaceProps {
   paperWIn: number;
   paperHIn: number;
   printerMarginIn: number;
+  marginsIn?: PrintMarginSidesIn;
   effectiveScalePct: number;
   pagePlacement: PrintPagePlacement;
   grayscale: boolean;
@@ -655,7 +719,8 @@ const PaperPreviewSurface: React.FC<PaperPreviewSurfaceProps> = ({
   docHIn,
   paperWIn,
   paperHIn,
-  printerMarginIn,
+  printerMarginIn: _printerMarginIn,
+  marginsIn: _marginsIn,
   effectiveScalePct,
   pagePlacement,
   grayscale,
@@ -727,10 +792,6 @@ const PaperPreviewSurface: React.FC<PaperPreviewSurfaceProps> = ({
   );
   const imgLeftPct = showTiledPoster ? 0 : (placementLeftIn / Math.max(0.1, surfaceWIn)) * 100;
   const imgTopPct = showTiledPoster ? 0 : (placementTopIn / Math.max(0.1, surfaceHIn)) * 100;
-
-  const safeMarginIn = getSafePrinterMarginIn(printerMarginIn);
-  const marginLeftPct = Math.min(25, (safeMarginIn / Math.max(0.5, paperWIn)) * 100);
-  const marginTopPct = Math.min(25, (safeMarginIn / Math.max(0.5, paperHIn)) * 100);
 
   const cropLeftPct = Math.max(2, Math.min(96, imgLeftPct));
   const cropRightPct = Math.max(2, Math.min(96, 100 - (imgLeftPct + imgWidthPct)));
@@ -828,18 +889,6 @@ const PaperPreviewSurface: React.FC<PaperPreviewSurfaceProps> = ({
                   })
                 )}
               </div>
-            ) : safeMarginIn > 0 ? (
-              /* Dashed printable margin guide on single sheet */
-              <div
-                aria-hidden="true"
-                style={{
-                  left: `${marginLeftPct}%`,
-                  right: `${marginLeftPct}%`,
-                  top: `${marginTopPct}%`,
-                  bottom: `${marginTopPct}%`,
-                }}
-                className="absolute border border-dashed border-slate-400/55 pointer-events-none"
-              />
             ) : null}
 
             {/* Optional Bleed / Crop Marks (single-sheet preview) */}
@@ -930,6 +979,7 @@ interface PrintRegionPickerOverlayProps {
   customPaperSizes: PrintCustomPaperSize[];
   driverPaperSizes: PrintCustomPaperSize[];
   printerMarginIn: number;
+  marginsIn?: PrintMarginSidesIn;
   orientation: PrintOrientationMode;
   autoRotate: boolean;
   initialRegion: PrintRegionNorm | null;
@@ -965,6 +1015,7 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
   customPaperSizes,
   driverPaperSizes,
   printerMarginIn,
+  marginsIn,
   orientation,
   autoRotate,
   initialRegion,
@@ -2262,19 +2313,38 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
   ];
 
   const safeMarginIn = getSafePrinterMarginIn(printerMarginIn);
+  const resolvedRegionM = normalizeMarginSidesIn(marginsIn ?? safeMarginIn);
   const boxWidthPx = draftRegion ? draftRegion.width * dispW : 0;
   const boxHeightPx = draftRegion ? draftRegion.height * dispH : 0;
   const badgeAbove = draftRegion ? draftRegion.y * dispH > 38 : true;
-  const rawMarginPx = safeMarginIn * 72 * regionScale;
-  const clampedMarginX = Math.min(rawMarginPx, Math.max(0, boxWidthPx / 2 - 0.5));
-  const clampedMarginY = Math.min(rawMarginPx, Math.max(0, boxHeightPx / 2 - 0.5));
+  const clampedMarginLeft = Math.min(
+    resolvedRegionM.left * 72 * regionScale,
+    Math.max(0, boxWidthPx / 2 - 0.5)
+  );
+  const clampedMarginRight = Math.min(
+    resolvedRegionM.right * 72 * regionScale,
+    Math.max(0, boxWidthPx / 2 - 0.5)
+  );
+  const clampedMarginTop = Math.min(
+    resolvedRegionM.top * 72 * regionScale,
+    Math.max(0, boxHeightPx / 2 - 0.5)
+  );
+  const clampedMarginBottom = Math.min(
+    resolvedRegionM.bottom * 72 * regionScale,
+    Math.max(0, boxHeightPx / 2 - 0.5)
+  );
   const showAmberMarginBand =
     Boolean(draftRegion) &&
-    safeMarginIn > 0 &&
+    (resolvedRegionM.top > 0 ||
+      resolvedRegionM.right > 0 ||
+      resolvedRegionM.bottom > 0 ||
+      resolvedRegionM.left > 0) &&
     boxWidthPx > 4 &&
     boxHeightPx > 4 &&
-    clampedMarginX > 0.5 &&
-    clampedMarginY > 0.5;
+    (clampedMarginLeft > 0.5 ||
+      clampedMarginRight > 0.5 ||
+      clampedMarginTop > 0.5 ||
+      clampedMarginBottom > 0.5);
 
   const physicalBuiltinPapers = BUILTIN_PRINT_PAPER_SIZES.filter((p) => p.id !== 'match-pdf');
   const panCursorClass = isPanning
@@ -2788,17 +2858,27 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
                               className="absolute inset-0 w-full h-full pointer-events-none overflow-visible"
                             >
                               <path
-                                d={`M 0 0 H ${boxWidthPx} V ${boxHeightPx} H 0 Z M ${clampedMarginX} ${clampedMarginY} H ${
-                                  boxWidthPx - clampedMarginX
-                                } V ${boxHeightPx - clampedMarginY} H ${clampedMarginX} Z`}
+                                d={`M 0 0 H ${boxWidthPx} V ${boxHeightPx} H 0 Z M ${clampedMarginLeft} ${clampedMarginTop} H ${Math.max(
+                                  clampedMarginLeft,
+                                  boxWidthPx - clampedMarginRight
+                                )} V ${Math.max(
+                                  clampedMarginTop,
+                                  boxHeightPx - clampedMarginBottom
+                                )} H ${clampedMarginLeft} Z`}
                                 fill="rgba(245, 158, 11, 0.18)"
                                 fillRule="evenodd"
                               />
                               <rect
-                                x={clampedMarginX}
-                                y={clampedMarginY}
-                                width={Math.max(0, boxWidthPx - clampedMarginX * 2)}
-                                height={Math.max(0, boxHeightPx - clampedMarginY * 2)}
+                                x={clampedMarginLeft}
+                                y={clampedMarginTop}
+                                width={Math.max(
+                                  0,
+                                  boxWidthPx - clampedMarginLeft - clampedMarginRight
+                                )}
+                                height={Math.max(
+                                  0,
+                                  boxHeightPx - clampedMarginTop - clampedMarginBottom
+                                )}
                                 fill="none"
                                 stroke="rgba(217, 119, 6, 0.85)"
                                 strokeWidth={1.25}
@@ -3188,6 +3268,13 @@ export interface PrintStudioModalProps {
   onCreateQueueWithPages: (name: string, pages: number[]) => string | null;
   settings: PrintSettings;
   onChangeSettings: (next: PrintSettings) => void;
+  printMarginSettings?: DocumentPrintMarginSettings;
+  onChangePrintMarginSettings?: (next: DocumentPrintMarginSettings) => void;
+  usePrintMarginsAsDefault?: boolean;
+  onToggleUsePrintMarginsAsDefault?: (enabled: boolean) => void;
+  onActivePrinterMarginInfoChange?: (info: ActivePrinterMarginInfo) => void;
+  openAdvancedNonce?: number;
+  initialFocusSection?: 'margins' | null;
   isPreparing: boolean;
   progress: { current: number; total: number } | null;
   onCancelPrepare: () => void;
@@ -3244,6 +3331,13 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   onCreateQueueWithPages,
   settings,
   onChangeSettings,
+  printMarginSettings: printMarginSettingsProp,
+  onChangePrintMarginSettings,
+  usePrintMarginsAsDefault = true,
+  onToggleUsePrintMarginsAsDefault,
+  onActivePrinterMarginInfoChange,
+  openAdvancedNonce = 0,
+  initialFocusSection = null,
   isPreparing,
   progress,
   onCancelPrepare,
@@ -3251,19 +3345,202 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   onPrint,
   onClose,
 }) => {
+  const printMarginSettings = printMarginSettingsProp ?? DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS;
+  const advancedMarginSectionRef = useRef<HTMLDivElement | null>(null);
+  const handledAdvancedNonceRef = useRef<number>(openAdvancedNonce);
   const modeKey = isBlueprintMode ? 'blueprint' : 'default';
+
+  const initialMetricsRef = useRef(computePrintStudioViewportMetrics());
+  const [viewportCaps, setViewportCaps] = useState(() => ({
+    maxWidth: initialMetricsRef.current.maxWidth,
+    maxHeight: initialMetricsRef.current.maxHeight,
+    topBound: initialMetricsRef.current.topBound,
+  }));
+  const [modalSize, setModalSize] = useState<{ width: number; height: number }>(() => ({
+    width: initialMetricsRef.current.initialWidth,
+    height: initialMetricsRef.current.initialHeight,
+  }));
+  const modalSizeRef = useRef(modalSize);
+  modalSizeRef.current = modalSize;
+  const [isNarrowLayout, setIsNarrowLayout] = useState<boolean>(
+    () => initialMetricsRef.current.initialWidth < PRINT_STUDIO_STACK_BREAKPOINT
+  );
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
 
   const {
     panelRef: modalPanelRef,
+    position: modalPosition,
+    setPosition: setModalPosition,
     touchingEdges: modalTouchingEdges,
     handleHeaderPointerDown,
     panelPositionStyle,
+    commitCurrentAnchor,
   } = useDraggableModalWindow({
     id: 'print-studio-modal',
     open,
-    defaultSize: { width: 860, height: 640 },
+    defaultSize: {
+      width: initialMetricsRef.current.initialWidth,
+      height: initialMetricsRef.current.initialHeight,
+    },
     persistAnchor: false,
   });
+  const modalPositionRef = useRef(modalPosition);
+  modalPositionRef.current = modalPosition;
+
+  // Observe rendered modal width (both window narrow & manual resize) to switch 2-col <-> 1-col stack
+  useEffect(() => {
+    if (!open) return;
+    const el = modalPanelRef.current;
+    if (!el) return;
+    const syncWidth = (widthPx: number) => {
+      if (widthPx <= 0) return;
+      const narrow = widthPx < PRINT_STUDIO_STACK_BREAKPOINT;
+      setIsNarrowLayout((prev) => (prev === narrow ? prev : narrow));
+    };
+    syncWidth(el.getBoundingClientRect().width);
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width ?? el.getBoundingClientRect().width;
+      syncWidth(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [open, modalPanelRef]);
+
+  // Keep modal dimensions and bounds clamped inside viewport below top ribbon when window resizes
+  useEffect(() => {
+    if (!open) return;
+    const handleWindowResize = () => {
+      const m = computePrintStudioViewportMetrics();
+      setViewportCaps((prev) =>
+        prev.maxWidth === m.maxWidth &&
+        prev.maxHeight === m.maxHeight &&
+        prev.topBound === m.topBound
+          ? prev
+          : { maxWidth: m.maxWidth, maxHeight: m.maxHeight, topBound: m.topBound }
+      );
+      setModalSize((prev) => {
+        const clampedW = Math.max(
+          Math.min(PRINT_STUDIO_MIN_WIDTH, m.maxWidth),
+          Math.min(m.maxWidth, prev.width)
+        );
+        const clampedH = Math.max(
+          Math.min(PRINT_STUDIO_MIN_HEIGHT, m.maxHeight),
+          Math.min(m.maxHeight, prev.height)
+        );
+        if (clampedW === prev.width && clampedH === prev.height) return prev;
+        return { width: clampedW, height: clampedH };
+      });
+    };
+    window.addEventListener('resize', handleWindowResize);
+    return () => window.removeEventListener('resize', handleWindowResize);
+  }, [open]);
+
+  // Cleanup any active resize listeners on close/unmount
+  useEffect(() => {
+    if (!open) {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    }
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, [open]);
+
+  const handleResizePointerDown = useCallback(
+    (dir: PrintStudioResizeDir, e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      resizeCleanupRef.current?.();
+
+      const el = modalPanelRef.current;
+      const rect = el?.getBoundingClientRect();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const origW = rect && rect.width > 0 ? Math.round(rect.width) : modalSizeRef.current.width;
+      const origH = rect && rect.height > 0 ? Math.round(rect.height) : modalSizeRef.current.height;
+      const origLeft = rect ? Math.round(rect.left) : modalPositionRef.current.x;
+      const origTop = rect ? Math.round(rect.top) : modalPositionRef.current.y;
+
+      const metrics = computePrintStudioViewportMetrics();
+      const minW = Math.min(PRINT_STUDIO_MIN_WIDTH, metrics.maxWidth);
+      const minH = Math.min(PRINT_STUDIO_MIN_HEIGHT, metrics.maxHeight);
+      const rightEdgeOrig = origLeft + origW;
+      const bottomEdgeOrig = origTop + origH;
+
+      let latestW = origW;
+      let latestH = origH;
+      let latestLeft = origLeft;
+      let latestTop = origTop;
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        const dx = moveEvent.clientX - startX;
+        const dy = moveEvent.clientY - startY;
+
+        let nextW = origW;
+        let nextH = origH;
+        let nextLeft = origLeft;
+        let nextTop = origTop;
+
+        if (dir.includes('e')) {
+          const maxRightW = Math.max(minW, Math.min(metrics.maxWidth, metrics.vw - origLeft - 8));
+          nextW = Math.round(Math.max(minW, Math.min(maxRightW, origW + dx)));
+        }
+        if (dir.includes('w')) {
+          const maxLeftW = Math.max(minW, Math.min(metrics.maxWidth, rightEdgeOrig - 8));
+          nextW = Math.round(Math.max(minW, Math.min(maxLeftW, origW - dx)));
+          nextLeft = Math.round(rightEdgeOrig - nextW);
+        }
+        if (dir.includes('s')) {
+          const maxBottomH = Math.max(minH, Math.min(metrics.maxHeight, metrics.vh - origTop - 8));
+          nextH = Math.round(Math.max(minH, Math.min(maxBottomH, origH + dy)));
+        }
+        if (dir.includes('n')) {
+          const maxTopH = Math.max(
+            minH,
+            Math.min(metrics.maxHeight, bottomEdgeOrig - metrics.topBound)
+          );
+          nextH = Math.round(Math.max(minH, Math.min(maxTopH, origH - dy)));
+          nextTop = Math.round(bottomEdgeOrig - nextH);
+        }
+
+        latestW = nextW;
+        latestH = nextH;
+        latestLeft = nextLeft;
+        latestTop = nextTop;
+
+        setModalSize((prev) =>
+          prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }
+        );
+        if (dir.includes('w') || dir.includes('n')) {
+          setModalPosition((prev) =>
+            prev.x === nextLeft && prev.y === nextTop ? prev : { x: nextLeft, y: nextTop }
+          );
+        }
+      };
+
+      const stopResizing = () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', stopResizing);
+        window.removeEventListener('pointercancel', stopResizing);
+        resizeCleanupRef.current = null;
+        commitCurrentAnchor({
+          x: latestLeft,
+          y: latestTop,
+          width: latestW,
+          height: latestH,
+        });
+      };
+
+      resizeCleanupRef.current = stopResizing;
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', stopResizing);
+      window.addEventListener('pointercancel', stopResizing);
+    },
+    [modalPanelRef, setModalPosition, commitCurrentAnchor]
+  );
 
   const queuesWithPages = useMemo(
     () => pageQueues.filter((q) => q.pages.length > 0),
@@ -3331,7 +3608,8 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   // Interactive Region Picker overlay
   const [regionPickerOpen, setRegionPickerOpen] = useState<boolean>(false);
 
-  // Advanced accordion (collapsed by default) & left-pane Print History view
+  // Collapsible accordions (collapsed by default) & left-pane Print History view
+  const [presetsOpen, setPresetsOpen] = useState<boolean>(false);
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
   const [leftPaneView, setLeftPaneView] = useState<'settings' | 'history'>('settings');
 
@@ -3383,10 +3661,42 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     setNamedPresets(loadNamedPrintPresets());
     setCustomPaperSizes(loadCustomPrintPaperSizes());
     setSelectedPresetId('__default__');
+    setPresetsOpen(false);
     setPreviewIdx(0);
     setPreviewZoom(1);
     setEnlargedZoom(1);
-    setAdvancedOpen(false);
+
+    // Recompute window-aware dimensions & recenter below ribbon on every open
+    const metrics = computePrintStudioViewportMetrics();
+    setViewportCaps({
+      maxWidth: metrics.maxWidth,
+      maxHeight: metrics.maxHeight,
+      topBound: metrics.topBound,
+    });
+    setModalSize({ width: metrics.initialWidth, height: metrics.initialHeight });
+    setIsNarrowLayout(metrics.initialWidth < PRINT_STUDIO_STACK_BREAKPOINT);
+    const centered = computeCenteredBelowRibbonPosition(metrics.initialWidth, metrics.initialHeight);
+    setModalPosition(centered);
+    commitCurrentAnchor({
+      x: centered.x,
+      y: centered.y,
+      width: metrics.initialWidth,
+      height: metrics.initialHeight,
+    });
+
+    const shouldFocusMargins =
+      initialFocusSection === 'margins' || openAdvancedNonce > handledAdvancedNonceRef.current;
+    if (openAdvancedNonce > handledAdvancedNonceRef.current) {
+      handledAdvancedNonceRef.current = openAdvancedNonce;
+    }
+    setAdvancedOpen(shouldFocusMargins);
+    if (shouldFocusMargins) {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          advancedMarginSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        });
+      });
+    }
     setLeftPaneView('settings');
     setSavingNewQueueOpen(false);
     setNewQueueNameDraft('');
@@ -3400,7 +3710,34 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     if (initialRasterPref.enabled && !settings.printAsImage) {
       onChangeSettingsRef.current({ ...settingsRef.current, printAsImage: true });
     }
-  }, [open, settings.customScalePct, settings.printerMarginIn, settings.printerName, settings.printAsImage]);
+  }, [
+    open,
+    openAdvancedNonce,
+    initialFocusSection,
+    setModalPosition,
+    commitCurrentAnchor,
+    settings.customScalePct,
+    settings.printerMarginIn,
+    settings.printerName,
+    settings.printAsImage,
+  ]);
+
+  // If Print Studio is already open and a margin focus request arrives, expand Advanced & scroll to Print Margins
+  useEffect(() => {
+    if (!open) return;
+    const triggeredByNonce = openAdvancedNonce > handledAdvancedNonceRef.current;
+    if (!triggeredByNonce && initialFocusSection !== 'margins') return;
+    if (triggeredByNonce) {
+      handledAdvancedNonceRef.current = openAdvancedNonce;
+    }
+    setLeftPaneView('settings');
+    setAdvancedOpen(true);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        advancedMarginSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+    });
+  }, [open, openAdvancedNonce, initialFocusSection]);
 
   // Sync scaleDraft when customScalePct changes externally (preset load, Fit/Expand/Region helpers)
   useEffect(() => {
@@ -3526,6 +3863,27 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     if (vals.length === 0) return null;
     return getSafePrinterMarginIn(Number(Math.max(...vals).toFixed(3)));
   }, [selectedDesktopPrinter]);
+
+  const activePrinterMarginInfo = useMemo<ActivePrinterMarginInfo>(
+    () => ({
+      printerName: selectedDesktopPrinter?.name || settings.printerName || null,
+      hardwareMarginIn: selectedDesktopPrinter?.hardwareMarginIn ?? null,
+      printerMarginIn: marginIn,
+      userOverrodePrinterMargin: userEditedMarginInSessionRef.current,
+    }),
+    [selectedDesktopPrinter, settings.printerName, marginIn]
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    saveCachedPrinterMarginInfo(activePrinterMarginInfo);
+    onActivePrinterMarginInfoChange?.(activePrinterMarginInfo);
+  }, [open, activePrinterMarginInfo, onActivePrinterMarginInfoChange]);
+
+  const resolvedMarginsIn = useMemo<PrintMarginSidesIn>(
+    () => resolveEffectivePrintMarginsIn(printMarginSettings, activePrinterMarginInfo),
+    [printMarginSettings, activePrinterMarginInfo]
+  );
 
   const driverPaperSizes = useMemo<PrintCustomPaperSize[]>(() => {
     const raw = selectedDesktopPrinter?.paperSizes;
@@ -3967,9 +4325,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     const isFitMode =
       settings.scaleMode === 'reduce-to-fit' || settings.scaleMode === 'expand-to-fill';
     const uniformReducePct =
-      withPaper.length > 0 ? computeUniformFitScalePct(withPaper, marginIn, true) : 100;
+      withPaper.length > 0 ? computeUniformFitScalePct(withPaper, resolvedMarginsIn, true) : 100;
     const uniformExpandPct =
-      withPaper.length > 0 ? computeUniformFitScalePct(withPaper, marginIn, false) : 100;
+      withPaper.length > 0 ? computeUniformFitScalePct(withPaper, resolvedMarginsIn, false) : 100;
     const activeUniformFitPct =
       isFitMode && settings.consistentScaleAcrossPages && withPaper.length > 1
         ? settings.scaleMode === 'reduce-to-fit'
@@ -3984,7 +4342,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         entry.paperWIn,
         entry.paperHIn,
         settings,
-        marginIn,
+        resolvedMarginsIn,
         activeUniformFitPct
       );
       const scaledWIn = entry.docWIn * (scalePct / 100);
@@ -4177,7 +4535,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     settings,
     allPaperSizesForCalc,
     largestRangePageSizeIn,
-    marginIn,
+    resolvedMarginsIn,
     docWIn,
     docHIn,
   ]);
@@ -4202,19 +4560,28 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         paperWIn,
         paperHIn,
         settings,
-        marginIn,
+        resolvedMarginsIn,
         rangeEvaluation.activeUniformFitPct
       ),
-    [docWIn, docHIn, paperWIn, paperHIn, settings, marginIn, rangeEvaluation.activeUniformFitPct]
+    [
+      docWIn,
+      docHIn,
+      paperWIn,
+      paperHIn,
+      settings,
+      resolvedMarginsIn,
+      rangeEvaluation.activeUniformFitPct,
+    ]
   );
 
   const activePageReducePct = useMemo(
-    () => computeSinglePageFitScalePct(docWIn, docHIn, paperWIn, paperHIn, marginIn, true),
-    [docWIn, docHIn, paperWIn, paperHIn, marginIn]
+    () => computeSinglePageFitScalePct(docWIn, docHIn, paperWIn, paperHIn, resolvedMarginsIn, true),
+    [docWIn, docHIn, paperWIn, paperHIn, resolvedMarginsIn]
   );
   const activePageExpandPct = useMemo(
-    () => computeSinglePageFitScalePct(docWIn, docHIn, paperWIn, paperHIn, marginIn, false),
-    [docWIn, docHIn, paperWIn, paperHIn, marginIn]
+    () =>
+      computeSinglePageFitScalePct(docWIn, docHIn, paperWIn, paperHIn, resolvedMarginsIn, false),
+    [docWIn, docHIn, paperWIn, paperHIn, resolvedMarginsIn]
   );
 
   const isTrueScale =
@@ -4232,7 +4599,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       paperWIn,
       paperHIn,
       settings.tileOverlapIn,
-      marginIn
+      resolvedMarginsIn
     );
   }, [
     settings.tileLargePages,
@@ -4242,7 +4609,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     paperWIn,
     paperHIn,
     settings.tileOverlapIn,
-    marginIn,
+    resolvedMarginsIn,
   ]);
 
   // Total tiled sheets across all pages in job
@@ -4261,7 +4628,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         p.paperWIn,
         p.paperHIn,
         settings.tileOverlapIn,
-        marginIn
+        resolvedMarginsIn
       );
       total += grid.totalTiles;
     }
@@ -4272,7 +4639,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     activeTileGrid,
     rangeEvaluation.pages,
     settings.tileOverlapIn,
-    marginIn,
+    resolvedMarginsIn,
   ]);
 
   const isLargeJob = totalOutputSheets > 25;
@@ -4884,9 +5251,16 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         allPaperSizesForCalc,
         largestRangePageSizeIn
       );
-      return computeSinglePageFitScalePct(targetWIn, targetHIn, pW, pH, marginIn, clampTo100);
+      return computeSinglePageFitScalePct(
+        targetWIn,
+        targetHIn,
+        pW,
+        pH,
+        resolvedMarginsIn,
+        clampTo100
+      );
     },
-    [docWIn, docHIn, settings, allPaperSizesForCalc, largestRangePageSizeIn, marginIn]
+    [docWIn, docHIn, settings, allPaperSizesForCalc, largestRangePageSizeIn, resolvedMarginsIn]
   );
 
   const handleReduceToFit = () => {
@@ -5168,8 +5542,15 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
             aria-labelledby="hez-print-studio-title"
             data-overlay-floating="true"
             onPointerDownCapture={bringToFront}
-            style={{ ...panelPositionStyle, zIndex }}
-            className="fixed pointer-events-auto w-[min(860px,calc(100vw-24px))] max-h-[calc(100vh-64px)] bg-white rounded-xl border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 flex flex-col overflow-hidden"
+            style={{
+              ...panelPositionStyle,
+              zIndex,
+              width: `${modalSize.width}px`,
+              height: `${modalSize.height}px`,
+              maxWidth: `${viewportCaps.maxWidth}px`,
+              maxHeight: `${viewportCaps.maxHeight}px`,
+            }}
+            className="fixed pointer-events-auto bg-white rounded-xl border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 flex flex-col overflow-hidden"
           >
             {/* Modal Top Bar */}
             <div
@@ -5201,13 +5582,21 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                 </button>
               </div>
 
-              {/* Main 2-Pane Split */}
-              <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
-                {/* LEFT PANE: Guided 1-Column Scrollable Settings Stack OR Print History (~380px) */}
+              {/* Main Responsive Split (2-column >= 780px, single continuous scrollable column < 780px) */}
+              <div
+                className={
+                  isNarrowLayout
+                    ? 'flex-1 min-h-0 overflow-y-auto flex flex-col bg-white'
+                    : 'flex-1 min-h-0 flex flex-row overflow-hidden'
+                }
+              >
+                {/* LEFT PANE: Guided 1-Column Settings Stack OR Print History (~380px in 2-col mode) */}
                 <div
-                  className={`w-full md:w-[380px] shrink-0 border-b md:border-b-0 md:border-r border-slate-200 overflow-y-auto px-4 py-3.5 space-y-4 bg-white ${
-                    isPreparing ? 'opacity-60 pointer-events-none select-none' : ''
-                  }`}
+                  className={`${
+                    isNarrowLayout
+                      ? 'w-full shrink-0 border-b border-slate-200 px-4 py-3.5 space-y-4 bg-white'
+                      : 'w-[380px] shrink-0 border-r border-slate-200 overflow-y-auto px-4 py-3.5 space-y-4 bg-white'
+                  } ${isPreparing ? 'opacity-60 pointer-events-none select-none' : ''}`}
                 >
                   {leftPaneView === 'history' ? (
                     <div className="space-y-3">
@@ -5474,102 +5863,120 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                     </section>
                   )}
 
-                  {/* 1. Presets & Defaults Bar */}
-                  <section className="space-y-2 pb-3.5 border-b border-slate-100">
-                    <div className="flex items-center gap-1.5">
-                      <select
-                        value={selectedPresetId}
-                        disabled={isPreparing}
-                        onChange={(e) => handleSelectPreset(e.target.value)}
-                        aria-label="Print preset"
-                        className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500"
-                      >
-                        <option value="__default__">
-                          Default ({isBlueprintMode ? 'Blueprint' : 'Standard'})
-                        </option>
-                        {namedPresets.map((preset) => (
-                          <option key={preset.id} value={preset.id}>
-                            {preset.name}
-                          </option>
-                        ))}
-                      </select>
-                      {selectedPresetId !== '__default__' && (
-                        <button
-                          type="button"
-                          onClick={handleDeleteSelectedPreset}
-                          title="Delete selected preset"
-                          aria-label="Delete selected preset"
-                          className="p-1.5 rounded-md border border-slate-200 text-slate-500 hover:text-red-600 hover:border-red-200 hover:bg-red-50 transition-colors cursor-pointer shrink-0"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                  {/* 1. Presets (Collapsed by default, matching Advanced accordion style) */}
+                  <section className="space-y-2 pb-3 border-b border-slate-100">
+                    <button
+                      type="button"
+                      onClick={() => setPresetsOpen((v) => !v)}
+                      aria-expanded={presetsOpen}
+                      className="w-full flex items-center justify-between py-1 text-xs font-semibold text-slate-700 hover:text-slate-900 cursor-pointer"
+                    >
+                      <span>Presets</span>
+                      {presetsOpen ? (
+                        <ChevronDown className="w-4 h-4 text-slate-400" />
+                      ) : (
+                        <ChevronRight className="w-4 h-4 text-slate-400" />
                       )}
-                    </div>
+                    </button>
 
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSavingPresetOpen((v) => !v);
-                          setPresetNameDraft('');
-                        }}
-                        className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        <BookmarkPlus className="w-3.5 h-3.5 text-slate-600" />
-                        <span>Save Preset</span>
-                      </button>
+                    {presetsOpen && (
+                      <div className="space-y-2 pt-1">
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={selectedPresetId}
+                            disabled={isPreparing}
+                            onChange={(e) => handleSelectPreset(e.target.value)}
+                            aria-label="Print preset"
+                            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500"
+                          >
+                            <option value="__default__">
+                              Default ({isBlueprintMode ? 'Blueprint' : 'Standard'})
+                            </option>
+                            {namedPresets.map((preset) => (
+                              <option key={preset.id} value={preset.id}>
+                                {preset.name}
+                              </option>
+                            ))}
+                          </select>
+                          {selectedPresetId !== '__default__' && (
+                            <button
+                              type="button"
+                              onClick={handleDeleteSelectedPreset}
+                              title="Delete selected preset"
+                              aria-label="Delete selected preset"
+                              className="p-1.5 rounded-md border border-slate-200 text-slate-500 hover:text-red-600 hover:border-red-200 hover:bg-red-50 transition-colors cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
 
-                      <button
-                        type="button"
-                        onClick={handleSetAsDefault}
-                        className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        {defaultSavedToast ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-emerald-600" />
-                            <span className="text-emerald-700 font-semibold">Saved!</span>
-                          </>
-                        ) : (
-                          <span>Set as Default</span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSavingPresetOpen((v) => !v);
+                              setPresetNameDraft('');
+                            }}
+                            className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            <BookmarkPlus className="w-3.5 h-3.5 text-slate-600" />
+                            <span>Save Preset</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={handleSetAsDefault}
+                            className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            {defaultSavedToast ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                <span className="text-emerald-700 font-semibold">Saved!</span>
+                              </>
+                            ) : (
+                              <span>Set as Default</span>
+                            )}
+                          </button>
+                        </div>
+
+                        {savingPresetOpen && (
+                          <div className="flex items-center gap-1.5 pt-1">
+                            <input
+                              type="text"
+                              value={presetNameDraft}
+                              autoFocus
+                              onChange={(e) => setPresetNameDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleConfirmSavePreset();
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setSavingPresetOpen(false);
+                                }
+                              }}
+                              placeholder="Preset name (e.g. Half-Size Plan)"
+                              className="flex-1 min-w-0 px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                            />
+                            <button
+                              type="button"
+                              disabled={!presetNameDraft.trim()}
+                              onClick={handleConfirmSavePreset}
+                              className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSavingPresetOpen(false)}
+                              className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 rounded-md cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
                         )}
-                      </button>
-                    </div>
-
-                    {savingPresetOpen && (
-                      <div className="flex items-center gap-1.5 pt-1">
-                        <input
-                          type="text"
-                          value={presetNameDraft}
-                          autoFocus
-                          onChange={(e) => setPresetNameDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              handleConfirmSavePreset();
-                            } else if (e.key === 'Escape') {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setSavingPresetOpen(false);
-                            }
-                          }}
-                          placeholder="Preset name (e.g. Half-Size Plan)"
-                          className="flex-1 min-w-0 px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
-                        />
-                        <button
-                          type="button"
-                          disabled={!presetNameDraft.trim()}
-                          onClick={handleConfirmSavePreset}
-                          className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md disabled:opacity-40 whitespace-nowrap cursor-pointer"
-                        >
-                          Save
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSavingPresetOpen(false)}
-                          className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 rounded-md cursor-pointer"
-                        >
-                          Cancel
-                        </button>
                       </div>
                     )}
                   </section>
@@ -6184,9 +6591,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                       </label>
 
                       <label
-                        title={`Scale each page down to fit within ${formatScaleNumber(
-                          marginIn
-                        )}" margins (never exceeds 100%)`}
+                        title={`Scale each page down to fit within ${formatPrintMarginsSummary(
+                          resolvedMarginsIn
+                        )} margins (never exceeds 100%)`}
                         className="flex items-center justify-between gap-2 px-2 py-1 rounded-md hover:bg-slate-50 cursor-pointer"
                       >
                         <span className="flex items-center gap-2">
@@ -6207,9 +6614,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                       </label>
 
                       <label
-                        title={`Scale each page up or down to fill paper within ${formatScaleNumber(
-                          marginIn
-                        )}" margins`}
+                        title={`Scale each page up or down to fill paper within ${formatPrintMarginsSummary(
+                          resolvedMarginsIn
+                        )} margins`}
                         className="flex items-center justify-between gap-2 px-2 py-1 rounded-md hover:bg-slate-50 cursor-pointer"
                       >
                         <span className="flex items-center gap-2">
@@ -6445,70 +6852,176 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                           <span>Auto-Rotate</span>
                         </label>
 
-                        {/* Printer Margin (in) */}
-                        <div className="space-y-1 pt-0.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <label
-                              htmlFor="hez-studio-printer-margin"
-                              className="text-[11px] font-medium text-slate-600"
-                            >
-                              Printer Margin (in)
-                            </label>
-                            <div className="relative flex items-center">
-                              <input
-                                id="hez-studio-printer-margin"
-                                type="number"
-                                step="any"
-                                min="0"
-                                max="2"
-                                value={marginDraft}
-                                onFocus={() => {
-                                  marginInputFocusedRef.current = true;
-                                }}
-                                onChange={(e) => {
-                                  const raw = e.target.value;
-                                  setMarginDraft(raw);
-                                  const parsed = parseFloat(raw);
-                                  if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
-                                    userEditedMarginInSessionRef.current = true;
-                                    updateSettings({
-                                      printerMarginIn: Math.round(parsed * 1000) / 1000,
-                                    });
+                        {/* Print Margins Grouped Card (matching Settings modal grouping style) */}
+                        <div
+                          ref={advancedMarginSectionRef}
+                          data-print-margins-section="true"
+                          className="space-y-1.5 pt-1"
+                        >
+                          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 px-0.5">
+                            Print Margins
+                          </div>
+                          <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-2.5">
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <label
+                                  htmlFor="hez-studio-printer-margin"
+                                  className="text-[11px] font-medium text-slate-700"
+                                >
+                                  Printer Margin (in)
+                                </label>
+                                <div className="relative flex items-center">
+                                  <input
+                                    id="hez-studio-printer-margin"
+                                    type="number"
+                                    step="any"
+                                    min="0"
+                                    max="2"
+                                    value={marginDraft}
+                                    onFocus={(e) => {
+                                      marginInputFocusedRef.current = true;
+                                      e.currentTarget.select();
+                                    }}
+                                    onChange={(e) => {
+                                      const raw = e.target.value;
+                                      setMarginDraft(raw);
+                                      const parsed = parseFloat(raw);
+                                      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
+                                        userEditedMarginInSessionRef.current = true;
+                                        updateSettings({
+                                          printerMarginIn: Math.round(parsed * 1000) / 1000,
+                                        });
+                                      }
+                                    }}
+                                    onBlur={() => {
+                                      marginInputFocusedRef.current = false;
+                                      const parsed = parseFloat(marginDraft);
+                                      if (Number.isFinite(parsed) && parsed >= 0) {
+                                        userEditedMarginInSessionRef.current = true;
+                                        const clamped = Math.max(
+                                          0,
+                                          Math.min(2, Math.round(parsed * 1000) / 1000)
+                                        );
+                                        setMarginDraft(formatScaleNumber(clamped));
+                                        updateSettings({ printerMarginIn: clamped });
+                                      } else {
+                                        setMarginDraft(formatScaleNumber(marginIn));
+                                      }
+                                    }}
+                                    aria-label="Printer margin in inches"
+                                    className="w-[72px] pl-2 pr-4 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                  />
+                                  <span className="absolute right-1.5 text-[11px] text-slate-400 pointer-events-none">
+                                    &quot;
+                                  </span>
+                                </div>
+                              </div>
+                              {detectedHardwareMarginIn !== null && (
+                                <p className="text-[11px] text-blue-700/90 leading-snug">
+                                  Detected from printer: {formatScaleNumber(detectedHardwareMarginIn)}
+                                  &quot;
+                                </p>
+                              )}
+                            </div>
+
+                            {/* Margin Source Selector: From Printer vs Custom */}
+                            <div className="grid grid-cols-2 gap-1 p-0.5 rounded-md bg-white border border-slate-200">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onChangePrintMarginSettings?.({
+                                    ...printMarginSettings,
+                                    source: 'printer',
+                                  })
+                                }
+                                className={`py-1 px-2 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                                  printMarginSettings.source === 'printer'
+                                    ? 'bg-blue-50 text-blue-700 shadow-2xs border border-blue-200/80'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                From Printer
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onChangePrintMarginSettings?.({
+                                    ...printMarginSettings,
+                                    source: 'custom',
+                                  })
+                                }
+                                className={`py-1 px-2 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                                  printMarginSettings.source === 'custom'
+                                    ? 'bg-blue-50 text-blue-700 shadow-2xs border border-blue-200/80'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                Custom
+                              </button>
+                            </div>
+
+                            {/* Custom 3-Chain-Link Margin Grid */}
+                            {printMarginSettings.source === 'custom' && (
+                              <div className="p-2 rounded-md bg-white border border-slate-200">
+                                <PrintMarginInputsGrid
+                                  margins={printMarginSettings.customMarginsIn}
+                                  linkTopBottom={printMarginSettings.linkTopBottom}
+                                  linkLeftRight={printMarginSettings.linkLeftRight}
+                                  linkAll={printMarginSettings.linkAll}
+                                  onChangeMargins={(nextMargins) =>
+                                    onChangePrintMarginSettings?.({
+                                      ...printMarginSettings,
+                                      customMarginsIn: nextMargins,
+                                    })
                                   }
-                                }}
-                                onBlur={() => {
-                                  marginInputFocusedRef.current = false;
-                                  const parsed = parseFloat(marginDraft);
-                                  if (Number.isFinite(parsed) && parsed >= 0) {
-                                    userEditedMarginInSessionRef.current = true;
-                                    const clamped = Math.max(
-                                      0,
-                                      Math.min(2, Math.round(parsed * 1000) / 1000)
-                                    );
-                                    setMarginDraft(formatScaleNumber(clamped));
-                                    updateSettings({ printerMarginIn: clamped });
-                                  } else {
-                                    setMarginDraft(formatScaleNumber(marginIn));
+                                  onChangeLinks={(nextLinks, syncedMargins) =>
+                                    onChangePrintMarginSettings?.({
+                                      ...printMarginSettings,
+                                      linkTopBottom: nextLinks.linkTopBottom,
+                                      linkLeftRight: nextLinks.linkLeftRight,
+                                      linkAll: nextLinks.linkAll,
+                                      customLinked: nextLinks.linkAll,
+                                      ...(syncedMargins ? { customMarginsIn: syncedMargins } : {}),
+                                    })
                                   }
-                                }}
-                                aria-label="Printer margin in inches"
-                                className="w-[72px] pl-2 pr-4 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                              />
-                              <span className="absolute right-1.5 text-[11px] text-slate-400 pointer-events-none">
-                                &quot;
-                              </span>
+                                />
+                              </div>
+                            )}
+
+                            {/* Print Margin Checkboxes */}
+                            <div className="space-y-1.5 pt-2 border-t border-slate-200/80">
+                              <label className="flex items-center gap-2 cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={printMarginSettings.alwaysShowMargins}
+                                  onChange={(e) =>
+                                    onChangePrintMarginSettings?.({
+                                      ...printMarginSettings,
+                                      alwaysShowMargins: e.target.checked,
+                                    })
+                                  }
+                                  className="accent-blue-600"
+                                />
+                                <span className="text-[11px] font-medium text-slate-700">
+                                  Always show margins
+                                </span>
+                              </label>
+
+                              <label className="flex items-center gap-2 cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={usePrintMarginsAsDefault}
+                                  onChange={(e) =>
+                                    onToggleUsePrintMarginsAsDefault?.(e.target.checked)
+                                  }
+                                  className="accent-blue-600"
+                                />
+                                <span className="text-[11px] font-medium text-slate-700">
+                                  Use as default for new documents
+                                </span>
+                              </label>
                             </div>
                           </div>
-                          {detectedHardwareMarginIn !== null && (
-                            <p className="text-[11px] text-blue-700/90 leading-snug">
-                              Detected from printer: {formatScaleNumber(detectedHardwareMarginIn)}
-                              &quot;
-                            </p>
-                          )}
-                          <p className="text-[11px] text-slate-500 leading-snug">
-                            Used by Reduce/Expand/Fit to Content &amp; Region safe-margin guide (0 =
-                            borderless)
-                          </p>
                         </div>
 
                         {/* Native Desktop Collate & Paper Tray (shown only when desktop printers exist) */}
@@ -6912,8 +7425,14 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                   )}
                 </div>
 
-                {/* RIGHT PANE: Sticky Preview + Key Info Check Strip + Print Footer */}
-                <div className="flex-1 min-w-0 flex flex-col bg-slate-100/80 min-h-[340px]">
+                {/* RIGHT PANE: Sticky Preview + Key Info Check Strip + Print Footer (stacks underneath Advanced when narrow) */}
+                <div
+                  className={
+                    isNarrowLayout
+                      ? 'w-full shrink-0 flex flex-col bg-slate-100/80'
+                      : 'flex-1 min-w-0 flex flex-col bg-slate-100/80 min-h-0'
+                  }
+                >
                   {/* Preview Header & Controls */}
                   <div className="shrink-0 flex items-center justify-between gap-2 px-3.5 py-2 border-b border-slate-200 bg-white">
                     <div className="flex items-center gap-2 min-w-0">
@@ -6977,30 +7496,39 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                   </div>
 
                   {/* Live Page-on-Paper Preview Stage */}
-                  <PaperPreviewSurface
-                    previewUrl={previewBlobUrl}
-                    isLoading={previewLoading}
-                    docWIn={docWIn}
-                    docHIn={docHIn}
-                    paperWIn={paperWIn}
-                    paperHIn={paperHIn}
-                    printerMarginIn={marginIn}
-                    effectiveScalePct={effectiveScalePct}
-                    pagePlacement={effectivePagePlacement}
-                    grayscale={settings.grayscale}
-                    blackAndWhite={settings.blackAndWhite}
-                    bleedMarks={settings.bleedMarks}
-                    tileLargePages={settings.tileLargePages}
-                    tileGrid={activeTileGrid}
-                    zoom={previewZoom}
-                    emptyMessage={
-                      settings.scope === 'region' && !activeRegion
-                        ? 'Draw a print region on the PDF to preview it here.'
-                        : resolvedPages.length === 0
-                        ? 'No pages match the selected range and subset.'
-                        : undefined
+                  <div
+                    className={
+                      isNarrowLayout
+                        ? 'h-[340px] shrink-0 flex flex-col min-h-0'
+                        : 'flex-1 min-h-0 flex flex-col'
                     }
-                  />
+                  >
+                    <PaperPreviewSurface
+                      previewUrl={previewBlobUrl}
+                      isLoading={previewLoading}
+                      docWIn={docWIn}
+                      docHIn={docHIn}
+                      paperWIn={paperWIn}
+                      paperHIn={paperHIn}
+                      printerMarginIn={marginIn}
+                      marginsIn={resolvedMarginsIn}
+                      effectiveScalePct={effectiveScalePct}
+                      pagePlacement={effectivePagePlacement}
+                      grayscale={settings.grayscale}
+                      blackAndWhite={settings.blackAndWhite}
+                      bleedMarks={settings.bleedMarks}
+                      tileLargePages={settings.tileLargePages}
+                      tileGrid={activeTileGrid}
+                      zoom={previewZoom}
+                      emptyMessage={
+                        settings.scope === 'region' && !activeRegion
+                          ? 'Draw a print region on the PDF to preview it here.'
+                          : resolvedPages.length === 0
+                          ? 'No pages match the selected range and subset.'
+                          : undefined
+                      }
+                    />
+                  </div>
 
                   {/* Page Scrubber */}
                   <div className="shrink-0 flex items-center gap-2 px-3.5 py-2 border-t border-slate-200 bg-white">
@@ -7275,6 +7803,66 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                 </div>
               </div>
             <UiSnapTouchSeams touchingEdges={modalTouchingEdges} />
+
+            {/* User-Resize Handles (Edges + Corners) */}
+            <div
+              data-no-drag="true"
+              onPointerDown={(e) => handleResizePointerDown('e', e)}
+              aria-hidden="true"
+              className="absolute top-3 bottom-3 right-0 w-1.5 cursor-ew-resize z-30"
+            />
+            <div
+              data-no-drag="true"
+              onPointerDown={(e) => handleResizePointerDown('w', e)}
+              aria-hidden="true"
+              className="absolute top-3 bottom-3 left-0 w-1.5 cursor-ew-resize z-30"
+            />
+            <div
+              data-no-drag="true"
+              onPointerDown={(e) => handleResizePointerDown('s', e)}
+              aria-hidden="true"
+              className="absolute left-3 right-3 bottom-0 h-1.5 cursor-ns-resize z-30"
+            />
+            <div
+              data-no-drag="true"
+              onPointerDown={(e) => handleResizePointerDown('n', e)}
+              aria-hidden="true"
+              className="absolute left-3 right-3 top-0 h-1.5 cursor-ns-resize z-30"
+            />
+            <div
+              data-no-drag="true"
+              onPointerDown={(e) => handleResizePointerDown('nw', e)}
+              aria-hidden="true"
+              className="absolute top-0 left-0 w-3 h-3 cursor-nwse-resize z-30"
+            />
+            <div
+              data-no-drag="true"
+              onPointerDown={(e) => handleResizePointerDown('ne', e)}
+              aria-hidden="true"
+              className="absolute top-0 right-0 w-3 h-3 cursor-nesw-resize z-30"
+            />
+            <div
+              data-no-drag="true"
+              onPointerDown={(e) => handleResizePointerDown('sw', e)}
+              aria-hidden="true"
+              className="absolute bottom-0 left-0 w-3 h-3 cursor-nesw-resize z-30"
+            />
+            <div
+              data-no-drag="true"
+              onPointerDown={(e) => handleResizePointerDown('se', e)}
+              title="Drag to resize Print Studio"
+              aria-label="Resize Print Studio"
+              className="absolute bottom-0 right-0 w-3.5 h-3.5 cursor-nwse-resize z-30 flex items-end justify-end p-0.5 text-slate-400 hover:text-slate-600"
+            >
+              <svg width="8" height="8" viewBox="0 0 8 8" fill="none" aria-hidden="true">
+                <path
+                  d="M7 1L1 7M7 4.5L4.5 7"
+                  stroke="currentColor"
+                  strokeWidth="1.2"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </div>
           </div>
         )}
       </OverlayPortal>
@@ -7368,6 +7956,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                 paperWIn={paperWIn}
                 paperHIn={paperHIn}
                 printerMarginIn={marginIn}
+                marginsIn={resolvedMarginsIn}
                 effectiveScalePct={effectiveScalePct}
                 pagePlacement={effectivePagePlacement}
                 grayscale={settings.grayscale}
@@ -7438,6 +8027,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         customPaperSizes={customPaperSizes}
         driverPaperSizes={driverPaperSizes}
         printerMarginIn={marginIn}
+        marginsIn={resolvedMarginsIn}
         orientation={settings.orientation}
         autoRotate={settings.autoRotate}
         initialRegion={settings.printRegion ?? null}

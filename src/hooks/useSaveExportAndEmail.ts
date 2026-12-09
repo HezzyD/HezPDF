@@ -2,6 +2,7 @@ import React, { useCallback } from 'react';
 import type {
   DeskewJobState,
   DistanceScale,
+  DocumentPrintMarginSettings,
   DocumentViewMode,
   ExportDiagnosticReport,
   ExportSanitizationSummary,
@@ -70,6 +71,7 @@ export interface UseSaveExportAndEmailParams {
   pageQueuesRef: React.MutableRefObject<PageQueue[]>;
   activePageQueueIdRef: React.MutableRefObject<string | null>;
   printHistoryRef: React.MutableRefObject<PrintHistoryEntry[]>;
+  printMarginSettingsRef: React.MutableRefObject<DocumentPrintMarginSettings>;
   pageDimensionsRef: React.MutableRefObject<Record<number, PageDimension>>;
   importedPageGroupsRef: React.MutableRefObject<ImportedPageGroup[]>;
   isBusy: boolean;
@@ -115,6 +117,7 @@ export interface UseSaveExportAndEmailParams {
       annotations: PdfAnnotation[];
       ocrBlocks: OcrResultBlock[];
       pageQueues: PageQueue[];
+      printMarginSettings?: DocumentPrintMarginSettings;
     }
   ) => void;
   awaitTabSanitizationIfPending: (
@@ -155,6 +158,7 @@ export function useSaveExportAndEmail({
   pageQueuesRef,
   activePageQueueIdRef,
   printHistoryRef,
+  printMarginSettingsRef,
   pageDimensionsRef,
   importedPageGroupsRef,
   isBusy,
@@ -279,6 +283,7 @@ export function useSaveExportAndEmail({
     const livePageQueues = pageQueuesRef.current;
     const liveActiveQueueId = activePageQueueIdRef.current;
     const livePrintHistory = printHistoryRef.current;
+    const livePrintMarginSettings = printMarginSettingsRef.current;
     const livePageDimensions = pageDimensionsRef.current;
     const liveImportedPageGroups = importedPageGroupsRef.current;
     const liveNumPages = Math.max(1, numPagesRef.current || numPages);
@@ -306,6 +311,7 @@ export function useSaveExportAndEmail({
       pageQueues: livePageQueues,
       activePageQueueId: liveActiveQueueId,
       printHistory: livePrintHistory,
+      printMarginSettings: livePrintMarginSettings,
       userModifications: {
         currentPage: liveCurrentPage,
         scale,
@@ -320,6 +326,7 @@ export function useSaveExportAndEmail({
         pageQueues: livePageQueues,
         activePageQueueId: liveActiveQueueId,
         printHistory: livePrintHistory,
+        printMarginSettings: livePrintMarginSettings,
         viewMode: liveViewMode,
         viewModeUserOverridden,
         modifiedAt: Date.now(),
@@ -359,6 +366,7 @@ export function useSaveExportAndEmail({
     const tabPageQueues = tab.pageQueues || [];
     const tabActiveQueueId = tab.activePageQueueId ?? null;
     const tabPrintHistory = tab.printHistory || [];
+    const tabPrintMarginSettings = tab.printMarginSettings;
     const tabPageDimensions = tab.pageDimensions || {};
     const tabImportedPageGroups = tab.importedPageGroups || [];
     const maxGroupPage = tabImportedPageGroups.reduce(
@@ -392,6 +400,7 @@ export function useSaveExportAndEmail({
       pageQueues: tabPageQueues,
       activePageQueueId: tabActiveQueueId,
       printHistory: tabPrintHistory,
+      printMarginSettings: tabPrintMarginSettings,
       userModifications: {
         currentPage: tab.currentPage || 1,
         scale: tab.scale || 1.15,
@@ -406,6 +415,7 @@ export function useSaveExportAndEmail({
         pageQueues: tabPageQueues,
         activePageQueueId: tabActiveQueueId,
         printHistory: tabPrintHistory,
+        printMarginSettings: tabPrintMarginSettings,
         viewMode: tab.viewMode,
         viewModeUserOverridden: tab.viewModeUserOverridden,
         modifiedAt: Date.now(),

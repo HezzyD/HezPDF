@@ -54,6 +54,7 @@ export interface UseDraggableModalWindowResult {
     width?: number;
     height?: number;
   }) => void;
+  setPosition: React.Dispatch<React.SetStateAction<{ x: number; y: number }>>;
   recenter: () => void;
 }
 
@@ -227,6 +228,7 @@ export function useDraggableModalWindow(
     handleHeaderPointerDown,
     panelPositionStyle,
     commitCurrentAnchor,
+    setPosition,
     recenter,
   };
 }

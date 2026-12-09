@@ -65,7 +65,6 @@ import {
   TEXTBOX_MIN_SIZE_PT,
   computeTextboxBoxMetrics,
   getPdfRotationBasis,
-  isTextboxAutoGrowRightClamped,
   localBoxPointToPdf,
   normalizeAngleDeg,
   resolveRotatedBoxGeometry,
@@ -2061,13 +2060,7 @@ export async function flattenAnnotationsToPdf(
           const lhRatio = boxMetrics.lineHeight;
           const innerW = Math.max(2, drawBoxW - chromePad * 2);
           const innerH = Math.max(0, drawBoxH - chromePad * 2);
-          const noWrapForAutoGrow =
-            annot.type === 'textbox' &&
-            Boolean(annot.style.autoGrowRight) &&
-            !isTextboxAutoGrowRightClamped(annot);
-          const boxAvailW = noWrapForAutoGrow
-            ? Number.POSITIVE_INFINITY
-            : Math.max(4, innerW - indentPt);
+          const boxAvailW = Math.max(4, innerW - indentPt);
 
           const measureBoxTokenPt = (
             tokText: string,

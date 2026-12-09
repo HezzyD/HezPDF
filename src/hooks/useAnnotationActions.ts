@@ -53,7 +53,10 @@ import {
   getPresetTargetBucketTool,
   isTextCapableToolOrType,
 } from '../utils/styleCapabilities';
-import { applyTextboxAutoGrow } from '../utils/textboxLayout';
+import {
+  applyTextboxAutoGrow,
+  shouldStyleChangeTriggerTextboxAutoGrow,
+} from '../utils/textboxLayout';
 import {
   applyTypewriterLayoutAfterStyleChange,
   applyTypewriterTextLayout,
@@ -1284,6 +1287,9 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
                   Object.keys(validPatch)
                 );
               }
+              if (!shouldStyleChangeTriggerTextboxAutoGrow(Object.keys(validPatch))) {
+                return nextAnnot;
+              }
               return applyTextboxAutoGrow(
                 nextAnnot,
                 pageDimensions[nextAnnot.pageNumber],
@@ -1323,6 +1329,9 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
                 pageDimensions[nextAnnot.pageNumber],
                 Object.keys(validPatch)
               );
+            }
+            if (!shouldStyleChangeTriggerTextboxAutoGrow(Object.keys(validPatch))) {
+              return nextAnnot;
             }
             return applyTextboxAutoGrow(
               nextAnnot,

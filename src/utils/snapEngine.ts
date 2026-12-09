@@ -9,6 +9,8 @@ import {
   PageDebugSnapshot,
   PageSnapTargets,
   PdfAnnotation,
+  PrintMarginEdge,
+  PrintMarginSidesIn,
   SnapGuideLine,
   SnapOffsetSettings,
   SnapProximitySettings,
@@ -57,6 +59,7 @@ export const DEFAULT_SNAP_PROXIMITY: SnapProximitySettings = {
   lineSnapRadiusPx: 10,
   textBandReachPt: 36,
   lineExtensionReachPt: 22,
+  snapToPrintMargins: true,
 };
 
 export const MAX_LINE_SNAP_PAPER_PT = 18; // 0.25 in
@@ -314,6 +317,40 @@ export function getBorderBoxCenterInsetPt(
   }
   const effBwPt = Math.max(1 / Math.max(0.1, scale), strokeWidth);
   return effBwPt / 2;
+}
+
+/**
+ * Returns half the annotation's visible border/stroke width (`(strokeWidth || 0) / 2`) in PDF points
+ * for outer-stroke print-margin bumping so the outer edge of the stroke sits flush against the
+ * print margin rather than centering on it.
+ */
+export function getPrintMarginHalfStrokePt(
+  tool: ToolId | AnnotationType,
+  style?: Partial<AnnotationStyle>,
+  fallbackStrokeWidthPt?: number
+): number {
+  if (
+    tool === 'snapshot' ||
+    tool === 'area-highlight' ||
+    tool === 'highlight' ||
+    tool === 'checkmark' ||
+    tool === 'hand' ||
+    tool === 'text-select' ||
+    tool === 'annot-select' ||
+    tool === 'signature' ||
+    tool === 'image-stamp' ||
+    tool === 'stamp'
+  ) {
+    return 0;
+  }
+  const strokeColor = style?.strokeColor;
+  const borderOp = style?.borderOpacity ?? 1;
+  if (!strokeColor || strokeColor === 'transparent' || strokeColor === 'none' || borderOp <= 0) {
+    return 0;
+  }
+  const rawSw = style?.strokeWidth ?? fallbackStrokeWidthPt ?? 0;
+  if (!Number.isFinite(rawSw) || rawSw <= 0) return 0;
+  return rawSw / 2;
 }
 
 export function resolveEffectiveSnapConfig(params: {
@@ -2232,6 +2269,7 @@ interface AxisSnapCandidate {
   distPt: number;
   priority: number; // smaller distance + slight preference for overlapping segment
   targetKind?: 'line' | 'baseline' | 'below' | 'top';
+  printMarginEdge?: PrintMarginEdge;
 }
 
 function findBestHorizontalTarget(params: {
@@ -2249,6 +2287,7 @@ function findBestHorizontalTarget(params: {
   useLineSnap: boolean;
   useUnderscoreLines?: boolean;
   thicknessOffsetPt: number;
+  printMarginInsetPt?: number;
   baselineExtraRatio?: number;
   visibleBoundsPt?: VisibleBoundsPt;
 }): AxisSnapCandidate | null {
@@ -2267,6 +2306,7 @@ function findBestHorizontalTarget(params: {
     useLineSnap,
     useUnderscoreLines = true,
     thicknessOffsetPt,
+    printMarginInsetPt = 0,
     baselineExtraRatio = 0.02,
     visibleBoundsPt,
   } = params;
@@ -2274,36 +2314,46 @@ function findBestHorizontalTarget(params: {
   let best: AxisSnapCandidate | null = null;
   const maxPerpReachPt = Math.max(lineExtensionReachPt * 4, 144);
 
-  if (useLineSnap || useUnderscoreLines) {
-    for (const vl of targets.vectorLines) {
-      if (vl.orientation !== 'h') continue;
+  for (const vl of targets.vectorLines) {
+    if (vl.orientation !== 'h') continue;
+    const isPrintMargin = vl.origin === 'print-margin';
+    if (!isPrintMargin) {
+      if (!useLineSnap && !useUnderscoreLines) continue;
       if (vl.origin === 'line-equiv-text') {
         if (!useUnderscoreLines) continue;
       } else {
         if (!useLineSnap) continue;
       }
-      if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
-        continue;
-      }
-      if (refXMaxPt < vl.startPt - maxPerpReachPt || refXMinPt > vl.endPt + maxPerpReachPt) {
-        continue;
-      }
-      // Snapping to an existing vector/table line centers directly on the line (offset = 0)
-      const dist = Math.abs(candidateYPt - vl.posPt);
-      if (dist > lineThresholdPt) continue;
+    }
+    if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
+      continue;
+    }
+    if (refXMaxPt < vl.startPt - maxPerpReachPt || refXMinPt > vl.endPt + maxPerpReachPt) {
+      continue;
+    }
+    // Print margin lines inset inward by halfStroke so outer stroke sits flush; regular lines center on line
+    const marginInset = isPrintMargin ? Math.max(0, printMarginInsetPt) : 0;
+    const targetPosPt =
+      isPrintMargin && vl.printMarginEdge === 'top'
+        ? vl.posPt + marginInset
+        : isPrintMargin && vl.printMarginEdge === 'bottom'
+        ? vl.posPt - marginInset
+        : vl.posPt;
+    const dist = Math.abs(candidateYPt - targetPosPt);
+    if (dist > lineThresholdPt) continue;
 
-      const overlaps =
-        refXMaxPt >= vl.startPt - lineExtensionReachPt &&
-        refXMinPt <= vl.endPt + lineExtensionReachPt;
-      const score = dist + (overlaps ? 0 : 1.5);
-      if (!best || score < best.priority) {
-        best = {
-          snappedPt: vl.posPt,
-          guidePosPt: vl.posPt,
-          distPt: dist,
-          priority: score,
-        };
-      }
+    const overlaps =
+      refXMaxPt >= vl.startPt - lineExtensionReachPt &&
+      refXMinPt <= vl.endPt + lineExtensionReachPt;
+    const score = dist + (overlaps ? 0 : 1.5) + (isPrintMargin ? 0.05 : 0);
+    if (!best || score < best.priority) {
+      best = {
+        snappedPt: targetPosPt,
+        guidePosPt: vl.posPt,
+        distPt: dist,
+        priority: score,
+        printMarginEdge: vl.printMarginEdge,
+      };
     }
   }
 
@@ -2388,6 +2438,7 @@ function findBestVerticalTarget(params: {
   useUnderscoreLines?: boolean;
   useTextEdges: boolean;
   thicknessOffsetPt: number;
+  printMarginInsetPt?: number;
   visibleBoundsPt?: VisibleBoundsPt;
 }): AxisSnapCandidate | null {
   const {
@@ -2402,62 +2453,74 @@ function findBestVerticalTarget(params: {
     useUnderscoreLines = true,
     useTextEdges,
     thicknessOffsetPt,
+    printMarginInsetPt = 0,
     visibleBoundsPt,
   } = params;
 
   let best: AxisSnapCandidate | null = null;
   const maxPerpReachPt = Math.max(lineExtensionReachPt * 4, 144);
-  if (useLineSnap || useUnderscoreLines) {
-    for (const vl of targets.vectorLines) {
+  for (const vl of targets.vectorLines) {
+    const isPrintMargin = vl.origin === 'print-margin';
+    if (!isPrintMargin) {
+      if (!useLineSnap && !useUnderscoreLines) continue;
       if (vl.origin === 'line-equiv-text') {
         if (!useUnderscoreLines) continue;
       } else {
         if (!useLineSnap) continue;
       }
-      if (vl.orientation === 'v') {
-        if (!isTargetWithinVisibleBounds(vl.posPt, vl.startPt, vl.posPt, vl.endPt, visibleBoundsPt)) {
-          continue;
-        }
-        if (refYMaxPt < vl.startPt - maxPerpReachPt || refYMinPt > vl.endPt + maxPerpReachPt) {
-          continue;
-        }
-        // Snapping to an existing form/table vertical line centers directly on the line (offset = 0)
-        const dist = Math.abs(candidateXPt - vl.posPt);
-        if (dist > lineThresholdPt) continue;
+    }
+    if (vl.orientation === 'v') {
+      if (!isTargetWithinVisibleBounds(vl.posPt, vl.startPt, vl.posPt, vl.endPt, visibleBoundsPt)) {
+        continue;
+      }
+      if (refYMaxPt < vl.startPt - maxPerpReachPt || refYMinPt > vl.endPt + maxPerpReachPt) {
+        continue;
+      }
+      // Print margin lines inset inward by halfStroke so outer stroke sits flush; regular lines center on line
+      const marginInset = isPrintMargin ? Math.max(0, printMarginInsetPt) : 0;
+      const targetPosPt =
+        isPrintMargin && vl.printMarginEdge === 'left'
+          ? vl.posPt + marginInset
+          : isPrintMargin && vl.printMarginEdge === 'right'
+          ? vl.posPt - marginInset
+          : vl.posPt;
+      const dist = Math.abs(candidateXPt - targetPosPt);
+      if (dist > lineThresholdPt) continue;
 
-        const overlaps =
-          refYMaxPt >= vl.startPt - lineExtensionReachPt &&
-          refYMinPt <= vl.endPt + lineExtensionReachPt;
-        const score = dist + (overlaps ? 0 : 1.5);
+      const overlaps =
+        refYMaxPt >= vl.startPt - lineExtensionReachPt &&
+        refYMinPt <= vl.endPt + lineExtensionReachPt;
+      const score = dist + (overlaps ? 0 : 1.5) + (isPrintMargin ? 0.05 : 0);
+      if (!best || score < best.priority) {
+        best = {
+          snappedPt: targetPosPt,
+          guidePosPt: vl.posPt,
+          distPt: dist,
+          priority: score,
+          printMarginEdge: vl.printMarginEdge,
+        };
+      }
+    } else if (
+      !isPrintMargin &&
+      vl.orientation === 'h' &&
+      refYMaxPt >= vl.posPt - lineExtensionReachPt &&
+      refYMinPt <= vl.posPt + lineExtensionReachPt
+    ) {
+      if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
+        continue;
+      }
+      // Also align X to endpoints of horizontal lines (e.g. underscore blanks or form rules)
+      for (const endX of [vl.startPt, vl.endPt]) {
+        const dist = Math.abs(candidateXPt - endX);
+        if (dist > lineThresholdPt) continue;
+        const score = dist + 0.35;
         if (!best || score < best.priority) {
           best = {
-            snappedPt: vl.posPt,
-            guidePosPt: vl.posPt,
+            snappedPt: endX,
+            guidePosPt: endX,
             distPt: dist,
             priority: score,
           };
-        }
-      } else if (
-        vl.orientation === 'h' &&
-        refYMaxPt >= vl.posPt - lineExtensionReachPt &&
-        refYMinPt <= vl.posPt + lineExtensionReachPt
-      ) {
-        if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
-          continue;
-        }
-        // Also align X to endpoints of horizontal lines (e.g. underscore blanks or form rules)
-        for (const endX of [vl.startPt, vl.endPt]) {
-          const dist = Math.abs(candidateXPt - endX);
-          if (dist > lineThresholdPt) continue;
-          const score = dist + 0.35;
-          if (!best || score < best.priority) {
-            best = {
-              snappedPt: endX,
-              guidePosPt: endX,
-              distPt: dist,
-              priority: score,
-            };
-          }
         }
       }
     }
@@ -2528,6 +2591,7 @@ export function solvePointSnap(params: {
   useLineSnap: boolean;
   useUnderscoreLines?: boolean;
   thicknessOffsetPt: number;
+  printMarginInsetPt?: number;
   proximity?: SnapProximitySettings;
   snapX?: boolean;
   snapY?: boolean;
@@ -2554,6 +2618,7 @@ export function solvePointSnap(params: {
     useLineSnap,
     useUnderscoreLines = true,
     thicknessOffsetPt,
+    printMarginInsetPt = 0,
     proximity = DEFAULT_SNAP_PROXIMITY,
     snapX = true,
     snapY = true,
@@ -2592,6 +2657,7 @@ export function solvePointSnap(params: {
         useUnderscoreLines,
         useTextEdges,
         thicknessOffsetPt,
+        printMarginInsetPt,
         visibleBoundsPt,
       })
     : null;
@@ -2612,6 +2678,7 @@ export function solvePointSnap(params: {
         useLineSnap,
         useUnderscoreLines,
         thicknessOffsetPt,
+        printMarginInsetPt,
         visibleBoundsPt,
       })
     : null;
@@ -2626,6 +2693,9 @@ export function solvePointSnap(params: {
       y1Pt: 0,
       x2Pt: vMatch.guidePosPt,
       y2Pt: pageHeightPt,
+      ...(vMatch.printMarginEdge
+        ? { isPrintMargin: true, printMarginEdge: vMatch.printMarginEdge }
+        : {}),
     });
   }
   if (hMatch) {
@@ -2635,6 +2705,9 @@ export function solvePointSnap(params: {
       y1Pt: hMatch.guidePosPt,
       x2Pt: pageWidthPt,
       y2Pt: hMatch.guidePosPt,
+      ...(hMatch.printMarginEdge
+        ? { isPrintMargin: true, printMarginEdge: hMatch.printMarginEdge }
+        : {}),
     });
   }
 
@@ -2676,6 +2749,7 @@ export function solveLineEndpointSnap(params: {
   angleSnap: boolean;
   angleStep: AngleSnapStep;
   thicknessOffsetPt: number;
+  printMarginInsetPt?: number;
   proximity?: SnapProximitySettings;
   visibleBoundsPt?: VisibleBoundsPt;
 }): { xPt: number; yPt: number; guides: SnapGuideLine[] } {
@@ -2696,6 +2770,7 @@ export function solveLineEndpointSnap(params: {
     angleSnap,
     angleStep,
     thicknessOffsetPt,
+    printMarginInsetPt = 0,
     proximity = DEFAULT_SNAP_PROXIMITY,
     visibleBoundsPt,
   } = params;
@@ -2738,6 +2813,7 @@ export function solveLineEndpointSnap(params: {
       useLineSnap,
       useUnderscoreLines,
       thicknessOffsetPt: effectiveThicknessOffsetPt,
+      printMarginInsetPt,
       proximity,
       visibleBoundsPt,
     });
@@ -2773,6 +2849,7 @@ export function solveLineEndpointSnap(params: {
       useUnderscoreLines,
       useTextEdges,
       thicknessOffsetPt: effectiveThicknessOffsetPt,
+      printMarginInsetPt,
       visibleBoundsPt,
     });
     if (vMatch) {
@@ -2783,6 +2860,9 @@ export function solveLineEndpointSnap(params: {
         y1Pt: 0,
         x2Pt: vMatch.guidePosPt,
         y2Pt: pageHeightPt,
+        ...(vMatch.printMarginEdge
+          ? { isPrintMargin: true, printMarginEdge: vMatch.printMarginEdge }
+          : {}),
       });
     }
   } else if (isVertical) {
@@ -2801,6 +2881,7 @@ export function solveLineEndpointSnap(params: {
       useLineSnap,
       useUnderscoreLines,
       thicknessOffsetPt: effectiveThicknessOffsetPt,
+      printMarginInsetPt,
       visibleBoundsPt,
     });
     if (hMatch) {
@@ -2811,6 +2892,9 @@ export function solveLineEndpointSnap(params: {
         y1Pt: hMatch.guidePosPt,
         x2Pt: pageWidthPt,
         y2Pt: hMatch.guidePosPt,
+        ...(hMatch.printMarginEdge
+          ? { isPrintMargin: true, printMarginEdge: hMatch.printMarginEdge }
+          : {}),
       });
     }
   } else {
@@ -2827,6 +2911,7 @@ export function solveLineEndpointSnap(params: {
       useUnderscoreLines,
       useTextEdges,
       thicknessOffsetPt: effectiveThicknessOffsetPt,
+      printMarginInsetPt,
       visibleBoundsPt,
     });
     const hMatch = findBestHorizontalTarget({
@@ -2844,6 +2929,7 @@ export function solveLineEndpointSnap(params: {
       useLineSnap,
       useUnderscoreLines,
       thicknessOffsetPt: effectiveThicknessOffsetPt,
+      printMarginInsetPt,
       visibleBoundsPt,
     });
 
@@ -2858,6 +2944,9 @@ export function solveLineEndpointSnap(params: {
           y1Pt: 0,
           x2Pt: vMatch.guidePosPt,
           y2Pt: pageHeightPt,
+          ...(vMatch.printMarginEdge
+            ? { isPrintMargin: true, printMarginEdge: vMatch.printMarginEdge }
+            : {}),
         });
       }
     } else if (hMatch) {
@@ -2871,6 +2960,9 @@ export function solveLineEndpointSnap(params: {
           y1Pt: hMatch.guidePosPt,
           x2Pt: pageWidthPt,
           y2Pt: hMatch.guidePosPt,
+          ...(hMatch.printMarginEdge
+            ? { isPrintMargin: true, printMarginEdge: hMatch.printMarginEdge }
+            : {}),
         });
       }
     }
@@ -2914,6 +3006,7 @@ export function solveBoxMoveSnap(params: {
   useUnderscoreLines?: boolean;
   thicknessOffsetPt: number;
   borderInsetPt?: number;
+  printMarginInsetPt?: number;
   proximity?: SnapProximitySettings;
   visibleBoundsPt?: VisibleBoundsPt;
 }): { xPt: number; yPt: number; guides: SnapGuideLine[] } {
@@ -2933,6 +3026,7 @@ export function solveBoxMoveSnap(params: {
     useUnderscoreLines = true,
     thicknessOffsetPt,
     borderInsetPt = 0,
+    printMarginInsetPt = 0,
     proximity = DEFAULT_SNAP_PROXIMITY,
     visibleBoundsPt,
   } = params;
@@ -2971,6 +3065,7 @@ export function solveBoxMoveSnap(params: {
     useUnderscoreLines,
     useTextEdges,
     thicknessOffsetPt,
+    printMarginInsetPt,
     visibleBoundsPt,
   });
   const rightV = findBestVerticalTarget({
@@ -2985,6 +3080,7 @@ export function solveBoxMoveSnap(params: {
     useUnderscoreLines,
     useTextEdges,
     thicknessOffsetPt,
+    printMarginInsetPt,
     visibleBoundsPt,
   });
 
@@ -2997,6 +3093,9 @@ export function solveBoxMoveSnap(params: {
       y1Pt: 0,
       x2Pt: leftV.guidePosPt,
       y2Pt: pageHeightPt,
+      ...(leftV.printMarginEdge
+        ? { isPrintMargin: true, printMarginEdge: leftV.printMarginEdge }
+        : {}),
     });
   } else if (rightV) {
     nextX = rightV.snappedPt - wPt + safeInsetX;
@@ -3006,6 +3105,9 @@ export function solveBoxMoveSnap(params: {
       y1Pt: 0,
       x2Pt: rightV.guidePosPt,
       y2Pt: pageHeightPt,
+      ...(rightV.printMarginEdge
+        ? { isPrintMargin: true, printMarginEdge: rightV.printMarginEdge }
+        : {}),
     });
   }
 
@@ -3025,6 +3127,7 @@ export function solveBoxMoveSnap(params: {
     useLineSnap,
     useUnderscoreLines,
     thicknessOffsetPt,
+    printMarginInsetPt,
     visibleBoundsPt,
   });
   const bottomH = findBestHorizontalTarget({
@@ -3042,6 +3145,7 @@ export function solveBoxMoveSnap(params: {
     useLineSnap,
     useUnderscoreLines,
     thicknessOffsetPt,
+    printMarginInsetPt,
     visibleBoundsPt,
   });
 
@@ -3054,6 +3158,9 @@ export function solveBoxMoveSnap(params: {
       y1Pt: topH.guidePosPt,
       x2Pt: pageWidthPt,
       y2Pt: topH.guidePosPt,
+      ...(topH.printMarginEdge
+        ? { isPrintMargin: true, printMarginEdge: topH.printMarginEdge }
+        : {}),
     });
   } else if (bottomH) {
     nextY = bottomH.snappedPt - hPt + safeInsetY;
@@ -3063,6 +3170,9 @@ export function solveBoxMoveSnap(params: {
       y1Pt: bottomH.guidePosPt,
       x2Pt: pageWidthPt,
       y2Pt: bottomH.guidePosPt,
+      ...(bottomH.printMarginEdge
+        ? { isPrintMargin: true, printMarginEdge: bottomH.printMarginEdge }
+        : {}),
     });
   }
 
@@ -3213,7 +3323,7 @@ export function solveTextAnnotationMoveSnap(params: {
   if (useBaseline || useHorizontalLines) {
     let bestScore = Infinity;
     for (const vl of targets.vectorLines) {
-      if (vl.orientation !== 'h') continue;
+      if (vl.orientation !== 'h' || vl.origin === 'print-margin') continue;
       if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
         continue;
       }
@@ -3355,6 +3465,7 @@ export function solveTextAnnotationMoveSnap(params: {
   }
 
   // 2. Check Left / Center / Right edges against vertical targets (unless already Smart-Aligned horizontally)
+  const twMarginInsetPt = Math.max(0, borderPt) / 2;
   if (!smartSnappedX) {
     const leftV = findBestVerticalTarget({
       candidateXPt: xPt,
@@ -3368,6 +3479,7 @@ export function solveTextAnnotationMoveSnap(params: {
       useUnderscoreLines: useLineSnap,
       useTextEdges,
       thicknessOffsetPt,
+      printMarginInsetPt: twMarginInsetPt,
       visibleBoundsPt,
     });
     const centerV =
@@ -3384,6 +3496,7 @@ export function solveTextAnnotationMoveSnap(params: {
             useUnderscoreLines: useLineSnap,
             useTextEdges,
             thicknessOffsetPt,
+            printMarginInsetPt: twMarginInsetPt,
             visibleBoundsPt,
           })
         : null;
@@ -3399,6 +3512,7 @@ export function solveTextAnnotationMoveSnap(params: {
       useUnderscoreLines: useLineSnap,
       useTextEdges,
       thicknessOffsetPt,
+      printMarginInsetPt: twMarginInsetPt,
       visibleBoundsPt,
     });
 
@@ -3418,13 +3532,16 @@ export function solveTextAnnotationMoveSnap(params: {
         y1Pt: 0,
         x2Pt: best.match.guidePosPt,
         y2Pt: pageHeightPt,
+        ...(best.match.printMarginEdge
+          ? { isPrintMargin: true, printMarginEdge: best.match.printMarginEdge }
+          : {}),
       });
     }
   }
 
   // 3. Fallback to prose text baseline / below / top when no horizontal vector rule line matched
   if (!targetMatch) {
-    const hMatch = findBestHorizontalTarget({
+    const rawHMatch = findBestHorizontalTarget({
       candidateYPt: candidateBaselineYPt,
       refXMinPt: nextX,
       refXMaxPt: nextX + wPt,
@@ -3439,9 +3556,39 @@ export function solveTextAnnotationMoveSnap(params: {
       useLineSnap: false,
       useUnderscoreLines: false,
       thicknessOffsetPt,
+      printMarginInsetPt: twMarginInsetPt,
       baselineExtraRatio: 0,
       visibleBoundsPt,
     });
+
+    // Strictly isolated top print-margin bump: align the typewriter's top edge flush with topMarginPt
+    const topMarginVl = targets.vectorLines.find(
+      (vl) =>
+        vl.orientation === 'h' &&
+        vl.origin === 'print-margin' &&
+        vl.printMarginEdge === 'top' &&
+        isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)
+    );
+    const topMarginTargetTopPt = topMarginVl ? topMarginVl.posPt + twMarginInsetPt : 0;
+    const topMarginDistPt = topMarginVl ? Math.abs(yPt - topMarginTargetTopPt) : Infinity;
+    const topMarginCandidate: AxisSnapCandidate | null =
+      topMarginVl && topMarginDistPt <= lineThresholdPt
+        ? {
+            snappedPt: topMarginTargetTopPt + baselineOffsetPt,
+            guidePosPt: topMarginVl.posPt,
+            distPt: topMarginDistPt,
+            priority: topMarginDistPt + 0.05,
+            printMarginEdge: 'top',
+          }
+        : null;
+
+    const effectiveRawHMatch =
+      rawHMatch && rawHMatch.printMarginEdge === 'top' ? null : rawHMatch;
+    const hMatch =
+      topMarginCandidate &&
+      (!effectiveRawHMatch || topMarginCandidate.priority < effectiveRawHMatch.priority)
+        ? topMarginCandidate
+        : effectiveRawHMatch;
 
     if (hMatch) {
       nextY = hMatch.snappedPt - baselineOffsetPt;
@@ -3451,6 +3598,9 @@ export function solveTextAnnotationMoveSnap(params: {
         y1Pt: hMatch.guidePosPt,
         x2Pt: pageWidthPt,
         y2Pt: hMatch.guidePosPt,
+        ...(hMatch.printMarginEdge
+          ? { isPrintMargin: true, printMarginEdge: hMatch.printMarginEdge }
+          : {}),
       });
     }
   }
@@ -3569,6 +3719,7 @@ export function solveSmartTypewriterSnap(params: {
   letterSpacing?: number;
   wordSpacing?: number;
   customPlaceholderText?: string;
+  defaultTextAlign?: 'left' | 'center' | 'right';
   strokeWidth?: number;
   borderPt?: number;
   targets: PageSnapTargets;
@@ -3600,6 +3751,7 @@ export function solveSmartTypewriterSnap(params: {
     letterSpacing,
     wordSpacing,
     customPlaceholderText,
+    defaultTextAlign = 'left',
     strokeWidth = 1,
     borderPt = 0,
     targets,
@@ -3627,6 +3779,8 @@ export function solveSmartTypewriterSnap(params: {
   const autoVectorOffsetPt = getFontDescentPt(fontSizePt, fontFamily, fontWeight, fontStyle) / 3;
   const thicknessOffsetPt = getToolBorderOffsetPt('typewriter', strokeWidth, scale);
   const hasCustomText = Boolean(customPlaceholderText && customPlaceholderText.length > 0);
+  const baseTextAlign: 'left' | 'center' | 'right' =
+    defaultTextAlign === 'center' || defaultTextAlign === 'right' ? defaultTextAlign : 'left';
   const resolvedPlaceholder = (maxW: number) =>
     hasCustomText
       ? customPlaceholderText!
@@ -3763,7 +3917,7 @@ export function solveSmartTypewriterSnap(params: {
   if (useBaseline || useHorizontalLines) {
     let bestScore = Infinity;
     for (const vl of targets.vectorLines) {
-      if (vl.orientation !== 'h') continue;
+      if (vl.orientation !== 'h' || vl.origin === 'print-margin') continue;
       if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
         continue;
       }
@@ -3816,11 +3970,71 @@ export function solveSmartTypewriterSnap(params: {
 
   let anchorXPt = rawXPt;
   let baselineYPt = rawYPt;
-  let textAlign: 'left' | 'center' | 'right' = 'left';
+  let textAlign: 'left' | 'center' | 'right' = baseTextAlign;
   let zone: SmartTypewriterSnapResult['zone'] = 'default';
   let placeholderText = hasCustomText ? customPlaceholderText! : 'Sample';
   let snapped = false;
   const guides: SnapGuideLine[] = [];
+
+  const boxBorderPt = Math.max(0, borderPt);
+  const padSidePt = 2;
+  const padXPt = padSidePt * 2;
+  const textEdgeInsetPt = padSidePt + boxBorderPt;
+  const caretBufferPt = Math.max(8, fontSizePt * 0.55);
+  const initialMeasuredW = measureTypewriterTextWidthPt(
+    placeholderText,
+    fontSizePt,
+    fontFamily,
+    {
+      fontWeight,
+      fontStyle,
+      charScaleX,
+      letterSpacing,
+      wordSpacing,
+    }
+  );
+  const initialSampleW = Math.max(
+    24,
+    Math.ceil(initialMeasuredW) + padXPt + boxBorderPt * 2 + caretBufferPt
+  );
+  const unsnappedLeftBoxPt =
+    baseTextAlign === 'center'
+      ? rawXPt - initialSampleW / 2
+      : baseTextAlign === 'right'
+      ? rawXPt + textEdgeInsetPt - initialSampleW
+      : rawXPt - textEdgeInsetPt;
+  const unsnappedRightBoxPt = unsnappedLeftBoxPt + initialSampleW;
+  const unsnappedRightTextPt =
+    baseTextAlign === 'center'
+      ? rawXPt + Math.ceil(initialMeasuredW) / 2
+      : baseTextAlign === 'right'
+      ? rawXPt
+      : rawXPt + Math.ceil(initialMeasuredW);
+
+  const rightMarginVl = targets.vectorLines.find(
+    (vl) =>
+      vl.orientation === 'v' &&
+      vl.origin === 'print-margin' &&
+      vl.printMarginEdge === 'right' &&
+      isTargetWithinVisibleBounds(vl.posPt, vl.startPt, vl.posPt, vl.endPt, visibleBoundsPt)
+  );
+  const rightMarginDistPt = rightMarginVl
+    ? Math.min(
+        Math.abs(rawXPt - rightMarginVl.posPt),
+        Math.abs(unsnappedRightTextPt - rightMarginVl.posPt),
+        Math.abs(unsnappedRightBoxPt - rightMarginVl.posPt)
+      )
+    : Infinity;
+  const rightMarginCandidate: AxisSnapCandidate | null =
+    rightMarginVl && rightMarginDistPt <= lineThresholdPt
+      ? {
+          snappedPt: rightMarginVl.posPt,
+          guidePosPt: rightMarginVl.posPt,
+          distPt: rightMarginDistPt,
+          priority: rightMarginDistPt + 0.05,
+          printMarginEdge: 'right',
+        }
+      : null;
 
   if (targetMatch) {
     snapped = true;
@@ -3853,7 +4067,32 @@ export function solveSmartTypewriterSnap(params: {
         : lineStartPt + lineLenPt * 0.25;
       const rightZoneStartPt = lineStartPt + lineLenPt * 0.75;
 
-      if (rawXPt <= leftZoneEndPt) {
+      if (rightMarginCandidate) {
+        textAlign = 'right';
+        zone = 'right';
+        anchorXPt = rightMarginCandidate.snappedPt;
+        placeholderText = resolvedPlaceholder(Math.max(4, anchorXPt - lineStartPt));
+
+        guides.push({
+          kind: 'v',
+          x1Pt: rightMarginCandidate.guidePosPt,
+          y1Pt: 0,
+          x2Pt: rightMarginCandidate.guidePosPt,
+          y2Pt: pageHeightPt,
+          isPrintMargin: true,
+          printMarginEdge: 'right',
+        });
+        guides.push({
+          kind: 'point',
+          x1Pt: anchorXPt,
+          y1Pt: visualGuideY,
+          x2Pt: anchorXPt,
+          y2Pt: visualGuideY,
+          label: 'Right',
+          labelPlacement: 'below',
+          labelAlign: 'end',
+        });
+      } else if (rawXPt <= leftZoneEndPt) {
         // Left zone -> Left-Justified (with persisted inch Tab stop)
         textAlign = 'left';
         const tabAllowed = tabValid && rawXPt >= tabXPt;
@@ -3936,8 +4175,8 @@ export function solveSmartTypewriterSnap(params: {
         });
       }
     } else {
-      // Horizontal line top-edge snap OR Smart Alignment disabled: left-justified normal snap
-      textAlign = 'left';
+      // Horizontal line top-edge snap OR Smart Alignment disabled: normal snap
+      textAlign = baseTextAlign;
       zone = 'default';
       const vRes = solvePointSnap({
         rawXPt,
@@ -3957,15 +4196,51 @@ export function solveSmartTypewriterSnap(params: {
         snapY: false,
         visibleBoundsPt,
       });
-      anchorXPt = vRes.xPt;
-      placeholderText = resolvedPlaceholder(Math.max(4, lineEndPt - anchorXPt));
-      guides.push(...vRes.guides);
+      const snappedRightMarginInVRes = vRes.guides.some(
+        (g) => g.isPrintMargin && g.printMarginEdge === 'right'
+      );
+      if (
+        snappedRightMarginInVRes ||
+        (rightMarginCandidate &&
+          (!vRes.snappedX || rightMarginCandidate.distPt <= Math.abs(rawXPt - vRes.xPt)))
+      ) {
+        anchorXPt = rightMarginCandidate ? rightMarginCandidate.snappedPt : vRes.xPt;
+        textAlign = 'right';
+        zone = 'right';
+        placeholderText = resolvedPlaceholder(Math.max(4, anchorXPt - lineStartPt));
+        if (snappedRightMarginInVRes) {
+          guides.push(...vRes.guides);
+        } else if (rightMarginCandidate) {
+          guides.push({
+            kind: 'v',
+            x1Pt: rightMarginCandidate.guidePosPt,
+            y1Pt: 0,
+            x2Pt: rightMarginCandidate.guidePosPt,
+            y2Pt: pageHeightPt,
+            isPrintMargin: true,
+            printMarginEdge: 'right',
+          });
+        }
+      } else {
+        anchorXPt = vRes.xPt;
+        placeholderText = resolvedPlaceholder(
+          textAlign === 'right'
+            ? Math.max(4, anchorXPt - lineStartPt)
+            : textAlign === 'center'
+            ? lineLenPt
+            : Math.max(4, lineEndPt - anchorXPt)
+        );
+        guides.push(...vRes.guides);
+      }
       guides.push({
         kind: 'point',
         x1Pt: anchorXPt,
         y1Pt: visualGuideY,
         x2Pt: anchorXPt,
         y2Pt: visualGuideY,
+        ...(textAlign === 'right' && zone === 'right'
+          ? { label: 'Right', labelPlacement: 'below' as const, labelAlign: 'end' as const }
+          : {}),
       });
     }
   } else {
@@ -3982,7 +4257,7 @@ export function solveSmartTypewriterSnap(params: {
     );
     const useTextEdges = useBaseline || useBelowText || useTopOfText;
 
-    const vMatch = findBestVerticalTarget({
+    const rawVMatch = findBestVerticalTarget({
       candidateXPt: rawXPt,
       refYMinPt: rawYPt,
       refYMaxPt: rawYPt,
@@ -3997,7 +4272,15 @@ export function solveSmartTypewriterSnap(params: {
       visibleBoundsPt,
     });
 
-    const hMatch = findBestHorizontalTarget({
+    const vMatch =
+      rightMarginCandidate &&
+      (!rawVMatch ||
+        rawVMatch.printMarginEdge === 'right' ||
+        rightMarginCandidate.priority <= rawVMatch.priority)
+        ? rightMarginCandidate
+        : rawVMatch;
+
+    const rawHMatch = findBestHorizontalTarget({
       candidateYPt: rawYPt,
       refXMinPt: rawXPt,
       refXMaxPt: rawXPt,
@@ -4012,23 +4295,62 @@ export function solveSmartTypewriterSnap(params: {
       useLineSnap: false,
       useUnderscoreLines: false,
       thicknessOffsetPt,
+      printMarginInsetPt: boxBorderPt / 2,
       baselineExtraRatio: 0,
       visibleBoundsPt,
     });
 
+    // Strictly isolated top print-margin bump: allow the typewriter's visual top edge to bump flush with topMarginPt
+    const topMarginVl = targets.vectorLines.find(
+      (vl) =>
+        vl.orientation === 'h' &&
+        vl.origin === 'print-margin' &&
+        vl.printMarginEdge === 'top' &&
+        isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)
+    );
+    const rawBoxTopPt = rawYPt - baselineOffsetPt;
+    const topMarginTargetTopPt = topMarginVl ? topMarginVl.posPt + boxBorderPt / 2 : 0;
+    const topMarginDistPt = topMarginVl ? Math.abs(rawBoxTopPt - topMarginTargetTopPt) : Infinity;
+    const topMarginCandidate: AxisSnapCandidate | null =
+      topMarginVl && topMarginDistPt <= lineThresholdPt
+        ? {
+            snappedPt: topMarginTargetTopPt + baselineOffsetPt,
+            guidePosPt: topMarginVl.posPt,
+            distPt: topMarginDistPt,
+            priority: topMarginDistPt + 0.05,
+            printMarginEdge: 'top',
+          }
+        : null;
+
+    const effectiveRawHMatch =
+      rawHMatch && rawHMatch.printMarginEdge === 'top' ? null : rawHMatch;
+    const hMatch =
+      topMarginCandidate &&
+      (!effectiveRawHMatch || topMarginCandidate.priority < effectiveRawHMatch.priority)
+        ? topMarginCandidate
+        : effectiveRawHMatch;
+
     if (vMatch) {
       anchorXPt = vMatch.snappedPt;
       snapped = true;
+      if (vMatch.printMarginEdge === 'right') {
+        textAlign = 'right';
+        zone = 'right';
+      }
       guides.push({
         kind: 'v',
         x1Pt: vMatch.guidePosPt,
         y1Pt: 0,
         x2Pt: vMatch.guidePosPt,
         y2Pt: pageHeightPt,
+        ...(vMatch.printMarginEdge
+          ? { isPrintMargin: true, printMarginEdge: vMatch.printMarginEdge }
+          : {}),
       });
     }
     if (hMatch) {
       // Only the typewriter's baseline writing line acts as the vertical snapping aimer during placement
+      // (except the isolated top print-margin line, where snappedPt aligns boxTopPt flush with topMarginPt)
       baselineYPt = hMatch.snappedPt;
       snapped = true;
       guides.push({
@@ -4037,6 +4359,9 @@ export function solveSmartTypewriterSnap(params: {
         y1Pt: hMatch.guidePosPt,
         x2Pt: pageWidthPt,
         y2Pt: hMatch.guidePosPt,
+        ...(hMatch.printMarginEdge
+          ? { isPrintMargin: true, printMarginEdge: hMatch.printMarginEdge }
+          : {}),
       });
     }
     if (snapped) {
@@ -4046,6 +4371,9 @@ export function solveSmartTypewriterSnap(params: {
         y1Pt: baselineYPt,
         x2Pt: anchorXPt,
         y2Pt: baselineYPt,
+        ...(vMatch?.printMarginEdge === 'right'
+          ? { label: 'Right', labelPlacement: 'below' as const, labelAlign: 'end' as const }
+          : {}),
       });
     }
   }
@@ -4066,11 +4394,6 @@ export function solveSmartTypewriterSnap(params: {
       wordSpacing,
     }
   );
-  const boxBorderPt = Math.max(0, borderPt);
-  const padSidePt = 2;
-  const padXPt = padSidePt * 2;
-  const textEdgeInsetPt = padSidePt + boxBorderPt;
-  const caretBufferPt = Math.max(8, fontSizePt * 0.55);
   const sampleW = Math.max(
     24,
     Math.ceil(measuredPreviewW) + padXPt + boxBorderPt * 2 + caretBufferPt
@@ -4233,6 +4556,7 @@ function computeSignatureMaxSafeScale(params: {
   }
 
   for (const vl of targets.vectorLines) {
+    if (vl.origin === 'print-margin') continue;
     // Exclude the snapped target horizontal line itself (and any overlapping line right at writingLineYPt)
     if (
       vl.orientation === 'h' &&
@@ -4294,7 +4618,13 @@ function detectGridCellCenter(
 
   for (let i = 0; i < vectorLines.length; i++) {
     const vl = vectorLines[i];
-    if (vl.origin === 'line-equiv-text' || vl.origin === 'text-grid') continue;
+    if (
+      vl.origin === 'line-equiv-text' ||
+      vl.origin === 'text-grid' ||
+      vl.origin === 'print-margin'
+    ) {
+      continue;
+    }
 
     if (vl.orientation === 'h') {
       if (rawXPt < vl.startPt - spanTol || rawXPt > vl.endPt + spanTol) continue;
@@ -4643,7 +4973,7 @@ export function solveSmartStampSnap(params: {
     // 1a. Writing Line aimer (only if aimWritingLine && useBaseline)
     if (aimWritingLine && useBaseline) {
       for (const vl of targets.vectorLines) {
-        if (vl.orientation !== 'h') continue;
+        if (vl.orientation !== 'h' || vl.origin === 'print-margin') continue;
         if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
           continue;
         }
@@ -4705,23 +5035,26 @@ export function solveSmartStampSnap(params: {
 
     // 1b. Border aimers — Bottom Border & Top Border (only if aimBorders)
     if (aimBorders) {
-      if (useHorizontalLines) {
-        for (const vl of targets.vectorLines) {
-          if (vl.orientation !== 'h') continue;
-          if (
-            !isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)
-          ) {
-            continue;
-          }
-          if (
-            unsnappedRight < vl.startPt - lineExtensionReachPt ||
-            unsnappedLeft > vl.endPt + lineExtensionReachPt
-          ) {
-            continue;
-          }
-          const inside = unsnappedRight >= vl.startPt - 2 && unsnappedLeft <= vl.endPt + 2;
-          const tiePad = inside ? 0.0005 : 0.0015;
-          const halfLine = (vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1)) / 2;
+      for (const vl of targets.vectorLines) {
+        if (vl.orientation !== 'h') continue;
+        const isPrintMargin = vl.origin === 'print-margin';
+        if (!isPrintMargin && !useHorizontalLines) continue;
+        if (
+          !isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)
+        ) {
+          continue;
+        }
+        if (
+          unsnappedRight < vl.startPt - lineExtensionReachPt ||
+          unsnappedLeft > vl.endPt + lineExtensionReachPt
+        ) {
+          continue;
+        }
+        const inside = unsnappedRight >= vl.startPt - 2 && unsnappedLeft <= vl.endPt + 2;
+        const tiePad = inside ? 0.0005 : 0.0015;
+        const halfLine = isPrintMargin
+          ? 0
+          : (vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1)) / 2;
 
           // Bottom border
           if (alignMode === 'center') {
@@ -4787,7 +5120,6 @@ export function solveSmartStampSnap(params: {
             }
           }
         }
-      }
 
       if (useBelowText || useTopOfText) {
         for (const tl of targets.textLines) {
@@ -4922,6 +5254,7 @@ export function solveSmartStampSnap(params: {
       guideX: number;
       targetX: number;
       label: string;
+      printMarginEdge?: PrintMarginEdge;
     }
 
     let bestX: TextStampXCandidate | null = null;
@@ -4936,76 +5269,81 @@ export function solveSmartStampSnap(params: {
       const refYMax = refYMin + h0;
       const useTextEdges = useBaseline || useBelowText || useTopOfText;
 
-      if (useLineSnap) {
-        const maxPerpReachPt = Math.max(lineExtensionReachPt * 4, 144);
-        for (const vl of targets.vectorLines) {
-          if (vl.orientation === 'v') {
-            if (
-              !isTargetWithinVisibleBounds(vl.posPt, vl.startPt, vl.posPt, vl.endPt, visibleBoundsPt)
-            ) {
-              continue;
-            }
-            if (refYMax < vl.startPt - maxPerpReachPt || refYMin > vl.endPt + maxPerpReachPt) {
-              continue;
-            }
-            const overlapsV =
-              refYMax >= vl.startPt - lineExtensionReachPt &&
-              refYMin <= vl.endPt + lineExtensionReachPt;
-            const rangePen = overlapsV ? 0 : 1.5;
-            const halfLine = (vl.thicknessPt || 1) / 2;
-
-            if (aimBorders) {
-              const targetLeft = alignMode === 'center' ? vl.posPt : vl.posPt + halfLine;
-              const distLeft = Math.abs(unsnappedLeft + borderInset - targetLeft);
-              if (distLeft <= lineThresholdPt) {
-                considerX({
-                  distPt: distLeft,
-                  score: distLeft + rangePen,
-                  aimer: 'left-border',
-                  boxLeftPt: targetLeft - borderInset,
-                  guideX: targetLeft,
-                  targetX: targetLeft,
-                  label: 'Left Border',
-                });
-              }
-
-              const targetRight = alignMode === 'center' ? vl.posPt : vl.posPt - halfLine;
-              const distRight = Math.abs(unsnappedRight - borderInset - targetRight);
-              if (distRight <= lineThresholdPt) {
-                considerX({
-                  distPt: distRight,
-                  score: distRight + rangePen,
-                  aimer: 'right-border',
-                  boxLeftPt: targetRight - w0 + borderInset,
-                  guideX: targetRight,
-                  targetX: targetRight,
-                  label: 'Right Border',
-                });
-              }
-            }
-
-            if (aimWritingLine) {
-              const distAnchor = Math.abs(rawXPt - vl.posPt);
-              if (distAnchor <= lineThresholdPt) {
-                considerX({
-                  distPt: distAnchor,
-                  score: distAnchor + rangePen + 0.0005,
-                  aimer: 'anchor-x',
-                  boxLeftPt: vl.posPt - textStampCx * w0,
-                  guideX: vl.posPt,
-                  targetX: vl.posPt,
-                  label: 'Aligned Edge',
-                });
-              }
-            }
-          } else if (
-            vl.orientation === 'h' &&
-            refYMax >= vl.posPt - lineExtensionReachPt &&
-            refYMin <= vl.posPt + lineExtensionReachPt
+      const maxPerpReachPt = Math.max(lineExtensionReachPt * 4, 144);
+      for (const vl of targets.vectorLines) {
+        const isPrintMargin = vl.origin === 'print-margin';
+        if (!isPrintMargin && !useLineSnap) continue;
+        if (vl.orientation === 'v') {
+          if (
+            !isTargetWithinVisibleBounds(vl.posPt, vl.startPt, vl.posPt, vl.endPt, visibleBoundsPt)
           ) {
-            if (
-              !isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)
-            ) {
+            continue;
+          }
+          if (refYMax < vl.startPt - maxPerpReachPt || refYMin > vl.endPt + maxPerpReachPt) {
+            continue;
+          }
+          const overlapsV =
+            refYMax >= vl.startPt - lineExtensionReachPt &&
+            refYMin <= vl.endPt + lineExtensionReachPt;
+          const rangePen = overlapsV ? 0 : 1.5;
+          const halfLine = isPrintMargin ? 0 : (vl.thicknessPt || 1) / 2;
+
+          if (aimBorders) {
+            const targetLeft = alignMode === 'center' ? vl.posPt : vl.posPt + halfLine;
+            const distLeft = Math.abs(unsnappedLeft + borderInset - targetLeft);
+            if (distLeft <= lineThresholdPt) {
+              considerX({
+                distPt: distLeft,
+                score: distLeft + rangePen,
+                aimer: 'left-border',
+                boxLeftPt: targetLeft - borderInset,
+                guideX: targetLeft,
+                targetX: targetLeft,
+                label: 'Left Border',
+                printMarginEdge: vl.printMarginEdge,
+              });
+            }
+
+            const targetRight = alignMode === 'center' ? vl.posPt : vl.posPt - halfLine;
+            const distRight = Math.abs(unsnappedRight - borderInset - targetRight);
+            if (distRight <= lineThresholdPt) {
+              considerX({
+                distPt: distRight,
+                score: distRight + rangePen,
+                aimer: 'right-border',
+                boxLeftPt: targetRight - w0 + borderInset,
+                guideX: targetRight,
+                targetX: targetRight,
+                label: 'Right Border',
+                printMarginEdge: vl.printMarginEdge,
+              });
+            }
+          }
+
+          if (aimWritingLine) {
+            const distAnchor = Math.abs(rawXPt - vl.posPt);
+            if (distAnchor <= lineThresholdPt) {
+              considerX({
+                distPt: distAnchor,
+                score: distAnchor + rangePen + 0.0005,
+                aimer: 'anchor-x',
+                boxLeftPt: vl.posPt - textStampCx * w0,
+                guideX: vl.posPt,
+                targetX: vl.posPt,
+                label: 'Aligned Edge',
+                printMarginEdge: vl.printMarginEdge,
+              });
+            }
+          }
+        } else if (
+          !isPrintMargin &&
+          vl.orientation === 'h' &&
+          refYMax >= vl.posPt - lineExtensionReachPt &&
+          refYMin <= vl.posPt + lineExtensionReachPt
+        ) {
+          if (
+            !isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)
+          ) {
               continue;
             }
             for (const endX of [vl.startPt, vl.endPt]) {
@@ -5052,7 +5390,6 @@ export function solveSmartStampSnap(params: {
             }
           }
         }
-      }
 
       if (useTextEdges && targets.textChunks && targets.textChunks.length > 0) {
         for (const chunk of targets.textChunks) {
@@ -5207,7 +5544,17 @@ export function solveSmartStampSnap(params: {
     const guides: SnapGuideLine[] = [];
 
     if (resolvedBestY) {
-      if (resolvedBestY.vl) {
+      if (resolvedBestY.vl && resolvedBestY.vl.origin === 'print-margin') {
+        guides.push({
+          kind: 'h',
+          x1Pt: 0,
+          y1Pt: resolvedBestY.guideY,
+          x2Pt: pageWidthPt,
+          y2Pt: resolvedBestY.guideY,
+          isPrintMargin: true,
+          printMarginEdge: resolvedBestY.vl.printMarginEdge,
+        });
+      } else if (resolvedBestY.vl) {
         guides.push({
           kind: 'target-line',
           x1Pt: resolvedBestY.vl.startPt,
@@ -5241,6 +5588,9 @@ export function solveSmartStampSnap(params: {
         y1Pt: 0,
         x2Pt: resolvedBestX.guideX,
         y2Pt: pageHeightPt,
+        ...(resolvedBestX.printMarginEdge
+          ? { isPrintMargin: true, printMarginEdge: resolvedBestX.printMarginEdge }
+          : {}),
       });
     }
 
@@ -5330,7 +5680,7 @@ export function solveSmartStampSnap(params: {
   if (useBaseline || useHorizontalLines) {
     let bestScore = Infinity;
     for (const vl of targets.vectorLines) {
-      if (vl.orientation !== 'h') continue;
+      if (vl.orientation !== 'h' || vl.origin === 'print-margin') continue;
       if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
         continue;
       }
@@ -5533,6 +5883,9 @@ export function solveSmartStampSnap(params: {
         y1Pt: 0,
         x2Pt: vMatch.guidePosPt,
         y2Pt: pageHeightPt,
+        ...(vMatch.printMarginEdge
+          ? { isPrintMargin: true, printMarginEdge: vMatch.printMarginEdge }
+          : {}),
       });
     }
     if (hMatch) {
@@ -5547,6 +5900,8 @@ export function solveSmartStampSnap(params: {
           ? 'Below Text'
           : hMatch.targetKind === 'top'
           ? 'Top of Text'
+          : hMatch.printMarginEdge
+          ? 'Print Margin'
           : 'Line Snap';
       guides.push({
         kind: 'h',
@@ -5554,6 +5909,9 @@ export function solveSmartStampSnap(params: {
         y1Pt: hMatch.guidePosPt,
         x2Pt: pageWidthPt,
         y2Pt: hMatch.guidePosPt,
+        ...(hMatch.printMarginEdge
+          ? { isPrintMargin: true, printMarginEdge: hMatch.printMarginEdge }
+          : {}),
       });
     }
   }
@@ -5815,6 +6173,9 @@ export function solveStampMoveSnap(params: {
       y1Pt: 0,
       x2Pt: best.match.guidePosPt,
       y2Pt: pageHeightPt,
+      ...(best.match.printMarginEdge
+        ? { isPrintMargin: true, printMarginEdge: best.match.printMarginEdge }
+        : {}),
     });
   }
 
@@ -5829,7 +6190,7 @@ export function solveStampMoveSnap(params: {
   if (useBaseline || useHorizontalLines) {
     let bestScore = Infinity;
     for (const vl of targets.vectorLines) {
-      if (vl.orientation !== 'h') continue;
+      if (vl.orientation !== 'h' || vl.origin === 'print-margin') continue;
       if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
         continue;
       }
@@ -5949,6 +6310,9 @@ export function solveStampMoveSnap(params: {
         y1Pt: hMatch.guidePosPt,
         x2Pt: pageWidthPt,
         y2Pt: hMatch.guidePosPt,
+        ...(hMatch.printMarginEdge
+          ? { isPrintMargin: true, printMarginEdge: hMatch.printMarginEdge }
+          : {}),
       });
     }
   }
@@ -6164,4 +6528,176 @@ export function augmentSnapTargetsWithAnnotations(
 
   return { textLines, textChunks, vectorLines };
 }
+
+/**
+ * Injects the active page's 4 printable margin lines into snap targets when
+ * `snapToPrintMargins` is enabled (and Ctrl bypass is not held).
+ */
+export function augmentSnapTargetsWithPrintMargins(
+  baseTargets: PageSnapTargets,
+  pageWidthPt: number,
+  pageHeightPt: number,
+  marginsPt: PrintMarginSidesIn | null | undefined,
+  enabled: boolean
+): PageSnapTargets {
+  if (!enabled || !marginsPt || pageWidthPt <= 0 || pageHeightPt <= 0) {
+    return baseTargets;
+  }
+
+  const leftPt = Math.max(0, Math.min(pageWidthPt, marginsPt.left));
+  const rightPt = Math.max(0, Math.min(pageWidthPt, marginsPt.right));
+  const topPt = Math.max(0, Math.min(pageHeightPt, marginsPt.top));
+  const bottomPt = Math.max(0, Math.min(pageHeightPt, marginsPt.bottom));
+
+  const rightX = Math.max(0, pageWidthPt - rightPt);
+  const bottomY = Math.max(0, pageHeightPt - bottomPt);
+
+  const marginLines: VectorLineSnapTarget[] = [];
+
+  if (leftPt > 0 && leftPt < pageWidthPt) {
+    marginLines.push({
+      orientation: 'v',
+      posPt: leftPt,
+      startPt: 0,
+      endPt: pageHeightPt,
+      source: 'vector',
+      origin: 'print-margin',
+      printMarginEdge: 'left',
+      thicknessPt: 0,
+    });
+  }
+  if (rightPt > 0 && rightX > 0 && rightX < pageWidthPt && Math.abs(rightX - leftPt) > 0.5) {
+    marginLines.push({
+      orientation: 'v',
+      posPt: rightX,
+      startPt: 0,
+      endPt: pageHeightPt,
+      source: 'vector',
+      origin: 'print-margin',
+      printMarginEdge: 'right',
+      thicknessPt: 0,
+    });
+  }
+  if (topPt > 0 && topPt < pageHeightPt) {
+    marginLines.push({
+      orientation: 'h',
+      posPt: topPt,
+      startPt: 0,
+      endPt: pageWidthPt,
+      source: 'vector',
+      origin: 'print-margin',
+      printMarginEdge: 'top',
+      thicknessPt: 0,
+    });
+  }
+  if (bottomPt > 0 && bottomY > 0 && bottomY < pageHeightPt && Math.abs(bottomY - topPt) > 0.5) {
+    marginLines.push({
+      orientation: 'h',
+      posPt: bottomY,
+      startPt: 0,
+      endPt: pageWidthPt,
+      source: 'vector',
+      origin: 'print-margin',
+      printMarginEdge: 'bottom',
+      thicknessPt: 0,
+    });
+  }
+
+  if (marginLines.length === 0) return baseTargets;
+
+  return {
+    textLines: baseTargets.textLines,
+    textChunks: baseTargets.textChunks,
+    vectorLines: [...baseTargets.vectorLines, ...marginLines],
+  };
+}
+
+/**
+ * Extracts unique print margin edges currently snapped in a guide list.
+ */
+export function extractSnappedPrintMarginEdges(guides: SnapGuideLine[]): PrintMarginEdge[] {
+  if (!guides || guides.length === 0) return [];
+  const edges: PrintMarginEdge[] = [];
+  for (const g of guides) {
+    if (g.isPrintMargin && g.printMarginEdge && !edges.includes(g.printMarginEdge)) {
+      edges.push(g.printMarginEdge);
+    }
+  }
+  return edges;
+}
+
+/**
+ * Checks whether an object's bounding box (or point) is within snap proximity of any of
+ * the 4 active print margin lines. Used to latch the reveal-and-hold amber overlay.
+ */
+export function detectPrintMarginProximity(params: {
+  xMinPt: number;
+  yMinPt: number;
+  xMaxPt: number;
+  yMaxPt: number;
+  pageWidthPt: number;
+  pageHeightPt: number;
+  marginsPt: PrintMarginSidesIn | null | undefined;
+  scale: number;
+  proximity?: SnapProximitySettings;
+  enabled: boolean;
+}): { nearPrintMargin: boolean; nearEdges: PrintMarginEdge[] } {
+  const {
+    xMinPt,
+    yMinPt,
+    xMaxPt,
+    yMaxPt,
+    pageWidthPt,
+    pageHeightPt,
+    marginsPt,
+    scale,
+    proximity = DEFAULT_SNAP_PROXIMITY,
+    enabled,
+  } = params;
+
+  if (!enabled || !marginsPt || pageWidthPt <= 0 || pageHeightPt <= 0) {
+    return { nearPrintMargin: false, nearEdges: [] };
+  }
+
+  const thresholdPt =
+    resolveEffectiveSnapThresholdPt(proximity.lineSnapRadiusPx, scale, MAX_LINE_SNAP_PAPER_PT) *
+    1.25;
+  const nearEdges: PrintMarginEdge[] = [];
+
+  const leftPt = Math.max(0, marginsPt.left);
+  const rightPt = Math.max(0, marginsPt.right);
+  const topPt = Math.max(0, marginsPt.top);
+  const bottomPt = Math.max(0, marginsPt.bottom);
+
+  const rightX = pageWidthPt - rightPt;
+  const bottomY = pageHeightPt - bottomPt;
+
+  if (
+    leftPt > 0 &&
+    (Math.abs(xMinPt - leftPt) <= thresholdPt || Math.abs(xMaxPt - leftPt) <= thresholdPt)
+  ) {
+    nearEdges.push('left');
+  }
+  if (
+    rightPt > 0 &&
+    (Math.abs(xMaxPt - rightX) <= thresholdPt || Math.abs(xMinPt - rightX) <= thresholdPt)
+  ) {
+    nearEdges.push('right');
+  }
+  if (
+    topPt > 0 &&
+    (Math.abs(yMinPt - topPt) <= thresholdPt || Math.abs(yMaxPt - topPt) <= thresholdPt)
+  ) {
+    nearEdges.push('top');
+  }
+  if (
+    bottomPt > 0 &&
+    (Math.abs(yMaxPt - bottomY) <= thresholdPt || Math.abs(yMinPt - bottomY) <= thresholdPt)
+  ) {
+    nearEdges.push('bottom');
+  }
+
+  return { nearPrintMargin: nearEdges.length > 0, nearEdges };
+}
+
 

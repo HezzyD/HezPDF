@@ -1,5 +1,6 @@
 import {
   DistanceScale,
+  DocumentPrintMarginSettings,
   FitMode,
   ImportedPageGroup,
   MeasureSettings,
@@ -13,6 +14,7 @@ import {
   VectorLineSnapTarget,
   ZoomMode,
 } from '../types/pdf';
+import { sanitizeDocumentPrintMarginSettings } from './printMarginSettings';
 import { sanitizePageQueues } from './pageQueues';
 import {
   getLatestSerializedBlueprintSheetMeta,
@@ -44,6 +46,7 @@ export interface StoredTabState {
   pageQueues?: PageQueue[];
   activePageQueueId?: string | null;
   printHistory?: PrintHistoryEntry[];
+  printMarginSettings?: DocumentPrintMarginSettings;
   blueprintSheetMeta?: BlueprintSheetMeta[];
   currentPage: number;
   scale: number;
@@ -148,6 +151,7 @@ export function extractTabStateForStorage(
       Array.isArray(tab.printHistory) && tab.printHistory.length > 0
         ? tab.printHistory.slice(0, 100)
         : undefined,
+    printMarginSettings: tab.printMarginSettings,
     blueprintSheetMeta: sheetMeta.length > 0 ? sheetMeta : undefined,
     currentPage: tab.currentPage,
     scale: tab.scale,
@@ -350,6 +354,9 @@ export async function loadPersistedWorkspace(): Promise<PersistedWorkspaceSnapsh
             activePageQueueId:
               typeof st.activePageQueueId === 'string' ? st.activePageQueueId : null,
             printHistory: Array.isArray(st.printHistory) ? st.printHistory.slice(0, 100) : [],
+            printMarginSettings: st.printMarginSettings
+              ? sanitizeDocumentPrintMarginSettings(st.printMarginSettings)
+              : undefined,
             currentPage: st.currentPage || 1,
             scale: typeof st.scale === 'number' && st.scale > 0 ? st.scale : 1.15,
             fitMode: st.fitMode || 'fit-width',

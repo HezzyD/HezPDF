@@ -24,6 +24,7 @@ import {
   ColumnSelectRectPt,
   DebugHighlightSelection,
   DistanceScale,
+  DocumentPrintMarginSettings,
   LineCapAlign,
   LineCapStyle,
   MeasureSettings,
@@ -33,6 +34,8 @@ import {
   PdfAnnotation,
   PendingCursorPaste,
   PredefinedStamp,
+  PrintMarginEdge,
+  PrintMarginSidesIn,
   RichTextRun,
   RichTextSelectionRange,
   SearchMatch,
@@ -44,6 +47,12 @@ import {
   ToolSnapSettingsMap,
   VectorLineSnapTarget,
 } from '../types/pdf';
+import {
+  ActivePrinterMarginInfo,
+  DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
+  formatPrintMarginIn,
+  resolveEffectivePrintMarginsIn,
+} from '../utils/printMarginSettings';
 import { getOcrGeometryEngine } from '../utils/ocrEngine';
 import {
   buildCleanClipboardHtml,
@@ -63,9 +72,13 @@ import { computeScaledDistanceLabel } from '../utils/pdfOperations';
 import {
   DEFAULT_TYPEWRITER_BASELINE_PAD_PCT,
   augmentSnapTargetsWithAnnotations,
+  augmentSnapTargetsWithPrintMargins,
   deduplicateVectorLineSnapTargets,
+  detectPrintMarginProximity,
+  extractSnappedPrintMarginEdges,
   filterCadHatchLines,
   getBorderBoxCenterInsetPt,
+  getPrintMarginHalfStrokePt,
   getToolBorderOffsetPt,
   getTypewriterBaselineOffsetPt,
   isSnapEligibleTool,
@@ -122,10 +135,12 @@ import {
   TEXTBOX_MIN_SIZE_PT,
   computeTextboxAutoGrowPatch,
   computeTextboxBoxMetrics,
+  detectTextboxPrintMarginBumps,
   resolveRotatedBoxGeometry,
   resolveTextboxEffectiveFontSizePt,
   resolveTextboxLineHeight,
   resolveTextboxNoWrap,
+  type TextboxPrintMarginBump,
 } from '../utils/textboxLayout';
 import {
   computeTypewriterFitBoxPatch,
@@ -324,6 +339,10 @@ export interface PdfPageCanvasProps {
   onHoveredAnnotChange?: (pageNumber: number, annotId: string | null) => void;
   onHandTextHoverChange?: (pageNumber: number, hoveringText: boolean) => void;
   onHandInteractionTarget?: (target: 'annotation' | 'text') => void;
+  printMarginSettings?: DocumentPrintMarginSettings;
+  effectivePrintMarginsIn?: PrintMarginSidesIn;
+  activePrinterMarginInfo?: ActivePrinterMarginInfo | null;
+  onOpenPrintMarginSettings?: () => void;
 }
 
 interface TextSpanItem {
@@ -789,6 +808,8 @@ const RichTextInlineDisplay: React.FC<{
       style={{
         display: 'block',
         width: '100%',
+        minWidth: isUnifiedBox ? 0 : undefined,
+        maxWidth: isUnifiedBox ? '100%' : undefined,
         boxSizing: 'border-box',
         margin: 0,
         marginTop:
@@ -893,6 +914,7 @@ const RichTextInlineDisplay: React.FC<{
           display: 'flex',
           flexDirection: 'column',
           width: '100%',
+          minWidth: 0,
           height: '100%',
         }}
       >
@@ -1511,6 +1533,8 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
       style={{
         display: 'block',
         width: '100%',
+        minWidth: isUnifiedBox ? 0 : undefined,
+        maxWidth: isUnifiedBox ? '100%' : undefined,
         height: isUnifiedBox ? undefined : '100%',
         minHeight: isUnifiedBox && vAlign === 'top' ? '100%' : `${effFontPx * lh + twDescenderPadPx}px`,
         marginTop: isUnifiedBox && (vAlign === 'middle' || vAlign === 'bottom') ? 'auto' : 0,
@@ -3093,6 +3117,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onHoveredAnnotChange,
   onHandTextHoverChange,
   onHandInteractionTarget,
+  printMarginSettings = DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
+  effectivePrintMarginsIn,
+  activePrinterMarginInfo,
+  onOpenPrintMarginSettings,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -3410,19 +3438,175 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   }, []);
 
   const [snapGuides, setSnapGuides] = useState<SnapGuideLine[]>([]);
+  const [marginGuideLatchedForInteraction, setMarginGuideLatchedForInteraction] = useState(false);
+  const [activeSnapMarginSeams, setActiveSnapMarginSeams] = useState<TextboxPrintMarginBump[]>([]);
+  const [autoGrowMarginBumps, setAutoGrowMarginBumps] = useState<TextboxPrintMarginBump[]>([]);
+  const [marginHoldVisible, setMarginHoldVisible] = useState(false);
+  const [heldMarginSeams, setHeldMarginSeams] = useState<TextboxPrintMarginBump[]>([]);
+  const marginHoldTimerRef = useRef<number | null>(null);
+  const marginFadeCleanupTimerRef = useRef<number | null>(null);
+  const marginPillHoveredRef = useRef<boolean>(false);
+  const lastNonEmptyMarginSeamsRef = useRef<TextboxPrintMarginBump[]>([]);
+  const wasRevealingMarginRef = useRef<boolean>(false);
   const [cursorPt, setCursorPt] = useState<{ xPt: number; yPt: number } | null>(null);
   const cursorMoveRafRef = useRef<number | null>(null);
   const pendingCursorClientRef = useRef<{ x: number; y: number } | null>(null);
 
+  const cancelMarginHoldTimers = useCallback(() => {
+    if (marginHoldTimerRef.current !== null) {
+      window.clearTimeout(marginHoldTimerRef.current);
+      marginHoldTimerRef.current = null;
+    }
+    if (marginFadeCleanupTimerRef.current !== null) {
+      window.clearTimeout(marginFadeCleanupTimerRef.current);
+      marginFadeCleanupTimerRef.current = null;
+    }
+  }, []);
+
+  const startMarginHoldTimer = useCallback(() => {
+    cancelMarginHoldTimers();
+    if (lastNonEmptyMarginSeamsRef.current.length > 0) {
+      setHeldMarginSeams(lastNonEmptyMarginSeamsRef.current);
+    }
+    setMarginHoldVisible(true);
+    if (marginPillHoveredRef.current) return;
+    marginHoldTimerRef.current = window.setTimeout(() => {
+      marginHoldTimerRef.current = null;
+      if (marginPillHoveredRef.current) return;
+      setMarginHoldVisible(false);
+      marginFadeCleanupTimerRef.current = window.setTimeout(() => {
+        marginFadeCleanupTimerRef.current = null;
+        setHeldMarginSeams([]);
+        lastNonEmptyMarginSeamsRef.current = [];
+      }, 220);
+    }, 5000);
+  }, [cancelMarginHoldTimers]);
+
+  const resolvedPrintMarginsIn = useMemo<PrintMarginSidesIn>(() => {
+    if (effectivePrintMarginsIn) return effectivePrintMarginsIn;
+    return resolveEffectivePrintMarginsIn(printMarginSettings, activePrinterMarginInfo);
+  }, [effectivePrintMarginsIn, printMarginSettings, activePrinterMarginInfo]);
+
+  const resolvedPrintMarginsPt = useMemo<PrintMarginSidesIn>(
+    () => ({
+      top: resolvedPrintMarginsIn.top * 72,
+      right: resolvedPrintMarginsIn.right * 72,
+      bottom: resolvedPrintMarginsIn.bottom * 72,
+      left: resolvedPrintMarginsIn.left * 72,
+    }),
+    [resolvedPrintMarginsIn]
+  );
+
+  const snapToPrintMarginsEnabled = snapProximity.snapToPrintMargins !== false;
+
+  const updateMarginSnapInteractionState = useCallback(
+    (
+      guides: SnapGuideLine[],
+      boxPt: { xMinPt: number; yMinPt: number; xMaxPt: number; yMaxPt: number },
+      ctrlHeld: boolean
+    ) => {
+      if (!snapToPrintMarginsEnabled || ctrlHeld) {
+        setActiveSnapMarginSeams((prev) => (prev.length > 0 ? [] : prev));
+        return;
+      }
+      const snappedEdges = extractSnappedPrintMarginEdges(guides);
+      const prox = detectPrintMarginProximity({
+        xMinPt: boxPt.xMinPt,
+        yMinPt: boxPt.yMinPt,
+        xMaxPt: boxPt.xMaxPt,
+        yMaxPt: boxPt.yMaxPt,
+        pageWidthPt: baseSize.width,
+        pageHeightPt: baseSize.height,
+        marginsPt: resolvedPrintMarginsPt,
+        scale,
+        proximity: snapProximity,
+        enabled: true,
+      });
+      if (snappedEdges.length > 0 || prox.nearPrintMargin) {
+        setMarginGuideLatchedForInteraction((prev) => (prev ? prev : true));
+      }
+      if (snappedEdges.length === 0) {
+        setActiveSnapMarginSeams((prev) => (prev.length > 0 ? [] : prev));
+        return;
+      }
+      const minSpanPt = 18 / Math.max(0.25, scale);
+      const nextSeams: TextboxPrintMarginBump[] = snappedEdges.map((edge) => {
+        if (edge === 'left' || edge === 'right') {
+          const rawStart = Math.min(boxPt.yMinPt, boxPt.yMaxPt);
+          const rawEnd = Math.max(boxPt.yMinPt, boxPt.yMaxPt);
+          if (rawEnd - rawStart >= minSpanPt) {
+            return { edge, startPt: rawStart, endPt: rawEnd };
+          }
+          const mid = (rawStart + rawEnd) / 2;
+          return {
+            edge,
+            startPt: Math.max(0, mid - minSpanPt / 2),
+            endPt: Math.min(baseSize.height, mid + minSpanPt / 2),
+          };
+        }
+        const rawStart = Math.min(boxPt.xMinPt, boxPt.xMaxPt);
+        const rawEnd = Math.max(boxPt.xMinPt, boxPt.xMaxPt);
+        if (rawEnd - rawStart >= minSpanPt) {
+          return { edge, startPt: rawStart, endPt: rawEnd };
+        }
+        const mid = (rawStart + rawEnd) / 2;
+        return {
+          edge,
+          startPt: Math.max(0, mid - minSpanPt / 2),
+          endPt: Math.min(baseSize.width, mid + minSpanPt / 2),
+        };
+      });
+      setActiveSnapMarginSeams(nextSeams);
+    },
+    [snapToPrintMarginsEnabled, baseSize.width, baseSize.height, resolvedPrintMarginsPt, scale, snapProximity]
+  );
+
+  const clearMarginSnapInteraction = useCallback(() => {
+    setMarginGuideLatchedForInteraction((prev) => (prev ? false : prev));
+    setActiveSnapMarginSeams((prev) => (prev.length > 0 ? [] : prev));
+  }, []);
+
+  useEffect(() => {
+    clearMarginSnapInteraction();
+  }, [activeTool, clearMarginSnapInteraction]);
+
+  useEffect(() => {
+    if (!marginGuideLatchedForInteraction) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        clearMarginSnapInteraction();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [marginGuideLatchedForInteraction, clearMarginSnapInteraction]);
+
+  // Cancel timers and clear all transient margin state on tab switch or unmount
+  useEffect(() => {
+    cancelMarginHoldTimers();
+    marginPillHoveredRef.current = false;
+    wasRevealingMarginRef.current = false;
+    lastNonEmptyMarginSeamsRef.current = [];
+    setMarginGuideLatchedForInteraction(false);
+    setActiveSnapMarginSeams([]);
+    setAutoGrowMarginBumps([]);
+    setMarginHoldVisible(false);
+    setHeldMarginSeams([]);
+    return () => {
+      cancelMarginHoldTimers();
+    };
+  }, [docKey, cancelMarginHoldTimers]);
+
   useEffect(() => {
     return () => {
+      cancelMarginHoldTimers();
       if (cursorMoveRafRef.current !== null) {
         cancelAnimationFrame(cursorMoveRafRef.current);
         cursorMoveRafRef.current = null;
       }
       pendingCursorClientRef.current = null;
     };
-  }, []);
+  }, [cancelMarginHoldTimers]);
 
   const [drawDraft, setDrawDraft] = useState<
     | {
@@ -3478,6 +3662,25 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     () => annotations.filter((a) => a.pageNumber === pageNumber),
     [annotations, pageNumber]
   );
+
+  const prevAnnotCountForMarginRef = useRef<number>(pageAnnotations.length);
+  useEffect(() => {
+    if (pageAnnotations.length > prevAnnotCountForMarginRef.current) {
+      clearMarginSnapInteraction();
+    }
+    prevAnnotCountForMarginRef.current = pageAnnotations.length;
+  }, [pageAnnotations.length, clearMarginSnapInteraction]);
+
+  useEffect(() => {
+    if (!editingAnnotId || !printMarginSettings.respectPrintMargins) {
+      setAutoGrowMarginBumps((prev) => (prev.length > 0 ? [] : prev));
+      return;
+    }
+    const editing = pageAnnotations.find((a) => a.id === editingAnnotId);
+    if (!editing || editing.type !== 'textbox') {
+      setAutoGrowMarginBumps((prev) => (prev.length > 0 ? [] : prev));
+    }
+  }, [editingAnnotId, printMarginSettings.respectPrintMargins, pageAnnotations]);
 
   const pageSearchMatches = useMemo(
     () => searchMatches.filter((m) => m.pageNumber === pageNumber),
@@ -3665,7 +3868,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   }, [baseSnapTargets, detectedRasterLines, isBlueprintMode]);
 
   const effectiveTargets = useMemo(() => {
-    return augmentSnapTargetsWithAnnotations(
+    const withAnnots = augmentSnapTargetsWithAnnotations(
       targetsWithRaster,
       pageAnnotations,
       pageNumber,
@@ -3673,7 +3876,24 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       baseSize.height,
       selectedAnnotationIds
     );
-  }, [targetsWithRaster, pageAnnotations, pageNumber, baseSize.width, baseSize.height, selectedAnnotationIds]);
+    return augmentSnapTargetsWithPrintMargins(
+      withAnnots,
+      baseSize.width,
+      baseSize.height,
+      resolvedPrintMarginsPt,
+      snapToPrintMarginsEnabled && !ctrlPressed
+    );
+  }, [
+    targetsWithRaster,
+    pageAnnotations,
+    pageNumber,
+    baseSize.width,
+    baseSize.height,
+    selectedAnnotationIds,
+    resolvedPrintMarginsPt,
+    snapToPrintMarginsEnabled,
+    ctrlPressed,
+  ]);
 
   const hoveredSvgGlow = useMemo(() => {
     if (!hoveredAnnotId) return null;
@@ -3702,7 +3922,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     const handleWindowPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
-      if (target.closest('[data-ribbon-toolbar="true"], [data-ribbon-popover="true"]')) {
+      if (
+        target.closest(
+          '[data-ribbon-toolbar="true"], [data-ribbon-popover="true"], [data-print-margin-pill="true"]'
+        )
+      ) {
         return;
       }
       if (target.closest(`[data-rich-text-editing-annot="${editingAnnotId}"]`)) {
@@ -8594,6 +8818,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       wordSpacing: activeStyle.wordSpacing,
       baselinePaddingPct: activeStyle.baselinePaddingPct ?? DEFAULT_TYPEWRITER_BASELINE_PAD_PCT,
       customPlaceholderText: pendingTypewriterText || undefined,
+      defaultTextAlign:
+        activeStyle.textAlign === 'center' || activeStyle.textAlign === 'right'
+          ? activeStyle.textAlign
+          : 'left',
       strokeWidth: activeStyle.strokeWidth,
       borderPt: getTypewriterBorderPt(activeStyle),
       targets: effectiveTargets,
@@ -8758,6 +8986,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       activeTool === 'checkmark'
         ? 0
         : getToolBorderOffsetPt(activeTool, activeStyle.strokeWidth ?? 1, scale);
+    const tbInsetPt =
+      activeTool === 'textbox'
+        ? getBorderBoxCenterInsetPt('textbox', activeStyle, scale)
+        : 0;
+    const printMarginInsetPt =
+      activeTool === 'textbox'
+        ? Math.max(getPrintMarginHalfStrokePt('textbox', activeStyle), tbInsetPt)
+        : getPrintMarginHalfStrokePt(activeTool, activeStyle, 1.5);
     return solvePointSnap({
       rawXPt: cursorPt.xPt,
       rawYPt: cursorPt.yPt,
@@ -8771,6 +9007,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       useLineSnap: cfg.lineSnap,
       useUnderscoreLines: cfg.snapUnderscoreLines,
       thicknessOffsetPt: thickOff,
+      printMarginInsetPt,
       proximity: snapProximity,
       emitPointGuide: true,
       visibleBoundsPt: getVisibleBoundsPt(),
@@ -8785,7 +9022,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     globalSnapEnabled,
     ctrlPressed,
     shiftPressed,
-    activeStyle.strokeWidth,
+    activeStyle,
     baseSize.width,
     baseSize.height,
     scale,
@@ -8793,6 +9030,174 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     snapProximity,
     getVisibleBoundsPt,
   ]);
+
+  const liveHoverMarginSeams = useMemo<TextboxPrintMarginBump[]>(() => {
+    if (!snapToPrintMarginsEnabled || ctrlPressed || drawDraft || dragActionRef.current) {
+      return [];
+    }
+    const minSpanPt = 18 / Math.max(0.25, scale);
+    const buildSeams = (
+      edges: PrintMarginEdge[],
+      box: { xMinPt: number; yMinPt: number; xMaxPt: number; yMaxPt: number }
+    ): TextboxPrintMarginBump[] =>
+      edges.map((edge) => {
+        if (edge === 'left' || edge === 'right') {
+          const s = Math.min(box.yMinPt, box.yMaxPt);
+          const e = Math.max(box.yMinPt, box.yMaxPt);
+          if (e - s >= minSpanPt) return { edge, startPt: s, endPt: e };
+          const mid = (s + e) / 2;
+          return {
+            edge,
+            startPt: Math.max(0, mid - minSpanPt / 2),
+            endPt: Math.min(baseSize.height, mid + minSpanPt / 2),
+          };
+        }
+        const s = Math.min(box.xMinPt, box.xMaxPt);
+        const e = Math.max(box.xMinPt, box.xMaxPt);
+        if (e - s >= minSpanPt) return { edge, startPt: s, endPt: e };
+        const mid = (s + e) / 2;
+        return {
+          edge,
+          startPt: Math.max(0, mid - minSpanPt / 2),
+          endPt: Math.min(baseSize.width, mid + minSpanPt / 2),
+        };
+      });
+
+    if (typewriterPreview) {
+      const edges = extractSnappedPrintMarginEdges(typewriterPreview.guides);
+      if (edges.length > 0) {
+        return buildSeams(edges, {
+          xMinPt: typewriterPreview.boxLeftPt,
+          yMinPt: typewriterPreview.boxTopPt,
+          xMaxPt: typewriterPreview.boxLeftPt + typewriterPreview.boxWidthPt,
+          yMaxPt: Math.max(
+            typewriterPreview.baselineYPt,
+            typewriterPreview.boxTopPt + Math.max(12, activeStyle.fontSize || 12)
+          ),
+        });
+      }
+    }
+    if (stampPreview) {
+      const edges = extractSnappedPrintMarginEdges(stampPreview.guides);
+      if (edges.length > 0) {
+        return buildSeams(edges, {
+          xMinPt: stampPreview.boxLeftPt,
+          yMinPt: stampPreview.boxTopPt,
+          xMaxPt: stampPreview.boxLeftPt + stampPreview.boxWidthPt,
+          yMaxPt: stampPreview.boxTopPt + stampPreview.boxHeightPt,
+        });
+      }
+    }
+    if (firstPointHoverSnap) {
+      const edges = extractSnappedPrintMarginEdges(firstPointHoverSnap.guides);
+      if (edges.length > 0) {
+        return buildSeams(edges, {
+          xMinPt: firstPointHoverSnap.xPt,
+          yMinPt: firstPointHoverSnap.yPt,
+          xMaxPt: firstPointHoverSnap.xPt,
+          yMaxPt: firstPointHoverSnap.yPt,
+        });
+      }
+    }
+    return [];
+  }, [
+    snapToPrintMarginsEnabled,
+    ctrlPressed,
+    drawDraft,
+    typewriterPreview,
+    stampPreview,
+    firstPointHoverSnap,
+    scale,
+    baseSize.width,
+    baseSize.height,
+    activeStyle.fontSize,
+  ]);
+
+  useEffect(() => {
+    if (!snapToPrintMarginsEnabled || ctrlPressed || drawDraft || dragActionRef.current) {
+      return;
+    }
+    if (liveHoverMarginSeams.length > 0) {
+      setMarginGuideLatchedForInteraction((prev) => (prev ? prev : true));
+      return;
+    }
+    if (!cursorPt) return;
+    let probeBox: { xMinPt: number; yMinPt: number; xMaxPt: number; yMaxPt: number } | null = null;
+    if (typewriterPreview) {
+      probeBox = {
+        xMinPt: typewriterPreview.boxLeftPt,
+        yMinPt: typewriterPreview.boxTopPt,
+        xMaxPt: typewriterPreview.boxLeftPt + typewriterPreview.boxWidthPt,
+        yMaxPt: Math.max(
+          typewriterPreview.baselineYPt,
+          typewriterPreview.boxTopPt + Math.max(12, activeStyle.fontSize || 12)
+        ),
+      };
+    } else if (stampPreview) {
+      probeBox = {
+        xMinPt: stampPreview.boxLeftPt,
+        yMinPt: stampPreview.boxTopPt,
+        xMaxPt: stampPreview.boxLeftPt + stampPreview.boxWidthPt,
+        yMaxPt: stampPreview.boxTopPt + stampPreview.boxHeightPt,
+      };
+    } else if (firstPointHoverSnap) {
+      probeBox = {
+        xMinPt: firstPointHoverSnap.xPt,
+        yMinPt: firstPointHoverSnap.yPt,
+        xMaxPt: firstPointHoverSnap.xPt,
+        yMaxPt: firstPointHoverSnap.yPt,
+      };
+    }
+    if (!probeBox) return;
+    const prox = detectPrintMarginProximity({
+      ...probeBox,
+      pageWidthPt: baseSize.width,
+      pageHeightPt: baseSize.height,
+      marginsPt: resolvedPrintMarginsPt,
+      scale,
+      proximity: snapProximity,
+      enabled: true,
+    });
+    if (prox.nearPrintMargin) {
+      setMarginGuideLatchedForInteraction((prev) => (prev ? prev : true));
+    }
+  }, [
+    snapToPrintMarginsEnabled,
+    ctrlPressed,
+    drawDraft,
+    liveHoverMarginSeams.length,
+    cursorPt,
+    typewriterPreview,
+    stampPreview,
+    firstPointHoverSnap,
+    baseSize.width,
+    baseSize.height,
+    resolvedPrintMarginsPt,
+    scale,
+    snapProximity,
+    activeStyle.fontSize,
+  ]);
+
+  const liveMarginSeams = useMemo<TextboxPrintMarginBump[]>(
+    () => [...activeSnapMarginSeams, ...liveHoverMarginSeams, ...autoGrowMarginBumps],
+    [activeSnapMarginSeams, liveHoverMarginSeams, autoGrowMarginBumps]
+  );
+  const isActivelyRevealingMargin = marginGuideLatchedForInteraction || liveMarginSeams.length > 0;
+
+  useEffect(() => {
+    if (liveMarginSeams.length > 0) {
+      lastNonEmptyMarginSeamsRef.current = liveMarginSeams;
+      setHeldMarginSeams(liveMarginSeams);
+    }
+    if (isActivelyRevealingMargin) {
+      cancelMarginHoldTimers();
+      setMarginHoldVisible(false);
+      wasRevealingMarginRef.current = true;
+    } else if (wasRevealingMarginRef.current) {
+      wasRevealingMarginRef.current = false;
+      startMarginHoldTimer();
+    }
+  }, [isActivelyRevealingMargin, liveMarginSeams, cancelMarginHoldTimers, startMarginHoldTimer]);
 
   // Helper to commit text selection copy or highlight in text layer
   const handleTextLayerMouseUp = useCallback(() => {
@@ -9030,13 +9435,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             | { resizeAnchorX: number | undefined; resizeAnchorY: number | undefined }
             | null = null;
 
-          const snapTargets = augmentSnapTargetsWithAnnotations(
-            targetsWithRaster,
-            pageAnnotations,
-            pageNumber,
+          const snapTargets = augmentSnapTargetsWithPrintMargins(
+            augmentSnapTargetsWithAnnotations(
+              targetsWithRaster,
+              pageAnnotations,
+              pageNumber,
+              baseSize.width,
+              baseSize.height,
+              draggedIds
+            ),
             baseSize.width,
             baseSize.height,
-            draggedIds
+            resolvedPrintMarginsPt,
+            snapToPrintMarginsEnabled && !e.ctrlKey
           );
 
           if (primary.type === 'line' || primary.type === 'arrow' || primary.type === 'distance') {
@@ -9135,6 +9546,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 primary.type === 'textbox'
                   ? getBorderBoxCenterInsetPt('textbox', primary.style, scale)
                   : 0;
+              const printMarginInsetPt =
+                primary.type === 'textbox'
+                  ? Math.max(getPrintMarginHalfStrokePt('textbox', primary.style), borderInsetPt)
+                  : getPrintMarginHalfStrokePt(primary.type, primary.style, 1.5);
               const res = solveBoxMoveSnap({
                 xPt: candXPt,
                 yPt: candYPt,
@@ -9151,6 +9566,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 useUnderscoreLines: cfg.snapUnderscoreLines,
                 thicknessOffsetPt: thickOff,
                 borderInsetPt,
+                printMarginInsetPt,
                 proximity: snapProximity,
                 visibleBoundsPt: getVisibleBoundsPt(),
               });
@@ -9166,6 +9582,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           }
 
           setSnapGuides(nextGuides);
+          updateMarginSnapInteractionState(
+            nextGuides,
+            {
+              xMinPt: snappedXPt,
+              yMinPt: snappedYPt,
+              xMaxPt: snappedXPt + origWPt,
+              yMaxPt: snappedYPt + origHPt,
+            },
+            e.ctrlKey
+          );
           const appliedDxNorm = (snappedXPt - origXPt) / Math.max(1, baseSize.width);
           const appliedDyNorm = (snappedYPt - origYPt) / Math.max(1, baseSize.height);
 
@@ -9230,13 +9656,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         // Resize handle interaction
         const handle = drag.handle;
         if (!handle) return;
-        const snapTargets = augmentSnapTargetsWithAnnotations(
-          baseSnapTargets,
-          pageAnnotations,
-          pageNumber,
+        const snapTargets = augmentSnapTargetsWithPrintMargins(
+          augmentSnapTargetsWithAnnotations(
+            baseSnapTargets,
+            pageAnnotations,
+            pageNumber,
+            baseSize.width,
+            baseSize.height,
+            [primary.id]
+          ),
           baseSize.width,
           baseSize.height,
-          [primary.id]
+          resolvedPrintMarginsPt,
+          snapToPrintMarginsEnabled && !e.ctrlKey
         );
         const cfg = resolveEffectiveSnapConfig({
           tool: primary.type,
@@ -9273,10 +9705,21 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             angleSnap: cfg.angleSnap,
             angleStep: cfg.angleStep,
             thicknessOffsetPt: thickOff,
+            printMarginInsetPt: getPrintMarginHalfStrokePt(primary.type, primary.style, 1.5),
             proximity: snapProximity,
             visibleBoundsPt: getVisibleBoundsPt(),
           });
           setSnapGuides(res.guides);
+          updateMarginSnapInteractionState(
+            res.guides,
+            {
+              xMinPt: Math.min(anchorXPt, res.xPt),
+              yMinPt: Math.min(anchorYPt, res.yPt),
+              xMaxPt: Math.max(anchorXPt, res.xPt),
+              yMaxPt: Math.max(anchorYPt, res.yPt),
+            },
+            e.ctrlKey
+          );
           const nx = res.xPt / Math.max(1, baseSize.width);
           const ny = res.yPt / Math.max(1, baseSize.height);
           const nextX = handle === 'p1' ? nx : primary.x;
@@ -9316,6 +9759,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             useLineSnap: cfg.lineSnap,
             useUnderscoreLines: cfg.snapUnderscoreLines,
             thicknessOffsetPt: 0,
+            printMarginInsetPt: getPrintMarginHalfStrokePt('callout', primary.style, 1.5),
             proximity: snapProximity,
             emitPointGuide: true,
             visibleBoundsPt: getVisibleBoundsPt(),
@@ -9356,6 +9800,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 useLineSnap: cfg.lineSnap,
                 useUnderscoreLines: cfg.snapUnderscoreLines,
                 thicknessOffsetPt: thickOff,
+                printMarginInsetPt: getTypewriterBorderPt(primary.style) / 2,
                 proximity: snapProximity,
                 snapX: !isQuarter,
                 snapY: isQuarter,
@@ -9388,6 +9833,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           primary.type === 'textbox'
             ? getBorderBoxCenterInsetPt('textbox', primary.style, scale)
             : 0;
+        const printMarginInsetPt =
+          primary.type === 'textbox'
+            ? Math.max(getPrintMarginHalfStrokePt('textbox', primary.style), borderInsetPt)
+            : getPrintMarginHalfStrokePt(primary.type, primary.style, 1.5);
         const snapXDir = handle.includes('w') ? 1 : handle.includes('e') ? -1 : 0;
         const snapYDir = handle.includes('n') ? 1 : handle.includes('s') ? -1 : 0;
 
@@ -9404,6 +9853,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           useLineSnap: cfg.lineSnap,
           useUnderscoreLines: cfg.snapUnderscoreLines,
           thicknessOffsetPt: thickOff,
+          printMarginInsetPt,
           proximity: snapProximity,
           snapX: handle.includes('e') || handle.includes('w'),
           snapY: handle.includes('n') || handle.includes('s'),
@@ -9419,6 +9869,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         if (handle.includes('e')) right = Math.max(ox1 + 8, ptSnap.xPt + borderInsetPt);
         if (handle.includes('n')) top = Math.min(oy2 - 8, ptSnap.yPt - borderInsetPt);
         if (handle.includes('s')) bottom = Math.max(oy1 + 8, ptSnap.yPt + borderInsetPt);
+
+        updateMarginSnapInteractionState(
+          ptSnap.guides,
+          { xMinPt: left, yMinPt: top, xMaxPt: right, yMaxPt: bottom },
+          e.ctrlKey
+        );
 
         let wPt = Math.max(8, right - left);
         let hPt = Math.max(8, bottom - top);
@@ -9653,6 +10109,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         shiftPressed: e.shiftKey,
       });
       const thickOff = getToolBorderOffsetPt(drawDraft.tool, activeStyle.strokeWidth ?? 1, scale);
+      const draftTbInsetPt =
+        drawDraft.tool === 'textbox'
+          ? getBorderBoxCenterInsetPt('textbox', activeStyle, scale)
+          : 0;
+      const draftPrintMarginInsetPt =
+        drawDraft.tool === 'textbox'
+          ? Math.max(getPrintMarginHalfStrokePt('textbox', activeStyle), draftTbInsetPt)
+          : getPrintMarginHalfStrokePt(drawDraft.tool, activeStyle, 1.5);
 
       if (drawDraft.kind === 'line') {
         const res = solveLineEndpointSnap({
@@ -9672,10 +10136,21 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           angleSnap: cfg.angleSnap,
           angleStep: cfg.angleStep,
           thicknessOffsetPt: thickOff,
+          printMarginInsetPt: draftPrintMarginInsetPt,
           proximity: snapProximity,
           visibleBoundsPt: getVisibleBoundsPt(),
         });
         setSnapGuides(res.guides);
+        updateMarginSnapInteractionState(
+          res.guides,
+          {
+            xMinPt: Math.min(drawDraft.x1Pt, res.xPt),
+            yMinPt: Math.min(drawDraft.y1Pt, res.yPt),
+            xMaxPt: Math.max(drawDraft.x1Pt, res.xPt),
+            yMaxPt: Math.max(drawDraft.y1Pt, res.yPt),
+          },
+          e.ctrlKey
+        );
         setDrawDraft((prev) =>
           prev && prev.kind === 'line' ? { ...prev, x2Pt: res.xPt, y2Pt: res.yPt } : prev
         );
@@ -9696,11 +10171,22 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           useLineSnap: cfg.lineSnap,
           useUnderscoreLines: cfg.snapUnderscoreLines,
           thicknessOffsetPt: thickOff,
+          printMarginInsetPt: draftPrintMarginInsetPt,
           proximity: snapProximity,
           emitPointGuide: drawDraft.tool !== 'snapshot',
           visibleBoundsPt: getVisibleBoundsPt(),
         });
         setSnapGuides(res.guides);
+        updateMarginSnapInteractionState(
+          res.guides,
+          {
+            xMinPt: Math.min(drawDraft.startXPt, res.xPt),
+            yMinPt: Math.min(drawDraft.startYPt, res.yPt),
+            xMaxPt: Math.max(drawDraft.startXPt, res.xPt),
+            yMaxPt: Math.max(drawDraft.startYPt, res.yPt),
+          },
+          e.ctrlKey
+        );
 
         const tbInsetPt =
           drawDraft.tool === 'textbox'
@@ -9757,11 +10243,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
         dragActionRef.current = null;
         setSnapGuides([]);
+        clearMarginSnapInteraction();
         return;
       }
 
       if (!drawDraft) return;
       setSnapGuides([]);
+      clearMarginSnapInteraction();
 
       if (drawDraft.kind === 'marquee') {
         const x1 = Math.min(drawDraft.startXPt, drawDraft.curXPt) / Math.max(1, baseSize.width);
@@ -9982,7 +10470,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               ? 80
               : 56
             : Math.max(12, drawDraft.hPt);
-          const xPt = Math.min(Math.max(0, drawDraft.xPt), Math.max(0, baseSize.width - wPt));
+          const rightMarginX = baseSize.width - resolvedPrintMarginsPt.right;
+          const snappedToRightPrintMargin =
+            isClick &&
+            drawDraft.tool === 'textbox' &&
+            snapToPrintMarginsEnabled &&
+            !e.ctrlKey &&
+            resolvedPrintMarginsPt.right > 0 &&
+            Math.abs(drawDraft.startXPt - rightMarginX) <= 1.5;
+          const rawDropXPt = snappedToRightPrintMargin
+            ? Math.max(0, rightMarginX - wPt)
+            : drawDraft.xPt;
+          const xPt = Math.min(Math.max(0, rawDropXPt), Math.max(0, baseSize.width - wPt));
           const yPt = Math.min(Math.max(0, drawDraft.yPt), Math.max(0, baseSize.height - hPt));
           const id = `annot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
           const normX = xPt / Math.max(1, baseSize.width);
@@ -9999,6 +10498,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             width: normW,
             height: normH,
             ...(drawDraft.tool === 'textbox' && upCfg.circleSnap ? { squareWrap: true } : {}),
+            ...(snappedToRightPrintMargin
+              ? { textAlign: 'right', snapAnchorAlign: 'right' }
+              : {}),
             ...(drawDraft.tool === 'callout'
               ? {
                   pointerX: Math.max(0, normX - 0.06),
@@ -10014,7 +10516,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   formField: { multiline: false, shrinkToFit: false },
                 }
               : {}),
-            style: { ...activeStyle },
+            style: {
+              ...activeStyle,
+              ...(snappedToRightPrintMargin ? { textAlign: 'right' } : {}),
+            },
             createdAt: Date.now(),
           };
           onAddAnnotation(newAnnot);
@@ -10065,6 +10570,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     onChangeColumnSelection,
     onColumnSelectionToast,
     textSelectIncludeTextAnnots,
+    resolvedPrintMarginsPt,
+    snapToPrintMarginsEnabled,
+    updateMarginSnapInteractionState,
+    clearMarginSnapInteraction,
   ]);
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -10192,6 +10701,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         wordSpacing: activeStyle.wordSpacing,
         baselinePaddingPct: activeStyle.baselinePaddingPct ?? DEFAULT_TYPEWRITER_BASELINE_PAD_PCT,
         customPlaceholderText: pendingTypewriterText || undefined,
+        defaultTextAlign:
+          activeStyle.textAlign === 'center' || activeStyle.textAlign === 'right'
+            ? activeStyle.textAlign
+            : 'left',
         strokeWidth: activeStyle.strokeWidth,
         borderPt: getTypewriterBorderPt(activeStyle),
         targets: effectiveTargets,
@@ -10416,11 +10929,22 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         useLineSnap: cfg.lineSnap,
         useUnderscoreLines: cfg.snapUnderscoreLines,
         thicknessOffsetPt: thickOff,
+        printMarginInsetPt: getPrintMarginHalfStrokePt(activeTool, activeStyle, 1.5),
         proximity: snapProximity,
         emitPointGuide: true,
         visibleBoundsPt: getVisibleBoundsPt(),
       });
       setSnapGuides(startSnap.guides);
+      updateMarginSnapInteractionState(
+        startSnap.guides,
+        {
+          xMinPt: startSnap.xPt,
+          yMinPt: startSnap.yPt,
+          xMaxPt: startSnap.xPt,
+          yMaxPt: startSnap.yPt,
+        },
+        e.ctrlKey
+      );
       setDrawDraft({
         kind: 'line',
         tool: activeTool,
@@ -10442,6 +10966,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         shiftPressed: e.shiftKey,
       });
       const thickOff = getToolBorderOffsetPt(activeTool, activeStyle.strokeWidth ?? 1, scale);
+      const tbInsetPt =
+        activeTool === 'textbox'
+          ? getBorderBoxCenterInsetPt('textbox', activeStyle, scale)
+          : 0;
+      const startPrintMarginInsetPt =
+        activeTool === 'textbox'
+          ? Math.max(getPrintMarginHalfStrokePt('textbox', activeStyle), tbInsetPt)
+          : getPrintMarginHalfStrokePt(activeTool, activeStyle, 1.5);
       const startSnap = solvePointSnap({
         rawXPt: xPt,
         rawYPt: yPt,
@@ -10455,15 +10987,22 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         useLineSnap: cfg.lineSnap,
         useUnderscoreLines: cfg.snapUnderscoreLines,
         thicknessOffsetPt: thickOff,
+        printMarginInsetPt: startPrintMarginInsetPt,
         proximity: snapProximity,
         emitPointGuide: activeTool !== 'snapshot',
         visibleBoundsPt: getVisibleBoundsPt(),
       });
       setSnapGuides(startSnap.guides);
-      const tbInsetPt =
-        activeTool === 'textbox'
-          ? getBorderBoxCenterInsetPt('textbox', activeStyle, scale)
-          : 0;
+      updateMarginSnapInteractionState(
+        startSnap.guides,
+        {
+          xMinPt: startSnap.xPt,
+          yMinPt: startSnap.yPt,
+          xMaxPt: startSnap.xPt,
+          yMaxPt: startSnap.yPt,
+        },
+        e.ctrlKey
+      );
       setDrawDraft({
         kind: 'box',
         tool: activeTool,
@@ -11252,6 +11791,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
         if (hoveredAnnotId !== null) {
           setHoveredAnnotId(null);
+        }
+        if (!dragActionRef.current && !drawDraft) {
+          clearMarginSnapInteraction();
         }
       }}
       onKeyDown={(e) => {
@@ -12502,8 +13044,28 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       candidate,
                       baseSize.width,
                       baseSize.height,
-                      annot.type === 'textbox' && textboxSquareMode
+                      annot.type === 'textbox' && textboxSquareMode,
+                      {
+                        enabled: Boolean(printMarginSettings.respectPrintMargins),
+                        marginsPt: resolvedPrintMarginsPt,
+                      }
                     );
+                    if (annot.type === 'textbox' && printMarginSettings.respectPrintMargins) {
+                      const nextCandidate: PdfAnnotation = {
+                        ...candidate,
+                        ...(growPatch || {}),
+                      };
+                      const bumps = detectTextboxPrintMarginBumps(
+                        nextCandidate,
+                        baseSize.width,
+                        baseSize.height,
+                        resolvedPrintMarginsPt,
+                        1.5
+                      );
+                      setAutoGrowMarginBumps(bumps);
+                    } else {
+                      setAutoGrowMarginBumps((prev) => (prev.length > 0 ? [] : prev));
+                    }
                     if (textEditHistoryRecordedRef.current !== annot.id) {
                       onBeginAnnotationEdit?.();
                       textEditHistoryRecordedRef.current = annot.id;
@@ -12523,6 +13085,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     if (textEditHistoryRecordedRef.current === annot.id) {
                       textEditHistoryRecordedRef.current = null;
                     }
+                    setAutoGrowMarginBumps((prev) => (prev.length > 0 ? [] : prev));
                     setEditingAnnotId((cur) => (cur === annot.id ? null : cur));
                   }}
                   onManualEdit={() => onManualTextEdit(annot.id)}
@@ -13355,6 +13918,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               </g>
             );
           }
+          if (g.isPrintMargin) {
+            return null;
+          }
           const isTargetLine = g.kind === 'target-line';
           const isAngleGuide = g.kind === 'angle';
           const color = isTargetLine ? '#0EA5E9' : isAngleGuide ? '#7C3AED' : '#2563EB';
@@ -13933,6 +14499,251 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             onToast={onColumnSelectionToast}
           />
         )}
+
+      {/* 8. Amber Print-Margin Canvas Overlay (5s hold-then-fade with clickable pill) */}
+      {(() => {
+        const hasAnyMargin =
+          resolvedPrintMarginsPt.top > 0 ||
+          resolvedPrintMarginsPt.right > 0 ||
+          resolvedPrintMarginsPt.bottom > 0 ||
+          resolvedPrintMarginsPt.left > 0;
+        if (!hasAnyMargin) return null;
+
+        const showSeamsAndPill = isActivelyRevealingMargin || marginHoldVisible;
+        const combinedSeams: TextboxPrintMarginBump[] =
+          liveMarginSeams.length > 0 ? liveMarginSeams : heldMarginSeams;
+        const overlayVisible =
+          printMarginSettings.alwaysShowMargins || isActivelyRevealingMargin || marginHoldVisible;
+
+        const leftPx = Math.max(0, Math.min(widthPx, resolvedPrintMarginsPt.left * scale));
+        const rightPx = Math.max(0, Math.min(widthPx, resolvedPrintMarginsPt.right * scale));
+        const topPx = Math.max(0, Math.min(heightPx, resolvedPrintMarginsPt.top * scale));
+        const bottomPx = Math.max(0, Math.min(heightPx, resolvedPrintMarginsPt.bottom * scale));
+        const innerW = Math.max(0, widthPx - leftPx - rightPx);
+        const innerH = Math.max(0, heightPx - topPx - bottomPx);
+        if (innerW <= 1 || innerH <= 1) return null;
+
+        const primarySeam = combinedSeams[0] ?? null;
+        const primaryEdgeIn = primarySeam
+          ? resolvedPrintMarginsIn[primarySeam.edge]
+          : resolvedPrintMarginsIn.top;
+        const pillText = `${
+          printMarginSettings.source === 'printer' ? 'Printer Margin' : 'Print Margin'
+        } · ${formatPrintMarginIn(primaryEdgeIn)}`;
+
+        let pillStyle: React.CSSProperties | null = null;
+        if (primarySeam) {
+          const segMidPx = ((primarySeam.startPt + primarySeam.endPt) / 2) * scale;
+          const pillHalfThicknessPx = 7;
+          const minEdgeCenterPx = 2 + pillHalfThicknessPx;
+          const pillHalfLengthPx = 64;
+          const minSpanCenterPx = 2 + pillHalfLengthPx;
+
+          if (primarySeam.edge === 'left') {
+            const x = Math.min(
+              Math.max(minEdgeCenterPx, leftPx / 2),
+              Math.max(minEdgeCenterPx, widthPx - minEdgeCenterPx)
+            );
+            const y = Math.min(
+              Math.max(minSpanCenterPx, segMidPx),
+              Math.max(minSpanCenterPx, heightPx - minSpanCenterPx)
+            );
+            pillStyle = {
+              left: `${x}px`,
+              top: `${y}px`,
+              transform: 'translate(-50%, -50%) rotate(-90deg)',
+            };
+          } else if (primarySeam.edge === 'right') {
+            const x = Math.max(
+              minEdgeCenterPx,
+              Math.min(widthPx - rightPx / 2, widthPx - minEdgeCenterPx)
+            );
+            const y = Math.min(
+              Math.max(minSpanCenterPx, segMidPx),
+              Math.max(minSpanCenterPx, heightPx - minSpanCenterPx)
+            );
+            pillStyle = {
+              left: `${x}px`,
+              top: `${y}px`,
+              transform: 'translate(-50%, -50%) rotate(-90deg)',
+            };
+          } else if (primarySeam.edge === 'top') {
+            const x = Math.min(
+              Math.max(minSpanCenterPx, segMidPx),
+              Math.max(minSpanCenterPx, widthPx - minSpanCenterPx)
+            );
+            const y = Math.min(
+              Math.max(minEdgeCenterPx, topPx / 2),
+              Math.max(minEdgeCenterPx, heightPx - minEdgeCenterPx)
+            );
+            pillStyle = {
+              left: `${x}px`,
+              top: `${y}px`,
+              transform: 'translate(-50%, -50%)',
+            };
+          } else {
+            const x = Math.min(
+              Math.max(minSpanCenterPx, segMidPx),
+              Math.max(minSpanCenterPx, widthPx - minSpanCenterPx)
+            );
+            const y = Math.max(
+              minEdgeCenterPx,
+              Math.min(heightPx - bottomPx / 2, heightPx - minEdgeCenterPx)
+            );
+            pillStyle = {
+              left: `${x}px`,
+              top: `${y}px`,
+              transform: 'translate(-50%, -50%)',
+            };
+          }
+        }
+
+        const washPath = `M 0 0 H ${widthPx} V ${heightPx} H 0 Z M ${leftPx} ${topPx} H ${
+          leftPx + innerW
+        } V ${topPx + innerH} H ${leftPx} Z`;
+        const pillInteractive = overlayVisible && showSeamsAndPill;
+
+        return (
+          <div
+            className={`absolute inset-0 pointer-events-none transition-opacity duration-200 ${
+              overlayVisible ? 'opacity-100' : 'opacity-0'
+            }`}
+            style={{ zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 3 }}
+          >
+            <svg
+              aria-hidden="true"
+              width={widthPx}
+              height={heightPx}
+              viewBox={`0 0 ${widthPx} ${heightPx}`}
+              className="absolute inset-0 overflow-visible pointer-events-none"
+            >
+              {/* 1. Translucent Amber Perimeter Wash */}
+              <path d={washPath} fill="rgba(245, 158, 11, 0.08)" fillRule="evenodd" />
+
+              {/* 2. Crisp 1px Dashed Amber Printable Rect */}
+              <rect
+                x={leftPx}
+                y={topPx}
+                width={innerW}
+                height={innerH}
+                fill="none"
+                stroke="#F59E0B"
+                strokeWidth={1}
+                strokeDasharray="5 4"
+                opacity={0.78}
+              />
+
+              {/* 3. Brighter 2px Amber Glow Seam along actively snapped / Auto-Grow bumped edges */}
+              {combinedSeams.map((seam, idx) => {
+                const startPx = seam.startPt * scale;
+                const endPx = seam.endPt * scale;
+                let x1 = 0;
+                let y1 = 0;
+                let x2 = 0;
+                let y2 = 0;
+                if (seam.edge === 'left') {
+                  x1 = leftPx;
+                  x2 = leftPx;
+                  y1 = Math.max(0, startPx);
+                  y2 = Math.min(heightPx, endPx);
+                } else if (seam.edge === 'right') {
+                  x1 = widthPx - rightPx;
+                  x2 = widthPx - rightPx;
+                  y1 = Math.max(0, startPx);
+                  y2 = Math.min(heightPx, endPx);
+                } else if (seam.edge === 'top') {
+                  y1 = topPx;
+                  y2 = topPx;
+                  x1 = Math.max(0, startPx);
+                  x2 = Math.min(widthPx, endPx);
+                } else {
+                  y1 = heightPx - bottomPx;
+                  y2 = heightPx - bottomPx;
+                  x1 = Math.max(0, startPx);
+                  x2 = Math.min(widthPx, endPx);
+                }
+                return (
+                  <g
+                    key={`pm-seam-${seam.edge}-${idx}`}
+                    style={{
+                      opacity: showSeamsAndPill ? 1 : 0,
+                      transition: 'opacity 200ms ease',
+                    }}
+                  >
+                    <line
+                      x1={x1}
+                      y1={y1}
+                      x2={x2}
+                      y2={y2}
+                      stroke="#F59E0B"
+                      strokeWidth={5}
+                      strokeLinecap="round"
+                      opacity={0.28}
+                    />
+                    <line
+                      x1={x1}
+                      y1={y1}
+                      x2={x2}
+                      y2={y2}
+                      stroke="#D97706"
+                      strokeWidth={2}
+                      strokeLinecap="round"
+                      opacity={0.98}
+                    />
+                  </g>
+                );
+              })}
+            </svg>
+
+            {/* 4. Clickable Micro Label Pill near active snapped/bumped edge */}
+            {primarySeam && pillStyle && (
+              <button
+                type="button"
+                data-print-margin-pill="true"
+                style={pillStyle}
+                title="Click to open Print Margin settings"
+                onPointerEnter={() => {
+                  marginPillHoveredRef.current = true;
+                  cancelMarginHoldTimers();
+                }}
+                onPointerLeave={() => {
+                  marginPillHoveredRef.current = false;
+                  if (!isActivelyRevealingMargin && marginHoldVisible) {
+                    startMarginHoldTimer();
+                  }
+                }}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  marginPillHoveredRef.current = true;
+                  cancelMarginHoldTimers();
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                }}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  marginPillHoveredRef.current = false;
+                  startMarginHoldTimer();
+                  onOpenPrintMarginSettings?.();
+                }}
+                className={`absolute px-1.5 py-0.5 rounded bg-amber-600/95 text-white text-[10px] font-medium leading-none shadow-sm whitespace-nowrap tracking-tight transition-opacity duration-200 ${
+                  pillInteractive
+                    ? 'opacity-100 pointer-events-auto cursor-pointer hover:brightness-95'
+                    : 'opacity-0 pointer-events-none'
+                }`}
+              >
+                {pillText}
+              </button>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 };

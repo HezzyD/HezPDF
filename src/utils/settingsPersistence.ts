@@ -363,6 +363,10 @@ export function loadSnapProximity(): SnapProximitySettings {
       0,
       300
     ),
+    snapToPrintMargins:
+      typeof saved.snapToPrintMargins === 'boolean'
+        ? saved.snapToPrintMargins
+        : DEFAULT_SNAP_PROXIMITY.snapToPrintMargins ?? true,
   };
 }
 

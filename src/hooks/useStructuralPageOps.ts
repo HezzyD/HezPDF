@@ -1,4 +1,4 @@
-import React, { useCallback } from 'react';
+import React, { useCallback, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { PDFDocument } from 'pdf-lib';
 import type {
@@ -246,6 +246,7 @@ export interface UseStructuralPageOpsParams {
 }
 
 export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
+  const [pageOpActivityStatus, setPageOpActivityStatus] = useState<string | null>(null);
   const {
     activeDocTabId,
     activeDocTabIdRef,
@@ -1175,10 +1176,17 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     }
     cancelOcrJobForTab(activeDocTabId);
     if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
-    setIsBusy(true);
     const sortedTargets = Array.from(new Set(targets)).sort((a, b) => a - b);
+    setIsBusy(true);
+    setPageOpActivityStatus(
+      sortedTargets.length === 1
+        ? 'Deleting page...'
+        : `Deleting ${sortedTargets.length} pages...`
+    );
     let pushedUndo: StructuralUndoPayload | null = null;
     try {
+      // Yield one animation frame so button spinner and BackgroundActivityPill paint before pdf-lib runs
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'deleting pages');
       if (!freshBytes) return;
       const prevTotal = Math.max(1, numPages);
@@ -1277,6 +1285,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       rollbackStructuralUndoPoint(activeDocTabId, pushedUndo?.blobKey ?? null);
       showToast((err as Error).message || 'Delete failed.');
     } finally {
+      setPageOpActivityStatus(null);
       setIsBusy(false);
     }
   };
@@ -1657,6 +1666,9 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     const outName = pickedExportHandle?.name || suggestedName;
 
     setIsBusy(true);
+    setPageOpActivityStatus(
+      targets.length === 1 ? 'Extracting page...' : `Extracting ${targets.length} pages...`
+    );
     const stepLogs: string[] = [];
 
     const pageMap = new Map<number, number>();
@@ -1703,6 +1715,8 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     let pushedUndo: StructuralUndoPayload | null = null;
 
     try {
+      // Yield one animation frame so button spinner and BackgroundActivityPill paint before pdf-lib runs
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'extracting pages');
       if (!freshBytes) return;
 
@@ -2092,6 +2106,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           : 'Failed to extract selected pages.'
       );
     } finally {
+      setPageOpActivityStatus(null);
       setIsBusy(false);
     }
   };
@@ -2586,5 +2601,6 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     handleUnstackStack,
     handleUnlinkGroupFromStack,
     handleFlattenDocument,
+    pageOpActivityStatus,
   };
 }

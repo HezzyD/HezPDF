@@ -657,12 +657,41 @@ export interface SnapOffsetSettings {
   typewriterTabIndentIn: number; // Smart-alignment Tab distance from left edge of writing line (in inches)
 }
 
+export interface PrintMarginSidesIn {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export type PrintMarginSource = 'printer' | 'custom';
+export type PrintMarginEdge = 'top' | 'right' | 'bottom' | 'left';
+
+export interface PrintMarginLinkState {
+  linkTopBottom: boolean;
+  linkLeftRight: boolean;
+  linkAll: boolean;
+}
+
+export interface DocumentPrintMarginSettings {
+  source: PrintMarginSource;
+  customMarginsIn: PrintMarginSidesIn;
+  /** Retained for backward compatibility with legacy saved files/storage; mirrored from linkAll */
+  customLinked: boolean;
+  linkTopBottom: boolean;
+  linkLeftRight: boolean;
+  linkAll: boolean;
+  respectPrintMargins: boolean;
+  alwaysShowMargins: boolean;
+}
+
 export interface SnapProximitySettings {
   textLineRadiusPx: number; // Alignment trigger distance to Writing/Below/Top text lines (px)
   textEdgeRadiusPx: number; // Proximity threshold to text chunk left/right edges (px)
   lineSnapRadiusPx: number; // Distance threshold for PDF vector/form/table lines (px)
   textBandReachPt: number; // Horizontal reach beyond text run for alignment guides (pt)
   lineExtensionReachPt: number; // Reach beyond vector line endpoints for alignment guides (pt)
+  snapToPrintMargins?: boolean; // Snap edges to active document print margins (default true)
 }
 
 export interface TextLineSnapTarget {
@@ -687,7 +716,8 @@ export interface VectorLineSnapTarget {
   startPt: number; // X1 (for 'h') or Y1 (for 'v') in PDF points
   endPt: number; // X2 (for 'h') or Y2 (for 'v') in PDF points
   source: 'vector' | 'text-grid';
-  origin?: 'vector' | 'text-grid' | 'line-equiv-text' | 'annotation' | 'raster-line';
+  origin?: 'vector' | 'text-grid' | 'line-equiv-text' | 'annotation' | 'raster-line' | 'print-margin';
+  printMarginEdge?: PrintMarginEdge;
   thicknessPt?: number;
   baselineYPt?: number; // True PDF text baseline Y for line-equiv-text targets
   fontSizePt?: number; // Source font size for line-equiv-text targets
@@ -709,6 +739,8 @@ export interface SnapGuideLine {
   labelYPt?: number;
   labelPlacement?: 'above' | 'below';
   labelAlign?: 'start' | 'middle' | 'end';
+  isPrintMargin?: boolean;
+  printMarginEdge?: PrintMarginEdge;
 }
 
 export interface DebugTextItemInfo {
@@ -732,7 +764,7 @@ export interface DebugVectorLineInfo {
   endPt: number;
   lengthPt: number;
   thicknessPt?: number;
-  origin: 'vector' | 'text-grid' | 'line-equiv-text' | 'annotation' | 'raster-line';
+  origin: 'vector' | 'text-grid' | 'line-equiv-text' | 'annotation' | 'raster-line' | 'print-margin';
 }
 
 export interface PageDebugSnapshot {
@@ -906,6 +938,7 @@ export interface PdfDocumentTab {
   pageQueues?: PageQueue[];
   activePageQueueId?: string | null;
   printHistory?: PrintHistoryEntry[];
+  printMarginSettings?: DocumentPrintMarginSettings;
   numPages?: number;
   currentPage: number;
   scale: number;

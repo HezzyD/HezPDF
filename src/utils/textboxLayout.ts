@@ -1,4 +1,10 @@
-import { AnnotationStyle, PageDimension, PdfAnnotation } from '../types/pdf';
+import {
+  AnnotationStyle,
+  PageDimension,
+  PdfAnnotation,
+  PrintMarginEdge,
+  PrintMarginSidesIn,
+} from '../types/pdf';
 import { getAnnotationRuns, splitRunsIntoLines } from './richText';
 import { normalizeToStandardPdfFontFamily } from './styleCapabilities';
 
@@ -511,17 +517,52 @@ export function isTextboxAutoGrowRightClamped(annot: PdfAnnotation): boolean {
 
 export function resolveTextboxNoWrap(annot: PdfAnnotation, keepSquare = false): boolean {
   if (keepSquare || Boolean(annot.squareWrap)) return false;
-  if (annot.type === 'typewriter') return true;
-  if (annot.type !== 'textbox') return false;
-  if (!annot.style.autoGrowRight) return false;
-  return !isTextboxAutoGrowRightClamped(annot);
+  // Only Typewriter annotations suppress soft-wrapping; Text Box and Callout annotations
+  // must always wrap strictly inside their saved box width regardless of page position.
+  return annot.type === 'typewriter';
+}
+
+const STYLE_KEYS_AFFECTING_TEXTBOX_AUTOGROW = new Set<string>([
+  'fontSize',
+  'fontFamily',
+  'fontWeight',
+  'fontStyle',
+  'textScript',
+  'charScaleX',
+  'letterSpacing',
+  'wordSpacing',
+  'lineHeight',
+  'spaceBefore',
+  'spaceAfter',
+  'textIndentLevel',
+  'strokeWidth',
+  'borderOpacity',
+  'listType',
+  'autoGrowRight',
+  'autoGrowDown',
+]);
+
+export function shouldStyleChangeTriggerTextboxAutoGrow(changedKeys: string[]): boolean {
+  return changedKeys.some((k) => STYLE_KEYS_AFFECTING_TEXTBOX_AUTOGROW.has(k));
+}
+
+export interface TextboxPrintMarginClampOptions {
+  enabled: boolean;
+  marginsPt: PrintMarginSidesIn;
+}
+
+export interface TextboxPrintMarginBump {
+  edge: PrintMarginEdge;
+  startPt: number;
+  endPt: number;
 }
 
 export function computeTextboxAutoGrowPatch(
   annot: PdfAnnotation,
   pageWidthPt: number,
   pageHeightPt: number,
-  keepSquare = false
+  keepSquare = false,
+  printMarginClamp?: TextboxPrintMarginClampOptions
 ): Partial<Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height'>> | null {
   if (annot.type !== 'textbox') return null;
   const growSides = Boolean(annot.style.autoGrowRight);
@@ -545,31 +586,66 @@ export function computeTextboxAutoGrowPatch(
   const curLocalWPt = modRot === 90 || modRot === 270 ? curAabbHPt : curAabbWPt;
   const curLocalHPt = modRot === 90 || modRot === 270 ? curAabbWPt : curAabbHPt;
 
-  // Available page margins in all 4 local directions mapped for 0 / 90 / 180 / 270 deg CW rotations
+  const hasVisibleBorder =
+    Boolean(annot.style.strokeColor) &&
+    annot.style.strokeColor !== 'transparent' &&
+    annot.style.strokeColor !== 'none' &&
+    (annot.style.borderOpacity ?? 1) > 0 &&
+    (annot.style.strokeWidth ?? 0) > 0;
+  const halfStrokePt = hasVisibleBorder ? Math.max(0, annot.style.strokeWidth || 0) / 2 : 0;
+
+  const clampMargins = printMarginClamp?.enabled ? printMarginClamp.marginsPt : null;
+  const minXBound = clampMargins
+    ? Math.max(
+        0,
+        Math.min(safePw, Math.max(0, clampMargins.left) + (clampMargins.left > 0 ? halfStrokePt : 0))
+      )
+    : 0;
+  const maxXBound = clampMargins
+    ? Math.max(
+        minXBound,
+        safePw - Math.max(0, clampMargins.right) - (clampMargins.right > 0 ? halfStrokePt : 0)
+      )
+    : safePw;
+  const minYBound = clampMargins
+    ? Math.max(
+        0,
+        Math.min(safePh, Math.max(0, clampMargins.top) + (clampMargins.top > 0 ? halfStrokePt : 0))
+      )
+    : 0;
+  const maxYBound = clampMargins
+    ? Math.max(
+        minYBound,
+        safePh - Math.max(0, clampMargins.bottom) - (clampMargins.bottom > 0 ? halfStrokePt : 0)
+      )
+    : safePh;
+
+  // Available page/print-margin room in all 4 local directions mapped for 0 / 90 / 180 / 270 deg CW rotations.
+  // Using Math.max(0, ...) guarantees boxes already placed outside a margin never jump backward.
   let availLeft = 0;
   let availRight = 0;
   let availTop = 0;
   let availBottom = 0;
   if (modRot === 90) {
-    availLeft = Math.max(0, yPt);
-    availRight = Math.max(0, safePh - (yPt + curAabbHPt));
-    availTop = Math.max(0, safePw - (xPt + curAabbWPt));
-    availBottom = Math.max(0, xPt);
+    availLeft = Math.max(0, yPt - minYBound);
+    availRight = Math.max(0, maxYBound - (yPt + curAabbHPt));
+    availTop = Math.max(0, maxXBound - (xPt + curAabbWPt));
+    availBottom = Math.max(0, xPt - minXBound);
   } else if (modRot === 180) {
-    availLeft = Math.max(0, safePw - (xPt + curAabbWPt));
-    availRight = Math.max(0, xPt);
-    availTop = Math.max(0, safePh - (yPt + curAabbHPt));
-    availBottom = Math.max(0, yPt);
+    availLeft = Math.max(0, maxXBound - (xPt + curAabbWPt));
+    availRight = Math.max(0, xPt - minXBound);
+    availTop = Math.max(0, maxYBound - (yPt + curAabbHPt));
+    availBottom = Math.max(0, yPt - minYBound);
   } else if (modRot === 270) {
-    availLeft = Math.max(0, safePh - (yPt + curAabbHPt));
-    availRight = Math.max(0, yPt);
-    availTop = Math.max(0, xPt);
-    availBottom = Math.max(0, safePw - (xPt + curAabbWPt));
+    availLeft = Math.max(0, maxYBound - (yPt + curAabbHPt));
+    availRight = Math.max(0, yPt - minYBound);
+    availTop = Math.max(0, xPt - minXBound);
+    availBottom = Math.max(0, maxXBound - (xPt + curAabbWPt));
   } else {
-    availLeft = Math.max(0, xPt);
-    availRight = Math.max(0, safePw - (xPt + curAabbWPt));
-    availTop = Math.max(0, yPt);
-    availBottom = Math.max(0, safePh - (yPt + curAabbHPt));
+    availLeft = Math.max(0, xPt - minXBound);
+    availRight = Math.max(0, maxXBound - (xPt + curAabbWPt));
+    availTop = Math.max(0, yPt - minYBound);
+    availBottom = Math.max(0, maxYBound - (yPt + curAabbHPt));
   }
 
   const hAlign = annot.style.textAlign || annot.textAlign || 'left';
@@ -717,12 +793,13 @@ export function computeTextboxAutoGrowPatch(
 export function applyTextboxAutoGrow(
   annot: PdfAnnotation,
   dim?: Pick<PageDimension, 'width' | 'height'>,
-  keepSquare = false
+  keepSquare = false,
+  printMarginClamp?: TextboxPrintMarginClampOptions
 ): PdfAnnotation {
   if (annot.type !== 'textbox') return annot;
   const pw = dim?.width || 612;
   const ph = dim?.height || 792;
-  const patch = computeTextboxAutoGrowPatch(annot, pw, ph, keepSquare);
+  const patch = computeTextboxAutoGrowPatch(annot, pw, ph, keepSquare, printMarginClamp);
   if (!patch) return annot;
   return {
     ...annot,
@@ -730,3 +807,116 @@ export function applyTextboxAutoGrow(
     ...(keepSquare ? { squareWrap: true } : {}),
   };
 }
+
+/**
+ * Detects which print margin edges an actively edited Auto-Grow Text Box is currently
+ * bumping against (within `tolerancePt`, default 1.5pt) AND whose text actually presses
+ * against that bound (so shrinking text back inside releases the bump).
+ */
+export function detectTextboxPrintMarginBumps(
+  annot: PdfAnnotation,
+  pageWidthPt: number,
+  pageHeightPt: number,
+  marginsPt: PrintMarginSidesIn,
+  tolerancePt = 1.5
+): TextboxPrintMarginBump[] {
+  if (annot.type !== 'textbox') return [];
+  const growSides = Boolean(annot.style.autoGrowRight);
+  const growHeight = Boolean(annot.style.autoGrowDown);
+  if (!growSides && !growHeight) return [];
+
+  const safePw = Math.max(1, pageWidthPt || 612);
+  const safePh = Math.max(1, pageHeightPt || 792);
+  const xPt = Math.max(0, Math.min(1, annot.x)) * safePw;
+  const yPt = Math.max(0, Math.min(1, annot.y)) * safePh;
+  const wPt = Math.max(0.005, annot.width) * safePw;
+  const hPt = Math.max(0.005, annot.height) * safePh;
+
+  const rot = Math.round(normalizeAngleDeg(annot.rotation || 0) / 90) * 90;
+  const modRot = ((rot % 360) + 360) % 360;
+  const isQuarter = modRot === 90 || modRot === 270;
+  const localW = isQuarter ? hPt : wPt;
+  const localH = isQuarter ? wPt : hPt;
+
+  const hasVisibleBorder =
+    Boolean(annot.style.strokeColor) &&
+    annot.style.strokeColor !== 'transparent' &&
+    annot.style.strokeColor !== 'none' &&
+    (annot.style.borderOpacity ?? 1) > 0 &&
+    (annot.style.strokeWidth ?? 0) > 0;
+  const halfStrokePt = hasVisibleBorder ? Math.max(0, annot.style.strokeWidth || 0) / 2 : 0;
+
+  const mLeft = Math.max(0, marginsPt.left);
+  const mRight = Math.max(0, marginsPt.right);
+  const mTop = Math.max(0, marginsPt.top);
+  const mBottom = Math.max(0, marginsPt.bottom);
+
+  const leftBound = mLeft > 0 ? mLeft + halfStrokePt : 0;
+  const rightBound = safePw - mRight - (mRight > 0 ? halfStrokePt : 0);
+  const topBound = mTop > 0 ? mTop + halfStrokePt : 0;
+  const bottomBound = safePh - mBottom - (mBottom > 0 ? halfStrokePt : 0);
+
+  const hAlign = annot.style.textAlign || annot.textAlign || 'left';
+  const vAlign = annot.style.verticalAlign || 'top';
+
+  const pressingSides =
+    growSides && measureUnwrappedOuterWidthPt(annot) >= Math.max(0, localW - 2);
+  const pressingHeight =
+    growHeight && measureWrappedOuterHeightPt(annot, localW, true) >= Math.max(0, localH - 2);
+
+  const bumps: TextboxPrintMarginBump[] = [];
+  const pushBump = (edge: PrintMarginEdge) => {
+    if (bumps.some((b) => b.edge === edge)) return;
+    if (edge === 'left' || edge === 'right') {
+      bumps.push({ edge, startPt: yPt, endPt: yPt + hPt });
+    } else {
+      bumps.push({ edge, startPt: xPt, endPt: xPt + wPt });
+    }
+  };
+
+  if (modRot === 0) {
+    if (pressingSides) {
+      if (
+        mRight > 0 &&
+        (hAlign === 'left' || hAlign === 'center' || hAlign === 'justify') &&
+        Math.abs(xPt + wPt - rightBound) <= tolerancePt
+      ) {
+        pushBump('right');
+      }
+      if (
+        mLeft > 0 &&
+        (hAlign === 'right' || hAlign === 'center') &&
+        Math.abs(xPt - leftBound) <= tolerancePt
+      ) {
+        pushBump('left');
+      }
+    }
+    if (pressingHeight) {
+      if (
+        mBottom > 0 &&
+        (vAlign === 'top' || vAlign === 'middle') &&
+        Math.abs(yPt + hPt - bottomBound) <= tolerancePt
+      ) {
+        pushBump('bottom');
+      }
+      if (
+        mTop > 0 &&
+        (vAlign === 'bottom' || vAlign === 'middle') &&
+        Math.abs(yPt - topBound) <= tolerancePt
+      ) {
+        pushBump('top');
+      }
+    }
+  } else {
+    // Rotated textbox fallback: check any page margin edge touched while pressing
+    if (pressingSides || pressingHeight) {
+      if (mLeft > 0 && Math.abs(xPt - leftBound) <= tolerancePt) pushBump('left');
+      if (mRight > 0 && Math.abs(xPt + wPt - rightBound) <= tolerancePt) pushBump('right');
+      if (mTop > 0 && Math.abs(yPt - topBound) <= tolerancePt) pushBump('top');
+      if (mBottom > 0 && Math.abs(yPt + hPt - bottomBound) <= tolerancePt) pushBump('bottom');
+    }
+  }
+
+  return bumps;
+}
+

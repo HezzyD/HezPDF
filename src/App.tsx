@@ -23,6 +23,7 @@ import {
   DebugHighlightSelection,
   DeskewJobState,
   DistanceScale,
+  DocumentPrintMarginSettings,
   DocumentViewMode,
   ExportDiagnosticReport,
   ExportSanitizationSummary,
@@ -88,6 +89,18 @@ import {
   DEFAULT_SNAP_PROXIMITY,
   extractPageDebugData,
 } from './utils/snapEngine';
+import {
+  ActivePrinterMarginInfo,
+  cloneDocumentPrintMarginSettings,
+  loadCachedPrinterMarginInfo,
+  loadDefaultPrintMarginSettings,
+  loadUsePrintMarginsAsDefault,
+  resolveEffectivePrintMarginsIn,
+  sanitizeDocumentPrintMarginSettings,
+  saveCachedPrinterMarginInfo,
+  saveDefaultPrintMarginSettings,
+  saveUsePrintMarginsAsDefault,
+} from './utils/printMarginSettings';
 import {
   DEFAULT_BLUEPRINT_DISTANCE_SCALE,
   DEFAULT_GENERAL_APP_SETTINGS,
@@ -680,6 +693,66 @@ export default function App() {
   const [printHistory, setPrintHistory] = useState<PrintHistoryEntry[]>([]);
   const printHistoryRef = useRef<PrintHistoryEntry[]>(printHistory);
   printHistoryRef.current = printHistory;
+  const [printMarginSettings, setPrintMarginSettings] = useState<DocumentPrintMarginSettings>(() =>
+    loadDefaultPrintMarginSettings()
+  );
+  const printMarginSettingsRef = useRef<DocumentPrintMarginSettings>(printMarginSettings);
+  printMarginSettingsRef.current = printMarginSettings;
+  const [usePrintMarginsAsDefault, setUsePrintMarginsAsDefault] = useState<boolean>(() =>
+    loadUsePrintMarginsAsDefault()
+  );
+  const usePrintMarginsAsDefaultRef = useRef<boolean>(usePrintMarginsAsDefault);
+  usePrintMarginsAsDefaultRef.current = usePrintMarginsAsDefault;
+  const [activePrinterMarginInfo, setActivePrinterMarginInfo] =
+    useState<ActivePrinterMarginInfo | null>(() => loadCachedPrinterMarginInfo());
+  const [printStudioAdvancedNonce, setPrintStudioAdvancedNonce] = useState<number>(0);
+  const [printStudioFocusSection, setPrintStudioFocusSection] = useState<'margins' | null>(null);
+
+  const effectivePrintMarginsIn = useMemo(
+    () => resolveEffectivePrintMarginsIn(printMarginSettings, activePrinterMarginInfo),
+    [printMarginSettings, activePrinterMarginInfo]
+  );
+
+  const handleChangePrintMarginSettings = useCallback((next: DocumentPrintMarginSettings) => {
+    const clean = sanitizeDocumentPrintMarginSettings(next);
+    printMarginSettingsRef.current = clean;
+    setPrintMarginSettings(clean);
+    if (usePrintMarginsAsDefaultRef.current) {
+      saveDefaultPrintMarginSettings(clean);
+    }
+  }, []);
+
+  const handleToggleUsePrintMarginsAsDefault = useCallback((enabled: boolean) => {
+    usePrintMarginsAsDefaultRef.current = enabled;
+    setUsePrintMarginsAsDefault(enabled);
+    saveUsePrintMarginsAsDefault(enabled);
+    if (enabled) {
+      saveDefaultPrintMarginSettings(printMarginSettingsRef.current);
+    }
+  }, []);
+
+  const handleActivePrinterMarginInfoChange = useCallback((info: ActivePrinterMarginInfo) => {
+    setActivePrinterMarginInfo((prev) => {
+      if (
+        prev &&
+        prev.printerName === info.printerName &&
+        prev.hardwareMarginIn === info.hardwareMarginIn &&
+        prev.printerMarginIn === info.printerMarginIn &&
+        prev.userOverrodePrinterMargin === info.userOverrodePrinterMargin
+      ) {
+        return prev;
+      }
+      saveCachedPrinterMarginInfo(info);
+      return info;
+    });
+  }, []);
+
+  const handleOpenPrintMarginSettings = useCallback(() => {
+    setPrintStudioFocusSection('margins');
+    setPrintStudioAdvancedNonce((n) => n + 1);
+    setPrintModalOpen(true);
+  }, []);
+
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const isBusyRef = useRef<boolean>(false);
   isBusyRef.current = isBusy;
@@ -1597,6 +1670,7 @@ export default function App() {
         annotations: PdfAnnotation[];
         ocrBlocks: OcrResultBlock[];
         pageQueuesKey: string;
+        printMarginSettingsKey?: string;
       }
     >
   >({});
@@ -2374,17 +2448,23 @@ export default function App() {
         annotations: PdfAnnotation[];
         ocrBlocks: OcrResultBlock[];
         pageQueues: PageQueue[];
+        printMarginSettings?: DocumentPrintMarginSettings;
       }
     ) => {
       const bytesVal = snapshot ? snapshot.pdfBytes : pdfBytesRef.current;
       const annotsVal = snapshot ? snapshot.annotations : annotationsRef.current;
       const ocrVal = snapshot ? snapshot.ocrBlocks : ocrBlocksRef.current;
       const queuesVal = snapshot ? snapshot.pageQueues : pageQueuesRef.current;
+      const marginsVal =
+        snapshot && snapshot.printMarginSettings !== undefined
+          ? snapshot.printMarginSettings
+          : printMarginSettingsRef.current;
       cleanBaselineByTabRef.current[tabId] = {
         pdfBytes: bytesVal,
         annotations: annotsVal,
         ocrBlocks: ocrVal,
         pageQueuesKey: JSON.stringify(queuesVal || []),
+        printMarginSettingsKey: JSON.stringify(sanitizeDocumentPrintMarginSettings(marginsVal)),
       };
       dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [tabId]: false };
       setDirtyTabIds((prev) => {
@@ -2557,6 +2637,11 @@ export default function App() {
           : restoredQueues[0]?.id ?? null;
       setActivePageQueueId(validActiveQueueId);
       setPrintHistory(sanitizePrintHistory(tab.printHistory || []));
+      const restoredMargins = tab.printMarginSettings
+        ? sanitizeDocumentPrintMarginSettings(tab.printMarginSettings)
+        : loadDefaultPrintMarginSettings();
+      printMarginSettingsRef.current = restoredMargins;
+      setPrintMarginSettings(restoredMargins);
       resetAutoAddSession();
       setLastQueuedPage(null);
       setCurrentPage(tab.currentPage || 1);
@@ -2642,6 +2727,7 @@ export default function App() {
               pageQueues,
               activePageQueueId,
               printHistory,
+              printMarginSettings,
               currentPage,
               scale,
               fitMode,
@@ -2673,6 +2759,7 @@ export default function App() {
       pageQueues,
       activePageQueueId,
       printHistory,
+      printMarginSettings,
       currentPage,
       scale,
       fitMode,
@@ -2717,6 +2804,11 @@ export default function App() {
               annotations: t.annotations || [],
               ocrBlocks: t.ocrBlocks || [],
               pageQueuesKey: JSON.stringify(t.pageQueues || []),
+              printMarginSettingsKey: JSON.stringify(
+                t.printMarginSettings
+                  ? sanitizeDocumentPrintMarginSettings(t.printMarginSettings)
+                  : loadDefaultPrintMarginSettings()
+              ),
             };
             const savedSheetMeta = restoredBlueprintMeta[t.id];
             if (savedSheetMeta && savedSheetMeta.length > 0) {
@@ -2789,6 +2881,9 @@ export default function App() {
       return;
     }
     const pageQueuesKey = JSON.stringify(pageQueues || []);
+    const printMarginSettingsKey = JSON.stringify(
+      sanitizeDocumentPrintMarginSettings(printMarginSettings)
+    );
     const baseline = cleanBaselineByTabRef.current[activeDocTabId];
     if (!baseline) {
       cleanBaselineByTabRef.current[activeDocTabId] = {
@@ -2796,6 +2891,7 @@ export default function App() {
         annotations,
         ocrBlocks,
         pageQueuesKey,
+        printMarginSettingsKey,
       };
       return;
     }
@@ -2803,12 +2899,22 @@ export default function App() {
       baseline.pdfBytes !== pdfBytes ||
       baseline.annotations !== annotations ||
       baseline.ocrBlocks !== ocrBlocks ||
-      baseline.pageQueuesKey !== pageQueuesKey;
+      baseline.pageQueuesKey !== pageQueuesKey ||
+      (baseline.printMarginSettingsKey !== undefined &&
+        baseline.printMarginSettingsKey !== printMarginSettingsKey);
     setDirtyTabIds((prev) => {
       if (Boolean(prev[activeDocTabId]) === isDirty) return prev;
       return { ...prev, [activeDocTabId]: isDirty };
     });
-  }, [isRestoringWorkspace, activeDocTabId, pdfBytes, annotations, ocrBlocks, pageQueues]);
+  }, [
+    isRestoringWorkspace,
+    activeDocTabId,
+    pdfBytes,
+    annotations,
+    ocrBlocks,
+    pageQueues,
+    printMarginSettings,
+  ]);
 
   useEffect(() => {
     const desktop = getDesktopBridge();
@@ -2977,6 +3083,7 @@ export default function App() {
       pageQueues,
       activePageQueueId,
       printHistory,
+      printMarginSettings,
       currentPage,
       scale,
       fitMode,
@@ -3041,6 +3148,7 @@ export default function App() {
     pageQueues,
     activePageQueueId,
     printHistory,
+    printMarginSettings,
     currentPage,
     scale,
     fitMode,
@@ -4420,6 +4528,7 @@ export default function App() {
       pageQueues: [],
       activePageQueueId: null,
       printHistory: [],
+      printMarginSettings: loadDefaultPrintMarginSettings(),
       currentPage: 1,
       scale: 1.15,
       fitMode: 'fit-width',
@@ -5330,6 +5439,13 @@ export default function App() {
               ocrBlocks: existingBaseline?.ocrBlocks ?? updatedTab?.ocrBlocks ?? [],
               pageQueuesKey:
                 existingBaseline?.pageQueuesKey ?? JSON.stringify(updatedTab?.pageQueues || []),
+              printMarginSettingsKey:
+                existingBaseline?.printMarginSettingsKey ??
+                JSON.stringify(
+                  updatedTab?.printMarginSettings
+                    ? sanitizeDocumentPrintMarginSettings(updatedTab.printMarginSettings)
+                    : loadDefaultPrintMarginSettings()
+                ),
             };
           }
           void savePersistedTabBinary(
@@ -6356,6 +6472,7 @@ export default function App() {
           pageQueues: [],
           activePageQueueId: null,
           printHistory: [],
+          printMarginSettings: loadDefaultPrintMarginSettings(),
           currentPage: 1,
           scale: 1.15,
           fitMode: 'fit-width',
@@ -6521,6 +6638,7 @@ export default function App() {
                 pageQueues: initialFastPageQueues,
                 activePageQueueId: null,
                 printHistory: [],
+                printMarginSettings: loadDefaultPrintMarginSettings(),
                 currentPage: 1,
                 scale: initialFastScale,
                 fitMode: 'fit-width',
@@ -6734,6 +6852,9 @@ export default function App() {
                           hydratedFastHez.printHistory && hydratedFastHez.printHistory.length > 0
                             ? sanitizePrintHistory(hydratedFastHez.printHistory)
                             : existingTabStage1.printHistory || [];
+                        const stage1PrintMargins = hydratedFastHez.printMarginSettings
+                          ? sanitizeDocumentPrintMarginSettings(hydratedFastHez.printMarginSettings)
+                          : existingTabStage1.printMarginSettings || loadDefaultPrintMarginSettings();
 
                         const stage1Tab: PdfDocumentTab = {
                           ...existingTabStage1,
@@ -6746,6 +6867,7 @@ export default function App() {
                           pageQueues: stage1Queues,
                           activePageQueueId: stage1ActiveQueueId,
                           printHistory: stage1PrintHistory,
+                          printMarginSettings: stage1PrintMargins,
                           ...(uModFast?.distanceScale
                             ? { distanceScale: uModFast.distanceScale }
                             : {}),
@@ -6770,6 +6892,7 @@ export default function App() {
                             annotations: stage1Annotations,
                             ocrBlocks: stage1OcrBlocks,
                             pageQueues: stage1Queues,
+                            printMarginSettings: stage1PrintMargins,
                           });
                         } else {
                           cleanBaselineByTabRef.current[tabId] = {
@@ -6781,6 +6904,7 @@ export default function App() {
                                 ? sanitizePageQueues(hydratedFastHez.pageQueues, fast.pageCount)
                                 : []
                             ),
+                            printMarginSettingsKey: JSON.stringify(stage1PrintMargins),
                           };
                         }
 
@@ -6821,6 +6945,10 @@ export default function App() {
                             hydratedFastHez.printHistory.length > 0
                           ) {
                             setPrintHistory(stage1PrintHistory);
+                          }
+                          if (hydratedFastHez.printMarginSettings) {
+                            printMarginSettingsRef.current = stage1PrintMargins;
+                            setPrintMarginSettings(stage1PrintMargins);
                           }
                           if (uModFast?.distanceScale) {
                             setDistanceScale(uModFast.distanceScale);
@@ -7390,6 +7518,9 @@ export default function App() {
                       loadedBg.printHistory && loadedBg.printHistory.length > 0
                         ? sanitizePrintHistory(loadedBg.printHistory)
                         : existingTab.printHistory || [];
+                    const restoredPrintMargins = loadedBg.printMarginSettings
+                      ? sanitizeDocumentPrintMarginSettings(loadedBg.printMarginSettings)
+                      : existingTab.printMarginSettings || loadDefaultPrintMarginSettings();
 
                     const hydratedTab: PdfDocumentTab = {
                       ...existingTab,
@@ -7405,6 +7536,7 @@ export default function App() {
                       pageQueues: restoredQueues,
                       activePageQueueId: resolvedActiveQueueId,
                       printHistory: restoredPrintHistory,
+                      printMarginSettings: restoredPrintMargins,
                       ...(uModBg?.distanceScale ? { distanceScale: uModBg.distanceScale } : {}),
                       ...(uModBg?.measureSettings
                         ? { measureSettings: uModBg.measureSettings }
@@ -7428,6 +7560,7 @@ export default function App() {
                         annotations: restoredAnnotations,
                         ocrBlocks: restoredOcrBlocks,
                         pageQueues: restoredQueues,
+                        printMarginSettings: restoredPrintMargins,
                       });
                       dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [tabId]: false };
                       setDirtyTabIds((prev) =>
@@ -7443,6 +7576,7 @@ export default function App() {
                             ? sanitizePageQueues(loadedBg.pageQueues)
                             : []
                         ),
+                        printMarginSettingsKey: JSON.stringify(restoredPrintMargins),
                       };
                     }
 
@@ -7485,6 +7619,10 @@ export default function App() {
                       }
                       if (loadedBg.printHistory && loadedBg.printHistory.length > 0) {
                         setPrintHistory(restoredPrintHistory);
+                      }
+                      if (loadedBg.printMarginSettings) {
+                        printMarginSettingsRef.current = restoredPrintMargins;
+                        setPrintMarginSettings(restoredPrintMargins);
                       }
                       if (uModBg?.distanceScale) {
                         setDistanceScale(uModBg.distanceScale);
@@ -7681,6 +7819,9 @@ export default function App() {
           pageQueues: loaded.pageQueues || [],
           activePageQueueId: loaded.activePageQueueId ?? null,
           printHistory: sanitizePrintHistory(loaded.printHistory || []),
+          printMarginSettings: loaded.printMarginSettings
+            ? sanitizeDocumentPrintMarginSettings(loaded.printMarginSettings)
+            : loadDefaultPrintMarginSettings(),
           currentPage: uMod?.currentPage || 1,
           scale: uMod?.scale || 1.15,
           fitMode: uMod?.fitMode || 'fit-width',
@@ -8081,6 +8222,7 @@ export default function App() {
     pageQueuesRef,
     activePageQueueIdRef,
     printHistoryRef,
+    printMarginSettingsRef,
     pageDimensionsRef,
     importedPageGroupsRef,
     isBusy,
@@ -8151,6 +8293,7 @@ export default function App() {
     handleLinkPageGroups,
     handleUnstackStack,
     handleUnlinkGroupFromStack,
+    pageOpActivityStatus,
   } = useStructuralPageOps({
     activeDocTabId,
     activeDocTabIdRef,
@@ -10976,6 +11119,12 @@ export default function App() {
         showTagInput={generalSettings.showTagInput}
         onFutureButtonClick={() => showToast('Your future is bright')}
         onOpenEmailModal={() => void handleOpenEmailModal()}
+        printMarginSettings={printMarginSettings}
+        onChangePrintMarginSettings={handleChangePrintMarginSettings}
+        usePrintMarginsAsDefault={usePrintMarginsAsDefault}
+        onToggleUsePrintMarginsAsDefault={handleToggleUsePrintMarginsAsDefault}
+        activePrinterMarginInfo={activePrinterMarginInfo}
+        onOpenPrintMarginSettings={handleOpenPrintMarginSettings}
       />
 
       {generalSettings.permanentInsertionMode &&
@@ -11500,6 +11649,10 @@ export default function App() {
                                 onHoveredAnnotChange={handleHoveredAnnotChange}
                                 onHandTextHoverChange={handleHandTextHoverChange}
                                 onHandInteractionTarget={handleHandInteractionTarget}
+                                printMarginSettings={printMarginSettings}
+                                effectivePrintMarginsIn={effectivePrintMarginsIn}
+                                activePrinterMarginInfo={activePrinterMarginInfo}
+                                onOpenPrintMarginSettings={handleOpenPrintMarginSettings}
                               />
                             </PdfPageErrorBoundary>
                           ) : (
@@ -11800,7 +11953,9 @@ export default function App() {
               sanitizeProgress={
                 activeDocTabId ? bgSanitizeProgressByTab[activeDocTabId] ?? null : null
               }
-              structuralUndoStatus={structuralUndoStatus || rotationActivityStatus}
+              structuralUndoStatus={
+                structuralUndoStatus || rotationActivityStatus || pageOpActivityStatus
+              }
               isCachePaused={userCachePaused}
               onToggleCachePaused={handleToggleCachePaused}
               getMemoryBreakdown={getLiveMemoryBreakdown}
@@ -12194,6 +12349,13 @@ export default function App() {
         onCreateQueueWithPages={handleCreateQueueWithPages}
         settings={activePrintSettings}
         onChangeSettings={handleChangePrintSettings}
+        printMarginSettings={printMarginSettings}
+        onChangePrintMarginSettings={handleChangePrintMarginSettings}
+        usePrintMarginsAsDefault={usePrintMarginsAsDefault}
+        onToggleUsePrintMarginsAsDefault={handleToggleUsePrintMarginsAsDefault}
+        onActivePrinterMarginInfoChange={handleActivePrinterMarginInfoChange}
+        openAdvancedNonce={printStudioAdvancedNonce}
+        initialFocusSection={printStudioFocusSection}
         isPreparing={isRenderingExactPrint}
         progress={printProgress}
         onCancelPrepare={handleCancelHtmlPrint}
@@ -12202,6 +12364,7 @@ export default function App() {
         onClose={() => {
           if (!isRenderingExactPrint) {
             setPrintModalOpen(false);
+            setPrintStudioFocusSection(null);
           }
         }}
       />
