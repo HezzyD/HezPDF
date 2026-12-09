@@ -113,7 +113,8 @@ import {
   ActivePrinterMarginInfo,
   DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
   formatPrintMarginsSummary,
-  resolveEffectivePrintMarginsIn,
+  resolveCustomMarginsForSwitch,
+  resolvePrinterDetectedMarginsIn,
 } from '../utils/printMarginSettings';
 import { PrintMarginInputsGrid } from './PrintMarginInputsGrid';
 import {
@@ -7140,11 +7141,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         open={autoGrowMarginOpen && ctx.showTextboxAutoGrow}
       >
         {({ zIndex, bringToFront }) => {
-          const resolvedMarginsIn = resolveEffectivePrintMarginsIn(
-            printMarginSettings,
-            activePrinterMarginInfo
-          );
-          const marginSummary = formatPrintMarginsSummary(resolvedMarginsIn);
+          const printerDetectedMarginsIn = resolvePrinterDetectedMarginsIn(activePrinterMarginInfo);
+          const printerMarginSummary = formatPrintMarginsSummary(printerDetectedMarginsIn);
           const subDisabled = !printMarginSettings.respectPrintMargins;
 
           return (
@@ -7152,7 +7150,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               ref={autoGrowMarginMenuRef}
               onPointerDownCapture={bringToFront}
               style={{
-                top: Math.min(autoGrowMarginPos.top, window.innerHeight - 360),
+                top: Math.max(8, Math.min(autoGrowMarginPos.top, window.innerHeight - 430)),
                 left: Math.max(8, Math.min(autoGrowMarginPos.left, window.innerWidth - 304)),
                 zIndex,
               }}
@@ -7204,75 +7202,57 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   subDisabled ? 'opacity-50 pointer-events-none select-none' : ''
                 }`}
               >
-                <div className="grid grid-cols-2 gap-1 bg-slate-200/70 p-0.5 rounded">
-                  <button
-                    type="button"
-                    disabled={subDisabled}
-                    onClick={() =>
-                      onChangePrintMarginSettings?.({
-                        ...printMarginSettings,
-                        source: 'printer',
-                      })
-                    }
-                    className={`px-2 py-1 text-[11px] font-medium rounded transition-colors ${
-                      printMarginSettings.source === 'printer'
-                        ? 'bg-white text-slate-900 shadow-2xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    From Printer
-                  </button>
-                  <button
-                    type="button"
-                    disabled={subDisabled}
-                    onClick={() =>
-                      onChangePrintMarginSettings?.({
-                        ...printMarginSettings,
-                        source: 'custom',
-                      })
-                    }
-                    className={`px-2 py-1 text-[11px] font-medium rounded transition-colors ${
-                      printMarginSettings.source === 'custom'
-                        ? 'bg-white text-slate-900 shadow-2xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Custom
-                  </button>
-                </div>
-
-                {printMarginSettings.source === 'printer' ? (
-                  <div className="space-y-1.5 text-[11px] text-slate-700 px-0.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-500 shrink-0">Printer:</span>
-                      <span
-                        className="font-medium text-slate-800 truncate"
-                        title={activePrinterMarginInfo?.printerName || 'System Default Printer'}
-                      >
-                        {activePrinterMarginInfo?.printerName || 'System Default Printer'}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-500 shrink-0">Active Margin:</span>
-                      <span className="font-mono font-semibold text-amber-700">
-                        {marginSummary}
-                      </span>
-                    </div>
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded-md bg-white border border-slate-200">
                     <button
                       type="button"
                       disabled={subDisabled}
-                      onClick={() => {
-                        setAutoGrowMarginOpen(false);
-                        onOpenPrintMarginSettings?.();
-                      }}
-                      className="text-[11px] font-medium text-blue-600 hover:text-blue-800 hover:underline pt-0.5"
+                      onClick={() =>
+                        onChangePrintMarginSettings?.({
+                          ...printMarginSettings,
+                          source: 'printer',
+                        })
+                      }
+                      className={`px-2 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                        printMarginSettings.source === 'printer'
+                          ? 'bg-blue-50 text-blue-700 shadow-2xs border border-blue-200/80'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
                     >
-                      Set printer in Print dialog...
+                      From Printer
+                    </button>
+                    <button
+                      type="button"
+                      disabled={subDisabled}
+                      onClick={() =>
+                        onChangePrintMarginSettings?.({
+                          ...printMarginSettings,
+                          source: 'custom',
+                          customMarginsIn: resolveCustomMarginsForSwitch(printMarginSettings),
+                        })
+                      }
+                      className={`px-2 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                        printMarginSettings.source === 'custom'
+                          ? 'bg-blue-50 text-blue-700 shadow-2xs border border-blue-200/80'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Custom
                     </button>
                   </div>
-                ) : (
+
+                  <p className="text-[11px] text-blue-700/90 leading-snug tabular-nums px-0.5">
+                    Margin detected from printer: {printerMarginSummary}
+                  </p>
+                </div>
+
+                <div className="p-2 rounded-md bg-white border border-slate-200">
                   <PrintMarginInputsGrid
-                    margins={printMarginSettings.customMarginsIn}
+                    margins={
+                      printMarginSettings.source === 'custom'
+                        ? printMarginSettings.customMarginsIn
+                        : printerDetectedMarginsIn
+                    }
                     linkTopBottom={printMarginSettings.linkTopBottom}
                     linkLeftRight={printMarginSettings.linkLeftRight}
                     linkAll={printMarginSettings.linkAll}
@@ -7281,21 +7261,47 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     onChangeMargins={(nextMargins) =>
                       onChangePrintMarginSettings?.({
                         ...printMarginSettings,
+                        source: 'custom',
                         customMarginsIn: nextMargins,
                       })
                     }
                     onChangeLinks={(nextLinks, syncedMargins) =>
                       onChangePrintMarginSettings?.({
                         ...printMarginSettings,
+                        ...(syncedMargins
+                          ? {
+                              source: 'custom',
+                              customMarginsIn: syncedMargins,
+                            }
+                          : {}),
                         linkTopBottom: nextLinks.linkTopBottom,
                         linkLeftRight: nextLinks.linkLeftRight,
                         linkAll: nextLinks.linkAll,
                         customLinked: nextLinks.linkAll,
-                        ...(syncedMargins ? { customMarginsIn: syncedMargins } : {}),
                       })
                     }
                   />
-                )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 px-0.5">
+                  <span
+                    className="truncate"
+                    title={activePrinterMarginInfo?.printerName || 'System Default Printer'}
+                  >
+                    {activePrinterMarginInfo?.printerName || 'System Default Printer'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={subDisabled}
+                    onClick={() => {
+                      setAutoGrowMarginOpen(false);
+                      onOpenPrintMarginSettings?.();
+                    }}
+                    className="text-[10px] font-medium text-blue-700 hover:text-blue-800 hover:underline shrink-0 cursor-pointer"
+                  >
+                    Print dialog...
+                  </button>
+                </div>
               </div>
 
               {/* 3. Always show margins (always enabled) */}
