@@ -24,6 +24,7 @@ import { isCompressibleImageFileName } from '../utils/pdfCompression';
 import { createPdfJsLoadingTask, ensurePdfJsWorkerConfigured } from '../utils/pdfJsConfig';
 import { OverlayPortal } from '../utils/uiStacking';
 import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import { ModalResizeHandles } from '../hooks/useModalResize';
 import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 
 export type PreviewSourceContext = 'step3' | 'step4' | 'final';
@@ -407,11 +408,16 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
     panelRef: modalPanelRef,
     touchingEdges: modalTouchingEdges,
     handleHeaderPointerDown,
+    handleResizePointerDown,
+    resetSize,
     panelPositionStyle,
   } = useDraggableModalWindow({
     id: 'attachment-preview-modal',
     open: isOpen,
     defaultSize: { width: 1040, height: 740 },
+    initialAutoHeight: false,
+    minWidth: 420,
+    minHeight: 320,
     persistAnchor: false,
   });
 
@@ -1308,7 +1314,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
           data-overlay-floating="true"
           style={{ ...panelPositionStyle, zIndex }}
           onPointerDownCapture={bringToFront}
-          className="fixed pointer-events-auto w-[min(1040px,calc(100vw-32px))] h-[min(780px,calc(100vh-116px))] bg-white rounded-xl shadow-2xl ring-1 ring-slate-900/15 border border-slate-200/90 flex flex-col overflow-hidden"
+          className="fixed pointer-events-auto bg-white rounded-xl shadow-2xl ring-1 ring-slate-900/15 border border-slate-200/90 flex flex-col overflow-hidden"
         >
             {/* Top Bar: Attachment Switcher (if 2+) + Active Filename + Page/Zoom Controls + Close */}
             <div
@@ -1854,6 +1860,11 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
               </div>
             </div>
           <UiSnapTouchSeams touchingEdges={modalTouchingEdges} />
+          <ModalResizeHandles
+            onResizePointerDown={handleResizePointerDown}
+            onDoubleClickReset={resetSize}
+            label="Resize Attachment Preview"
+          />
         </div>
       )}
     </OverlayPortal>

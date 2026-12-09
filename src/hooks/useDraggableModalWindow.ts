@@ -1,41 +1,41 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  clampYToFitBottomViewport,
+  computeTopCenterModalPosition,
   getOffscreenGrabberBounds,
   getViewportAndRibbonBounds,
   type UiFlatCorners,
   type UiTouchingEdges,
 } from '../utils/uiSnapRegistry';
+import { useModalResize, type ModalResizeDir } from './useModalResize';
 import { useUiPanelSnap } from './useUiPanelSnap';
 
 const INTERACTIVE_HEADER_SELECTOR =
   'button, a, input, select, textarea, label, [role="button"], [data-no-drag="true"]';
 
 /**
- * Computes an initial centered position within the workspace area below the top ribbon
- * (`[data-ui-snap-ribbon]`), falling back to the 36px tab strip if the ribbon is not mounted.
+ * Computes an initial top-center position below the top ribbon (`[data-ui-snap-ribbon]`):
+ * - For compact modals (`isBottomDocked === false`): `y = ribbonBottom + 12px`, horizontally centered.
+ * - For tall bottom-docked modals (`isBottomDocked === true`): `y = ribbonBottom`, horizontally centered.
+ * Shifts `y` upward (down to y = 0) whenever needed so that `y + height <= viewportHeight - 8`.
  */
 export function computeCenteredBelowRibbonPosition(
   width: number,
-  height: number
+  height: number,
+  isBottomDocked = false
 ): { x: number; y: number } {
-  const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
-  const topBound = ribbonBottom > 0 ? ribbonBottom : 36;
-  const availH = Math.max(120, vh - topBound);
-  const rawX = Math.round((vw - width) / 2);
-  const rawY = Math.round(topBound + (availH - height) / 2);
-  const maxX = Math.max(0, vw - width);
-  const minY = Math.min(topBound, Math.max(0, vh - height));
-  const maxY = Math.max(minY, vh - height);
-  return {
-    x: Math.round(Math.max(0, Math.min(maxX, rawX))),
-    y: Math.round(Math.max(minY, Math.min(maxY, rawY))),
-  };
+  return computeTopCenterModalPosition(width, height, isBottomDocked);
 }
 
 export interface UseDraggableModalWindowOptions {
   id: string;
   open?: boolean;
   defaultSize: { width: number; height: number };
+  initialAutoHeight?: boolean;
+  minWidth?: number;
+  minHeight?: number;
+  maxWidth?: number;
+  maxHeight?: number;
   persistAnchor?: boolean;
   disabled?: boolean;
 }
@@ -43,10 +43,16 @@ export interface UseDraggableModalWindowOptions {
 export interface UseDraggableModalWindowResult {
   panelRef: React.RefObject<HTMLDivElement | null>;
   position: { x: number; y: number };
+  size: { width: number; height: number | null };
+  setSize: React.Dispatch<React.SetStateAction<{ width: number; height: number | null }>>;
   isDragging: boolean;
+  isResizing: boolean;
+  isBottomDocked: boolean;
   touchingEdges: UiTouchingEdges;
   flatCorners: UiFlatCorners;
   handleHeaderPointerDown: (e: React.PointerEvent<HTMLElement>) => void;
+  handleResizePointerDown: (dir: ModalResizeDir, e: React.PointerEvent<HTMLDivElement>) => void;
+  resetSize: () => void;
   panelPositionStyle: React.CSSProperties;
   commitCurrentAnchor: (overrideRect?: {
     x: number;
@@ -60,18 +66,29 @@ export interface UseDraggableModalWindowResult {
 
 /**
  * Shared hook that turns any workspace modal into a modeless, non-dimming floating window
- * wired to `useUiPanelSnap` (`isModalWithBackdrop: false`) with centered-below-ribbon open
- * placement, Ctrl bypass, seam glow, flattened touching corners, and push-in/bounce-out
- * window-resize anchor memory.
+ * wired to `useUiPanelSnap` (`isModalWithBackdrop: false`) and `useModalResize` with
+ * top-center (`ribbonBottom + 12px`) or bottom-docked (`ribbonBottom` to `vh - 8`) open placement,
+ * 8-way edge/corner resizing, Ctrl bypass, seam glow, flattened touching corners, and anchor memory.
  */
 export function useDraggableModalWindow(
   options: UseDraggableModalWindowOptions
 ): UseDraggableModalWindowResult {
-  const { id, open = true, defaultSize, persistAnchor = false, disabled = false } = options;
+  const {
+    id,
+    open = true,
+    defaultSize,
+    initialAutoHeight = true,
+    minWidth = 320,
+    minHeight = 220,
+    maxWidth,
+    maxHeight,
+    persistAnchor = false,
+    disabled = false,
+  } = options;
 
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [position, setPosition] = useState<{ x: number; y: number }>(() =>
-    computeCenteredBelowRibbonPosition(defaultSize.width, defaultSize.height)
+    computeTopCenterModalPosition(defaultSize.width, defaultSize.height, false)
   );
   const positionRef = useRef(position);
   positionRef.current = position;
@@ -79,7 +96,36 @@ export function useDraggableModalWindow(
   const [isDragging, setIsDragging] = useState(false);
   const isDraggingRef = useRef(false);
   const dragCleanupRef = useRef<(() => void) | null>(null);
-  const wasOpenRef = useRef(false);
+  const lastMeasuredHeightRef = useRef<number>(0);
+
+  const commitAnchorBridgeRef = useRef<
+    ((overrideRect?: { x: number; y: number; width?: number; height?: number }) => void) | undefined
+  >(undefined);
+
+  const {
+    size,
+    setSize,
+    isResizing,
+    isBottomDocked,
+    handleResizePointerDown,
+    resetSize,
+    modalSizeStyle,
+  } = useModalResize({
+    id,
+    panelRef,
+    open,
+    disabled,
+    position,
+    setPosition,
+    defaultSize,
+    initialAutoHeight,
+    enableBottomDockRule: !persistAnchor,
+    minWidth,
+    minHeight,
+    maxWidth,
+    maxHeight,
+    commitCurrentAnchor: (overrideRect) => commitAnchorBridgeRef.current?.(overrideRect),
+  });
 
   const {
     touchingEdges,
@@ -94,6 +140,8 @@ export function useDraggableModalWindow(
     panelRef,
     isModalWithBackdrop: false,
     persistAnchor,
+    initialPlacement: persistAnchor ? 'persisted' : 'top-center',
+    isBottomDocked,
     defaultSize,
     position,
     onPositionChange: (pos) => {
@@ -101,37 +149,30 @@ export function useDraggableModalWindow(
     },
   });
 
+  commitAnchorBridgeRef.current = commitCurrentAnchor;
+
+  const isResizingRef = useRef(isResizing);
+  isResizingRef.current = isResizing;
+
   const recenter = useCallback(() => {
     const rect = panelRef.current?.getBoundingClientRect();
-    const w = rect && rect.width > 0 ? rect.width : defaultSize.width;
-    const h = rect && rect.height > 0 ? rect.height : defaultSize.height;
-    const centered = computeCenteredBelowRibbonPosition(w, h);
+    const w = rect && rect.width > 0 ? rect.width : size.width;
+    const h = rect && rect.height > 0 ? rect.height : (size.height ?? defaultSize.height);
+    const centered = computeTopCenterModalPosition(w, h, isBottomDocked);
     setPosition(centered);
     commitCurrentAnchor({ x: centered.x, y: centered.y, width: w, height: h });
-  }, [defaultSize.width, defaultSize.height, commitCurrentAnchor]);
+  }, [size.width, size.height, defaultSize.height, isBottomDocked, commitCurrentAnchor]);
 
-  // Center cleanly below the top ribbon on every false -> true open transition (unless persisting anchor)
+  // Reset drag state when modal closes
   useLayoutEffect(() => {
     if (!open) {
-      wasOpenRef.current = false;
+      lastMeasuredHeightRef.current = 0;
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
       isDraggingRef.current = false;
       setIsDragging(false);
-      return;
     }
-    if (wasOpenRef.current) return;
-    wasOpenRef.current = true;
-
-    if (!persistAnchor) {
-      const rect = panelRef.current?.getBoundingClientRect();
-      const w = rect && rect.width > 0 ? rect.width : defaultSize.width;
-      const h = rect && rect.height > 0 ? rect.height : defaultSize.height;
-      const centered = computeCenteredBelowRibbonPosition(w, h);
-      setPosition(centered);
-      commitCurrentAnchor({ x: centered.x, y: centered.y, width: w, height: h });
-    }
-  }, [open, persistAnchor, defaultSize.width, defaultSize.height, commitCurrentAnchor]);
+  }, [open]);
 
   // Keep dynamic-size modals (e.g. expanded override drawers or multi-step wizards) inside viewport
   useEffect(() => {
@@ -139,13 +180,23 @@ export function useDraggableModalWindow(
     const el = panelRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
-      if (isDraggingRef.current) return;
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
+      if (isDraggingRef.current || isResizingRef.current) {
+        lastMeasuredHeightRef.current = rect.height;
+        return;
+      }
+      const { vh } = getViewportAndRibbonBounds();
       const { minX, maxX, minY, maxY } = getOffscreenGrabberBounds(rect.width, rect.height);
       const cur = positionRef.current;
+      const heightChanged = Math.abs(rect.height - lastMeasuredHeightRef.current) > 0.5;
+      lastMeasuredHeightRef.current = rect.height;
+
       const nextX = Math.round(Math.max(minX, Math.min(maxX, cur.x)));
-      const nextY = Math.round(Math.max(minY, Math.min(maxY, cur.y)));
+      const nextY = heightChanged
+        ? clampYToFitBottomViewport(Math.round(Math.max(minY, cur.y)), rect.height, vh)
+        : Math.round(Math.max(minY, Math.min(maxY, cur.y)));
+
       if (nextX !== cur.x || nextY !== cur.y) {
         setPosition({ x: nextX, y: nextY });
       }
@@ -213,6 +264,7 @@ export function useDraggableModalWindow(
   const panelPositionStyle: React.CSSProperties = {
     left: `${position.x}px`,
     top: `${position.y}px`,
+    ...modalSizeStyle,
     ...(flatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
     ...(flatCorners.tr ? { borderTopRightRadius: 0 } : {}),
     ...(flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
@@ -222,10 +274,16 @@ export function useDraggableModalWindow(
   return {
     panelRef,
     position,
+    size,
+    setSize,
     isDragging,
+    isResizing,
+    isBottomDocked,
     touchingEdges,
     flatCorners,
     handleHeaderPointerDown,
+    handleResizePointerDown,
+    resetSize,
     panelPositionStyle,
     commitCurrentAnchor,
     setPosition,

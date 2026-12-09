@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  BOTTOM_VIEWPORT_MARGIN_PX,
+  clampYToFitBottomViewport,
   clearUiSnapActiveDragSeams,
   computeDragSnapPosition,
   computeGentleOpenNudge,
   computeJoinedStateForTarget,
   computePreferredAnchorFromRect,
+  computeTopCenterModalPosition,
+  getViewportAndRibbonBounds,
   loadPreferredAnchor,
   registerUiSnapTarget,
   resolvePositionFromPreferredAnchor,
@@ -36,6 +40,18 @@ export interface UseUiPanelSnapOptions {
    * If omitted, the hook manages position internally.
    */
   position?: { x: number; y: number } | null;
+  /**
+   * Initial placement mode:
+   * - `'top-center'`: non-dockable modals open horizontally centered at `y = ribbonBottom + 12px`
+   *   (or `y = ribbonBottom` when `isBottomDocked === true`).
+   * - `'persisted'`: dockable workspace widgets restore their saved anchor/dock position.
+   * - `'center'`: centered fallback.
+   */
+  initialPlacement?: 'top-center' | 'center' | 'persisted';
+  /**
+   * Whether the modal is currently in universal bottom-docked mode (>= 80% available viewport height).
+   */
+  isBottomDocked?: boolean;
   /**
    * Initial fallback position when no preferredAnchor exists in localStorage (or when persistAnchor is false).
    */
@@ -79,11 +95,16 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
     panelRef,
     isModalWithBackdrop = false,
     persistAnchor = true,
+    initialPlacement = persistAnchor ? 'persisted' : 'top-center',
+    isBottomDocked = false,
     defaultSize = { width: 312, height: 380 },
     position,
     defaultPosition,
     onPositionChange,
   } = options;
+
+  const isBottomDockedRef = useRef(isBottomDocked);
+  isBottomDockedRef.current = isBottomDocked;
 
   const onPositionChangeRef = useRef(onPositionChange);
   onPositionChangeRef.current = onPositionChange;
@@ -98,7 +119,7 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
   const prevEnabledRef = useRef(false);
 
   const [internalPos, setInternalPos] = useState<{ x: number; y: number } | null>(() => {
-    if (persistAnchor) {
+    if (persistAnchor && initialPlacement === 'persisted') {
       const saved = loadPreferredAnchor(id);
       if (saved) {
         preferredAnchorRef.current = saved;
@@ -107,6 +128,9 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
     }
     if (defaultPosition) {
       return defaultPosition();
+    }
+    if (!persistAnchor && initialPlacement === 'top-center') {
+      return computeTopCenterModalPosition(defaultSize.width, defaultSize.height, isBottomDocked);
     }
     return null;
   });
@@ -219,13 +243,17 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
 
     const dims = measureCurrentDimensions();
     if (justOpened) {
+      const { vh } = getViewportAndRibbonBounds();
       let saved = persistAnchor ? loadPreferredAnchor(id) : null;
       let basePos: { x: number; y: number } | null = null;
       if (saved) {
         preferredAnchorRef.current = saved;
         basePos = resolvePositionFromPreferredAnchor(saved, dims.width, dims.height);
       } else if (activePosRef.current) {
-        basePos = activePosRef.current;
+        basePos = {
+          x: activePosRef.current.x,
+          y: clampYToFitBottomViewport(activePosRef.current.y, dims.height, vh),
+        };
         saved = computePreferredAnchorFromRect({
           x: basePos.x,
           y: basePos.y,
@@ -234,7 +262,11 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
         });
         preferredAnchorRef.current = saved;
       } else if (defaultPositionRef.current) {
-        basePos = defaultPositionRef.current();
+        const defPos = defaultPositionRef.current();
+        basePos = {
+          x: defPos.x,
+          y: clampYToFitBottomViewport(defPos.y, dims.height, vh),
+        };
         saved = computePreferredAnchorFromRect({
           x: basePos.x,
           y: basePos.y,
@@ -245,7 +277,7 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
       }
 
       if (basePos) {
-        const nudged = computeGentleOpenNudge({
+        const rawNudged = computeGentleOpenNudge({
           id,
           x: basePos.x,
           y: basePos.y,
@@ -253,6 +285,10 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
           height: dims.height,
           isModalWithBackdrop,
         });
+        const nudged = {
+          x: rawNudged.x,
+          y: clampYToFitBottomViewport(rawNudged.y, dims.height, vh),
+        };
         registerUiSnapTarget({
           id,
           isModalWithBackdrop,
@@ -282,7 +318,7 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
 
   // Keep registered target rect synced when position or element dimensions change
   useLayoutEffect(() => {
-    if (!enabled) return;
+    if (!enabled || isDraggingRef.current) return;
     syncRegistryTarget(activePos ?? undefined);
   }, [enabled, activePos?.x, activePos?.y, syncRegistryTarget]);
 
@@ -291,6 +327,7 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
     const el = panelRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
+      if (isDraggingRef.current) return;
       syncRegistryTarget();
     });
     ro.observe(el);
@@ -313,6 +350,7 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
     if (!enabled) return;
     const handleWindowResize = () => {
       if (isDraggingRef.current) return;
+      const { vh } = getViewportAndRibbonBounds();
       const dims = measureCurrentDimensions();
       let anchor =
         preferredAnchorRef.current ?? (persistAnchor ? loadPreferredAnchor(id) : null);
@@ -327,7 +365,11 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
       }
       if (!anchor) return;
 
-      const resolved = resolvePositionFromPreferredAnchor(anchor, dims.width, dims.height);
+      const rawResolved = resolvePositionFromPreferredAnchor(anchor, dims.width, dims.height);
+      const resolved = {
+        x: rawResolved.x,
+        y: clampYToFitBottomViewport(rawResolved.y, dims.height, vh),
+      };
       registerUiSnapTarget({
         id,
         isModalWithBackdrop,
@@ -360,6 +402,26 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
   const applyDrag = useCallback(
     (rawX: number, rawY: number, ctrlKey = false): { x: number; y: number } => {
       const dims = measureCurrentDimensions();
+      const { vh } = getViewportAndRibbonBounds();
+      const el = panelRef.current;
+      let suppressViewportBottomSnap = Boolean(isBottomDockedRef.current);
+      if (el) {
+        const inlineMaxH = parseFloat(el.style.maxHeight);
+        const computedMaxH = Number.isFinite(inlineMaxH)
+          ? inlineMaxH
+          : parseFloat(window.getComputedStyle(el).maxHeight);
+        const dynamicBottomMaxH = vh - Math.max(0, dims.y) - BOTTOM_VIEWPORT_MARGIN_PX;
+        const isAtComputedMaxHeight =
+          Number.isFinite(computedMaxH) && Math.abs(dims.height - computedMaxH) <= 2;
+        const isAtBottomMarginMaxHeight = Math.abs(dims.height - dynamicBottomMaxH) <= 2;
+        const hasOverflow = el.scrollHeight > el.clientHeight + 2;
+        suppressViewportBottomSnap =
+          suppressViewportBottomSnap ||
+          hasOverflow ||
+          isAtComputedMaxHeight ||
+          isAtBottomMarginMaxHeight;
+      }
+
       const res = computeDragSnapPosition({
         id,
         rawX,
@@ -370,6 +432,7 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
         ctrlKey,
         prevLockX: lockXRef.current,
         prevLockY: lockYRef.current,
+        suppressViewportBottomSnap,
       });
       lockXRef.current = res.lockX;
       lockYRef.current = res.lockY;
@@ -385,7 +448,7 @@ export function useUiPanelSnap(options: UseUiPanelSnapOptions): UseUiPanelSnapRe
       onPositionChangeRef.current?.(nextPos, 'drag');
       return nextPos;
     },
-    [id, isModalWithBackdrop, measureCurrentDimensions]
+    [id, isModalWithBackdrop, panelRef, measureCurrentDimensions]
   );
 
   const commitCurrentAnchor = useCallback(

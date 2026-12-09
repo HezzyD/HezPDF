@@ -193,8 +193,14 @@ import {
 } from '../utils/savedText';
 import { MsPaintColorPicker } from './MsPaintColorPicker';
 import { BASE_TIER_Z, OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
+import {
+  BOTTOM_VIEWPORT_MARGIN_PX,
+  computeTopCenterModalPosition,
+  getViewportAndRibbonBounds,
+} from '../utils/uiSnapRegistry';
 import { useUiPanelSnap } from '../hooks/useUiPanelSnap';
 import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import { ModalResizeHandles, useModalResize } from '../hooks/useModalResize';
 import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 
 interface ModalShellProps {
@@ -238,7 +244,7 @@ const ModalShell: React.FC<ModalShellProps> = ({
 }) => {
   const reactId = useId();
   const snapId = overlayId || `modal-shell-${reactId}`;
-  const { widthClass, defaultWidth } = resolveModalShellDimensions(maxWidth);
+  const { defaultWidth } = resolveModalShellDimensions(maxWidth);
   const isTopmostRef = useRef(true);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -247,6 +253,8 @@ const ModalShell: React.FC<ModalShellProps> = ({
     panelRef,
     touchingEdges,
     handleHeaderPointerDown,
+    handleResizePointerDown,
+    resetSize,
     panelPositionStyle,
   } = useDraggableModalWindow({
     id: snapId,
@@ -284,7 +292,7 @@ const ModalShell: React.FC<ModalShellProps> = ({
             data-overlay-floating="true"
             onPointerDownCapture={bringToFront}
             style={{ ...panelPositionStyle, zIndex }}
-            className={`fixed pointer-events-auto ${widthClass} max-h-[calc(100vh-48px)] bg-white rounded-lg border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 overflow-hidden flex flex-col`}
+            className="fixed pointer-events-auto bg-white rounded-lg border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 overflow-hidden flex flex-col"
           >
             <div
               onPointerDown={handleHeaderPointerDown}
@@ -303,8 +311,13 @@ const ModalShell: React.FC<ModalShellProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-4 min-h-0 overflow-y-auto">{children}</div>
+            <div className="flex-1 p-4 min-h-0 overflow-y-auto">{children}</div>
             <UiSnapTouchSeams touchingEdges={touchingEdges} />
+            <ModalResizeHandles
+              onResizePointerDown={handleResizePointerDown}
+              onDoubleClickReset={resetSize}
+              label={`Resize ${title}`}
+            />
           </div>
         );
       }}
@@ -1220,7 +1233,7 @@ export const FixScanModal: React.FC<{
   return (
     <ModalShell title="Fix Scan" onClose={onClose} maxWidth="max-w-lg" overlayId="fix-scan-modal">
       <div className="space-y-4">
-        <div className="max-h-[calc(85vh-9rem)] overflow-y-auto space-y-4 pr-0.5">
+        <div className="space-y-4 pr-0.5">
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
             <button
               type="button"
@@ -1744,7 +1757,7 @@ function useDraggableFloatingPosition(
   if (touchingEdges.right) seamShadows.push('inset -1.5px 0 0 0 rgba(37, 99, 235, 0.6)');
 
   const dragStyle: React.CSSProperties = {
-    zIndex: BASE_TIER_Z.SEARCH_BAR,
+    zIndex: OVERLAY_TIER_Z.BASE - 5,
     ...(dragPos ? { left: dragPos.x, top: dragPos.y, right: 'auto', bottom: 'auto' } : {}),
     ...(flatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
     ...(flatCorners.tr ? { borderTopRightRadius: 0 } : {}),
@@ -2866,15 +2879,14 @@ let lastSnapSettingsWindowRect: { x: number; y: number; width: number; height: n
 
 function computeDefaultSettingsWindowRect(): SettingsWindowRect {
   if (typeof window === 'undefined') {
-    return { x: 24, y: 80, width: 680, height: 560 };
+    return { x: 24, y: 80, width: 700, height: 680 };
   }
-  const rawWidth = Math.min(720, Math.max(460, window.innerWidth - 32));
-  const rawHeight = Math.min(580, Math.max(360, window.innerHeight - 48));
-  const width = Math.min(rawWidth, Math.max(320, window.innerWidth - 16));
-  const height = Math.min(rawHeight, Math.max(260, window.innerHeight - 16));
-  const x = Math.max(8, Math.round((window.innerWidth - width) / 2));
-  const y = Math.max(8, Math.round((window.innerHeight - height) / 2));
-  return { x, y, width, height };
+  const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
+  const rawWidth = Math.min(720, Math.max(460, vw - 32));
+  const width = Math.min(rawWidth, Math.max(320, vw - 16));
+  const availableH = Math.max(240, vh - ribbonBottom - BOTTOM_VIEWPORT_MARGIN_PX);
+  const pos = computeTopCenterModalPosition(width, availableH, true);
+  return { x: pos.x, y: pos.y, width, height: availableH };
 }
 
 function clampSettingsWindowRect(rect: SettingsWindowRect): SettingsWindowRect {
@@ -2890,7 +2902,7 @@ function clampSettingsWindowRect(rect: SettingsWindowRect): SettingsWindowRect {
   const maxX = window.innerWidth - minVisibleX;
   const x = Math.max(minX, Math.min(maxX, Math.round(rect.x)));
   const minY = 0;
-  const maxY = Math.max(0, window.innerHeight - 40);
+  const maxY = Math.max(0, window.innerHeight - height - BOTTOM_VIEWPORT_MARGIN_PX);
   const y = Math.max(minY, Math.min(maxY, Math.round(rect.y)));
   return { x, y, width, height };
 }
@@ -3356,9 +3368,7 @@ export const SnapSettingsModal: React.FC<{
   // Unified floating window geometry (session-only; resets on full reload)
   const settingsWindowRef = useRef<HTMLDivElement | null>(null);
   const [windowRect, setWindowRect] = useState<SettingsWindowRect>(() =>
-    lastSnapSettingsWindowRect
-      ? clampSettingsWindowRect(lastSnapSettingsWindowRect)
-      : computeDefaultSettingsWindowRect()
+    computeDefaultSettingsWindowRect()
   );
   const dragRef = useRef<{
     startX: number;
@@ -3366,16 +3376,40 @@ export const SnapSettingsModal: React.FC<{
     origX: number;
     origY: number;
   } | null>(null);
-  const resizeRef = useRef<{
-    edge: SettingsWindowResizeEdge;
-    startX: number;
-    startY: number;
-    origX: number;
-    origY: number;
-    origWidth: number;
-    origHeight: number;
-  } | null>(null);
   const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
+
+  const settingsCommitAnchorBridgeRef = useRef<
+    ((overrideRect?: { x: number; y: number; width?: number; height?: number }) => void) | undefined
+  >(undefined);
+
+  const {
+    isBottomDocked: settingsBottomDocked,
+    handleResizePointerDown: handleSettingsResizePointerDown,
+    resetSize: resetSettingsSize,
+    modalSizeStyle: settingsModalSizeStyle,
+  } = useModalResize({
+    id: 'snap-settings-modal',
+    panelRef: settingsWindowRef,
+    open: true,
+    position: { x: windowRect.x, y: windowRect.y },
+    setPosition: (pos) =>
+      setWindowRect((prev) =>
+        prev.x === pos.x && prev.y === pos.y ? prev : { ...prev, x: pos.x, y: pos.y }
+      ),
+    defaultSize: { width: windowRect.width, height: 680 },
+    initialAutoHeight: false,
+    minWidth: 440,
+    minHeight: 320,
+    commitCurrentAnchor: (overrideRect) => settingsCommitAnchorBridgeRef.current?.(overrideRect),
+    onResize: (next) => {
+      setWindowRect({
+        x: next.x,
+        y: next.y,
+        width: next.width,
+        height: next.height,
+      });
+    },
+  });
 
   const {
     touchingEdges: settingsTouchingEdges,
@@ -3390,6 +3424,8 @@ export const SnapSettingsModal: React.FC<{
     panelRef: settingsWindowRef,
     isModalWithBackdrop: false,
     persistAnchor: false,
+    initialPlacement: 'top-center',
+    isBottomDocked: settingsBottomDocked,
     defaultSize: { width: windowRect.width, height: windowRect.height },
     position: { x: windowRect.x, y: windowRect.y },
     onPositionChange: (pos) => {
@@ -3401,23 +3437,11 @@ export const SnapSettingsModal: React.FC<{
     },
   });
 
+  settingsCommitAnchorBridgeRef.current = commitSettingsAnchor;
+
   useEffect(() => {
     lastSnapSettingsWindowRect = windowRect;
   }, [windowRect]);
-
-  useEffect(() => {
-    const handleViewportResize = () => {
-      setWindowRect((prev) => {
-        const clamped = clampSettingsWindowRect(prev);
-        if (clamped.width === prev.width && clamped.height === prev.height) {
-          return prev;
-        }
-        return { ...prev, width: clamped.width, height: clamped.height };
-      });
-    };
-    window.addEventListener('resize', handleViewportResize);
-    return () => window.removeEventListener('resize', handleViewportResize);
-  }, []);
 
   const inspectPageNumber = activeDebugHighlight?.pageNumber ?? currentPage;
   const pageRasterLines = detectedLinesByPage[inspectPageNumber] || [];
@@ -3538,84 +3562,10 @@ export const SnapSettingsModal: React.FC<{
 
   const handleHeaderDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button')) return;
+    resetSettingsSize();
     const nextRect = computeDefaultSettingsWindowRect();
     setWindowRect(nextRect);
     commitSettingsAnchor(nextRect);
-  };
-
-  const handleResizePointerDown =
-    (edge: SettingsWindowResizeEdge) => (e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.button !== 0) return;
-      e.stopPropagation();
-      e.currentTarget.setPointerCapture(e.pointerId);
-      resizeRef.current = {
-        edge,
-        startX: e.clientX,
-        startY: e.clientY,
-        origX: windowRect.x,
-        origY: windowRect.y,
-        origWidth: windowRect.width,
-        origHeight: windowRect.height,
-      };
-    };
-
-  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const r = resizeRef.current;
-    if (!r) return;
-    e.stopPropagation();
-    const dx = e.clientX - r.startX;
-    const dy = e.clientY - r.startY;
-    const minW = Math.min(440, Math.max(300, window.innerWidth - 16));
-    const maxW = Math.max(minW, window.innerWidth - 16);
-    const minH = Math.min(320, Math.max(240, window.innerHeight - 16));
-    const maxH = Math.max(minH, window.innerHeight - 16);
-
-    let nextX = r.origX;
-    let nextY = r.origY;
-    let nextWidth = r.origWidth;
-    let nextHeight = r.origHeight;
-
-    if (r.edge.includes('e')) {
-      nextWidth = Math.max(minW, Math.min(maxW, Math.round(r.origWidth + dx)));
-    } else if (r.edge.includes('w')) {
-      const origRight = r.origX + r.origWidth;
-      nextWidth = Math.max(minW, Math.min(maxW, Math.round(r.origWidth - dx)));
-      nextX = origRight - nextWidth;
-    }
-
-    if (r.edge.includes('s')) {
-      nextHeight = Math.max(minH, Math.min(maxH, Math.round(r.origHeight + dy)));
-    } else if (r.edge.includes('n')) {
-      const origBottom = r.origY + r.origHeight;
-      const maxHForTop = Math.min(maxH, Math.max(minH, origBottom));
-      const minHForTitleBar = Math.min(
-        maxHForTop,
-        Math.max(minH, origBottom - Math.max(0, window.innerHeight - 40))
-      );
-      nextHeight = Math.max(minHForTitleBar, Math.min(maxHForTop, Math.round(r.origHeight - dy)));
-      nextY = origBottom - nextHeight;
-    }
-
-    setWindowRect(
-      clampSettingsWindowRect({
-        x: nextX,
-        y: nextY,
-        width: nextWidth,
-        height: nextHeight,
-      })
-    );
-  };
-
-  const handleResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!resizeRef.current) return;
-    e.stopPropagation();
-    resizeRef.current = null;
-    commitSettingsAnchor();
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // Ignore if capture was already released
-    }
   };
 
   type InchReachKey = 'textBandReachPt' | 'lineExtensionReachPt';
@@ -7724,8 +7674,7 @@ export const SnapSettingsModal: React.FC<{
           style={{
             left: windowRect.x,
             top: windowRect.y,
-            width: windowRect.width,
-            height: windowRect.height,
+            ...settingsModalSizeStyle,
             ...(settingsFlatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
             ...(settingsFlatCorners.tr ? { borderTopRightRadius: 0 } : {}),
             ...(settingsFlatCorners.br ? { borderBottomRightRadius: 0 } : {}),
@@ -7796,80 +7745,11 @@ export const SnapSettingsModal: React.FC<{
           )}
 
           {/* Edge & Corner Resize Handles */}
-          <div
-            aria-hidden="true"
-            onPointerDown={handleResizePointerDown('n')}
-            onPointerMove={handleResizePointerMove}
-            onPointerUp={handleResizePointerUp}
-            onPointerCancel={handleResizePointerUp}
-            className="absolute top-0 left-3 right-3 h-1.5 cursor-ns-resize touch-none"
+          <ModalResizeHandles
+            onResizePointerDown={handleSettingsResizePointerDown}
+            onDoubleClickReset={resetSettingsSize}
+            label="Resize settings window"
           />
-          <div
-            aria-hidden="true"
-            onPointerDown={handleResizePointerDown('s')}
-            onPointerMove={handleResizePointerMove}
-            onPointerUp={handleResizePointerUp}
-            onPointerCancel={handleResizePointerUp}
-            className="absolute bottom-0 left-3 right-4 h-1.5 cursor-ns-resize touch-none"
-          />
-          <div
-            aria-hidden="true"
-            onPointerDown={handleResizePointerDown('w')}
-            onPointerMove={handleResizePointerMove}
-            onPointerUp={handleResizePointerUp}
-            onPointerCancel={handleResizePointerUp}
-            className="absolute top-3 bottom-3 left-0 w-1.5 cursor-ew-resize touch-none"
-          />
-          <div
-            aria-hidden="true"
-            onPointerDown={handleResizePointerDown('e')}
-            onPointerMove={handleResizePointerMove}
-            onPointerUp={handleResizePointerUp}
-            onPointerCancel={handleResizePointerUp}
-            className="absolute top-3 bottom-4 right-0 w-1.5 cursor-ew-resize touch-none"
-          />
-          <div
-            aria-hidden="true"
-            onPointerDown={handleResizePointerDown('nw')}
-            onPointerMove={handleResizePointerMove}
-            onPointerUp={handleResizePointerUp}
-            onPointerCancel={handleResizePointerUp}
-            className="absolute top-0 left-0 w-3 h-3 cursor-nwse-resize touch-none"
-          />
-          <div
-            aria-hidden="true"
-            onPointerDown={handleResizePointerDown('ne')}
-            onPointerMove={handleResizePointerMove}
-            onPointerUp={handleResizePointerUp}
-            onPointerCancel={handleResizePointerUp}
-            className="absolute top-0 right-0 w-2.5 h-2.5 cursor-nesw-resize touch-none"
-          />
-          <div
-            aria-hidden="true"
-            onPointerDown={handleResizePointerDown('sw')}
-            onPointerMove={handleResizePointerMove}
-            onPointerUp={handleResizePointerUp}
-            onPointerCancel={handleResizePointerUp}
-            className="absolute bottom-0 left-0 w-3 h-3 cursor-nesw-resize touch-none"
-          />
-          <div
-            role="presentation"
-            title="Drag to resize window"
-            onPointerDown={handleResizePointerDown('se')}
-            onPointerMove={handleResizePointerMove}
-            onPointerUp={handleResizePointerUp}
-            onPointerCancel={handleResizePointerUp}
-            className="absolute bottom-0 right-0 w-4 h-4 cursor-nwse-resize touch-none flex items-end justify-end p-0.5 text-slate-400 hover:text-slate-600 transition-colors"
-          >
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
-              <path
-                d="M9 1L1 9M9 4.5L4.5 9M9 8L8 9"
-                stroke="currentColor"
-                strokeWidth="1.25"
-                strokeLinecap="round"
-              />
-            </svg>
-          </div>
 
           {/* Sort Cache Order Floating Drag Ghost */}
           {cacheSortDragState && (
@@ -10256,6 +10136,7 @@ export const SavedTextFloatingWidget: React.FC<{
     beginDrag: beginSavedTextDrag,
     applyDrag: applySavedTextDrag,
     endDrag: endSavedTextDrag,
+    commitCurrentAnchor: commitSavedTextAnchor,
   } = useUiPanelSnap({
     id: 'saved-text-floating-widget',
     enabled: isDetached,
@@ -10269,8 +10150,27 @@ export const SavedTextFloatingWidget: React.FC<{
     },
   });
 
+  const {
+    size: savedTextSize,
+    handleResizePointerDown: handleSavedTextResizePointerDown,
+    resetSize: resetSavedTextSize,
+  } = useModalResize({
+    id: 'saved-text-floating-widget',
+    panelRef: widgetRef,
+    open: true,
+    disabled: effectiveCollapsed,
+    position: { x: position.left, y: position.top },
+    setPosition: (nextPos) => onDragMove(nextPos.x, nextPos.y),
+    defaultSize: { width: 328, height: 260 },
+    initialAutoHeight: true,
+    enableBottomDockRule: false,
+    minWidth: 260,
+    minHeight: 160,
+    commitCurrentAnchor: commitSavedTextAnchor,
+  });
+
   const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('button')) return;
+    if ((e.target as HTMLElement).closest('button, [data-no-drag="true"]')) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = widgetRef.current?.getBoundingClientRect();
@@ -10331,8 +10231,22 @@ export const SavedTextFloatingWidget: React.FC<{
             setHoverToken(null);
             setHoverAddressUnit(null);
           }}
-          style={{ top: position.top, left: position.left, zIndex }}
-          className={`fixed w-[328px] max-w-[calc(100vw-16px)] select-none ${
+          style={{
+            top: position.top,
+            left: position.left,
+            width: savedTextSize.width,
+            ...(!effectiveCollapsed && savedTextSize.height !== null
+              ? { height: savedTextSize.height }
+              : {}),
+            maxHeight: Math.max(
+              160,
+              (typeof window !== 'undefined' ? window.innerHeight : 800) -
+                Math.max(0, position.top) -
+                BOTTOM_VIEWPORT_MARGIN_PX
+            ),
+            zIndex,
+          }}
+          className={`fixed max-w-[calc(100vw-16px)] flex flex-col select-none ${
             isClickThroughArmed ? 'pointer-events-none' : 'pointer-events-auto'
           }`}
         >
@@ -10454,12 +10368,16 @@ export const SavedTextFloatingWidget: React.FC<{
               }
             : undefined
         }
-        className={`bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl overflow-hidden transition-opacity duration-150 ${
+        className={`flex-1 min-h-0 flex flex-col bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl overflow-hidden transition-opacity duration-150 ${
           isClickThroughArmed ? 'opacity-75 pointer-events-none' : 'opacity-100 pointer-events-auto'
         }`}
       >
         {/* Saved Entries List */}
-        <div className="max-h-72 overflow-y-auto divide-y divide-slate-100">
+        <div
+          className={`flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100 ${
+            savedTextSize.height !== null ? '' : 'max-h-72'
+          }`}
+        >
           {visibleEntries.length === 0 ? (
             <div className="px-3 py-4 text-center text-xs space-y-2">
               {entries.length === 0 ? (
@@ -10897,7 +10815,7 @@ export const SavedTextFloatingWidget: React.FC<{
 
         {/* Multi-select hint banner positioned between the saved text list and "Edit list" */}
         {(ctrlPressed || shiftPressed || multiSelectedList.length > 1) && (
-          <div className="px-2.5 py-1 bg-blue-50/90 border-t border-blue-200/70 flex items-center justify-between text-[10px] text-blue-800">
+          <div className="shrink-0 px-2.5 py-1 bg-blue-50/90 border-t border-blue-200/70 flex items-center justify-between text-[10px] text-blue-800">
             <span>
               {multiSelectedList.length > 1
                 ? `${multiSelectedList.length} units selected (Ctrl/Shift to adjust)`
@@ -10922,7 +10840,7 @@ export const SavedTextFloatingWidget: React.FC<{
         )}
 
         {/* Footer: Signatures (Pacifico) + Stamps + Edit list */}
-        <div className="border-t border-slate-200 bg-slate-50 px-2 py-1.5 flex items-center gap-1">
+        <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-2 py-1.5 flex items-center gap-1">
           <button
             type="button"
             onClick={onOpenSignatureDropdown}
@@ -10977,6 +10895,13 @@ export const SavedTextFloatingWidget: React.FC<{
         <div
           aria-hidden="true"
           className="pointer-events-none absolute top-0 bottom-0 right-0 w-[1.5px] bg-blue-500/60 z-30"
+        />
+      )}
+      {!effectiveCollapsed && (
+        <ModalResizeHandles
+          onResizePointerDown={handleSavedTextResizePointerDown}
+          onDoubleClickReset={resetSavedTextSize}
+          label="Resize Saved Text widget"
         />
       )}
         </div>
@@ -12217,7 +12142,7 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
         </div>
 
         {/* Tab Body */}
-        <div className="min-h-[270px] max-h-[60vh] overflow-y-auto space-y-3 pr-0.5">
+        <div className="min-h-[270px] space-y-3 pr-0.5">
           {activeTab === 'general' && (
             <div className="space-y-3">
               <label className="block space-y-1">
@@ -12906,7 +12831,7 @@ export const ExportDiagnosticModal: React.FC<{
 
   return (
     <ModalShell title="PDF Export Error Diagnostics" onClose={onClose} maxWidth="max-w-2xl">
-      <div className="space-y-3.5 max-h-[78vh] overflow-y-auto pr-1">
+      <div className="space-y-3.5 pr-1">
         <div className="p-3 rounded-lg bg-red-50 border border-red-200 flex items-start gap-2.5">
           <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
           <div className="min-w-0 flex-1 space-y-1">
@@ -13054,7 +12979,7 @@ export const ExportSanitizationModal: React.FC<{
       onClose={onClose}
       maxWidth="max-w-2xl"
     >
-      <div className="space-y-4 max-h-[78vh] overflow-y-auto pr-1">
+      <div className="space-y-4 pr-1">
         <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 flex items-start gap-3">
           <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
           <div className="min-w-0 flex-1 space-y-1">
@@ -13364,7 +13289,7 @@ export const PrintSanitizationModal: React.FC<{
       onClose={isRenderingExact ? () => undefined : onCancel}
       maxWidth="max-w-xl"
     >
-      <div className="space-y-4 max-h-[78vh] overflow-y-auto pr-1">
+      <div className="space-y-4 pr-1">
         <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 flex items-start gap-3">
           <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
           <div className="min-w-0 flex-1 space-y-1">

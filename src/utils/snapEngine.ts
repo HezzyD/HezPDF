@@ -1791,18 +1791,98 @@ export function deduplicateVectorLineSnapTargets(
   const dedupeOrientation = (group: VectorLineSnapTarget[]): VectorLineSnapTarget[] => {
     if (group.length <= 1) return group;
 
-    // Sort longer & higher-priority lines first so native vector/longer spans absorb shorter duplicates
-    group.sort((a, b) => {
+    const isNativeVector = (vl: VectorLineSnapTarget): boolean =>
+      vl.source === 'vector' && (vl.origin === undefined || vl.origin === 'vector');
+    const isStrokedVector = (vl: VectorLineSnapTarget): boolean =>
+      isNativeVector(vl) && (vl.thicknessPt ?? 0) > 0;
+    const isUnstrokedFillEdge = (vl: VectorLineSnapTarget): boolean =>
+      isNativeVector(vl) && (vl.thicknessPt ?? 0) <= 0;
+
+    // Suppress unstroked shaded-cell fill edges shadowed by a parallel stroked native vector border
+    // without modifying the stroked border's position or thickness. Borderless fill edges are kept.
+    const suppressShadowedFillEdges = (list: VectorLineSnapTarget[]): VectorLineSnapTarget[] => {
+      if (list.length <= 1) return list;
+      const strokedBorders: VectorLineSnapTarget[] = [];
+      let maxSearchDist = 2.5;
+      let hasUnstrokedFill = false;
+
+      for (let i = 0; i < list.length; i++) {
+        const vl = list[i];
+        if (isStrokedVector(vl)) {
+          strokedBorders.push(vl);
+          const tol = Math.max(2.5, (vl.thicknessPt ?? 0) / 2 + 1.5);
+          if (tol > maxSearchDist) maxSearchDist = tol;
+        } else if (isUnstrokedFillEdge(vl)) {
+          hasUnstrokedFill = true;
+        }
+      }
+      if (!hasUnstrokedFill || strokedBorders.length === 0) return list;
+
+      strokedBorders.sort((a, b) => a.posPt - b.posPt);
+
+      const out: VectorLineSnapTarget[] = [];
+      for (let i = 0; i < list.length; i++) {
+        const vl = list[i];
+        if (!isUnstrokedFillEdge(vl)) {
+          out.push(vl);
+          continue;
+        }
+        const fillLen = Math.max(0, vl.endPt - vl.startPt);
+        if (fillLen <= 0) {
+          out.push(vl);
+          continue;
+        }
+
+        const minPos = vl.posPt - maxSearchDist;
+        const maxPos = vl.posPt + maxSearchDist;
+        let lo = 0;
+        let hi = strokedBorders.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (strokedBorders[mid].posPt < minPos) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+
+        let shadowed = false;
+        for (let j = lo; j < strokedBorders.length; j++) {
+          const border = strokedBorders[j];
+          if (border.posPt > maxPos) break;
+          const tol = Math.max(2.5, (border.thicknessPt ?? 0) / 2 + 1.5);
+          if (Math.abs(border.posPt - vl.posPt) > tol) continue;
+          const overlap = Math.min(vl.endPt, border.endPt) - Math.max(vl.startPt, border.startPt);
+          if (overlap > 0 && overlap / fillLen >= 0.75) {
+            shadowed = true;
+            break;
+          }
+        }
+
+        if (!shadowed) {
+          out.push(vl);
+        }
+      }
+      return out;
+    };
+
+    const filteredGroup = suppressShadowedFillEdges(group);
+    if (filteredGroup.length <= 1) return filteredGroup;
+
+    // Sort longer & higher-priority (and stroked over unstroked) lines first so native vector/longer spans absorb shorter duplicates
+    filteredGroup.sort((a, b) => {
       const pDiff = originPriority(b) - originPriority(a);
       if (pDiff !== 0) return pDiff;
+      const strokeDiff = ((b.thicknessPt ?? 0) > 0 ? 1 : 0) - ((a.thicknessPt ?? 0) > 0 ? 1 : 0);
+      if (strokeDiff !== 0) return strokeDiff;
       return b.endPt - b.startPt - (a.endPt - a.startPt);
     });
 
-    const keep: VectorLineSnapTarget[] = [];
+    let keep: VectorLineSnapTarget[] = [];
     const posBuckets = new Map<number, number[]>();
 
-    for (let i = 0; i < group.length; i++) {
-      const vl = group[i];
+    for (let i = 0; i < filteredGroup.length; i++) {
+      const vl = filteredGroup[i];
       const vlLen = Math.max(0, vl.endPt - vl.startPt);
       const bucket = Math.floor(vl.posPt / 3.0);
       let bestParentIdx = -1;
@@ -1814,6 +1894,13 @@ export function deduplicateVectorLineSnapTargets(
           const idx = indices[k];
           if (bestParentIdx !== -1 && idx >= bestParentIdx) continue;
           const d = keep[idx];
+          if (
+            isNativeVector(d) &&
+            isNativeVector(vl) &&
+            ((d.thicknessPt ?? 0) > 0) !== ((vl.thicknessPt ?? 0) > 0)
+          ) {
+            continue;
+          }
           const hasRaster = d.origin === 'raster-line' || vl.origin === 'raster-line';
           const mergePosTol = hasRaster ? 1.8 : 0.8;
           const subPosTol = hasRaster ? 2.6 : 1.0;
@@ -1868,62 +1955,168 @@ export function deduplicateVectorLineSnapTargets(
 
     // Iterative fixed-point collinear stitching sorted by posPt so chained segments
     // stitch completely without an O(N^2) full scan.
-    let mergedAny = true;
-    while (mergedAny && keep.length > 1) {
-      mergedAny = false;
+    const stitchCollinear = (list: VectorLineSnapTarget[]) => {
+      let mergedAny = true;
+      while (mergedAny && list.length > 1) {
+        mergedAny = false;
+        list.sort((a, b) => a.posPt - b.posPt || a.startPt - b.startPt);
+        const removed = new Uint8Array(list.length);
+
+        for (let i = 0; i < list.length; i++) {
+          if (removed[i]) continue;
+          const cur = list[i];
+          const origCurPos = cur.posPt;
+          for (let j = i + 1; j < list.length; j++) {
+            if (removed[j]) continue;
+            const other = list[j];
+            if (other.posPt - cur.posPt > 1.85 && other.posPt - origCurPos > 1.85) break;
+            if (
+              isNativeVector(cur) &&
+              isNativeVector(other) &&
+              ((cur.thicknessPt ?? 0) > 0) !== ((other.thicknessPt ?? 0) > 0)
+            ) {
+              continue;
+            }
+            const hasRaster = cur.origin === 'raster-line' || other.origin === 'raster-line';
+            const mergePosTol = hasRaster ? 1.8 : 0.8;
+            if (Math.abs(cur.posPt - other.posPt) > mergePosTol) continue;
+            if (other.startPt > cur.endPt + 2.0 || other.endPt < cur.startPt - 2.0) continue;
+
+            const prioA = originPriority(cur);
+            const prioB = originPriority(other);
+            const lenA = Math.max(0, cur.endPt - cur.startPt);
+            const lenB = Math.max(0, other.endPt - other.startPt);
+            if (prioB > prioA || (prioB === prioA && lenB > lenA)) {
+              cur.posPt = other.posPt;
+              cur.origin = other.origin;
+              cur.source = other.source;
+            }
+            cur.startPt = Math.min(cur.startPt, other.startPt);
+            cur.endPt = Math.max(cur.endPt, other.endPt);
+            if (other.thicknessPt !== undefined) {
+              cur.thicknessPt =
+                cur.thicknessPt !== undefined
+                  ? Math.max(cur.thicknessPt, other.thicknessPt)
+                  : other.thicknessPt;
+            }
+            if (cur.baselineYPt === undefined && other.baselineYPt !== undefined) {
+              cur.baselineYPt = other.baselineYPt;
+            }
+            if (cur.fontSizePt === undefined && other.fontSizePt !== undefined) {
+              cur.fontSizePt = other.fontSizePt;
+            }
+
+            removed[j] = 1;
+            mergedAny = true;
+          }
+        }
+
+        if (mergedAny) {
+          let writeIdx = 0;
+          for (let i = 0; i < list.length; i++) {
+            if (!removed[i]) {
+              list[writeIdx++] = list[i];
+            }
+          }
+          list.length = writeIdx;
+        }
+      }
+    };
+
+    stitchCollinear(keep);
+    keep = suppressShadowedFillEdges(keep);
+
+    // Collapse parallel twin edges produced by thick filled-rectangle or double-stroked CAD lines
+    // into a single centered snap target using true outer visual bounds, guarding against collapsing
+    // mismatched stroke/fill pairs (e.g., a stroked border paired with an unstroked cell fill edge).
+    if (keep.length > 1) {
       keep.sort((a, b) => a.posPt - b.posPt || a.startPt - b.startPt);
-      const removed = new Uint8Array(keep.length);
+      const twinCandidates: Array<{ i: number; j: number; posDiff: number }> = [];
 
       for (let i = 0; i < keep.length; i++) {
-        if (removed[i]) continue;
-        const cur = keep[i];
-        const origCurPos = cur.posPt;
+        const a = keep[i];
+        if (!isNativeVector(a)) continue;
+        const lenA = Math.max(0, a.endPt - a.startPt);
+        if (lenA <= 0) continue;
+        const thickA = Math.max(0, a.thicknessPt ?? 0);
+        const aStroked = thickA > 0;
+
         for (let j = i + 1; j < keep.length; j++) {
-          if (removed[j]) continue;
-          const other = keep[j];
-          if (other.posPt - cur.posPt > 1.85 && other.posPt - origCurPos > 1.85) break;
-          const hasRaster = cur.origin === 'raster-line' || other.origin === 'raster-line';
-          const mergePosTol = hasRaster ? 1.8 : 0.8;
-          if (Math.abs(cur.posPt - other.posPt) > mergePosTol) continue;
-          if (other.startPt > cur.endPt + 2.0 || other.endPt < cur.startPt - 2.0) continue;
+          const b = keep[j];
+          const posDiff = b.posPt - a.posPt;
+          if (posDiff > 3.5) break;
+          if (!isNativeVector(b)) continue;
+          const lenB = Math.max(0, b.endPt - b.startPt);
+          if (lenB <= 0) continue;
 
-          const prioA = originPriority(cur);
-          const prioB = originPriority(other);
-          const lenA = Math.max(0, cur.endPt - cur.startPt);
-          const lenB = Math.max(0, other.endPt - other.startPt);
-          if (prioB > prioA || (prioB === prioA && lenB > lenA)) {
-            cur.posPt = other.posPt;
-            cur.origin = other.origin;
-            cur.source = other.source;
-          }
-          cur.startPt = Math.min(cur.startPt, other.startPt);
-          cur.endPt = Math.max(cur.endPt, other.endPt);
-          if (other.thicknessPt !== undefined) {
-            cur.thicknessPt =
-              cur.thicknessPt !== undefined
-                ? Math.max(cur.thicknessPt, other.thicknessPt)
-                : other.thicknessPt;
-          }
-          if (cur.baselineYPt === undefined && other.baselineYPt !== undefined) {
-            cur.baselineYPt = other.baselineYPt;
-          }
-          if (cur.fontSizePt === undefined && other.fontSizePt !== undefined) {
-            cur.fontSizePt = other.fontSizePt;
+          const thickB = Math.max(0, b.thicknessPt ?? 0);
+          const bStroked = thickB > 0;
+          if (aStroked !== bStroked) continue;
+          if (aStroked) {
+            const maxThick = Math.max(thickA, thickB);
+            if (Math.abs(thickA - thickB) > Math.max(0.75, maxThick * 0.4)) continue;
           }
 
-          removed[j] = 1;
-          mergedAny = true;
+          const maxLen = Math.max(lenA, lenB);
+          const overlap = Math.min(a.endPt, b.endPt) - Math.max(a.startPt, b.startPt);
+          const endpointsMatch =
+            Math.abs(a.startPt - b.startPt) <= 2.5 && Math.abs(a.endPt - b.endPt) <= 2.5;
+          const highOverlap = overlap / maxLen >= 0.85;
+
+          if (overlap > 0 && (endpointsMatch || highOverlap)) {
+            twinCandidates.push({ i, j, posDiff });
+          }
         }
       }
 
-      if (mergedAny) {
-        let writeIdx = 0;
-        for (let i = 0; i < keep.length; i++) {
-          if (!removed[i]) {
-            keep[writeIdx++] = keep[i];
+      if (twinCandidates.length > 0) {
+        twinCandidates.sort((u, v) => u.posDiff - v.posDiff);
+        const consumed = new Uint8Array(keep.length);
+        const removed = new Uint8Array(keep.length);
+        let collapsedAny = false;
+        let collapsedStrokedAny = false;
+
+        for (let k = 0; k < twinCandidates.length; k++) {
+          const { i, j } = twinCandidates[k];
+          if (consumed[i] || consumed[j]) continue;
+          const a = keep[i];
+          const b = keep[j];
+          const halfA = Math.max(0, a.thicknessPt ?? 0) / 2;
+          const halfB = Math.max(0, b.thicknessPt ?? 0) / 2;
+          const minOuter = Math.min(a.posPt - halfA, b.posPt - halfB);
+          const maxOuter = Math.max(a.posPt + halfA, b.posPt + halfB);
+          if (halfA > 0 && halfB > 0) {
+            collapsedStrokedAny = true;
+          }
+          a.posPt = (minOuter + maxOuter) / 2;
+          a.startPt = Math.min(a.startPt, b.startPt);
+          a.endPt = Math.max(a.endPt, b.endPt);
+          a.thicknessPt = maxOuter - minOuter;
+          if (a.baselineYPt === undefined && b.baselineYPt !== undefined) {
+            a.baselineYPt = b.baselineYPt;
+          }
+          if (a.fontSizePt === undefined && b.fontSizePt !== undefined) {
+            a.fontSizePt = b.fontSizePt;
+          }
+          consumed[i] = 1;
+          consumed[j] = 1;
+          removed[j] = 1;
+          collapsedAny = true;
+        }
+
+        if (collapsedAny) {
+          let writeIdx = 0;
+          for (let i = 0; i < keep.length; i++) {
+            if (!removed[i]) {
+              keep[writeIdx++] = keep[i];
+            }
+          }
+          keep.length = writeIdx;
+          stitchCollinear(keep);
+          if (collapsedStrokedAny) {
+            keep = suppressShadowedFillEdges(keep);
           }
         }
-        keep.length = writeIdx;
       }
     }
 
@@ -2457,7 +2650,13 @@ function findBestVerticalTarget(params: {
     visibleBoundsPt,
   } = params;
 
+  interface VerticalLineCandidate extends AxisSnapCandidate {
+    spanPt: number;
+    isPrintMargin: boolean;
+  }
+
   let best: AxisSnapCandidate | null = null;
+  const verticalCandidates: VerticalLineCandidate[] = [];
   const maxPerpReachPt = Math.max(lineExtensionReachPt * 4, 144);
   for (const vl of targets.vectorLines) {
     const isPrintMargin = vl.origin === 'print-margin';
@@ -2491,15 +2690,15 @@ function findBestVerticalTarget(params: {
         refYMaxPt >= vl.startPt - lineExtensionReachPt &&
         refYMinPt <= vl.endPt + lineExtensionReachPt;
       const score = dist + (overlaps ? 0 : 1.5) + (isPrintMargin ? 0.05 : 0);
-      if (!best || score < best.priority) {
-        best = {
-          snappedPt: targetPosPt,
-          guidePosPt: vl.posPt,
-          distPt: dist,
-          priority: score,
-          printMarginEdge: vl.printMarginEdge,
-        };
-      }
+      verticalCandidates.push({
+        snappedPt: targetPosPt,
+        guidePosPt: vl.posPt,
+        distPt: dist,
+        priority: score,
+        printMarginEdge: vl.printMarginEdge,
+        spanPt: Math.max(0, vl.endPt - vl.startPt),
+        isPrintMargin,
+      });
     } else if (
       !isPrintMargin &&
       vl.orientation === 'h' &&
@@ -2509,11 +2708,35 @@ function findBestVerticalTarget(params: {
       if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
         continue;
       }
-      // Also align X to endpoints of horizontal lines (e.g. underscore blanks or form rules)
+      // Also align X to freestanding endpoints of horizontal lines (e.g. underscore blanks or form rules),
+      // skipping endpoints where a vertical vector line intersects/terminates so grid intersections snap
+      // cleanly to the vertical centerline.
       for (const endX of [vl.startPt, vl.endPt]) {
         const dist = Math.abs(candidateXPt - endX);
         if (dist > lineThresholdPt) continue;
-        const score = dist + 0.35;
+
+        let meetsVerticalLine = false;
+        for (let vi = 0; vi < targets.vectorLines.length; vi++) {
+          const v = targets.vectorLines[vi];
+          if (v.orientation !== 'v' || v.origin === 'print-margin') continue;
+          if (v.origin === 'line-equiv-text') {
+            if (!useUnderscoreLines) continue;
+          } else if (!useLineSnap) {
+            continue;
+          }
+          const tol = Math.max(3.5, (v.thicknessPt ?? 0) + 1.5);
+          if (
+            Math.abs(v.posPt - endX) <= tol &&
+            vl.posPt >= v.startPt - 4.0 &&
+            vl.posPt <= v.endPt + 4.0
+          ) {
+            meetsVerticalLine = true;
+            break;
+          }
+        }
+        if (meetsVerticalLine) continue;
+
+        const score = dist + 1.0;
         if (!best || score < best.priority) {
           best = {
             snappedPt: endX,
@@ -2523,6 +2746,37 @@ function findBestVerticalTarget(params: {
           };
         }
       }
+    }
+  }
+
+  // Prefer longer continuous vertical spans (>= 72 pt) over nearby stepped fragments or short tick marks
+  // when two nearly-coincident vertical candidates are within <= 2.0 pt of each other.
+  for (let i = 0; i < verticalCandidates.length; i++) {
+    const vc = verticalCandidates[i];
+    let stabilityBonus = 0;
+    if (!vc.isPrintMargin && vc.spanPt >= 72) {
+      for (let j = 0; j < verticalCandidates.length; j++) {
+        if (i === j) continue;
+        const other = verticalCandidates[j];
+        if (
+          !other.isPrintMargin &&
+          Math.abs(other.snappedPt - vc.snappedPt) <= 2.0 &&
+          (other.spanPt < 72 || vc.spanPt >= other.spanPt * 2)
+        ) {
+          stabilityBonus = -0.25;
+          break;
+        }
+      }
+    }
+    const score = vc.priority + stabilityBonus;
+    if (!best || score < best.priority) {
+      best = {
+        snappedPt: vc.snappedPt,
+        guidePosPt: vc.guidePosPt,
+        distPt: vc.distPt,
+        priority: score,
+        printMarginEdge: vc.printMarginEdge,
+      };
     }
   }
 

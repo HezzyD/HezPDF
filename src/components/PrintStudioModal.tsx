@@ -76,6 +76,7 @@ import {
   computeCenteredBelowRibbonPosition,
   useDraggableModalWindow,
 } from '../hooks/useDraggableModalWindow';
+import { ModalResizeHandles } from '../hooks/useModalResize';
 import { getViewportAndRibbonBounds } from '../utils/uiSnapRegistry';
 import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 import { type DesktopPrinterInfo, getDesktopBridge } from '../utils/desktopBridge';
@@ -105,8 +106,8 @@ function computePrintStudioViewportMetrics(): {
 } {
   const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
   const topBound = ribbonBottom > 0 ? ribbonBottom : 36;
-  const maxWidth = Math.max(280, vw - 24);
-  const maxHeight = Math.max(300, vh - topBound - 16);
+  const maxWidth = Math.max(280, vw - 16);
+  const maxHeight = Math.max(300, vh - 16);
   const targetW = Math.min(PRINT_STUDIO_DEFAULT_WIDTH, Math.round(vw * 0.94));
   const targetH = Math.min(PRINT_STUDIO_DEFAULT_HEIGHT, Math.round((vh - topBound) * 0.92));
   const initialWidth = Math.max(
@@ -3354,41 +3355,29 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   const modeKey = isBlueprintMode ? 'blueprint' : 'default';
 
   const initialMetricsRef = useRef(computePrintStudioViewportMetrics());
-  const [viewportCaps, setViewportCaps] = useState(() => ({
-    maxWidth: initialMetricsRef.current.maxWidth,
-    maxHeight: initialMetricsRef.current.maxHeight,
-    topBound: initialMetricsRef.current.topBound,
-  }));
-  const [modalSize, setModalSize] = useState<{ width: number; height: number }>(() => ({
-    width: initialMetricsRef.current.initialWidth,
-    height: initialMetricsRef.current.initialHeight,
-  }));
-  const modalSizeRef = useRef(modalSize);
-  modalSizeRef.current = modalSize;
   const [isNarrowLayout, setIsNarrowLayout] = useState<boolean>(
     () => initialMetricsRef.current.initialWidth < PRINT_STUDIO_STACK_BREAKPOINT
   );
-  const resizeCleanupRef = useRef<(() => void) | null>(null);
 
   const {
     panelRef: modalPanelRef,
-    position: modalPosition,
-    setPosition: setModalPosition,
     touchingEdges: modalTouchingEdges,
     handleHeaderPointerDown,
+    handleResizePointerDown,
+    resetSize,
     panelPositionStyle,
-    commitCurrentAnchor,
   } = useDraggableModalWindow({
     id: 'print-studio-modal',
     open,
     defaultSize: {
       width: initialMetricsRef.current.initialWidth,
-      height: initialMetricsRef.current.initialHeight,
+      height: PRINT_STUDIO_DEFAULT_HEIGHT,
     },
+    initialAutoHeight: false,
+    minWidth: PRINT_STUDIO_MIN_WIDTH,
+    minHeight: PRINT_STUDIO_MIN_HEIGHT,
     persistAnchor: false,
   });
-  const modalPositionRef = useRef(modalPosition);
-  modalPositionRef.current = modalPosition;
 
   // Observe rendered modal width (both window narrow & manual resize) to switch 2-col <-> 1-col stack
   useEffect(() => {
@@ -3409,141 +3398,6 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     ro.observe(el);
     return () => ro.disconnect();
   }, [open, modalPanelRef]);
-
-  // Keep modal dimensions and bounds clamped inside viewport below top ribbon when window resizes
-  useEffect(() => {
-    if (!open) return;
-    const handleWindowResize = () => {
-      const m = computePrintStudioViewportMetrics();
-      setViewportCaps((prev) =>
-        prev.maxWidth === m.maxWidth &&
-        prev.maxHeight === m.maxHeight &&
-        prev.topBound === m.topBound
-          ? prev
-          : { maxWidth: m.maxWidth, maxHeight: m.maxHeight, topBound: m.topBound }
-      );
-      setModalSize((prev) => {
-        const clampedW = Math.max(
-          Math.min(PRINT_STUDIO_MIN_WIDTH, m.maxWidth),
-          Math.min(m.maxWidth, prev.width)
-        );
-        const clampedH = Math.max(
-          Math.min(PRINT_STUDIO_MIN_HEIGHT, m.maxHeight),
-          Math.min(m.maxHeight, prev.height)
-        );
-        if (clampedW === prev.width && clampedH === prev.height) return prev;
-        return { width: clampedW, height: clampedH };
-      });
-    };
-    window.addEventListener('resize', handleWindowResize);
-    return () => window.removeEventListener('resize', handleWindowResize);
-  }, [open]);
-
-  // Cleanup any active resize listeners on close/unmount
-  useEffect(() => {
-    if (!open) {
-      resizeCleanupRef.current?.();
-      resizeCleanupRef.current = null;
-    }
-    return () => {
-      resizeCleanupRef.current?.();
-      resizeCleanupRef.current = null;
-    };
-  }, [open]);
-
-  const handleResizePointerDown = useCallback(
-    (dir: PrintStudioResizeDir, e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
-      e.preventDefault();
-      e.stopPropagation();
-      resizeCleanupRef.current?.();
-
-      const el = modalPanelRef.current;
-      const rect = el?.getBoundingClientRect();
-      const startX = e.clientX;
-      const startY = e.clientY;
-      const origW = rect && rect.width > 0 ? Math.round(rect.width) : modalSizeRef.current.width;
-      const origH = rect && rect.height > 0 ? Math.round(rect.height) : modalSizeRef.current.height;
-      const origLeft = rect ? Math.round(rect.left) : modalPositionRef.current.x;
-      const origTop = rect ? Math.round(rect.top) : modalPositionRef.current.y;
-
-      const metrics = computePrintStudioViewportMetrics();
-      const minW = Math.min(PRINT_STUDIO_MIN_WIDTH, metrics.maxWidth);
-      const minH = Math.min(PRINT_STUDIO_MIN_HEIGHT, metrics.maxHeight);
-      const rightEdgeOrig = origLeft + origW;
-      const bottomEdgeOrig = origTop + origH;
-
-      let latestW = origW;
-      let latestH = origH;
-      let latestLeft = origLeft;
-      let latestTop = origTop;
-
-      const onPointerMove = (moveEvent: PointerEvent) => {
-        const dx = moveEvent.clientX - startX;
-        const dy = moveEvent.clientY - startY;
-
-        let nextW = origW;
-        let nextH = origH;
-        let nextLeft = origLeft;
-        let nextTop = origTop;
-
-        if (dir.includes('e')) {
-          const maxRightW = Math.max(minW, Math.min(metrics.maxWidth, metrics.vw - origLeft - 8));
-          nextW = Math.round(Math.max(minW, Math.min(maxRightW, origW + dx)));
-        }
-        if (dir.includes('w')) {
-          const maxLeftW = Math.max(minW, Math.min(metrics.maxWidth, rightEdgeOrig - 8));
-          nextW = Math.round(Math.max(minW, Math.min(maxLeftW, origW - dx)));
-          nextLeft = Math.round(rightEdgeOrig - nextW);
-        }
-        if (dir.includes('s')) {
-          const maxBottomH = Math.max(minH, Math.min(metrics.maxHeight, metrics.vh - origTop - 8));
-          nextH = Math.round(Math.max(minH, Math.min(maxBottomH, origH + dy)));
-        }
-        if (dir.includes('n')) {
-          const maxTopH = Math.max(
-            minH,
-            Math.min(metrics.maxHeight, bottomEdgeOrig - metrics.topBound)
-          );
-          nextH = Math.round(Math.max(minH, Math.min(maxTopH, origH - dy)));
-          nextTop = Math.round(bottomEdgeOrig - nextH);
-        }
-
-        latestW = nextW;
-        latestH = nextH;
-        latestLeft = nextLeft;
-        latestTop = nextTop;
-
-        setModalSize((prev) =>
-          prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }
-        );
-        if (dir.includes('w') || dir.includes('n')) {
-          setModalPosition((prev) =>
-            prev.x === nextLeft && prev.y === nextTop ? prev : { x: nextLeft, y: nextTop }
-          );
-        }
-      };
-
-      const stopResizing = () => {
-        window.removeEventListener('pointermove', onPointerMove);
-        window.removeEventListener('pointerup', stopResizing);
-        window.removeEventListener('pointercancel', stopResizing);
-        resizeCleanupRef.current = null;
-        commitCurrentAnchor({
-          x: latestLeft,
-          y: latestTop,
-          width: latestW,
-          height: latestH,
-        });
-      };
-
-      resizeCleanupRef.current = stopResizing;
-      window.addEventListener('pointermove', onPointerMove);
-      window.addEventListener('pointerup', stopResizing);
-      window.addEventListener('pointercancel', stopResizing);
-    },
-    [modalPanelRef, setModalPosition, commitCurrentAnchor]
-  );
 
   const queuesWithPages = useMemo(
     () => pageQueues.filter((q) => q.pages.length > 0),
@@ -3666,23 +3520,8 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     setPreviewZoom(1);
     setEnlargedZoom(1);
 
-    // Recompute window-aware dimensions & recenter below ribbon on every open
     const metrics = computePrintStudioViewportMetrics();
-    setViewportCaps({
-      maxWidth: metrics.maxWidth,
-      maxHeight: metrics.maxHeight,
-      topBound: metrics.topBound,
-    });
-    setModalSize({ width: metrics.initialWidth, height: metrics.initialHeight });
     setIsNarrowLayout(metrics.initialWidth < PRINT_STUDIO_STACK_BREAKPOINT);
-    const centered = computeCenteredBelowRibbonPosition(metrics.initialWidth, metrics.initialHeight);
-    setModalPosition(centered);
-    commitCurrentAnchor({
-      x: centered.x,
-      y: centered.y,
-      width: metrics.initialWidth,
-      height: metrics.initialHeight,
-    });
 
     const shouldFocusMargins =
       initialFocusSection === 'margins' || openAdvancedNonce > handledAdvancedNonceRef.current;
@@ -3713,8 +3552,6 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     open,
     openAdvancedNonce,
     initialFocusSection,
-    setModalPosition,
-    commitCurrentAnchor,
     settings.customScalePct,
     settings.printerName,
     settings.printAsImage,
@@ -5560,10 +5397,6 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
             style={{
               ...panelPositionStyle,
               zIndex,
-              width: `${modalSize.width}px`,
-              height: `${modalSize.height}px`,
-              maxWidth: `${viewportCaps.maxWidth}px`,
-              maxHeight: `${viewportCaps.maxHeight}px`,
             }}
             className="fixed pointer-events-auto bg-white rounded-xl border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 flex flex-col overflow-hidden"
           >
@@ -7771,65 +7604,11 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
               </div>
             <UiSnapTouchSeams touchingEdges={modalTouchingEdges} />
 
-            {/* User-Resize Handles (Edges + Corners) */}
-            <div
-              data-no-drag="true"
-              onPointerDown={(e) => handleResizePointerDown('e', e)}
-              aria-hidden="true"
-              className="absolute top-3 bottom-3 right-0 w-1.5 cursor-ew-resize z-30"
+            <ModalResizeHandles
+              onResizePointerDown={handleResizePointerDown}
+              onDoubleClickReset={resetSize}
+              label="Resize Print Studio"
             />
-            <div
-              data-no-drag="true"
-              onPointerDown={(e) => handleResizePointerDown('w', e)}
-              aria-hidden="true"
-              className="absolute top-3 bottom-3 left-0 w-1.5 cursor-ew-resize z-30"
-            />
-            <div
-              data-no-drag="true"
-              onPointerDown={(e) => handleResizePointerDown('s', e)}
-              aria-hidden="true"
-              className="absolute left-3 right-3 bottom-0 h-1.5 cursor-ns-resize z-30"
-            />
-            <div
-              data-no-drag="true"
-              onPointerDown={(e) => handleResizePointerDown('n', e)}
-              aria-hidden="true"
-              className="absolute left-3 right-3 top-0 h-1.5 cursor-ns-resize z-30"
-            />
-            <div
-              data-no-drag="true"
-              onPointerDown={(e) => handleResizePointerDown('nw', e)}
-              aria-hidden="true"
-              className="absolute top-0 left-0 w-3 h-3 cursor-nwse-resize z-30"
-            />
-            <div
-              data-no-drag="true"
-              onPointerDown={(e) => handleResizePointerDown('ne', e)}
-              aria-hidden="true"
-              className="absolute top-0 right-0 w-3 h-3 cursor-nesw-resize z-30"
-            />
-            <div
-              data-no-drag="true"
-              onPointerDown={(e) => handleResizePointerDown('sw', e)}
-              aria-hidden="true"
-              className="absolute bottom-0 left-0 w-3 h-3 cursor-nesw-resize z-30"
-            />
-            <div
-              data-no-drag="true"
-              onPointerDown={(e) => handleResizePointerDown('se', e)}
-              title="Drag to resize Print Studio"
-              aria-label="Resize Print Studio"
-              className="absolute bottom-0 right-0 w-3.5 h-3.5 cursor-nwse-resize z-30 flex items-end justify-end p-0.5 text-slate-400 hover:text-slate-600"
-            >
-              <svg width="8" height="8" viewBox="0 0 8 8" fill="none" aria-hidden="true">
-                <path
-                  d="M7 1L1 7M7 4.5L4.5 7"
-                  stroke="currentColor"
-                  strokeWidth="1.2"
-                  strokeLinecap="round"
-                />
-              </svg>
-            </div>
           </div>
         )}
       </OverlayPortal>

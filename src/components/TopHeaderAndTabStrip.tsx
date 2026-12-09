@@ -25,6 +25,7 @@ import { isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
 import { type PendingCloseAction, hasBlueprintPageDimensions } from '../utils/appHelpers';
 import { OVERLAY_TIER_Z, OverlayPortal, TOOLBAR_TIER_Z } from '../utils/uiStacking';
 import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import { ModalResizeHandles } from '../hooks/useModalResize';
 import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 import { UndoRedoControls } from './UndoRedoControls';
 
@@ -180,11 +181,15 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     panelRef: closeConfirmPanelRef,
     touchingEdges: closeConfirmTouchingEdges,
     handleHeaderPointerDown: handleCloseConfirmHeaderPointerDown,
+    handleResizePointerDown: handleCloseConfirmResizePointerDown,
+    resetSize: resetCloseConfirmSize,
     panelPositionStyle: closeConfirmPositionStyle,
   } = useDraggableModalWindow({
     id: 'unsaved-close-confirm-modal',
     open: closeConfirmModalOpen,
     defaultSize: { width: 448, height: 240 },
+    minWidth: 320,
+    minHeight: 180,
     persistAnchor: false,
   });
 
@@ -1052,11 +1057,11 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
               data-overlay-floating="true"
               onPointerDownCapture={bringToFront}
               style={{ ...closeConfirmPositionStyle, zIndex }}
-              className="fixed pointer-events-auto w-[min(448px,calc(100vw-24px))] bg-white border border-slate-200/90 rounded-xl shadow-2xl ring-1 ring-slate-900/15 overflow-hidden"
+              className="fixed pointer-events-auto bg-white border border-slate-200/90 rounded-xl shadow-2xl ring-1 ring-slate-900/15 overflow-hidden flex flex-col"
             >
               <div
                 onPointerDown={handleCloseConfirmHeaderPointerDown}
-                className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50/80 cursor-grab active:cursor-grabbing select-none"
+                className="shrink-0 flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50/80 cursor-grab active:cursor-grabbing select-none"
               >
                 <div className="flex items-center gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
@@ -1078,7 +1083,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                 </button>
               </div>
 
-                <div className="px-4 py-3.5 space-y-3">
+                <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3.5 space-y-3">
                   <p className="text-xs text-slate-700 leading-relaxed">
                     {isTabClosePrompt
                       ? unsavedTabs.length === 1
@@ -1109,7 +1114,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                   )}
                 </div>
 
-                <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-slate-200 bg-slate-50/60">
+                <div className="shrink-0 flex items-center justify-end gap-2 px-4 py-3 border-t border-slate-200 bg-slate-50/60">
                   <button
                     type="button"
                     disabled={closeConfirmSaving}
@@ -1136,6 +1141,11 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                   </button>
                 </div>
                 <UiSnapTouchSeams touchingEdges={closeConfirmTouchingEdges} />
+                <ModalResizeHandles
+                  onResizePointerDown={handleCloseConfirmResizePointerDown}
+                  onDoubleClickReset={resetCloseConfirmSize}
+                  label="Resize Unsaved Changes dialog"
+                />
             </div>
           );
         }}

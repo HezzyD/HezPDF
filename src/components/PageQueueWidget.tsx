@@ -33,6 +33,8 @@ import {
   normalizePageQueueHotkey,
 } from '../utils/settingsPersistence';
 import { OverlayPortal } from '../utils/uiStacking';
+import { BOTTOM_VIEWPORT_MARGIN_PX } from '../utils/uiSnapRegistry';
+import { ModalResizeHandles, useModalResize } from '../hooks/useModalResize';
 import { useUiPanelSnap } from '../hooks/useUiPanelSnap';
 
 interface PageQueueWidgetProps {
@@ -123,11 +125,13 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
 
   const {
     renderedPos,
+    setRenderedPos,
     touchingEdges,
     flatCorners,
     beginDrag,
     applyDrag,
     endDrag,
+    commitCurrentAnchor,
   } = useUiPanelSnap({
     id: 'page-queue-widget',
     enabled: open,
@@ -147,6 +151,25 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
     x: 16,
     y: Math.max(84, (typeof window !== 'undefined' ? window.innerHeight : 800) - 430),
   };
+
+  const {
+    size: queueSize,
+    handleResizePointerDown,
+    resetSize,
+  } = useModalResize({
+    id: 'page-queue-widget',
+    panelRef: widgetRef,
+    open,
+    disabled: isCollapsed,
+    position,
+    setPosition: (nextPos) => setRenderedPos(nextPos),
+    defaultSize: { width: WIDGET_WIDTH, height: 380 },
+    initialAutoHeight: true,
+    enableBottomDockRule: false,
+    minWidth: 280,
+    minHeight: 220,
+    commitCurrentAnchor,
+  });
   const [hotkeysOpen, setHotkeysOpen] = useState(false);
   const [isCapturingKey, setIsCapturingKey] = useState(false);
   const [extractMenuOpen, setExtractMenuOpen] = useState(false);
@@ -441,7 +464,14 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
           style={{
             left: position.x,
             top: position.y,
-            width: WIDGET_WIDTH,
+            width: queueSize.width,
+            ...(!isCollapsed && queueSize.height !== null ? { height: queueSize.height } : {}),
+            maxHeight: Math.max(
+              180,
+              (typeof window !== 'undefined' ? window.innerHeight : 800) -
+                Math.max(0, position.y) -
+                BOTTOM_VIEWPORT_MARGIN_PX
+            ),
             zIndex,
           }}
           className="fixed max-w-[calc(100vw-16px)] flex flex-col select-none pointer-events-auto"
@@ -535,7 +565,7 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
                 ...(flatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
                 ...(flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
               }}
-              className="bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl p-2.5 space-y-2.5 text-xs text-slate-800"
+              className="flex-1 min-h-0 overflow-y-auto bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl p-2.5 space-y-2.5 text-xs text-slate-800"
             >
               {/* Customizable Hotkeys Section */}
               {hotkeysOpen && (
@@ -1074,6 +1104,13 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
             <div
               aria-hidden="true"
               className="pointer-events-none absolute top-0 bottom-0 right-0 w-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {!isCollapsed && (
+            <ModalResizeHandles
+              onResizePointerDown={handleResizePointerDown}
+              onDoubleClickReset={resetSize}
+              label="Resize Page Queue widget"
             />
           )}
         </div>

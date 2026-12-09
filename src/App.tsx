@@ -12773,6 +12773,7 @@ export default function App() {
               width: next.width,
               height: next.height,
               ...(typeof next.x === 'number' ? { x: next.x } : {}),
+              ...(typeof next.y === 'number' ? { y: next.y } : {}),
             }))
           }
           onDockBack={handleDockPagesPanel}

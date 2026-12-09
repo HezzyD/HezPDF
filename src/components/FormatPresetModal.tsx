@@ -40,6 +40,7 @@ import {
 import { PresetShapePreview } from './PresetShapePreview';
 import { OverlayPortal } from '../utils/uiStacking';
 import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import { ModalResizeHandles } from '../hooks/useModalResize';
 import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 
 interface FormatPresetModalProps {
@@ -224,11 +225,15 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
     panelRef: modalPanelRef,
     touchingEdges: modalTouchingEdges,
     handleHeaderPointerDown,
+    handleResizePointerDown,
+    resetSize,
     panelPositionStyle,
   } = useDraggableModalWindow({
     id: 'format-preset-modal',
     open: true,
     defaultSize: { width: expandedOverrides ? 896 : 448, height: 540 },
+    minWidth: expandedOverrides ? 640 : 340,
+    minHeight: 320,
     persistAnchor: false,
   });
 
@@ -842,17 +847,17 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
           data-overlay-floating="true"
           onPointerDownCapture={bringToFront}
           style={{ ...panelPositionStyle, zIndex }}
-          className={`fixed pointer-events-auto bg-white rounded-lg border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 overflow-hidden flex ${
-            expandedOverrides
-              ? 'w-[min(896px,calc(100vw-24px))]'
-              : 'w-[min(448px,calc(100vw-24px))]'
-          }`}
+          className="fixed pointer-events-auto bg-white rounded-lg border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 overflow-hidden flex"
         >
         {/* Left / Primary Color & Presets Panel */}
-        <div className={`flex flex-col ${expandedOverrides ? 'w-[420px] border-r border-slate-200 shrink-0' : 'w-full'}`}>
+        <div
+          className={`flex flex-col min-h-0 ${
+            expandedOverrides ? 'w-[420px] max-w-[52%] border-r border-slate-200 shrink-0' : 'w-full flex-1'
+          }`}
+        >
           <div
             onPointerDown={handleHeaderPointerDown}
-            className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
+            className="shrink-0 flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
           >
             <div className="flex items-center gap-2">
               <Palette className="w-4 h-4 text-blue-600" />
@@ -871,7 +876,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             )}
           </div>
 
-          <div className="p-4 space-y-3.5 overflow-y-auto max-h-[82vh]">
+          <div className="flex-1 min-h-0 p-4 space-y-3.5 overflow-y-auto">
             {/* Presets Strip inside Modal */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
@@ -1536,7 +1541,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center justify-between px-4 py-2.5 border-t border-slate-200 bg-slate-50">
+          <div className="shrink-0 flex items-center justify-between px-4 py-2.5 border-t border-slate-200 bg-slate-50">
             <button
               type="button"
               onClick={() => onSelectPreset(selectedPreset.id)}
@@ -1557,10 +1562,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
 
         {/* Right / Expanded Preset Override Submenu */}
         {expandedOverrides && (
-          <div className="flex-1 flex flex-col bg-slate-50/40 min-w-0">
+          <div className="flex-1 flex flex-col bg-slate-50/40 min-w-0 min-h-0">
             <div
               onPointerDown={handleHeaderPointerDown}
-              className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
+              className="shrink-0 flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
             >
               <div className="min-w-0">
                 <h4 className="text-sm font-semibold text-slate-900 truncate">
@@ -1580,7 +1585,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             </div>
 
             {/* Allow main format tab sync toggle */}
-            <div className="px-4 py-2.5 bg-blue-50/60 border-b border-blue-200/80 flex items-center justify-between gap-3">
+            <div className="shrink-0 px-4 py-2.5 bg-blue-50/60 border-b border-blue-200/80 flex items-center justify-between gap-3">
               <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
                 <input
                   type="checkbox"
@@ -1612,7 +1617,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             </div>
 
             {/* List of all settings available for the active tool */}
-            <div className="flex-1 overflow-y-auto p-3 space-y-1.5 max-h-[64vh]">
+            <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-1.5">
               {toolDescriptors.map((desc) => {
                 const isChecked = selectedPreset.overrideKeys.includes(desc.key);
                 return (
@@ -1643,7 +1648,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
               })}
             </div>
 
-            <div className="px-4 py-2 border-t border-slate-200 bg-white text-[11px] text-slate-500 flex items-center justify-between">
+            <div className="shrink-0 px-4 py-2 border-t border-slate-200 bg-white text-[11px] text-slate-500 flex items-center justify-between">
               <span>Unchecked settings inherit from the main format tab.</span>
               <span className="font-mono tabular-nums text-slate-700">
                 {selectedPreset.overrideKeys.length} overridden
@@ -1652,6 +1657,11 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
           </div>
         )}
         <UiSnapTouchSeams touchingEdges={modalTouchingEdges} />
+        <ModalResizeHandles
+          onResizePointerDown={handleResizePointerDown}
+          onDoubleClickReset={resetSize}
+          label="Resize Color & Preset Studio"
+        />
         </div>
       )}
     </OverlayPortal>

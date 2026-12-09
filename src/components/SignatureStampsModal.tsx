@@ -51,6 +51,7 @@ import { StampSymbolSvg } from './StampSymbolSvg';
 import { MsPaintColorPicker } from './MsPaintColorPicker';
 import { OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
 import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import { ModalResizeHandles } from '../hooks/useModalResize';
 import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 
 interface SignatureStampsModalProps {
@@ -493,15 +494,25 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
 }) => {
   const [mode, setMode] = useState<ModalMode>('list');
   const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const modeDefaultWidth =
+    mode === 'sig-picture' || mode === 'sig-type' || mode === 'list'
+      ? 672
+      : mode === 'sig-calibrate' || mode === 'add-stamp' || mode === 'edit-item'
+      ? 576
+      : 512;
   const {
     panelRef: modalPanelRef,
     touchingEdges: modalTouchingEdges,
     handleHeaderPointerDown,
+    handleResizePointerDown,
+    resetSize,
     panelPositionStyle,
   } = useDraggableModalWindow({
     id: 'signature-stamps-modal',
     open: true,
-    defaultSize: { width: 672, height: 560 },
+    defaultSize: { width: modeDefaultWidth, height: 560 },
+    minWidth: 360,
+    minHeight: 280,
     persistAnchor: false,
   });
   const scopedItems = useMemo(
@@ -1697,13 +1708,6 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
     }
   })();
 
-  const widthClass =
-    mode === 'sig-picture' || mode === 'sig-type' || mode === 'list'
-      ? 'w-[min(672px,calc(100vw-24px))]'
-      : mode === 'sig-calibrate' || mode === 'add-stamp' || mode === 'edit-item'
-      ? 'w-[min(576px,calc(100vw-24px))]'
-      : 'w-[min(512px,calc(100vw-24px))]';
-
   return (
     <OverlayPortal id="signature-stamps-modal">
       {({ zIndex, bringToFront }) => (
@@ -1714,7 +1718,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
           data-overlay-floating="true"
           onPointerDownCapture={bringToFront}
           style={{ ...panelPositionStyle, zIndex }}
-          className={`fixed pointer-events-auto ${widthClass} bg-white rounded-lg border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 overflow-hidden flex flex-col max-h-[calc(100vh-48px)]`}
+          className="fixed pointer-events-auto bg-white rounded-lg border border-slate-200/90 shadow-2xl ring-1 ring-slate-900/15 overflow-hidden flex flex-col"
         >
         {/* Header */}
         <div
@@ -1740,7 +1744,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="p-4 overflow-y-auto space-y-3.5">
+        <div className="flex-1 min-h-0 p-4 overflow-y-auto space-y-3.5">
           {/* =============================================================== */}
           {/* VIEW 1: MANAGEMENT LIST                                         */}
           {/* =============================================================== */}
@@ -4309,6 +4313,11 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
           })()}
         </div>
         <UiSnapTouchSeams touchingEdges={modalTouchingEdges} />
+        <ModalResizeHandles
+          onResizePointerDown={handleResizePointerDown}
+          onDoubleClickReset={resetSize}
+          label="Resize Signatures & Stamps"
+        />
         </div>
       )}
     </OverlayPortal>
