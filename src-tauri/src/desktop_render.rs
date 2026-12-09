@@ -1,7 +1,12 @@
 use crate::desktop_hw;
-pub use crate::pdfium_worker::FastOpenPageDim;
+pub use crate::pdfium_worker::{
+    CompactSearchRun, DesktopDocOutlineAndLabelsResult, DesktopPageTextResult,
+    DesktopPageVectorLinesResult, DesktopSearchDocumentResult, DesktopSearchMatch,
+    DesktopVectorLine, FastOpenPageDim, PageSearchIndex,
+};
 use crate::pdfium_worker::{
-    read_frame, write_frame, WorkerInspectResult, WorkerRequest, WorkerResponse,
+    normalize_search_text, read_frame, write_frame, SearchPageIndexBatchResult,
+    WorkerInspectResult, WorkerRequest, WorkerResponse,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -11,8 +16,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tauri::State;
+use tauri::{Emitter, State};
 use tokio::sync::oneshot;
+
+pub const SEARCH_INDEX_PROGRESS_EVENT: &str = "search-index-progress";
 
 const TEMP_RENDER_DIR_NAME: &str = "HezPDF-Render";
 const TEMP_CLEAN_HEZ_DIR_NAME: &str = "hezpdf-clean";
@@ -25,6 +32,8 @@ const RAM_CHECK_INTERVAL_MS: u64 = 250;
 const MAX_FG_QUEUE: usize = 24;
 const MAX_BG_PREFETCH_QUEUE: usize = 128;
 const MAX_BG_L2_QUEUE: usize = 32;
+const SEARCH_INDEX_BATCH_PAGES: usize = 16;
+const MAX_SEARCH_MATCHES: usize = 5000;
 
 static NEXT_TEMP_DOC_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -274,6 +283,68 @@ mod win_platform {
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchIndexProgressPayload {
+    pub doc_key: String,
+    pub revision: u32,
+    pub indexed_pages: u32,
+    pub total_pages: u32,
+    pub done: bool,
+}
+
+type SearchProgressCallback = Arc<dyn Fn(SearchIndexProgressPayload) + Send + Sync>;
+
+fn make_app_search_progress_cb(app: &tauri::AppHandle) -> SearchProgressCallback {
+    let app_handle = app.clone();
+    Arc::new(move |payload: SearchIndexProgressPayload| {
+        let _ = app_handle.emit(SEARCH_INDEX_PROGRESS_EVENT, payload);
+    })
+}
+
+fn store_search_batch_and_emit(
+    idx_guard: &mut HashMap<(String, u32), Vec<Option<PageSearchIndex>>>,
+    doc_key: &str,
+    revision: u32,
+    batch_res: SearchPageIndexBatchResult,
+    on_progress: Option<&SearchProgressCallback>,
+) {
+    let target_len = batch_res.page_count as usize;
+    let slots = idx_guard
+        .entry((doc_key.to_string(), revision))
+        .or_insert_with(|| vec![None; target_len]);
+    if slots.len() != target_len && (slots.len() < target_len || target_len > 0) {
+        slots.resize(target_len, None);
+    }
+
+    let mut newly_indexed = 0usize;
+    for page in batch_res.pages {
+        let p_idx = page.page_number.saturating_sub(1) as usize;
+        if p_idx < slots.len() {
+            if slots[p_idx].is_none() {
+                newly_indexed += 1;
+            }
+            slots[p_idx] = Some(page);
+        }
+    }
+
+    let total_pages = slots.len() as u32;
+    let indexed_pages = slots.iter().filter(|s| s.is_some()).count() as u32;
+    let done = indexed_pages == total_pages;
+
+    if newly_indexed > 0 || total_pages == 0 {
+        if let Some(cb) = on_progress {
+            cb(SearchIndexProgressPayload {
+                doc_key: doc_key.to_string(),
+                revision,
+                indexed_pages,
+                total_pages,
+                done,
+            });
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenderEngineStatus {
@@ -328,6 +399,7 @@ enum DocSource {
 struct RegisteredDoc {
     revision: u32,
     source: DocSource,
+    page_count: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -547,19 +619,67 @@ struct InspectJob {
     reply: oneshot::Sender<Result<WorkerInspectResult, String>>,
 }
 
+struct QueryJob {
+    doc_key: String,
+    revision: u32,
+    priority: u8,
+    request: WorkerRequest,
+    reply: oneshot::Sender<Result<Vec<u8>, String>>,
+}
+
+fn insert_bg_query_sorted(queue: &mut VecDeque<QueryJob>, job: QueryJob) {
+    if let Some(idx) = queue
+        .iter()
+        .position(|existing| existing.priority > job.priority)
+    {
+        queue.insert(idx, job);
+    } else {
+        queue.push_back(job);
+    }
+}
+
 enum PooledTask {
     DrainCloses,
     Inspect(InspectJob),
     Render(RenderJob),
+    Query(QueryJob),
 }
 
 struct SharedPoolQueues {
     fg_inspect_queue: VecDeque<InspectJob>,
     fg_queue: VecDeque<RenderJob>,
+    bg_query_queue: VecDeque<QueryJob>,
     bg_prefetch_queue: VecDeque<RenderJob>,
     bg_l2_queue: VecDeque<RenderJob>,
     prefetch_keys: HashSet<RenderCacheKey>,
     shutdown: bool,
+}
+
+fn pop_next_bg_task(state: &mut SharedPoolQueues) -> Option<PooledTask> {
+    // 1. bg_query_queue items with priority == 0 (visible-page ExtractPageText & SearchDocument)
+    if state
+        .bg_query_queue
+        .front()
+        .map(|j| j.priority == 0)
+        .unwrap_or(false)
+    {
+        if let Some(qj) = state.bg_query_queue.pop_front() {
+            return Some(PooledTask::Query(qj));
+        }
+    }
+    // 2. bg_prefetch_queue (Ring 1-2 / adjacent tile prefetch)
+    if let Some(rj) = state.bg_prefetch_queue.pop_front() {
+        return Some(PooledTask::Render(rj));
+    }
+    // 3. remaining bg_query_queue items (priority >= 1: outlines/labels, title-block batch)
+    if let Some(qj) = state.bg_query_queue.pop_front() {
+        return Some(PooledTask::Query(qj));
+    }
+    // 4. bg_l2_queue
+    if let Some(rj) = state.bg_l2_queue.pop_front() {
+        return Some(PooledTask::Render(rj));
+    }
+    None
 }
 
 struct WorkerProcess {
@@ -786,17 +906,12 @@ impl WorkerRuntime {
                             break PooledTask::Render(j);
                         }
                         if self.allow_bg_fallback {
-                            if let Some(j) = state.bg_prefetch_queue.pop_front() {
-                                break PooledTask::Render(j);
-                            }
-                            if let Some(j) = state.bg_l2_queue.pop_front() {
-                                break PooledTask::Render(j);
+                            if let Some(bg_task) = pop_next_bg_task(&mut state) {
+                                break bg_task;
                             }
                         }
-                    } else if let Some(j) = state.bg_prefetch_queue.pop_front() {
-                        break PooledTask::Render(j);
-                    } else if let Some(j) = state.bg_l2_queue.pop_front() {
-                        break PooledTask::Render(j);
+                    } else if let Some(bg_task) = pop_next_bg_task(&mut state) {
+                        break bg_task;
                     }
                     state = match cvar.wait(state) {
                         Ok(g) => g,
@@ -813,6 +928,41 @@ impl WorkerRuntime {
                     }
                     let res = self.execute_inspect_with_respawn(&mut proc_opt, &ij);
                     let _ = ij.reply.send(res);
+                    continue;
+                }
+                PooledTask::Query(qj) => {
+                    if qj.reply.is_closed() {
+                        continue;
+                    }
+                    let doc_snapshot = {
+                        let guard = match self.docs.read() {
+                            Ok(g) => g,
+                            Err(_) => {
+                                let _ =
+                                    qj.reply.send(Err("Document registry lock poisoned".into()));
+                                continue;
+                            }
+                        };
+                        match guard.get(&qj.doc_key) {
+                            Some(d) if d.revision == qj.revision => d.clone(),
+                            Some(d) => {
+                                let _ = qj.reply.send(Err(format!(
+                                    "Document '{}' revision mismatch (requested {}, registered {})",
+                                    qj.doc_key, qj.revision, d.revision
+                                )));
+                                continue;
+                            }
+                            None => {
+                                let _ = qj.reply.send(Err(format!(
+                                    "Document '{}' is not registered",
+                                    qj.doc_key
+                                )));
+                                continue;
+                            }
+                        }
+                    };
+                    let res = self.execute_query_with_respawn(&mut proc_opt, &qj, &doc_snapshot);
+                    let _ = qj.reply.send(res);
                     continue;
                 }
                 PooledTask::Render(rj) => rj,
@@ -1109,6 +1259,105 @@ impl WorkerRuntime {
             last_err
         })
     }
+
+    fn execute_query_with_respawn(
+        &self,
+        proc_opt: &mut Option<WorkerProcess>,
+        job: &QueryJob,
+        doc: &RegisteredDoc,
+    ) -> Result<Vec<u8>, String> {
+        let mut last_err = String::new();
+
+        for attempt in 0..2 {
+            let needs_spawn = match proc_opt {
+                Some(p) => !p.is_alive(),
+                None => true,
+            };
+            if needs_spawn {
+                if let Some(dead) = proc_opt.take() {
+                    dead.terminate();
+                }
+                match WorkerProcess::spawn(
+                    &self.pdfium_path,
+                    self.job_object.as_deref(),
+                    self.is_foreground,
+                ) {
+                    Ok(fresh) => *proc_opt = Some(fresh),
+                    Err(e) => {
+                        if attempt == 1 {
+                            self.pdfium_available.store(false, Ordering::Relaxed);
+                            if let Ok(mut err_guard) = self.pdfium_error.lock() {
+                                *err_guard = Some(e.clone());
+                            }
+                            return Err(e);
+                        }
+                        last_err = e;
+                        continue;
+                    }
+                }
+            }
+
+            let proc = match proc_opt.as_mut() {
+                Some(p) => p,
+                None => continue,
+            };
+
+            if let Err(e) = proc.ensure_doc_open(&job.doc_key, doc) {
+                last_err = e;
+                if let Some(dead) = proc_opt.take() {
+                    dead.terminate();
+                }
+                continue;
+            }
+
+            match proc.send_cmd(&job.request, &[]) {
+                Ok((resp, payload)) if resp.ok => return Ok(payload),
+                Ok((resp, _)) if resp.code.as_deref() == Some("DOC_NOT_OPEN") => {
+                    proc.synced_docs.remove(&job.doc_key);
+                    if let Err(e) = proc.ensure_doc_open(&job.doc_key, doc) {
+                        last_err = e;
+                        if let Some(dead) = proc_opt.take() {
+                            dead.terminate();
+                        }
+                        continue;
+                    }
+                    match proc.send_cmd(&job.request, &[]) {
+                        Ok((resp2, payload2)) if resp2.ok => return Ok(payload2),
+                        Ok((resp2, _)) => {
+                            return Err(resp2
+                                .error
+                                .unwrap_or_else(|| "PDFium query failed".to_string()));
+                        }
+                        Err(e) => {
+                            last_err = e;
+                            if let Some(dead) = proc_opt.take() {
+                                dead.terminate();
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Ok((resp, _)) => {
+                    return Err(resp
+                        .error
+                        .unwrap_or_else(|| "PDFium query failed".to_string()));
+                }
+                Err(e) => {
+                    last_err = e;
+                    if let Some(dead) = proc_opt.take() {
+                        dead.terminate();
+                    }
+                    continue;
+                }
+            }
+        }
+
+        Err(if last_err.is_empty() {
+            "PDFium worker failed to execute query".to_string()
+        } else {
+            last_err
+        })
+    }
 }
 
 pub struct RenderEngineState {
@@ -1119,6 +1368,8 @@ pub struct RenderEngineState {
     background_workers: u32,
     docs: Arc<RwLock<HashMap<String, RegisteredDoc>>>,
     cache: Arc<Mutex<RustRenderCache>>,
+    search_index_cache: Arc<Mutex<HashMap<(String, u32), Vec<Option<PageSearchIndex>>>>>,
+    search_prewarm_in_flight: Arc<Mutex<HashSet<(String, u32)>>>,
     clean_hez_temp_files: Arc<Mutex<HashMap<String, PathBuf>>>,
     queues: Arc<(Mutex<SharedPoolQueues>, Condvar)>,
     worker_close_queues: Vec<Arc<Mutex<Vec<String>>>>,
@@ -1137,11 +1388,14 @@ impl RenderEngineState {
 
         let docs = Arc::new(RwLock::new(HashMap::new()));
         let cache = Arc::new(Mutex::new(RustRenderCache::new(cache_budget_bytes)));
+        let search_index_cache = Arc::new(Mutex::new(HashMap::new()));
+        let search_prewarm_in_flight = Arc::new(Mutex::new(HashSet::new()));
         let clean_hez_temp_files = Arc::new(Mutex::new(HashMap::new()));
         let queues = Arc::new((
             Mutex::new(SharedPoolQueues {
                 fg_inspect_queue: VecDeque::new(),
                 fg_queue: VecDeque::new(),
+                bg_query_queue: VecDeque::new(),
                 bg_prefetch_queue: VecDeque::new(),
                 bg_l2_queue: VecDeque::new(),
                 prefetch_keys: HashSet::new(),
@@ -1161,6 +1415,8 @@ impl RenderEngineState {
                     background_workers: 0,
                     docs,
                     cache,
+                    search_index_cache,
+                    search_prewarm_in_flight,
                     clean_hez_temp_files,
                     queues,
                     worker_close_queues: Vec::new(),
@@ -1242,6 +1498,8 @@ impl RenderEngineState {
             background_workers,
             docs,
             cache,
+            search_index_cache,
+            search_prewarm_in_flight,
             clean_hez_temp_files,
             queues,
             worker_close_queues,
@@ -1279,7 +1537,14 @@ impl RenderEngineState {
                 .docs
                 .write()
                 .map_err(|_| "Document registry lock poisoned".to_string())?;
-            guard.insert(doc_key.clone(), RegisteredDoc { revision, source })
+            guard.insert(
+                doc_key.clone(),
+                RegisteredDoc {
+                    revision,
+                    source,
+                    page_count: None,
+                },
+            )
         };
 
         if let Some(prev) = old_doc {
@@ -1292,7 +1557,33 @@ impl RenderEngineState {
             cache.remove_doc_older_revisions(&doc_key, revision);
         }
 
+        if let Ok(mut idx_cache) = self.search_index_cache.lock() {
+            idx_cache.retain(|(k, rev), _| !(k == &doc_key && *rev != revision));
+        }
+
+        if let Ok(mut in_flight) = self.search_prewarm_in_flight.lock() {
+            in_flight.retain(|(k, rev)| !(k == &doc_key && *rev != revision));
+        }
+
         Ok(())
+    }
+
+    fn set_doc_page_count(&self, doc_key: &str, revision: u32, page_count: u32) {
+        if let Ok(mut guard) = self.docs.write() {
+            if let Some(doc) = guard.get_mut(doc_key) {
+                if doc.revision == revision {
+                    doc.page_count = Some(page_count);
+                }
+            }
+        }
+    }
+
+    fn is_doc_revision_active(&self, doc_key: &str, revision: u32) -> bool {
+        self.docs
+            .read()
+            .ok()
+            .and_then(|g| g.get(doc_key).map(|d| d.revision == revision))
+            .unwrap_or(false)
     }
 
     fn unregister_doc(&self, doc_key: &str) -> Result<(), String> {
@@ -1320,7 +1611,16 @@ impl RenderEngineState {
             cache.remove_doc(doc_key);
         }
 
+        if let Ok(mut idx_cache) = self.search_index_cache.lock() {
+            idx_cache.retain(|(k, _), _| k != doc_key);
+        }
+
+        if let Ok(mut in_flight) = self.search_prewarm_in_flight.lock() {
+            in_flight.retain(|(k, _)| k != doc_key);
+        }
+
         self.cancel_prefetch(doc_key);
+        self.cancel_queries_for_doc(doc_key);
 
         for cq in &self.worker_close_queues {
             if let Ok(mut list) = cq.lock() {
@@ -1339,9 +1639,19 @@ impl RenderEngineState {
     }
 
     fn unregister_doc_if_revision(&self, doc_key: &str, revision: u32) {
+        let mut removed = false;
         if let Ok(mut guard) = self.docs.write() {
             if guard.get(doc_key).map(|d| d.revision) == Some(revision) {
                 guard.remove(doc_key);
+                removed = true;
+            }
+        }
+        if removed {
+            if let Ok(mut idx_cache) = self.search_index_cache.lock() {
+                idx_cache.remove(&(doc_key.to_string(), revision));
+            }
+            if let Ok(mut in_flight) = self.search_prewarm_in_flight.lock() {
+                in_flight.remove(&(doc_key.to_string(), revision));
             }
         }
     }
@@ -1376,6 +1686,296 @@ impl RenderEngineState {
         });
         cvar.notify_all();
         Ok(rx)
+    }
+
+    fn enqueue_query(
+        &self,
+        doc_key: String,
+        revision: u32,
+        priority: u8,
+        request: WorkerRequest,
+    ) -> Result<oneshot::Receiver<Result<Vec<u8>, String>>, String> {
+        if !self.pdfium_available.load(Ordering::Relaxed) {
+            let err = self
+                .pdfium_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "PDFium render engine is unavailable".to_string());
+            return Err(err);
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let job = QueryJob {
+            doc_key,
+            revision,
+            priority,
+            request,
+            reply: tx,
+        };
+
+        let (lock, cvar) = &*self.queues;
+        let mut state = lock
+            .lock()
+            .map_err(|_| "Render queue lock poisoned".to_string())?;
+        insert_bg_query_sorted(&mut state.bg_query_queue, job);
+        cvar.notify_all();
+        Ok(rx)
+    }
+
+    fn cancel_queries_for_doc(&self, doc_key: &str) {
+        if let Ok(mut state) = self.queues.0.lock() {
+            let mut idx = 0;
+            while idx < state.bg_query_queue.len() {
+                if state.bg_query_queue[idx].doc_key == doc_key {
+                    if let Some(job) = state.bg_query_queue.remove(idx) {
+                        let _ = job.reply.send(Err("Document closed".to_string()));
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    fn cancel_low_prio_search_index_batches(&self, doc_key: &str, revision: u32) {
+        if let Ok(mut state) = self.queues.0.lock() {
+            let mut idx = 0;
+            while idx < state.bg_query_queue.len() {
+                let should_cancel = state.bg_query_queue[idx].priority > 0
+                    && state.bg_query_queue[idx].doc_key == doc_key
+                    && state.bg_query_queue[idx].revision == revision
+                    && matches!(
+                        state.bg_query_queue[idx].request,
+                        WorkerRequest::BuildSearchPageIndexBatch { .. }
+                    );
+                if should_cancel {
+                    if let Some(job) = state.bg_query_queue.remove(idx) {
+                        let _ = job
+                            .reply
+                            .send(Err("Search index batch superseded".to_string()));
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    async fn ensure_search_index_cached(
+        &self,
+        on_progress: Option<SearchProgressCallback>,
+        doc_key: &str,
+        revision: u32,
+        priority: u8,
+        emit_if_already_cached: bool,
+    ) -> Result<(), String> {
+        // Fast in-memory check before touching PDFium availability (also enables pure in-memory unit testing)
+        let already_complete = {
+            let idx_guard = self
+                .search_index_cache
+                .lock()
+                .map_err(|_| "Search index cache lock poisoned".to_string())?;
+            match idx_guard.get(&(doc_key.to_string(), revision)) {
+                Some(slots) if slots.iter().all(|s| s.is_some()) => {
+                    if emit_if_already_cached {
+                        if let Some(ref cb) = on_progress {
+                            let total_pages = slots.len() as u32;
+                            cb(SearchIndexProgressPayload {
+                                doc_key: doc_key.to_string(),
+                                revision,
+                                indexed_pages: total_pages,
+                                total_pages,
+                                done: true,
+                            });
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+        if already_complete {
+            return Ok(());
+        }
+
+        let known_page_count = {
+            let guard = self
+                .docs
+                .read()
+                .map_err(|_| "Document registry lock poisoned".to_string())?;
+            match guard.get(doc_key) {
+                Some(d) if d.revision == revision => d.page_count,
+                Some(d) => {
+                    return Err(format!(
+                        "Document '{}' revision mismatch (requested {}, registered {})",
+                        doc_key, revision, d.revision
+                    ));
+                }
+                None => {
+                    return Err(format!("Document '{}' is not registered", doc_key));
+                }
+            }
+        };
+
+        if priority == 0 {
+            self.cancel_low_prio_search_index_batches(doc_key, revision);
+        }
+
+        // Ensure cache slot vector exists; if page_count is unknown (e.g. register_doc_bytes),
+        // run initial 16-page discovery batch to obtain page_count while indexing pages 0..16.
+        let (need_discovery, inserted_zero_page_doc) = {
+            let mut idx_guard = self
+                .search_index_cache
+                .lock()
+                .map_err(|_| "Search index cache lock poisoned".to_string())?;
+            let key = (doc_key.to_string(), revision);
+            if idx_guard.contains_key(&key) {
+                (false, false)
+            } else if let Some(pc) = known_page_count {
+                idx_guard.insert(key, vec![None; pc as usize]);
+                if pc == 0 {
+                    if let Some(ref cb) = on_progress {
+                        cb(SearchIndexProgressPayload {
+                            doc_key: doc_key.to_string(),
+                            revision,
+                            indexed_pages: 0,
+                            total_pages: 0,
+                            done: true,
+                        });
+                    }
+                }
+                (false, pc == 0)
+            } else {
+                (true, false)
+            }
+        };
+        if inserted_zero_page_doc {
+            return Ok(());
+        }
+
+        if need_discovery {
+            let initial_indices: Vec<u32> = (0..(SEARCH_INDEX_BATCH_PAGES as u32)).collect();
+            let rx = self.enqueue_query(
+                doc_key.to_string(),
+                revision,
+                priority,
+                WorkerRequest::BuildSearchPageIndexBatch {
+                    doc_key: doc_key.to_string(),
+                    revision,
+                    page_indices: initial_indices,
+                },
+            )?;
+            let bytes = rx
+                .await
+                .map_err(|_| "Background worker dropped BuildSearchPageIndexBatch channel".to_string())??;
+            let batch_res: SearchPageIndexBatchResult = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Invalid BuildSearchPageIndexBatch JSON payload: {e}"))?;
+
+            self.set_doc_page_count(doc_key, revision, batch_res.page_count);
+            if self.is_doc_revision_active(doc_key, revision) {
+                let mut idx_guard = self
+                    .search_index_cache
+                    .lock()
+                    .map_err(|_| "Search index cache lock poisoned".to_string())?;
+                store_search_batch_and_emit(
+                    &mut idx_guard,
+                    doc_key,
+                    revision,
+                    batch_res,
+                    on_progress.as_ref(),
+                );
+            }
+        }
+
+        let missing_indices: Vec<u32> = {
+            let idx_guard = self
+                .search_index_cache
+                .lock()
+                .map_err(|_| "Search index cache lock poisoned".to_string())?;
+            match idx_guard.get(&(doc_key.to_string(), revision)) {
+                Some(slots) => slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| if s.is_none() { Some(i as u32) } else { None })
+                    .collect(),
+                None => return Ok(()),
+            }
+        };
+
+        if missing_indices.is_empty() {
+            return Ok(());
+        }
+
+        let mut handles = Vec::with_capacity(
+            missing_indices.len().div_ceil(SEARCH_INDEX_BATCH_PAGES),
+        );
+        for chunk in missing_indices.chunks(SEARCH_INDEX_BATCH_PAGES) {
+            let page_indices = chunk.to_vec();
+            let rx = self.enqueue_query(
+                doc_key.to_string(),
+                revision,
+                priority,
+                WorkerRequest::BuildSearchPageIndexBatch {
+                    doc_key: doc_key.to_string(),
+                    revision,
+                    page_indices,
+                },
+            )?;
+            let docs_arc = Arc::clone(&self.docs);
+            let cache_arc = Arc::clone(&self.search_index_cache);
+            let key_str = doc_key.to_string();
+            let progress_cb = on_progress.clone();
+
+            handles.push(tauri::async_runtime::spawn(async move {
+                let bytes = rx.await.map_err(|_| {
+                    "Background worker dropped BuildSearchPageIndexBatch channel".to_string()
+                })??;
+                let batch_res: SearchPageIndexBatchResult = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("Invalid BuildSearchPageIndexBatch JSON payload: {e}"))?;
+
+                let still_active = docs_arc
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&key_str).map(|d| d.revision == revision))
+                    .unwrap_or(false);
+                if still_active {
+                    if let Ok(mut idx_guard) = cache_arc.lock() {
+                        store_search_batch_and_emit(
+                            &mut idx_guard,
+                            &key_str,
+                            revision,
+                            batch_res,
+                            progress_cb.as_ref(),
+                        );
+                    }
+                }
+                Ok::<(), String>(())
+            }));
+        }
+
+        let mut first_err: Option<String> = None;
+        for handle in handles {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("Search index batch task failed: {e}"));
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        Ok(())
     }
 
     fn enqueue_render(
@@ -1891,6 +2491,8 @@ pub async fn desktop_open_pdf_fast(
         }
     };
 
+    state.set_doc_page_count(&doc_key, revision, inspect_res.page_count);
+
     Ok(FastOpenPdfResult {
         file_size_bytes,
         page_count: inspect_res.page_count,
@@ -1940,6 +2542,898 @@ pub async fn desktop_render_page_webp(
 ) -> Result<tauri::ipc::Response, String> {
     desktop_render_page_preview_jpeg(state, doc_key, revision, page_index, width_px, height_px)
         .await
+}
+
+#[tauri::command]
+pub async fn desktop_extract_page_text(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    revision: u32,
+    page_index: u32,
+) -> Result<DesktopPageTextResult, String> {
+    let req = WorkerRequest::ExtractPageText {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index,
+    };
+    let rx = state.enqueue_query(doc_key, revision, 0, req)?;
+    let bytes = rx
+        .await
+        .map_err(|_| "Background worker dropped ExtractPageText channel".to_string())??;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid ExtractPageText worker JSON payload: {e}"))
+}
+
+#[inline]
+fn resolve_vector_lines_query_priority(priority: Option<&str>) -> u8 {
+    match priority {
+        Some(p) if p.eq_ignore_ascii_case("high") => 0,
+        _ => 2,
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_extract_page_vector_lines(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    revision: u32,
+    page_index: u32,
+    priority: Option<String>,
+) -> Result<DesktopPageVectorLinesResult, String> {
+    let queue_prio = resolve_vector_lines_query_priority(priority.as_deref());
+    let req = WorkerRequest::ExtractPageVectorLines {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index,
+    };
+    let rx = state.enqueue_query(doc_key, revision, queue_prio, req)?;
+    let bytes = rx
+        .await
+        .map_err(|_| "Background worker dropped ExtractPageVectorLines channel".to_string())??;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid ExtractPageVectorLines worker JSON payload: {e}"))
+}
+
+#[tauri::command]
+pub async fn desktop_extract_title_block_text_batch(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    revision: u32,
+    page_indices: Vec<u32>,
+) -> Result<Vec<DesktopPageTextResult>, String> {
+    if page_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let req = WorkerRequest::ExtractTitleBlockTextBatch {
+        doc_key: doc_key.clone(),
+        revision,
+        page_indices,
+    };
+    let rx = state.enqueue_query(doc_key, revision, 2, req)?;
+    let bytes = rx
+        .await
+        .map_err(|_| "Background worker dropped ExtractTitleBlockTextBatch channel".to_string())??;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid ExtractTitleBlockTextBatch worker JSON payload: {e}"))
+}
+
+#[tauri::command]
+pub async fn desktop_get_doc_outline_and_labels(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    revision: u32,
+) -> Result<DesktopDocOutlineAndLabelsResult, String> {
+    let req = WorkerRequest::GetDocOutlineAndLabels {
+        doc_key: doc_key.clone(),
+        revision,
+    };
+    let rx = state.enqueue_query(doc_key, revision, 1, req)?;
+    let bytes = rx
+        .await
+        .map_err(|_| "Background worker dropped GetDocOutlineAndLabels channel".to_string())??;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid GetDocOutlineAndLabels worker JSON payload: {e}"))
+}
+
+struct PrewarmFlightGuard {
+    set: Arc<Mutex<HashSet<(String, u32)>>>,
+    key: (String, u32),
+}
+
+impl Drop for PrewarmFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+const NUMBER_ONES_TEENS: [&str; 20] = [
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+];
+
+const NUMBER_TENS: [&str; 10] = [
+    "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+];
+
+const ORDINAL_PAIRS_1_TO_20: [(&str, &str); 20] = [
+    ("1st", "first"),
+    ("2nd", "second"),
+    ("3rd", "third"),
+    ("4th", "fourth"),
+    ("5th", "fifth"),
+    ("6th", "sixth"),
+    ("7th", "seventh"),
+    ("8th", "eighth"),
+    ("9th", "ninth"),
+    ("10th", "tenth"),
+    ("11th", "eleventh"),
+    ("12th", "twelfth"),
+    ("13th", "thirteenth"),
+    ("14th", "fourteenth"),
+    ("15th", "fifteenth"),
+    ("16th", "sixteenth"),
+    ("17th", "seventeenth"),
+    ("18th", "eighteenth"),
+    ("19th", "nineteenth"),
+    ("20th", "twentieth"),
+];
+
+pub fn number_to_words(n: u32) -> Option<String> {
+    if n > 999_999_999 {
+        return None;
+    }
+    if n == 0 {
+        return Some("zero".to_string());
+    }
+    fn push_under_1000(c: u32, out: &mut Vec<&'static str>) {
+        if c >= 100 {
+            out.push(NUMBER_ONES_TEENS[(c / 100) as usize]);
+            out.push("hundred");
+        }
+        let rem = c % 100;
+        if rem >= 20 {
+            out.push(NUMBER_TENS[(rem / 10) as usize]);
+            if rem % 10 > 0 {
+                out.push(NUMBER_ONES_TEENS[(rem % 10) as usize]);
+            }
+        } else if rem > 0 {
+            out.push(NUMBER_ONES_TEENS[rem as usize]);
+        }
+    }
+    let mut parts: Vec<&'static str> = Vec::with_capacity(12);
+    let millions = n / 1_000_000;
+    if millions > 0 {
+        push_under_1000(millions, &mut parts);
+        parts.push("million");
+    }
+    let thousands = (n / 1_000) % 1_000;
+    if thousands > 0 {
+        push_under_1000(thousands, &mut parts);
+        parts.push("thousand");
+    }
+    let rest = n % 1_000;
+    if rest > 0 {
+        push_under_1000(rest, &mut parts);
+    }
+    Some(parts.join(" "))
+}
+
+fn word_to_small_number(word: &str) -> Option<(u32, bool)> {
+    // Returns (value, is_tens)
+    if let Some(idx) = NUMBER_ONES_TEENS.iter().position(|&w| w == word) {
+        return Some((idx as u32, false));
+    }
+    if let Some(idx) = NUMBER_TENS
+        .iter()
+        .enumerate()
+        .skip(2)
+        .find_map(|(i, &w)| if w == word { Some(i) } else { None })
+    {
+        return Some(((idx as u32) * 10, true));
+    }
+    None
+}
+
+pub fn parse_number_words_prefix(tokens: &[&str]) -> Option<(u32, usize)> {
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens[0] == "zero" {
+        return Some((0, 1));
+    }
+
+    let mut total: u32 = 0;
+    let mut current: u32 = 0;
+    let mut idx: usize = 0;
+
+    if tokens[0] == "a"
+        && matches!(
+            tokens.get(1).copied(),
+            Some("hundred" | "thousand" | "million")
+        )
+    {
+        current = 1;
+        idx = 1;
+    }
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "and" {
+            // Only consume "and" when already inside a hundred/thousand/million phrase
+            // and immediately followed by a valid sub-100 continuation.
+            if (current >= 100 && current % 100 == 0) || (total > 0 && current == 0) {
+                if let Some(&next_tok) = tokens.get(idx + 1) {
+                    if let Some((val, _)) = word_to_small_number(next_tok) {
+                        if val > 0 {
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        } else if tok == "hundred" {
+            if (1..=9).contains(&current) {
+                current *= 100;
+                idx += 1;
+            } else if total == 0
+                && (10..=99).contains(&current)
+                && !matches!(tokens.get(idx + 1).copied(), Some("thousand" | "million"))
+            {
+                current *= 100;
+                idx += 1;
+            } else {
+                break;
+            }
+        } else if tok == "thousand" {
+            if current > 0 && current < 1_000 && total % 1_000_000 == 0 {
+                total += current * 1_000;
+                current = 0;
+                idx += 1;
+            } else {
+                break;
+            }
+        } else if tok == "million" {
+            if current > 0 && current < 1_000 && total == 0 {
+                total += current * 1_000_000;
+                current = 0;
+                idx += 1;
+            } else {
+                break;
+            }
+        } else if let Some((val, is_tens)) = word_to_small_number(tok) {
+            if val == 0 {
+                break;
+            }
+            if is_tens {
+                if current == 0 || (current >= 100 && current % 100 == 0) {
+                    current += val;
+                    idx += 1;
+                } else {
+                    break;
+                }
+            } else if current == 0 || (current >= 100 && current % 100 == 0) {
+                current += val;
+                idx += 1;
+            } else if (1..=9).contains(&val) && current % 100 >= 20 && current % 10 == 0 {
+                current += val;
+                idx += 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    let sum = total.checked_add(current)?;
+    if idx > 0 && sum <= 999_999_999 {
+        Some((sum, idx))
+    } else {
+        None
+    }
+}
+
+fn parse_cardinal_numeral(tok: &str) -> Option<u32> {
+    if tok.is_empty() {
+        return None;
+    }
+    if tok.bytes().all(|b| b.is_ascii_digit()) {
+        if tok.len() > 1 && tok.starts_with('0') {
+            return None;
+        }
+        let val: u32 = tok.parse().ok()?;
+        return if val <= 999_999_999 { Some(val) } else { None };
+    }
+    if tok.contains(',') {
+        let mut groups = tok.split(',');
+        let first = groups.next()?;
+        if first.is_empty()
+            || first.len() > 3
+            || first.starts_with('0')
+            || !first.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let mut digits = String::with_capacity(tok.len());
+        digits.push_str(first);
+        for g in groups {
+            if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            digits.push_str(g);
+        }
+        let val: u32 = digits.parse().ok()?;
+        return if val <= 999_999_999 { Some(val) } else { None };
+    }
+    None
+}
+
+fn ordinal_numeral_to_word(tok: &str) -> Option<&'static str> {
+    ORDINAL_PAIRS_1_TO_20
+        .iter()
+        .find_map(|&(num, word)| if num == tok { Some(word) } else { None })
+}
+
+fn ordinal_word_to_numeral(tok: &str) -> Option<&'static str> {
+    ORDINAL_PAIRS_1_TO_20
+        .iter()
+        .find_map(|&(num, word)| if word == tok { Some(num) } else { None })
+}
+
+pub fn expand_search_query_variants(norm_query: &str) -> Vec<(String, bool)> {
+    let mut variants = vec![(norm_query.to_string(), false)];
+    let trimmed = norm_query.trim();
+    if trimmed.is_empty() {
+        return variants;
+    }
+
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return variants;
+    }
+
+    let mut primary_out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut alt_a_out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut changed = false;
+    let mut has_alt_a = false;
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let Some((num, consumed)) = parse_number_words_prefix(&tokens[i..]) {
+            let s = num.to_string();
+            primary_out.push(s.clone());
+            alt_a_out.push(s);
+            changed = true;
+            i += consumed;
+        } else if let Some(ord_num) = ordinal_word_to_numeral(tokens[i]) {
+            primary_out.push(ord_num.to_string());
+            alt_a_out.push(ord_num.to_string());
+            changed = true;
+            i += 1;
+        } else if let Some(ord_word) = ordinal_numeral_to_word(tokens[i]) {
+            primary_out.push(ord_word.to_string());
+            alt_a_out.push(ord_word.to_string());
+            changed = true;
+            i += 1;
+        } else if let Some(num) = parse_cardinal_numeral(tokens[i]) {
+            if let Some(words) = number_to_words(num) {
+                let alt = words.strip_prefix("one ").and_then(|rest| {
+                    if rest.starts_with("hundred")
+                        || rest.starts_with("thousand")
+                        || rest.starts_with("million")
+                    {
+                        Some(format!("a {rest}"))
+                    } else {
+                        None
+                    }
+                });
+                primary_out.push(words.clone());
+                if let Some(a_form) = alt {
+                    alt_a_out.push(a_form);
+                    has_alt_a = true;
+                } else {
+                    alt_a_out.push(words);
+                }
+                changed = true;
+            } else {
+                primary_out.push(tokens[i].to_string());
+                alt_a_out.push(tokens[i].to_string());
+            }
+            i += 1;
+        } else {
+            primary_out.push(tokens[i].to_string());
+            alt_a_out.push(tokens[i].to_string());
+            i += 1;
+        }
+    }
+
+    if changed {
+        variants.push((primary_out.join(" "), true));
+        if has_alt_a {
+            variants.push((alt_a_out.join(" "), true));
+        }
+    }
+
+    variants
+}
+
+#[inline]
+fn runs_have_inline_word_gap(prev: &CompactSearchRun, next: &CompactSearchRun) -> bool {
+    let deg = prev.angle_deg;
+    let gap_q: i32 = if deg.abs() <= 45 {
+        (next.x0 as i32) - (prev.x1 as i32)
+    } else if deg < -45 && deg > -135 {
+        (prev.y0 as i32) - (next.y1 as i32)
+    } else if deg > 45 && deg < 135 {
+        (next.y0 as i32) - (prev.y1 as i32)
+    } else {
+        (prev.x0 as i32) - (next.x1 as i32)
+    };
+    let fs_q = prev.font_size_q.max(next.font_size_q).max(1) as f32;
+    (gap_q as f32) >= 0.22 * fs_q
+}
+
+fn sub_rect_for_run_slice(
+    run: &CompactSearchRun,
+    char_start: usize,
+    char_end: usize,
+    total_chars: usize,
+) -> (f32, f32, f32, f32) {
+    let rx0 = (run.x0 as f32) / 65535.0;
+    let ry0 = (run.y0 as f32) / 65535.0;
+    let rx1 = (run.x1 as f32) / 65535.0;
+    let ry1 = (run.y1 as f32) / 65535.0;
+    let rw = (rx1 - rx0).max(0.0);
+    let rh = (ry1 - ry0).max(0.0);
+
+    let denom = (total_chars.max(1)) as f32;
+    let frac0 = (char_start as f32 / denom).clamp(0.0, 1.0);
+    let frac1 = (char_end as f32 / denom).clamp(frac0, 1.0);
+
+    let deg = run.angle_deg;
+    if deg == 0 {
+        return (rx0 + rw * frac0, ry0, rx0 + rw * frac1, ry1);
+    }
+    if deg == -90 {
+        return (rx0, ry1 - rh * frac1, rx1, ry1 - rh * frac0);
+    }
+    if deg == 90 {
+        return (rx0, ry0 + rh * frac0, rx1, ry0 + rh * frac1);
+    }
+    if deg == 180 || deg == -180 {
+        return (rx1 - rw * frac1, ry0, rx1 - rw * frac0, ry1);
+    }
+
+    let rad = (deg as f32).to_radians();
+    let dir_x = rad.cos();
+    let dir_y = rad.sin();
+    let fs_norm = (run.font_size_q as f32) / 65535.0;
+
+    let thick_x = (dir_y.abs() * fs_norm).min(rw);
+    let span_x = (rw - thick_x).max(0.0);
+    let (sx0, sx1) = if dir_x >= 0.0 {
+        (rx0 + span_x * frac0, rx0 + span_x * frac1 + thick_x)
+    } else {
+        (rx1 - span_x * frac1 - thick_x, rx1 - span_x * frac0)
+    };
+
+    let thick_y = (dir_x.abs() * fs_norm).min(rh);
+    let span_y = (rh - thick_y).max(0.0);
+    let (sy0, sy1) = if dir_y >= 0.0 {
+        (ry0 + span_y * frac0, ry0 + span_y * frac1 + thick_y)
+    } else {
+        (ry1 - span_y * frac1 - thick_y, ry1 - span_y * frac0)
+    };
+
+    (sx0, sy0, sx1, sy1)
+}
+
+#[derive(Clone, Debug)]
+struct CompiledQueryVariant {
+    compact: String,
+    require_start_boundary: bool,
+    require_end_boundary: bool,
+}
+
+pub fn search_cached_pages_in_memory(
+    pages: &[Option<PageSearchIndex>],
+    query: &str,
+) -> DesktopSearchDocumentResult {
+    if query.is_empty() {
+        return DesktopSearchDocumentResult {
+            matches: Vec::new(),
+            low_text_pages: Vec::new(),
+        };
+    }
+
+    let user_require_start = query.starts_with(char::is_whitespace);
+    let user_require_end = query.ends_with(char::is_whitespace);
+
+    let norm_query = normalize_search_text(query);
+    if norm_query.trim().is_empty() {
+        return DesktopSearchDocumentResult {
+            matches: Vec::new(),
+            low_text_pages: Vec::new(),
+        };
+    }
+
+    let raw_variants = expand_search_query_variants(&norm_query);
+    let mut compiled_variants: Vec<CompiledQueryVariant> = Vec::with_capacity(raw_variants.len());
+    for (v_str, force_bounds) in raw_variants {
+        let compact: String = v_str
+            .chars()
+            .filter(|&c| c != ' ' && c != '-')
+            .collect();
+        if compact.is_empty() {
+            continue;
+        }
+        let req_start = force_bounds || user_require_start;
+        let req_end = force_bounds || user_require_end;
+        if !compiled_variants.iter().any(|existing| {
+            existing.compact == compact
+                && existing.require_start_boundary == req_start
+                && existing.require_end_boundary == req_end
+        }) {
+            compiled_variants.push(CompiledQueryVariant {
+                compact,
+                require_start_boundary: req_start,
+                require_end_boundary: req_end,
+            });
+        }
+    }
+
+    let mut matches: Vec<DesktopSearchMatch> = Vec::new();
+    let mut low_text_pages: Vec<u32> = Vec::new();
+
+    // Reusable scratch buffers across all segments/pages (zero per-segment allocations)
+    let mut full_chars: Vec<char> = Vec::new();
+    let mut full_origins: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut compact_str = String::new();
+    let mut compact_byte_starts: Vec<usize> = Vec::new();
+    let mut compact_to_full: Vec<usize> = Vec::new();
+    let mut seg_candidates: Vec<(usize, usize, usize)> = Vec::new();
+    let mut seg_accepted: Vec<(usize, usize)> = Vec::new();
+
+    for page_opt in pages {
+        let Some(ref page) = page_opt else {
+            continue;
+        };
+        if page.non_whitespace_chars < 8 {
+            low_text_pages.push(page.page_number);
+        }
+        if matches.len() >= MAX_SEARCH_MATCHES
+            || page.runs.is_empty()
+            || compiled_variants.is_empty()
+        {
+            continue;
+        }
+
+        let mut seg_start = 0usize;
+        while seg_start < page.runs.len() && matches.len() < MAX_SEARCH_MATCHES {
+            let mut seg_end = seg_start + 1;
+            while seg_end < page.runs.len() && !page.runs[seg_end].gap_from_prev_is_large {
+                seg_end += 1;
+            }
+            let seg_runs = &page.runs[seg_start..seg_end];
+            seg_start = seg_end;
+
+            let seg_run_chars: Vec<Vec<char>> =
+                seg_runs.iter().map(|r| r.text.chars().collect()).collect();
+
+            full_chars.clear();
+            full_origins.clear();
+            compact_str.clear();
+            compact_byte_starts.clear();
+            compact_to_full.clear();
+
+            for (local_i, run) in seg_runs.iter().enumerate() {
+                let r_chars = &seg_run_chars[local_i];
+                let dehyphenate = local_i + 1 < seg_runs.len()
+                    && run.has_eol
+                    && r_chars.last() == Some(&'-')
+                    && ((r_chars.len() >= 2 && r_chars[r_chars.len() - 2].is_alphabetic())
+                        || (r_chars.len() == 1
+                            && full_chars.last().map(|c| c.is_alphabetic()).unwrap_or(false)))
+                    && seg_run_chars[local_i + 1]
+                        .first()
+                        .map(|c| c.is_alphabetic())
+                        .unwrap_or(false);
+
+                let emit_len = if dehyphenate {
+                    r_chars.len() - 1
+                } else {
+                    r_chars.len()
+                };
+
+                for (c_idx, &ch) in r_chars[..emit_len].iter().enumerate() {
+                    let f_idx = full_chars.len();
+                    full_chars.push(ch);
+                    full_origins.push(Some((local_i, c_idx)));
+                    if ch != ' ' && ch != '-' {
+                        compact_byte_starts.push(compact_str.len());
+                        compact_str.push(ch);
+                        compact_to_full.push(f_idx);
+                    }
+                }
+
+                if local_i + 1 < seg_runs.len() && !dehyphenate {
+                    let prev_ends_ws = full_chars
+                        .last()
+                        .map(|c| c.is_whitespace())
+                        .unwrap_or(true);
+                    let next_starts_ws = seg_run_chars[local_i + 1]
+                        .first()
+                        .map(|c| c.is_whitespace())
+                        .unwrap_or(true);
+                    if !prev_ends_ws
+                        && !next_starts_ws
+                        && (run.has_eol
+                            || runs_have_inline_word_gap(run, &seg_runs[local_i + 1]))
+                    {
+                        full_chars.push(' ');
+                        full_origins.push(None);
+                    }
+                }
+            }
+
+            if compact_str.is_empty() {
+                continue;
+            }
+
+            seg_candidates.clear();
+            for (v_rank, variant) in compiled_variants.iter().enumerate() {
+                let mut search_byte = 0usize;
+                while let Some(rel) = compact_str[search_byte..].find(variant.compact.as_str()) {
+                    let b_start = search_byte + rel;
+                    let b_end = b_start + variant.compact.len();
+                    let c_start = match compact_byte_starts.binary_search(&b_start) {
+                        Ok(i) => i,
+                        Err(i) => i,
+                    };
+                    let c_last = match compact_byte_starts.binary_search(&b_end) {
+                        Ok(i) | Err(i) => i.saturating_sub(1),
+                    };
+                    let full_start = compact_to_full[c_start];
+                    let full_last = compact_to_full[c_last];
+
+                    let start_ok = !variant.require_start_boundary
+                        || full_start == 0
+                        || !full_chars[full_start - 1].is_alphanumeric();
+                    let end_ok = !variant.require_end_boundary
+                        || full_last + 1 >= full_chars.len()
+                        || !full_chars[full_last + 1].is_alphanumeric();
+
+                    if start_ok && end_ok {
+                        seg_candidates.push((v_rank, full_start, full_last));
+                        search_byte = b_end;
+                    } else {
+                        let step = compact_str[b_start..]
+                            .chars()
+                            .next()
+                            .map(|c| c.len_utf8())
+                            .unwrap_or(1);
+                        search_byte = b_start + step;
+                    }
+                }
+            }
+
+            if seg_candidates.is_empty() {
+                continue;
+            }
+
+            // Prefer primary variant over converted variants, then longer spans, then earlier offset
+            seg_candidates.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| (b.2 - b.1).cmp(&(a.2 - a.1)))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+
+            seg_accepted.clear();
+            for &(_, f_start, f_last) in &seg_candidates {
+                let overlaps = seg_accepted
+                    .iter()
+                    .any(|&(acc_s, acc_e)| f_start <= acc_e && acc_s <= f_last);
+                if !overlaps {
+                    seg_accepted.push((f_start, f_last));
+                }
+            }
+
+            // Emit matches in true spatial reading order within the segment
+            seg_accepted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+            for &(f_start, f_last) in &seg_accepted {
+                if matches.len() >= MAX_SEARCH_MATCHES {
+                    break;
+                }
+
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+
+                let mut cur_run_slice: Option<(usize, usize, usize)> = None;
+                for &origin in &full_origins[f_start..=f_last] {
+                    let Some((r_idx, c_idx)) = origin else {
+                        continue;
+                    };
+                    match cur_run_slice {
+                        Some((cur_r, min_c, max_c)) if cur_r == r_idx => {
+                            cur_run_slice = Some((cur_r, min_c.min(c_idx), max_c.max(c_idx)));
+                        }
+                        Some((cur_r, min_c, max_c)) => {
+                            let (sx0, sy0, sx1, sy1) = sub_rect_for_run_slice(
+                                &seg_runs[cur_r],
+                                min_c,
+                                max_c + 1,
+                                seg_run_chars[cur_r].len(),
+                            );
+                            min_x = min_x.min(sx0);
+                            min_y = min_y.min(sy0);
+                            max_x = max_x.max(sx1);
+                            max_y = max_y.max(sy1);
+                            cur_run_slice = Some((r_idx, c_idx, c_idx));
+                        }
+                        None => {
+                            cur_run_slice = Some((r_idx, c_idx, c_idx));
+                        }
+                    }
+                }
+                if let Some((cur_r, min_c, max_c)) = cur_run_slice {
+                    let (sx0, sy0, sx1, sy1) = sub_rect_for_run_slice(
+                        &seg_runs[cur_r],
+                        min_c,
+                        max_c + 1,
+                        seg_run_chars[cur_r].len(),
+                    );
+                    min_x = min_x.min(sx0);
+                    min_y = min_y.min(sy0);
+                    max_x = max_x.max(sx1);
+                    max_y = max_y.max(sy1);
+                }
+
+                if !min_x.is_finite() || !min_y.is_finite() {
+                    continue;
+                }
+
+                let x = min_x.clamp(0.0, 1.0);
+                let y = min_y.clamp(0.0, 1.0);
+                let width = (max_x.clamp(0.0, 1.0) - x).max(0.002).min(1.0 - x);
+                let height = (max_y.clamp(0.0, 1.0) - y).max(0.002).min(1.0 - y);
+                let matched_text: String = full_chars[f_start..=f_last].iter().collect();
+
+                matches.push(DesktopSearchMatch {
+                    page_number: page.page_number,
+                    text: matched_text,
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
+        }
+    }
+
+    DesktopSearchDocumentResult {
+        matches,
+        low_text_pages,
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_prewarm_search_index(
+    app: tauri::AppHandle,
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    revision: u32,
+) -> Result<(), String> {
+    if !state.pdfium_available.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if !state.is_doc_revision_active(&doc_key, revision) {
+        return Ok(());
+    }
+
+    let progress_cb = make_app_search_progress_cb(&app);
+
+    let flight_key = (doc_key.clone(), revision);
+    {
+        let mut in_flight = state
+            .search_prewarm_in_flight
+            .lock()
+            .map_err(|_| "Search prewarm lock poisoned".to_string())?;
+        if !in_flight.insert(flight_key.clone()) {
+            if let Ok(idx_guard) = state.search_index_cache.lock() {
+                if let Some(slots) = idx_guard.get(&flight_key) {
+                    let total_pages = slots.len() as u32;
+                    if total_pages > 0 {
+                        let indexed_pages = slots.iter().filter(|s| s.is_some()).count() as u32;
+                        progress_cb(SearchIndexProgressPayload {
+                            doc_key,
+                            revision,
+                            indexed_pages,
+                            total_pages,
+                            done: indexed_pages == total_pages,
+                        });
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+    let _guard = PrewarmFlightGuard {
+        set: Arc::clone(&state.search_prewarm_in_flight),
+        key: flight_key,
+    };
+
+    match state
+        .ensure_search_index_cached(Some(progress_cb), &doc_key, revision, 1, true)
+        .await
+    {
+        Ok(()) => Ok(()),
+        // Prewarm batches can be cancelled cleanly if priority=0 search supersedes them or doc closes
+        Err(_) if !state.is_doc_revision_active(&doc_key, revision) => Ok(()),
+        Err(e) if e.contains("superseded") || e.contains("Document closed") => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_search_document(
+    app: tauri::AppHandle,
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    revision: u32,
+    query: String,
+    _case_sensitive: Option<bool>,
+) -> Result<DesktopSearchDocumentResult, String> {
+    if query.is_empty() {
+        return Ok(DesktopSearchDocumentResult {
+            matches: Vec::new(),
+            low_text_pages: Vec::new(),
+        });
+    }
+
+    let progress_cb = make_app_search_progress_cb(&app);
+    state
+        .ensure_search_index_cached(Some(progress_cb), &doc_key, revision, 0, false)
+        .await?;
+
+    let pages_snapshot: Vec<Option<PageSearchIndex>> = {
+        let idx_guard = state
+            .search_index_cache
+            .lock()
+            .map_err(|_| "Search index cache lock poisoned".to_string())?;
+        idx_guard
+            .get(&(doc_key, revision))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    Ok(search_cached_pages_in_memory(&pages_snapshot, &query))
 }
 
 const HEZ_PRE_SCAN_CHUNK_BYTES: usize = 256 * 1024;
@@ -2157,6 +3651,8 @@ pub async fn desktop_extract_hez_project_fast(
     let path_buf = PathBuf::from(&trimmed);
     let docs_arc = Arc::clone(&state.docs);
     let cache_arc = Arc::clone(&state.cache);
+    let search_index_cache_arc = Arc::clone(&state.search_index_cache);
+    let search_prewarm_arc = Arc::clone(&state.search_prewarm_in_flight);
     let clean_files_arc = Arc::clone(&state.clean_hez_temp_files);
 
     tokio::task::spawn_blocking(move || {
@@ -2231,6 +3727,7 @@ pub async fn desktop_extract_hez_project_fast(
 
         // 4. Strip `/HezOverlay true` streams & check `/Annots` across all pages
         let pages = doc.get_pages();
+        let page_count = pages.len() as u32;
         let mut stripped_overlay_count: u32 = 0;
         let mut has_external_annots = false;
         let mut page_mutations: Vec<(lopdf::ObjectId, PageContentsMutation)> = Vec::new();
@@ -2354,6 +3851,7 @@ pub async fn desktop_extract_hez_project_fast(
                     RegisteredDoc {
                         revision: clean_revision,
                         source: DocSource::Path(path_buf.clone()),
+                        page_count: Some(page_count),
                     },
                 )
             };
@@ -2366,6 +3864,12 @@ pub async fn desktop_extract_hez_project_fast(
 
             if let Ok(mut cache) = cache_arc.lock() {
                 cache.remove_doc_older_revisions(&doc_key, clean_revision);
+            }
+            if let Ok(mut idx_cache) = search_index_cache_arc.lock() {
+                idx_cache.retain(|(k, rev), _| !(k == &doc_key && *rev != clean_revision));
+            }
+            if let Ok(mut in_flight) = search_prewarm_arc.lock() {
+                in_flight.retain(|(k, rev)| !(k == &doc_key && *rev != clean_revision));
             }
 
             if let Some(old_clean) = prev_clean_temp {
@@ -2459,6 +3963,7 @@ pub async fn desktop_extract_hez_project_fast(
                 RegisteredDoc {
                     revision: clean_revision,
                     source: DocSource::Path(clean_pdf_path.clone()),
+                    page_count: Some(page_count),
                 },
             )
         };
@@ -2471,6 +3976,12 @@ pub async fn desktop_extract_hez_project_fast(
 
         if let Ok(mut cache) = cache_arc.lock() {
             cache.remove_doc_older_revisions(&doc_key, clean_revision);
+        }
+        if let Ok(mut idx_cache) = search_index_cache_arc.lock() {
+            idx_cache.retain(|(k, rev), _| !(k == &doc_key && *rev != clean_revision));
+        }
+        if let Ok(mut in_flight) = search_prewarm_arc.lock() {
+            in_flight.retain(|(k, rev)| !(k == &doc_key && *rev != clean_revision));
         }
 
         if let Some(old_clean) = prev_clean_temp {
@@ -2509,11 +4020,14 @@ mod tests {
             background_workers: 0,
             docs: Arc::new(RwLock::new(HashMap::new())),
             cache: Arc::new(Mutex::new(RustRenderCache::new(MIN_CACHE_BUDGET_BYTES))),
+            search_index_cache: Arc::new(Mutex::new(HashMap::new())),
+            search_prewarm_in_flight: Arc::new(Mutex::new(HashSet::new())),
             clean_hez_temp_files: Arc::new(Mutex::new(HashMap::new())),
             queues: Arc::new((
                 Mutex::new(SharedPoolQueues {
                     fg_inspect_queue: VecDeque::new(),
                     fg_queue: VecDeque::new(),
+                    bg_query_queue: VecDeque::new(),
                     bg_prefetch_queue: VecDeque::new(),
                     bg_l2_queue: VecDeque::new(),
                     prefetch_keys: HashSet::new(),
@@ -2654,5 +4168,662 @@ mod tests {
         assert_eq!(q.bg_prefetch_queue[1].bg_priority, 2);
         assert_eq!(q.bg_prefetch_queue.back().unwrap().page_index, 125);
         assert_eq!(q.prefetch_keys.len(), 127);
+    }
+
+    #[test]
+    fn bg_worker_schedules_prio0_queries_before_prefetch_and_prio1_2_after_prefetch() {
+        let state = make_headless_state();
+
+        // Enqueue L2 render (tier 4)
+        let _rx_l2 = state
+            .enqueue_render("doc".into(), 1, 99, 256, 256, None, None, "l2")
+            .unwrap();
+
+        // Enqueue title-block batch query (priority 2, tier 3b)
+        let _rx_tb = state
+            .enqueue_query(
+                "doc".into(),
+                1,
+                2,
+                WorkerRequest::ExtractTitleBlockTextBatch {
+                    doc_key: "doc".into(),
+                    revision: 1,
+                    page_indices: vec![0, 1],
+                },
+            )
+            .unwrap();
+
+        // Enqueue outline/labels query (priority 1, tier 3a)
+        let _rx_outline = state
+            .enqueue_query(
+                "doc".into(),
+                1,
+                1,
+                WorkerRequest::GetDocOutlineAndLabels {
+                    doc_key: "doc".into(),
+                    revision: 1,
+                },
+            )
+            .unwrap();
+
+        // Enqueue tile prefetch (tier 2)
+        state
+            .enqueue_prefetch("doc".into(), 1, 5, 512, 512, None, 1)
+            .unwrap();
+
+        // Enqueue active-page text extraction & search (priority 0, tier 1)
+        let _rx_text = state
+            .enqueue_query(
+                "doc".into(),
+                1,
+                0,
+                WorkerRequest::ExtractPageText {
+                    doc_key: "doc".into(),
+                    revision: 1,
+                    page_index: 0,
+                },
+            )
+            .unwrap();
+        let _rx_search = state
+            .enqueue_query(
+                "doc".into(),
+                1,
+                0,
+                WorkerRequest::SearchDocument {
+                    doc_key: "doc".into(),
+                    revision: 1,
+                    query: "A1.01".into(),
+                    case_sensitive: false,
+                },
+            )
+            .unwrap();
+
+        let mut q = state.queues.0.lock().unwrap();
+
+        // 1. Prio 0 queries (FIFO: ExtractPageText then SearchDocument)
+        match pop_next_bg_task(&mut q) {
+            Some(PooledTask::Query(qj)) => {
+                assert_eq!(qj.priority, 0);
+                assert!(matches!(qj.request, WorkerRequest::ExtractPageText { .. }));
+            }
+            _ => panic!("Expected prio 0 ExtractPageText first"),
+        }
+        match pop_next_bg_task(&mut q) {
+            Some(PooledTask::Query(qj)) => {
+                assert_eq!(qj.priority, 0);
+                assert!(matches!(qj.request, WorkerRequest::SearchDocument { .. }));
+            }
+            _ => panic!("Expected prio 0 SearchDocument second"),
+        }
+
+        // 2. bg_prefetch_queue before prio >= 1 queries
+        match pop_next_bg_task(&mut q) {
+            Some(PooledTask::Render(rj)) => {
+                assert_eq!(rj.page_index, 5);
+                assert!(rj.is_prefetch());
+            }
+            _ => panic!("Expected bg_prefetch_queue third"),
+        }
+
+        // 3. Remaining bg_query_queue (prio 1 GetDocOutlineAndLabels, then prio 2 ExtractTitleBlockTextBatch)
+        match pop_next_bg_task(&mut q) {
+            Some(PooledTask::Query(qj)) => {
+                assert_eq!(qj.priority, 1);
+                assert!(matches!(
+                    qj.request,
+                    WorkerRequest::GetDocOutlineAndLabels { .. }
+                ));
+            }
+            _ => panic!("Expected prio 1 GetDocOutlineAndLabels fourth"),
+        }
+        match pop_next_bg_task(&mut q) {
+            Some(PooledTask::Query(qj)) => {
+                assert_eq!(qj.priority, 2);
+                assert!(matches!(
+                    qj.request,
+                    WorkerRequest::ExtractTitleBlockTextBatch { .. }
+                ));
+            }
+            _ => panic!("Expected prio 2 ExtractTitleBlockTextBatch fifth"),
+        }
+
+        // 4. bg_l2_queue last
+        match pop_next_bg_task(&mut q) {
+            Some(PooledTask::Render(rj)) => {
+                assert_eq!(rj.page_index, 99);
+            }
+            _ => panic!("Expected bg_l2_queue sixth"),
+        }
+
+        assert!(pop_next_bg_task(&mut q).is_none());
+    }
+
+    fn build_test_page(
+        page_number: u32,
+        page_w: f32,
+        page_h: f32,
+        non_ws: u32,
+        items: Vec<crate::pdfium_worker::DesktopTextItem>,
+    ) -> Option<PageSearchIndex> {
+        let res = DesktopPageTextResult {
+            page_number,
+            width: page_w,
+            height: page_h,
+            rotation: 0,
+            native_char_count: non_ws,
+            has_native_text: non_ws >= 12,
+            colors_hydrated: true,
+            text_items: items,
+        };
+        Some(crate::pdfium_worker::build_page_search_index_from_text_result(&res))
+    }
+
+    fn mk_text_item(
+        s: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        fs: f32,
+        angle_deg: f32,
+        has_eol: bool,
+    ) -> crate::pdfium_worker::DesktopTextItem {
+        crate::pdfium_worker::DesktopTextItem {
+            str: s.into(),
+            x,
+            y,
+            width: w,
+            height: fs,
+            font_size_pt: fs,
+            angle_deg,
+            font_name: "Arial".into(),
+            has_eol,
+            raw_width: w,
+            font_family: None,
+            is_bold: None,
+            is_italic: None,
+            color: None,
+        }
+    }
+
+    #[test]
+    fn smart_search_respects_leading_and_trailing_space_word_boundaries() {
+        let pages = vec![build_test_page(
+            1,
+            1000.0,
+            1000.0,
+            50,
+            vec![mk_text_item(
+                "floorplan planning (plan) plan.",
+                100.0,
+                100.0,
+                300.0,
+                10.0,
+                0.0,
+                false,
+            )],
+        )];
+
+        // Substring (no leading/trailing spaces) -> matches all 4 occurrences
+        let all = search_cached_pages_in_memory(&pages, "plan");
+        assert_eq!(all.matches.len(), 4);
+
+        // Leading space -> start boundary required (rejects "floorplan", matches "planning", "(plan)", "plan.")
+        let start_bound = search_cached_pages_in_memory(&pages, " plan");
+        let start_texts: Vec<&str> = start_bound.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(start_texts, vec!["plan", "plan", "plan"]);
+        assert!(start_bound.matches[0].x > 0.18); // skips "floorplan" at x=0.10
+
+        // Trailing space -> end boundary required (matches "floorplan", "(plan)", "plan.", rejects "planning")
+        let end_bound = search_cached_pages_in_memory(&pages, "plan ");
+        assert_eq!(end_bound.matches.len(), 3);
+        assert!(end_bound.matches[0].x < 0.18); // hits "floorplan"
+
+        // Both leading & trailing spaces -> whole-word match (only "(plan)" and "plan.")
+        let exact_word = search_cached_pages_in_memory(&pages, " plan ");
+        assert_eq!(exact_word.matches.len(), 2);
+    }
+
+    #[test]
+    fn smart_search_dehyphenates_line_breaks_and_handles_extra_or_missing_spaces() {
+        let pages = vec![build_test_page(
+            1,
+            1000.0,
+            1000.0,
+            80,
+            vec![
+                // Smart de-hyphenation across line break: "buil-\nding" -> "building"
+                mk_text_item("SEE BUIL-", 100.0, 100.0, 90.0, 10.0, 0.0, true),
+                mk_text_item("DING NOTES", 100.0, 114.0, 100.0, 10.0, 0.0, true),
+                // Line-break word bridging: "ONE\nBUILDING" -> "one building"
+                mk_text_item("MAIN ONE", 100.0, 200.0, 80.0, 10.0, 0.0, true),
+                mk_text_item("BUILDING AREA", 100.0, 214.0, 130.0, 10.0, 0.0, false),
+                // Spaced-out CAD tracking & concatenated runs in separate callouts
+                mk_text_item("BUI LDING", 500.0, 400.0, 90.0, 10.0, 0.0, false),
+                mk_text_item("ONEBUILDING", 500.0, 500.0, 110.0, 10.0, 0.0, false),
+            ],
+        )];
+
+        // "building" matches:
+        // 1. "buil-\nding"
+        // 2. "BUILDING" in "ONE\nBUILDING"
+        // 3. "BUI LDING"
+        // 4. "BUILDING" inside "ONEBUILDING"
+        let res_building = search_cached_pages_in_memory(&pages, "building");
+        assert_eq!(res_building.matches.len(), 4);
+        assert_eq!(res_building.matches[0].text, "building");
+        assert_eq!(res_building.matches[2].text, "bui lding");
+
+        // "buil " (requiring end word boundary) must NOT match de-hyphenated "buil-\nding"
+        let res_buil_word = search_cached_pages_in_memory(&pages, "buil ");
+        assert_eq!(res_buil_word.matches.len(), 0);
+
+        // "one building" matches both line-wrapped "ONE\nBUILDING" and compact "ONEBUILDING"
+        let res_one_building = search_cached_pages_in_memory(&pages, "one building");
+        assert_eq!(res_one_building.matches.len(), 2);
+        assert_eq!(res_one_building.matches[0].text, "one building");
+        assert_eq!(res_one_building.matches[1].text, "onebuilding");
+
+        // "onebuilding" also matches "ONE\nBUILDING" and "ONEBUILDING"
+        let res_compact_q = search_cached_pages_in_memory(&pages, "onebuilding");
+        assert_eq!(res_compact_q.matches.len(), 2);
+    }
+
+    #[test]
+    fn smart_search_matches_ligatures_fractions_primes_and_preserves_0_o_1_l() {
+        let pages = vec![
+            build_test_page(
+                1,
+                1000.0,
+                1000.0,
+                60,
+                vec![
+                    mk_text_item("ﬁre-prooﬁng oﬃce baﬄe ﬂoor", 100.0, 100.0, 260.0, 10.0, 0.0, false),
+                    mk_text_item("PIPE 12′–6½″ & ⅜″ PLATE", 100.0, 200.0, 240.0, 10.0, 0.0, false),
+                    mk_text_item("SHEET A101 ROOM O01", 100.0, 300.0, 200.0, 10.0, 0.0, false),
+                ],
+            ),
+            // Low-text scanned page (< 8 non-whitespace chars)
+            build_test_page(2, 1000.0, 1000.0, 3, vec![]),
+        ];
+
+        assert_eq!(
+            search_cached_pages_in_memory(&pages, "fireproofing").matches.len(),
+            1
+        );
+        assert_eq!(
+            search_cached_pages_in_memory(&pages, "office baffle").matches.len(),
+            1
+        );
+        assert_eq!(
+            search_cached_pages_in_memory(&pages, "12'-6 1/2\"").matches.len(),
+            1
+        );
+        assert_eq!(
+            search_cached_pages_in_memory(&pages, "3/8\"").matches.len(),
+            1
+        );
+
+        // Must NOT fold 0 <-> O or 1 <-> l/I
+        let exact_a101 = search_cached_pages_in_memory(&pages, "A101");
+        assert_eq!(exact_a101.matches.len(), 1);
+        assert_eq!(exact_a101.low_text_pages, vec![2]);
+        assert_eq!(search_cached_pages_in_memory(&pages, "AlOl").matches.len(), 0);
+        assert_eq!(search_cached_pages_in_memory(&pages, "A1O1").matches.len(), 0);
+    }
+
+    #[test]
+    fn numeral_and_word_expansion_converts_cardinals_ordinals_and_enforces_boundaries() {
+        // Verify converter round-trips across 0..999_999_999
+        for &n in &[0_u32, 1, 12, 20, 42, 100, 105, 1_000, 12_345, 1_000_000, 999_999_999] {
+            let words = number_to_words(n).unwrap();
+            let toks: Vec<&str> = words.split_whitespace().collect();
+            assert_eq!(parse_number_words_prefix(&toks), Some((n, toks.len())));
+        }
+
+        // Verify exact variant pairs
+        assert_eq!(
+            expand_search_query_variants("100"),
+            vec![
+                ("100".to_string(), false),
+                ("one hundred".to_string(), true),
+                ("a hundred".to_string(), true),
+            ]
+        );
+        assert_eq!(
+            expand_search_query_variants("one hundred"),
+            vec![
+                ("one hundred".to_string(), false),
+                ("100".to_string(), true),
+            ]
+        );
+        assert_eq!(
+            expand_search_query_variants("2 hour"),
+            vec![
+                ("2 hour".to_string(), false),
+                ("two hour".to_string(), true),
+            ]
+        );
+        assert_eq!(
+            expand_search_query_variants("1st floor"),
+            vec![
+                ("1st floor".to_string(), false),
+                ("first floor".to_string(), true),
+            ]
+        );
+
+        let pages = vec![build_test_page(
+            1,
+            1000.0,
+            1000.0,
+            120,
+            vec![
+                mk_text_item("100 PSI / ONE HUNDRED PSI / A HUNDRED PSI", 100.0, 100.0, 380.0, 10.0, 0.0, false),
+                mk_text_item("TWO-HOUR FIRE WALL & 2 HR PARTITION", 100.0, 200.0, 340.0, 10.0, 0.0, false),
+                mk_text_item("FIRST FLOOR PLAN / 1ST FLOOR / TWENTIETH LEVEL", 100.0, 300.0, 400.0, 10.0, 0.0, false),
+                mk_text_item("DONE ZONE A101 DETAIL 1 - ROOF", 100.0, 400.0, 300.0, 10.0, 0.0, false),
+            ],
+        )];
+
+        let m_100 = search_cached_pages_in_memory(&pages, "100");
+        let texts_100: Vec<&str> = m_100.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts_100, vec!["100", "one hundred", "a hundred"]);
+
+        let m_one_hundred = search_cached_pages_in_memory(&pages, "one hundred");
+        let texts_oh: Vec<&str> = m_one_hundred.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts_oh, vec!["100", "one hundred"]);
+
+        let m_2hr = search_cached_pages_in_memory(&pages, "2 hour");
+        assert_eq!(m_2hr.matches.len(), 1);
+        assert_eq!(m_2hr.matches[0].text, "two-hour");
+
+        let m_1st = search_cached_pages_in_memory(&pages, "1st floor");
+        let texts_1st: Vec<&str> = m_1st.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts_1st, vec!["first floor", "1st floor"]);
+
+        let m_20th = search_cached_pages_in_memory(&pages, "20th level");
+        assert_eq!(m_20th.matches.len(), 1);
+        assert_eq!(m_20th.matches[0].text, "twentieth level");
+
+        // Boundary safety: converted "one" from query "1" MUST NOT match inside "DONE" or "ZONE" (at y=0.40);
+        // the only "one" match is the standalone word "ONE" in "ONE HUNDRED PSI" on line 1 (y ~ 0.10).
+        let m_digit_1 = search_cached_pages_in_memory(&pages, "1");
+        let word_one_hits: Vec<&DesktopSearchMatch> =
+            m_digit_1.matches.iter().filter(|m| m.text == "one").collect();
+        assert_eq!(word_one_hits.len(), 1);
+        assert!(word_one_hits[0].y < 0.15);
+
+        let done_zone_only = vec![build_test_page(
+            1,
+            1000.0,
+            1000.0,
+            20,
+            vec![mk_text_item("DONE ZONE PHONED", 100.0, 100.0, 180.0, 10.0, 0.0, false)],
+        )];
+        assert_eq!(search_cached_pages_in_memory(&done_zone_only, "1").matches.len(), 0);
+
+        // Boundary safety: "one" matches "ONE" in "ONE HUNDRED" and converted "1" in "DETAIL 1",
+        // and without leading space "one" matches substring "one" in "DONE"/"ZONE",
+        // while converted "1" MUST NOT match inside "A101", "100", or "1ST"!
+        let m_word_one = search_cached_pages_in_memory(&pages, " one ");
+        let texts_word_one: Vec<&str> = m_word_one.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts_word_one, vec!["one", "1"]);
+    }
+
+    #[test]
+    fn cad_column_gap_rejection_and_proportional_sub_rects_horizontal_and_vertical() {
+        let pages = vec![build_test_page(
+            1,
+            1000.0,
+            1000.0,
+            60,
+            vec![
+                // Two unrelated CAD callouts on opposite sides of the sheet (gap = 700pt >> 30pt)
+                mk_text_item("NORTH", 100.0, 200.0, 50.0, 10.0, 0.0, false),
+                mk_text_item("ELEVATION", 800.0, 200.0, 90.0, 10.0, 0.0, false),
+                // 10-char horizontal run from x=0.10 to x=0.30 (width = 200pt -> 0.20)
+                mk_text_item("ABCDEFGHIJ", 100.0, 500.0, 200.0, 10.0, 0.0, false),
+                // 10-char -90 deg vertical title-block run from y=800 upward to y=600 (height span = 200pt -> 0.20)
+                mk_text_item("0123456789", 950.0, 800.0, 200.0, 10.0, -90.0, false),
+            ],
+        )];
+
+        // Must NOT bridge across wide CAD column gap
+        assert_eq!(
+            search_cached_pages_in_memory(&pages, "north elevation").matches.len(),
+            0
+        );
+
+        // Horizontal proportional sub-rect: "FGHIJ" is second half [5..10] of x=0.10..0.30 -> x=0.20..0.30
+        let h_hit = search_cached_pages_in_memory(&pages, "fghij");
+        assert_eq!(h_hit.matches.len(), 1);
+        assert!((h_hit.matches[0].x - 0.20).abs() < 0.005);
+        assert!((h_hit.matches[0].width - 0.10).abs() < 0.005);
+
+        // Vertical -90 deg (bottom-to-top) proportional sub-rect:
+        // Run spans y=0.60..0.80 reading bottom-to-top, so "01234" [0..5] is bottom half y=0.70..0.80
+        // and "56789" [5..10] is top half y=0.60..0.70!
+        let v_bot = search_cached_pages_in_memory(&pages, "01234");
+        assert_eq!(v_bot.matches.len(), 1);
+        assert!((v_bot.matches[0].y - 0.70).abs() < 0.005);
+        assert!((v_bot.matches[0].height - 0.10).abs() < 0.005);
+
+        let v_top = search_cached_pages_in_memory(&pages, "56789");
+        assert_eq!(v_top.matches.len(), 1);
+        assert!((v_top.matches[0].y - 0.60).abs() < 0.005);
+        assert!((v_top.matches[0].height - 0.10).abs() < 0.005);
+    }
+
+    #[test]
+    fn search_index_cache_clears_older_revisions_and_unregistered_docs() {
+        let state = make_headless_state();
+        state
+            .register_doc("blueprint".into(), 1, DocSource::Path(PathBuf::from("a.pdf")))
+            .unwrap();
+        state
+            .search_index_cache
+            .lock()
+            .unwrap()
+            .insert(("blueprint".into(), 1), vec![None; 10]);
+        state
+            .search_index_cache
+            .lock()
+            .unwrap()
+            .insert(("other".into(), 1), vec![None; 4]);
+
+        // Re-registering "blueprint" at revision 2 evicts revision 1 but preserves rev 2 & "other"
+        state
+            .register_doc("blueprint".into(), 2, DocSource::Path(PathBuf::from("a.pdf")))
+            .unwrap();
+        state
+            .search_index_cache
+            .lock()
+            .unwrap()
+            .insert(("blueprint".into(), 2), vec![None; 10]);
+        {
+            let guard = state.search_index_cache.lock().unwrap();
+            assert!(!guard.contains_key(&("blueprint".into(), 1)));
+            assert!(guard.contains_key(&("blueprint".into(), 2)));
+            assert!(guard.contains_key(&("other".into(), 1)));
+        }
+
+        // Unregistering "blueprint" clears all revisions of "blueprint"
+        state.unregister_doc("blueprint").unwrap();
+        {
+            let guard = state.search_index_cache.lock().unwrap();
+            assert!(!guard.contains_key(&("blueprint".into(), 2)));
+            assert!(guard.contains_key(&("other".into(), 1)));
+        }
+    }
+
+    #[test]
+    fn search_index_progress_emits_monotonic_chunk_counts_final_done_and_cached_prewarm() {
+        let events: Arc<Mutex<Vec<SearchIndexProgressPayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let cb: SearchProgressCallback = Arc::new(move |payload| {
+            events_sink.lock().unwrap().push(payload);
+        });
+
+        let mut cache: HashMap<(String, u32), Vec<Option<PageSearchIndex>>> = HashMap::new();
+        cache.insert(("plan-set".into(), 3), vec![None; 40]);
+
+        let make_batch = |range: std::ops::RangeInclusive<u32>| SearchPageIndexBatchResult {
+            page_count: 40,
+            pages: range
+                .map(|p| PageSearchIndex {
+                    page_number: p,
+                    non_whitespace_chars: 10,
+                    runs: Vec::new(),
+                })
+                .collect(),
+        };
+
+        // Chunk 1 (pages 1..=16)
+        store_search_batch_and_emit(&mut cache, "plan-set", 3, make_batch(1..=16), Some(&cb));
+        // Chunk 3 out-of-order (pages 33..=40)
+        store_search_batch_and_emit(&mut cache, "plan-set", 3, make_batch(33..=40), Some(&cb));
+        // Duplicate chunk 1 (e.g. overlapping prio-1 batch finishing after prio-0) -> must NOT re-emit
+        store_search_batch_and_emit(&mut cache, "plan-set", 3, make_batch(1..=16), Some(&cb));
+        // Final missing chunk 2 (pages 17..=32) -> hits 40/40 done: true
+        store_search_batch_and_emit(&mut cache, "plan-set", 3, make_batch(17..=32), Some(&cb));
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                SearchIndexProgressPayload {
+                    doc_key: "plan-set".into(),
+                    revision: 3,
+                    indexed_pages: 16,
+                    total_pages: 40,
+                    done: false,
+                },
+                SearchIndexProgressPayload {
+                    doc_key: "plan-set".into(),
+                    revision: 3,
+                    indexed_pages: 24,
+                    total_pages: 40,
+                    done: false,
+                },
+                SearchIndexProgressPayload {
+                    doc_key: "plan-set".into(),
+                    revision: 3,
+                    indexed_pages: 40,
+                    total_pages: 40,
+                    done: true,
+                },
+            ]
+        );
+
+        // Verify exact camelCase JSON keys
+        let json_val = serde_json::to_value(recorded.last().unwrap()).unwrap();
+        assert_eq!(json_val["docKey"], "plan-set");
+        assert_eq!(json_val["revision"], 3);
+        assert_eq!(json_val["indexedPages"], 40);
+        assert_eq!(json_val["totalPages"], 40);
+        assert_eq!(json_val["done"], true);
+
+        // Verify immediate done: true when ensure_search_index_cached is called with emit_if_already_cached = true
+        let state = make_headless_state();
+        *state.search_index_cache.lock().unwrap() = cache;
+        events.lock().unwrap().clear();
+
+        tauri::async_runtime::block_on(state.ensure_search_index_cached(
+            Some(cb.clone()),
+            "plan-set",
+            3,
+            1,
+            true,
+        ))
+        .unwrap();
+
+        let prewarm_cached_events = events.lock().unwrap().clone();
+        assert_eq!(
+            prewarm_cached_events,
+            vec![SearchIndexProgressPayload {
+                doc_key: "plan-set".into(),
+                revision: 3,
+                indexed_pages: 40,
+                total_pages: 40,
+                done: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn vector_line_query_priority_routes_high_ahead_of_prefetch_and_default_behind_prefetch() {
+        assert_eq!(resolve_vector_lines_query_priority(Some("high")), 0);
+        assert_eq!(resolve_vector_lines_query_priority(Some("HIGH")), 0);
+        assert_eq!(resolve_vector_lines_query_priority(Some("low")), 2);
+        assert_eq!(resolve_vector_lines_query_priority(None), 2);
+
+        let state = make_headless_state();
+
+        // Low-priority background vector prefetch -> priority 2
+        let _rx_bg_vec = state
+            .enqueue_query(
+                "doc".into(),
+                1,
+                resolve_vector_lines_query_priority(None),
+                WorkerRequest::ExtractPageVectorLines {
+                    doc_key: "doc".into(),
+                    revision: 1,
+                    page_index: 4,
+                },
+            )
+            .unwrap();
+
+        // Ring 1-2 tile prefetch
+        state
+            .enqueue_prefetch("doc".into(), 1, 1, 512, 512, None, 1)
+            .unwrap();
+
+        // Active-page snapping vector extraction ("high") -> priority 0
+        let _rx_fg_vec = state
+            .enqueue_query(
+                "doc".into(),
+                1,
+                resolve_vector_lines_query_priority(Some("high")),
+                WorkerRequest::ExtractPageVectorLines {
+                    doc_key: "doc".into(),
+                    revision: 1,
+                    page_index: 0,
+                },
+            )
+            .unwrap();
+
+        let mut q = state.queues.0.lock().unwrap();
+
+        // 1. Active-page vector extraction (priority 0) pops BEFORE tile prefetch
+        match pop_next_bg_task(&mut q) {
+            Some(PooledTask::Query(qj)) => {
+                assert_eq!(qj.priority, 0);
+                assert!(matches!(
+                    qj.request,
+                    WorkerRequest::ExtractPageVectorLines { page_index: 0, .. }
+                ));
+            }
+            _ => panic!("Expected priority 0 ExtractPageVectorLines first"),
+        }
+
+        // 2. Ring 1-2 tile prefetch pops second
+        match pop_next_bg_task(&mut q) {
+            Some(PooledTask::Render(rj)) => {
+                assert_eq!(rj.page_index, 1);
+                assert!(rj.is_prefetch());
+            }
+            _ => panic!("Expected tile prefetch second"),
+        }
+
+        // 3. Background vector prefetch (priority 2) pops AFTER tile prefetch
+        match pop_next_bg_task(&mut q) {
+            Some(PooledTask::Query(qj)) => {
+                assert_eq!(qj.priority, 2);
+                assert!(matches!(
+                    qj.request,
+                    WorkerRequest::ExtractPageVectorLines { page_index: 4, .. }
+                ));
+            }
+            _ => panic!("Expected priority 2 ExtractPageVectorLines third"),
+        }
     }
 }

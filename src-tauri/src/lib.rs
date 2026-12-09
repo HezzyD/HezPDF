@@ -5,7 +5,11 @@ mod desktop_print;
 mod desktop_render;
 mod pdfium_worker;
 
-pub use desktop_render::{DesktopFastOpenPdfInfo, FastOpenPageDim};
+pub use desktop_render::{
+    DesktopDocOutlineAndLabelsResult, DesktopFastOpenPdfInfo, DesktopPageTextResult,
+    DesktopPageVectorLinesResult, DesktopSearchDocumentResult, DesktopVectorLine, FastOpenPageDim,
+    SearchIndexProgressPayload,
+};
 pub use pdfium_worker::run_pdfium_worker;
 
 use serde::{Deserialize, Serialize};
@@ -1921,6 +1925,140 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     return buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   }
 
+  async function extractPageText(params) {
+    const p = params || {};
+    return await tauriInvoke('desktop_extract_page_text', {
+      docKey: String(p.docKey),
+      revision: Number(p.revision) >>> 0,
+      pageIndex: Number(p.pageIndex) >>> 0,
+    });
+  }
+
+  async function extractPageVectorLines(params) {
+    const p = params || {};
+    return await tauriInvoke('desktop_extract_page_vector_lines', {
+      docKey: String(p.docKey),
+      revision: Number(p.revision) >>> 0,
+      pageIndex: Number(p.pageIndex) >>> 0,
+      priority: p.priority != null ? String(p.priority) : null,
+    });
+  }
+
+  async function extractTitleBlockTextBatch(params) {
+    const p = params || {};
+    const rawIndices = Array.isArray(p.pageIndices) ? p.pageIndices : [];
+    return await tauriInvoke('desktop_extract_title_block_text_batch', {
+      docKey: String(p.docKey),
+      revision: Number(p.revision) >>> 0,
+      pageIndices: rawIndices.map((idx) => Number(idx) >>> 0),
+    });
+  }
+
+  async function getDocOutlineAndLabels(params) {
+    const p = params || {};
+    return await tauriInvoke('desktop_get_doc_outline_and_labels', {
+      docKey: String(p.docKey),
+      revision: Number(p.revision) >>> 0,
+    });
+  }
+
+  async function prewarmSearchIndex(params, maybeRevision) {
+    const isObj = params && typeof params === 'object';
+    const docKey = isObj ? params.docKey : params;
+    const revision = isObj ? params.revision : maybeRevision;
+    return await tauriInvoke('desktop_prewarm_search_index', {
+      docKey: String(docKey),
+      revision: Number(revision) >>> 0,
+    });
+  }
+
+  async function searchDocument(params) {
+    const p = params || {};
+    return await tauriInvoke('desktop_search_document', {
+      docKey: String(p.docKey),
+      revision: Number(p.revision) >>> 0,
+      query: String(p.query ?? ''),
+      caseSensitive: Boolean(p.caseSensitive),
+    });
+  }
+
+  function onSearchIndexProgress(cb) {
+    if (typeof cb !== 'function') {
+      return function () {};
+    }
+    let disposed = false;
+    let unlistenFn = null;
+    const tauriEvent = window.__TAURI__ && window.__TAURI__.event;
+    if (tauriEvent && typeof tauriEvent.listen === 'function') {
+      Promise.resolve(
+        tauriEvent.listen('search-index-progress', function (e) {
+          if (disposed || !e) return;
+          try {
+            cb(e.payload);
+          } catch (err) {
+            console.error('Error in onSearchIndexProgress listener:', err);
+          }
+        })
+      )
+        .then(function (fn) {
+          if (disposed) {
+            if (typeof fn === 'function') fn();
+          } else {
+            unlistenFn = fn;
+          }
+        })
+        .catch(function (err) {
+          console.error('Failed to attach search-index-progress listener:', err);
+        });
+    } else if (
+      window.__TAURI_INTERNALS__ &&
+      typeof window.__TAURI_INTERNALS__.invoke === 'function' &&
+      typeof window.__TAURI_INTERNALS__.transformCallback === 'function'
+    ) {
+      const handlerId = window.__TAURI_INTERNALS__.transformCallback(function (e) {
+        if (disposed || !e) return;
+        try {
+          cb(e.payload);
+        } catch (err) {
+          console.error('Error in onSearchIndexProgress listener:', err);
+        }
+      });
+      window.__TAURI_INTERNALS__
+        .invoke('plugin:event|listen', {
+          event: 'search-index-progress',
+          target: { kind: 'Any' },
+          handler: handlerId,
+        })
+        .then(function (eventId) {
+          const fn = function () {
+            window.__TAURI_INTERNALS__
+              .invoke('plugin:event|unlisten', {
+                event: 'search-index-progress',
+                eventId: eventId,
+              })
+              .catch(function () {});
+          };
+          if (disposed) {
+            fn();
+          } else {
+            unlistenFn = fn;
+          }
+        })
+        .catch(function (err) {
+          console.error('Failed to attach search-index-progress listener:', err);
+        });
+    }
+    return function unlisten() {
+      if (disposed) return;
+      disposed = true;
+      if (typeof unlistenFn === 'function') {
+        const fn = unlistenFn;
+        unlistenFn = null;
+        fn();
+      }
+    };
+  }
+
   const currentLabel = window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
 
   window.__HEZPDF_DESKTOP__ = Object.assign(window.__HEZPDF_DESKTOP__ || {}, {
@@ -1973,6 +2111,13 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     setRenderCacheBudgetMb,
     prefetchPageRegion,
     cancelRenderPrefetch,
+    extractPageText,
+    extractPageVectorLines,
+    extractTitleBlockTextBatch,
+    getDocOutlineAndLabels,
+    prewarmSearchIndex,
+    searchDocument,
+    onSearchIndexProgress,
   });
 })();
 "#;
@@ -2182,7 +2327,13 @@ pub fn run() {
             desktop_render::desktop_render_page_webp,
             desktop_render::desktop_render_set_cache_budget_mb,
             desktop_render::desktop_render_prefetch_region,
-            desktop_render::desktop_render_cancel_prefetch
+            desktop_render::desktop_render_cancel_prefetch,
+            desktop_render::desktop_extract_page_text,
+            desktop_render::desktop_extract_page_vector_lines,
+            desktop_render::desktop_extract_title_block_text_batch,
+            desktop_render::desktop_get_doc_outline_and_labels,
+            desktop_render::desktop_prewarm_search_index,
+            desktop_render::desktop_search_document
         ])
         .setup(|app| {
             desktop_email::clear_temp_email_dir_internal();
