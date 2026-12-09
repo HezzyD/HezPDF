@@ -35,7 +35,11 @@ import {
 } from '../utils/splitPdfExport';
 import { OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
 import { getDesktopBridge } from '../utils/desktopBridge';
-import { getViewportAndRibbonBounds } from '../utils/uiSnapRegistry';
+import {
+  BOTTOM_VIEWPORT_MARGIN_PX,
+  computeTopCenterModalPosition,
+} from '../utils/uiSnapRegistry';
+import { ModalResizeHandles, useModalResize } from '../hooks/useModalResize';
 import { useUiPanelSnap } from '../hooks/useUiPanelSnap';
 
 type ExportScopeMode = 'all' | 'queue' | 'custom';
@@ -85,20 +89,10 @@ function loadSavedFillerWordsInput(): string {
 
 function computeCenteredPosition(
   width: number,
-  height: number
+  height: number,
+  isBottomDocked = false
 ): { x: number; y: number } {
-  const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
-  const topBound = ribbonBottom > 0 ? ribbonBottom : 36;
-  const availH = Math.max(120, vh - topBound);
-  const rawX = Math.round((vw - width) / 2);
-  const rawY = Math.round(topBound + (availH - height) / 2);
-  const maxX = Math.max(0, vw - width);
-  const minY = Math.min(topBound, Math.max(0, vh - height));
-  const maxY = Math.max(minY, vh - height);
-  return {
-    x: Math.round(Math.max(0, Math.min(maxX, rawX))),
-    y: Math.round(Math.max(minY, Math.min(maxY, rawY))),
-  };
+  return computeTopCenterModalPosition(width, height, isBottomDocked);
 }
 
 export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps> = ({
@@ -167,18 +161,10 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
     w: typeof window !== 'undefined' ? window.innerWidth : 1280,
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
   }));
-  const [size, setSize] = useState<{ width: number; height: number | null }>({
-    width: DEFAULT_WIDGET_WIDTH,
-    height: null,
-  });
-  const sizeRef = useRef(size);
-  sizeRef.current = size;
-
   const [position, setPosition] = useState<{ x: number; y: number }>(() =>
     computeCenteredPosition(DEFAULT_WIDGET_WIDTH, 560)
   );
   const [isDragging, setIsDragging] = useState<boolean>(false);
-  const [isResizing, setIsResizing] = useState<boolean>(false);
 
   const dragRef = useRef<{
     startX: number;
@@ -187,13 +173,28 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
     origY: number;
   } | null>(null);
 
-  const resizeRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    startWidth: number;
-    startHeight: number;
-  } | null>(null);
+  const commitAnchorBridgeRef = useRef<
+    ((overrideRect?: { x: number; y: number; width?: number; height?: number }) => void) | undefined
+  >(undefined);
+
+  const {
+    size,
+    isBottomDocked,
+    handleResizePointerDown,
+    resetSize,
+    modalSizeStyle,
+  } = useModalResize({
+    id: 'export-individual-pdfs-modal',
+    panelRef: widgetRef,
+    open,
+    position,
+    setPosition,
+    defaultSize: { width: DEFAULT_WIDGET_WIDTH, height: 560 },
+    initialAutoHeight: true,
+    minWidth: MIN_WIDGET_WIDTH,
+    minHeight: MIN_WIDGET_HEIGHT,
+    commitCurrentAnchor: (overrideRect) => commitAnchorBridgeRef.current?.(overrideRect),
+  });
 
   const {
     touchingEdges,
@@ -208,9 +209,11 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
     panelRef: widgetRef,
     isModalWithBackdrop: false,
     persistAnchor: false,
+    initialPlacement: 'top-center',
+    isBottomDocked,
     defaultSize: {
-      width: size.width,
-      height: size.height ?? 560,
+      width: DEFAULT_WIDGET_WIDTH,
+      height: 560,
     },
     position,
     onPositionChange: (pos) => {
@@ -218,7 +221,9 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
     },
   });
 
-  // True viewport centering + mode defaults ONLY when open transitions false -> true
+  commitAnchorBridgeRef.current = commitCurrentAnchor;
+
+  // Mode defaults ONLY when open transitions false -> true
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
@@ -244,27 +249,8 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
       setOutputMode('per-page');
       setScopeMode('all');
     }
-
-    const rafId = window.requestAnimationFrame(() => {
-      const winW = window.innerWidth;
-      const winH = window.innerHeight;
-      setViewportSize({ w: winW, h: winH });
-      const rect = widgetRef.current?.getBoundingClientRect();
-      const w =
-        rect?.width && rect.width > 0
-          ? rect.width
-          : Math.min(sizeRef.current.width, Math.max(320, winW - 24));
-      const h =
-        rect?.height && rect.height > 0
-          ? rect.height
-          : Math.min(DEFAULT_MAX_AUTO_HEIGHT, Math.max(340, winH - 32));
-      const centered = computeCenteredPosition(w, h);
-      setPosition(centered);
-      commitCurrentAnchor({ x: centered.x, y: centered.y, width: w, height: h });
-    });
-
-    return () => window.cancelAnimationFrame(rafId);
-  }, [open, isBlueprintMode, initialCustomRange, commitCurrentAnchor]);
+    setViewportSize({ w: window.innerWidth, h: window.innerHeight });
+  }, [open, isBlueprintMode, initialCustomRange]);
 
   // Track viewport size on window resize (position anchor memory is managed by useUiPanelSnap)
   useEffect(() => {
@@ -300,45 +286,10 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
     };
   }, [isDragging, applyDrag, endDrag]);
 
-  // Bottom-right corner resize pointer listeners
-  useEffect(() => {
-    if (!isResizing) return;
-    const handlePointerMove = (e: PointerEvent) => {
-      const rs = resizeRef.current;
-      if (!rs || e.pointerId !== rs.pointerId) return;
-      const winW = window.innerWidth;
-      const winH = window.innerHeight;
-      const maxW = Math.max(MIN_WIDGET_WIDTH, winW - 24);
-      const maxH = Math.max(MIN_WIDGET_HEIGHT, winH - 24);
-      const nextW = Math.round(
-        Math.max(MIN_WIDGET_WIDTH, Math.min(maxW, rs.startWidth + (e.clientX - rs.startX)))
-      );
-      const nextH = Math.round(
-        Math.max(MIN_WIDGET_HEIGHT, Math.min(maxH, rs.startHeight + (e.clientY - rs.startY)))
-      );
-      setSize({ width: nextW, height: nextH });
-    };
-    const handlePointerUp = (e: PointerEvent) => {
-      const rs = resizeRef.current;
-      if (!rs || e.pointerId !== rs.pointerId) return;
-      resizeRef.current = null;
-      setIsResizing(false);
-      commitCurrentAnchor();
-    };
-    window.addEventListener('pointermove', handlePointerMove);
-    window.addEventListener('pointerup', handlePointerUp);
-    window.addEventListener('pointercancel', handlePointerUp);
-    return () => {
-      window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerup', handlePointerUp);
-      window.removeEventListener('pointercancel', handlePointerUp);
-    };
-  }, [isResizing, commitCurrentAnchor]);
-
   const handleHeaderMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('button, input, select, textarea, a')) return;
+    if (target?.closest('button, input, select, textarea, a, [data-no-drag="true"]')) return;
     e.preventDefault();
     const rect = widgetRef.current?.getBoundingClientRect();
     const origX = rect ? rect.left : position.x;
@@ -351,21 +302,6 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
     };
     beginDrag(origX, origY);
     setIsDragging(true);
-  };
-
-  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const rect = widgetRef.current?.getBoundingClientRect();
-    resizeRef.current = {
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      startWidth: rect?.width ? Math.round(rect.width) : size.width,
-      startHeight: rect?.height ? Math.round(rect.height) : 540,
-    };
-    setIsResizing(true);
   };
 
   const hasDesktopFolderExport = useMemo(() => {
@@ -786,12 +722,16 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
     ? `Export ZIP (${entries.length} PDF${entries.length === 1 ? '' : 's'})`
     : `Choose Folder & Export (${entries.length} PDF${entries.length === 1 ? '' : 's'})`;
 
-  const effectiveWidth = Math.min(size.width, Math.max(320, viewportSize.w - 24));
-  const maxAutoHeight = Math.min(DEFAULT_MAX_AUTO_HEIGHT, Math.max(MIN_WIDGET_HEIGHT, viewportSize.h - 32));
-  const effectiveHeightStyle: React.CSSProperties =
-    size.height !== null
-      ? { height: `${Math.min(size.height, Math.max(MIN_WIDGET_HEIGHT, viewportSize.h - 24))}px` }
-      : { maxHeight: `${maxAutoHeight}px` };
+  const effectiveWidth = Math.min(size.width, Math.max(320, viewportSize.w - 16));
+  const safeBottomMaxH = Math.max(
+    MIN_WIDGET_HEIGHT,
+    viewportSize.h - Math.max(0, position.y) - BOTTOM_VIEWPORT_MARGIN_PX
+  );
+  const effectiveHeightStyle: React.CSSProperties = {
+    ...modalSizeStyle,
+    width: `${effectiveWidth}px`,
+    maxHeight: `${safeBottomMaxH}px`,
+  };
 
   const peekEntries = entries.slice(0, 3);
   const remainingPeekCount = Math.max(0, entries.length - peekEntries.length);
@@ -808,7 +748,6 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
           style={{
             left: `${position.x}px`,
             top: `${position.y}px`,
-            width: `${effectiveWidth}px`,
             ...effectiveHeightStyle,
             ...(flatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
             ...(flatCorners.tr ? { borderTopRightRadius: 0 } : {}),
@@ -1855,26 +1794,6 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
                 )}
               </div>
             )}
-
-            {/* Bottom-Right Corner Resize Handle */}
-            <div
-              onPointerDown={handleResizePointerDown}
-              title="Drag to resize"
-              aria-label="Resize Split & Batch Export widget"
-              className="absolute right-0.5 bottom-0.5 w-4 h-4 cursor-nwse-resize flex items-end justify-end p-0.5 text-slate-400 hover:text-blue-600 transition-colors select-none"
-            >
-              <svg
-                viewBox="0 0 12 12"
-                className="w-2.5 h-2.5 pointer-events-none"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              >
-                <line x1="10" y1="4" x2="4" y2="10" />
-                <line x1="10" y1="8" x2="8" y2="10" />
-              </svg>
-            </div>
           </div>
 
           {/* Persistent muted accent seam line along any touching edge */}
@@ -1902,6 +1821,12 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
               className="pointer-events-none absolute top-0 bottom-0 right-0 w-[1.5px] bg-blue-500/60 z-30"
             />
           )}
+
+          <ModalResizeHandles
+            onResizePointerDown={handleResizePointerDown}
+            onDoubleClickReset={resetSize}
+            label="Resize Split & Batch Export widget"
+          />
         </div>
       )}
     </OverlayPortal>

@@ -47,6 +47,7 @@ import { parsePageRange } from '../utils/pdfOperations';
 import { buildSmartExtractFilename } from '../utils/splitPdfExport';
 import { OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
 import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
+import { ModalResizeHandles } from '../hooks/useModalResize';
 import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 import {
   AttachmentPreviewModal,
@@ -1096,11 +1097,15 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     panelRef: modalPanelRef,
     touchingEdges: modalTouchingEdges,
     handleHeaderPointerDown,
+    handleResizePointerDown,
+    resetSize,
     panelPositionStyle,
   } = useDraggableModalWindow({
     id: `email-compress-modal-${activeTabId}`,
     open: isVisible,
     defaultSize: { width: 576, height: 560 },
+    minWidth: 380,
+    minHeight: 320,
     persistAnchor: false,
   });
 
@@ -5164,7 +5169,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             ...panelPositionStyle,
             zIndex: Math.max(zIndex, OVERLAY_TIER_Z.BASE),
           }}
-          className={`fixed pointer-events-auto w-[min(576px,calc(100vw-24px))] max-h-[calc(100vh-64px)] bg-white rounded-xl shadow-2xl flex flex-col overflow-hidden transition-colors ${
+          className={`fixed pointer-events-auto bg-white rounded-xl shadow-2xl flex flex-col overflow-hidden transition-colors ${
             isModalDragHovering
               ? step === 2 && !showAllSettings
                 ? 'border-2 border-amber-400 ring-4 ring-amber-400/25'
@@ -6863,6 +6868,11 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
               </div>
             )}
             <UiSnapTouchSeams touchingEdges={modalTouchingEdges} />
+            <ModalResizeHandles
+              onResizePointerDown={handleResizePointerDown}
+              onDoubleClickReset={resetSize}
+              label="Resize Email & Compress PDF"
+            />
         </div>
       )}
     </OverlayPortal>

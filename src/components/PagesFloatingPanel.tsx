@@ -93,7 +93,7 @@ interface PagesFloatingPanelProps {
   isCollapsed: boolean;
   thumbnailCache: Map<string, CachedGroupThumbnail>;
   onDragMove: (x: number, y: number) => void;
-  onResize?: (next: { width: number; height: number; x?: number }) => void;
+  onResize?: (next: { width: number; height: number; x?: number; y?: number }) => void;
   onDockBack: () => void;
   onTogglePin: () => void;
   onToggleCollapse: () => void;
@@ -280,7 +280,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   }, []);
 
   // Panel resize state (edge & corner dragging)
-  type ResizeDir = 'e' | 's' | 'se' | 'w' | 'sw';
+  type ResizeDir = 'e' | 's' | 'se' | 'w' | 'sw' | 'n' | 'ne' | 'nw';
   const [viewportBounds, setViewportBounds] = useState<{ w: number; h: number }>(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth : 1280,
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
@@ -290,6 +290,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     width: number;
     height: number;
     x?: number;
+    y?: number;
   } | null>(null);
   const resizeDragRef = useRef<{
     dir: ResizeDir;
@@ -302,7 +303,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     origHeight: number;
     savedHeight: number;
   } | null>(null);
-  const latestResizeRef = useRef<{ width: number; height: number; x?: number } | null>(null);
+  const latestResizeRef = useRef<{ width: number; height: number; x?: number; y?: number } | null>(null);
   const onResizeRef = useRef(onResize);
   onResizeRef.current = onResize;
 
@@ -1588,8 +1589,9 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
       let nextWidth = d.origWidth;
       let nextHeight = d.savedHeight;
       let nextX: number | undefined;
+      let nextY: number | undefined;
 
-      if (d.dir === 'e' || d.dir === 'se') {
+      if (d.dir.includes('e')) {
         const maxRightW = Math.max(
           MIN_PAGES_PANEL_WIDTH,
           Math.min(MAX_PAGES_PANEL_WIDTH, winW - d.origX - 8)
@@ -1597,7 +1599,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
         nextWidth = Math.round(
           Math.max(MIN_PAGES_PANEL_WIDTH, Math.min(maxRightW, d.origWidth + dx))
         );
-      } else if (d.dir === 'w' || d.dir === 'sw') {
+      } else if (d.dir.includes('w')) {
         const rightEdge = d.origX + d.origWidth;
         const maxLeftW = Math.max(
           MIN_PAGES_PANEL_WIDTH,
@@ -1609,20 +1611,31 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
         nextX = Math.round(Math.max(8, rightEdge - nextWidth));
       }
 
-      if (d.dir === 's' || d.dir === 'se' || d.dir === 'sw') {
+      if (d.dir.includes('s')) {
         const maxBottomH = Math.max(
           MIN_PAGES_PANEL_HEIGHT,
-          Math.min(MAX_PAGES_PANEL_HEIGHT, winH - d.origY - 12)
+          Math.min(MAX_PAGES_PANEL_HEIGHT, winH - d.origY - 8)
         );
         nextHeight = Math.round(
           Math.max(MIN_PAGES_PANEL_HEIGHT, Math.min(maxBottomH, d.origHeight + dy))
         );
+      } else if (d.dir.includes('n')) {
+        const bottomEdge = d.origY + d.origHeight;
+        const maxTopH = Math.max(
+          MIN_PAGES_PANEL_HEIGHT,
+          Math.min(MAX_PAGES_PANEL_HEIGHT, bottomEdge)
+        );
+        nextHeight = Math.round(
+          Math.max(MIN_PAGES_PANEL_HEIGHT, Math.min(maxTopH, d.origHeight - dy))
+        );
+        nextY = Math.round(Math.max(0, bottomEdge - nextHeight));
       }
 
       const next = {
         width: nextWidth,
         height: nextHeight,
         ...(nextX !== undefined ? { x: nextX } : {}),
+        ...(nextY !== undefined ? { y: nextY } : {}),
       };
       latestResizeRef.current = next;
       setResizePreview(next);
@@ -1639,9 +1652,12 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
       if (committed) {
         onResizeRef.current?.(committed);
         if (isDetached) {
+          if (committed.x !== undefined || committed.y !== undefined) {
+            onDragMove(committed.x ?? position.x, committed.y ?? position.y);
+          }
           commitCurrentAnchor({
             x: committed.x ?? position.x,
-            y: position.y,
+            y: committed.y ?? position.y,
             width: committed.width,
             height: isCollapsed ? 38 : committed.height,
           });
@@ -1662,13 +1678,14 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   const savedWidth = width ?? DEFAULT_PAGES_PANEL_WIDTH;
   const savedHeight = height ?? DEFAULT_PAGES_PANEL_HEIGHT;
   const activeLeft = resizePreview?.x ?? position.x;
+  const activeTop = resizePreview?.y ?? position.y;
   const maxAllowedW = Math.max(
     MIN_PAGES_PANEL_WIDTH,
     Math.min(MAX_PAGES_PANEL_WIDTH, viewportBounds.w - 16)
   );
   const maxAllowedH = Math.max(
     MIN_PAGES_PANEL_HEIGHT,
-    Math.min(MAX_PAGES_PANEL_HEIGHT, viewportBounds.h - position.y - 12)
+    Math.min(MAX_PAGES_PANEL_HEIGHT, viewportBounds.h - Math.max(0, activeTop) - 8)
   );
   const effectiveWidth = Math.round(
     Math.max(MIN_PAGES_PANEL_WIDTH, Math.min(maxAllowedW, resizePreview?.width ?? savedWidth))
@@ -1953,7 +1970,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
           data-overlay-floating="true"
           onPointerDownCapture={bringToFront}
           style={{
-            top: position.y,
+            top: activeTop,
             left: activeLeft,
             width: effectiveWidth,
             ...(isCollapsed ? {} : { height: effectiveHeight }),
@@ -3426,12 +3443,32 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                 className="absolute left-3 right-3 -bottom-1 h-2 cursor-ns-resize z-20"
               />
               {isDetached && (
-                <div
-                  aria-hidden="true"
-                  onPointerDown={startResize('sw')}
-                  title="Drag to resize"
-                  className="absolute -left-1 -bottom-1 w-3.5 h-3.5 cursor-nesw-resize z-30"
-                />
+                <>
+                  <div
+                    aria-hidden="true"
+                    onPointerDown={startResize('n')}
+                    title="Drag to resize height"
+                    className="absolute left-3 right-3 -top-1 h-2 cursor-ns-resize z-20"
+                  />
+                  <div
+                    aria-hidden="true"
+                    onPointerDown={startResize('nw')}
+                    title="Drag to resize"
+                    className="absolute -left-1 -top-1 w-3.5 h-3.5 cursor-nwse-resize z-30"
+                  />
+                  <div
+                    aria-hidden="true"
+                    onPointerDown={startResize('ne')}
+                    title="Drag to resize"
+                    className="absolute -right-1 -top-1 w-3.5 h-3.5 cursor-nesw-resize z-30"
+                  />
+                  <div
+                    aria-hidden="true"
+                    onPointerDown={startResize('sw')}
+                    title="Drag to resize"
+                    className="absolute -left-1 -bottom-1 w-3.5 h-3.5 cursor-nesw-resize z-30"
+                  />
+                </>
               )}
               <div
                 aria-hidden="true"

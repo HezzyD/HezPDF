@@ -190,18 +190,56 @@ export function getViewportAndRibbonBounds(): {
 
 export const OFFSCREEN_GRABBER_MIN_X_PX = 80;
 export const OFFSCREEN_GRABBER_MIN_TOP_PX = 44;
+export const BOTTOM_VIEWPORT_MARGIN_PX = 8;
+
+export const COMPACT_MODAL_RIBBON_GAP_PX = 12;
+export const BOTTOM_DOCKED_THRESHOLD_RATIO = 0.8;
+
+export function clampYToFitBottomViewport(
+  y: number,
+  height: number,
+  vh = typeof window !== 'undefined' ? window.innerHeight : 800
+): number {
+  const safeH = Math.max(1, height);
+  if (y + safeH > vh - BOTTOM_VIEWPORT_MARGIN_PX) {
+    return Math.round(Math.max(0, vh - safeH - BOTTOM_VIEWPORT_MARGIN_PX));
+  }
+  return Math.round(Math.max(0, y));
+}
+
+export function computeTopCenterModalPosition(
+  width: number,
+  height: number,
+  isBottomDocked = false
+): { x: number; y: number } {
+  const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
+  const rawX = Math.round((vw - width) / 2);
+  const maxX = Math.max(8, vw - width - 8);
+  const x = Math.round(Math.max(8, Math.min(maxX, rawX)));
+  if (isBottomDocked) {
+    return {
+      x,
+      y: Math.round(Math.max(0, ribbonBottom)),
+    };
+  }
+  const targetY = Math.round(ribbonBottom + COMPACT_MODAL_RIBBON_GAP_PX);
+  return {
+    x,
+    y: clampYToFitBottomViewport(targetY, height, vh),
+  };
+}
 
 export function getOffscreenGrabberBounds(
   width: number,
   height: number
 ): { minX: number; maxX: number; minY: number; maxY: number } {
-  const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
+  const { vw, vh } = getViewportAndRibbonBounds();
   const safeW = Math.max(1, width);
   const safeH = Math.max(1, height);
   const visibleGrabX = Math.min(safeW, OFFSCREEN_GRABBER_MIN_X_PX);
   const minX = -(safeW - visibleGrabX);
   const maxX = Math.max(minX, vw - visibleGrabX);
-  const minY = Math.max(0, ribbonBottom);
+  const minY = 0;
   const visibleGrabTop = Math.min(safeH, OFFSCREEN_GRABBER_MIN_TOP_PX);
   const maxY = Math.max(minY, vh - visibleGrabTop);
   return { minX, maxX, minY, maxY };
@@ -297,7 +335,7 @@ function buildXCandidateLines(params: {
     linePos: 0,
     draggedEdge: 'min',
     snappedOrigin: 0,
-    perpStart: ribbonBottom,
+    perpStart: 0,
     perpEnd: vh,
     distance: Math.abs(rawLeft - 0),
   });
@@ -305,7 +343,7 @@ function buildXCandidateLines(params: {
     linePos: vw,
     draggedEdge: 'max',
     snappedOrigin: vw - width,
-    perpStart: ribbonBottom,
+    perpStart: 0,
     perpEnd: vh,
     distance: Math.abs(rawRight - vw),
   });
@@ -382,15 +420,27 @@ function buildYCandidateLines(params: {
   vw: number;
   vh: number;
   ribbonBottom: number;
+  suppressViewportBottomSnap?: boolean;
 }): CandidateLine[] {
-  const { id, rawX, rawY, width, height, isModalWithBackdrop, vw, vh, ribbonBottom } = params;
+  const {
+    id,
+    rawX,
+    rawY,
+    width,
+    height,
+    isModalWithBackdrop,
+    vw,
+    vh,
+    ribbonBottom,
+    suppressViewportBottomSnap = false,
+  } = params;
   const out: CandidateLine[] = [];
   const rawTop = rawY;
   const rawBottom = rawY + height;
   const dragLeft = rawX;
   const dragRight = rawX + width;
 
-  // Top ribbon bottom edge (or viewport top=0 if no ribbon) & viewport bottom edge
+  // Top ribbon bottom edge (soft magnetic snap line), viewport top=0, & viewport bottom edge
   out.push({
     linePos: ribbonBottom,
     draggedEdge: 'min',
@@ -399,14 +449,26 @@ function buildYCandidateLines(params: {
     perpEnd: vw,
     distance: Math.abs(rawTop - ribbonBottom),
   });
-  out.push({
-    linePos: vh,
-    draggedEdge: 'max',
-    snappedOrigin: vh - height,
-    perpStart: 0,
-    perpEnd: vw,
-    distance: Math.abs(rawBottom - vh),
-  });
+  if (ribbonBottom > 0) {
+    out.push({
+      linePos: 0,
+      draggedEdge: 'min',
+      snappedOrigin: 0,
+      perpStart: 0,
+      perpEnd: vw,
+      distance: Math.abs(rawTop - 0),
+    });
+  }
+  if (!suppressViewportBottomSnap) {
+    out.push({
+      linePos: vh,
+      draggedEdge: 'max',
+      snappedOrigin: vh - height,
+      perpStart: 0,
+      perpEnd: vw,
+      distance: Math.abs(rawBottom - vh),
+    });
+  }
 
   if (isModalWithBackdrop) {
     return out;
@@ -567,6 +629,7 @@ export function computeDragSnapPosition(params: {
   ctrlKey: boolean;
   prevLockX: UiAxisSnapLock | null;
   prevLockY: UiAxisSnapLock | null;
+  suppressViewportBottomSnap?: boolean;
 }): {
   x: number;
   y: number;
@@ -584,6 +647,7 @@ export function computeDragSnapPosition(params: {
     ctrlKey,
     prevLockX,
     prevLockY,
+    suppressViewportBottomSnap = false,
   } = params;
 
   const settings = loadUiSnapSettings();
@@ -658,7 +722,10 @@ export function computeDragSnapPosition(params: {
   let nextLockY: UiAxisSnapLock | null = null;
   let snappedY = rawY;
 
-  if (prevLockY) {
+  if (
+    prevLockY &&
+    !(suppressViewportBottomSnap && prevLockY.targetEdge === 'max' && prevLockY.targetLinePos === vh)
+  ) {
     const rawEdgePos = prevLockY.targetEdge === 'min' ? rawY : rawY + height;
     const distFromLockedLine = Math.abs(rawEdgePos - prevLockY.targetLinePos);
     const perpStillValid =
@@ -681,6 +748,7 @@ export function computeDragSnapPosition(params: {
       vw,
       vh,
       ribbonBottom,
+      suppressViewportBottomSnap,
     });
     let best: CandidateLine | null = null;
     for (const c of yCandidates) {
@@ -780,10 +848,12 @@ export function computeGentleOpenNudge(params: {
     }
   }
 
+  const { vh } = getViewportAndRibbonBounds();
   const { minX, maxX, minY, maxY } = getOffscreenGrabberBounds(width, height);
+  const clampedY = Math.round(Math.max(minY, Math.min(maxY, nextY)));
   return {
     x: Math.round(Math.max(minX, Math.min(maxX, nextX))),
-    y: Math.round(Math.max(minY, Math.min(maxY, nextY))),
+    y: clampYToFitBottomViewport(clampedY, height, vh),
   };
 }
 
@@ -966,17 +1036,18 @@ export function resolvePositionFromPreferredAnchor(
   // Push panels inward when the window shrinks so they never become unreachable,
   // and bounce back out to preferredAnchor when expanded. Preserve intentional
   // partial off-screen placement (negative offset) within grabber bounds.
+  const maxFitY = Math.max(minY, vh - safeH - BOTTOM_VIEWPORT_MARGIN_PX);
   const clampedX =
     anchor.offsetX >= 0 && vw >= safeW
       ? Math.max(0, Math.min(vw - safeW, rawX))
       : Math.max(minX, Math.min(maxX, rawX));
   const clampedY =
-    anchor.offsetY >= 0 && vh - minY >= safeH
-      ? Math.max(minY, Math.min(vh - safeH, rawY))
+    anchor.offsetY >= 0
+      ? Math.max(minY, Math.min(maxFitY, rawY))
       : Math.max(minY, Math.min(maxY, rawY));
 
   return {
     x: Math.round(clampedX),
-    y: Math.round(clampedY),
+    y: clampYToFitBottomViewport(Math.round(clampedY), safeH, vh),
   };
 }
