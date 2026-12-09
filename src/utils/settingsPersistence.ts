@@ -376,11 +376,16 @@ export function loadSnapOffsetSettings(): SnapOffsetSettings {
     return {
       typewriter: { ...DEFAULT_SNAP_OFFSET_SETTINGS.typewriter },
       signature: { ...DEFAULT_SNAP_OFFSET_SETTINGS.signature },
+      typewriterTabIndentIn: DEFAULT_SNAP_OFFSET_SETTINGS.typewriterTabIndentIn,
     };
   }
   const pct = (v: unknown, fb = 0) => {
     if (typeof v !== 'number' || !Number.isFinite(v)) return fb;
     return Math.round(Math.max(-200, Math.min(200, v)) * 100) / 100;
+  };
+  const tabIn = (v: unknown, fb = DEFAULT_SNAP_OFFSET_SETTINGS.typewriterTabIndentIn) => {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return fb;
+    return Math.round(Math.max(0, Math.min(4, v)) * 1000) / 1000;
   };
   return {
     typewriter: {
@@ -403,6 +408,10 @@ export function loadSnapOffsetSettings(): SnapOffsetSettings {
         DEFAULT_SNAP_OFFSET_SETTINGS.signature.vectorOffsetPct
       ),
     },
+    typewriterTabIndentIn: tabIn(
+      saved.typewriterTabIndentIn,
+      DEFAULT_SNAP_OFFSET_SETTINGS.typewriterTabIndentIn
+    ),
   };
 }
 

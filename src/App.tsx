@@ -9495,6 +9495,82 @@ export default function App() {
     [annotations, currentPage, handleSelectAnnotations, showToast]
   );
 
+  const nudgeAnnotationsByArrow = useCallback(
+    (
+      ids: string[],
+      dirX: -1 | 0 | 1,
+      dirY: -1 | 0 | 1,
+      options?: { shiftKey?: boolean; repeat?: boolean }
+    ) => {
+      if (ids.length === 0 || (dirX === 0 && dirY === 0)) return;
+      const stepPt = options?.shiftKey ? nudgeStepPt * 5 : nudgeStepPt;
+      const idSet = new Set(ids);
+
+      const updater = (prev: PdfAnnotation[]) =>
+        prev.map((a) => {
+          if (!idSet.has(a.id)) return a;
+          const dim = pageDimensions[a.pageNumber] || { width: 612, height: 792 };
+          const rawDx = a.horizontalCenterLocked ? 0 : dirX * (stepPt / dim.width);
+          const rawDy = dirY * (stepPt / dim.height);
+
+          const minX =
+            a.type === 'line' || a.type === 'arrow' || a.type === 'distance'
+              ? Math.min(a.x, a.x2 ?? a.x)
+              : a.type === 'callout' && a.pointerX !== undefined
+              ? Math.min(a.x, a.pointerX)
+              : a.x;
+          const maxX =
+            a.type === 'line' || a.type === 'arrow' || a.type === 'distance'
+              ? Math.max(a.x, a.x2 ?? a.x)
+              : a.type === 'callout' && a.pointerX !== undefined
+              ? Math.max(a.x + a.width, a.pointerX)
+              : a.x + a.width;
+          const minY =
+            a.type === 'line' || a.type === 'arrow' || a.type === 'distance'
+              ? Math.min(a.y, a.y2 ?? a.y)
+              : a.type === 'callout' && a.pointerY !== undefined
+              ? Math.min(a.y, a.pointerY)
+              : a.y;
+          const maxY =
+            a.type === 'line' || a.type === 'arrow' || a.type === 'distance'
+              ? Math.max(a.y, a.y2 ?? a.y)
+              : a.type === 'callout' && a.pointerY !== undefined
+              ? Math.max(a.y + a.height, a.pointerY)
+              : a.y + a.height;
+
+          const dx = Math.max(-minX, Math.min(1 - maxX, rawDx));
+          const dy = Math.max(-minY, Math.min(1 - maxY, rawDy));
+
+          return {
+            ...a,
+            x: a.x + dx,
+            y: a.y + dy,
+            rects: a.rects
+              ? a.rects.map((r) => ({ ...r, x: r.x + dx, y: r.y + dy }))
+              : undefined,
+            x2: a.x2 !== undefined ? a.x2 + dx : undefined,
+            y2: a.y2 !== undefined ? a.y2 + dy : undefined,
+            pointerX: a.pointerX !== undefined ? a.pointerX + dx : undefined,
+            pointerY: a.pointerY !== undefined ? a.pointerY + dy : undefined,
+          };
+        });
+
+      if (options?.repeat) {
+        setAnnotations(updater);
+      } else {
+        commitAnnotationsEdit(updater);
+      }
+    },
+    [nudgeStepPt, pageDimensions, setAnnotations, commitAnnotationsEdit]
+  );
+
+  const handleNudgeSingleAnnotation = useCallback(
+    (annotId: string, dirX: -1 | 0 | 1, dirY: -1 | 0 | 1, repeat: boolean) => {
+      nudgeAnnotationsByArrow([annotId], dirX, dirY, { shiftKey: false, repeat });
+    },
+    [nudgeAnnotationsByArrow]
+  );
+
   // Keyboard shortcuts (Find, Cut/Copy/Paste, Delete, Escape, Arrow Key Nudging)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -9877,65 +9953,12 @@ export default function App() {
           e.key === 'ArrowRight')
       ) {
         e.preventDefault();
-        const stepPt = e.shiftKey ? nudgeStepPt * 5 : nudgeStepPt;
-        const dirX = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
-        const dirY = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
-        const idSet = new Set(selectedAnnotationIds);
-
-        const updater = (prev: PdfAnnotation[]) =>
-          prev.map((a) => {
-            if (!idSet.has(a.id)) return a;
-            const dim = pageDimensions[a.pageNumber] || { width: 612, height: 792 };
-            const rawDx = a.horizontalCenterLocked ? 0 : dirX * (stepPt / dim.width);
-            const rawDy = dirY * (stepPt / dim.height);
-
-            const minX =
-              a.type === 'line' || a.type === 'arrow' || a.type === 'distance'
-                ? Math.min(a.x, a.x2 ?? a.x)
-                : a.type === 'callout' && a.pointerX !== undefined
-                ? Math.min(a.x, a.pointerX)
-                : a.x;
-            const maxX =
-              a.type === 'line' || a.type === 'arrow' || a.type === 'distance'
-                ? Math.max(a.x, a.x2 ?? a.x)
-                : a.type === 'callout' && a.pointerX !== undefined
-                ? Math.max(a.x + a.width, a.pointerX)
-                : a.x + a.width;
-            const minY =
-              a.type === 'line' || a.type === 'arrow' || a.type === 'distance'
-                ? Math.min(a.y, a.y2 ?? a.y)
-                : a.type === 'callout' && a.pointerY !== undefined
-                ? Math.min(a.y, a.pointerY)
-                : a.y;
-            const maxY =
-              a.type === 'line' || a.type === 'arrow' || a.type === 'distance'
-                ? Math.max(a.y, a.y2 ?? a.y)
-                : a.type === 'callout' && a.pointerY !== undefined
-                ? Math.max(a.y + a.height, a.pointerY)
-                : a.y + a.height;
-
-            const dx = Math.max(-minX, Math.min(1 - maxX, rawDx));
-            const dy = Math.max(-minY, Math.min(1 - maxY, rawDy));
-
-            return {
-              ...a,
-              x: a.x + dx,
-              y: a.y + dy,
-              rects: a.rects
-                ? a.rects.map((r) => ({ ...r, x: r.x + dx, y: r.y + dy }))
-                : undefined,
-              x2: a.x2 !== undefined ? a.x2 + dx : undefined,
-              y2: a.y2 !== undefined ? a.y2 + dy : undefined,
-              pointerX: a.pointerX !== undefined ? a.pointerX + dx : undefined,
-              pointerY: a.pointerY !== undefined ? a.pointerY + dy : undefined,
-            };
-          });
-
-        if (e.repeat) {
-          setAnnotations(updater);
-        } else {
-          commitAnnotationsEdit(updater);
-        }
+        const dirX: -1 | 0 | 1 = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+        const dirY: -1 | 0 | 1 = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
+        nudgeAnnotationsByArrow(selectedAnnotationIds, dirX, dirY, {
+          shiftKey: e.shiftKey,
+          repeat: e.repeat,
+        });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -9945,8 +9968,7 @@ export default function App() {
     pendingCursorPaste,
     lockedTool,
     activeTool,
-    nudgeStepPt,
-    pageDimensions,
+    nudgeAnnotationsByArrow,
     performCopyOrCut,
     executeInternalClipboardPaste,
     handleDeleteAnnotations,
@@ -11452,6 +11474,7 @@ export default function App() {
                                 onAddAnnotation={handleAddAnnotation}
                                 onUpdateAnnotation={handleUpdateAnnotation}
                                 onBatchUpdateAnnotations={handleBatchUpdateAnnotations}
+                                onNudgeAnnotation={handleNudgeSingleAnnotation}
                                 onBeginAnnotationEdit={recordHistory}
                                 onDeleteAnnotation={handleCanvasDeleteAnnotation}
                                 onPageDimensions={handlePageDimensions}
@@ -12477,6 +12500,7 @@ export default function App() {
             handleUpdateSnapOffsetSettings({
               typewriter: { ...DEFAULT_SNAP_OFFSET_SETTINGS.typewriter },
               signature: { ...DEFAULT_SNAP_OFFSET_SETTINGS.signature },
+              typewriterTabIndentIn: DEFAULT_SNAP_OFFSET_SETTINGS.typewriterTabIndentIn,
             })
           }
           onClose={() => setAdjustSnapModalState((prev) => ({ ...prev, open: false }))}

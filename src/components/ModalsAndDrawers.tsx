@@ -60,6 +60,8 @@ import {
   Battery,
   Plug,
   Timer,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   AnnotationStyle,
@@ -134,6 +136,7 @@ import {
   extractPageDebugData,
   getFontDescentPt,
   resolveEffectiveSnapThresholdPt,
+  resolveTypewriterTabIndentPt,
   solveSmartStampSnap,
   solveSmartTypewriterSnap,
 } from '../utils/snapEngine';
@@ -10872,6 +10875,11 @@ export const AdjustSnapModal: React.FC<{
 }) => {
   const [selectedTarget, setSelectedTarget] = useState<'typewriter' | 'signature'>(initialTool);
   const currentPrefs = offsets[selectedTarget];
+  const currentTabIndentIn =
+    typeof offsets.typewriterTabIndentIn === 'number' &&
+    Number.isFinite(offsets.typewriterTabIndentIn)
+      ? offsets.typewriterTabIndentIn
+      : DEFAULT_SNAP_OFFSET_SETTINGS.typewriterTabIndentIn;
 
   const [underscoreDraft, setUnderscoreDraft] = useState<string>(
     currentPrefs.underscoreOffsetPct.toFixed(2)
@@ -10879,6 +10887,29 @@ export const AdjustSnapModal: React.FC<{
   const [vectorDraft, setVectorDraft] = useState<string>(
     currentPrefs.vectorOffsetPct.toFixed(2)
   );
+  const [tabIndentDraft, setTabIndentDraft] = useState<string>(
+    currentTabIndentIn.toFixed(3)
+  );
+  const [tabInputFocused, setTabInputFocused] = useState(false);
+  const tabSelectOnMouseUpRef = useRef(false);
+
+  // Interactive zoom for preview viewports on BOTH tabs (0.5x – 4.0x)
+  const [previewZoom, setPreviewZoom] = useState<number>(1);
+  const underscoreViewportRef = useRef<HTMLDivElement | null>(null);
+  const vectorViewportRef = useRef<HTMLDivElement | null>(null);
+  const panStateRef = useRef<{
+    el: HTMLDivElement;
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
+  const [isPanning, setIsPanning] = useState(false);
+
+  const clampZoom = (z: number) => Math.round(Math.max(0.5, Math.min(4, z)) * 100) / 100;
+  const handleZoomIn = () => setPreviewZoom((z) => clampZoom(z + 0.25));
+  const handleZoomOut = () => setPreviewZoom((z) => clampZoom(z - 0.25));
+  const handleZoomReset = () => setPreviewZoom(1);
 
   useEffect(() => {
     setSelectedTarget(initialTool);
@@ -10888,6 +10919,82 @@ export const AdjustSnapModal: React.FC<{
     setUnderscoreDraft(offsets[selectedTarget].underscoreOffsetPct.toFixed(2));
     setVectorDraft(offsets[selectedTarget].vectorOffsetPct.toFixed(2));
   }, [selectedTarget, offsets]);
+
+  useEffect(() => {
+    if (!tabInputFocused) {
+      setTabIndentDraft(currentTabIndentIn.toFixed(3));
+    }
+  }, [currentTabIndentIn, tabInputFocused]);
+
+  // Smooth mouse-wheel zoom on both preview viewports (non-passive so outer modal doesn't scroll)
+  useEffect(() => {
+    const viewports = [underscoreViewportRef.current, vectorViewportRef.current].filter(
+      (el): el is HTMLDivElement => Boolean(el)
+    );
+    if (viewports.length === 0) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const target = e.currentTarget as HTMLDivElement;
+      const rect = target.getBoundingClientRect();
+      const pointerX = e.clientX - rect.left;
+      const pointerY = e.clientY - rect.top;
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+
+      setPreviewZoom((prev) => {
+        const next = clampZoom(prev * factor);
+        if (next === prev) return prev;
+        const ratio = next / prev;
+        const nextScrollLeft = Math.max(0, (target.scrollLeft + pointerX) * ratio - pointerX);
+        const nextScrollTop = Math.max(0, (target.scrollTop + pointerY) * ratio - pointerY);
+        requestAnimationFrame(() => {
+          target.scrollLeft = nextScrollLeft;
+          target.scrollTop = nextScrollTop;
+        });
+        return next;
+      });
+    };
+
+    viewports.forEach((vp) => vp.addEventListener('wheel', handleWheel, { passive: false }));
+    return () => {
+      viewports.forEach((vp) => vp.removeEventListener('wheel', handleWheel));
+    };
+  }, [selectedTarget]);
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      const p = panStateRef.current;
+      if (!p) return;
+      p.el.scrollLeft = p.scrollLeft - (e.clientX - p.startX);
+      p.el.scrollTop = p.scrollTop - (e.clientY - p.startY);
+    };
+    const onUp = () => {
+      if (panStateRef.current) {
+        panStateRef.current = null;
+        setIsPanning(false);
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, []);
+
+  const startViewportPan = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (previewZoom <= 1 || e.button !== 0) return;
+    e.preventDefault();
+    panStateRef.current = {
+      el: e.currentTarget,
+      startX: e.clientX,
+      startY: e.clientY,
+      scrollLeft: e.currentTarget.scrollLeft,
+      scrollTop: e.currentTarget.scrollTop,
+    };
+    setIsPanning(true);
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -10918,6 +11025,14 @@ export const AdjustSnapModal: React.FC<{
     return Math.round(Math.max(-200, Math.min(200, parsed)) * 100) / 100;
   };
 
+  const parseTabIndentIn = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (trimmed === '' || trimmed === '.') return null;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) return null;
+    return Math.round(Math.max(0, Math.min(4, parsed)) * 1000) / 1000;
+  };
+
   const updateField = (field: 'underscoreOffsetPct' | 'vectorOffsetPct', val: number) => {
     onChange({
       ...offsets,
@@ -10925,6 +11040,14 @@ export const AdjustSnapModal: React.FC<{
         ...offsets[selectedTarget],
         [field]: val,
       },
+    });
+  };
+
+  const updateTabIndentIn = (val: number) => {
+    const clamped = Math.round(Math.max(0, Math.min(4, val)) * 1000) / 1000;
+    onChange({
+      ...offsets,
+      typewriterTabIndentIn: clamped,
     });
   };
 
@@ -10941,12 +11064,22 @@ export const AdjustSnapModal: React.FC<{
     else setVectorDraft(parsed.toFixed(2));
   };
 
+  const commitTabDraft = (draft: string) => {
+    const parsed = parseTabIndentIn(draft);
+    if (parsed === null) {
+      setTabIndentDraft(currentTabIndentIn.toFixed(3));
+      return;
+    }
+    updateTabIndentIn(parsed);
+    setTabIndentDraft(parsed.toFixed(3));
+  };
+
   // Exact 100% PDF scale (1pt = 96/72 CSS px -> 12pt font = 16px, 2pt vector line = 2.667px)
   const PT_TO_PX = 96 / 72;
-  const PREVIEW_W_PX = 420;
-  const PREVIEW_H_PX = 76;
-  const PREVIEW_W_PT = PREVIEW_W_PX / PT_TO_PX; // 315pt
-  const PREVIEW_H_PT = PREVIEW_H_PX / PT_TO_PX; // 57pt
+  const PREVIEW_W_PX = 468;
+  const PREVIEW_H_PX = 96;
+  const PREVIEW_W_PT = PREVIEW_W_PX / PT_TO_PX; // 351pt
+  const PREVIEW_H_PT = PREVIEW_H_PX / PT_TO_PX; // 72pt
 
   const normalizedFontFamily = normalizeToStandardPdfFontFamily(previewFontFamily);
   const lineH = Math.max(0.8, previewLineHeight || 1);
@@ -10960,13 +11093,15 @@ export const AdjustSnapModal: React.FC<{
   );
 
   // Synthetic 12pt Underscore target matching real PDF PageSnapTargets
-  const UNDERSCORE_BASE_PT = 39; // 52px
+  const UNDERSCORE_BASE_PT = 38; // ~50.7px
+  const UNDERSCORE_START_PT = 64;
+  const UNDERSCORE_END_PT = 248;
   const underscoreTargets = useMemo<PageSnapTargets>(
     () => ({
       textLines: [
         {
           xMinPt: 15,
-          xMaxPt: 155,
+          xMaxPt: UNDERSCORE_END_PT,
           baselineYPt: UNDERSCORE_BASE_PT,
           descenderYPt: UNDERSCORE_BASE_PT + 2.4,
           ascenderYPt: UNDERSCORE_BASE_PT - 9.6,
@@ -10978,8 +11113,8 @@ export const AdjustSnapModal: React.FC<{
         {
           orientation: 'h',
           posPt: UNDERSCORE_BASE_PT + 1.5,
-          startPt: 64,
-          endPt: 155,
+          startPt: UNDERSCORE_START_PT,
+          endPt: UNDERSCORE_END_PT,
           thicknessPt: 0.72,
           source: 'vector',
           origin: 'line-equiv-text',
@@ -10992,8 +11127,10 @@ export const AdjustSnapModal: React.FC<{
   );
 
   // Synthetic 2pt Vector Line target matching real PDF PageSnapTargets
-  const VECTOR_TOP_PT = 39; // 52px
+  const VECTOR_TOP_PT = 38; // ~50.7px
   const VECTOR_THICKNESS_PT = 2;
+  const VECTOR_START_PT = 30;
+  const VECTOR_END_PT = 248;
   const vectorTargets = useMemo<PageSnapTargets>(
     () => ({
       textLines: [],
@@ -11002,8 +11139,8 @@ export const AdjustSnapModal: React.FC<{
         {
           orientation: 'h',
           posPt: VECTOR_TOP_PT + VECTOR_THICKNESS_PT / 2,
-          startPt: 30,
-          endPt: 180,
+          startPt: VECTOR_START_PT,
+          endPt: VECTOR_END_PT,
           thicknessPt: VECTOR_THICKNESS_PT,
           source: 'vector',
           origin: 'vector',
@@ -11014,9 +11151,14 @@ export const AdjustSnapModal: React.FC<{
   );
 
   const previewMath = useMemo(() => {
-    const solveTw = (targets: PageSnapTargets, rawYPt: number, offs: SnapOffsetSettings) =>
+    const solveTw = (
+      targets: PageSnapTargets,
+      rawXPt: number,
+      rawYPt: number,
+      offs: SnapOffsetSettings
+    ) =>
       solveSmartTypewriterSnap({
-        rawXPt: 70,
+        rawXPt,
         rawYPt,
         pageWidthPt: PREVIEW_W_PT,
         pageHeightPt: PREVIEW_H_PT,
@@ -11031,13 +11173,13 @@ export const AdjustSnapModal: React.FC<{
         useBelowText: false,
         useTopOfText: false,
         useLineSnap: true,
-        smartAlign: false,
+        smartAlign: true,
         snapOffsetSettings: offs,
       });
 
     const solveStamp = (targets: PageSnapTargets, rawYPt: number, offs: SnapOffsetSettings) =>
       solveSmartStampSnap({
-        rawXPt: 98,
+        rawXPt: 130,
         rawYPt,
         pageWidthPt: PREVIEW_W_PT,
         pageHeightPt: PREVIEW_H_PT,
@@ -11055,11 +11197,29 @@ export const AdjustSnapModal: React.FC<{
         snapOffsetSettings: offs,
       });
 
+    // Position the Typewriter "Sample" at the Tab stop (or Left if tab is 0) so users see both
+    // vertical offset AND live Tab alignment movement simultaneously
+    const tabPt = resolveTypewriterTabIndentPt(offsets);
+    const underscoreSampleX =
+      tabPt > 0 ? UNDERSCORE_START_PT + tabPt + 1 : UNDERSCORE_START_PT + 1;
+    const vectorSampleX =
+      tabPt > 0 ? VECTOR_START_PT + tabPt + 1 : VECTOR_START_PT + 1;
+
     return {
-      baseUnderscoreTw: solveTw(underscoreTargets, UNDERSCORE_BASE_PT, DEFAULT_SNAP_OFFSET_SETTINGS),
-      activeUnderscoreTw: solveTw(underscoreTargets, UNDERSCORE_BASE_PT, offsets),
-      baseVectorTw: solveTw(vectorTargets, VECTOR_TOP_PT, DEFAULT_SNAP_OFFSET_SETTINGS),
-      activeVectorTw: solveTw(vectorTargets, VECTOR_TOP_PT, offsets),
+      baseUnderscoreTw: solveTw(
+        underscoreTargets,
+        UNDERSCORE_START_PT + 1,
+        UNDERSCORE_BASE_PT,
+        DEFAULT_SNAP_OFFSET_SETTINGS
+      ),
+      activeUnderscoreTw: solveTw(underscoreTargets, underscoreSampleX, UNDERSCORE_BASE_PT, offsets),
+      baseVectorTw: solveTw(
+        vectorTargets,
+        VECTOR_START_PT + 1,
+        VECTOR_TOP_PT,
+        DEFAULT_SNAP_OFFSET_SETTINGS
+      ),
+      activeVectorTw: solveTw(vectorTargets, vectorSampleX, VECTOR_TOP_PT, offsets),
       baseUnderscoreStamp: solveStamp(
         underscoreTargets,
         UNDERSCORE_BASE_PT,
@@ -11091,17 +11251,144 @@ export const AdjustSnapModal: React.FC<{
       ? previewMath.baseVectorTw.baselineYPt
       : previewMath.baseVectorStamp.writingLineYPt) * PT_TO_PX;
 
-  const isAllZero =
+  const activeTabIndentPt = resolveTypewriterTabIndentPt(offsets);
+
+  const renderSmartAlignTags = (
+    lineStartPt: number,
+    lineEndPt: number,
+    guideYPx: number
+  ) => {
+    const lineMidPt = (lineStartPt + lineEndPt) / 2;
+    const rawTabPt = lineStartPt + activeTabIndentPt;
+    const tabClampedPt = Math.min(lineEndPt, Math.max(lineStartPt, rawTabPt));
+    const leftPx = lineStartPt * PT_TO_PX;
+    const tabPx = tabClampedPt * PT_TO_PX;
+    const centerPx = lineMidPt * PT_TO_PX;
+    const rightPx = lineEndPt * PT_TO_PX;
+    const tabValid = activeTabIndentPt > 0 && rawTabPt < lineMidPt - 6;
+    const staggerTabY = Math.abs(tabPx - leftPx) < 26 || Math.abs(centerPx - tabPx) < 28;
+
+    const markers: Array<{
+      id: string;
+      label: string;
+      xPx: number;
+      anchor: 'start' | 'middle' | 'end';
+      accent: string;
+      bg: string;
+      yOffset: number;
+      dimmed?: boolean;
+    }> = [
+      {
+        id: 'left',
+        label: 'Left',
+        xPx: leftPx,
+        anchor: 'start',
+        accent: '#1D4ED8',
+        bg: '#EFF6FF',
+        yOffset: 15,
+      },
+      {
+        id: 'tab',
+        label: 'Tab',
+        xPx: tabPx,
+        anchor: 'middle',
+        accent: '#0E7490',
+        bg: '#ECFEFF',
+        yOffset: staggerTabY ? 28 : 15,
+        dimmed: !tabValid,
+      },
+      {
+        id: 'center',
+        label: 'Center',
+        xPx: centerPx,
+        anchor: 'middle',
+        accent: '#1D4ED8',
+        bg: '#EFF6FF',
+        yOffset: 15,
+      },
+      {
+        id: 'right',
+        label: 'Right',
+        xPx: rightPx,
+        anchor: 'end',
+        accent: '#1D4ED8',
+        bg: '#EFF6FF',
+        yOffset: 15,
+      },
+    ];
+
+    return (
+      <g>
+        {/* Subtle span indicator from Left to Tab */}
+        {activeTabIndentPt > 0 && (
+          <line
+            x1={leftPx}
+            y1={guideYPx + 4}
+            x2={tabPx}
+            y2={guideYPx + 4}
+            stroke={tabValid ? '#0891B2' : '#94A3B8'}
+            strokeWidth="1.5"
+            strokeDasharray={tabValid ? undefined : '2 2'}
+          />
+        )}
+        {markers.map((m) => (
+          <g key={m.id} opacity={m.dimmed ? 0.5 : 1}>
+            <line
+              x1={m.xPx}
+              y1={guideYPx - 10}
+              x2={m.xPx}
+              y2={guideYPx + (m.yOffset - 8)}
+              stroke={m.accent}
+              strokeWidth={m.id === 'tab' ? 1.25 : 1}
+              strokeDasharray={m.id === 'tab' ? undefined : '2 2'}
+            />
+            <circle
+              cx={m.xPx}
+              cy={guideYPx}
+              r={m.id === 'tab' ? 3 : 2.5}
+              fill={m.accent}
+              stroke="#FFFFFF"
+              strokeWidth="1"
+            />
+            <text
+              x={m.xPx}
+              y={guideYPx + m.yOffset}
+              textAnchor={m.anchor}
+              fill={m.accent}
+              fontSize="9.5"
+              fontFamily="system-ui, -apple-system, sans-serif"
+              fontWeight="700"
+              stroke="rgba(255, 255, 255, 0.96)"
+              strokeWidth="3"
+              strokeLinejoin="round"
+              style={{ paintOrder: 'stroke' }}
+            >
+              {m.label}
+            </text>
+          </g>
+        ))}
+      </g>
+    );
+  };
+
+  const isAllDefault =
     offsets.typewriter.underscoreOffsetPct === DEFAULT_SNAP_OFFSET_SETTINGS.typewriter.underscoreOffsetPct &&
     offsets.typewriter.vectorOffsetPct === DEFAULT_SNAP_OFFSET_SETTINGS.typewriter.vectorOffsetPct &&
     offsets.signature.underscoreOffsetPct === DEFAULT_SNAP_OFFSET_SETTINGS.signature.underscoreOffsetPct &&
-    offsets.signature.vectorOffsetPct === DEFAULT_SNAP_OFFSET_SETTINGS.signature.vectorOffsetPct;
+    offsets.signature.vectorOffsetPct === DEFAULT_SNAP_OFFSET_SETTINGS.signature.vectorOffsetPct &&
+    Math.abs(currentTabIndentIn - DEFAULT_SNAP_OFFSET_SETTINGS.typewriterTabIndentIn) <= 0.0005;
+
+  const TAB_PRESETS = [
+    { label: '⅛"', value: 0.125, title: '0.125 in (9.0 pt)' },
+    { label: '¼"', value: 0.25, title: '0.250 in (18.0 pt)' },
+    { label: '½"', value: 0.5, title: '0.500 in (36.0 pt)' },
+  ] as const;
 
   return (
-    <ModalShell title="Adjust Snap Offsets" onClose={onClose} maxWidth="max-w-lg">
-      <div className="space-y-4">
-        {/* Global Tool Target Selector */}
-        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+    <ModalShell title="Adjust Snap Offsets" onClose={onClose} maxWidth="max-w-xl">
+      <div className="space-y-3.5">
+        {/* Global Tool Target Selector + Preview Zoom Controls (applies to both tabs) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
           <div className="inline-flex rounded-md bg-slate-100 p-0.5 border border-slate-200">
             <button
               type="button"
@@ -11126,9 +11413,42 @@ export const AdjustSnapModal: React.FC<{
               Signatures
             </button>
           </div>
-          <span className="text-[11px] text-slate-500">
-            Global preference · Saved across all PDFs
-          </span>
+
+          <div className="flex items-center gap-2">
+            <div
+              className="inline-flex items-center rounded border border-slate-300 bg-white overflow-hidden"
+              title="Zoom previews (or use mouse wheel over any preview; drag to pan when zoomed)"
+            >
+              <button
+                type="button"
+                onClick={handleZoomOut}
+                disabled={previewZoom <= 0.5}
+                title="Zoom Out"
+                aria-label="Zoom out preview"
+                className="px-1.5 py-1 text-slate-600 hover:bg-slate-100 disabled:opacity-35 transition-colors"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleZoomReset}
+                title="Reset Zoom to 100%"
+                className="px-2 py-1 text-[11px] font-mono tabular-nums text-slate-700 hover:bg-slate-100 border-x border-slate-200 min-w-[46px] text-center transition-colors"
+              >
+                {Math.round(previewZoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={handleZoomIn}
+                disabled={previewZoom >= 4}
+                title="Zoom In"
+                aria-label="Zoom in preview"
+                className="px-1.5 py-1 text-slate-600 hover:bg-slate-100 disabled:opacity-35 transition-colors"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* SECTION 1: TEXT UNDERSCORES */}
@@ -11172,106 +11492,134 @@ export const AdjustSnapModal: React.FC<{
             </label>
           </div>
 
-          {/* 12pt Live Underscore Preview (Real Solver + Typewriter DOM Box) */}
-          <div className="rounded border border-slate-200 bg-white overflow-x-auto">
+          {/* 12pt Live Underscore Preview (Zoomable & Pannable) */}
+          <div
+            ref={underscoreViewportRef}
+            onMouseDown={startViewportPan}
+            className={`rounded border border-slate-200 bg-white overflow-auto ${
+              previewZoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
+            }`}
+            style={{ maxHeight: 170 }}
+          >
             <div
               className="relative mx-auto overflow-hidden select-none"
-              style={{ width: PREVIEW_W_PX, height: PREVIEW_H_PX }}
+              style={{
+                width: PREVIEW_W_PX * previewZoom,
+                height: PREVIEW_H_PX * previewZoom,
+              }}
             >
-              <svg
-                width={PREVIEW_W_PX}
-                height={PREVIEW_H_PX}
-                viewBox={`0 0 ${PREVIEW_W_PX} ${PREVIEW_H_PX}`}
-                className="block pointer-events-none"
+              <div
+                className="relative"
+                style={{
+                  width: PREVIEW_W_PX,
+                  height: PREVIEW_H_PX,
+                  transform: `scale(${previewZoom})`,
+                  transformOrigin: 'top left',
+                }}
               >
-                {/* Calculated Writing Line guide across preview */}
-                <line
-                  x1={12}
-                  y1={underscoreWritingLinePx}
-                  x2={330}
-                  y2={underscoreWritingLinePx}
-                  stroke="#0284C7"
-                  strokeWidth="1"
-                  strokeDasharray="4 3"
-                />
-                <text
-                  x={336}
-                  y={underscoreWritingLinePx + 3.5}
-                  fill="#0284C7"
-                  fontSize="10"
-                  fontFamily="system-ui, -apple-system, sans-serif"
-                  fontWeight="600"
+                <svg
+                  width={PREVIEW_W_PX}
+                  height={PREVIEW_H_PX}
+                  viewBox={`0 0 ${PREVIEW_W_PX} ${PREVIEW_H_PX}`}
+                  className="block pointer-events-none"
                 >
-                  Writing line
-                </text>
+                  {/* Calculated Writing Line guide across preview */}
+                  <line
+                    x1={12}
+                    y1={underscoreWritingLinePx}
+                    x2={360}
+                    y2={underscoreWritingLinePx}
+                    stroke="#0284C7"
+                    strokeWidth="1"
+                    strokeDasharray="4 3"
+                  />
+                  <text
+                    x={366}
+                    y={underscoreWritingLinePx + 3.5}
+                    fill="#0284C7"
+                    fontSize="10"
+                    fontFamily="system-ui, -apple-system, sans-serif"
+                    fontWeight="600"
+                  >
+                    Writing line
+                  </text>
 
-                {/* Native 12pt Example:_________ on real baseline */}
-                <text
-                  x={20}
-                  y={UNDERSCORE_BASE_PT * PT_TO_PX}
-                  fill="#0F172A"
-                  fontSize={12 * PT_TO_PX}
-                  fontFamily="Helvetica, Arial, sans-serif"
-                >
-                  Example:_________
-                </text>
+                  {/* Native 12pt Example:___________________________ on real baseline */}
+                  <text
+                    x={20}
+                    y={UNDERSCORE_BASE_PT * PT_TO_PX}
+                    fill="#0F172A"
+                    fontSize={12 * PT_TO_PX}
+                    fontFamily="Helvetica, Arial, sans-serif"
+                  >
+                    Example:___________________________
+                  </text>
 
-                {selectedTarget === 'signature' && (
-                  <g>
-                    <line
-                      x1={previewMath.activeUnderscoreStamp.boxLeftPt * PT_TO_PX}
-                      y1={previewMath.activeUnderscoreStamp.writingLineYPt * PT_TO_PX}
-                      x2={
-                        (previewMath.activeUnderscoreStamp.boxLeftPt +
-                          previewMath.activeUnderscoreStamp.boxWidthPt) *
-                        PT_TO_PX
-                      }
-                      y2={previewMath.activeUnderscoreStamp.writingLineYPt * PT_TO_PX}
-                      stroke="#94A3B8"
-                      strokeWidth="1"
-                      strokeDasharray="2 2"
-                    />
-                    <text
-                      x={previewMath.activeUnderscoreStamp.boxLeftPt * PT_TO_PX + 6}
-                      y={previewMath.activeUnderscoreStamp.writingLineYPt * PT_TO_PX - 2}
-                      fill="#64748B"
-                      fontSize="17"
-                      style={{ fontFamily: '"Pacifico", cursive' }}
-                    >
-                      Signature
-                    </text>
-                  </g>
+                  {selectedTarget === 'typewriter' &&
+                    renderSmartAlignTags(
+                      UNDERSCORE_START_PT,
+                      UNDERSCORE_END_PT,
+                      underscoreWritingLinePx
+                    )}
+
+                  {selectedTarget === 'signature' && (
+                    <g>
+                      <line
+                        x1={previewMath.activeUnderscoreStamp.boxLeftPt * PT_TO_PX}
+                        y1={previewMath.activeUnderscoreStamp.writingLineYPt * PT_TO_PX}
+                        x2={
+                          (previewMath.activeUnderscoreStamp.boxLeftPt +
+                            previewMath.activeUnderscoreStamp.boxWidthPt) *
+                          PT_TO_PX
+                        }
+                        y2={previewMath.activeUnderscoreStamp.writingLineYPt * PT_TO_PX}
+                        stroke="#94A3B8"
+                        strokeWidth="1"
+                        strokeDasharray="2 2"
+                      />
+                      <text
+                        x={previewMath.activeUnderscoreStamp.boxLeftPt * PT_TO_PX + 6}
+                        y={previewMath.activeUnderscoreStamp.writingLineYPt * PT_TO_PX - 2}
+                        fill="#64748B"
+                        fontSize="17"
+                        style={{ fontFamily: '"Pacifico", cursive' }}
+                      >
+                        Signature
+                      </text>
+                    </g>
+                  )}
+                </svg>
+
+                {selectedTarget === 'typewriter' && (
+                  <div
+                    style={{
+                      left: previewMath.activeUnderscoreTw.boxLeftPt * PT_TO_PX,
+                      top: previewMath.activeUnderscoreTw.boxTopPt * PT_TO_PX,
+                      width: previewMath.activeUnderscoreTw.boxWidthPt * PT_TO_PX,
+                      fontFamily: normalizedFontFamily,
+                      fontWeight: previewFontWeight || 'normal',
+                      fontStyle: previewFontStyle || 'normal',
+                      fontSize: 12 * PT_TO_PX,
+                      lineHeight: lineH,
+                      padding: `0 ${2 * PT_TO_PX}px`,
+                      boxSizing: 'border-box',
+                      color: '#475569',
+                      textAlign: previewMath.activeUnderscoreTw.textAlign,
+                      opacity: 0.78,
+                    }}
+                    className="absolute pointer-events-none whitespace-nowrap select-none rounded-[2px] outline-1 outline-dashed outline-cyan-500/75"
+                  >
+                    {previewMath.activeUnderscoreTw.placeholderText}
+                  </div>
                 )}
-              </svg>
-
-              {selectedTarget === 'typewriter' && (
-                <div
-                  style={{
-                    left: previewMath.activeUnderscoreTw.boxLeftPt * PT_TO_PX,
-                    top: previewMath.activeUnderscoreTw.boxTopPt * PT_TO_PX,
-                    width: previewMath.activeUnderscoreTw.boxWidthPt * PT_TO_PX,
-                    fontFamily: normalizedFontFamily,
-                    fontWeight: previewFontWeight || 'normal',
-                    fontStyle: previewFontStyle || 'normal',
-                    fontSize: 12 * PT_TO_PX,
-                    lineHeight: lineH,
-                    padding: '0 2px',
-                    color: '#475569',
-                    textAlign: previewMath.activeUnderscoreTw.textAlign,
-                    opacity: 0.78,
-                  }}
-                  className="absolute pointer-events-none whitespace-nowrap select-none rounded-[2px] outline-1 outline-dashed outline-cyan-500/75"
-                >
-                  {previewMath.activeUnderscoreTw.placeholderText}
-                </div>
-              )}
+              </div>
             </div>
           </div>
           <div className="flex items-center justify-between text-[10px] text-slate-500">
             <span>
               % of {selectedTarget === 'typewriter' ? `12pt line height (${singleLineHeightPt.toFixed(1)}pt)` : `12pt reference height (${SIGNATURE_REF_TEXT_HEIGHT_PT}pt)`}
             </span>
-            <span>+ moves up · − moves down · 2 decimals</span>
+            <span>+ moves up · − moves down · Scroll over preview to zoom</span>
           </div>
         </div>
 
@@ -11316,98 +11664,126 @@ export const AdjustSnapModal: React.FC<{
             </label>
           </div>
 
-          {/* 12pt Live Vector Line Preview (Exact PDF 2pt Vector + Solver + Typewriter DOM Flow) */}
-          <div className="rounded border border-slate-200 bg-white overflow-x-auto">
+          {/* 12pt Live Vector Line Preview (Zoomable & Pannable) */}
+          <div
+            ref={vectorViewportRef}
+            onMouseDown={startViewportPan}
+            className={`rounded border border-slate-200 bg-white overflow-auto ${
+              previewZoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
+            }`}
+            style={{ maxHeight: 170 }}
+          >
             <div
               className="relative mx-auto overflow-hidden select-none"
-              style={{ width: PREVIEW_W_PX, height: PREVIEW_H_PX }}
+              style={{
+                width: PREVIEW_W_PX * previewZoom,
+                height: PREVIEW_H_PX * previewZoom,
+              }}
             >
-              <svg
-                width={PREVIEW_W_PX}
-                height={PREVIEW_H_PX}
-                viewBox={`0 0 ${PREVIEW_W_PX} ${PREVIEW_H_PX}`}
-                className="block pointer-events-none"
+              <div
+                className="relative"
+                style={{
+                  width: PREVIEW_W_PX,
+                  height: PREVIEW_H_PX,
+                  transform: `scale(${previewZoom})`,
+                  transformOrigin: 'top left',
+                }}
               >
-                {/* Solid 2pt black Vector Line (top edge at VECTOR_TOP_PT * PT_TO_PX) */}
-                <line
-                  x1={30 * PT_TO_PX}
-                  y1={(VECTOR_TOP_PT + VECTOR_THICKNESS_PT / 2) * PT_TO_PX}
-                  x2={180 * PT_TO_PX}
-                  y2={(VECTOR_TOP_PT + VECTOR_THICKNESS_PT / 2) * PT_TO_PX}
-                  stroke="#0F172A"
-                  strokeWidth={VECTOR_THICKNESS_PT * PT_TO_PX}
-                />
-
-                {/* Calculated Writing Line (for Typewriter: 1/3 descent above vector top edge; for Signature: top edge) */}
-                <line
-                  x1={12}
-                  y1={vectorWritingLinePx}
-                  x2={330}
-                  y2={vectorWritingLinePx}
-                  stroke="#0284C7"
-                  strokeWidth="1"
-                  strokeDasharray="4 3"
-                />
-                <text
-                  x={336}
-                  y={vectorWritingLinePx + 3.5}
-                  fill="#0284C7"
-                  fontSize="10"
-                  fontFamily="system-ui, -apple-system, sans-serif"
-                  fontWeight="600"
+                <svg
+                  width={PREVIEW_W_PX}
+                  height={PREVIEW_H_PX}
+                  viewBox={`0 0 ${PREVIEW_W_PX} ${PREVIEW_H_PX}`}
+                  className="block pointer-events-none"
                 >
-                  Writing line
-                </text>
+                  {/* Solid 2pt black Vector Line (top edge at VECTOR_TOP_PT * PT_TO_PX) */}
+                  <line
+                    x1={VECTOR_START_PT * PT_TO_PX}
+                    y1={(VECTOR_TOP_PT + VECTOR_THICKNESS_PT / 2) * PT_TO_PX}
+                    x2={VECTOR_END_PT * PT_TO_PX}
+                    y2={(VECTOR_TOP_PT + VECTOR_THICKNESS_PT / 2) * PT_TO_PX}
+                    stroke="#0F172A"
+                    strokeWidth={VECTOR_THICKNESS_PT * PT_TO_PX}
+                  />
 
-                {selectedTarget === 'signature' && (
-                  <g>
-                    <line
-                      x1={previewMath.activeVectorStamp.boxLeftPt * PT_TO_PX}
-                      y1={previewMath.activeVectorStamp.writingLineYPt * PT_TO_PX}
-                      x2={
-                        (previewMath.activeVectorStamp.boxLeftPt +
-                          previewMath.activeVectorStamp.boxWidthPt) *
-                        PT_TO_PX
-                      }
-                      y2={previewMath.activeVectorStamp.writingLineYPt * PT_TO_PX}
-                      stroke="#94A3B8"
-                      strokeWidth="1"
-                      strokeDasharray="2 2"
-                    />
-                    <text
-                      x={previewMath.activeVectorStamp.boxLeftPt * PT_TO_PX + 6}
-                      y={previewMath.activeVectorStamp.writingLineYPt * PT_TO_PX - 2}
-                      fill="#64748B"
-                      fontSize="17"
-                      style={{ fontFamily: '"Pacifico", cursive' }}
-                    >
-                      Signature
-                    </text>
-                  </g>
+                  {/* Calculated Writing Line (for Typewriter: 1/3 descent above vector top edge; for Signature: top edge) */}
+                  <line
+                    x1={12}
+                    y1={vectorWritingLinePx}
+                    x2={360}
+                    y2={vectorWritingLinePx}
+                    stroke="#0284C7"
+                    strokeWidth="1"
+                    strokeDasharray="4 3"
+                  />
+                  <text
+                    x={366}
+                    y={vectorWritingLinePx + 3.5}
+                    fill="#0284C7"
+                    fontSize="10"
+                    fontFamily="system-ui, -apple-system, sans-serif"
+                    fontWeight="600"
+                  >
+                    Writing line
+                  </text>
+
+                  {selectedTarget === 'typewriter' &&
+                    renderSmartAlignTags(
+                      VECTOR_START_PT,
+                      VECTOR_END_PT,
+                      vectorWritingLinePx
+                    )}
+
+                  {selectedTarget === 'signature' && (
+                    <g>
+                      <line
+                        x1={previewMath.activeVectorStamp.boxLeftPt * PT_TO_PX}
+                        y1={previewMath.activeVectorStamp.writingLineYPt * PT_TO_PX}
+                        x2={
+                          (previewMath.activeVectorStamp.boxLeftPt +
+                            previewMath.activeVectorStamp.boxWidthPt) *
+                          PT_TO_PX
+                        }
+                        y2={previewMath.activeVectorStamp.writingLineYPt * PT_TO_PX}
+                        stroke="#94A3B8"
+                        strokeWidth="1"
+                        strokeDasharray="2 2"
+                      />
+                      <text
+                        x={previewMath.activeVectorStamp.boxLeftPt * PT_TO_PX + 6}
+                        y={previewMath.activeVectorStamp.writingLineYPt * PT_TO_PX - 2}
+                        fill="#64748B"
+                        fontSize="17"
+                        style={{ fontFamily: '"Pacifico", cursive' }}
+                      >
+                        Signature
+                      </text>
+                    </g>
+                  )}
+                </svg>
+
+                {selectedTarget === 'typewriter' && (
+                  <div
+                    style={{
+                      left: previewMath.activeVectorTw.boxLeftPt * PT_TO_PX,
+                      top: previewMath.activeVectorTw.boxTopPt * PT_TO_PX,
+                      width: previewMath.activeVectorTw.boxWidthPt * PT_TO_PX,
+                      fontFamily: normalizedFontFamily,
+                      fontWeight: previewFontWeight || 'normal',
+                      fontStyle: previewFontStyle || 'normal',
+                      fontSize: 12 * PT_TO_PX,
+                      lineHeight: lineH,
+                      padding: `0 ${2 * PT_TO_PX}px`,
+                      boxSizing: 'border-box',
+                      color: '#475569',
+                      textAlign: previewMath.activeVectorTw.textAlign,
+                      opacity: 0.78,
+                    }}
+                    className="absolute pointer-events-none whitespace-nowrap select-none rounded-[2px] outline-1 outline-dashed outline-cyan-500/75"
+                  >
+                    {previewMath.activeVectorTw.placeholderText}
+                  </div>
                 )}
-              </svg>
-
-              {selectedTarget === 'typewriter' && (
-                <div
-                  style={{
-                    left: previewMath.activeVectorTw.boxLeftPt * PT_TO_PX,
-                    top: previewMath.activeVectorTw.boxTopPt * PT_TO_PX,
-                    width: previewMath.activeVectorTw.boxWidthPt * PT_TO_PX,
-                    fontFamily: normalizedFontFamily,
-                    fontWeight: previewFontWeight || 'normal',
-                    fontStyle: previewFontStyle || 'normal',
-                    fontSize: 12 * PT_TO_PX,
-                    lineHeight: lineH,
-                    padding: '0 2px',
-                    color: '#475569',
-                    textAlign: previewMath.activeVectorTw.textAlign,
-                    opacity: 0.78,
-                  }}
-                  className="absolute pointer-events-none whitespace-nowrap select-none rounded-[2px] outline-1 outline-dashed outline-cyan-500/75"
-                >
-                  {previewMath.activeVectorTw.placeholderText}
-                </div>
-              )}
+              </div>
             </div>
           </div>
           <div className="flex items-center justify-between text-[10px] text-slate-500">
@@ -11420,15 +11796,109 @@ export const AdjustSnapModal: React.FC<{
           </div>
         </div>
 
+        {/* SECTION 3: SMART ALIGNMENT TAB SIZE (Typewriter Tab Only) */}
+        {selectedTarget === 'typewriter' && (
+          <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h4 className="text-xs font-semibold text-slate-800">
+                  3. Smart Alignment Tab Size
+                </h4>
+                <p className="text-[11px] text-slate-600 leading-snug mt-0.5">
+                  Distance from the left edge of a writing line for the <strong>Tab</strong> stop
+                  (live-shown above alongside Left, Center, and Right).
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Tab Size in inches"
+                    value={tabIndentDraft}
+                    onMouseDown={(e) => {
+                      if (document.activeElement !== e.currentTarget) {
+                        tabSelectOnMouseUpRef.current = true;
+                      }
+                    }}
+                    onFocus={(e) => {
+                      setTabInputFocused(true);
+                      e.currentTarget.select();
+                    }}
+                    onMouseUp={(e) => {
+                      if (tabSelectOnMouseUpRef.current) {
+                        e.preventDefault();
+                        e.currentTarget.select();
+                        tabSelectOnMouseUpRef.current = false;
+                      }
+                    }}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (!/^[0-9.\s]*$/.test(raw)) return;
+                      setTabIndentDraft(raw);
+                      const parsed = parseTabIndentIn(raw);
+                      if (parsed !== null) {
+                        updateTabIndentIn(parsed);
+                      }
+                    }}
+                    onBlur={() => {
+                      setTabInputFocused(false);
+                      tabSelectOnMouseUpRef.current = false;
+                      commitTabDraft(tabIndentDraft);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        commitTabDraft(tabIndentDraft);
+                        (e.currentTarget as HTMLInputElement).blur();
+                      }
+                    }}
+                    className="w-[70px] h-7 px-1.5 text-xs font-mono tabular-nums text-right bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  />
+                  <span className="text-xs text-slate-500 font-mono">in</span>
+                </span>
+                <div className="inline-flex items-center gap-1">
+                  {TAB_PRESETS.map((preset) => {
+                    const isActive = Math.abs(currentTabIndentIn - preset.value) <= 0.0005;
+                    return (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        title={preset.title}
+                        onClick={() => {
+                          updateTabIndentIn(preset.value);
+                          setTabIndentDraft(preset.value.toFixed(3));
+                        }}
+                        className={`px-2 h-7 rounded text-xs font-mono tabular-nums border transition-colors ${
+                          isActive
+                            ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                            : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center justify-between text-[10px] text-slate-500">
+              <span>
+                Tab offset: {currentTabIndentIn.toFixed(3)}&quot; ({activeTabIndentPt.toFixed(1)} pt)
+              </span>
+              <span>Global preference · Saved across all PDFs · 3 decimals</span>
+            </div>
+          </div>
+        )}
+
         {/* Footer */}
         <div className="flex items-center justify-between pt-2 border-t border-slate-100">
           <button
             type="button"
-            disabled={isAllZero}
+            disabled={isAllDefault}
             onClick={onResetDefaults}
             className="px-3 py-1.5 text-xs font-medium rounded border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
           >
-            Reset (0.00%)
+            Reset Defaults
           </button>
           <button
             type="button"

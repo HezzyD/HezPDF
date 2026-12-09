@@ -133,7 +133,10 @@ import {
   computeTypewriterInitialHeightPt,
   computeTypewriterResizePatch,
   computeTypewriterTypingPatch,
+  getTypewriterBorderPt,
+  getTypewriterDescenderBufferPt,
   isTypewriterEmptyOrPhantomNewline,
+  measureTypewriterContentAtScale1Pt,
   normalizeTypewriterRotationDeg,
   resolveTypewriterLocalSizePt,
 } from '../utils/typewriterLayout';
@@ -284,6 +287,12 @@ export interface PdfPageCanvasProps {
   onBatchUpdateAnnotations: (
     updates: Array<{ id: string; patch: Partial<PdfAnnotation> }>,
     options?: { skipHistory?: boolean }
+  ) => void;
+  onNudgeAnnotation?: (
+    annotId: string,
+    dirX: -1 | 0 | 1,
+    dirY: -1 | 0 | 1,
+    repeat: boolean
   ) => void;
   onDeleteAnnotation: (id: string) => void;
   onPageDimensions: (pageNumber: number, width: number, height: number, rotation: number) => void;
@@ -673,6 +682,68 @@ interface RichTextInlineEditorProps {
   onSelectionChange: (sel: RichTextSelectionRange | null) => void;
   onShortcut: (kind: 'bold' | 'italic' | 'underline', sel: { start: number; end: number }) => void;
   onSanitizationNotice: (msg: string) => void;
+  onNudge?: (dirX: -1 | 0 | 1, dirY: -1 | 0 | 1, repeat: boolean) => void;
+}
+
+function isCaretOnBoundaryVisualLine(
+  root: HTMLElement,
+  edge: 'first' | 'last',
+  lineHeightPx: number,
+  rotDeg: 0 | 90 | 180 | 270
+): boolean {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return true;
+  const caretRange = sel.getRangeAt(0);
+  const caretRects = caretRange.getClientRects();
+  const caretRect = caretRects.length > 0 ? caretRects[caretRects.length - 1] : null;
+  if (!caretRect || (caretRect.width === 0 && caretRect.height === 0)) {
+    return true;
+  }
+  const lineDivs = Array.from(root.children).filter(
+    (c): c is HTMLElement => c instanceof HTMLElement
+  );
+  const targetLineDiv =
+    edge === 'first' ? lineDivs[0] : lineDivs[lineDivs.length - 1];
+  if (!targetLineDiv) return true;
+
+  const lineRange = document.createRange();
+  lineRange.selectNodeContents(targetLineDiv);
+  const lineRects = Array.from(lineRange.getClientRects()).filter(
+    (r) => r.width > 0 || r.height > 0
+  );
+  if (lineRects.length <= 1) return true;
+
+  const threshold = Math.max(4, lineHeightPx * 0.45);
+  if (rotDeg === 90) {
+    const boundaryX =
+      edge === 'first'
+        ? Math.max(...lineRects.map((r) => r.right))
+        : Math.min(...lineRects.map((r) => r.left));
+    const caretX = edge === 'first' ? caretRect.right : caretRect.left;
+    return Math.abs(caretX - boundaryX) <= threshold;
+  }
+  if (rotDeg === 180) {
+    const boundaryY =
+      edge === 'first'
+        ? Math.max(...lineRects.map((r) => r.bottom))
+        : Math.min(...lineRects.map((r) => r.top));
+    const caretY = edge === 'first' ? caretRect.bottom : caretRect.top;
+    return Math.abs(caretY - boundaryY) <= threshold;
+  }
+  if (rotDeg === 270) {
+    const boundaryX =
+      edge === 'first'
+        ? Math.min(...lineRects.map((r) => r.left))
+        : Math.max(...lineRects.map((r) => r.right));
+    const caretX = edge === 'first' ? caretRect.left : caretRect.right;
+    return Math.abs(caretX - boundaryX) <= threshold;
+  }
+  const boundaryY =
+    edge === 'first'
+      ? Math.min(...lineRects.map((r) => r.top))
+      : Math.max(...lineRects.map((r) => r.bottom));
+  const caretY = edge === 'first' ? caretRect.top : caretRect.bottom;
+  return Math.abs(caretY - boundaryY) <= threshold;
 }
 
 const RichTextInlineDisplay: React.FC<{
@@ -849,6 +920,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
   onSelectionChange,
   onShortcut,
   onSanitizationNotice,
+  onNudge,
 }) => {
   const editorRef = useRef<HTMLDivElement | null>(null);
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
@@ -1061,28 +1133,18 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
       if (scrollTarget.scrollLeft !== 0) scrollTarget.scrollLeft = 0;
       if (scrollTarget.scrollTop !== 0) scrollTarget.scrollTop = 0;
     } else if (annot.type === 'typewriter') {
-      const twRot = normalizeTypewriterRotationDeg(annot.rotation);
-      const inlineFree =
-        twRot === 90
-          ? annot.y + annot.height < 0.996
-          : twRot === 180
-          ? annot.x > 0.004
-          : twRot === 270
-          ? annot.y > 0.004
-          : annot.x + annot.width < 0.996;
-      const blockFree =
-        twRot === 90
-          ? annot.x > 0.004
-          : twRot === 180
-          ? annot.y > 0.004
-          : twRot === 270
-          ? annot.x + annot.width < 0.996
-          : annot.y + annot.height < 0.996;
-      if (inlineFree && scrollTarget.scrollLeft !== 0) scrollTarget.scrollLeft = 0;
-      if (blockFree && scrollTarget.scrollTop !== 0) scrollTarget.scrollTop = 0;
+      // Typewriter never shows scrollbars; always keep scroll pinned to origin
+      if (scrollTarget.scrollLeft !== 0) scrollTarget.scrollLeft = 0;
+      if (scrollTarget.scrollTop !== 0) scrollTarget.scrollTop = 0;
     }
-    const hasY = scrollTarget.scrollHeight > scrollTarget.clientHeight + 2;
-    const hasX = noWrapLineForEffect && scrollTarget.scrollWidth > scrollTarget.clientWidth + 2;
+    const hasY =
+      annot.type === 'typewriter'
+        ? false
+        : scrollTarget.scrollHeight > scrollTarget.clientHeight + 2;
+    const hasX =
+      annot.type === 'typewriter'
+        ? false
+        : noWrapLineForEffect && scrollTarget.scrollWidth > scrollTarget.clientWidth + 2;
     setScrollOverflow((prev) =>
       prev.x === hasX && prev.y === hasY ? prev : { x: hasX, y: hasY }
     );
@@ -1233,11 +1295,15 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     scale;
   const spaceBeforePx = (annot.style.spaceBefore ?? 0) * effScale * scale;
   const spaceAfterPx = (annot.style.spaceAfter ?? 0) * effScale * scale;
+  const isTypewriter = annot.type === 'typewriter';
+  const twDescenderPadPx = isTypewriter
+    ? getTypewriterDescenderBufferPt((annot.style.fontSize || 12) * effScale, lh) * scale
+    : 0;
   const noWrapLine = resolveTextboxNoWrap(annot, forceWrap);
   const showPlaceholder =
     !(annot.text || '').length ||
-    (annot.type === 'typewriter' && isTypewriterEmptyOrPhantomNewline(annot.text));
-  const placeholderText = annot.type === 'typewriter' ? 'Type' : 'Enter text...';
+    (isTypewriter && isTypewriterEmptyOrPhantomNewline(annot.text));
+  const placeholderText = isTypewriter ? 'Type' : 'Enter text...';
 
   const editableEl = (
     <div
@@ -1358,6 +1424,84 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
           applySpliceEdit('\t');
           return;
         }
+        if (
+          isTypewriter &&
+          onNudge &&
+          !e.shiftKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          !e.metaKey &&
+          (e.key === 'ArrowLeft' ||
+            e.key === 'ArrowRight' ||
+            e.key === 'ArrowUp' ||
+            e.key === 'ArrowDown')
+        ) {
+          const curSel = el ? getEditableSelectionOffsets(el) : null;
+          if (curSel && curSel.start === curSel.end) {
+            const curText = isTypewriterEmptyOrPhantomNewline(annot.text)
+              ? ''
+              : annot.text || '';
+            let dirX: -1 | 0 | 1 = 0;
+            let dirY: -1 | 0 | 1 = 0;
+            let shouldNudge = false;
+
+            if (e.key === 'ArrowLeft') {
+              if (curSel.start === 0) {
+                dirX = -1;
+                shouldNudge = true;
+              }
+            } else if (e.key === 'ArrowRight') {
+              if (curSel.end >= curText.length) {
+                dirX = 1;
+                shouldNudge = true;
+              }
+            } else if (e.key === 'ArrowUp') {
+              const hasNewlineBefore =
+                curSel.start > 0 && curText.lastIndexOf('\n', curSel.start - 1) !== -1;
+              if (
+                !hasNewlineBefore &&
+                (noWrapLine ||
+                  !el ||
+                  isCaretOnBoundaryVisualLine(
+                    el,
+                    'first',
+                    effFontPx * lh,
+                    normalizeTypewriterRotationDeg(annot.rotation)
+                  ))
+              ) {
+                dirY = -1;
+                shouldNudge = true;
+              }
+            } else if (e.key === 'ArrowDown') {
+              const hasNewlineAfter = curText.indexOf('\n', curSel.end) !== -1;
+              if (
+                !hasNewlineAfter &&
+                (noWrapLine ||
+                  !el ||
+                  isCaretOnBoundaryVisualLine(
+                    el,
+                    'last',
+                    effFontPx * lh,
+                    normalizeTypewriterRotationDeg(annot.rotation)
+                  ))
+              ) {
+                dirY = 1;
+                shouldNudge = true;
+              }
+            }
+
+            if (shouldNudge) {
+              e.preventDefault();
+              lastSelectionRef.current = curSel;
+              pendingRestoreSelRef.current = curSel;
+              onNudge(dirX, dirY, e.repeat);
+              if (el && document.activeElement !== el) {
+                el.focus();
+              }
+              return;
+            }
+          }
+        }
         if (e.key === 'Escape') {
           e.preventDefault();
           onSelectionChange(null);
@@ -1368,7 +1512,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         display: 'block',
         width: '100%',
         height: isUnifiedBox ? undefined : '100%',
-        minHeight: isUnifiedBox && vAlign === 'top' ? '100%' : `${effFontPx * lh}px`,
+        minHeight: isUnifiedBox && vAlign === 'top' ? '100%' : `${effFontPx * lh + twDescenderPadPx}px`,
         marginTop: isUnifiedBox && (vAlign === 'middle' || vAlign === 'bottom') ? 'auto' : 0,
         marginBottom: isUnifiedBox && vAlign === 'middle' ? 'auto' : 0,
         boxSizing: 'border-box',
@@ -1381,7 +1525,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         paddingLeft: `${indentPx}px`,
         paddingRight: 0,
         paddingTop: 0,
-        paddingBottom: 0,
+        paddingBottom: isTypewriter ? `${twDescenderPadPx}px` : 0,
         fontFamily: resolveCanvasFontFamily(annot.style.fontFamily),
         fontSize: `${effFontPx}px`,
         fontWeight: annot.style.fontWeight || 'normal',
@@ -1393,8 +1537,10 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         whiteSpace: noWrapLine ? 'pre' : 'pre-wrap',
         overflowWrap: noWrapLine ? 'normal' : 'break-word',
         wordBreak: noWrapLine ? 'normal' : 'break-word',
-        overflowX: !isUnifiedBox ? (scrollOverflow.x ? 'auto' : 'hidden') : undefined,
-        overflowY: !isUnifiedBox ? (scrollOverflow.y ? 'auto' : 'hidden') : undefined,
+        overflow: isTypewriter ? 'hidden' : undefined,
+        overflowX: isTypewriter ? 'hidden' : !isUnifiedBox ? (scrollOverflow.x ? 'auto' : 'hidden') : undefined,
+        overflowY: isTypewriter ? 'hidden' : !isUnifiedBox ? (scrollOverflow.y ? 'auto' : 'hidden') : undefined,
+        resize: 'none',
         tabSize: 4,
         caretColor: annot.style.textColor || '#0F172A',
         cursor: 'text',
@@ -2925,6 +3071,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onAddAnnotation,
   onUpdateAnnotation,
   onBatchUpdateAnnotations,
+  onNudgeAnnotation,
   onDeleteAnnotation,
   onPageDimensions,
   onAnnotationContextMenu,
@@ -8448,6 +8595,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       baselinePaddingPct: activeStyle.baselinePaddingPct ?? DEFAULT_TYPEWRITER_BASELINE_PAD_PCT,
       customPlaceholderText: pendingTypewriterText || undefined,
       strokeWidth: activeStyle.strokeWidth,
+      borderPt: getTypewriterBorderPt(activeStyle),
       targets: effectiveTargets,
       useBaseline: cfg.snapBaseline,
       useBelowText: cfg.snapBelowText,
@@ -8933,6 +9081,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 baselinePaddingPct:
                   primary.style.baselinePaddingPct ?? DEFAULT_TYPEWRITER_BASELINE_PAD_PCT,
                 textAlign: primary.style.textAlign || primary.textAlign || 'left',
+                borderPt: getTypewriterBorderPt(primary.style),
                 pageWidthPt: baseSize.width,
                 pageHeightPt: baseSize.height,
                 scale,
@@ -10044,6 +10193,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         baselinePaddingPct: activeStyle.baselinePaddingPct ?? DEFAULT_TYPEWRITER_BASELINE_PAD_PCT,
         customPlaceholderText: pendingTypewriterText || undefined,
         strokeWidth: activeStyle.strokeWidth,
+        borderPt: getTypewriterBorderPt(activeStyle),
         targets: effectiveTargets,
         useBaseline: cfg.snapBaseline,
         useBelowText: cfg.snapBelowText,
@@ -10060,9 +10210,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       const id = `tw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const textVal = pendingTypewriterText || '';
       const initialHPt = computeTypewriterInitialHeightPt(activeStyle, textVal);
-      const initialWPt = textVal
-        ? Math.max(24, res.boxWidthPt + Math.max(4, (activeStyle.fontSize || 12) * 0.45))
-        : Math.max(24, res.boxWidthPt);
+      const initialWPt = res.boxWidthPt;
       const snapAlign: 'left' | 'center' | 'right' =
         res.textAlign === 'center' || res.textAlign === 'right' ? res.textAlign : 'left';
       onAddAnnotation({
@@ -12425,6 +12573,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const divTop = isTypewriter && twRotDeg !== 0 ? twCy - twRawLocalH / 2 : y;
         const divWidth = isTypewriter && twRotDeg !== 0 ? Math.max(12, twRawLocalW) : w;
         const divMinOrFixedH = isTypewriter && twRotDeg !== 0 ? Math.max(12, twRawLocalH) : h;
+        const twEditingMinHPx =
+          isTypewriter && isEditing && !annot.typewriterShrinkToFit && twRotDeg === 0
+            ? (measureTypewriterContentAtScale1Pt(annot).contentH +
+                getTypewriterBorderPt(annot.style) * 2) *
+              scale
+            : divMinOrFixedH;
         const divTransform = isTypewriter
           ? twRotDeg
             ? `rotate(${twRotDeg}deg)`
@@ -12447,7 +12601,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               left: `${divLeft}px`,
               top: `${divTop}px`,
               width: `${divWidth}px`,
-              height: useAutoLegacyTypewriterHeight ? 'auto' : `${divMinOrFixedH}px`,
+              height: useAutoLegacyTypewriterHeight
+                ? 'auto'
+                : `${Math.max(divMinOrFixedH, twEditingMinHPx)}px`,
               minHeight: useAutoLegacyTypewriterHeight ? `${divMinOrFixedH}px` : undefined,
               zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
               boxShadow: boxShadowStyle,
@@ -12562,6 +12718,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 onSelectionChange={onRichTextSelectionChange}
                 onShortcut={(kind, sel) => onRichTextShortcut(annot.id, kind, sel)}
                 onSanitizationNotice={onSanitizationNotice}
+                onNudge={
+                  onNudgeAnnotation
+                    ? (dirX, dirY, repeat) => {
+                        if (!repeat && textEditHistoryRecordedRef.current === annot.id) {
+                          textEditHistoryRecordedRef.current = null;
+                        }
+                        onNudgeAnnotation(annot.id, dirX, dirY, repeat);
+                      }
+                    : undefined
+                }
               />
             )}
 
@@ -13322,7 +13488,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       ? 'dotted'
                       : 'solid'
                   } ${twToRgba(activeStyle.strokeColor, borderOp) || activeStyle.strokeColor}`
-                : '1px dashed rgba(37, 99, 235, 0.75)',
+                : undefined,
+              outline: hasBorder ? undefined : '1px dashed rgba(37, 99, 235, 0.75)',
+              outlineOffset: hasBorder ? undefined : '-1px',
               backgroundColor: hasFill
                 ? twToRgba(activeStyle.fillColor, fillOp)
                 : 'rgba(239, 246, 255, 0.35)',

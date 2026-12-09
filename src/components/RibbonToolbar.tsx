@@ -999,6 +999,40 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [nudgeStepDraft, setNudgeStepDraft] = useState<string>(() => String(nudgeStepPt));
+  const [nudgeInputFocused, setNudgeInputFocused] = useState(false);
+  const nudgeSelectOnMouseUpRef = useRef(false);
+
+  const parseNudgeStepInput = useCallback((raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    let val: number;
+    if (trimmed.includes('/')) {
+      const parts = trimmed.split('/');
+      if (parts.length !== 2) return null;
+      const num = parseFloat(parts[0].trim());
+      const den = parseFloat(parts[1].trim());
+      if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) return null;
+      val = num / den;
+    } else {
+      val = parseFloat(trimmed);
+    }
+    if (!Number.isFinite(val) || val <= 0 || val > 200) return null;
+    return Math.round(val * 10000) / 10000;
+  }, []);
+
+  useEffect(() => {
+    if (!nudgeOpen) {
+      setNudgeInputFocused(false);
+      nudgeSelectOnMouseUpRef.current = false;
+    }
+  }, [nudgeOpen]);
+
+  useEffect(() => {
+    if (!nudgeInputFocused) {
+      setNudgeStepDraft(String(nudgeStepPt));
+    }
+  }, [nudgeStepPt, nudgeOpen, nudgeInputFocused]);
   const [prevViewMenuOpen, setPrevViewMenuOpen] = useState(false);
   const [prevViewMenuPos, setPrevViewMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [nextViewMenuOpen, setNextViewMenuOpen] = useState(false);
@@ -3476,34 +3510,105 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   <span className="text-xs font-semibold text-slate-900">Arrow Key Nudge Step</span>
                   <span className="text-[10px] font-mono text-slate-400">pt (1/72 in)</span>
                 </div>
-                <div className="grid grid-cols-4 gap-1">
-                  {[1, 2, 5, 10].map((val) => (
-                    <button
-                      key={val}
-                      type="button"
-                      onClick={() => onNudgeStepChange(val)}
-                      className={`py-1 rounded text-[11px] font-mono tabular-nums border transition-colors ${
-                        nudgeStepPt === val
-                          ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
-                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      {val} pt
-                    </button>
-                  ))}
+                <div className="space-y-1">
+                  <div className="grid grid-cols-4 gap-1">
+                    {[1, 2, 5, 10].map((val) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => {
+                          onNudgeStepChange(val);
+                          setNudgeStepDraft(String(val));
+                        }}
+                        className={`py-1 rounded text-[11px] font-mono tabular-nums border transition-colors ${
+                          Math.abs(nudgeStepPt - val) < 1e-6
+                            ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {val} pt
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {[
+                      { label: '1/8 pt', value: 0.125 },
+                      { label: '1/4 pt', value: 0.25 },
+                      { label: '1/2 pt', value: 0.5 },
+                    ].map((preset) => (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        title={`${preset.value} pt`}
+                        onClick={() => {
+                          onNudgeStepChange(preset.value);
+                          setNudgeStepDraft(String(preset.value));
+                        }}
+                        className={`py-1 rounded text-[11px] font-mono tabular-nums border transition-colors ${
+                          Math.abs(nudgeStepPt - preset.value) < 1e-6
+                            ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
                 <label className="flex items-center justify-between gap-2 text-[11px] text-slate-600 pt-0.5">
                   <span>Custom step (pt):</span>
                   <input
-                    type="number"
-                    min={0.5}
-                    max={100}
-                    step={0.5}
-                    value={nudgeStepPt}
+                    type="text"
+                    inputMode="decimal"
+                    value={nudgeStepDraft}
+                    placeholder={String(nudgeStepPt)}
+                    onMouseDown={(e) => {
+                      if (document.activeElement !== e.currentTarget) {
+                        nudgeSelectOnMouseUpRef.current = true;
+                      }
+                    }}
+                    onFocus={(e) => {
+                      setNudgeInputFocused(true);
+                      e.currentTarget.select();
+                    }}
+                    onMouseUp={(e) => {
+                      if (nudgeSelectOnMouseUpRef.current) {
+                        e.preventDefault();
+                        e.currentTarget.select();
+                        nudgeSelectOnMouseUpRef.current = false;
+                      }
+                    }}
                     onChange={(e) => {
-                      const v = parseFloat(e.target.value);
-                      if (!Number.isNaN(v) && v > 0 && v <= 200) {
-                        onNudgeStepChange(v);
+                      const raw = e.target.value;
+                      if (!/^[0-9./\s]*$/.test(raw)) return;
+                      setNudgeStepDraft(raw);
+                      const parsed = parseNudgeStepInput(raw);
+                      if (parsed !== null) {
+                        onNudgeStepChange(parsed);
+                      }
+                    }}
+                    onBlur={() => {
+                      setNudgeInputFocused(false);
+                      nudgeSelectOnMouseUpRef.current = false;
+                      const parsed = parseNudgeStepInput(nudgeStepDraft);
+                      if (parsed !== null) {
+                        onNudgeStepChange(parsed);
+                        setNudgeStepDraft(String(parsed));
+                      } else {
+                        setNudgeStepDraft(String(nudgeStepPt));
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const parsed = parseNudgeStepInput(nudgeStepDraft);
+                        if (parsed !== null) {
+                          onNudgeStepChange(parsed);
+                          setNudgeStepDraft(String(parsed));
+                        } else {
+                          setNudgeStepDraft(String(nudgeStepPt));
+                        }
+                        e.currentTarget.blur();
                       }
                     }}
                     className="w-20 px-2 py-1 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500 text-slate-900"
@@ -4416,7 +4521,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
                             const cellCenterRow = (
                               <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
-                                <span className="text-slate-700">Cell Center</span>
+                                <span className="text-slate-700">Center of Box</span>
                                 <input
                                   type="checkbox"
                                   checked={effectiveSnap.snapCellCenter}
@@ -4455,7 +4560,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   }`}
                                   title={
                                     rawSnapSettings.snapBaseline
-                                      ? 'Automatically align to left, center, or right of writing lines'
+                                      ? 'Automatically align to left, tab, center, or right of writing lines'
                                       : 'Enable Writing Line above to toggle Smart Alignment'
                                   }
                                 >
@@ -4473,6 +4578,42 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     className="w-3.5 h-3.5 accent-cyan-600 disabled:opacity-50"
                                   />
                                 </label>
+                              </>
+                            );
+
+                            const lineTogglesBlock = (
+                              <>
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">Vertical Line</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.lineSnap}
+                                    onChange={() =>
+                                      onUpdateToolSnap(snapToolKey, {
+                                        lineSnapEnabled: !rawSnapSettings.lineSnapEnabled,
+                                      })
+                                    }
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
+                                  <span className="text-slate-700">Horizontal Line</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={effectiveSnap.snapHorizontalLines}
+                                    onChange={() =>
+                                      onUpdateToolSnap(snapToolKey, {
+                                        snapHorizontalLines: !rawHorzOn,
+                                      })
+                                    }
+                                    className="w-3.5 h-3.5 accent-cyan-600"
+                                  />
+                                </label>
+                                {showHorzWritingTip && (
+                                  <div className="text-[10px] text-amber-700 px-1.5 leading-tight">
+                                    Tip: Best off while Writing Line is on
+                                  </div>
+                                )}
                               </>
                             );
 
@@ -4504,39 +4645,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     className="w-3.5 h-3.5 accent-cyan-600"
                                   />
                                 </label>
-                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
-                                  <span className="text-slate-700">Vertical Line Snap</span>
-                                  <input
-                                    type="checkbox"
-                                    checked={effectiveSnap.lineSnap}
-                                    onChange={() =>
-                                      onUpdateToolSnap(snapToolKey, {
-                                        lineSnapEnabled: !rawSnapSettings.lineSnapEnabled,
-                                      })
-                                    }
-                                    className="w-3.5 h-3.5 accent-cyan-600"
-                                  />
-                                </label>
-                                <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer text-xs">
-                                  <span className="text-slate-700">Horizontal Line Snap</span>
-                                  <input
-                                    type="checkbox"
-                                    checked={effectiveSnap.snapHorizontalLines}
-                                    onChange={() =>
-                                      onUpdateToolSnap(snapToolKey, {
-                                        snapHorizontalLines: !rawHorzOn,
-                                      })
-                                    }
-                                    className="w-3.5 h-3.5 accent-cyan-600"
-                                  />
-                                </label>
-                                {showHorzWritingTip && (
-                                  <div className="text-[10px] text-amber-700 px-1.5 leading-tight">
-                                    Tip: Best off while Writing Line is on
-                                  </div>
-                                )}
                                 {isStampSnapKey ? (
                                   <>
+                                    {lineTogglesBlock}
                                     {writingLineBlock}
                                     <div className="pt-1 border-t border-slate-100 space-y-1">
                                       {cellCenterRow}
@@ -4545,6 +4656,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 ) : (
                                   <>
                                     {cellCenterRow}
+                                    {lineTogglesBlock}
                                     <div className="pt-1 border-t border-slate-100 space-y-1">
                                       {writingLineBlock}
                                     </div>
