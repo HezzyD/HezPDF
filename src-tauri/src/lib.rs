@@ -911,6 +911,25 @@ fn app_start_dragging(window: WebviewWindow) -> Result<(), String> {
     window.start_dragging().map_err(|e| e.to_string())
 }
 
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+extern "system" {
+    fn GetClipboardSequenceNumber() -> u32;
+}
+
+#[tauri::command]
+fn get_clipboard_sequence_number() -> Option<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(unsafe { GetClipboardSequenceNumber() })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // TODO(linux): implement clipboard sequence number tracking for Linux (X11/Wayland)
+        None
+    }
+}
+
 const TITLEBAR_SCRIPT: &str = r#"
 (function () {
   if (window.__HEZPDF_TITLEBAR_INIT__) return;
@@ -2288,6 +2307,7 @@ pub fn run() {
             app_is_maximized,
             app_close,
             app_start_dragging,
+            get_clipboard_sequence_number,
             desktop_set_has_unsaved_changes,
             desktop_force_close,
             desktop_report_open_files,
