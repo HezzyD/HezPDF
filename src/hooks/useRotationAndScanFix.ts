@@ -18,8 +18,6 @@ import type {
   PdfDocumentTab,
   ScanColorMode,
   SearchMatch,
-  StraightenInspectionItem,
-  StraightenInspectionState,
   StructuralCacheOp,
   StructuralUndoPayload,
   VectorLineSnapTarget,
@@ -103,10 +101,6 @@ export interface UseRotationAndScanFixParams {
   setIsBusy: React.Dispatch<React.SetStateAction<boolean>>;
   setRotateModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setFixScanModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  straightenInspectionByTab: Record<string, StraightenInspectionState | null>;
-  setStraightenInspectionByTab: React.Dispatch<
-    React.SetStateAction<Record<string, StraightenInspectionState | null>>
-  >;
   deskewJobsByTab: Record<string, DeskewJobState>;
   setDeskewJobsByTab: React.Dispatch<React.SetStateAction<Record<string, DeskewJobState>>>;
   pageTransformHistoryByTabRef: React.MutableRefObject<
@@ -120,14 +114,6 @@ export interface UseRotationAndScanFixParams {
   >;
   setPageTransformRevision: React.Dispatch<React.SetStateAction<number>>;
   handleUndoRef: React.MutableRefObject<() => void>;
-  jumpToPage: (
-    pageNum: number,
-    options?: {
-      skipHistory?: boolean;
-      historyLabel?: string;
-      totalPagesOverride?: number;
-    }
-  ) => void;
   showToast: (msg: string, action?: { label: string; onClick: () => void } | null) => void;
   cancelOcrJobForTab: (tabId: string | null) => void;
   handleDetectedRasterLines: (pageNumber: number, lines: VectorLineSnapTarget[]) => void;
@@ -203,14 +189,11 @@ export function useRotationAndScanFix({
   setIsBusy,
   setRotateModalOpen,
   setFixScanModalOpen,
-  straightenInspectionByTab,
-  setStraightenInspectionByTab,
   deskewJobsByTab,
   setDeskewJobsByTab,
   pageTransformHistoryByTabRef,
   setPageTransformRevision,
   handleUndoRef,
-  jumpToPage,
   showToast,
   cancelOcrJobForTab,
   handleDetectedRasterLines,
@@ -225,12 +208,8 @@ export function useRotationAndScanFix({
   const [deskewBatchSummaryByTab, setDeskewBatchSummaryByTab] = useState<
     Record<string, DeskewBatchSummary>
   >({});
-  const [isRevertingStraighten, setIsRevertingStraighten] = useState<boolean>(false);
   const [rotationActivityStatus, setRotationActivityStatus] = useState<string | null>(null);
   const deskewJobAbortRefs = useRef<Record<string, AbortController>>({});
-  const deskewKeepAllWhenDoneByTabRef = useRef<Record<string, boolean>>({});
-  const deskewRevertedPagesByTabRef = useRef<Record<string, Set<number>>>({});
-  const deskewKeptPagesByTabRef = useRef<Record<string, Set<number>>>({});
   const deskewPdfLockRef = useRef<Record<string, Promise<void>>>({});
 
   const cancelDeskewJobForTab = useCallback(
@@ -240,7 +219,6 @@ export function useRotationAndScanFix({
       if (ctrl) {
         ctrl.abort();
       }
-      deskewKeepAllWhenDoneByTabRef.current[tabId] = false;
       setDeskewJobsByTab((prev) => {
         const existing = prev[tabId];
         if (!existing) return prev;
@@ -414,7 +392,6 @@ export function useRotationAndScanFix({
           };
         });
         setPageTransformRevision((n) => n + 1);
-        setStraightenInspectionByTab((prev) => ({ ...prev, [activeDocTabId]: null }));
         void savePersistedTabBinary(
           activeDocTabId,
           originalRawPdfBytesRef.current || next,
@@ -652,7 +629,6 @@ export function useRotationAndScanFix({
         }
         return { ...prev, [targetTabId]: nextTab };
       });
-      setStraightenInspectionByTab((prev) => ({ ...prev, [targetTabId]: null }));
       setPageTransformRevision((n) => n + 1);
       void savePersistedTabBinary(
         targetTabId,
@@ -718,9 +694,6 @@ export function useRotationAndScanFix({
     const jobId = `deskew-${tabId}-${Date.now()}`;
     const abortCtrl = new AbortController();
     deskewJobAbortRefs.current[tabId] = abortCtrl;
-    deskewKeepAllWhenDoneByTabRef.current[tabId] = false;
-    deskewRevertedPagesByTabRef.current[tabId] = new Set<number>();
-    deskewKeptPagesByTabRef.current[tabId] = new Set<number>();
 
     const tBatchStart = performance.now();
     const round4 = (n: number) => Number(n.toFixed(4));
@@ -834,9 +807,6 @@ export function useRotationAndScanFix({
       },
     }));
 
-    // Reset any prior stale inspection state for this tab before starting a fresh run
-    setStraightenInspectionByTab((prev) => ({ ...prev, [tabId]: null }));
-
     let batchInitialTask: ReturnType<typeof createPdfJsLoadingTask> | null = null;
     let batchInitialDoc: PDFDocumentProxy | null = null;
     const ensureInitialPdfDoc = async (): Promise<PDFDocumentProxy> => {
@@ -847,8 +817,6 @@ export function useRotationAndScanFix({
     };
 
     let workingPdfDoc: PDFDocument | null = null;
-    let origPdfDoc: PDFDocument | null = null;
-    const appliedRevertsInWorkingDoc = new Set<number>();
     let pendingBinaryPersistBytes: Uint8Array | null = null;
 
     const ensureWorkingPdfDoc = async (): Promise<PDFDocument> => {
@@ -860,37 +828,6 @@ export function useRotationAndScanFix({
         });
       }
       return workingPdfDoc;
-    };
-
-    const syncMidBatchRevertsIntoWorkingDoc = async (doc: PDFDocument, excludePage?: number) => {
-      const pendingReverts = Array.from(
-        deskewRevertedPagesByTabRef.current[tabId] || []
-      ).filter((rp) => rp !== excludePage && !appliedRevertsInWorkingDoc.has(rp));
-      if (pendingReverts.length === 0) return false;
-      if (!origPdfDoc) {
-        origPdfDoc = await PDFDocument.load(batchPreBytes, {
-          ignoreEncryption: false,
-          throwOnInvalidObject: false,
-          updateMetadata: false,
-        });
-      }
-      const docCount = doc.getPageCount();
-      const origCount = origPdfDoc.getPageCount();
-      const validTargets = pendingReverts
-        .filter((rp) => rp >= 1 && rp <= docCount && rp <= origCount)
-        .sort((a, b) => a - b);
-      if (validTargets.length === 0) return false;
-      const copiedPages = await doc.copyPages(
-        origPdfDoc,
-        validTargets.map((rp) => rp - 1)
-      );
-      validTargets.forEach((rp, idx) => {
-        const targetIndex = rp - 1;
-        doc.insertPage(targetIndex, copiedPages[idx]);
-        doc.removePage(targetIndex + 1);
-        appliedRevertsInWorkingDoc.add(rp);
-      });
-      return true;
     };
 
     const loadSingleCoarseRotatedPage = async (doc: PDFDocument, pageNum: number) => {
@@ -969,13 +906,6 @@ export function useRotationAndScanFix({
         let verifyPostLineRenderMs = 0;
         let verifyPostTextRenderMs = 0;
         let coarseDelta: 0 | 90 | 180 | 270 = 0;
-
-        // Per-page pre-deskew snapshot slice for selective per-page revert
-        const prePageAnnotations = workingAnnotations.filter((a) => a.pageNumber === pNum);
-        const prePageDimension = workingDimensions[pNum];
-        const prePageDetectedLines = workingDetectedLines[pNum] || [];
-        const prePageOcrBlocks = workingOcrBlocks.filter((b) => b.pageNumber === pNum);
-        const prePageOcrMeta = workingOcrMeta[pNum];
 
         const tLoad1 = performance.now();
         let transient = await loadInitialTransientPage(pNum);
@@ -1130,7 +1060,6 @@ export function useRotationAndScanFix({
             let pageColorCleaned = false;
             if (effectiveColorMode !== 'none') {
               const docForColor = await ensureWorkingPdfDoc();
-              await syncMidBatchRevertsIntoWorkingDoc(docForColor, pNum);
               const tColorStart = performance.now();
               const colorRes = await straightenPdfPage(workingBytes, transient.page, 0, {
                 pageNumber: pNum,
@@ -1193,11 +1122,9 @@ export function useRotationAndScanFix({
                 if (bytesMutated) {
                   await ensureDeskewUndoPoint(pNum);
                   const doc = await ensureWorkingPdfDoc();
-                  const hadNewReverts = await syncMidBatchRevertsIntoWorkingDoc(doc, pNum);
-                  const commitBytes =
-                    pageColorCleaned && !hadNewReverts
-                      ? workingBytes
-                      : await doc.save({ useObjectStreams: false });
+                  const commitBytes = pageColorCleaned
+                    ? workingBytes
+                    : await doc.save({ useObjectStreams: false });
                   workingBytes = commitBytes;
                   pendingBinaryPersistBytes = commitBytes;
                   const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
@@ -1403,7 +1330,6 @@ export function useRotationAndScanFix({
             }));
           } else {
             const docForStraighten = await ensureWorkingPdfDoc();
-            await syncMidBatchRevertsIntoWorkingDoc(docForStraighten, pNum);
 
             const tStraightenStart = performance.now();
             const res = await straightenPdfPage(workingBytes, transient.page, finalSkew.angleDeg, {
@@ -1593,44 +1519,13 @@ export function useRotationAndScanFix({
 
               const notice = buildSkewNotice(finalSkew);
               noticesByPage[pNum] = notice;
-              const newItem: StraightenInspectionItem = {
-                pageNumber: pNum,
-                skewDeg: round4(finalSkew.angleDeg),
-                appliedCorrectionDeg: round4(res.correctionDeg),
-                coarseRotationAppliedDeg: coarseDelta,
-                severity: finalSkew.classification === 'mild' ? 'mild' : 'significant',
-                source: resolvedSource,
-                confidence: finalSkew.confidence,
-                lineCountUsed: finalSkew.lineCountUsed,
-                ocrBlockCountUsed: finalSkew.ocrBlockCountUsed,
-                preLineAngleDeg,
-                preTextAngleDeg,
-                postLineAngleDeg,
-                postTextAngleDeg,
-                notice,
-                colorCleaned: pageColorCleaned,
-                colorModeApplied: pageColorCleaned ? effectiveColorMode : undefined,
-                previousPageAnnotations: prePageAnnotations,
-                previousPageDimension: prePageDimension,
-                previousDetectedLines: prePageDetectedLines,
-                previousOcrBlocks: prePageOcrBlocks,
-                previousOcrPageMeta: prePageOcrMeta,
-              };
 
-              // Atomically commit this finished page so live Keep/Revert works immediately while later pages continue
+              // Atomically commit this finished page as it finishes
               await runWithDeskewPdfLock(tabId, async () => {
                 if (abortCtrl.signal.aborted) return;
 
                 await ensureDeskewUndoPoint(pNum);
-                let commitBytes = workingBytes;
-                const hadNewReverts = await syncMidBatchRevertsIntoWorkingDoc(
-                  docForStraighten,
-                  pNum
-                );
-                if (hadNewReverts) {
-                  commitBytes = await docForStraighten.save({ useObjectStreams: false });
-                }
-                workingBytes = commitBytes;
+                const commitBytes = workingBytes;
                 pendingBinaryPersistBytes = commitBytes;
                 const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
                 if (skipEagerPdfJs) {
@@ -1722,42 +1617,6 @@ export function useRotationAndScanFix({
                     return updatedTab;
                   })
                 );
-
-                // Append this page to StraightenInspectionBar right away
-                setStraightenInspectionByTab((prev) => {
-                  const existing = prev[tabId];
-                  const revertedArr = Array.from(deskewRevertedPagesByTabRef.current[tabId] || []);
-                  const keptArr = Array.from(deskewKeptPagesByTabRef.current[tabId] || []);
-                  if (!existing) {
-                    return {
-                      ...prev,
-                      [tabId]: {
-                        items: [newItem],
-                        activeIndex: 0,
-                        keptPageNumbers: keptArr,
-                        revertedPageNumbers: revertedArr,
-                        previousPdfBytes: batchPreBytes,
-                        previousAllAnnotations: batchPreAnnots,
-                        previousAllPageDimensions: batchPreDimensions,
-                        previousAllOcrBlocks: batchPreOcrBlocks,
-                        previousAllOcrPageMeta: batchPreOcrMeta,
-                        previousAllDetectedLines: batchPreDetectedLines,
-                      },
-                    };
-                  }
-                  const nextItems = existing.items.some((it) => it.pageNumber === pNum)
-                    ? existing.items.map((it) => (it.pageNumber === pNum ? newItem : it))
-                    : [...existing.items, newItem];
-                  return {
-                    ...prev,
-                    [tabId]: {
-                      ...existing,
-                      items: nextItems,
-                      keptPageNumbers: keptArr,
-                      revertedPageNumbers: revertedArr,
-                    },
-                  };
-                });
               });
 
               evaluatedCount++;
@@ -1821,13 +1680,10 @@ export function useRotationAndScanFix({
         }
       }
 
-      // Persist consolidated PDF bytes to IndexedDB once per batch (unless a newer live revert already persisted)
+      // Persist consolidated PDF bytes to IndexedDB once per batch
       if (pendingBinaryPersistBytes) {
         await runWithDeskewPdfLock(tabId, async () => {
-          const hasUnappliedLiveRevert = Array.from(
-            deskewRevertedPagesByTabRef.current[tabId] || []
-          ).some((rp) => !appliedRevertsInWorkingDoc.has(rp));
-          if (!hasUnappliedLiveRevert && pendingBinaryPersistBytes) {
+          if (pendingBinaryPersistBytes) {
             void savePersistedTabBinary(tabId, baseRawBytes, pendingBinaryPersistBytes);
           }
         });
@@ -1835,41 +1691,21 @@ export function useRotationAndScanFix({
 
       const wasCancelled = abortCtrl.signal.aborted;
       const wallTotalMs = Math.round(performance.now() - tBatchStart);
-      let keepAllWhenDoneApplied = false;
-
-      if (wasCancelled) {
-        // On cancellation, disarm queued Keep All When Done so finished pages stay inspectable
-        deskewKeepAllWhenDoneByTabRef.current[tabId] = false;
-      } else if (deskewKeepAllWhenDoneByTabRef.current[tabId]) {
-        const keptSet = (deskewKeptPagesByTabRef.current[tabId] ??= new Set<number>());
-        const revertedSet = deskewRevertedPagesByTabRef.current[tabId] || new Set<number>();
-        for (const pStr of Object.keys(noticesByPage)) {
-          const pn = Number(pStr);
-          if (!revertedSet.has(pn)) {
-            keptSet.add(pn);
-          }
-        }
-        setStraightenInspectionByTab((prev) => ({ ...prev, [tabId]: null }));
-        keepAllWhenDoneApplied = true;
-      }
-
-      const revertedCount = deskewRevertedPagesByTabRef.current[tabId]?.size ?? 0;
-      const keptCount = deskewKeptPagesByTabRef.current[tabId]?.size ?? 0;
 
       setDeskewBatchSummaryByTab((prev) => ({
         ...prev,
         [tabId]: {
           totalPagesTargeted: sortedPages.length,
           totalPagesEvaluated: evaluatedCount,
-          straightenedCount: Math.max(0, liveStraightenedCount - revertedCount),
+          straightenedCount: liveStraightenedCount,
           skippedDeadbandCount,
           autoRotatedOnlyCount,
-          revertedCount,
-          keptCount,
+          revertedCount: 0,
+          keptCount: 0,
           wallTotalMs,
           sumPageMs,
           cancelled: wasCancelled,
-          keepAllWhenDoneApplied,
+          keepAllWhenDoneApplied: false,
           startedAt: prev[tabId]?.startedAt ?? Date.now(),
           finishedAt: Date.now(),
         },
@@ -1878,13 +1714,7 @@ export function useRotationAndScanFix({
       engine.clearDocCache(tabId);
 
       if (wasCancelled) {
-        showToast(
-          liveStraightenedCount > 0
-            ? `Deskew cancelled (${evaluatedCount}/${sortedPages.length} evaluated). Finished pages remain inspectable.`
-            : `Deskew cancelled (${evaluatedCount}/${sortedPages.length} evaluated).`
-        );
-      } else if (keepAllWhenDoneApplied) {
-        showToast(`Kept all ${keptCount} straightened page(s).`);
+        showToast(`Deskew cancelled (${evaluatedCount}/${sortedPages.length} evaluated).`);
       } else if (liveStraightenedCount === 1) {
         const onlyPage = Number(Object.keys(noticesByPage)[0]);
         if (onlyPage && noticesByPage[onlyPage]) {
@@ -1893,9 +1723,7 @@ export function useRotationAndScanFix({
           showToast('Straightened 1 page.');
         }
       } else if (liveStraightenedCount > 1) {
-        showToast(
-          `Straightened ${liveStraightenedCount} of ${sortedPages.length} pages. Use the inspection bar to review.`
-        );
+        showToast(`Straightened ${liveStraightenedCount} of ${sortedPages.length} pages.`);
       } else if (colorCleanedOnlyCount > 0) {
         const colorToastMsg =
           effectiveColorMode === 'whiten-background'
@@ -1949,9 +1777,10 @@ export function useRotationAndScanFix({
       showToast('Could not straighten or auto-rotate the page.');
       return null;
     } finally {
-      if (batchInitialTask) {
+      const taskToDestroy = batchInitialTask as ReturnType<typeof createPdfJsLoadingTask> | null;
+      if (taskToDestroy) {
         try {
-          void batchInitialTask.destroy();
+          void taskToDestroy.destroy();
         } catch {
           // ignore
         }
@@ -1967,614 +1796,6 @@ export function useRotationAndScanFix({
       });
     }
   };
-
-  const handleToggleKeepAllWhenDone = useCallback(() => {
-    if (!activeDocTabId) return;
-    const tabId = activeDocTabId;
-    if (!deskewJobsByTab[tabId]) return;
-    const nextArmed = !deskewKeepAllWhenDoneByTabRef.current[tabId];
-    deskewKeepAllWhenDoneByTabRef.current[tabId] = nextArmed;
-    setDeskewJobsByTab((prev) => {
-      const existing = prev[tabId];
-      if (!existing) return prev;
-      return {
-        ...prev,
-        [tabId]: {
-          ...existing,
-          keepAllWhenDone: nextArmed,
-        },
-      };
-    });
-    showToast(
-      nextArmed
-        ? 'Keep All When Done armed for finished pages.'
-        : 'Keep All When Done disarmed.'
-    );
-  }, [activeDocTabId, deskewJobsByTab, setDeskewJobsByTab, showToast]);
-
-  const handleCycleStraightenPage = useCallback(
-    (delta: -1 | 1) => {
-      if (!activeDocTabId) return;
-      const inspection = straightenInspectionByTab[activeDocTabId];
-      if (!inspection || inspection.items.length <= 1) return;
-      const len = inspection.items.length;
-      const nextIndex = (inspection.activeIndex + delta + len) % len;
-      const nextItem = inspection.items[nextIndex];
-      setStraightenInspectionByTab((prev) => {
-        const cur = prev[activeDocTabId];
-        if (!cur || cur.items.length <= 1) return prev;
-        const clamped = (cur.activeIndex + delta + cur.items.length) % cur.items.length;
-        return {
-          ...prev,
-          [activeDocTabId]: {
-            ...cur,
-            activeIndex: clamped,
-          },
-        };
-      });
-      if (nextItem) {
-        jumpToPage(nextItem.pageNumber);
-      }
-    },
-    [activeDocTabId, jumpToPage, setStraightenInspectionByTab, straightenInspectionByTab]
-  );
-
-  const handleKeepStraighten = useCallback(() => {
-    if (!activeDocTabId) return;
-    const tabId = activeDocTabId;
-    const inspection = straightenInspectionByTab[tabId];
-    if (!inspection || inspection.items.length === 0) {
-      setStraightenInspectionByTab((prev) => ({ ...prev, [tabId]: null }));
-      return;
-    }
-    const safeIdx = Math.max(0, Math.min(inspection.items.length - 1, inspection.activeIndex));
-    const keptItem = inspection.items[safeIdx];
-    const pNum = keptItem.pageNumber;
-
-    (deskewKeptPagesByTabRef.current[tabId] ??= new Set<number>()).add(pNum);
-    const totalKept = deskewKeptPagesByTabRef.current[tabId].size;
-
-    setDeskewBatchSummaryByTab((prev) => {
-      const cur = prev[tabId];
-      if (!cur) return prev;
-      return { ...prev, [tabId]: { ...cur, keptCount: totalKept } };
-    });
-
-    const syncRemaining = inspection.items.filter((it) => it.pageNumber !== pNum);
-    const remainingCount = syncRemaining.length;
-    const syncNextIdx = Math.min(inspection.activeIndex, Math.max(0, syncRemaining.length - 1));
-    const nextPageToJump = syncRemaining.length > 0 ? syncRemaining[syncNextIdx].pageNumber : null;
-
-    setStraightenInspectionByTab((prev) => {
-      const cur = prev[tabId];
-      if (!cur) return prev;
-      const remaining = cur.items.filter((it) => it.pageNumber !== pNum);
-      const nextKept = Array.from(deskewKeptPagesByTabRef.current[tabId] || []);
-      if (remaining.length === 0) {
-        return { ...prev, [tabId]: null };
-      }
-      const nextIdx = Math.min(cur.activeIndex, remaining.length - 1);
-      return {
-        ...prev,
-        [tabId]: {
-          ...cur,
-          items: remaining,
-          activeIndex: nextIdx,
-          keptPageNumbers: nextKept,
-        },
-      };
-    });
-
-    if (nextPageToJump !== null) {
-      jumpToPage(nextPageToJump);
-      showToast(`Kept Page ${pNum}. ${remainingCount} page(s) left to review.`);
-    } else if (deskewJobsByTab[tabId]) {
-      showToast(`Kept Page ${pNum}. Waiting for remaining pages...`);
-    } else {
-      showToast(
-        inspection.items.length > 1
-          ? `Kept Page ${pNum}. All straightened pages reviewed.`
-          : 'Kept straightened scan.'
-      );
-    }
-  }, [
-    activeDocTabId,
-    deskewJobsByTab,
-    jumpToPage,
-    setStraightenInspectionByTab,
-    showToast,
-    straightenInspectionByTab,
-  ]);
-
-  const handleKeepAllStraighten = useCallback(() => {
-    if (!activeDocTabId) return;
-    const tabId = activeDocTabId;
-    const inspection = straightenInspectionByTab[tabId];
-    const keptSet = (deskewKeptPagesByTabRef.current[tabId] ??= new Set<number>());
-    const count = inspection?.items.length ?? 0;
-    inspection?.items.forEach((it) => keptSet.add(it.pageNumber));
-    setDeskewBatchSummaryByTab((prev) => {
-      const cur = prev[tabId];
-      if (!cur) return prev;
-      return { ...prev, [tabId]: { ...cur, keptCount: keptSet.size } };
-    });
-    setStraightenInspectionByTab((prev) => ({ ...prev, [tabId]: null }));
-    showToast(count > 1 ? `Kept all ${count} straightened pages.` : 'Kept straightened scan.');
-  }, [activeDocTabId, setStraightenInspectionByTab, showToast, straightenInspectionByTab]);
-
-  const handleRevertStraighten = useCallback(async () => {
-    if (!activeDocTabId || isRevertingStraighten) return;
-    const tabId = activeDocTabId;
-    const inspection = straightenInspectionByTab[tabId];
-    if (!inspection || inspection.items.length === 0) return;
-
-    const safeIdx = Math.max(0, Math.min(inspection.items.length - 1, inspection.activeIndex));
-    const item = inspection.items[safeIdx];
-    const pNum = item.pageNumber;
-
-    (deskewRevertedPagesByTabRef.current[tabId] ??= new Set<number>()).add(pNum);
-    cancelOcrJobForTab(tabId);
-    getOcrGeometryEngine().clearDocCache(tabId);
-    setIsRevertingStraighten(true);
-
-    const pushedUndoHolder: { blobKey: string | null } = { blobKey: null };
-    try {
-      await runWithDeskewPdfLock(tabId, async () => {
-        const curLiveBytes = pdfBytesRef.current;
-        const isBatchActive = Boolean(deskewJobsByTab[tabId]);
-        const hasKeptPages = (deskewKeptPagesByTabRef.current[tabId]?.size ?? 0) > 0;
-        const canFastSwapFullDoc =
-          !isBatchActive && !hasKeptPages && inspection.items.length === 1;
-
-        if (curLiveBytes) {
-          const pushed = await pushStructuralUndoPoint({
-            tabId,
-            label: 'Revert Straighten',
-            preBytes: curLiveBytes,
-            cacheOp: { kind: 'deskew', pages: [pNum] },
-            preAnnotations: annotationsRef.current,
-            prePageQueues: pageQueuesRef.current,
-            preActiveQueueId: activePageQueueIdRef.current,
-            focusPage: pNum,
-            prePageDimensions: pageDimensionsRef.current,
-            preImportedPageGroups: importedPageGroupsRef.current,
-            preOcrBlocks: ocrBlocksRef.current,
-            preOcrPageMeta: ocrPageMetaRef.current,
-            preDetectedLinesByPage: detectedLinesByPageRef.current,
-          });
-          pushedUndoHolder.blobKey = pushed?.blobKey ?? null;
-        }
-
-        let nextBytes = inspection.previousPdfBytes;
-        if (!canFastSwapFullDoc && curLiveBytes) {
-          nextBytes = await restorePdfPagesFromSnapshot(
-            curLiveBytes,
-            inspection.previousPdfBytes,
-            [pNum]
-          );
-        }
-
-        if (canFastSwapFullDoc) {
-          setAnnotations(inspection.previousAllAnnotations);
-          setPageDimensions(inspection.previousAllPageDimensions);
-          setOcrBlocks(inspection.previousAllOcrBlocks);
-          setOcrPageMeta(inspection.previousAllOcrPageMeta);
-          setDetectedLinesByPage(inspection.previousAllDetectedLines);
-        } else {
-          setAnnotations((prev) => [
-            ...prev.filter((a) => a.pageNumber !== pNum),
-            ...item.previousPageAnnotations,
-          ]);
-          if (item.previousPageDimension) {
-            setPageDimensions((prev) => ({
-              ...prev,
-              [pNum]: item.previousPageDimension!,
-            }));
-          }
-          setOcrBlocks((prev) => [
-            ...prev.filter((b) => b.pageNumber !== pNum),
-            ...item.previousOcrBlocks,
-          ]);
-          setOcrPageMeta((prev) => {
-            const next = { ...prev };
-            if (item.previousOcrPageMeta) next[pNum] = item.previousOcrPageMeta;
-            else delete next[pNum];
-            return next;
-          });
-          setDetectedLinesByPage((prev) => ({
-            ...prev,
-            [pNum]: item.previousDetectedLines,
-          }));
-        }
-
-        setSearchMatches([]);
-        const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
-        if (skipEagerPdfJs) {
-          releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
-        }
-        const nextDoc = skipEagerPdfJs
-          ? null
-          : await pageRenderCache.getOrLoadTabPdfDoc(tabId, nextBytes);
-        await pageRenderCache.applyStructuralCacheTransform(
-          tabId,
-          { kind: 'deskew', pages: [pNum] },
-          'forward'
-        );
-        const nextRev = pageRenderCache.getTabRevision(tabId);
-        if (skipEagerPdfJs) {
-          await pageRenderCache.registerPdfiumDocument({
-            docKey: tabId,
-            revision: nextRev,
-            filePath: null,
-            bytes: nextBytes,
-            useDiskPath: false,
-          });
-        }
-        clearPageDataHubRevision(tabId, nextRev);
-        invalidateDocSnapTargets(tabId);
-        const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, [pNum], nextBytes);
-        if (freshDims[pNum]) {
-          setPageDimensions((prev) => ({
-            ...prev,
-            [pNum]: freshDims[pNum],
-          }));
-        }
-        pdfDocForBytesRef.current = nextBytes;
-        pdfBytesRef.current = nextBytes;
-        setPdfDoc(nextDoc);
-        setPdfDocRevision(nextRev);
-        setPdfBytes(nextBytes);
-        void savePersistedTabBinary(tabId, originalRawPdfBytes || nextBytes, nextBytes);
-      });
-
-      {
-        const tabHist = pageTransformHistoryByTabRef.current[tabId];
-        if (tabHist?.[pNum]) {
-          tabHist[pNum] = {
-            coarseDeg:
-              (((tabHist[pNum].coarseDeg - item.coarseRotationAppliedDeg) % 360) + 360) % 360,
-            manualDeg: tabHist[pNum].manualDeg,
-            isDeskewed: false,
-            isColorCleaned: item.colorCleaned ? false : tabHist[pNum].isColorCleaned,
-          };
-          setPageTransformRevision((n) => n + 1);
-        }
-      }
-
-      const revertedTotal = deskewRevertedPagesByTabRef.current[tabId]?.size ?? 0;
-
-      setDeskewDiagnosticsByTab((prev) => {
-        const existing = prev[tabId]?.[pNum];
-        if (!existing) return prev;
-        return {
-          ...prev,
-          [tabId]: {
-            ...(prev[tabId] || {}),
-            [pNum]: {
-              ...existing,
-              appliedAngleDeg: 0,
-              postLineAngleDeg: null,
-              postTextAngleDeg: null,
-              outcome: 'reverted',
-              reverted: true,
-              colorModeApplied: undefined,
-              timestamp: Date.now(),
-            },
-          },
-        };
-      });
-
-      setDeskewBatchSummaryByTab((prev) => {
-        const cur = prev[tabId];
-        if (!cur) return prev;
-        return {
-          ...prev,
-          [tabId]: {
-            ...cur,
-            revertedCount: revertedTotal,
-            straightenedCount: Math.max(0, cur.straightenedCount - 1),
-          },
-        };
-      });
-
-      const syncRemaining = inspection.items.filter((it) => it.pageNumber !== pNum);
-      const syncNextIdx = Math.min(inspection.activeIndex, Math.max(0, syncRemaining.length - 1));
-      const nextPageToJump = syncRemaining.length > 0 ? syncRemaining[syncNextIdx].pageNumber : null;
-
-      setStraightenInspectionByTab((prev) => {
-        const cur = prev[tabId];
-        if (!cur) return prev;
-        const remaining = cur.items.filter((it) => it.pageNumber !== pNum);
-        const revertedArr = Array.from(deskewRevertedPagesByTabRef.current[tabId] || []);
-        if (remaining.length === 0) {
-          return { ...prev, [tabId]: null };
-        }
-        const nextIdx = Math.min(cur.activeIndex, remaining.length - 1);
-        return {
-          ...prev,
-          [tabId]: {
-            ...cur,
-            items: remaining,
-            activeIndex: nextIdx,
-            revertedPageNumbers: revertedArr,
-          },
-        };
-      });
-
-      if (nextPageToJump !== null) {
-        jumpToPage(nextPageToJump);
-      }
-      showToast(`Reverted straightening on Page ${pNum}.`);
-    } catch (err) {
-      rollbackStructuralUndoPoint(tabId, pushedUndoHolder.blobKey);
-      console.error('Revert straightening failed:', err);
-      showToast(`Could not revert straightening on Page ${pNum}.`);
-    } finally {
-      setIsRevertingStraighten(false);
-    }
-  }, [
-    activeDocTabId,
-    activePageQueueIdRef,
-    annotationsRef,
-    cancelOcrJobForTab,
-    deskewJobsByTab,
-    detectedLinesByPageRef,
-    importedPageGroupsRef,
-    isRevertingStraighten,
-    jumpToPage,
-    ocrBlocksRef,
-    ocrPageMetaRef,
-    originalRawPdfBytes,
-    pageDimensionsRef,
-    pageQueuesRef,
-    pageTransformHistoryByTabRef,
-    pdfBytesRef,
-    pdfDocForBytesRef,
-    pushStructuralUndoPoint,
-    rollbackStructuralUndoPoint,
-    runWithDeskewPdfLock,
-    setAnnotations,
-    setDetectedLinesByPage,
-    setOcrBlocks,
-    setOcrPageMeta,
-    setPageDimensions,
-    setPageTransformRevision,
-    setPdfBytes,
-    setPdfDoc,
-    setPdfDocRevision,
-    setSearchMatches,
-    setStraightenInspectionByTab,
-    showToast,
-    straightenInspectionByTab,
-  ]);
-
-  const handleRevertAllStraighten = useCallback(async () => {
-    if (!activeDocTabId || isRevertingStraighten) return;
-    const tabId = activeDocTabId;
-    const inspection = straightenInspectionByTab[tabId];
-    if (!inspection || inspection.items.length === 0) return;
-
-    const revertedPages = inspection.items.map((it) => it.pageNumber);
-    const revertedSet = (deskewRevertedPagesByTabRef.current[tabId] ??= new Set<number>());
-    revertedPages.forEach((p) => revertedSet.add(p));
-
-    cancelOcrJobForTab(tabId);
-    getOcrGeometryEngine().clearDocCache(tabId);
-    setIsRevertingStraighten(true);
-
-    const sortedRevertedPages = Array.from(new Set(revertedPages)).sort((a, b) => a - b);
-    const pushedUndoHolder: { blobKey: string | null } = { blobKey: null };
-    try {
-      await runWithDeskewPdfLock(tabId, async () => {
-        const curLiveBytes = pdfBytesRef.current;
-        const hasKeptPages = (deskewKeptPagesByTabRef.current[tabId]?.size ?? 0) > 0;
-        if (curLiveBytes) {
-          const pushed = await pushStructuralUndoPoint({
-            tabId,
-            label: 'Revert Deskew',
-            preBytes: curLiveBytes,
-            cacheOp: { kind: 'deskew', pages: sortedRevertedPages },
-            preAnnotations: annotationsRef.current,
-            prePageQueues: pageQueuesRef.current,
-            preActiveQueueId: activePageQueueIdRef.current,
-            focusPage: sortedRevertedPages[0] ?? currentPageRef.current,
-            prePageDimensions: pageDimensionsRef.current,
-            preImportedPageGroups: importedPageGroupsRef.current,
-            preOcrBlocks: ocrBlocksRef.current,
-            preOcrPageMeta: ocrPageMetaRef.current,
-            preDetectedLinesByPage: detectedLinesByPageRef.current,
-          });
-          pushedUndoHolder.blobKey = pushed?.blobKey ?? null;
-        }
-        let nextBytes = inspection.previousPdfBytes;
-        if (hasKeptPages && curLiveBytes) {
-          nextBytes = await restorePdfPagesFromSnapshot(
-            curLiveBytes,
-            inspection.previousPdfBytes,
-            revertedPages
-          );
-        }
-
-        if (!hasKeptPages) {
-          setAnnotations(inspection.previousAllAnnotations);
-          setPageDimensions(inspection.previousAllPageDimensions);
-          setOcrBlocks(inspection.previousAllOcrBlocks);
-          setOcrPageMeta(inspection.previousAllOcrPageMeta);
-          setDetectedLinesByPage(inspection.previousAllDetectedLines);
-        } else {
-          const revertPageSet = new Set(revertedPages);
-          setAnnotations((prev) => [
-            ...prev.filter((a) => !revertPageSet.has(a.pageNumber)),
-            ...inspection.items.flatMap((it) => it.previousPageAnnotations),
-          ]);
-          setPageDimensions((prev) => {
-            const next = { ...prev };
-            inspection.items.forEach((it) => {
-              if (it.previousPageDimension) next[it.pageNumber] = it.previousPageDimension;
-            });
-            return next;
-          });
-          setOcrBlocks((prev) => [
-            ...prev.filter((b) => !revertPageSet.has(b.pageNumber)),
-            ...inspection.items.flatMap((it) => it.previousOcrBlocks),
-          ]);
-          setOcrPageMeta((prev) => {
-            const next = { ...prev };
-            inspection.items.forEach((it) => {
-              if (it.previousOcrPageMeta) next[it.pageNumber] = it.previousOcrPageMeta;
-              else delete next[it.pageNumber];
-            });
-            return next;
-          });
-          setDetectedLinesByPage((prev) => {
-            const next = { ...prev };
-            inspection.items.forEach((it) => {
-              next[it.pageNumber] = it.previousDetectedLines;
-            });
-            return next;
-          });
-        }
-
-        setSearchMatches([]);
-        const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
-        if (skipEagerPdfJs) {
-          releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
-        }
-        const nextDoc = skipEagerPdfJs
-          ? null
-          : await pageRenderCache.getOrLoadTabPdfDoc(tabId, nextBytes);
-        await pageRenderCache.applyStructuralCacheTransform(
-          tabId,
-          { kind: 'deskew', pages: sortedRevertedPages },
-          'forward'
-        );
-        const nextRev = pageRenderCache.getTabRevision(tabId);
-        if (skipEagerPdfJs) {
-          await pageRenderCache.registerPdfiumDocument({
-            docKey: tabId,
-            revision: nextRev,
-            filePath: null,
-            bytes: nextBytes,
-            useDiskPath: false,
-          });
-        }
-        clearBlueprintSheetMetaCache(tabId);
-        clearPageDataHubRevision(tabId, nextRev);
-        invalidateDocSnapTargets(tabId);
-        const freshDims = await readFreshPageDimensionsFromDoc(
-          nextDoc,
-          sortedRevertedPages,
-          nextBytes
-        );
-        if (Object.keys(freshDims).length > 0) {
-          setPageDimensions((prev) => ({ ...prev, ...freshDims }));
-        }
-        pdfDocForBytesRef.current = nextBytes;
-        pdfBytesRef.current = nextBytes;
-        setPdfDoc(nextDoc);
-        setPdfDocRevision(nextRev);
-        setPdfBytes(nextBytes);
-        void savePersistedTabBinary(tabId, originalRawPdfBytes || nextBytes, nextBytes);
-      });
-
-      setDeskewDiagnosticsByTab((prev) => {
-        const existingTab = prev[tabId] || {};
-        const nextTab = { ...existingTab };
-        const now = Date.now();
-        for (const pNum of revertedPages) {
-          const existing = nextTab[pNum];
-          if (!existing) continue;
-          nextTab[pNum] = {
-            ...existing,
-            appliedAngleDeg: 0,
-            postLineAngleDeg: null,
-            postTextAngleDeg: null,
-            outcome: 'reverted',
-            reverted: true,
-            colorModeApplied: undefined,
-            timestamp: now,
-          };
-        }
-        return {
-          ...prev,
-          [tabId]: nextTab,
-        };
-      });
-
-      {
-        const tabHist = pageTransformHistoryByTabRef.current[tabId];
-        if (tabHist) {
-          for (const it of inspection.items) {
-            const entry = tabHist[it.pageNumber];
-            if (entry) {
-              tabHist[it.pageNumber] = {
-                coarseDeg: (((entry.coarseDeg - it.coarseRotationAppliedDeg) % 360) + 360) % 360,
-                manualDeg: entry.manualDeg,
-                isDeskewed: false,
-                isColorCleaned: it.colorCleaned ? false : entry.isColorCleaned,
-              };
-            }
-          }
-          setPageTransformRevision((n) => n + 1);
-        }
-      }
-
-      setDeskewBatchSummaryByTab((prev) => {
-        const cur = prev[tabId];
-        if (!cur) return prev;
-        return {
-          ...prev,
-          [tabId]: {
-            ...cur,
-            revertedCount: revertedSet.size,
-            straightenedCount: 0,
-          },
-        };
-      });
-
-      setStraightenInspectionByTab((prev) => ({ ...prev, [tabId]: null }));
-      showToast(`Reverted straightening on all ${revertedPages.length} page(s).`);
-    } catch (err) {
-      rollbackStructuralUndoPoint(tabId, pushedUndoHolder.blobKey);
-      console.error('Revert all straightening failed:', err);
-      showToast('Could not revert straightening.');
-    } finally {
-      setIsRevertingStraighten(false);
-    }
-  }, [
-    activeDocTabId,
-    activePageQueueIdRef,
-    annotationsRef,
-    cancelOcrJobForTab,
-    currentPageRef,
-    detectedLinesByPageRef,
-    importedPageGroupsRef,
-    isRevertingStraighten,
-    ocrBlocksRef,
-    ocrPageMetaRef,
-    originalRawPdfBytes,
-    pageDimensionsRef,
-    pageQueuesRef,
-    pageTransformHistoryByTabRef,
-    pdfBytesRef,
-    pdfDocForBytesRef,
-    pushStructuralUndoPoint,
-    rollbackStructuralUndoPoint,
-    runWithDeskewPdfLock,
-    setAnnotations,
-    setDetectedLinesByPage,
-    setOcrBlocks,
-    setOcrPageMeta,
-    setPageDimensions,
-    setPageTransformRevision,
-    setPdfBytes,
-    setPdfDoc,
-    setPdfDocRevision,
-    setSearchMatches,
-    setStraightenInspectionByTab,
-    showToast,
-    straightenInspectionByTab,
-  ]);
 
   // Rotate via Modal AND transform overlays on all affected pages
   const handleApplyRotateModal = async (
@@ -2938,22 +2159,6 @@ export function useRotationAndScanFix({
         setPdfDocRevision(nextRev);
         setPdfBytes(nextBytes);
         void savePersistedTabBinary(targetTabId, origBytes || nextBytes, nextBytes);
-        setStraightenInspectionByTab((prev) => {
-          const cur = prev[targetTabId];
-          if (!cur) return prev;
-          const remaining = cur.items.filter((it) => !targetSet.has(it.pageNumber));
-          if (remaining.length === 0) {
-            return { ...prev, [targetTabId]: null };
-          }
-          return {
-            ...prev,
-            [targetTabId]: {
-              ...cur,
-              items: remaining,
-              activeIndex: Math.min(cur.activeIndex, remaining.length - 1),
-            },
-          };
-        });
         setDeskewDiagnosticsByTab((prev) => {
           const existingTab = prev[targetTabId];
           if (!existingTab) return prev;
@@ -3101,7 +2306,6 @@ export function useRotationAndScanFix({
     setDeskewDiagnosticsByTab,
     deskewBatchSummaryByTab,
     setDeskewBatchSummaryByTab,
-    isRevertingStraighten,
     rotationActivityStatus,
     cancelDeskewJobForTab,
     runWithDeskewPdfLock,
@@ -3109,12 +2313,6 @@ export function useRotationAndScanFix({
     handleRotateCurrent,
     handleRevertAutoRotate,
     estimateAndStraightenPages,
-    handleToggleKeepAllWhenDone,
-    handleCycleStraightenPage,
-    handleKeepStraighten,
-    handleKeepAllStraighten,
-    handleRevertStraighten,
-    handleRevertAllStraighten,
     handleApplyRotateModal,
     handleRunFixScan,
     handleRevertScanFix,

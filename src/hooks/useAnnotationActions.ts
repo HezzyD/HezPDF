@@ -18,7 +18,6 @@ import {
   RibbonTab,
   RichTextSelectionRange,
   SearchMatch,
-  StraightenInspectionState,
   StructuralCacheOp,
   StructuralUndoPayload,
   StyleOverrideKey,
@@ -181,9 +180,6 @@ export interface UseAnnotationActionsParams {
   setSavedTextSelectionResetNonce: React.Dispatch<React.SetStateAction<number>>;
   typewriterFromSavedTextRef: React.MutableRefObject<boolean>;
   setPendingTypewriterText: React.Dispatch<React.SetStateAction<string | null>>;
-  setStraightenInspectionByTab: React.Dispatch<
-    React.SetStateAction<Record<string, StraightenInspectionState | null>>
-  >;
   clipboardModalOpen: boolean;
   setClipboardModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
   rotateModalOpen: boolean;
@@ -248,7 +244,6 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     setSavedTextSelectionResetNonce,
     typewriterFromSavedTextRef,
     setPendingTypewriterText,
-    setStraightenInspectionByTab,
     clipboardModalOpen,
     setClipboardModalOpen,
     rotateModalOpen,
@@ -865,9 +860,6 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         delegates.setDetectedLinesByPage({ ...entry.detectedLinesByPage });
       }
       delegates.setSearchMatches([]);
-      setStraightenInspectionByTab((prev) =>
-        prev[tabId] ? { ...prev, [tabId]: null } : prev
-      );
 
       if (needsJump) {
         setCurrentPage(clampedFocusPage);
@@ -916,7 +908,6 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       setPdfBytes,
       setPdfDoc,
       setPdfDocRevision,
-      setStraightenInspectionByTab,
       showToast,
       viewModeRef,
     ]

@@ -43,7 +43,6 @@ import {
   FileJson,
   ScanText,
   Loader2,
-  Scan,
   FolderKanban,
   FileText,
   ExternalLink,
@@ -100,7 +99,6 @@ import {
   SearchMatch,
   SnapOffsetSettings,
   SnapProximitySettings,
-  StraightenInspectionState,
   TextAlignment,
   TextVerticalAlign,
   ToolId,
@@ -1133,6 +1131,7 @@ export const OcrOptionsModal: React.FC<{
 };
 
 export const FixScanModal: React.FC<{
+  initialMode?: 'run' | 'revert';
   currentPage: number;
   numPages: number;
   ocrPageMeta: Record<number, OcrPageState>;
@@ -1161,6 +1160,7 @@ export const FixScanModal: React.FC<{
     revertDetectedLines: boolean;
   }) => void;
 }> = ({
+  initialMode = 'run',
   currentPage,
   numPages,
   ocrPageMeta,
@@ -1173,7 +1173,10 @@ export const FixScanModal: React.FC<{
   onRunFixScan,
   onRevertScanFix,
 }) => {
-  const [activeMode, setActiveMode] = useState<'run' | 'revert'>('run');
+  const [activeMode, setActiveMode] = useState<'run' | 'revert'>(initialMode);
+  useEffect(() => {
+    setActiveMode(initialMode);
+  }, [initialMode]);
   const [scope, setScope] = useState<'all' | 'current' | 'custom'>('all');
   const [customRange, setCustomRange] = useState<string>(`${currentPage}`);
 
@@ -1776,13 +1779,77 @@ function useDraggableFloatingPosition(
 }
 
 export const OcrProgressCard: React.FC<{
-  job: OcrJobState;
+  job: OcrJobState | null;
+  completedAutoScan?: boolean;
   dragResetKey?: string | number;
   stacked?: boolean;
   onCancel: () => void;
-}> = ({ job, dragResetKey, stacked = false, onCancel }) => {
+  onUndoScanEdits?: () => void;
+  onDismissCompleted?: () => void;
+}> = ({
+  job,
+  completedAutoScan = false,
+  dragResetKey,
+  stacked = false,
+  onCancel,
+  onUndoScanEdits,
+  onDismissCompleted,
+}) => {
   const { containerRef, isDragging, hasMoved, handleDragPointerDown, dragStyle } =
     useDraggableFloatingPosition('ocr-progress-card', dragResetKey, { width: 288, height: 132 });
+
+  if (!job) {
+    if (!completedAutoScan) return null;
+    return (
+      <div
+        ref={containerRef}
+        style={dragStyle}
+        className={`${
+          hasMoved
+            ? 'fixed pointer-events-auto'
+            : stacked
+            ? 'relative pointer-events-auto'
+            : 'fixed bottom-4 right-5 pointer-events-auto'
+        } bg-white border border-slate-300 shadow-xl rounded-lg px-2.5 py-1.5 flex items-center gap-2 text-[11px] text-slate-700 ${
+          isDragging ? 'select-none ring-1 ring-blue-300' : ''
+        }`}
+      >
+        <div
+          onPointerDown={handleDragPointerDown}
+          title="Drag window"
+          className="flex items-center gap-1.5 cursor-grab active:cursor-grabbing select-none touch-none whitespace-nowrap"
+        >
+          <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+          <span className="font-semibold text-slate-900">Auto-Scan complete</span>
+        </div>
+        {onUndoScanEdits && (
+          <>
+            <span className="h-3.5 w-px bg-slate-200 shrink-0" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={onUndoScanEdits}
+              title="Open Fix Scan Revert tab to undo automatic scan edits"
+              className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 text-[11px] font-medium text-slate-700 transition-colors shrink-0 whitespace-nowrap"
+            >
+              Undo Scan Edits
+            </button>
+          </>
+        )}
+        {onDismissCompleted && (
+          <button
+            type="button"
+            onClick={onDismissCompleted}
+            aria-label="Dismiss"
+            title="Dismiss"
+            className="p-0.5 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+    );
+  }
+
   const pct =
     job.totalCount > 0 ? Math.min(100, Math.round((job.completedCount / job.totalCount) * 100)) : 0;
   return (
@@ -1824,21 +1891,36 @@ export const OcrProgressCard: React.FC<{
       </div>
 
       <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600">
-        <span className="truncate">
+        <span className="truncate min-w-0">
           {job.status === 'cancelling'
             ? 'Cancelling...'
             : job.activePageNumber
             ? `Active: Page ${job.activePageNumber}`
             : 'Preparing...'}
         </span>
-        <button
-          type="button"
-          disabled={job.status === 'cancelling'}
-          onClick={onCancel}
-          className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 disabled:opacity-40 shrink-0 whitespace-nowrap"
-        >
-          Cancel
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onUndoScanEdits && (
+            <>
+              <button
+                type="button"
+                onClick={onUndoScanEdits}
+                title="Open Fix Scan Revert tab to undo automatic scan edits"
+                className="px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 text-[11px] font-medium text-slate-700 transition-colors shrink-0 whitespace-nowrap"
+              >
+                Undo Scan Edits
+              </button>
+              <span className="h-3.5 w-px bg-slate-200 shrink-0" aria-hidden="true" />
+            </>
+          )}
+          <button
+            type="button"
+            disabled={job.status === 'cancelling'}
+            onClick={onCancel}
+            className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 disabled:opacity-40 shrink-0 whitespace-nowrap"
+          >
+            Cancel
+          </button>
+        </div>
       </div>
 
       <p className="text-[11px] text-slate-500 leading-tight">
@@ -1850,7 +1932,6 @@ export const OcrProgressCard: React.FC<{
 
 export const DeskewProgressCard: React.FC<{
   job: DeskewJobState;
-  hasInspectionBar?: boolean;
   dragResetKey?: string | number;
   stacked?: boolean;
   onCancel: () => void;
@@ -1917,9 +1998,7 @@ export const DeskewProgressCard: React.FC<{
       </div>
 
       <p className="text-[11px] text-slate-500 leading-tight">
-        {job.keepAllWhenDone
-          ? 'Keep All When Done is armed for finished pages.'
-          : 'Keep or revert completed pages anytime while later pages finish.'}
+        You can review or revert scan edits anytime from Fix Scan.
       </p>
     </div>
   );
@@ -2367,229 +2446,6 @@ export const SearchHighlightBar: React.FC<{
           </div>
         </div>
       )}
-    </div>
-  );
-};
-
-export const StraightenInspectionBar: React.FC<{
-  inspection: StraightenInspectionState;
-  isBusy?: boolean;
-  isBatchRunning?: boolean;
-  keepAllWhenDone?: boolean;
-  ocrRunning?: boolean;
-  dragResetKey?: string | number;
-  onKeep: () => void;
-  onRevert: () => void;
-  onKeepAll?: () => void;
-  onRevertAll?: () => void;
-  onToggleKeepAllWhenDone?: () => void;
-  onCyclePage?: (delta: -1 | 1) => void;
-  onRunOcr: (mode: OcrSpeedMode) => void;
-}> = ({
-  inspection,
-  isBusy = false,
-  isBatchRunning = false,
-  keepAllWhenDone = false,
-  ocrRunning = false,
-  dragResetKey,
-  onKeep,
-  onRevert,
-  onKeepAll,
-  onRevertAll,
-  onToggleKeepAllWhenDone,
-  onCyclePage,
-  onRunOcr,
-}) => {
-  const { containerRef, isDragging, hasMoved, handleDragPointerDown, dragStyle } =
-    useDraggableFloatingPosition('straighten-inspection-bar', dragResetKey, { width: 320, height: 168 });
-  const totalItems = inspection.items.length;
-  const safeIndex = Math.max(0, Math.min(totalItems - 1, inspection.activeIndex));
-  const item = inspection.items[safeIndex];
-  if (!item) return null;
-
-  const isMild = item.severity === 'mild';
-  const appliedRounded = Number(item.appliedCorrectionDeg.toFixed(1));
-  const appliedStr =
-    appliedRounded > 0
-      ? `+${appliedRounded.toFixed(1)}°`
-      : `${appliedRounded.toFixed(1)}°`;
-  const postDeg =
-    item.postLineAngleDeg !== null
-      ? item.postLineAngleDeg
-      : item.postTextAngleDeg !== null
-      ? item.postTextAngleDeg
-      : null;
-
-  return (
-    <div
-      ref={containerRef}
-      style={dragStyle}
-      className={`fixed ${hasMoved ? '' : 'bottom-4 left-5'} w-80 max-w-[calc(100vw-2.5rem)] bg-white border border-slate-300 shadow-xl rounded-lg p-3 space-y-2 text-xs text-slate-800 ${
-        isDragging ? 'select-none ring-1 ring-blue-300' : ''
-      }`}
-    >
-      <div
-        onPointerDown={handleDragPointerDown}
-        title="Drag inspection window"
-        aria-label="Drag inspection window"
-        className="flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none touch-none"
-      >
-        <div className="flex items-center gap-1.5 min-w-0">
-          <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-          <Scan className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-          <span className="font-semibold text-slate-900 truncate">
-            Page {item.pageNumber} {item.colorCleaned ? 'Straightened & Cleaned' : 'Straightened'}
-          </span>
-        </div>
-
-        {totalItems > 1 && onCyclePage ? (
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => onCyclePage(-1)}
-              title="Previous straightened page"
-              aria-label="Previous straightened page"
-              className="p-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 disabled:opacity-40"
-            >
-              <ChevronLeft className="w-3.5 h-3.5" />
-            </button>
-            <span className="font-mono text-[11px] font-semibold tabular-nums text-slate-700 px-0.5 whitespace-nowrap">
-              {safeIndex + 1}/{totalItems}
-            </span>
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => onCyclePage(1)}
-              title="Next straightened page"
-              aria-label="Next straightened page"
-              className="p-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 disabled:opacity-40"
-            >
-              <ChevronRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        ) : (
-          <span className="font-mono text-[11px] font-semibold tabular-nums text-slate-600 shrink-0">
-            {appliedStr}
-          </span>
-        )}
-      </div>
-
-      <div className="space-y-0.5 text-[11px] text-slate-600 leading-snug">
-        <div className="font-mono tabular-nums text-slate-700 truncate">
-          Skew {appliedStr}
-          {item.coarseRotationAppliedDeg !== 0
-            ? ` · +${item.coarseRotationAppliedDeg}° orient`
-            : ''}
-          {postDeg !== null ? ` · residual ${postDeg.toFixed(1)}°` : ''}
-          {item.colorCleaned
-            ? item.colorModeApplied === 'grayscale'
-              ? ' · grayscale'
-              : item.colorModeApplied === 'whiten-background'
-              ? ' · whitened'
-              : ' · auto-cleaned'
-            : ''}
-        </div>
-        <div className="truncate">
-          {isMild
-            ? 'Minor skew straightened (may not be noticeable)'
-            : `Source: ${
-                item.source === 'text-geometry'
-                  ? `Text geometry (${item.ocrBlockCountUsed} boxes)`
-                  : `Detected lines (${item.lineCountUsed})`
-              } · conf ${(item.confidence * 100).toFixed(0)}%`}
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          disabled={isBusy}
-          onClick={onKeep}
-          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold disabled:opacity-40 whitespace-nowrap"
-        >
-          <Check className="w-3 h-3" />
-          <span>Keep</span>
-        </button>
-        <button
-          type="button"
-          disabled={isBusy}
-          onClick={onRevert}
-          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-medium disabled:opacity-40 whitespace-nowrap"
-        >
-          <RotateCcw className="w-3 h-3" />
-          <span>Revert</span>
-        </button>
-        {isBatchRunning && onToggleKeepAllWhenDone && (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={onToggleKeepAllWhenDone}
-            aria-pressed={keepAllWhenDone}
-            title={
-              keepAllWhenDone
-                ? 'Armed: automatically keep all non-reverted pages once batch finishes (click to disarm)'
-                : 'Queue automatic Keep All when the remaining pages finish'
-            }
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-semibold disabled:opacity-40 whitespace-nowrap transition-colors ${
-              keepAllWhenDone
-                ? 'bg-emerald-700 border-emerald-800 text-white shadow-sm'
-                : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-800'
-            }`}
-          >
-            {keepAllWhenDone && <Check className="w-3 h-3" />}
-            <span>{keepAllWhenDone ? 'Keep All When Done (Armed)' : 'Keep All When Done'}</span>
-          </button>
-        )}
-        {!isBatchRunning && totalItems > 1 && onKeepAll && (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={onKeepAll}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-800 text-[11px] font-semibold disabled:opacity-40 whitespace-nowrap"
-          >
-            <span>Keep All ({totalItems})</span>
-          </button>
-        )}
-        {!isBatchRunning && totalItems > 1 && onRevertAll && (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={onRevertAll}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-medium disabled:opacity-40 whitespace-nowrap"
-          >
-            <span>Revert All</span>
-          </button>
-        )}
-      </div>
-
-      <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
-        <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 whitespace-nowrap">
-          Run OCR
-        </span>
-        <div className="flex items-center gap-1.5 shrink-0">
-          {(
-            [
-              { id: 'fast' as const, label: 'Fast' },
-              { id: 'accurate' as const, label: 'Accurate' },
-            ]
-          ).map((tier) => (
-            <button
-              key={tier.id}
-              type="button"
-              disabled={isBusy || ocrRunning}
-              onClick={() => onRunOcr(tier.id)}
-              className={`px-2.5 py-0.5 rounded text-[11px] font-medium border disabled:opacity-40 whitespace-nowrap ${
-                tier.id === 'accurate'
-                  ? 'border-blue-300 bg-blue-50 hover:bg-blue-100 text-blue-800'
-                  : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-700'
-              }`}
-            >
-              {tier.label}
-            </button>
-          ))}
-        </div>
-      </div>
     </div>
   );
 };
