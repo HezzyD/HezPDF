@@ -1,31 +1,32 @@
 import React, { useCallback, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { PDFDocument } from 'pdf-lib';
-import type {
-  DeskewJobState,
-  DeskewRunDiagnostics,
-  DistanceScale,
-  DocumentViewMode,
-  ExportDiagnosticReport,
-  ExportSanitizationSummary,
-  FitMode,
-  ImportedPageGroup,
-  MeasureSettings,
-  OcrPageState,
-  OcrResultBlock,
-  OcrRunDiagnostics,
-  PageDimension,
-  PageQueue,
-  PageTriageInfo,
-  PdfAnnotation,
-  PdfDocumentTab,
-  PrintHistoryEntry,
-  SearchMatch,
-  StructuralCacheOp,
-  StructuralUndoPayload,
-  UndoHistoryEntry,
-  VectorLineSnapTarget,
-  ZoomMode,
+import {
+  parseDetachedTabStateJson,
+  type DeskewJobState,
+  type DeskewRunDiagnostics,
+  type DistanceScale,
+  type DocumentViewMode,
+  type ExportDiagnosticReport,
+  type ExportSanitizationSummary,
+  type FitMode,
+  type ImportedPageGroup,
+  type MeasureSettings,
+  type OcrPageState,
+  type OcrResultBlock,
+  type OcrRunDiagnostics,
+  type PageDimension,
+  type PageQueue,
+  type PageTriageInfo,
+  type PdfAnnotation,
+  type PdfDocumentTab,
+  type PrintHistoryEntry,
+  type SearchMatch,
+  type StructuralCacheOp,
+  type StructuralUndoPayload,
+  type UndoHistoryEntry,
+  type VectorLineSnapTarget,
+  type ZoomMode,
 } from '../types/pdf';
 import { getOcrGeometryEngine } from '../utils/ocrEngine';
 import { exportPdfWithHezProject, loadPdfOrHezProject } from '../utils/hezProject';
@@ -1136,6 +1137,77 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
         }
       }
       if (bytes && bytes.byteLength > 0) {
+        const parsedTabState = parseDetachedTabStateJson(f.tabStateJson);
+        if (parsedTabState) {
+          const parsedAnnotations = Array.isArray(parsedTabState.annotations)
+            ? parsedTabState.annotations
+            : [];
+          const parsedOcrBlocks = Array.isArray(parsedTabState.ocrBlocks)
+            ? parsedTabState.ocrBlocks
+            : [];
+          const parsedOcrPageMeta = parsedTabState.ocrPageMeta || {};
+          const parsedDetectedLines = parsedTabState.detectedLinesByPage || {};
+          const parsedPageDimensions = parsedTabState.pageDimensions || {};
+          const hasPreservableTabState =
+            parsedAnnotations.length > 0 ||
+            parsedOcrBlocks.length > 0 ||
+            Object.keys(parsedOcrPageMeta).length > 0 ||
+            Object.keys(parsedDetectedLines).length > 0 ||
+            Object.keys(parsedPageDimensions).length > 0;
+
+          if (hasPreservableTabState) {
+            try {
+              bytes = await exportPdfWithHezProject({
+                originalRawPdfBytes: bytes,
+                workingPdfBytes: bytes,
+                fileName: name,
+                annotations: parsedAnnotations,
+                ocrBlocks: parsedOcrBlocks,
+                ocrPageMeta: parsedOcrPageMeta,
+                detectedLinesByPage: parsedDetectedLines,
+                importedPageGroups: parsedTabState.importedPageGroups,
+                pageQueues: parsedTabState.pageQueues,
+                activePageQueueId: parsedTabState.activePageQueueId ?? null,
+                printHistory: parsedTabState.printHistory,
+                printMarginSettings: parsedTabState.printMarginSettings,
+                userModifications: {
+                  currentPage: parsedTabState.currentPage || 1,
+                  scale: parsedTabState.scale || 1.15,
+                  fitMode: parsedTabState.fitMode || 'fit-width',
+                  zoomMode: parsedTabState.zoomMode || 'fit-width',
+                  scrollLeft: parsedTabState.scrollLeft || 0,
+                  scrollTop: parsedTabState.scrollTop || 0,
+                  pageDimensions: parsedPageDimensions,
+                  distanceScale: parsedTabState.distanceScale ?? { ...distanceScale },
+                  measureSettings: parsedTabState.measureSettings ?? { ...measureSettings },
+                  importedPageGroups: parsedTabState.importedPageGroups,
+                  pageQueues: parsedTabState.pageQueues,
+                  activePageQueueId: parsedTabState.activePageQueueId ?? null,
+                  printHistory: parsedTabState.printHistory,
+                  printMarginSettings: parsedTabState.printMarginSettings,
+                  viewMode: parsedTabState.viewMode,
+                  viewModeUserOverridden: parsedTabState.viewModeUserOverridden,
+                  modifiedAt: Date.now(),
+                },
+              });
+            } catch (bakeErr) {
+              console.warn(
+                `Failed to bake tabStateJson via exportPdfWithHezProject for "${name}", falling back to flattenAnnotationsToPdf:`,
+                bakeErr
+              );
+              if (parsedAnnotations.length > 0) {
+                try {
+                  bytes = await flattenAnnotationsToPdf(bytes, parsedAnnotations);
+                } catch (flatErr) {
+                  console.warn(
+                    `Failed to flatten annotations for inserted file "${name}":`,
+                    flatErr
+                  );
+                }
+              }
+            }
+          }
+        }
         validSources.push({ name, bytes });
       }
     }
