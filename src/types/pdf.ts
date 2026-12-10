@@ -886,6 +886,110 @@ export function isStructuralUndoPayload(
   );
 }
 
+export interface DetachedTabStatePayload {
+  isDirty?: boolean;
+  annotations?: PdfAnnotation[];
+  undoStack?: UndoHistoryEntry[];
+  redoStack?: UndoHistoryEntry[];
+  ocrBlocks?: OcrResultBlock[];
+  ocrPageMeta?: Record<number, OcrPageState>;
+  detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+  pageDimensions?: Record<number, PageDimension>;
+  importedPageGroups?: ImportedPageGroup[];
+  pageQueues?: PageQueue[];
+  activePageQueueId?: string | null;
+  printHistory?: PrintHistoryEntry[];
+  printMarginSettings?: DocumentPrintMarginSettings;
+  distanceScale?: DistanceScale;
+  measureSettings?: MeasureSettings;
+  hasEmbeddedHez?: boolean;
+  hasHezDistanceScale?: boolean;
+  currentPage?: number;
+  scale?: number;
+  fitMode?: FitMode;
+  zoomMode?: ZoomMode;
+  scrollLeft?: number;
+  scrollTop?: number;
+  viewMode?: DocumentViewMode;
+  viewModeUserOverridden?: boolean;
+}
+
+function containsBinarySnapshot(value: unknown, depth = 0): boolean {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return false;
+  }
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    return true;
+  }
+  if (depth >= 12) {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (containsBinarySnapshot(value[i], depth + 1)) return true;
+    }
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const key in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      if (containsBinarySnapshot(obj[key], depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strips binary-backed / structural undo entries (e.g., StructuralUndoPayload referencing
+ * local binary blobs or any entry containing raw Uint8Array / ArrayBuffer snapshots) so
+ * tab detach never freezes serializing megabytes of PDF bytes into JSON, while preserving
+ * all annotation/metadata undo entries.
+ */
+export function sanitizeUndoStackForHandoff(
+  stack?: UndoHistoryEntry[] | null
+): UndoHistoryEntry[] {
+  if (!Array.isArray(stack) || stack.length === 0) return [];
+  const sanitized: UndoHistoryEntry[] = [];
+  for (let i = 0; i < stack.length; i++) {
+    const entry = stack[i];
+    if (!entry) continue;
+    if (isStructuralUndoPayload(entry)) continue;
+    if (containsBinarySnapshot(entry)) continue;
+    sanitized.push(entry);
+  }
+  return sanitized;
+}
+
+export function serializeDetachedTabState(payload: DetachedTabStatePayload): string | null {
+  try {
+    return JSON.stringify(payload, (_key, val) => {
+      if (val instanceof ArrayBuffer || ArrayBuffer.isView(val)) {
+        return undefined;
+      }
+      return val;
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function parseDetachedTabStateJson(
+  raw?: string | null
+): DetachedTabStatePayload | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as DetachedTabStatePayload;
+  } catch {
+    return null;
+  }
+}
+
 export interface PdfDocumentTab {
   id: string;
   fileName: string;

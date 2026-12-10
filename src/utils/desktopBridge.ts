@@ -2,6 +2,7 @@ export interface DesktopOpenedFile {
   path: string;
   name: string;
   bytes?: Uint8Array;
+  tabStateJson?: string | null;
 }
 
 export interface DesktopHardwareInfo {
@@ -219,7 +220,14 @@ export interface HezPdfDesktopBridge {
   printPdfNative?: (payload: DesktopNativePrintPayload) => Promise<DesktopNativePrintResult>;
   openNewBlankWindow?: (options?: { dropAtCursor?: boolean }) => Promise<void>;
   openFilesInNewWindow?: (
-    files: Array<{ name: string; bytes: Uint8Array; path?: string | null }>,
+    files: Array<{
+      name: string;
+      bytes: Uint8Array;
+      path?: string | null;
+      isDirty?: boolean;
+      useBytes?: boolean;
+      tabStateJson?: string | null;
+    }>,
     options?: { dropAtCursor?: boolean }
   ) => Promise<boolean>;
   setWindowCloseDisabled?: (disabled: boolean) => void;
@@ -321,11 +329,16 @@ export interface HezPdfDesktopBridge {
   // TODO(linux): fallback when clipboard sequence tracking is unavailable
   getClipboardSequenceNumber?: () => Promise<number | null>;
   showTabDetachGhost?: (fileName: string) => Promise<void>;
+  showTabDetachGhostBitmap?: (width: number, height: number, rgba: Uint8Array) => Promise<void>;
   hideTabDetachGhost?: () => Promise<void>;
 }
 
 interface TauriInternalsInvokeLike {
-  invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  invoke?: <T = unknown>(
+    cmd: string,
+    args?: Record<string, unknown> | Uint8Array | ArrayBuffer,
+    options?: { headers?: Record<string, string> }
+  ) => Promise<T>;
 }
 
 declare global {
@@ -373,6 +386,23 @@ export async function showTabDetachGhost(fileName: string): Promise<void> {
   }
 }
 
+export async function showTabDetachGhostBitmap(
+  width: number,
+  height: number,
+  rgba: Uint8Array
+): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for show_tab_detach_ghost_bitmap');
+  }
+  await invoke<void>('show_tab_detach_ghost_bitmap', rgba, {
+    headers: {
+      'x-ghost-width': String(width),
+      'x-ghost-height': String(height),
+    },
+  });
+}
+
 export async function hideTabDetachGhost(): Promise<void> {
   const invoke = getTauriInvoke();
   if (!invoke) return;
@@ -386,10 +416,12 @@ export async function hideTabDetachGhost(): Promise<void> {
 export const desktopBridge: {
   getClipboardSequenceNumber?: () => Promise<number | null>;
   showTabDetachGhost?: (fileName: string) => Promise<void>;
+  showTabDetachGhostBitmap?: (width: number, height: number, rgba: Uint8Array) => Promise<void>;
   hideTabDetachGhost?: () => Promise<void>;
 } = {
   getClipboardSequenceNumber,
   showTabDetachGhost,
+  showTabDetachGhostBitmap,
   hideTabDetachGhost,
 };
 
@@ -402,6 +434,9 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
     }
     if (typeof bridge.showTabDetachGhost !== 'function') {
       bridge.showTabDetachGhost = showTabDetachGhost;
+    }
+    if (typeof bridge.showTabDetachGhostBitmap !== 'function') {
+      bridge.showTabDetachGhostBitmap = showTabDetachGhostBitmap;
     }
     if (typeof bridge.hideTabDetachGhost !== 'function') {
       bridge.hideTabDetachGhost = hideTabDetachGhost;
