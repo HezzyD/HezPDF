@@ -6954,4 +6954,454 @@ export function detectPrintMarginProximity(params: {
   return { nearPrintMargin: nearEdges.length > 0, nearEdges };
 }
 
+export interface MultiAnnotationSnapVerticalEdge {
+  posPt: number;
+  refYMinPt: number;
+  refYMaxPt: number;
+  useLineSnap: boolean;
+  useUnderscoreLines: boolean;
+  useTextEdges: boolean;
+  thicknessOffsetPt: number;
+  printMarginInsetPt?: number;
+}
+
+export interface MultiAnnotationSnapHorizontalEdge {
+  posPt: number;
+  refXMinPt: number;
+  refXMaxPt: number;
+  kind: 'standard' | 'typewriter-baseline' | 'stamp-writing-line';
+  useBaseline: boolean;
+  useBelowText: boolean;
+  useTopOfText: boolean;
+  useLineSnap: boolean;
+  useHorizontalLines: boolean;
+  useUnderscoreLines: boolean;
+  thicknessOffsetPt: number;
+  printMarginInsetPt?: number;
+  fontSizePt?: number;
+  fontFamily?: string;
+  fontWeight?: string;
+  fontStyle?: string;
+  lineHeight?: number;
+}
+
+/**
+ * Multi-annotation cursor-paste snap solver:
+ * Evaluates ONLY the 4 outermost tool-native edges of the group
+ * (leftmost vertical, rightmost vertical, topmost horizontal, bottommost horizontal)
+ * so dense multi-item selections stay calm and never jitter on internal edges while
+ * outer items still snap faithfully by their own tool rules (e.g. typewriter baseline,
+ * rectangle/textbox border centerlines, stamp writing line, or line endpoints).
+ */
+export function solveMultiAnnotationOuterEdgesSnap(params: {
+  verticalEdges: MultiAnnotationSnapVerticalEdge[];
+  horizontalEdges: MultiAnnotationSnapHorizontalEdge[];
+  pageWidthPt: number;
+  pageHeightPt: number;
+  scale: number;
+  targets: PageSnapTargets;
+  proximity?: SnapProximitySettings;
+  snapOffsetSettings?: SnapOffsetSettings;
+  visibleBoundsPt?: VisibleBoundsPt;
+}): { snapDxPt: number; snapDyPt: number; guides: SnapGuideLine[] } {
+  const {
+    verticalEdges,
+    horizontalEdges,
+    pageWidthPt,
+    pageHeightPt,
+    scale,
+    targets,
+    proximity = DEFAULT_SNAP_PROXIMITY,
+    snapOffsetSettings = DEFAULT_SNAP_OFFSET_SETTINGS,
+    visibleBoundsPt,
+  } = params;
+
+  const textThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.textLineRadiusPx,
+    scale,
+    MAX_TEXT_LINE_SNAP_PAPER_PT
+  );
+  const lineThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.lineSnapRadiusPx,
+    scale,
+    MAX_LINE_SNAP_PAPER_PT
+  );
+  const textEdgeThresholdPt = resolveEffectiveSnapThresholdPt(
+    proximity.textEdgeRadiusPx,
+    scale,
+    MAX_TEXT_EDGE_SNAP_PAPER_PT
+  );
+  const lineExtensionReachPt = proximity.lineExtensionReachPt;
+  const guides: SnapGuideLine[] = [];
+
+  // 1. Pick ONLY the 2 outermost vertical edges (leftmost & rightmost)
+  let leftmostV: MultiAnnotationSnapVerticalEdge | null = null;
+  let rightmostV: MultiAnnotationSnapVerticalEdge | null = null;
+  for (const edge of verticalEdges) {
+    if (!leftmostV || edge.posPt < leftmostV.posPt) leftmostV = edge;
+    if (!rightmostV || edge.posPt > rightmostV.posPt) rightmostV = edge;
+  }
+
+  const outerVEdges: MultiAnnotationSnapVerticalEdge[] = [];
+  if (leftmostV) outerVEdges.push(leftmostV);
+  if (rightmostV && rightmostV !== leftmostV) outerVEdges.push(rightmostV);
+
+  let snapDxPt = 0;
+  let bestV: {
+    distPt: number;
+    dxPt: number;
+    guide: SnapGuideLine;
+  } | null = null;
+
+  for (const edge of outerVEdges) {
+    if (!edge.useLineSnap && !edge.useTextEdges) continue;
+    const match = findBestVerticalTarget({
+      candidateXPt: edge.posPt,
+      refYMinPt: edge.refYMinPt,
+      refYMaxPt: edge.refYMaxPt,
+      targets,
+      lineThresholdPt,
+      textEdgeThresholdPt,
+      lineExtensionReachPt,
+      useLineSnap: edge.useLineSnap,
+      useUnderscoreLines: edge.useUnderscoreLines,
+      useTextEdges: edge.useTextEdges,
+      thicknessOffsetPt: edge.thicknessOffsetPt,
+      printMarginInsetPt: edge.printMarginInsetPt ?? 0,
+      visibleBoundsPt,
+    });
+    if (match && (!bestV || match.distPt < bestV.distPt)) {
+      bestV = {
+        distPt: match.distPt,
+        dxPt: match.snappedPt - edge.posPt,
+        guide: {
+          kind: 'v',
+          x1Pt: match.guidePosPt,
+          y1Pt: 0,
+          x2Pt: match.guidePosPt,
+          y2Pt: pageHeightPt,
+          ...(match.printMarginEdge
+            ? { isPrintMargin: true, printMarginEdge: match.printMarginEdge }
+            : {}),
+        },
+      };
+    }
+  }
+
+  if (bestV) {
+    snapDxPt = bestV.dxPt;
+    guides.push(bestV.guide);
+  }
+
+  // 2. Pick ONLY the 2 outermost horizontal edges (topmost & bottommost)
+  let topmostH: MultiAnnotationSnapHorizontalEdge | null = null;
+  let bottommostH: MultiAnnotationSnapHorizontalEdge | null = null;
+  for (const edge of horizontalEdges) {
+    if (!topmostH || edge.posPt < topmostH.posPt) topmostH = edge;
+    if (!bottommostH || edge.posPt > bottommostH.posPt) bottommostH = edge;
+  }
+
+  const outerHEdges: MultiAnnotationSnapHorizontalEdge[] = [];
+  if (topmostH) outerHEdges.push(topmostH);
+  if (bottommostH && bottommostH !== topmostH) outerHEdges.push(bottommostH);
+
+  let snapDyPt = 0;
+  let bestH: {
+    distPt: number;
+    dyPt: number;
+    guide: SnapGuideLine;
+  } | null = null;
+
+  const twOffsets = snapOffsetSettings.typewriter || DEFAULT_SNAP_OFFSET_SETTINGS.typewriter;
+  const sigOffsets = snapOffsetSettings.signature || DEFAULT_SNAP_OFFSET_SETTINGS.signature;
+
+  for (const edge of outerHEdges) {
+    const shiftedXMin = edge.refXMinPt + snapDxPt;
+    const shiftedXMax = edge.refXMaxPt + snapDxPt;
+
+    if (edge.kind === 'typewriter-baseline') {
+      const fontSizePt = Math.max(4, edge.fontSizePt ?? 12);
+      const lineHeight = Math.max(0.8, edge.lineHeight ?? 1);
+      const singleLineHeightPt = fontSizePt * lineHeight;
+      const autoVectorOffsetPt =
+        getFontDescentPt(fontSizePt, edge.fontFamily, edge.fontWeight, edge.fontStyle) / 3;
+
+      let matchedRuleLine = false;
+      if (edge.useBaseline || edge.useHorizontalLines) {
+        let bestLineScore = Infinity;
+        let bestLineCandidate: {
+          distPt: number;
+          dyPt: number;
+          guide: SnapGuideLine;
+        } | null = null;
+
+        for (const vl of targets.vectorLines) {
+          if (vl.orientation !== 'h' || vl.origin === 'print-margin') continue;
+          if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
+            continue;
+          }
+          if (
+            shiftedXMax < vl.startPt - lineExtensionReachPt ||
+            shiftedXMin > vl.endPt + lineExtensionReachPt
+          ) {
+            continue;
+          }
+          const inside = shiftedXMax >= vl.startPt - 2 && shiftedXMin <= vl.endPt + 2;
+          const distOut = Math.max(0, vl.startPt - shiftedXMax, shiftedXMin - vl.endPt);
+          const rangePenalty = inside ? 0 : 2 + distOut * 0.25;
+
+          const thickness = vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1);
+          const topEdgeY = vl.posPt - thickness / 2;
+          const isUnderscoreLine = vl.origin === 'line-equiv-text' && vl.baselineYPt !== undefined;
+          const expectedBaselineY = isUnderscoreLine
+            ? vl.baselineYPt! - (singleLineHeightPt * twOffsets.underscoreOffsetPct) / 100
+            : topEdgeY - autoVectorOffsetPt - (singleLineHeightPt * twOffsets.vectorOffsetPct) / 100;
+          const visualGuideY = isUnderscoreLine ? vl.baselineYPt! : topEdgeY;
+
+          if (edge.useBaseline) {
+            const dy = Math.abs(edge.posPt - expectedBaselineY);
+            if (dy <= lineThresholdPt && dy + rangePenalty < bestLineScore) {
+              bestLineScore = dy + rangePenalty;
+              bestLineCandidate = {
+                distPt: dy,
+                dyPt: expectedBaselineY - edge.posPt,
+                guide: {
+                  kind: 'target-line',
+                  x1Pt: vl.startPt,
+                  y1Pt: visualGuideY,
+                  x2Pt: vl.endPt,
+                  y2Pt: visualGuideY,
+                },
+              };
+            }
+          }
+          if (edge.useHorizontalLines) {
+            const dy = Math.abs(edge.posPt - topEdgeY);
+            if (dy <= lineThresholdPt && dy + rangePenalty < bestLineScore - 1e-4) {
+              bestLineScore = dy + rangePenalty;
+              bestLineCandidate = {
+                distPt: dy,
+                dyPt: topEdgeY - edge.posPt,
+                guide: {
+                  kind: 'target-line',
+                  x1Pt: vl.startPt,
+                  y1Pt: topEdgeY,
+                  x2Pt: vl.endPt,
+                  y2Pt: topEdgeY,
+                },
+              };
+            }
+          }
+        }
+
+        if (bestLineCandidate) {
+          matchedRuleLine = true;
+          if (!bestH || bestLineCandidate.distPt < bestH.distPt) {
+            bestH = bestLineCandidate;
+          }
+        }
+      }
+
+      if (!matchedRuleLine && (edge.useBaseline || edge.useBelowText || edge.useTopOfText)) {
+        const match = findBestHorizontalTarget({
+          candidateYPt: edge.posPt,
+          refXMinPt: shiftedXMin,
+          refXMaxPt: shiftedXMax,
+          targets,
+          textThresholdPt,
+          lineThresholdPt,
+          textBandReachPt: proximity.textBandReachPt,
+          lineExtensionReachPt,
+          useBaseline: edge.useBaseline,
+          useBelowText: edge.useBelowText,
+          useTopOfText: edge.useTopOfText,
+          useLineSnap: false,
+          useUnderscoreLines: false,
+          thicknessOffsetPt: edge.thicknessOffsetPt,
+          printMarginInsetPt: edge.printMarginInsetPt ?? 0,
+          baselineExtraRatio: 0,
+          visibleBoundsPt,
+        });
+        if (match && (!bestH || match.distPt < bestH.distPt)) {
+          bestH = {
+            distPt: match.distPt,
+            dyPt: match.snappedPt - edge.posPt,
+            guide: {
+              kind: 'h',
+              x1Pt: 0,
+              y1Pt: match.guidePosPt,
+              x2Pt: pageWidthPt,
+              y2Pt: match.guidePosPt,
+              ...(match.printMarginEdge
+                ? { isPrintMargin: true, printMarginEdge: match.printMarginEdge }
+                : {}),
+            },
+          };
+        }
+      }
+      continue;
+    }
+
+    if (edge.kind === 'stamp-writing-line') {
+      let matchedRuleLine = false;
+      if (edge.useBaseline || edge.useHorizontalLines) {
+        let bestLineScore = Infinity;
+        let bestLineCandidate: {
+          distPt: number;
+          dyPt: number;
+          guide: SnapGuideLine;
+        } | null = null;
+        for (const vl of targets.vectorLines) {
+          if (vl.orientation !== 'h' || vl.origin === 'print-margin') continue;
+          if (!isTargetWithinVisibleBounds(vl.startPt, vl.posPt, vl.endPt, vl.posPt, visibleBoundsPt)) {
+            continue;
+          }
+          if (
+            shiftedXMax < vl.startPt - lineExtensionReachPt ||
+            shiftedXMin > vl.endPt + lineExtensionReachPt
+          ) {
+            continue;
+          }
+          const inside = shiftedXMax >= vl.startPt - 2 && shiftedXMin <= vl.endPt + 2;
+          const distOut = Math.max(0, vl.startPt - shiftedXMax, shiftedXMin - vl.endPt);
+          const rangePenalty = inside ? 0 : 2 + distOut * 0.25;
+
+          const thickness = vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1);
+          const topEdgeY = vl.posPt - thickness / 2;
+          const isUnderscoreLine = vl.origin === 'line-equiv-text' && vl.baselineYPt !== undefined;
+          const expectedWritingY = isUnderscoreLine
+            ? vl.baselineYPt! - (SIGNATURE_REF_TEXT_HEIGHT_PT * sigOffsets.underscoreOffsetPct) / 100
+            : topEdgeY - (SIGNATURE_REF_TEXT_HEIGHT_PT * sigOffsets.vectorOffsetPct) / 100;
+          const visualGuideY = isUnderscoreLine ? vl.baselineYPt! : topEdgeY;
+
+          if (edge.useBaseline) {
+            const dy = Math.abs(edge.posPt - expectedWritingY);
+            if (dy <= lineThresholdPt && dy + rangePenalty < bestLineScore) {
+              bestLineScore = dy + rangePenalty;
+              bestLineCandidate = {
+                distPt: dy,
+                dyPt: expectedWritingY - edge.posPt,
+                guide: {
+                  kind: 'target-line',
+                  x1Pt: vl.startPt,
+                  y1Pt: visualGuideY,
+                  x2Pt: vl.endPt,
+                  y2Pt: visualGuideY,
+                },
+              };
+            }
+          }
+          if (edge.useHorizontalLines) {
+            const dy = Math.abs(edge.posPt - topEdgeY);
+            if (dy <= lineThresholdPt && dy + rangePenalty < bestLineScore - 1e-4) {
+              bestLineScore = dy + rangePenalty;
+              bestLineCandidate = {
+                distPt: dy,
+                dyPt: topEdgeY - edge.posPt,
+                guide: {
+                  kind: 'target-line',
+                  x1Pt: vl.startPt,
+                  y1Pt: topEdgeY,
+                  x2Pt: vl.endPt,
+                  y2Pt: topEdgeY,
+                },
+              };
+            }
+          }
+        }
+        if (bestLineCandidate) {
+          matchedRuleLine = true;
+          if (!bestH || bestLineCandidate.distPt < bestH.distPt) {
+            bestH = bestLineCandidate;
+          }
+        }
+      }
+
+      if (!matchedRuleLine && (edge.useBaseline || edge.useBelowText || edge.useTopOfText)) {
+        const match = findBestHorizontalTarget({
+          candidateYPt: edge.posPt,
+          refXMinPt: shiftedXMin,
+          refXMaxPt: shiftedXMax,
+          targets,
+          textThresholdPt,
+          lineThresholdPt,
+          textBandReachPt: proximity.textBandReachPt,
+          lineExtensionReachPt,
+          useBaseline: edge.useBaseline,
+          useBelowText: edge.useBelowText,
+          useTopOfText: edge.useTopOfText,
+          useLineSnap: false,
+          useUnderscoreLines: false,
+          thicknessOffsetPt: 0,
+          baselineExtraRatio: 0,
+          visibleBoundsPt,
+        });
+        if (match && (!bestH || match.distPt < bestH.distPt)) {
+          bestH = {
+            distPt: match.distPt,
+            dyPt: match.snappedPt - edge.posPt,
+            guide: {
+              kind: 'h',
+              x1Pt: 0,
+              y1Pt: match.guidePosPt,
+              x2Pt: pageWidthPt,
+              y2Pt: match.guidePosPt,
+              ...(match.printMarginEdge
+                ? { isPrintMargin: true, printMarginEdge: match.printMarginEdge }
+                : {}),
+            },
+          };
+        }
+      }
+      continue;
+    }
+
+    // Standard border centerline / endpoint edge
+    if (!edge.useLineSnap && !edge.useBaseline && !edge.useBelowText && !edge.useTopOfText) {
+      continue;
+    }
+    const match = findBestHorizontalTarget({
+      candidateYPt: edge.posPt,
+      refXMinPt: shiftedXMin,
+      refXMaxPt: shiftedXMax,
+      targets,
+      textThresholdPt,
+      lineThresholdPt,
+      textBandReachPt: proximity.textBandReachPt,
+      lineExtensionReachPt,
+      useBaseline: edge.useBaseline,
+      useBelowText: edge.useBelowText,
+      useTopOfText: edge.useTopOfText,
+      useLineSnap: edge.useLineSnap,
+      useUnderscoreLines: edge.useUnderscoreLines,
+      thicknessOffsetPt: edge.thicknessOffsetPt,
+      printMarginInsetPt: edge.printMarginInsetPt ?? 0,
+      visibleBoundsPt,
+    });
+    if (match && (!bestH || match.distPt < bestH.distPt)) {
+      bestH = {
+        distPt: match.distPt,
+        dyPt: match.snappedPt - edge.posPt,
+        guide: {
+          kind: 'h',
+          x1Pt: 0,
+          y1Pt: match.guidePosPt,
+          x2Pt: pageWidthPt,
+          y2Pt: match.guidePosPt,
+          ...(match.printMarginEdge
+            ? { isPrintMargin: true, printMarginEdge: match.printMarginEdge }
+            : {}),
+        },
+      };
+    }
+  }
+
+  if (bestH) {
+    snapDyPt = bestH.dyPt;
+    guides.push(bestH.guide);
+  }
+
+  return { snapDxPt, snapDyPt, guides };
+}
+
 

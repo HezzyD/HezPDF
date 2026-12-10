@@ -84,11 +84,14 @@ import {
   resolveEffectiveSnapConfig,
   solveBoxMoveSnap,
   solveLineEndpointSnap,
+  solveMultiAnnotationOuterEdgesSnap,
   solvePointSnap,
   solveSmartStampSnap,
   solveSmartTypewriterSnap,
   solveStampMoveSnap,
   solveTextAnnotationMoveSnap,
+  type MultiAnnotationSnapHorizontalEdge,
+  type MultiAnnotationSnapVerticalEdge,
   type VisibleBoundsPt,
 } from '../utils/snapEngine';
 import { getCachedSnapTargets, requestSnapTargets } from '../utils/snapTargetQueue';
@@ -116,7 +119,7 @@ import {
   extractColumnBoxFromRect,
 } from '../utils/columnSelect';
 import { getStrokeDashArray } from '../utils/styleCapabilities';
-import { getGroupBoundsNorm, shiftAndCloneAnnotation } from '../utils/appHelpers';
+import { getAnnotBoundsNorm, getGroupBoundsNorm, shiftAndCloneAnnotation } from '../utils/appHelpers';
 import {
   getAnnotationRuns,
   getEditableSelectionOffsets,
@@ -313,6 +316,13 @@ export interface PdfPageCanvasProps {
   onDeleteAnnotation: (id: string) => void;
   onPageDimensions: (pageNumber: number, width: number, height: number, rotation: number) => void;
   onAnnotationContextMenu: (e: React.MouseEvent, annot: PdfAnnotation) => void;
+  hasClipboardContent?: boolean;
+  onPageContextMenu?: (
+    e: React.MouseEvent,
+    pageNumber: number,
+    normX: number,
+    normY: number
+  ) => void;
   onSnapshotCaptured: (result: { dataUrl: string; pdfWidth: number; pdfHeight: number }) => void;
   onTextCopied?: (text: string) => void;
   onRichTextSelectionChange: (sel: RichTextSelectionRange | null) => void;
@@ -3623,6 +3633,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onDeleteAnnotation,
   onPageDimensions,
   onAnnotationContextMenu,
+  hasClipboardContent = false,
+  onPageContextMenu,
   onSnapshotCaptured,
   onTextCopied,
   onRichTextSelectionChange,
@@ -4156,6 +4168,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
     | {
         kind: 'marquee';
+        mode: 'replace' | 'add' | 'toggle';
+        baseSelectedIds: string[];
         startXPt: number;
         startYPt: number;
         curXPt: number;
@@ -4172,6 +4186,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     | null
   >(null);
 
+  const lastSelectionAnchorIdRef = useRef<string | null>(null);
   const dragActionRef = useRef<{
     kind: 'move' | 'resize';
     targetId: string;
@@ -4180,6 +4195,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     startYPt: number;
     origById: Record<string, PdfAnnotation>;
     hasRecordedHistory: boolean;
+    collapseToTargetOnUp?: boolean;
   } | null>(null);
   const textEditHistoryRecordedRef = useRef<string | null>(null);
 
@@ -9556,6 +9572,633 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     getVisibleBoundsPt,
   ]);
 
+  const getAnnotFullBoundsNorm = useCallback((a: PdfAnnotation) => {
+    const b = getAnnotBoundsNorm(a);
+    let minX = b.minX;
+    let minY = b.minY;
+    let maxX = b.maxX;
+    let maxY = b.maxY;
+    if (a.rects && a.rects.length > 0) {
+      for (const r of a.rects) {
+        minX = Math.min(minX, r.x);
+        minY = Math.min(minY, r.y);
+        maxX = Math.max(maxX, r.x + r.width);
+        maxY = Math.max(maxY, r.y + r.height);
+      }
+    }
+    if (a.inkPaths && a.inkPaths.length > 0) {
+      for (const path of a.inkPaths) {
+        for (const pt of path) {
+          minX = Math.min(minX, pt.x);
+          minY = Math.min(minY, pt.y);
+          maxX = Math.max(maxX, pt.x);
+          maxY = Math.max(maxY, pt.y);
+        }
+      }
+    }
+    const extraPoints = (a as PdfAnnotation & { points?: Array<{ x: number; y: number }> }).points;
+    if (extraPoints && extraPoints.length > 0) {
+      for (const pt of extraPoints) {
+        minX = Math.min(minX, pt.x);
+        minY = Math.min(minY, pt.y);
+        maxX = Math.max(maxX, pt.x);
+        maxY = Math.max(maxY, pt.y);
+      }
+    }
+    return { minX, minY, maxX, maxY };
+  }, []);
+
+  const getMarqueeHitIds = useCallback(
+    (annots: PdfAnnotation[], x1: number, y1: number, x2: number, y2: number): string[] => {
+      const hits: string[] = [];
+      for (const a of annots) {
+        const b = getAnnotFullBoundsNorm(a);
+        if (b.minX <= x2 && b.maxX >= x1 && b.minY <= y2 && b.maxY >= y1) {
+          hits.push(a.id);
+        }
+      }
+      return hits;
+    },
+    [getAnnotFullBoundsNorm]
+  );
+
+  const resolveMarqueeResultIds = useCallback(
+    (mode: 'replace' | 'add' | 'toggle', baseSelectedIds: string[], hitIds: string[]): string[] => {
+      if (mode === 'replace') return hitIds;
+      if (mode === 'add') {
+        const seen = new Set<string>(baseSelectedIds);
+        const result = [...baseSelectedIds];
+        for (const id of hitIds) {
+          if (!seen.has(id)) {
+            seen.add(id);
+            result.push(id);
+          }
+        }
+        return result;
+      }
+      // toggle: symmetric difference (baseSelectedIds XOR hitIds)
+      const hitSet = new Set<string>(hitIds);
+      const baseSet = new Set<string>(baseSelectedIds);
+      const result: string[] = [];
+      for (const id of baseSelectedIds) {
+        if (!hitSet.has(id)) result.push(id);
+      }
+      for (const id of hitIds) {
+        if (!baseSet.has(id)) result.push(id);
+      }
+      return result;
+    },
+    []
+  );
+
+  const marqueePreview = useMemo(() => {
+    if (!drawDraft || drawDraft.kind !== 'marquee') return null;
+    const x1 = Math.min(drawDraft.startXPt, drawDraft.curXPt) / Math.max(1, baseSize.width);
+    const y1 = Math.min(drawDraft.startYPt, drawDraft.curYPt) / Math.max(1, baseSize.height);
+    const x2 = Math.max(drawDraft.startXPt, drawDraft.curXPt) / Math.max(1, baseSize.width);
+    const y2 = Math.max(drawDraft.startYPt, drawDraft.curYPt) / Math.max(1, baseSize.height);
+    if (x2 - x1 <= 0.002 && y2 - y1 <= 0.002) return null;
+    const hitIds = getMarqueeHitIds(pageAnnotations, x1, y1, x2, y2);
+    const resultIds = resolveMarqueeResultIds(drawDraft.mode, drawDraft.baseSelectedIds, hitIds);
+    return {
+      mode: drawDraft.mode,
+      baseSet: new Set<string>(drawDraft.baseSelectedIds),
+      hitSet: new Set<string>(hitIds),
+      resultSet: new Set<string>(resultIds),
+    };
+  }, [
+    drawDraft,
+    baseSize.width,
+    baseSize.height,
+    pageAnnotations,
+    getMarqueeHitIds,
+    resolveMarqueeResultIds,
+  ]);
+
+  // Unified placement + tool-native snapping solver for pendingCursorPaste (shared by live ghost preview & click-to-place)
+  const computeCursorPastePlacement = useCallback(
+    (xPt: number, yPt: number, bypassSnap: boolean) => {
+      if (!pendingCursorPaste) return null;
+      const normX = xPt / Math.max(1, baseSize.width);
+      const normY = yPt / Math.max(1, baseSize.height);
+
+      if (pendingCursorPaste.kind === 'external-image') {
+        const wNorm = Math.min(0.95, pendingCursorPaste.widthPt / Math.max(1, baseSize.width));
+        const hNorm = Math.min(0.95, pendingCursorPaste.heightPt / Math.max(1, baseSize.height));
+        const xNorm = Math.max(0, Math.min(1 - wNorm, normX - wNorm / 2));
+        const yNorm = Math.max(0, Math.min(1 - hNorm, normY - hNorm / 2));
+        return {
+          kind: 'external-image' as const,
+          imageDataUrl: pendingCursorPaste.imageDataUrl,
+          xNorm,
+          yNorm,
+          wNorm,
+          hNorm,
+          guides: [] as SnapGuideLine[],
+        };
+      }
+
+      const items = pendingCursorPaste.items;
+      if (items.length === 0) return null;
+      const gb = getGroupBoundsNorm(items);
+      const gCx = (gb.minX + gb.maxX) / 2;
+      const gCy = (gb.minY + gb.maxY) / 2;
+      const baseDx = Math.max(-gb.minX, Math.min(1 - gb.maxX, normX - gCx));
+      const baseDy = Math.max(-gb.minY, Math.min(1 - gb.maxY, normY - gCy));
+
+      let snapDxPt = 0;
+      let snapDyPt = 0;
+      let guides: SnapGuideLine[] = [];
+
+      if (!bypassSnap && globalSnapEnabled) {
+        const snapTargets = augmentSnapTargetsWithPrintMargins(
+          augmentSnapTargetsWithAnnotations(
+            targetsWithRaster,
+            pageAnnotations,
+            pageNumber,
+            baseSize.width,
+            baseSize.height
+          ),
+          baseSize.width,
+          baseSize.height,
+          resolvedPrintMarginsPt,
+          snapToPrintMarginsEnabled
+        );
+        const visibleBoundsPt = getVisibleBoundsPt();
+
+        if (items.length === 1) {
+          const item = items[0];
+          const candXPt = (item.x + baseDx) * baseSize.width;
+          const candYPt = (item.y + baseDy) * baseSize.height;
+          const origWPt = item.width * baseSize.width;
+          const origHPt = item.height * baseSize.height;
+          const cfg = resolveEffectiveSnapConfig({
+            tool: item.type,
+            settingsMap: toolSnapSettings,
+            globalSnapEnabled,
+            ctrlPressed: false,
+            shiftPressed,
+          });
+          const thickOff = getToolBorderOffsetPt(item.type, item.style.strokeWidth ?? 1, scale);
+
+          if (item.type === 'typewriter') {
+            const twSize = resolveTypewriterLocalSizePt(item, baseSize.width, baseSize.height);
+            const moveFitScale = computeTypewriterFitScale(
+              item,
+              twSize.localWidthPt,
+              twSize.localHeightPt
+            );
+            const res = solveTextAnnotationMoveSnap({
+              xPt: candXPt,
+              yPt: candYPt,
+              wPt: origWPt,
+              hPt: origHPt,
+              fontSizePt: (item.style.fontSize || 12) * moveFitScale,
+              fontFamily: item.style.fontFamily,
+              fontWeight: item.style.fontWeight,
+              fontStyle: item.style.fontStyle,
+              lineHeight: item.style.lineHeight ?? 1,
+              spaceBefore: (item.style.spaceBefore ?? 0) * moveFitScale,
+              baselinePaddingPct:
+                item.style.baselinePaddingPct ?? DEFAULT_TYPEWRITER_BASELINE_PAD_PCT,
+              textAlign: item.style.textAlign || item.textAlign || 'left',
+              borderPt: getTypewriterBorderPt(item.style),
+              pageWidthPt: baseSize.width,
+              pageHeightPt: baseSize.height,
+              scale,
+              targets: snapTargets,
+              useBaseline: cfg.snapBaseline,
+              useBelowText: cfg.snapBelowText,
+              useTopOfText: cfg.snapTopOfText,
+              useLineSnap: cfg.lineSnap,
+              useHorizontalLines: cfg.snapHorizontalLines,
+              useCellCenter: cfg.snapCellCenter,
+              smartAlign: cfg.smartAlign,
+              thicknessOffsetPt: thickOff,
+              proximity: snapProximity,
+              snapOffsetSettings,
+              visibleBoundsPt,
+            });
+            snapDxPt = res.xPt - candXPt;
+            snapDyPt = res.yPt - candYPt;
+            guides = res.guides;
+          } else if (item.type === 'signature' || item.type === 'image-stamp') {
+            const res = solveStampMoveSnap({
+              xPt: candXPt,
+              yPt: candYPt,
+              wPt: origWPt,
+              hPt: origHPt,
+              writingLineOffsetY: item.writingLineOffsetY ?? 0.85,
+              centerOffsetX: item.centerOffsetX ?? 0.5,
+              pageWidthPt: baseSize.width,
+              pageHeightPt: baseSize.height,
+              scale,
+              targets: snapTargets,
+              useBaseline: cfg.snapBaseline,
+              useBelowText: cfg.snapBelowText,
+              useTopOfText: cfg.snapTopOfText,
+              useLineSnap: cfg.lineSnap,
+              useHorizontalLines: cfg.snapHorizontalLines,
+              useCellCenter: cfg.snapCellCenter,
+              proximity: snapProximity,
+              snapOffsetSettings,
+              visibleBoundsPt,
+            });
+            snapDxPt = res.xPt - candXPt;
+            snapDyPt = res.yPt - candYPt;
+            guides = res.guides;
+          } else if (item.type === 'line' || item.type === 'arrow' || item.type === 'distance') {
+            const x1Pt = candXPt;
+            const y1Pt = candYPt;
+            const x2Pt = ((item.x2 ?? item.x + item.width) + baseDx) * baseSize.width;
+            const y2Pt = ((item.y2 ?? item.y + item.height) + baseDy) * baseSize.height;
+            const marginInsetPt = getPrintMarginHalfStrokePt(item.type, item.style, 1.5);
+            const p1 = solvePointSnap({
+              rawXPt: x1Pt,
+              rawYPt: y1Pt,
+              pageWidthPt: baseSize.width,
+              pageHeightPt: baseSize.height,
+              scale,
+              targets: snapTargets,
+              useBaseline: cfg.snapBaseline,
+              useBelowText: cfg.snapBelowText,
+              useTopOfText: cfg.snapTopOfText,
+              useLineSnap: cfg.lineSnap,
+              useUnderscoreLines: cfg.snapUnderscoreLines,
+              thicknessOffsetPt: thickOff,
+              printMarginInsetPt: marginInsetPt,
+              proximity: snapProximity,
+              visibleBoundsPt,
+            });
+            const p2 = solvePointSnap({
+              rawXPt: x2Pt,
+              rawYPt: y2Pt,
+              pageWidthPt: baseSize.width,
+              pageHeightPt: baseSize.height,
+              scale,
+              targets: snapTargets,
+              useBaseline: cfg.snapBaseline,
+              useBelowText: cfg.snapBelowText,
+              useTopOfText: cfg.snapTopOfText,
+              useLineSnap: cfg.lineSnap,
+              useUnderscoreLines: cfg.snapUnderscoreLines,
+              thicknessOffsetPt: thickOff,
+              printMarginInsetPt: marginInsetPt,
+              proximity: snapProximity,
+              visibleBoundsPt,
+            });
+            const dx1 = p1.snappedX ? p1.xPt - x1Pt : null;
+            const dx2 = p2.snappedX ? p2.xPt - x2Pt : null;
+            if (dx1 !== null && (dx2 === null || Math.abs(dx1) <= Math.abs(dx2))) {
+              snapDxPt = dx1;
+              guides.push(...p1.guides.filter((g) => g.kind === 'v'));
+            } else if (dx2 !== null) {
+              snapDxPt = dx2;
+              guides.push(...p2.guides.filter((g) => g.kind === 'v'));
+            }
+            const dy1 = p1.snappedY ? p1.yPt - y1Pt : null;
+            const dy2 = p2.snappedY ? p2.yPt - y2Pt : null;
+            if (dy1 !== null && (dy2 === null || Math.abs(dy1) <= Math.abs(dy2))) {
+              snapDyPt = dy1;
+              guides.push(...p1.guides.filter((g) => g.kind === 'h'));
+            } else if (dy2 !== null) {
+              snapDyPt = dy2;
+              guides.push(...p2.guides.filter((g) => g.kind === 'h'));
+            }
+          } else {
+            const borderInsetPt =
+              item.type === 'textbox'
+                ? getBorderBoxCenterInsetPt('textbox', item.style, scale)
+                : 0;
+            const printMarginInsetPt =
+              item.type === 'textbox'
+                ? Math.max(getPrintMarginHalfStrokePt('textbox', item.style), borderInsetPt)
+                : getPrintMarginHalfStrokePt(item.type, item.style, 1.5);
+            const res = solveBoxMoveSnap({
+              xPt: candXPt,
+              yPt: candYPt,
+              wPt: origWPt,
+              hPt: origHPt,
+              pageWidthPt: baseSize.width,
+              pageHeightPt: baseSize.height,
+              scale,
+              targets: snapTargets,
+              useBaseline: cfg.snapBaseline,
+              useBelowText: cfg.snapBelowText,
+              useTopOfText: cfg.snapTopOfText,
+              useLineSnap: cfg.lineSnap,
+              useUnderscoreLines: cfg.snapUnderscoreLines,
+              thicknessOffsetPt: thickOff,
+              borderInsetPt,
+              printMarginInsetPt,
+              proximity: snapProximity,
+              visibleBoundsPt,
+            });
+            snapDxPt = res.xPt - candXPt;
+            snapDyPt = res.yPt - candYPt;
+            guides = res.guides;
+          }
+        } else {
+          // Multi-annotation group: collect each item's tool-native edges and snap ONLY the 4 outermost edges
+          const verticalEdges: MultiAnnotationSnapVerticalEdge[] = [];
+          const horizontalEdges: MultiAnnotationSnapHorizontalEdge[] = [];
+
+          for (const item of items) {
+            const candXPt = (item.x + baseDx) * baseSize.width;
+            const candYPt = (item.y + baseDy) * baseSize.height;
+            const origWPt = item.width * baseSize.width;
+            const origHPt = item.height * baseSize.height;
+            const cfg = resolveEffectiveSnapConfig({
+              tool: item.type,
+              settingsMap: toolSnapSettings,
+              globalSnapEnabled,
+              ctrlPressed: false,
+              shiftPressed,
+            });
+            const thickOff = getToolBorderOffsetPt(item.type, item.style.strokeWidth ?? 1, scale);
+            const useTextEdges = cfg.snapBaseline || cfg.snapBelowText || cfg.snapTopOfText;
+
+            if (item.type === 'typewriter') {
+              const twSize = resolveTypewriterLocalSizePt(item, baseSize.width, baseSize.height);
+              const moveFitScale = computeTypewriterFitScale(
+                item,
+                twSize.localWidthPt,
+                twSize.localHeightPt
+              );
+              const fontSizePt = (item.style.fontSize || 12) * moveFitScale;
+              const lineHeight = item.style.lineHeight ?? 1;
+              const spaceBefore = (item.style.spaceBefore ?? 0) * moveFitScale;
+              const borderPt = getTypewriterBorderPt(item.style);
+              const twMarginInsetPt = Math.max(0, borderPt) / 2;
+              const baselineYPt =
+                candYPt + getTypewriterBaselineOffsetPt(fontSizePt, lineHeight) + spaceBefore;
+
+              horizontalEdges.push({
+                posPt: baselineYPt,
+                refXMinPt: candXPt,
+                refXMaxPt: candXPt + origWPt,
+                kind: 'typewriter-baseline',
+                useBaseline: cfg.snapBaseline,
+                useBelowText: cfg.snapBelowText,
+                useTopOfText: cfg.snapTopOfText,
+                useLineSnap: cfg.lineSnap,
+                useHorizontalLines: cfg.snapHorizontalLines,
+                useUnderscoreLines: cfg.snapUnderscoreLines,
+                thicknessOffsetPt: thickOff,
+                printMarginInsetPt: twMarginInsetPt,
+                fontSizePt,
+                fontFamily: item.style.fontFamily,
+                fontWeight: item.style.fontWeight,
+                fontStyle: item.style.fontStyle,
+                lineHeight,
+              });
+              verticalEdges.push(
+                {
+                  posPt: candXPt,
+                  refYMinPt: candYPt,
+                  refYMaxPt: candYPt + origHPt,
+                  useLineSnap: cfg.lineSnap,
+                  useUnderscoreLines: cfg.lineSnap,
+                  useTextEdges,
+                  thicknessOffsetPt: thickOff,
+                  printMarginInsetPt: twMarginInsetPt,
+                },
+                {
+                  posPt: candXPt + origWPt,
+                  refYMinPt: candYPt,
+                  refYMaxPt: candYPt + origHPt,
+                  useLineSnap: cfg.lineSnap,
+                  useUnderscoreLines: cfg.lineSnap,
+                  useTextEdges,
+                  thicknessOffsetPt: thickOff,
+                  printMarginInsetPt: twMarginInsetPt,
+                }
+              );
+            } else if (item.type === 'signature' || item.type === 'image-stamp') {
+              const wy = Math.max(0.05, Math.min(1.2, item.writingLineOffsetY ?? 0.85));
+              horizontalEdges.push({
+                posPt: candYPt + wy * origHPt,
+                refXMinPt: candXPt,
+                refXMaxPt: candXPt + origWPt,
+                kind: 'stamp-writing-line',
+                useBaseline: cfg.snapBaseline,
+                useBelowText: cfg.snapBelowText,
+                useTopOfText: cfg.snapTopOfText,
+                useLineSnap: cfg.lineSnap,
+                useHorizontalLines: cfg.snapHorizontalLines,
+                useUnderscoreLines: cfg.snapUnderscoreLines,
+                thicknessOffsetPt: 0,
+              });
+              verticalEdges.push(
+                {
+                  posPt: candXPt,
+                  refYMinPt: candYPt,
+                  refYMaxPt: candYPt + origHPt,
+                  useLineSnap: cfg.lineSnap,
+                  useUnderscoreLines: cfg.lineSnap,
+                  useTextEdges,
+                  thicknessOffsetPt: 0,
+                },
+                {
+                  posPt: candXPt + origWPt,
+                  refYMinPt: candYPt,
+                  refYMaxPt: candYPt + origHPt,
+                  useLineSnap: cfg.lineSnap,
+                  useUnderscoreLines: cfg.lineSnap,
+                  useTextEdges,
+                  thicknessOffsetPt: 0,
+                }
+              );
+            } else if (item.type === 'line' || item.type === 'arrow' || item.type === 'distance') {
+              const x1Pt = candXPt;
+              const y1Pt = candYPt;
+              const x2Pt = ((item.x2 ?? item.x + item.width) + baseDx) * baseSize.width;
+              const y2Pt = ((item.y2 ?? item.y + item.height) + baseDy) * baseSize.height;
+              const minXPt = Math.min(x1Pt, x2Pt);
+              const maxXPt = Math.max(x1Pt, x2Pt);
+              const minYPt = Math.min(y1Pt, y2Pt);
+              const maxYPt = Math.max(y1Pt, y2Pt);
+              const marginInsetPt = getPrintMarginHalfStrokePt(item.type, item.style, 1.5);
+              horizontalEdges.push(
+                {
+                  posPt: y1Pt,
+                  refXMinPt: minXPt,
+                  refXMaxPt: maxXPt,
+                  kind: 'standard',
+                  useBaseline: cfg.snapBaseline,
+                  useBelowText: cfg.snapBelowText,
+                  useTopOfText: cfg.snapTopOfText,
+                  useLineSnap: cfg.lineSnap,
+                  useHorizontalLines: cfg.snapHorizontalLines,
+                  useUnderscoreLines: cfg.snapUnderscoreLines,
+                  thicknessOffsetPt: thickOff,
+                  printMarginInsetPt: marginInsetPt,
+                },
+                {
+                  posPt: y2Pt,
+                  refXMinPt: minXPt,
+                  refXMaxPt: maxXPt,
+                  kind: 'standard',
+                  useBaseline: cfg.snapBaseline,
+                  useBelowText: cfg.snapBelowText,
+                  useTopOfText: cfg.snapTopOfText,
+                  useLineSnap: cfg.lineSnap,
+                  useHorizontalLines: cfg.snapHorizontalLines,
+                  useUnderscoreLines: cfg.snapUnderscoreLines,
+                  thicknessOffsetPt: thickOff,
+                  printMarginInsetPt: marginInsetPt,
+                }
+              );
+              verticalEdges.push(
+                {
+                  posPt: x1Pt,
+                  refYMinPt: minYPt,
+                  refYMaxPt: maxYPt,
+                  useLineSnap: cfg.lineSnap,
+                  useUnderscoreLines: cfg.snapUnderscoreLines,
+                  useTextEdges,
+                  thicknessOffsetPt: thickOff,
+                  printMarginInsetPt: marginInsetPt,
+                },
+                {
+                  posPt: x2Pt,
+                  refYMinPt: minYPt,
+                  refYMaxPt: maxYPt,
+                  useLineSnap: cfg.lineSnap,
+                  useUnderscoreLines: cfg.snapUnderscoreLines,
+                  useTextEdges,
+                  thicknessOffsetPt: thickOff,
+                  printMarginInsetPt: marginInsetPt,
+                }
+              );
+            } else {
+              const borderInsetPt =
+                item.type === 'textbox'
+                  ? getBorderBoxCenterInsetPt('textbox', item.style, scale)
+                  : 0;
+              const safeInsetX = Math.min(Math.max(0, borderInsetPt), origWPt / 4);
+              const safeInsetY = Math.min(Math.max(0, borderInsetPt), origHPt / 4);
+              const printMarginInsetPt =
+                item.type === 'textbox'
+                  ? Math.max(getPrintMarginHalfStrokePt('textbox', item.style), borderInsetPt)
+                  : getPrintMarginHalfStrokePt(item.type, item.style, 1.5);
+              horizontalEdges.push(
+                {
+                  posPt: candYPt + safeInsetY,
+                  refXMinPt: candXPt + safeInsetX,
+                  refXMaxPt: candXPt + origWPt - safeInsetX,
+                  kind: 'standard',
+                  useBaseline: cfg.snapBaseline,
+                  useBelowText: cfg.snapBelowText,
+                  useTopOfText: cfg.snapTopOfText,
+                  useLineSnap: cfg.lineSnap,
+                  useHorizontalLines: cfg.snapHorizontalLines,
+                  useUnderscoreLines: cfg.snapUnderscoreLines,
+                  thicknessOffsetPt: thickOff,
+                  printMarginInsetPt,
+                },
+                {
+                  posPt: candYPt + origHPt - safeInsetY,
+                  refXMinPt: candXPt + safeInsetX,
+                  refXMaxPt: candXPt + origWPt - safeInsetX,
+                  kind: 'standard',
+                  useBaseline: cfg.snapBaseline,
+                  useBelowText: cfg.snapBelowText,
+                  useTopOfText: cfg.snapTopOfText,
+                  useLineSnap: cfg.lineSnap,
+                  useHorizontalLines: cfg.snapHorizontalLines,
+                  useUnderscoreLines: cfg.snapUnderscoreLines,
+                  thicknessOffsetPt: thickOff,
+                  printMarginInsetPt,
+                }
+              );
+              verticalEdges.push(
+                {
+                  posPt: candXPt + safeInsetX,
+                  refYMinPt: candYPt + safeInsetY,
+                  refYMaxPt: candYPt + origHPt - safeInsetY,
+                  useLineSnap: cfg.lineSnap,
+                  useUnderscoreLines: cfg.snapUnderscoreLines,
+                  useTextEdges,
+                  thicknessOffsetPt: thickOff,
+                  printMarginInsetPt,
+                },
+                {
+                  posPt: candXPt + origWPt - safeInsetX,
+                  refYMinPt: candYPt + safeInsetY,
+                  refYMaxPt: candYPt + origHPt - safeInsetY,
+                  useLineSnap: cfg.lineSnap,
+                  useUnderscoreLines: cfg.snapUnderscoreLines,
+                  useTextEdges,
+                  thicknessOffsetPt: thickOff,
+                  printMarginInsetPt,
+                }
+              );
+            }
+          }
+
+          const multiRes = solveMultiAnnotationOuterEdgesSnap({
+            verticalEdges,
+            horizontalEdges,
+            pageWidthPt: baseSize.width,
+            pageHeightPt: baseSize.height,
+            scale,
+            targets: snapTargets,
+            proximity: snapProximity,
+            snapOffsetSettings,
+            visibleBoundsPt,
+          });
+          snapDxPt = multiRes.snapDxPt;
+          snapDyPt = multiRes.snapDyPt;
+          guides = multiRes.guides;
+        }
+      }
+
+      const finalDx = Math.max(
+        -gb.minX,
+        Math.min(1 - gb.maxX, baseDx + snapDxPt / Math.max(1, baseSize.width))
+      );
+      const finalDy = Math.max(
+        -gb.minY,
+        Math.min(1 - gb.maxY, baseDy + snapDyPt / Math.max(1, baseSize.height))
+      );
+      const shiftedItems = items.map((item, idx) =>
+        shiftAndCloneAnnotation(
+          item,
+          pageNumber,
+          finalDx,
+          finalDy,
+          `ghost-paste-${idx}-${item.id}`,
+          item.createdAt
+        )
+      );
+      return {
+        kind: 'annotations' as const,
+        items: shiftedItems,
+        placeNormX: gCx + finalDx,
+        placeNormY: gCy + finalDy,
+        guides,
+      };
+    },
+    [
+      pendingCursorPaste,
+      baseSize.width,
+      baseSize.height,
+      globalSnapEnabled,
+      targetsWithRaster,
+      pageAnnotations,
+      pageNumber,
+      resolvedPrintMarginsPt,
+      snapToPrintMarginsEnabled,
+      getVisibleBoundsPt,
+      toolSnapSettings,
+      shiftPressed,
+      scale,
+      snapProximity,
+      snapOffsetSettings,
+    ]
+  );
+
   // Live cursor-following ghost preview for pendingCursorPaste (annotations & external images)
   const cursorPastePreview = useMemo(() => {
     if (
@@ -9567,53 +10210,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     ) {
       return null;
     }
-    const normX = cursorPt.xPt / Math.max(1, baseSize.width);
-    const normY = cursorPt.yPt / Math.max(1, baseSize.height);
-
-    if (pendingCursorPaste.kind === 'external-image') {
-      const wNorm = Math.min(0.95, pendingCursorPaste.widthPt / Math.max(1, baseSize.width));
-      const hNorm = Math.min(0.95, pendingCursorPaste.heightPt / Math.max(1, baseSize.height));
-      const xNorm = Math.max(0, Math.min(1 - wNorm, normX - wNorm / 2));
-      const yNorm = Math.max(0, Math.min(1 - hNorm, normY - hNorm / 2));
-      return {
-        kind: 'external-image' as const,
-        imageDataUrl: pendingCursorPaste.imageDataUrl,
-        xNorm,
-        yNorm,
-        wNorm,
-        hNorm,
-      };
-    }
-
-    const items = pendingCursorPaste.items;
-    if (items.length === 0) return null;
-    const gb = getGroupBoundsNorm(items);
-    const gCx = (gb.minX + gb.maxX) / 2;
-    const gCy = (gb.minY + gb.maxY) / 2;
-    const dx = Math.max(-gb.minX, Math.min(1 - gb.maxX, normX - gCx));
-    const dy = Math.max(-gb.minY, Math.min(1 - gb.maxY, normY - gCy));
-    const shiftedItems = items.map((item, idx) =>
-      shiftAndCloneAnnotation(
-        item,
-        pageNumber,
-        dx,
-        dy,
-        `ghost-paste-${idx}-${item.id}`,
-        item.createdAt
-      )
-    );
-    return {
-      kind: 'annotations' as const,
-      items: shiftedItems,
-    };
+    return computeCursorPastePlacement(cursorPt.xPt, cursorPt.yPt, ctrlPressed);
   }, [
     pendingCursorPaste,
     cursorPt,
     drawDraft,
     inspectorPickActive,
-    baseSize.width,
-    baseSize.height,
-    pageNumber,
+    ctrlPressed,
+    computeCursorPastePlacement,
   ]);
 
   const liveHoverMarginSeams = useMemo<TextboxPrintMarginBump[]>(() => {
@@ -10816,7 +11420,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     const handleWindowPointerUp = (e: PointerEvent) => {
       if (dragActionRef.current) {
         const drag = dragActionRef.current;
-        if (drag.kind === 'resize') {
+        if (drag.kind === 'move' && drag.collapseToTargetOnUp && !drag.hasRecordedHistory) {
+          onSelectAnnotations([drag.targetId]);
+          lastSelectionAnchorIdRef.current = drag.targetId;
+        } else if (drag.kind === 'resize') {
           const updated = pageAnnotations.find((a) => a.id === drag.targetId);
           if (updated && updated.stampId) {
             onCommitStampSize(
@@ -10842,16 +11449,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const x2 = Math.max(drawDraft.startXPt, drawDraft.curXPt) / Math.max(1, baseSize.width);
         const y2 = Math.max(drawDraft.startYPt, drawDraft.curYPt) / Math.max(1, baseSize.height);
         if (x2 - x1 > 0.005 || y2 - y1 > 0.005) {
-          const hitIds = pageAnnotations
-            .filter((a) => {
-              const ax2 = a.x2 !== undefined ? Math.max(a.x, a.x2) : a.x + a.width;
-              const ay2 = a.y2 !== undefined ? Math.max(a.y, a.y2) : a.y + a.height;
-              const ax1 = a.x2 !== undefined ? Math.min(a.x, a.x2) : a.x;
-              const ay1 = a.y2 !== undefined ? Math.min(a.y, a.y2) : a.y;
-              return ax1 <= x2 && ax2 >= x1 && ay1 <= y2 && ay2 >= y1;
-            })
-            .map((a) => a.id);
-          onSelectAnnotations(hitIds);
+          const hitIds = getMarqueeHitIds(pageAnnotations, x1, y1, x2, y2);
+          const nextIds = resolveMarqueeResultIds(drawDraft.mode, drawDraft.baseSelectedIds, hitIds);
+          onSelectAnnotations(nextIds);
+          if (nextIds.length > 0) {
+            lastSelectionAnchorIdRef.current = nextIds[nextIds.length - 1];
+          }
         }
         setDrawDraft(null);
         return;
@@ -11307,12 +11910,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
     if (pendingCursorPaste) {
       e.stopPropagation();
+      const placement = computeCursorPastePlacement(xPt, yPt, e.ctrlKey);
       setCursorPt(null);
-      onPlaceCursorPaste(
-        pageNumber,
-        xPt / Math.max(1, baseSize.width),
-        yPt / Math.max(1, baseSize.height)
-      );
+      if (placement && placement.kind === 'annotations') {
+        onPlaceCursorPaste(pageNumber, placement.placeNormX, placement.placeNormY);
+      } else {
+        onPlaceCursorPaste(
+          pageNumber,
+          xPt / Math.max(1, baseSize.width),
+          yPt / Math.max(1, baseSize.height)
+        );
+      }
       return;
     }
 
@@ -11390,12 +11998,21 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
     if (activeTool === 'annot-select') {
       e.stopPropagation();
-      if (selectedAnnotationIds.length > 0 && !e.shiftKey) {
-        onSelectAnnotations([]);
+      const isToggle = e.ctrlKey || e.metaKey;
+      const isAdd = !isToggle && e.shiftKey;
+      const mode: 'replace' | 'add' | 'toggle' = isToggle ? 'toggle' : isAdd ? 'add' : 'replace';
+      const baseSelectedIds = mode === 'replace' ? [] : [...selectedAnnotationIds];
+      if (mode === 'replace') {
+        if (selectedAnnotationIds.length > 0) {
+          onSelectAnnotations([]);
+        }
+        lastSelectionAnchorIdRef.current = null;
       }
       setEditingAnnotId(null);
       setDrawDraft({
         kind: 'marquee',
+        mode,
+        baseSelectedIds,
         startXPt: xPt,
         startYPt: yPt,
         curXPt: xPt,
@@ -11758,17 +12375,71 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       onHandInteractionTarget?.('annotation');
     }
 
+    const isMod = e.ctrlKey || e.metaKey;
     let nextSelected: string[];
+    let collapseToTargetOnUp = false;
+
     if (e.shiftKey) {
-      nextSelected = selectedSet.has(annot.id)
-        ? selectedAnnotationIds.filter((id) => id !== annot.id)
-        : [...selectedAnnotationIds, annot.id];
+      // Shift+click: select contiguous range from anchor to clicked annotation in reading order (top-to-bottom y, left-to-right x)
+      const ordered = [...pageAnnotations].sort((a, b) => {
+        const ba = getAnnotFullBoundsNorm(a);
+        const bb = getAnnotFullBoundsNorm(b);
+        return ba.minY - bb.minY || ba.minX - bb.minX || a.id.localeCompare(b.id);
+      });
+      const anchorId = lastSelectionAnchorIdRef.current;
+      const anchorIdx = anchorId ? ordered.findIndex((a) => a.id === anchorId) : -1;
+      const clickedIdx = ordered.findIndex((a) => a.id === annot.id);
+
+      if (anchorIdx !== -1 && clickedIdx !== -1) {
+        const lo = Math.min(anchorIdx, clickedIdx);
+        const hi = Math.max(anchorIdx, clickedIdx);
+        const rangeIds = ordered.slice(lo, hi + 1).map((a) => a.id);
+        if (isMod) {
+          const seen = new Set<string>(selectedAnnotationIds);
+          nextSelected = [...selectedAnnotationIds];
+          for (const id of rangeIds) {
+            if (!seen.has(id)) {
+              seen.add(id);
+              nextSelected.push(id);
+            }
+          }
+        } else {
+          nextSelected = rangeIds;
+        }
+      } else {
+        if (isMod) {
+          nextSelected = selectedSet.has(annot.id)
+            ? selectedAnnotationIds
+            : [...selectedAnnotationIds, annot.id];
+        } else {
+          nextSelected = [annot.id];
+        }
+        lastSelectionAnchorIdRef.current = annot.id;
+      }
+      onSelectAnnotations(nextSelected);
+    } else if (isMod) {
+      // Ctrl/Cmd+click: toggle item in/out of selection; do NOT start drag if toggled off
+      lastSelectionAnchorIdRef.current = annot.id;
+      if (selectedSet.has(annot.id)) {
+        nextSelected = selectedAnnotationIds.filter((id) => id !== annot.id);
+        onSelectAnnotations(nextSelected);
+        return;
+      }
+      nextSelected = [...selectedAnnotationIds, annot.id];
+      onSelectAnnotations(nextSelected);
     } else if (selectedSet.has(annot.id)) {
+      // Plain click on an already-selected annotation: keep group intact for dragging; collapse on pointer-up if not moved
       nextSelected = selectedAnnotationIds;
+      collapseToTargetOnUp = selectedAnnotationIds.length > 1;
+      if (selectedAnnotationIds.length <= 1) {
+        lastSelectionAnchorIdRef.current = annot.id;
+      }
     } else {
+      // Plain click on unselected annotation: select single item and set anchor
       nextSelected = [annot.id];
+      lastSelectionAnchorIdRef.current = annot.id;
+      onSelectAnnotations(nextSelected);
     }
-    onSelectAnnotations(nextSelected);
 
     const { xPt, yPt } = clientToPt(e.clientX, e.clientY);
     const origById: Record<string, PdfAnnotation> = {};
@@ -11786,6 +12457,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       startYPt: yPt,
       origById,
       hasRecordedHistory: false,
+      collapseToTargetOnUp,
     };
   };
 
@@ -12477,6 +13149,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     firstPointHoverSnap !== null ||
     (typewriterPreview?.guides?.length ?? 0) > 0 ||
     (stampPreview?.guides?.length ?? 0) > 0 ||
+    (cursorPastePreview?.guides?.length ?? 0) > 0 ||
     (showRasterLineDebugOverlay && (detectedRasterLines?.length ?? 0) > 0) ||
     Boolean(activeDebugHighlight && activeDebugHighlight.pageNumber === pageNumber);
 
@@ -12505,6 +13178,27 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         isolation: 'isolate',
       }}
       onPointerDown={handleCanvasPointerDown}
+      onContextMenu={(e) => {
+        if (e.defaultPrevented || !hasClipboardContent || !onPageContextMenu) return;
+        const targetEl = e.target as HTMLElement | null;
+        const tag = targetEl?.tagName;
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          targetEl?.isContentEditable ||
+          Boolean(targetEl?.closest('input, textarea, select, [contenteditable="true"]'))
+        ) {
+          return;
+        }
+        const nativeSel = window.getSelection()?.toString().trim() ?? '';
+        if (nativeSel.length > 0) return;
+        e.preventDefault();
+        const { xPt, yPt } = clientToPt(e.clientX, e.clientY);
+        const normX = Math.max(0, Math.min(1, xPt / Math.max(1, baseSize.width)));
+        const normY = Math.max(0, Math.min(1, yPt / Math.max(1, baseSize.height)));
+        onPageContextMenu(e, pageNumber, normX, normY);
+      }}
       onPointerOver={(e) => {
         handleHandTextPointerEvent(e);
         if (
@@ -14600,6 +15294,90 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             );
           })()}
 
+        {/* Live Marquee Hover-Highlight Preview */}
+        {marqueePreview && (
+          <g pointerEvents="none">
+            {pageAnnotations.map((annot) => {
+              const willBeSelected = marqueePreview.resultSet.has(annot.id);
+              const willBeDeselected =
+                marqueePreview.mode === 'toggle' &&
+                marqueePreview.baseSet.has(annot.id) &&
+                marqueePreview.hitSet.has(annot.id);
+              if (!willBeSelected && !willBeDeselected) return null;
+
+              const isLineLike =
+                annot.type === 'line' || annot.type === 'arrow' || annot.type === 'distance';
+              if (isLineLike) {
+                const lx1 = annot.x * widthPx;
+                const ly1 = annot.y * heightPx;
+                const lx2 = (annot.x2 ?? annot.x + annot.width) * widthPx;
+                const ly2 = (annot.y2 ?? annot.y + annot.height) * heightPx;
+                const strokeColor = willBeDeselected ? '#EF4444' : '#2563EB';
+                const glowColor = willBeDeselected
+                  ? 'rgba(239, 68, 68, 0.28)'
+                  : 'rgba(37, 99, 235, 0.32)';
+                return (
+                  <g key={`marquee-hl-${annot.id}`}>
+                    <line
+                      x1={lx1}
+                      y1={ly1}
+                      x2={lx2}
+                      y2={ly2}
+                      stroke={glowColor}
+                      strokeWidth={7}
+                      strokeLinecap="round"
+                    />
+                    <line
+                      x1={lx1}
+                      y1={ly1}
+                      x2={lx2}
+                      y2={ly2}
+                      stroke={strokeColor}
+                      strokeWidth={2}
+                      strokeLinecap="round"
+                      strokeDasharray={willBeDeselected ? '4 2' : undefined}
+                    />
+                  </g>
+                );
+              }
+
+              const b = getAnnotFullBoundsNorm(annot);
+              const pad = 2;
+              const rx = b.minX * widthPx - pad;
+              const ry = b.minY * heightPx - pad;
+              const rw = Math.max(8, (b.maxX - b.minX) * widthPx) + pad * 2;
+              const rh = Math.max(8, (b.maxY - b.minY) * heightPx) + pad * 2;
+              return (
+                <g key={`marquee-hl-${annot.id}`}>
+                  <rect
+                    x={rx}
+                    y={ry}
+                    width={rw}
+                    height={rh}
+                    rx={2.5}
+                    fill={
+                      willBeDeselected ? 'rgba(239, 68, 68, 0.08)' : 'rgba(37, 99, 235, 0.14)'
+                    }
+                    stroke="rgba(255, 255, 255, 0.85)"
+                    strokeWidth={3.25}
+                  />
+                  <rect
+                    x={rx}
+                    y={ry}
+                    width={rw}
+                    height={rh}
+                    rx={2.5}
+                    fill="none"
+                    stroke={willBeDeselected ? '#EF4444' : '#2563EB'}
+                    strokeWidth={1.75}
+                    strokeDasharray={willBeDeselected ? '4 2' : undefined}
+                  />
+                </g>
+              );
+            })}
+          </g>
+        )}
+
         {drawDraft?.kind === 'marquee' && (
           <rect
             x={Math.min(drawDraft.startXPt, drawDraft.curXPt) * scale}
@@ -14710,6 +15488,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           ...(firstPointHoverSnap?.guides || []),
           ...(typewriterPreview?.guides || []),
           ...(stampPreview?.guides || []),
+          ...(cursorPastePreview?.guides || []),
         ].map((g, idx) => {
           const x1 = g.x1Pt * scale;
           const y1 = g.y1Pt * scale;

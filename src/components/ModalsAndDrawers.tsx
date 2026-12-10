@@ -2457,20 +2457,22 @@ export const ClipboardModal: React.FC<{
   clipboard: ClipboardPayload | null;
   history?: ClipboardPayload[];
   onClose: () => void;
-  onPasteToPage: () => void;
+  onPasteAtCursor: (item?: ClipboardPayload) => void;
+  onPasteInPlace: (item?: ClipboardPayload) => void;
+  onPasteInView: (item?: ClipboardPayload) => void;
   onClear: () => void;
   onSelectHistoryItem?: (item: ClipboardPayload) => void;
-  onPasteHistoryItem?: (item: ClipboardPayload) => void;
   onRemoveHistoryItem?: (item: ClipboardPayload) => void;
   onClearHistory?: () => void;
 }> = ({
   clipboard,
   history = [],
   onClose,
-  onPasteToPage,
+  onPasteAtCursor,
+  onPasteInPlace,
+  onPasteInView,
   onClear,
   onSelectHistoryItem,
-  onPasteHistoryItem,
   onRemoveHistoryItem,
   onClearHistory,
 }) => {
@@ -2537,32 +2539,71 @@ export const ClipboardModal: React.FC<{
               </div>
             )}
 
-            <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 flex-wrap">
               <button
                 type="button"
                 onClick={onClear}
-                className="px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 rounded-md"
+                className="px-2.5 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 rounded-md"
               >
                 Clear
               </button>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 flex-wrap justify-end">
                 {clipboard.kind === 'image' && clipboard.imageDataUrl && (
-                  <a
-                    href={clipboard.imageDataUrl}
-                    download={`snapshot-${Date.now()}.png`}
-                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-md text-slate-700 hover:bg-slate-50"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Save PNG</span>
-                  </a>
+                  <>
+                    <a
+                      href={clipboard.imageDataUrl}
+                      download={`snapshot-${Date.now()}.png`}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-slate-300 rounded-md text-slate-700 hover:bg-slate-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Save PNG</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => onPasteAtCursor()}
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+                    >
+                      Paste at Cursor
+                    </button>
+                  </>
                 )}
-                <button
-                  type="button"
-                  onClick={onPasteToPage}
-                  className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
-                >
-                  Paste onto Page
-                </button>
+                {clipboard.kind === 'text' && (
+                  <button
+                    type="button"
+                    onClick={() => onPasteAtCursor()}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md"
+                  >
+                    Paste as Typewriter
+                  </button>
+                )}
+                {clipboard.kind === 'annotation' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onPasteInView()}
+                      title="Paste keeping horizontal position and centering vertically in view"
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors"
+                    >
+                      Paste in View
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onPasteInPlace()}
+                      title="Paste at exact original coordinates on the current page"
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors"
+                    >
+                      Paste in Place
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onPasteAtCursor()}
+                      title="Start live cursor preview and click anywhere on a page to place"
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md transition-colors"
+                    >
+                      Paste at Cursor
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -2596,74 +2637,60 @@ export const ClipboardModal: React.FC<{
                   <div
                     key={item.id || `${item.timestamp}-${idx}`}
                     onClick={() => onSelectHistoryItem?.(item)}
-                    className={`flex items-center gap-2.5 px-2.5 py-2 cursor-pointer transition-colors ${
+                    className={`px-2.5 py-2 cursor-pointer transition-colors space-y-1.5 ${
                       isActive ? 'bg-blue-50/80' : 'hover:bg-slate-50'
                     }`}
                   >
-                    {/* Mini Thumbnail or Kind Icon */}
-                    {item.kind === 'image' && item.imageDataUrl ? (
-                      <div className="w-10 h-10 rounded border border-slate-200 bg-white overflow-hidden flex items-center justify-center shrink-0">
-                        <img
-                          src={item.imageDataUrl}
-                          alt={item.label}
-                          className="max-w-full max-h-full object-contain"
-                        />
-                      </div>
-                    ) : (
-                      <div
-                        className={`w-8 h-8 rounded border flex items-center justify-center shrink-0 ${
-                          isActive
-                            ? 'bg-blue-100/80 border-blue-200 text-blue-700'
-                            : 'bg-slate-100 border-slate-200 text-slate-500'
-                        }`}
-                      >
-                        {item.kind === 'text' ? (
-                          <FileText className="w-4 h-4" />
-                        ) : (
-                          <Layers className="w-4 h-4" />
-                        )}
-                      </div>
-                    )}
-
-                    {/* Label, snippet, and timestamp */}
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span
-                          className={`text-xs font-medium truncate ${
-                            isActive ? 'text-blue-900' : 'text-slate-800'
+                    <div className="flex items-center gap-2.5">
+                      {/* Mini Thumbnail or Kind Icon */}
+                      {item.kind === 'image' && item.imageDataUrl ? (
+                        <div className="w-9 h-9 rounded border border-slate-200 bg-white overflow-hidden flex items-center justify-center shrink-0">
+                          <img
+                            src={item.imageDataUrl}
+                            alt={item.label}
+                            className="max-w-full max-h-full object-contain"
+                          />
+                        </div>
+                      ) : (
+                        <div
+                          className={`w-8 h-8 rounded border flex items-center justify-center shrink-0 ${
+                            isActive
+                              ? 'bg-blue-100/80 border-blue-200 text-blue-700'
+                              : 'bg-slate-100 border-slate-200 text-slate-500'
                           }`}
                         >
-                          {item.label}
-                        </span>
-                        {isActive && (
-                          <span className="px-1 py-px text-[9px] font-semibold uppercase rounded bg-blue-600 text-white shrink-0">
-                            Active
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2 text-[10px] text-slate-500 mt-0.5 min-w-0">
-                        {textSnippet && <span className="truncate">{textSnippet}</span>}
-                        <span className="font-mono text-slate-400 shrink-0 ml-auto">
-                          {new Date(item.timestamp).toLocaleTimeString()}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Inline Paste & Remove actions */}
-                    <div className="flex items-center gap-1 shrink-0">
-                      {onPasteHistoryItem && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onPasteHistoryItem(item);
-                          }}
-                          title="Paste this item onto the page"
-                          className="px-2 py-1 text-[10px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-600 hover:text-white border border-blue-200 hover:border-blue-600 rounded transition-colors"
-                        >
-                          Paste
-                        </button>
+                          {item.kind === 'text' ? (
+                            <FileText className="w-4 h-4" />
+                          ) : (
+                            <Layers className="w-4 h-4" />
+                          )}
+                        </div>
                       )}
+
+                      {/* Label, snippet, and timestamp */}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`text-xs font-medium truncate ${
+                              isActive ? 'text-blue-900' : 'text-slate-800'
+                            }`}
+                          >
+                            {item.label}
+                          </span>
+                          {isActive && (
+                            <span className="px-1 py-px text-[9px] font-semibold uppercase rounded bg-blue-600 text-white shrink-0">
+                              Active
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 text-[10px] text-slate-500 mt-0.5 min-w-0">
+                          {textSnippet && <span className="truncate">{textSnippet}</span>}
+                          <span className="font-mono text-slate-400 shrink-0 ml-auto">
+                            {new Date(item.timestamp).toLocaleTimeString()}
+                          </span>
+                        </div>
+                      </div>
+
                       {onRemoveHistoryItem && (
                         <button
                           type="button"
@@ -2673,9 +2700,71 @@ export const ClipboardModal: React.FC<{
                           }}
                           title="Remove from clipboard history"
                           aria-label={`Remove ${item.label} from clipboard history`}
-                          className="p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
+                          className="p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors shrink-0"
                         >
                           <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Compact Paste Action Row */}
+                    <div className="flex items-center gap-1.5 pl-10 flex-wrap">
+                      {item.kind === 'annotation' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPasteAtCursor(item);
+                            }}
+                            className="px-2 py-0.5 text-[10px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-600 hover:text-white border border-blue-200 hover:border-blue-600 rounded transition-colors"
+                          >
+                            Paste at Cursor
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPasteInPlace(item);
+                            }}
+                            className="px-2 py-0.5 text-[10px] font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded transition-colors"
+                          >
+                            Paste in Place
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPasteInView(item);
+                            }}
+                            className="px-2 py-0.5 text-[10px] font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded transition-colors"
+                          >
+                            Paste in View
+                          </button>
+                        </>
+                      )}
+                      {item.kind === 'image' && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPasteAtCursor(item);
+                          }}
+                          className="px-2 py-0.5 text-[10px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-600 hover:text-white border border-blue-200 hover:border-blue-600 rounded transition-colors"
+                        >
+                          Paste at Cursor
+                        </button>
+                      )}
+                      {item.kind === 'text' && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPasteAtCursor(item);
+                          }}
+                          className="px-2 py-0.5 text-[10px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-600 hover:text-white border border-blue-200 hover:border-blue-600 rounded transition-colors"
+                        >
+                          Paste as Typewriter
                         </button>
                       )}
                     </div>
@@ -2707,24 +2796,16 @@ export const ClipboardModal: React.FC<{
             </div>
             <ul className="space-y-0.5 text-[11px] leading-snug text-slate-600">
               <li>
-                <span className="font-semibold text-slate-700">Single annotation (Ctrl+V):</span>{' '}
-                Shows live cursor preview — click anywhere on a page to place.
-              </li>
-              <li>
-                <span className="font-semibold text-slate-700">Multiple annotations (Ctrl+V, same page):</span>{' '}
-                Pastes immediately, keeping horizontal position &amp; spacing and centering vertically in view.
-              </li>
-              <li>
-                <span className="font-semibold text-slate-700">Multiple annotations (Ctrl+V, different page):</span>{' '}
-                Pastes at exact original coordinates and scrolls to the group.
-              </li>
-              <li>
-                <span className="font-semibold text-slate-700">Any selection (Ctrl+Shift+V):</span>{' '}
-                Shows live cursor preview — click anywhere to place as a group.
+                <span className="font-semibold text-slate-700">Annotations (Ctrl+V):</span>{' '}
+                Always shows a live cursor preview with snapping for single or multiple items — click anywhere on a page to place (hold Ctrl to bypass snap).
               </li>
               <li>
                 <span className="font-semibold text-slate-700">External text / images:</span>{' '}
                 Plain text opens Typewriter preview; images show cursor preview.
+              </li>
+              <li>
+                <span className="font-semibold text-slate-700">Exact coordinates:</span>{' '}
+                Use the Clipboard buttons or right-click any page for Paste Here and Paste in Place anytime.
               </li>
             </ul>
           </div>
@@ -9074,7 +9155,22 @@ export const SavedTextListModal: React.FC<{
   };
 
   const updateEntry = (id: string, patch: Partial<SavedTextEntry>) => {
-    onChangeEntries(entries.map((e) => (e.id === id ? { ...e, ...patch } : e)));
+    const isContentEdit =
+      patch.text !== undefined ||
+      patch.dateFormat !== undefined ||
+      patch.dateConfig !== undefined ||
+      patch.addressParts !== undefined ||
+      patch.kind !== undefined;
+    onChangeEntries(
+      entries.map((e) => {
+        if (e.id !== id) return e;
+        const next: SavedTextEntry = { ...e, ...patch };
+        if (isContentEdit && next.isDefaultPreset) {
+          delete next.isDefaultPreset;
+        }
+        return next;
+      })
+    );
   };
 
   const deleteEntry = (id: string) => {

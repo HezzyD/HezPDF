@@ -48,6 +48,7 @@ import {
   ArrowUpDown,
   ArrowDownToLine,
   Lock,
+  Unlock,
   ChevronDown,
   Magnet,
   Settings,
@@ -254,7 +255,12 @@ interface RibbonToolbarProps {
   activeSignature: PredefinedStamp | null;
   onSelectSignature: (sig: PredefinedStamp) => void;
   activeStamp: PredefinedStamp | null;
-  onSelectStamp: (stamp: PredefinedStamp) => void;
+  onSelectStamp: (
+    stamp: PredefinedStamp,
+    options?: { lock?: boolean; keepCurrentTab?: boolean }
+  ) => void;
+  onToggleStampLock?: (options?: { keepCurrentTab?: boolean }) => void;
+  lockStampsByDefault?: boolean;
   openSignatureDropdownNonce?: number;
   openStampDropdownNonce?: number;
   onOpenAdjustSnapModal: (initialTool?: 'typewriter' | 'signature') => void;
@@ -979,6 +985,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onSelectSignature,
   activeStamp,
   onSelectStamp,
+  onToggleStampLock,
+  lockStampsByDefault = false,
   openSignatureDropdownNonce = 0,
   openStampDropdownNonce = 0,
   onOpenAdjustSnapModal,
@@ -1135,6 +1143,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const sigMenuRef = useRef<HTMLDivElement | null>(null);
   const stampWrapRef = useRef<HTMLDivElement | null>(null);
   const stampMenuRef = useRef<HTMLDivElement | null>(null);
+  const stampCloseTimerRef = useRef<number | null>(null);
+  const clearStampCloseTimer = useCallback(() => {
+    if (stampCloseTimerRef.current !== null) {
+      window.clearTimeout(stampCloseTimerRef.current);
+      stampCloseTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => clearStampCloseTimer, [clearStampCloseTimer]);
   const quickTagWrapRef = useRef<HTMLDivElement | null>(null);
   const quickTagBtnRef = useRef<HTMLButtonElement | null>(null);
   const quickTagMenuRef = useRef<HTMLDivElement | null>(null);
@@ -2016,9 +2032,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     (s) => s.kind !== 'signature-image' && s.visible !== false
   );
 
-  const renderSignaturesDropdown = (mode: 'large' | 'stack-2' | 'stack-3' = 'large') => {
+  const renderSignaturesDropdown = (
+    mode: 'large' | 'stack-2' | 'stack-3' = 'large',
+    isFormatTab = false
+  ) => {
     const stacked = mode !== 'large';
     const compact = mode === 'stack-3';
+    const toggleSigDropdown = (anchorEl: HTMLElement) => {
+      if (!sigDropOpen) {
+        setSigDropPos(computeFixedPos(anchorEl, 268));
+        setStampDropOpen(false);
+      }
+      setSigDropOpen((v) => !v);
+    };
     return (
     <div
       ref={sigWrapRef}
@@ -2026,62 +2052,39 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         compact ? 'h-[20px] flex' : stacked ? 'flex-1 min-h-0 flex' : ''
       }`}
     >
-      <button
-        type="button"
-        title={
-          activeSignature
-            ? `Signatures (${activeSignature.label}) — Click to choose or edit`
-            : 'Signatures — Choose or manage signatures'
-        }
-        onClick={(e) => {
-          if (!sigDropOpen) {
-            setSigDropPos(computeFixedPos(e.currentTarget, 268));
-            setStampDropOpen(false);
-          }
-          setSigDropOpen((v) => !v);
-        }}
-        className={
-          stacked
-            ? `relative ${
-                compact ? 'h-[20px]' : 'flex-1 min-h-0'
-              } w-full flex items-center justify-between gap-1.5 px-2 min-w-[96px] rounded text-[11px] font-medium leading-none transition-colors select-none border ${
-                lockedTool === 'signature'
-                  ? 'bg-blue-50 text-blue-700 border-amber-400'
-                  : activeTool === 'signature' || sigDropOpen
-                  ? 'bg-blue-50 text-blue-700 border-blue-300'
-                  : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-              }`
-            : `relative flex flex-col items-center justify-center gap-0.5 px-2 py-1 min-w-[66px] h-[64px] rounded-md text-[11px] font-medium leading-[1.12] transition-colors select-none shrink-0 border ${
-                lockedTool === 'signature'
-                  ? 'bg-blue-50 text-blue-700 border-amber-400'
-                  : activeTool === 'signature' ||
-                    sigDropOpen ||
-                    (activeTab === 'format' && formatTool === 'signature')
-                  ? 'bg-blue-50 text-blue-700 border-blue-300'
-                  : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-              }`
-        }
-      >
-        {stacked ? (
-          <>
-            <span className="flex items-center gap-1.5 min-w-0">
-              <PenTool className="w-3.5 h-3.5 shrink-0" />
-              <span className="tracking-[-0.01em] whitespace-nowrap">Signatures</span>
-            </span>
-            <span className="flex items-center gap-0.5 shrink-0">
-              {lockedTool === 'signature' && (
-                <span
-                  className="text-amber-600 pointer-events-none"
-                  title="Locked in multi-use sticky mode"
-                >
-                  <Lock className="w-2.5 h-2.5" />
-                </span>
-              )}
-              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-            </span>
-          </>
-        ) : (
-          <>
+      {isFormatTab && !stacked ? (
+        <div
+          className={`relative flex flex-col w-[66px] h-[64px] rounded-md overflow-hidden select-none shrink-0 border transition-colors ${
+            lockedTool === 'signature'
+              ? 'bg-blue-50 text-blue-700 border-amber-400'
+              : activeTool === 'signature' || sigDropOpen || formatTool === 'signature'
+              ? 'bg-blue-50 text-blue-700 border-blue-300'
+              : 'border-transparent text-slate-700 hover:border-slate-200'
+          }`}
+        >
+          <button
+            type="button"
+            title={
+              activeTool === 'signature'
+                ? 'Signatures — Click to turn off and return to Hand'
+                : activeSignature
+                ? `Signatures (${activeSignature.label}) — Click to choose or edit`
+                : 'Signatures — Choose or manage signatures'
+            }
+            onClick={(e) => {
+              if (activeTool === 'signature') {
+                setSigDropOpen(false);
+                onSelectTool('signature', e.detail >= 2);
+                return;
+              }
+              toggleSigDropdown(e.currentTarget);
+            }}
+            className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-medium leading-none transition-colors ${
+              activeTool === 'signature' || lockedTool === 'signature'
+                ? 'bg-blue-50 text-blue-700'
+                : 'hover:bg-slate-100 hover:text-slate-950'
+            }`}
+          >
             {lockedTool === 'signature' && (
               <span
                 className="absolute top-1 right-1 text-amber-600 pointer-events-none"
@@ -2090,16 +2093,93 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <Lock className="w-2.5 h-2.5" />
               </span>
             )}
-            <span className="flex items-center justify-center w-5 h-5">
-              <PenTool className="w-[17px] h-[17px]" />
-            </span>
-            <span className="flex items-center gap-0.5 tracking-[-0.01em] whitespace-nowrap">
-              <span>Signatures</span>
-              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-            </span>
-          </>
-        )}
-      </button>
+            <PenTool className="w-[17px] h-[17px]" />
+            <span className="tracking-[-0.01em]">Signatures</span>
+          </button>
+          <button
+            type="button"
+            title="Choose or manage signatures"
+            onClick={(e) => toggleSigDropdown(e.currentTarget)}
+            className={`h-[18px] w-full flex items-center justify-center gap-0.5 px-1 border-t text-[9.5px] font-semibold leading-none transition-colors ${
+              sigDropOpen
+                ? 'bg-blue-600 text-white border-blue-600'
+                : 'border-slate-200/80 bg-white/70 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <span>List</span>
+            <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          title={
+            activeSignature
+              ? `Signatures (${activeSignature.label}) — Click to choose or edit`
+              : 'Signatures — Choose or manage signatures'
+          }
+          onClick={(e) => toggleSigDropdown(e.currentTarget)}
+          className={
+            stacked
+              ? `relative ${
+                  compact ? 'h-[20px]' : 'flex-1 min-h-0'
+                } w-full flex items-center justify-between gap-1.5 px-2 min-w-[96px] rounded text-[11px] font-medium leading-none transition-colors select-none border ${
+                  lockedTool === 'signature'
+                    ? 'bg-blue-50 text-blue-700 border-amber-400'
+                    : activeTool === 'signature' || sigDropOpen
+                    ? 'bg-blue-50 text-blue-700 border-blue-300'
+                    : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+                }`
+              : `relative flex flex-col items-center justify-center gap-0.5 px-2 py-1 min-w-[66px] h-[64px] rounded-md text-[11px] font-medium leading-[1.12] transition-colors select-none shrink-0 border ${
+                  lockedTool === 'signature'
+                    ? 'bg-blue-50 text-blue-700 border-amber-400'
+                    : activeTool === 'signature' ||
+                      sigDropOpen ||
+                      (activeTab === 'format' && formatTool === 'signature')
+                    ? 'bg-blue-50 text-blue-700 border-blue-300'
+                    : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+                }`
+          }
+        >
+          {stacked ? (
+            <>
+              <span className="flex items-center gap-1.5 min-w-0">
+                <PenTool className="w-3.5 h-3.5 shrink-0" />
+                <span className="tracking-[-0.01em] whitespace-nowrap">Signatures</span>
+              </span>
+              <span className="flex items-center gap-0.5 shrink-0">
+                {lockedTool === 'signature' && (
+                  <span
+                    className="text-amber-600 pointer-events-none"
+                    title="Locked in multi-use sticky mode"
+                  >
+                    <Lock className="w-2.5 h-2.5" />
+                  </span>
+                )}
+                <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+              </span>
+            </>
+          ) : (
+            <>
+              {lockedTool === 'signature' && (
+                <span
+                  className="absolute top-1 right-1 text-amber-600 pointer-events-none"
+                  title="Locked in multi-use sticky mode"
+                >
+                  <Lock className="w-2.5 h-2.5" />
+                </span>
+              )}
+              <span className="flex items-center justify-center w-5 h-5">
+                <PenTool className="w-[17px] h-[17px]" />
+              </span>
+              <span className="flex items-center gap-0.5 tracking-[-0.01em] whitespace-nowrap">
+                <span>Signatures</span>
+                <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+              </span>
+            </>
+          )}
+        </button>
+      )}
 
       <OverlayPortal id="ribbon-signature-dropdown" open={sigDropOpen}>
         {({ zIndex, bringToFront }) => (
@@ -2189,73 +2269,145 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     );
   };
 
-  const renderStampsDropdown = (mode: 'large' | 'stack-2' | 'stack-3' = 'large') => {
+  const renderStampsDropdown = (
+    mode: 'large' | 'stack-2' | 'stack-3' = 'large',
+    isFormatTab = false
+  ) => {
     const stacked = mode !== 'large';
     const compact = mode === 'stack-3';
+    const isStampLocked = lockedTool === 'stamp';
+    const stampLockTooltip =
+      'Click to place once · Double-click to lock for repeated placement';
+    const openOrToggleStampDropdown = (anchorEl: HTMLElement) => {
+      clearStampCloseTimer();
+      if (!stampDropOpen) {
+        setStampDropPos(computeFixedPos(anchorEl, 268));
+        setSigDropOpen(false);
+      }
+      setStampDropOpen((v) => !v);
+    };
+    const handleDoubleClickStampButton = () => {
+      clearStampCloseTimer();
+      setStampDropOpen(false);
+      const targetStamp = activeStamp || visibleStamps[0] || null;
+      if (targetStamp) {
+        onSelectStamp(targetStamp, { lock: true, keepCurrentTab: isFormatTab });
+      } else {
+        onOpenStampsModal();
+      }
+    };
+    const handleToggleLockClick = (e: React.MouseEvent) => {
+      e.stopPropagation();
+      clearStampCloseTimer();
+      if (onToggleStampLock) {
+        onToggleStampLock({ keepCurrentTab: isFormatTab });
+      } else if (isStampLocked) {
+        onSelectTool('stamp', false);
+      } else {
+        const targetStamp = activeStamp || visibleStamps[0] || null;
+        if (targetStamp) {
+          onSelectStamp(targetStamp, { lock: true, keepCurrentTab: isFormatTab });
+        }
+      }
+    };
+
     return (
     <div
       ref={stampWrapRef}
       className={`relative shrink-0 ${
-        compact ? 'h-[20px] flex' : stacked ? 'flex-1 min-h-0 flex' : ''
+        compact ? 'h-[20px] flex items-center gap-0.5' : stacked ? 'flex-1 min-h-0 flex items-center gap-0.5' : ''
       }`}
     >
-      <button
-        type="button"
-        title={
-          activeStamp
-            ? `Stamps (${activeStamp.label}) — Click to choose or edit`
-            : 'Stamps — Choose or manage stamps'
-        }
-        onClick={(e) => {
-          if (!stampDropOpen) {
-            setStampDropPos(computeFixedPos(e.currentTarget, 268));
-            setSigDropOpen(false);
-          }
-          setStampDropOpen((v) => !v);
-        }}
-        className={
-          stacked
-            ? `relative ${
-                compact ? 'h-[20px]' : 'flex-1 min-h-0'
-              } w-full flex items-center justify-between gap-1.5 px-2 min-w-[96px] rounded text-[11px] font-medium leading-none transition-colors select-none border ${
-                lockedTool === 'stamp'
-                  ? 'bg-blue-50 text-blue-700 border-amber-400'
-                  : activeTool === 'stamp' || stampDropOpen
-                  ? 'bg-blue-50 text-blue-700 border-blue-300'
-                  : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-              }`
-            : `relative flex flex-col items-center justify-center gap-0.5 px-2 py-1 min-w-[60px] h-[64px] rounded-md text-[11px] font-medium leading-[1.12] transition-colors select-none shrink-0 border ${
-                lockedTool === 'stamp'
-                  ? 'bg-blue-50 text-blue-700 border-amber-400'
-                  : activeTool === 'stamp' ||
-                    stampDropOpen ||
-                    (activeTab === 'format' && formatTool === 'stamp')
-                  ? 'bg-blue-50 text-blue-700 border-blue-300'
-                  : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-              }`
-        }
-      >
-        {stacked ? (
-          <>
+      {stacked ? (
+        <>
+          <button
+            type="button"
+            title={
+              activeStamp
+                ? `Stamps (${activeStamp.label}) — ${stampLockTooltip}`
+                : `Stamps — ${stampLockTooltip}`
+            }
+            onClick={(e) => {
+              if (e.detail >= 2) return;
+              openOrToggleStampDropdown(e.currentTarget);
+            }}
+            onDoubleClick={handleDoubleClickStampButton}
+            className={`relative ${
+              compact ? 'h-[20px]' : 'h-full'
+            } flex-1 min-w-0 flex items-center justify-between gap-1 px-2 rounded text-[11px] font-medium leading-none transition-colors select-none border ${
+              isStampLocked
+                ? 'bg-blue-50 text-blue-700 border-amber-400'
+                : activeTool === 'stamp' || stampDropOpen
+                ? 'bg-blue-50 text-blue-700 border-blue-300'
+                : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+            }`}
+          >
             <span className="flex items-center gap-1.5 min-w-0">
               <Stamp className="w-3.5 h-3.5 shrink-0" />
               <span className="tracking-[-0.01em] whitespace-nowrap">Stamps</span>
             </span>
-            <span className="flex items-center gap-0.5 shrink-0">
-              {lockedTool === 'stamp' && (
-                <span
-                  className="text-amber-600 pointer-events-none"
-                  title="Locked in multi-use sticky mode"
-                >
-                  <Lock className="w-2.5 h-2.5" />
-                </span>
-              )}
-              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-            </span>
-          </>
-        ) : (
-          <>
-            {lockedTool === 'stamp' && (
+            <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+          </button>
+          <button
+            type="button"
+            title={stampLockTooltip}
+            aria-label={isStampLocked ? 'Unlock stamps' : 'Lock stamps for repeated placement'}
+            aria-pressed={isStampLocked}
+            onClick={handleToggleLockClick}
+            className={`${
+              compact ? 'h-[20px] w-[20px]' : 'h-full w-[22px]'
+            } flex items-center justify-center rounded border transition-colors shrink-0 ${
+              isStampLocked
+                ? 'bg-amber-50 text-amber-700 border-amber-400 hover:bg-amber-100'
+                : 'bg-white text-slate-500 border-slate-200 hover:text-amber-700 hover:border-amber-300 hover:bg-amber-50/60'
+            }`}
+          >
+            {isStampLocked ? (
+              <Lock className="w-2.5 h-2.5" />
+            ) : (
+              <Unlock className="w-2.5 h-2.5" />
+            )}
+          </button>
+        </>
+      ) : (
+        <div
+          className={`relative flex flex-col w-[64px] h-[64px] rounded-md overflow-hidden select-none shrink-0 border transition-colors ${
+            isStampLocked
+              ? 'bg-blue-50 text-blue-700 border-amber-400'
+              : activeTool === 'stamp' ||
+                stampDropOpen ||
+                (activeTab === 'format' && formatTool === 'stamp')
+              ? 'bg-blue-50 text-blue-700 border-blue-300'
+              : 'border-transparent text-slate-700 hover:border-slate-200'
+          }`}
+        >
+          <button
+            type="button"
+            title={
+              isFormatTab && activeTool === 'stamp'
+                ? 'Stamps — Click to turn off and return to Hand · Double-click to lock'
+                : activeStamp
+                ? `Stamps (${activeStamp.label}) — ${stampLockTooltip}`
+                : `Stamps — ${stampLockTooltip}`
+            }
+            onClick={(e) => {
+              if (e.detail >= 2) return;
+              if (isFormatTab && activeTool === 'stamp') {
+                clearStampCloseTimer();
+                setStampDropOpen(false);
+                onSelectTool('stamp', false);
+                return;
+              }
+              openOrToggleStampDropdown(e.currentTarget);
+            }}
+            onDoubleClick={handleDoubleClickStampButton}
+            className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-medium leading-none transition-colors ${
+              activeTool === 'stamp' || isStampLocked
+                ? 'bg-blue-50 text-blue-700'
+                : 'hover:bg-slate-100 hover:text-slate-950'
+            }`}
+          >
+            {isStampLocked && (
               <span
                 className="absolute top-1 right-1 text-amber-600 pointer-events-none"
                 title="Locked in multi-use sticky mode"
@@ -2263,16 +2415,43 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <Lock className="w-2.5 h-2.5" />
               </span>
             )}
-            <span className="flex items-center justify-center w-5 h-5">
-              <Stamp className="w-[17px] h-[17px]" />
-            </span>
-            <span className="flex items-center gap-0.5 tracking-[-0.01em] whitespace-nowrap">
-              <span>Stamps</span>
+            <Stamp className="w-[17px] h-[17px]" />
+            <span className="tracking-[-0.01em] whitespace-nowrap">Stamps</span>
+          </button>
+          <div className="h-[18px] w-full flex border-t border-slate-200/80">
+            <button
+              type="button"
+              title="Choose or manage stamps"
+              onClick={(e) => openOrToggleStampDropdown(e.currentTarget)}
+              className={`flex-1 min-w-0 h-full flex items-center justify-center gap-0.5 px-1 text-[9.5px] font-semibold leading-none transition-colors ${
+                stampDropOpen
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-white/75 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
               <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-            </span>
-          </>
-        )}
-      </button>
+            </button>
+            <button
+              type="button"
+              title={stampLockTooltip}
+              aria-label={isStampLocked ? 'Unlock stamps' : 'Lock stamps for repeated placement'}
+              aria-pressed={isStampLocked}
+              onClick={handleToggleLockClick}
+              className={`w-[24px] h-full flex items-center justify-center border-l border-slate-200/80 transition-colors shrink-0 ${
+                isStampLocked
+                  ? 'bg-amber-100 text-amber-700 hover:bg-amber-200/80'
+                  : 'bg-white/75 text-slate-500 hover:bg-amber-50 hover:text-amber-700'
+              }`}
+            >
+              {isStampLocked ? (
+                <Lock className="w-2.5 h-2.5" />
+              ) : (
+                <Unlock className="w-2.5 h-2.5" />
+              )}
+            </button>
+          </div>
+        </div>
+      )}
 
       <OverlayPortal id="ribbon-stamp-dropdown" open={stampDropOpen}>
         {({ zIndex, bringToFront }) => (
@@ -2280,18 +2459,40 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             ref={stampMenuRef}
             onPointerDownCapture={bringToFront}
             style={{ top: stampDropPos.top, left: stampDropPos.left, zIndex }}
-            className="fixed w-68 bg-white border border-slate-200 rounded-md shadow-2xl py-1.5 text-left select-none"
+            className="fixed w-72 bg-white border border-slate-200 rounded-md shadow-2xl py-1.5 text-left select-none"
           >
-            <div className="px-3 pb-1 mb-1 border-b border-slate-100 flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Stamps
-              </span>
-              {activeStamp && (
-                <span className="text-[10px] text-slate-400">
-                  {Math.round(activeStamp.defaultWidthPt || 120)}×
-                  {Math.round(activeStamp.defaultHeightPt || 30)}pt
+            <div className="px-2.5 pb-1.5 mb-1 border-b border-slate-100 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Stamps
                 </span>
-              )}
+                {activeStamp && (
+                  <span className="text-[10px] text-slate-400 truncate">
+                    {Math.round(activeStamp.defaultWidthPt || 120)}×
+                    {Math.round(activeStamp.defaultHeightPt || 30)}pt
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                title={stampLockTooltip}
+                aria-pressed={isStampLocked}
+                onClick={handleToggleLockClick}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors shrink-0 ${
+                  isStampLocked
+                    ? 'bg-amber-50 text-amber-700 border-amber-400 hover:bg-amber-100'
+                    : lockStampsByDefault
+                    ? 'bg-amber-50/50 text-amber-700 border-amber-200 hover:bg-amber-100/70'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-amber-50 hover:text-amber-700 hover:border-amber-300'
+                }`}
+              >
+                {isStampLocked ? (
+                  <Lock className="w-2.5 h-2.5" />
+                ) : (
+                  <Unlock className="w-2.5 h-2.5" />
+                )}
+                <span>{isStampLocked ? 'Locked' : 'Lock'}</span>
+              </button>
             </div>
 
             <div className="max-h-64 overflow-y-auto px-1 space-y-0.5">
@@ -2303,82 +2504,140 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 visibleStamps.map((s) => {
                   const isSelected = activeStamp?.id === s.id && activeTool === 'stamp';
                   const isCurrent = activeStamp?.id === s.id;
+                  const isRowLocked = isSelected && isStampLocked;
                   const symDef = s.symbolId ? getStampSymbolById(s.symbolId) : undefined;
                   const symSubtitle = symDef?.equivLabel
                     ? `Symbol · ${symDef.equivLabel}${symDef.charCode ? ` '${symDef.charCode}'` : ''}`
                     : 'Symbol Stamp';
-                  const btnTitle = symDef
-                    ? `${s.label} — ${symDef.equivLabel || 'Vector Symbol'}${
-                        symDef.charCode ? ` (Key '${symDef.charCode}')` : ''
-                      }`
-                    : s.label;
+                  const btnTitle = `${
+                    symDef
+                      ? `${s.label} — ${symDef.equivLabel || 'Vector Symbol'}${
+                          symDef.charCode ? ` (Key '${symDef.charCode}')` : ''
+                        }`
+                      : s.label
+                  } · ${stampLockTooltip}`;
                   return (
-                    <button
+                    <div
                       key={s.id}
-                      type="button"
-                      title={btnTitle}
-                      onClick={() => {
-                        onSelectStamp(s);
-                        setStampDropOpen(false);
-                      }}
-                      className={`w-full px-2 py-1.5 rounded flex items-center gap-2.5 text-xs transition-colors ${
-                        isSelected
+                      className={`w-full rounded flex items-center gap-1 pr-1 transition-colors ${
+                        isRowLocked
+                          ? 'bg-amber-50/70 text-blue-700 font-semibold ring-1 ring-inset ring-amber-300'
+                          : isSelected
                           ? 'bg-blue-50 text-blue-700 font-semibold'
                           : isCurrent
                           ? 'bg-slate-50 text-slate-800 hover:bg-blue-50/70'
                           : 'text-slate-700 hover:bg-slate-100'
                       }`}
                     >
-                      <div className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1">
-                        {(() => {
-                          if (symDef) {
-                            return (
-                              <StampSymbolSvg
-                                symbol={symDef}
-                                color={s.textColor || s.color || '#0F172A'}
-                                opacity={s.textOpacity ?? 1}
-                                className="w-5 h-5 block"
-                              />
-                            );
+                      <button
+                        type="button"
+                        title={btnTitle}
+                        onClick={(e) => {
+                          clearStampCloseTimer();
+                          if (e.detail >= 2) {
+                            onSelectStamp(s, { lock: true, keepCurrentTab: isFormatTab });
+                            setStampDropOpen(false);
+                            return;
                           }
-                          if (s.imageDataUrl) {
+                          onSelectStamp(s, { keepCurrentTab: isFormatTab });
+                          stampCloseTimerRef.current = window.setTimeout(() => {
+                            stampCloseTimerRef.current = null;
+                            setStampDropOpen(false);
+                          }, 220);
+                        }}
+                        onDoubleClick={(e) => {
+                          e.preventDefault();
+                          clearStampCloseTimer();
+                          onSelectStamp(s, { lock: true, keepCurrentTab: isFormatTab });
+                          setStampDropOpen(false);
+                        }}
+                        className="flex-1 min-w-0 px-2 py-1.5 flex items-center gap-2.5 text-xs text-left"
+                      >
+                        <div className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1">
+                          {(() => {
+                            if (symDef) {
+                              return (
+                                <StampSymbolSvg
+                                  symbol={symDef}
+                                  color={s.textColor || s.color || '#0F172A'}
+                                  opacity={s.textOpacity ?? 1}
+                                  className="w-5 h-5 block"
+                                />
+                              );
+                            }
+                            if (s.imageDataUrl) {
+                              return (
+                                <img
+                                  src={s.imageDataUrl}
+                                  alt={s.label}
+                                  className="max-w-full max-h-full object-contain pointer-events-none"
+                                />
+                              );
+                            }
+                            const bCol = s.borderColor ?? s.color ?? '#DC2626';
+                            const fCol = s.fillColor ?? 'transparent';
+                            const tCol = s.textColor ?? s.color ?? '#DC2626';
+                            const borderRgba = stampColorToRgba(bCol, s.borderOpacity ?? 1, '#DC2626');
+                            const fillRgba = stampColorToRgba(fCol, s.fillOpacity ?? 1, 'transparent');
+                            const textRgba = stampColorToRgba(tCol, s.textOpacity ?? 1, '#DC2626');
                             return (
-                              <img
-                                src={s.imageDataUrl}
-                                alt={s.label}
-                                className="max-w-full max-h-full object-contain pointer-events-none"
-                              />
+                              <span
+                                style={{
+                                  color: textRgba,
+                                  borderColor: borderRgba,
+                                  borderWidth: bCol === 'transparent' || (s.borderOpacity ?? 1) <= 0 ? 0 : 1,
+                                  backgroundColor: fillRgba,
+                                }}
+                                className="px-1 py-0.5 border rounded-[2px] text-[8px] font-bold uppercase tracking-wider truncate max-w-full"
+                              >
+                                {s.text || s.label}
+                              </span>
                             );
-                          }
-                          const bCol = s.borderColor ?? s.color ?? '#DC2626';
-                          const fCol = s.fillColor ?? 'transparent';
-                          const tCol = s.textColor ?? s.color ?? '#DC2626';
-                          const borderRgba = stampColorToRgba(bCol, s.borderOpacity ?? 1, '#DC2626');
-                          const fillRgba = stampColorToRgba(fCol, s.fillOpacity ?? 1, 'transparent');
-                          const textRgba = stampColorToRgba(tCol, s.textOpacity ?? 1, '#DC2626');
-                          return (
-                            <span
-                              style={{
-                                color: textRgba,
-                                borderColor: borderRgba,
-                                borderWidth: bCol === 'transparent' || (s.borderOpacity ?? 1) <= 0 ? 0 : 1,
-                                backgroundColor: fillRgba,
-                              }}
-                              className="px-1 py-0.5 border rounded-[2px] text-[8px] font-bold uppercase tracking-wider truncate max-w-full"
-                            >
-                              {s.text || s.label}
-                            </span>
-                          );
-                        })()}
-                      </div>
-                      <div className="flex-1 min-w-0 text-left">
-                        <div className="truncate font-medium">{s.label}</div>
-                        <div className="text-[10px] text-slate-400 truncate">
-                          {s.kind === 'symbol-stamp' ? symSubtitle : 'Stamp'}
+                          })()}
                         </div>
-                      </div>
-                      {isCurrent && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
-                    </button>
+                        <div className="flex-1 min-w-0 text-left">
+                          <div className="truncate font-medium">{s.label}</div>
+                          <div className="text-[10px] text-slate-400 truncate">
+                            {s.kind === 'symbol-stamp' ? symSubtitle : 'Stamp'}
+                          </div>
+                        </div>
+                        {isCurrent && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                      </button>
+                      <button
+                        type="button"
+                        title={
+                          isRowLocked
+                            ? 'Locked — Click to unlock'
+                            : stampLockTooltip
+                        }
+                        aria-label={
+                          isRowLocked
+                            ? `Unlock ${s.label}`
+                            : `Lock ${s.label} for repeated placement`
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          clearStampCloseTimer();
+                          if (isRowLocked) {
+                            onSelectStamp(s, { lock: false, keepCurrentTab: isFormatTab });
+                          } else {
+                            onSelectStamp(s, { lock: true, keepCurrentTab: isFormatTab });
+                          }
+                          setStampDropOpen(false);
+                        }}
+                        className={`p-1.5 rounded border transition-colors shrink-0 ${
+                          isRowLocked
+                            ? 'bg-amber-100 text-amber-700 border-amber-400 hover:bg-amber-200/80'
+                            : 'border-transparent text-slate-400 hover:text-amber-700 hover:bg-amber-50 hover:border-amber-300'
+                        }`}
+                      >
+                        {isRowLocked ? (
+                          <Lock className="w-3 h-3" />
+                        ) : (
+                          <Unlock className="w-3 h-3" />
+                        )}
+                      </button>
+                    </div>
                   );
                 })
               )}
@@ -2388,6 +2647,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  clearStampCloseTimer();
                   setStampDropOpen(false);
                   onOpenStampsModal();
                 }}
@@ -4415,12 +4675,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   ) : formatTool === 'signature' ? (
                     <>
                       {renderSplitTypewriterButton(true)}
-                      {renderSignaturesDropdown()}
+                      {renderSignaturesDropdown('large', true)}
                     </>
                   ) : formatTool === 'stamp' ? (
                     <>
                       {renderSplitTypewriterButton(true)}
-                      {renderStampsDropdown()}
+                      {renderStampsDropdown('large', true)}
                     </>
                   ) : (
                     /* Top: Active Tool Button (zero internal padding/margin overhead) */

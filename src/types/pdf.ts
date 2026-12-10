@@ -99,6 +99,7 @@ export interface SavedTextEntry {
   addressParts?: string[]; // 6 user-ordered address fields joined by spaces
   visible: boolean;
   allowSplitting: boolean;
+  isDefaultPreset?: boolean;
 }
 
 export type AlignOperation =
