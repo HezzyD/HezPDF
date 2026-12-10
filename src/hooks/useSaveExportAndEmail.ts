@@ -1,24 +1,28 @@
 import React, { useCallback } from 'react';
-import type {
-  DeskewJobState,
-  DistanceScale,
-  DocumentPrintMarginSettings,
-  DocumentViewMode,
-  ExportDiagnosticReport,
-  ExportSanitizationSummary,
-  FitMode,
-  GeneralAppSettings,
-  ImportedPageGroup,
-  MeasureSettings,
-  OcrPageState,
-  OcrResultBlock,
-  PageDimension,
-  PageQueue,
-  PdfAnnotation,
-  PdfDocumentTab,
-  PrintHistoryEntry,
-  VectorLineSnapTarget,
-  ZoomMode,
+import {
+  sanitizeUndoStackForHandoff,
+  serializeDetachedTabState,
+  type DetachedTabStatePayload,
+  type DeskewJobState,
+  type DistanceScale,
+  type DocumentPrintMarginSettings,
+  type DocumentViewMode,
+  type ExportDiagnosticReport,
+  type ExportSanitizationSummary,
+  type FitMode,
+  type GeneralAppSettings,
+  type ImportedPageGroup,
+  type MeasureSettings,
+  type OcrPageState,
+  type OcrResultBlock,
+  type PageDimension,
+  type PageQueue,
+  type PdfAnnotation,
+  type PdfDocumentTab,
+  type PrintHistoryEntry,
+  type UndoHistoryEntry,
+  type VectorLineSnapTarget,
+  type ZoomMode,
 } from '../types/pdf';
 import { resolveOutputPdfFilename } from '../utils/settingsPersistence';
 import { exportPdfWithHezProject } from '../utils/hezProject';
@@ -56,6 +60,7 @@ export interface UseSaveExportAndEmailParams {
   currentPage: number;
   currentPageRef: React.MutableRefObject<number>;
   scale: number;
+  scaleRef: React.MutableRefObject<number>;
   fitMode: FitMode;
   zoomMode: ZoomMode;
   distanceScale: DistanceScale;
@@ -65,6 +70,8 @@ export interface UseSaveExportAndEmailParams {
   viewModeUserOverridden: boolean;
   annotations: PdfAnnotation[];
   annotationsRef: React.MutableRefObject<PdfAnnotation[]>;
+  undoStackRef: React.MutableRefObject<UndoHistoryEntry[]>;
+  redoStackRef: React.MutableRefObject<UndoHistoryEntry[]>;
   ocrBlocksRef: React.MutableRefObject<OcrResultBlock[]>;
   ocrPageMetaRef: React.MutableRefObject<Record<number, OcrPageState>>;
   detectedLinesByPageRef: React.MutableRefObject<Record<number, VectorLineSnapTarget[]>>;
@@ -143,6 +150,7 @@ export function useSaveExportAndEmail({
   currentPage,
   currentPageRef,
   scale,
+  scaleRef,
   fitMode,
   zoomMode,
   distanceScale,
@@ -152,6 +160,8 @@ export function useSaveExportAndEmail({
   viewModeUserOverridden,
   annotations,
   annotationsRef,
+  undoStackRef,
+  redoStackRef,
   ocrBlocksRef,
   ocrPageMetaRef,
   detectedLinesByPageRef,
@@ -426,7 +436,7 @@ export function useSaveExportAndEmail({
     return { outBytes, sanitizationSummary };
   };
 
-  // Detach a dragged tab into a new HezPDF desktop window while preserving unsaved editable .hez state
+  // Detach a dragged tab into a new HezPDF desktop window with freeze-proof full state handoff (no PDF flattening)
   const handleDetachTabToNewWindow = async (tabId: string): Promise<void> => {
     const desktop = getDesktopBridge();
     if (!desktop) return;
@@ -439,7 +449,8 @@ export function useSaveExportAndEmail({
     try {
       const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
       const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
-      if (!workingBytes || workingBytes.byteLength === 0) {
+      const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
+      if ((!workingBytes || workingBytes.byteLength === 0) && !hasSavedPath) {
         await desktop.openNewBlankWindow?.({ dropAtCursor: true });
         executeCloseDocTab(tab.id);
         return;
@@ -447,28 +458,84 @@ export function useSaveExportAndEmail({
 
       if (!desktop.openFilesInNewWindow) return;
 
+      const isActiveTab = tab.id === activeDocTabIdRef.current;
       const isDirty = Boolean(dirtyTabIdsRef.current[tab.id]);
-      const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
       const outName = tab.fileName || 'Document.pdf';
-      let bytesToSend: Uint8Array = workingBytes;
-      let pathToSend: string | null = hasSavedPath ? tab.filePath! : null;
+      const pathToSend: string | null = hasSavedPath ? tab.filePath! : null;
+      const bytesToSend: Uint8Array = workingBytes ?? new Uint8Array(0);
+      const useBytes = Boolean((isDirty || !hasSavedPath) && bytesToSend.byteLength > 0);
 
-      if (isDirty || !hasSavedPath) {
-        const stepLogs: string[] = [];
-        const { outBytes } = await buildExportPdfBytesForTab(
-          tab,
-          outName,
-          stepLogs,
-          workingBytes
-        );
-        bytesToSend = outBytes;
-        if (isDirty) {
-          pathToSend = null;
-        }
-      }
+      const vp = viewportRef.current;
+      const resolvedScroll = isActiveTab
+        ? vp && !pendingScrollRestoreRef.current
+          ? { left: globalPanXRef.current, top: vp.scrollTop }
+          : tabScrollMapRef.current[tab.id] || {
+              left: tab.scrollLeft || 0,
+              top: tab.scrollTop || 0,
+            }
+        : tabScrollMapRef.current[tab.id] || {
+            left: tab.scrollLeft || 0,
+            top: tab.scrollTop || 0,
+          };
+
+      const rawUndoStack = isActiveTab ? undoStackRef.current : tab.undoStack;
+      const rawRedoStack = isActiveTab ? redoStackRef.current : tab.redoStack;
+
+      const tabStatePayload: DetachedTabStatePayload = {
+        isDirty,
+        annotations: isActiveTab ? annotationsRef.current : tab.annotations || [],
+        undoStack: sanitizeUndoStackForHandoff(rawUndoStack),
+        redoStack: sanitizeUndoStackForHandoff(rawRedoStack),
+        ocrBlocks: isActiveTab ? ocrBlocksRef.current : tab.ocrBlocks || [],
+        ocrPageMeta: isActiveTab ? ocrPageMetaRef.current : tab.ocrPageMeta || {},
+        detectedLinesByPage: isActiveTab
+          ? detectedLinesByPageRef.current
+          : tab.detectedLinesByPage || {},
+        pageDimensions: isActiveTab ? pageDimensionsRef.current : tab.pageDimensions || {},
+        importedPageGroups: isActiveTab
+          ? importedPageGroupsRef.current
+          : tab.importedPageGroups || [],
+        pageQueues: isActiveTab ? pageQueuesRef.current : tab.pageQueues || [],
+        activePageQueueId: isActiveTab
+          ? activePageQueueIdRef.current
+          : tab.activePageQueueId ?? null,
+        printHistory: isActiveTab ? printHistoryRef.current : tab.printHistory || [],
+        printMarginSettings: isActiveTab
+          ? printMarginSettingsRef.current
+          : tab.printMarginSettings,
+        distanceScale: isActiveTab ? distanceScale : tab.distanceScale,
+        measureSettings: isActiveTab ? measureSettings : tab.measureSettings,
+        hasEmbeddedHez: Boolean(tab.hasEmbeddedHez),
+        hasHezDistanceScale: Boolean(tab.hasHezDistanceScale),
+        currentPage: isActiveTab
+          ? currentPageRef.current || currentPage || tab.currentPage || 1
+          : tab.currentPage || 1,
+        scale: isActiveTab
+          ? scaleRef.current || scale || tab.scale || 1.15
+          : tab.scale || 1.15,
+        fitMode: isActiveTab ? fitMode : tab.fitMode,
+        zoomMode: isActiveTab ? zoomMode : tab.zoomMode,
+        scrollLeft: Number.isFinite(resolvedScroll.left) ? resolvedScroll.left : 0,
+        scrollTop: Number.isFinite(resolvedScroll.top) ? resolvedScroll.top : 0,
+        viewMode: isActiveTab ? viewModeRef.current || viewMode : tab.viewMode,
+        viewModeUserOverridden: isActiveTab
+          ? Boolean(viewModeUserOverridden)
+          : Boolean(tab.viewModeUserOverridden),
+      };
+
+      const tabStateJson = serializeDetachedTabState(tabStatePayload);
 
       const opened = await desktop.openFilesInNewWindow(
-        [{ name: outName, bytes: bytesToSend, path: pathToSend }],
+        [
+          {
+            name: outName,
+            bytes: bytesToSend,
+            path: pathToSend,
+            isDirty,
+            useBytes,
+            tabStateJson,
+          },
+        ],
         { dropAtCursor: true }
       );
       if (opened) {
