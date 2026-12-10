@@ -18,7 +18,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use tauri::{LogicalPosition, LogicalSize, Manager, State, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Position, Size, State,
+    WebviewWindow, WebviewWindowBuilder,
+};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 #[tauri::command]
@@ -163,6 +166,8 @@ pub struct PendingWindowFile {
     pub path: Option<String>,
     pub transfer_path: Option<String>,
     pub delete_after_read: bool,
+    pub retain_transfer_file: Option<bool>,
+    pub insert_at_tab_index: Option<usize>,
     pub name: String,
     pub bytes: Vec<u8>,
     pub target_current_window: bool,
@@ -268,12 +273,36 @@ fn sanitize_transfer_file_name(raw: &str) -> String {
     cleaned
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedWindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_maximized: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowSnapshotInfoDto {
+    pub label: String,
+    pub bounds: SavedWindowBounds,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosedWindowSnapshot {
+    pub bounds: SavedWindowBounds,
+    pub files: Vec<IncomingNewWindowFile>,
+}
+
 pub struct DesktopAppState {
     pub next_window_id: AtomicUsize,
     pub unsaved_windows: Mutex<HashSet<String>>,
     pub pending_files_by_window: Mutex<HashMap<String, Vec<PendingWindowFile>>>,
     pub last_focused_window: Mutex<Option<String>>,
     pub open_files_by_window: Mutex<HashMap<String, Vec<String>>>,
+    pub closed_windows: Mutex<Vec<ClosedWindowSnapshot>>,
 }
 
 impl Default for DesktopAppState {
@@ -284,6 +313,7 @@ impl Default for DesktopAppState {
             pending_files_by_window: Mutex::new(HashMap::new()),
             last_focused_window: Mutex::new(None),
             open_files_by_window: Mutex::new(HashMap::new()),
+            closed_windows: Mutex::new(Vec::new()),
         }
     }
 }
@@ -363,12 +393,14 @@ fn cleanup_window_state(app: &tauri::AppHandle, label: &str) {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct IncomingNewWindowFile {
     pub name: String,
     pub path: Option<String>,
     pub transfer_path: Option<String>,
+    pub retain_transfer_file: Option<bool>,
+    pub insert_at_tab_index: Option<usize>,
     #[serde(alias = "bytes_base64")]
     pub bytes_base64: Option<String>,
     pub bytes: Option<Vec<u8>>,
@@ -381,6 +413,8 @@ pub struct PendingFileDto {
     pub path: Option<String>,
     pub transfer_path: Option<String>,
     pub delete_after_read: bool,
+    pub retain_transfer_file: Option<bool>,
+    pub insert_at_tab_index: Option<usize>,
     pub name: String,
     pub bytes: Vec<u8>,
     pub target_current_window: bool,
@@ -455,6 +489,8 @@ fn queue_and_notify_window(
                 path: Some(p),
                 transfer_path: None,
                 delete_after_read: false,
+                retain_transfer_file: None,
+                insert_at_tab_index: None,
                 name,
                 bytes: Vec::new(),
                 target_current_window,
@@ -652,16 +688,179 @@ fn compute_drop_at_cursor_placement(
     Some((w, h, x, y))
 }
 
-pub fn spawn_hezpdf_window(
+enum WindowSpawnPlacement {
+    Logical {
+        width: f64,
+        height: f64,
+        position: Option<(f64, f64)>,
+    },
+    Physical {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        is_maximized: bool,
+    },
+}
+
+fn capture_window_bounds(window: &WebviewWindow) -> Result<SavedWindowBounds, String> {
+    let pos = window
+        .outer_position()
+        .map_err(|e| format!("Failed to get window outer position: {e}"))?;
+    let size = window
+        .outer_size()
+        .map_err(|e| format!("Failed to get window outer size: {e}"))?;
+    let is_maximized = window
+        .is_maximized()
+        .map_err(|e| format!("Failed to get window maximized state: {e}"))?;
+
+    Ok(SavedWindowBounds {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+        is_maximized,
+    })
+}
+
+fn spawn_hezpdf_window_with_placement(
     app: &tauri::AppHandle,
-    source_window: Option<&WebviewWindow>,
     mut initial_files: Vec<PendingWindowFile>,
-    drop_at_cursor: bool,
+    placement: WindowSpawnPlacement,
 ) -> Result<WebviewWindow, String> {
     let state = app.state::<DesktopAppState>();
     let id = state.next_window_id.fetch_add(1, Ordering::Relaxed);
     let label = format!("hezpdf-win-{id}");
 
+    if !initial_files.is_empty() {
+        for file in &mut initial_files {
+            file.target_current_window = true;
+            if file.source_kind.is_empty() {
+                file.source_kind = "os".to_string();
+            }
+        }
+        let mut pending = state
+            .pending_files_by_window
+            .lock()
+            .map_err(|_| "Failed to lock pending_files_by_window".to_string())?;
+        pending.insert(label.clone(), initial_files);
+    }
+
+    let mut builder =
+        WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
+            .title("HezPDF")
+            .decorations(false)
+            .resizable(true)
+            .visible(false);
+
+    if let WindowSpawnPlacement::Logical {
+        width,
+        height,
+        position,
+    } = placement
+    {
+        builder = builder.inner_size(width, height);
+        if let Some((x, y)) = position {
+            builder = builder.position(x, y);
+        }
+    }
+
+    let window = match builder.build() {
+        Ok(w) => w,
+        Err(e) => {
+            if let Ok(mut pending) = state.pending_files_by_window.lock() {
+                pending.remove(&label);
+            }
+            return Err(format!("Failed to create window '{label}': {e}"));
+        }
+    };
+
+    if let WindowSpawnPlacement::Physical {
+        x,
+        y,
+        width,
+        height,
+        is_maximized,
+    } = placement
+    {
+        let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+        let _ = window.set_size(Size::Physical(PhysicalSize::new(width, height)));
+        if is_maximized {
+            let _ = window.maximize();
+        }
+    }
+
+    attach_close_guard(&window);
+    let _ = window.show();
+
+    Ok(window)
+}
+
+fn spawn_hezpdf_window_at_bounds(
+    app: &tauri::AppHandle,
+    initial_files: Vec<PendingWindowFile>,
+    bounds: SavedWindowBounds,
+) -> Result<(), String> {
+    let width = bounds.width.max(640);
+    let height = bounds.height.max(480);
+
+    let monitors = app.available_monitors().unwrap_or_default();
+    let bx0 = bounds.x as i64;
+    let by0 = bounds.y as i64;
+    let bx1 = bx0 + width as i64;
+    let by1 = by0 + height as i64;
+
+    let intersects_any = monitors.iter().any(|m| {
+        let work = m.work_area();
+        let wx0 = work.position.x as i64;
+        let wy0 = work.position.y as i64;
+        let wx1 = wx0 + work.size.width as i64;
+        let wy1 = wy0 + work.size.height as i64;
+        bx0 < wx1 && bx1 > wx0 && by0 < wy1 && by1 > wy0
+    });
+
+    let (x, y) = if intersects_any {
+        (bounds.x, bounds.y)
+    } else if let Some(primary) = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| monitors.into_iter().next())
+    {
+        let work = primary.work_area();
+        let wx0 = work.position.x as i64;
+        let wy0 = work.position.y as i64;
+        let max_x = (wx0 + work.size.width as i64 - width as i64).max(wx0);
+        let max_y = (wy0 + work.size.height as i64 - height as i64).max(wy0);
+        (
+            bx0.clamp(wx0, max_x) as i32,
+            by0.clamp(wy0, max_y) as i32,
+        )
+    } else {
+        (bounds.x, bounds.y)
+    };
+
+    spawn_hezpdf_window_with_placement(
+        app,
+        initial_files,
+        WindowSpawnPlacement::Physical {
+            x,
+            y,
+            width,
+            height,
+            is_maximized: bounds.is_maximized,
+        },
+    )?;
+
+    Ok(())
+}
+
+pub fn spawn_hezpdf_window(
+    app: &tauri::AppHandle,
+    source_window: Option<&WebviewWindow>,
+    initial_files: Vec<PendingWindowFile>,
+    drop_at_cursor: bool,
+) -> Result<WebviewWindow, String> {
     let (width, height, position) = if let Some(src) = source_window {
         let src_scale = src.scale_factor().unwrap_or(1.0);
         let (mut w, mut h) = src
@@ -733,46 +932,15 @@ pub fn spawn_hezpdf_window(
         (1280.0, 800.0, None)
     };
 
-    if !initial_files.is_empty() {
-        for file in &mut initial_files {
-            file.target_current_window = true;
-            if file.source_kind.is_empty() {
-                file.source_kind = "os".to_string();
-            }
-        }
-        let mut pending = state
-            .pending_files_by_window
-            .lock()
-            .map_err(|_| "Failed to lock pending_files_by_window".to_string())?;
-        pending.insert(label.clone(), initial_files);
-    }
-
-    let mut builder =
-        WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
-            .title("HezPDF")
-            .decorations(false)
-            .resizable(true)
-            .visible(false)
-            .inner_size(width, height);
-
-    if let Some((x, y)) = position {
-        builder = builder.position(x, y);
-    }
-
-    let window = match builder.build() {
-        Ok(w) => w,
-        Err(e) => {
-            if let Ok(mut pending) = state.pending_files_by_window.lock() {
-                pending.remove(&label);
-            }
-            return Err(format!("Failed to create window '{label}': {e}"));
-        }
-    };
-
-    attach_close_guard(&window);
-    let _ = window.show();
-
-    Ok(window)
+    spawn_hezpdf_window_with_placement(
+        app,
+        initial_files,
+        WindowSpawnPlacement::Logical {
+            width,
+            height,
+            position,
+        },
+    )
 }
 
 #[tauri::command]
@@ -922,6 +1090,9 @@ async fn desktop_stage_transfer_file(request: tauri::ipc::Request<'_>) -> Result
 
 #[tauri::command]
 fn desktop_delete_transfer_file(path: String) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Ok(());
+    }
     let dir = temp_transfer_dir();
     if !dir.exists() {
         return Ok(());
@@ -932,14 +1103,20 @@ fn desktop_delete_transfer_file(path: String) -> Result<(), String> {
     }
     let canon_dir = std::fs::canonicalize(&dir)
         .map_err(|e| format!("Failed to resolve temp transfer directory: {e}"))?;
-    let canon_target = std::fs::canonicalize(&target)
-        .map_err(|e| format!("Failed to resolve transfer file path: {e}"))?;
+    let canon_target = match std::fs::canonicalize(&target) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Failed to resolve transfer file path: {e}")),
+    };
     if !canon_target.starts_with(&canon_dir) || canon_target == canon_dir {
         return Err("Refusing to delete file outside HezPDF-Transfer directory".to_string());
     }
     if canon_target.is_file() {
-        std::fs::remove_file(&canon_target)
-            .map_err(|e| format!("Failed to delete temp transfer file: {e}"))?;
+        match std::fs::remove_file(&canon_target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to delete temp transfer file: {e}")),
+        }
     }
     Ok(())
 }
@@ -951,7 +1128,8 @@ fn incoming_file_to_pending(
 ) -> Result<PendingWindowFile, String> {
     let normalized_path = file.path.filter(|p| !p.trim().is_empty());
     let normalized_transfer_path = file.transfer_path.filter(|p| !p.trim().is_empty());
-    let delete_after_read = normalized_transfer_path.is_some();
+    let delete_after_read =
+        normalized_transfer_path.is_some() && !file.retain_transfer_file.unwrap_or(false);
     let bytes = if normalized_path.is_some() || normalized_transfer_path.is_some() {
         Vec::new()
     } else if let Some(ref b64) = file.bytes_base64 {
@@ -966,6 +1144,8 @@ fn incoming_file_to_pending(
         path: normalized_path,
         transfer_path: normalized_transfer_path,
         delete_after_read,
+        retain_transfer_file: file.retain_transfer_file,
+        insert_at_tab_index: file.insert_at_tab_index,
         name: file.name,
         bytes,
         target_current_window: true,
@@ -973,6 +1153,113 @@ fn incoming_file_to_pending(
         drop_position,
         tab_state_json: file.tab_state_json,
     })
+}
+
+fn same_primary_file(a: &IncomingNewWindowFile, b: &IncomingNewWindowFile) -> bool {
+    match (
+        a.path.as_deref().and_then(normalize_tracked_path),
+        b.path.as_deref().and_then(normalize_tracked_path),
+    ) {
+        (Some(pa), Some(pb)) => pa == pb,
+        _ => a.name == b.name,
+    }
+}
+
+#[tauri::command]
+fn desktop_get_window_snapshot_info(window: WebviewWindow) -> Result<WindowSnapshotInfoDto, String> {
+    Ok(WindowSnapshotInfoDto {
+        label: window.label().to_string(),
+        bounds: capture_window_bounds(&window)?,
+    })
+}
+
+#[tauri::command]
+fn desktop_record_closed_window(
+    state: State<'_, DesktopAppState>,
+    bounds: SavedWindowBounds,
+    files: Vec<IncomingNewWindowFile>,
+) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let evicted = {
+        let mut closed = state
+            .closed_windows
+            .lock()
+            .map_err(|_| "Failed to lock closed_windows".to_string())?;
+        closed.push(ClosedWindowSnapshot { bounds, files });
+        if closed.len() > 8 {
+            Some(closed.remove(0))
+        } else {
+            None
+        }
+    };
+    if let Some(evicted_snapshot) = evicted {
+        for file in evicted_snapshot.files {
+            if let Some(tp) = file.transfer_path {
+                if !tp.trim().is_empty() {
+                    let _ = desktop_delete_transfer_file(tp);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn desktop_get_closed_window_count(state: State<'_, DesktopAppState>) -> usize {
+    state.closed_windows.lock().map(|v| v.len()).unwrap_or(0)
+}
+
+#[tauri::command]
+async fn desktop_restore_last_closed_window(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopAppState>,
+) -> Result<bool, String> {
+    let snapshot = {
+        let mut closed = state
+            .closed_windows
+            .lock()
+            .map_err(|_| "Failed to lock closed_windows".to_string())?;
+        closed.pop()
+    };
+    let Some(snapshot) = snapshot else {
+        return Ok(false);
+    };
+    let mut pending_files = Vec::with_capacity(snapshot.files.len());
+    for file in snapshot.files {
+        pending_files.push(incoming_file_to_pending(file, "restore", None)?);
+    }
+    spawn_hezpdf_window_at_bounds(&app, pending_files, snapshot.bounds)?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn desktop_restore_window_at_bounds(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopAppState>,
+    bounds: SavedWindowBounds,
+    files: Vec<IncomingNewWindowFile>,
+) -> Result<bool, String> {
+    if let Some(primary) = files.first() {
+        let mut closed = state
+            .closed_windows
+            .lock()
+            .map_err(|_| "Failed to lock closed_windows".to_string())?;
+        if let Some(top) = closed.last() {
+            if let Some(top_primary) = top.files.first() {
+                if same_primary_file(top_primary, primary) {
+                    closed.pop();
+                }
+            }
+        }
+    }
+    let mut pending_files = Vec::with_capacity(files.len());
+    for file in files {
+        pending_files.push(incoming_file_to_pending(file, "undo-restore", None)?);
+    }
+    spawn_hezpdf_window_at_bounds(&app, pending_files, bounds)?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -1015,6 +1302,26 @@ async fn desktop_drop_tab_into_window(
 }
 
 #[tauri::command]
+async fn desktop_restore_tab_to_window(
+    app: tauri::AppHandle,
+    target_label: String,
+    file: IncomingNewWindowFile,
+    insert_at_index: Option<usize>,
+) -> Result<bool, String> {
+    let Some(target_wv) = app.get_webview_window(&target_label) else {
+        return Ok(false);
+    };
+    let mut pending_file = incoming_file_to_pending(file, "undo-restore", None)?;
+    pending_file.target_current_window = true;
+    pending_file.delete_after_read = true;
+    pending_file.retain_transfer_file = Some(false);
+    pending_file.insert_at_tab_index = insert_at_index;
+    queue_pending_entries_and_notify(&app, &target_label, vec![pending_file]);
+    let _ = target_wv.set_focus();
+    Ok(true)
+}
+
+#[tauri::command]
 fn desktop_take_pending_open_files(
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
@@ -1039,6 +1346,8 @@ fn desktop_take_pending_open_files(
                 path: f.path,
                 transfer_path: f.transfer_path,
                 delete_after_read: f.delete_after_read,
+                retain_transfer_file: f.retain_transfer_file,
+                insert_at_tab_index: f.insert_at_tab_index,
                 name: f.name,
                 bytes,
                 target_current_window: f.target_current_window,
@@ -1581,6 +1890,15 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
       }
       const name = item.name || (path ? basename(path) : 'document.pdf');
       const entry = { path, name, bytes };
+      if (typeof item.transferPath === 'string' && item.transferPath.trim()) {
+        entry.transferPath = item.transferPath;
+      }
+      if (typeof item.retainTransferFile === 'boolean') {
+        entry.retainTransferFile = item.retainTransferFile;
+      }
+      if (typeof item.insertAtTabIndex === 'number' && Number.isFinite(item.insertAtTabIndex)) {
+        entry.insertAtTabIndex = item.insertAtTabIndex;
+      }
       if (typeof item.tabStateJson === 'string') {
         entry.tabStateJson = item.tabStateJson;
       }
@@ -1752,7 +2070,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
               console.error('Failed to read staged transfer file:', transferPath, err);
               continue;
             } finally {
-              if (item.deleteAfterRead !== false) {
+              if (item.deleteAfterRead !== false && item.retainTransferFile !== true) {
                 tauriInvoke('desktop_delete_transfer_file', { path: transferPath }).catch((err) => {
                   console.error('Failed to delete transfer file:', err);
                 });
@@ -1779,6 +2097,9 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
             path,
             name,
             bytes,
+            transferPath: transferPath || undefined,
+            retainTransferFile: typeof item.retainTransferFile === 'boolean' ? item.retainTransferFile : undefined,
+            insertAtTabIndex: typeof item.insertAtTabIndex === 'number' ? item.insertAtTabIndex : undefined,
             tabStateJson: typeof item.tabStateJson === 'string' ? item.tabStateJson : undefined,
             targetCurrentWindow: Boolean(item.targetCurrentWindow),
             sourceKind: item.sourceKind || 'os',
@@ -1823,7 +2144,12 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
           currentTarget = targetCurrent;
           currentSourceKind = sourceKind;
           currentDropPosition = dropPosition;
-          currentBatch.push({ path: item.path, name: item.name, bytes: item.bytes });
+          const batchEntry = { path: item.path, name: item.name, bytes: item.bytes };
+          if (item.transferPath) batchEntry.transferPath = item.transferPath;
+          if (typeof item.retainTransferFile === 'boolean') batchEntry.retainTransferFile = item.retainTransferFile;
+          if (typeof item.insertAtTabIndex === 'number') batchEntry.insertAtTabIndex = item.insertAtTabIndex;
+          if (typeof item.tabStateJson === 'string') batchEntry.tabStateJson = item.tabStateJson;
+          currentBatch.push(batchEntry);
         }
         emitBatch();
       })
@@ -2495,6 +2821,12 @@ pub fn run() {
             desktop_stage_transfer_file,
             desktop_delete_transfer_file,
             desktop_get_window_count,
+            desktop_get_window_snapshot_info,
+            desktop_record_closed_window,
+            desktop_get_closed_window_count,
+            desktop_restore_last_closed_window,
+            desktop_restore_window_at_bounds,
+            desktop_restore_tab_to_window,
             desktop_take_pending_open_files,
             desktop_fs::desktop_open_file_dialog,
             desktop_fs::desktop_read_file_bytes,
