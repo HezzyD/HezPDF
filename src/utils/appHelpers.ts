@@ -9,6 +9,7 @@ import {
   PageQueue,
   PdfAnnotation,
   PredefinedStamp,
+  RevDateModalState,
   ToolId,
   UndoHistoryEntry,
   isStructuralUndoPayload,
@@ -540,9 +541,20 @@ export type PendingCloseAction =
       dirtyTabIds: string[];
     };
 
+export const DEFAULT_REV_DATE_MODAL_STATE: RevDateModalState = {
+  open: false,
+  targetPage: null,
+  isPinned: false,
+  isMinimized: false,
+  isMaximized: false,
+  bounds: null,
+  rememberedView: null,
+};
+
 export interface TabScopedUiState {
   pagesPanelOpen: boolean;
   pageQueueOpen: boolean;
+  revDateModalState: RevDateModalState;
   emailModalOpen: boolean;
   rotateModalOpen: boolean;
   pageModalMode: 'insert' | 'delete' | 'extract' | null;
@@ -568,6 +580,7 @@ export interface TabScopedUiState {
 export const DEFAULT_TAB_SCOPED_UI: TabScopedUiState = {
   pagesPanelOpen: false,
   pageQueueOpen: false,
+  revDateModalState: DEFAULT_REV_DATE_MODAL_STATE,
   emailModalOpen: false,
   rotateModalOpen: false,
   pageModalMode: null,

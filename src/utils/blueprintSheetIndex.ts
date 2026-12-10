@@ -121,7 +121,7 @@ export interface RunNeighborGuidedTitleBlockOcrOptions {
   ensurePdfJsDoc?: () => Promise<PDFDocumentProxy | null>;
 }
 
-interface TitleBlockRegionBox {
+export interface TitleBlockRegionBox {
   xPt: number;
   yPt: number;
   wPt: number;
@@ -1049,6 +1049,38 @@ export function getBlueprintSidebarCropFraction(
   );
   const frac = (safeW - sidebarLeftPt) / safeW;
   return Math.max(0.06, Math.min(0.22, frac));
+}
+
+/**
+ * Pure in-memory lookup returning the cached `sheetNumberBox` (if available for this page)
+ * along with the detected right-edge title-block sidebar left boundary in PDF points.
+ */
+export function getCachedBlueprintSheetNumberBox(
+  tabId: string,
+  revision: number,
+  pageNumber: number,
+  pageW: number,
+  pageH: number
+): {
+  sheetNumberBox: TitleBlockRegionBox | null;
+  sidebarLeftPt: number;
+} {
+  const safeW = Math.max(1, pageW);
+  const safeH = Math.max(1, pageH);
+  const entry = getOrCreateEntry(tabId, revision);
+  const region = entry.titleBlockRegionsByPage.get(pageNumber);
+  const sidebarLeftPt = resolveCachedSidebarLeftBoundary(
+    tabId,
+    revision,
+    0,
+    safeW,
+    safeH,
+    entry
+  );
+  return {
+    sheetNumberBox: region?.sheetNumberBox ?? null,
+    sidebarLeftPt,
+  };
 }
 
 function convertHubItemsToRawTextItems(pageData: PageUniversalData): RawTransformedTextItem[] {

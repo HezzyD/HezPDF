@@ -3,13 +3,12 @@ import {
   Check,
   ChevronDown,
   Copy,
-  Eye,
-  EyeOff,
   FileOutput,
   FileText,
   FolderPlus,
   GripHorizontal,
   Keyboard,
+  Minus,
   Pencil,
   Plus,
   Printer,
@@ -539,13 +538,13 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
                 title={isCollapsed ? 'Expand Page Queue widget' : 'Collapse Page Queue widget'}
                 aria-label={isCollapsed ? 'Expand Page Queue widget' : 'Collapse Page Queue widget'}
                 aria-pressed={isCollapsed}
-                className={`p-1 rounded border transition-colors ${
+                className={`p-1 rounded transition-colors ${
                   isCollapsed
-                    ? 'bg-blue-600 text-white border-blue-500'
-                    : 'bg-slate-800 text-slate-300 border-slate-600 hover:text-white hover:bg-slate-700'
+                    ? 'bg-slate-700 text-white hover:bg-slate-600'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-700'
                 }`}
               >
-                {isCollapsed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                <Minus className="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
