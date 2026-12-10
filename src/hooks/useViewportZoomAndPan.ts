@@ -14,6 +14,7 @@ import {
   saveInspectZoomSettings,
 } from '../utils/settingsPersistence';
 import { computeInspectZoomScale, pageRenderCache } from '../utils/pageRenderCache';
+import { computeWheelZoomScale } from '../utils/viewportZoomMath';
 
 export interface ViewportZoomAndPanDelegates {
   scheduleDebouncedViewHistoryCapture: () => void;
@@ -943,10 +944,8 @@ export function useViewportZoomAndPan({
       e.preventDefault();
 
       const oldScale = scaleRef.current;
-      const rawFactor = Math.exp(-e.deltaY * 0.0022);
-      const factor = Math.max(0.75, Math.min(1.35, rawFactor));
       const minManual = getMinManualScale();
-      const nextScale = Number(Math.max(minManual, Math.min(32.0, oldScale * factor)).toFixed(3));
+      const nextScale = computeWheelZoomScale(oldScale, e.deltaY, minManual, 32.0);
       if (Math.abs(nextScale - oldScale) < 0.0005) return;
 
       const rect = vp.getBoundingClientRect();
