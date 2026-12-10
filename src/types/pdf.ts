@@ -922,6 +922,15 @@ export interface PdfDocumentTab {
   updatedAt: number;
 }
 
+export interface ClosedTabHistoryEntry {
+  key: string;
+  tabId: string;
+  fileName: string;
+  filePath: string | null;
+  fallbackBytes?: Uint8Array | null;
+  closedAt: number;
+}
+
 export interface QuickTagSettings {
   topMarginPt: number; // Distance from upright page top edge in PDF points (default 36 = 0.5 in)
   unit: 'in' | 'pt';

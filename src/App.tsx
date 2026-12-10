@@ -45,6 +45,7 @@ import {
   PageQueue,
   PdfAnnotation,
   PdfDocumentTab,
+  ClosedTabHistoryEntry,
   PendingCursorPaste,
   PredefinedStamp,
   QuickTagSettings,
@@ -655,11 +656,30 @@ export default function App() {
     top: number;
   } | null>(null);
   const [tabContextMenu, setTabContextMenu] = useState<{
-    tabId: string;
+    tabId: string | null;
     filePath: string | null;
     left: number;
     top: number;
   } | null>(null);
+  const [closedTabsHistory, setClosedTabsHistory] = useState<ClosedTabHistoryEntry[]>([]);
+  const reopenableClosedTabs = useMemo(() => {
+    if (closedTabsHistory.length === 0) return [];
+    const openPathSet = new Set<string>();
+    const openTabIdSet = new Set<string>();
+    for (const tab of docTabs) {
+      openTabIdSet.add(tab.id);
+      if (tab.filePath && tab.filePath.trim()) {
+        openPathSet.add(tab.filePath.trim().toLowerCase());
+      }
+    }
+    return closedTabsHistory.filter((entry) => {
+      if (openTabIdSet.has(entry.tabId)) return false;
+      if (entry.filePath && entry.filePath.trim()) {
+        if (openPathSet.has(entry.filePath.trim().toLowerCase())) return false;
+      }
+      return true;
+    });
+  }, [closedTabsHistory, docTabs]);
   const tabStripContainerRef = useRef<HTMLDivElement | null>(null);
   const tabElementRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [tabDragVisual, setTabDragVisual] = useState<{
@@ -4752,19 +4772,27 @@ export default function App() {
           const shouldDetach = pastDown || pastLeft || pastRight;
 
           if (shouldDetach) {
-            drag.isDetaching = true;
-            setTabDragVisual({ tabId: drag.tabId, offsetX: 0, isDetaching: true });
-            setTabDetachPreview({
-              tabId: drag.tabId,
-              fileName: drag.fileName,
-              x: moveEvent.clientX,
-              y: moveEvent.clientY,
-            });
+            if (!drag.isDetaching) {
+              drag.isDetaching = true;
+              const draggedTabObj = docTabsRef.current.find((t) => t.id === drag.tabId);
+              const tabFileName = draggedTabObj?.fileName || drag.fileName || 'Document.pdf';
+              void getDesktopBridge()?.showTabDetachGhost?.(tabFileName);
+              setTabDragVisual({ tabId: drag.tabId, offsetX: 0, isDetaching: true });
+            }
+            if (!getDesktopBridge()?.showTabDetachGhost) {
+              setTabDetachPreview({
+                tabId: drag.tabId,
+                fileName: drag.fileName,
+                x: moveEvent.clientX,
+                y: moveEvent.clientY,
+              });
+            }
             return;
           }
 
           if (drag.isDetaching) {
             drag.isDetaching = false;
+            void getDesktopBridge()?.hideTabDetachGhost?.();
             setTabDetachPreview(null);
           }
         }
@@ -4871,8 +4899,11 @@ export default function App() {
         window.removeEventListener('pointerup', onPointerUp);
         window.removeEventListener('pointercancel', onPointerCancel);
         window.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('blur', onWindowBlur);
         tabPointerCleanupRef.current = null;
         tabPointerDragRef.current = null;
+
+        void getDesktopBridge()?.hideTabDetachGhost?.();
 
         if (drag.isDragging) {
           document.body.style.userSelect = drag.prevBodyUserSelect;
@@ -4902,6 +4933,7 @@ export default function App() {
 
       const onPointerUp = (upEvent: PointerEvent) => finishDrag(upEvent, false);
       const onPointerCancel = (cancelEvent: PointerEvent) => finishDrag(cancelEvent, true);
+      const onWindowBlur = () => finishDrag(undefined, true);
       const onKeyDown = (keyEvent: KeyboardEvent) => {
         if (keyEvent.key !== 'Escape') return;
         const drag = tabPointerDragRef.current;
@@ -4915,6 +4947,7 @@ export default function App() {
       window.addEventListener('pointerup', onPointerUp);
       window.addEventListener('pointercancel', onPointerCancel);
       window.addEventListener('keydown', onKeyDown, true);
+      window.addEventListener('blur', onWindowBlur);
       tabPointerCleanupRef.current = () => finishDrag(undefined, true);
     },
     [buildActiveTabSnapshot]
@@ -5147,6 +5180,39 @@ export default function App() {
     setSelectedAnnotationIds,
   ]);
 
+  const recordClosedTabs = useCallback((closedTabs: PdfDocumentTab[]) => {
+    const now = Date.now();
+    const newEntries: ClosedTabHistoryEntry[] = [];
+    const seenBatchKeys = new Set<string>();
+    // Walk in reverse so the last/rightmost closed tab sits at the top of history
+    for (let i = closedTabs.length - 1; i >= 0; i--) {
+      const tab = closedTabs[i];
+      if (!tab) continue;
+      const trimmedPath = tab.filePath?.trim() || null;
+      const rawBytes = tab.pdfBytes ?? tab.originalRawPdfBytes ?? null;
+      // Ignore blank placeholder tabs (e.g. empty "New Tab")
+      if (!rawBytes && !trimmedPath) continue;
+      const key = trimmedPath ? `path:${trimmedPath.toLowerCase()}` : `tab:${tab.id}`;
+      if (seenBatchKeys.has(key)) continue;
+      seenBatchKeys.add(key);
+      newEntries.push({
+        key,
+        tabId: tab.id,
+        fileName:
+          tab.fileName ||
+          (trimmedPath ? trimmedPath.split(/[\\/]/).pop() || 'Document.pdf' : 'Document.pdf'),
+        filePath: trimmedPath,
+        fallbackBytes: trimmedPath ? null : rawBytes ? new Uint8Array(rawBytes) : null,
+        closedAt: now,
+      });
+    }
+    if (newEntries.length === 0) return;
+    setClosedTabsHistory((prev) => {
+      const filteredPrev = prev.filter((item) => !seenBatchKeys.has(item.key));
+      return [...newEntries, ...filteredPrev].slice(0, 20);
+    });
+  }, []);
+
   // Immediately close a document tab and activate neighbor or return to clean landing drop zone
   const executeCloseDocTab = useCallback(
     (tabId: string) => {
@@ -5154,6 +5220,7 @@ export default function App() {
       const idx = currentList.findIndex((t) => t.id === tabId);
       if (idx === -1) return;
 
+      recordClosedTabs([currentList[idx]]);
       cleanupClosedTabResources([tabId]);
       const remaining = currentList.filter((t) => t.id !== tabId);
       docTabsRef.current = remaining;
@@ -5199,6 +5266,7 @@ export default function App() {
       buildActiveTabSnapshot,
       cleanupClosedTabResources,
       hydrateTabToWorkspace,
+      recordClosedTabs,
       resetWorkspaceToCleanEmpty,
     ]
   );
@@ -5214,6 +5282,7 @@ export default function App() {
       const closedIdSet = new Set(tabsToClose.map((t) => t.id));
       const remaining = currentList.slice(0, anchorIdx + 1);
 
+      recordClosedTabs(tabsToClose);
       cleanupClosedTabResources(tabsToClose.map((t) => t.id));
 
       docTabsRef.current = remaining;
@@ -5235,7 +5304,7 @@ export default function App() {
         );
       }
     },
-    [buildActiveTabSnapshot, cleanupClosedTabResources, hydrateTabToWorkspace]
+    [buildActiveTabSnapshot, cleanupClosedTabResources, hydrateTabToWorkspace, recordClosedTabs]
   );
 
   // Immediately batch-close every tab except keepTabId with full per-tab resource cleanup
@@ -5250,6 +5319,7 @@ export default function App() {
       const closedIdSet = new Set(tabsToClose.map((t) => t.id));
       const remaining = [keepTab];
 
+      recordClosedTabs(tabsToClose);
       cleanupClosedTabResources(tabsToClose.map((t) => t.id));
 
       docTabsRef.current = remaining;
@@ -5264,7 +5334,7 @@ export default function App() {
         hydrateTabToWorkspace(keepTab);
       }
     },
-    [buildActiveTabSnapshot, cleanupClosedTabResources, hydrateTabToWorkspace]
+    [buildActiveTabSnapshot, cleanupClosedTabResources, hydrateTabToWorkspace, recordClosedTabs]
   );
 
   // Immediately batch-close all open tabs and reset workspace to clean empty landing state
@@ -5273,6 +5343,7 @@ export default function App() {
     if (currentList.length === 0) return;
     if (currentList.length === 1 && !currentList[0]?.pdfBytes) return;
 
+    recordClosedTabs(currentList);
     cleanupClosedTabResources(currentList.map((t) => t.id));
 
     docTabsRef.current = [];
@@ -5294,7 +5365,12 @@ export default function App() {
     } else {
       resetWorkspaceToCleanEmpty();
     }
-  }, [buildActiveTabSnapshot, cleanupClosedTabResources, resetWorkspaceToCleanEmpty]);
+  }, [
+    buildActiveTabSnapshot,
+    cleanupClosedTabResources,
+    recordClosedTabs,
+    resetWorkspaceToCleanEmpty,
+  ]);
 
   // Guarded tab-close handlers that open the 3-button Save / Don't Save / Cancel modal if closing dirty tab(s)
   const handleCloseDocTab = useCallback(
@@ -8164,6 +8240,50 @@ export default function App() {
       return;
     }
     await openIncomingPdfSources(validSources, { sourceKind, forceCurrentWindow });
+  };
+
+  // Reopen a recently closed document tab in the current window via the app's existing open-file pipeline
+  const handleReopenClosedTab = async (entry?: ClosedTabHistoryEntry) => {
+    const target = entry ?? reopenableClosedTabs[0];
+    if (!target) return;
+
+    const desktop = getDesktopBridge();
+    if (target.filePath && desktop?.readFileFromPath) {
+      setClosedTabsHistory((prev) => prev.filter((item) => item.key !== target.key));
+      try {
+        await handleOpenDesktopFiles(
+          [{ path: target.filePath, name: target.fileName }],
+          'import',
+          true
+        );
+      } catch (err) {
+        console.error('Failed to reopen closed tab from path:', err);
+        showToast(`Could not reopen "${target.fileName}".`);
+      }
+      return;
+    }
+
+    if (target.fallbackBytes && target.fallbackBytes.byteLength > 0) {
+      setClosedTabsHistory((prev) => prev.filter((item) => item.key !== target.key));
+      try {
+        await openIncomingPdfSources(
+          [
+            {
+              name: target.fileName,
+              bytes: new Uint8Array(target.fallbackBytes),
+              filePath: target.filePath,
+            },
+          ],
+          { sourceKind: 'import', forceCurrentWindow: true }
+        );
+      } catch (err) {
+        console.error('Failed to reopen closed tab from bytes:', err);
+        showToast(`Could not reopen "${target.fileName}".`);
+      }
+      return;
+    }
+
+    showToast(`Unable to reopen "${target.fileName}" — original file is unavailable.`);
   };
 
   const handleDesktopOpenFileRequestRef = useRef<
@@ -11103,6 +11223,8 @@ export default function App() {
         setTabModeMenu={setTabModeMenu}
         tabContextMenu={tabContextMenu}
         setTabContextMenu={setTabContextMenu}
+        reopenableClosedTabs={reopenableClosedTabs}
+        handleReopenClosedTab={handleReopenClosedTab}
         openFileInputRef={openFileInputRef}
         insertFileInputRef={insertFileInputRef}
         pendingInsertPlacement={pendingInsertPlacement}
