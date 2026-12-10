@@ -1039,6 +1039,29 @@ export function stripInsertRestoreMetaFromTabStateJson(raw?: string | null): {
   return { cleanedTabStateJson, insertRestoreMeta: meta };
 }
 
+export interface RevDateModalBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface RevDateRememberedView {
+  zoom: number;
+  normCenterX: number;
+  normCenterY: number;
+}
+
+export interface RevDateModalState {
+  open: boolean;
+  targetPage: number | null;
+  isPinned: boolean;
+  isMinimized: boolean;
+  isMaximized: boolean;
+  bounds: RevDateModalBounds | null;
+  rememberedView: RevDateRememberedView | null;
+}
+
 export interface PdfDocumentTab {
   id: string;
   fileName: string;
@@ -1070,6 +1093,7 @@ export interface PdfDocumentTab {
   hasHezDistanceScale?: boolean;
   viewMode?: DocumentViewMode;
   viewModeUserOverridden?: boolean;
+  revDateModalState?: RevDateModalState;
   isLoading?: boolean;
   createdAt: number;
   updatedAt: number;

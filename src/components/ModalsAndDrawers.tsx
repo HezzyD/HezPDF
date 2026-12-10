@@ -52,6 +52,7 @@ import {
   Gauge,
   Activity,
   FolderOutput,
+  Minus,
   Minimize2,
   Paperclip,
   Cpu,
@@ -10272,32 +10273,6 @@ export const SavedTextFloatingWidget: React.FC<{
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            disabled={!isArmedForPlacement}
-            onClick={() => {
-              if (!isArmedForPlacement) return;
-              setIsCollapsedToBar((prev) => !prev);
-            }}
-            title={
-              !isArmedForPlacement
-                ? 'Select saved text to arm placement, then click the eye icon to collapse menu to the top bar'
-                : effectiveCollapsed
-                ? 'Expand Saved Text menu'
-                : 'Collapse menu to top bar while armed for placement'
-            }
-            aria-label={effectiveCollapsed ? 'Expand Saved Text menu' : 'Collapse Saved Text menu to top bar'}
-            aria-pressed={effectiveCollapsed}
-            className={`p-1 rounded border transition-colors ${
-              !isArmedForPlacement
-                ? 'bg-slate-100 text-slate-300 border-slate-200 cursor-not-allowed'
-                : effectiveCollapsed
-                ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
-                : 'bg-white text-slate-600 border-slate-300 hover:text-blue-700 hover:border-blue-300 hover:bg-blue-50'
-            }`}
-          >
-            {effectiveCollapsed ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-          </button>
-          <button
-            type="button"
             onClick={onTogglePin}
             title={
               isPinned
@@ -10324,9 +10299,35 @@ export const SavedTextFloatingWidget: React.FC<{
           )}
           <button
             type="button"
+            disabled={!isArmedForPlacement}
+            onClick={() => {
+              if (!isArmedForPlacement) return;
+              setIsCollapsedToBar((prev) => !prev);
+            }}
+            title={
+              !isArmedForPlacement
+                ? 'Select saved text to arm placement, then click minimize to collapse menu to the top bar'
+                : effectiveCollapsed
+                ? 'Expand Saved Text menu'
+                : 'Collapse menu to top bar while armed for placement'
+            }
+            aria-label={effectiveCollapsed ? 'Expand Saved Text menu' : 'Collapse Saved Text menu to top bar'}
+            aria-pressed={effectiveCollapsed}
+            className={`p-0.5 rounded transition-colors ${
+              !isArmedForPlacement
+                ? 'text-slate-300 cursor-not-allowed'
+                : effectiveCollapsed
+                ? 'bg-slate-200/90 text-slate-900 hover:bg-slate-300/80'
+                : 'text-slate-500 hover:text-slate-900 hover:bg-slate-200/80'
+            }`}
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
             onClick={onClose}
             title="Close Saved Text menu"
-            className="p-0.5 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/80"
+            className="p-0.5 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/80 transition-colors"
           >
             <X className="w-3.5 h-3.5" />
           </button>

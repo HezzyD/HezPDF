@@ -50,6 +50,7 @@ import {
   PendingCursorPaste,
   PredefinedStamp,
   QuickTagSettings,
+  RevDateModalState,
   RibbonTab,
   PrintHistoryEntry,
   SavedTextEntry,
@@ -207,7 +208,11 @@ import {
   invalidateDocSnapTargets,
   setSnapTargetRamPageCap,
 } from './utils/snapTargetQueue';
-import { pageRenderCache } from './utils/pageRenderCache';
+import {
+  computeInspectZoomScale,
+  pageRenderCache,
+  resolveInspectBackingScale,
+} from './utils/pageRenderCache';
 import {
   deleteUndoBlobs,
   deleteUndoBlobsForTab,
@@ -237,6 +242,7 @@ import { RibbonToolbar, isCreationToolId } from './components/RibbonToolbar';
 import { TopHeaderAndTabStrip } from './components/TopHeaderAndTabStrip';
 import { PdfPageCanvas } from './components/PdfPageCanvas';
 import { CachedGroupThumbnail, PagesFloatingPanel } from './components/PagesFloatingPanel';
+import { RevisionDateModal } from './components/RevisionDateModal';
 import { PageQueueWidget } from './components/PageQueueWidget';
 import { UiSnapSeamOverlay } from './components/UiSnapSeamOverlay';
 import { PageSizePillPopover, PageSizeSeamRow } from './components/PageSizeSeamPills';
@@ -421,6 +427,13 @@ export default function App() {
     (v) => setTabUiFieldForTab(activeDocTabIdRef.current, 'pagesPanelOpen', v),
     [setTabUiFieldForTab]
   );
+
+  const revDateModalState = activeTabUi.revDateModalState;
+  const setRevDateModalState: React.Dispatch<React.SetStateAction<RevDateModalState>> = useCallback(
+    (v) => setTabUiFieldForTab(activeDocTabIdRef.current, 'revDateModalState', v),
+    [setTabUiFieldForTab]
+  );
+  const [revDateLoadingPage, setRevDateLoadingPage] = useState<number | null>(null);
 
   const rotateModalOpen = activeTabUi.rotateModalOpen;
   const setRotateModalOpen: React.Dispatch<React.SetStateAction<boolean>> = useCallback(
@@ -2635,7 +2648,9 @@ export default function App() {
         target.closest('[data-pages-panel-trigger="true"]') ||
         target.closest('[data-pages-panel-search-trigger="true"]') ||
         target.closest('[data-page-queue-widget="true"]') ||
-        target.closest('[data-page-queue-trigger="true"]')
+        target.closest('[data-page-queue-trigger="true"]') ||
+        target.closest('[data-rev-date-modal="true"]') ||
+        target.closest('[data-rev-date-trigger="true"]')
       ) {
         return;
       }
@@ -2644,6 +2659,33 @@ export default function App() {
     window.addEventListener('mousedown', onMouseDown);
     return () => window.removeEventListener('mousedown', onMouseDown);
   }, [pagesPanelOpen, pagesPanelState.isPinned]);
+
+  // Revision Date modal: auto-close when unpinned and user clicks inside main PDF viewport or ribbon
+  useEffect(() => {
+    if (!revDateModalState.open || revDateModalState.isPinned) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (
+        target.closest('[data-rev-date-modal="true"]') ||
+        target.closest('[data-rev-date-trigger="true"]')
+      ) {
+        return;
+      }
+      const clickedMainViewport = Boolean(viewportRef.current && viewportRef.current.contains(target));
+      const clickedRibbon = Boolean(target.closest('[data-ui-snap-ribbon]'));
+      if (clickedMainViewport || clickedRibbon) {
+        setRevDateModalState((prev) => (prev.open ? { ...prev, open: false, isMinimized: false } : prev));
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    return () => window.removeEventListener('mousedown', onMouseDown);
+  }, [revDateModalState.open, revDateModalState.isPinned, setRevDateModalState, viewportRef]);
+
+  // Reset Rev. Date card loading spinner when switching tabs
+  useEffect(() => {
+    setRevDateLoadingPage(null);
+  }, [activeDocTabId]);
 
   // Close Pages panel cleanly if no document is open
   useEffect(() => {
@@ -3970,6 +4012,67 @@ export default function App() {
     }
     return map;
   }, [ocrBlocks]);
+
+  const handleOpenRevDateModal = useCallback(
+    (pageNum: number) => {
+      const tabId = activeDocTabIdRef.current;
+      if (!tabId) return;
+      const curState = (tabUiByTabIdRef.current[tabId] || DEFAULT_TAB_SCOPED_UI).revDateModalState;
+      const isSameOpenPage = curState.open && curState.targetPage === pageNum;
+      if (!isSameOpenPage) {
+        // Only show loading spinner if targetPage is not already cached in L1 at >= Inspect Zoom
+        const rev = pdfDocRevisionRef.current;
+        const dim = pageDimensionsRef.current[pageNum] || pageDimensionsRef.current[1];
+        const pageW = Math.max(1, dim?.width || 2592);
+        const pageH = Math.max(1, dim?.height || 1728);
+        const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+        const inspectScaleForCheck = computeInspectZoomScale(inspectZoomSettings.blueprint12ptPx);
+        const minBacking = resolveInspectBackingScale(inspectScaleForCheck, pageW, pageH, dpr) * dpr;
+        const hasImmediateCache = Boolean(
+          pageRenderCache.getL1EntryAtLeastScale(tabId, rev, pageNum, minBacking, 0.05)
+        );
+        setRevDateLoadingPage(hasImmediateCache ? null : pageNum);
+      }
+      setTabUiFieldForTab(tabId, 'revDateModalState', (prev) => ({
+        ...prev,
+        open: true,
+        targetPage: pageNum,
+        isMinimized: false,
+      }));
+    },
+    [setTabUiFieldForTab, inspectZoomSettings.blueprint12ptPx]
+  );
+
+  const handleMergeRevDateOcrBlocks = useCallback(
+    (tabId: string, pageNum: number, incomingBlocks: OcrResultBlock[]) => {
+      if (!tabId || incomingBlocks.length === 0) return;
+      const mergeInto = (existing: OcrResultBlock[]): OcrResultBlock[] => {
+        const existingIds = new Set(existing.map((b) => b.id));
+        const toAdd = incomingBlocks.filter(
+          (b) => b.pageNumber === pageNum && !existingIds.has(b.id)
+        );
+        return toAdd.length > 0 ? [...existing, ...toAdd] : existing;
+      };
+      if (activeDocTabIdRef.current === tabId) {
+        setOcrBlocks((prev) => mergeInto(prev));
+      }
+      setDocTabs((prevTabs) =>
+        prevTabs.map((t) => {
+          if (t.id !== tabId) return t;
+          const nextBlocks = mergeInto(t.ocrBlocks || []);
+          if (nextBlocks === t.ocrBlocks) return t;
+          const updatedTab: PdfDocumentTab = {
+            ...t,
+            ocrBlocks: nextBlocks,
+            updatedAt: Date.now(),
+          };
+          void savePersistedTabState(extractTabStateForStorage(updatedTab));
+          return updatedTab;
+        })
+      );
+    },
+    [setOcrBlocks]
+  );
 
   // Global UI interaction priority: pause background page caching for 1200ms on any click or keystroke
   useEffect(() => {
@@ -14054,8 +14157,35 @@ export default function App() {
           onExtractPage={(pageNum) => void handleExtractPages(String(pageNum), 'new-tab')}
           onDeletePage={(pageNum) => void handleDeletePages(String(pageNum))}
           onOpenExportIndividualPdfs={() => setExportIndividualModalState({ open: true })}
+          onOpenRevDateModal={viewMode === 'blueprint' ? handleOpenRevDateModal : undefined}
+          revDateLoadingPage={revDateLoadingPage}
+          revDateActivePage={revDateModalState.open ? revDateModalState.targetPage : null}
         />
       )}
+
+      {revDateModalState.open &&
+        revDateModalState.targetPage !== null &&
+        pdfBytes &&
+        docTabs.length > 0 &&
+        viewMode === 'blueprint' && (
+          <RevisionDateModal
+            key={`rev-date-modal-${activeDocTabId || 'no-tab'}`}
+            state={revDateModalState}
+            onUpdateState={setRevDateModalState}
+            activeDocTabId={activeDocTabId}
+            pdfDoc={pdfDoc}
+            pdfDocRevision={pdfDocRevision}
+            isDesktopPdfiumActive={isDesktopPdfiumActive}
+            pageDimensions={pageDimensions}
+            ocrBlocksByPage={ocrBlocksByPage}
+            mainZoomScale={scale}
+            inspectZoomSettings={inspectZoomSettings}
+            viewportRef={viewportRef}
+            tabStripContainerRef={tabStripContainerRef}
+            onLoadingPageChange={setRevDateLoadingPage}
+            onMergePageOcrBlocks={handleMergeRevDateOcrBlocks}
+          />
+        )}
 
       {pageQueueModeActive && pdfBytes && docTabs.length > 0 && (
         <PageQueueWidget

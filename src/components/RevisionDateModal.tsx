@@ -1,0 +1,1999 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
+import {
+  GripHorizontal,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Pin,
+  PinOff,
+  RotateCcw,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import type {
+  InspectZoomSettings,
+  OcrResultBlock,
+  PageDimension,
+  RevDateModalBounds,
+  RevDateModalState,
+  RevDateRememberedView,
+} from '../types/pdf';
+import {
+  getCachedBlueprintSheetMeta,
+  subscribeBlueprintSheetMeta,
+} from '../utils/blueprintSheetIndex';
+import { getOcrGeometryEngine } from '../utils/ocrEngine';
+import {
+  computeInspectZoomScale,
+  pageRenderCache,
+  resolveInspectBackingScale,
+} from '../utils/pageRenderCache';
+import { ensurePdfJsDoc } from '../utils/pdfJsLazyLoader';
+import {
+  computeFallbackFramingCenter,
+  computeMatchFramingCenter,
+  resolveTitleBlockSearchRegion,
+  runFastRevDateBackgroundSearch,
+  searchRevisionKeywordsInOcrBlocks,
+  type RevDateKeywordMatch,
+} from '../utils/revisionDateSearch';
+import {
+  getViewportAndRibbonBounds,
+  loadUiSnapSettings,
+} from '../utils/uiSnapRegistry';
+import { OverlayPortal } from '../utils/uiStacking';
+import { useUiPanelSnap } from '../hooks/useUiPanelSnap';
+
+const MODAL_ID = 'rev-date-modal';
+const HEADER_HEIGHT_PX = 36;
+const MIN_MODAL_WIDTH = 240;
+const MIN_MODAL_HEIGHT = 220;
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 8.0;
+
+type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+
+export interface RevisionDateModalProps {
+  state: RevDateModalState;
+  onUpdateState: (updater: (prev: RevDateModalState) => RevDateModalState) => void;
+  activeDocTabId: string | null;
+  pdfDoc: PDFDocumentProxy | null;
+  pdfDocRevision: number;
+  isDesktopPdfiumActive: boolean;
+  pageDimensions: Record<number, PageDimension>;
+  ocrBlocksByPage: Record<number, OcrResultBlock[]>;
+  mainZoomScale: number;
+  inspectZoomSettings: InspectZoomSettings;
+  viewportRef: React.RefObject<HTMLDivElement | null>;
+  tabStripContainerRef: React.RefObject<HTMLDivElement | null>;
+  onLoadingPageChange: (pageNum: number | null) => void;
+  onMergePageOcrBlocks: (tabId: string, pageNumber: number, newBlocks: OcrResultBlock[]) => void;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function getPdfViewportRect(viewportRef: React.RefObject<HTMLDivElement | null>): {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+} {
+  const el = viewportRef.current;
+  if (el) {
+    const r = el.getBoundingClientRect();
+    if (r.width > 50 && r.height > 50) {
+      return {
+        left: Math.round(r.left),
+        top: Math.round(r.top),
+        right: Math.round(r.right),
+        bottom: Math.round(r.bottom),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+      };
+    }
+  }
+  const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
+  return {
+    left: 0,
+    top: ribbonBottom,
+    right: vw,
+    bottom: vh,
+    width: vw,
+    height: Math.max(200, vh - ribbonBottom),
+  };
+}
+
+function getTabStripBottom(tabStripContainerRef: React.RefObject<HTMLDivElement | null>): number {
+  const el = tabStripContainerRef.current;
+  if (el) {
+    const r = el.getBoundingClientRect();
+    if (r.height > 0 && r.bottom > 0 && r.bottom < window.innerHeight * 0.5) {
+      return Math.round(r.bottom);
+    }
+  }
+  return 36;
+}
+
+export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
+  state,
+  onUpdateState,
+  activeDocTabId,
+  pdfDoc,
+  pdfDocRevision,
+  isDesktopPdfiumActive,
+  pageDimensions,
+  ocrBlocksByPage,
+  mainZoomScale,
+  inspectZoomSettings,
+  viewportRef,
+  tabStripContainerRef,
+  onLoadingPageChange,
+  onMergePageOcrBlocks,
+}) => {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const canvasHostRef = useRef<HTMLDivElement | null>(null);
+  const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const targetPage = state.targetPage ?? 1;
+  const cacheTabId = activeDocTabId || 'default';
+
+  const blueprintInspectScale = useMemo(
+    () => computeInspectZoomScale(inspectZoomSettings.blueprint12ptPx),
+    [inspectZoomSettings.blueprint12ptPx]
+  );
+
+  // Subscribe to blueprint sheet metadata so title updates as sheet index resolves
+  const [sheetMetaTick, setSheetMetaTick] = useState(0);
+  useEffect(() => {
+    if (!state.open) return;
+    return subscribeBlueprintSheetMeta(cacheTabId, pdfDocRevision, () =>
+      setSheetMetaTick((t) => t + 1)
+    );
+  }, [state.open, cacheTabId, pdfDocRevision]);
+
+  const sheetMeta = useMemo(() => {
+    void sheetMetaTick;
+    return getCachedBlueprintSheetMeta(cacheTabId, pdfDocRevision)?.get(targetPage) ?? null;
+  }, [cacheTabId, pdfDocRevision, targetPage, sheetMetaTick]);
+
+  // Page dimensions for targetPage
+  const [resolvedPageDim, setResolvedPageDim] = useState<{ width: number; height: number }>(() => {
+    const dim = pageDimensions[targetPage] || pageDimensions[1];
+    return {
+      width: Math.max(1, dim?.width || 2592),
+      height: Math.max(1, dim?.height || 1728),
+    };
+  });
+
+  useEffect(() => {
+    const dim = pageDimensions[targetPage] || pageDimensions[1];
+    if (dim && dim.width > 0 && dim.height > 0) {
+      setResolvedPageDim({ width: dim.width, height: dim.height });
+    }
+  }, [pageDimensions, targetPage]);
+
+  // Keep stable ref for parent state updater so no local effect/callback depends on it
+  const onUpdateStateRef = useRef(onUpdateState);
+  onUpdateStateRef.current = onUpdateState;
+
+  // Keep latest viewport/zoom/data props in a ref for async pipeline and event handlers
+  const pendingRememberedViewRef = useRef<RevDateRememberedView | null>(null);
+  const latestPropsRef = useRef({
+    pdfDoc,
+    pdfDocRevision,
+    isDesktopPdfiumActive,
+    pageDimensions,
+    ocrBlocksByPage,
+    mainZoomScale,
+    blueprintInspectScale,
+    inspectZoomSettings,
+    rememberedView: state.rememberedView,
+    onLoadingPageChange,
+    onMergePageOcrBlocks,
+  });
+  latestPropsRef.current = {
+    pdfDoc,
+    pdfDocRevision,
+    isDesktopPdfiumActive,
+    pageDimensions,
+    ocrBlocksByPage,
+    mainZoomScale,
+    blueprintInspectScale,
+    inspectZoomSettings,
+    rememberedView: pendingRememberedViewRef.current ?? state.rememberedView,
+    onLoadingPageChange,
+    onMergePageOcrBlocks,
+  };
+
+  // Compute initial zoom rule when no rememberedView exists (reads refs so identity is always stable)
+  const computeInitialZoom = useCallback(
+    (pageW: number): number => {
+      const vpRect = getPdfViewportRect(viewportRef);
+      const fitWidthZoom = Math.max(
+        0.05,
+        Math.min(32.0, Math.max(240, vpRect.width - 20) / Math.max(1, pageW))
+      );
+      const { mainZoomScale: curMainZoom, blueprintInspectScale: curInspect } =
+        latestPropsRef.current;
+      if (curMainZoom <= fitWidthZoom + 0.001) {
+        return clamp(curInspect, MIN_ZOOM, MAX_ZOOM);
+      }
+      return clamp(curMainZoom, MIN_ZOOM, MAX_ZOOM);
+    },
+    [viewportRef]
+  );
+
+  // Compute default bounds snapped flush to the RIGHT edge & full height of the PDF viewport
+  const computeDefaultBounds = useCallback(
+    (pageW: number, pageH: number, zoomForCol: number, pageNumForBounds: number): RevDateModalBounds => {
+      const vpRect = getPdfViewportRect(viewportRef);
+      const region = resolveTitleBlockSearchRegion(
+        cacheTabId,
+        latestPropsRef.current.pdfDocRevision,
+        pageNumForBounds,
+        pageW,
+        pageH
+      );
+      // Width equal to the calculated sheet-number preview column width at modal display scale (+ padding),
+      // clamped sensibly so it never exceeds ~55% of the PDF viewport width.
+      const maxModalW = Math.max(MIN_MODAL_WIDTH, Math.floor(vpRect.width * 0.55));
+      const desiredColPx = Math.round(region.columnWidthPt * zoomForCol + 28);
+      const width = clamp(desiredColPx, Math.min(280, maxModalW), maxModalW);
+      const height = Math.max(MIN_MODAL_HEIGHT, vpRect.height);
+      const x = Math.max(vpRect.left, Math.round(vpRect.right - width));
+      const y = Math.round(vpRect.top);
+      return { x, y, width, height };
+    },
+    [viewportRef, cacheTabId]
+  );
+
+  // Ensure default bounds exist once on first open for this tab
+  useLayoutEffect(() => {
+    if (!state.open || state.bounds) return;
+    const initZoom =
+      latestPropsRef.current.rememberedView?.zoom ?? computeInitialZoom(resolvedPageDim.width);
+    const defBounds = computeDefaultBounds(
+      resolvedPageDim.width,
+      resolvedPageDim.height,
+      initZoom,
+      targetPage
+    );
+    onUpdateStateRef.current((prev) => (prev.bounds ? prev : { ...prev, bounds: defBounds }));
+  }, [
+    state.open,
+    state.bounds,
+    resolvedPageDim.width,
+    resolvedPageDim.height,
+    targetPage,
+    computeInitialZoom,
+    computeDefaultBounds,
+  ]);
+
+  // Track window size for maximize & resize clamping
+  const [winSize, setWinSize] = useState(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    h: typeof window !== 'undefined' ? window.innerHeight : 800,
+    tabStripBottom: 36,
+  }));
+
+  useEffect(() => {
+    if (!state.open) return;
+    const updateWin = () => {
+      setWinSize({
+        w: window.innerWidth,
+        h: window.innerHeight,
+        tabStripBottom: getTabStripBottom(tabStripContainerRef),
+      });
+    };
+    updateWin();
+    window.addEventListener('resize', updateWin);
+    return () => window.removeEventListener('resize', updateWin);
+  }, [state.open, tabStripContainerRef]);
+
+  // Keep modal locked to nearest PDF viewport edge (and full height if full-height snapped) on window resize
+  const prevVpRectRef = useRef<ReturnType<typeof getPdfViewportRect> | null>(null);
+  useEffect(() => {
+    if (!state.open) {
+      prevVpRectRef.current = null;
+      return;
+    }
+    prevVpRectRef.current = getPdfViewportRect(viewportRef);
+    const onResize = () => {
+      const nextVp = getPdfViewportRect(viewportRef);
+      const prevVp = prevVpRectRef.current ?? nextVp;
+      prevVpRectRef.current = nextVp;
+
+      onUpdateStateRef.current((prev) => {
+        if (!prev.bounds || prev.isMaximized) return prev;
+        const b = prev.bounds;
+        const wasSnappedRight = Math.abs(b.x + b.width - prevVp.right) <= 4;
+        const wasSnappedLeft = Math.abs(b.x - prevVp.left) <= 4;
+        const wasSnappedTop = Math.abs(b.y - prevVp.top) <= 4;
+        const wasSnappedBottom = Math.abs(b.y + b.height - prevVp.bottom) <= 4;
+
+        const maxW = Math.max(MIN_MODAL_WIDTH, window.innerWidth - 16);
+        const maxH = Math.max(MIN_MODAL_HEIGHT, window.innerHeight - nextVp.top);
+        const nextW = Math.min(b.width, maxW);
+        let nextH = Math.min(b.height, maxH);
+        let nextX = b.x;
+        let nextY = b.y;
+
+        if (wasSnappedRight) {
+          nextX = Math.max(0, nextVp.right - nextW);
+        } else if (wasSnappedLeft) {
+          nextX = nextVp.left;
+        } else {
+          nextX = clamp(b.x, 0, Math.max(0, window.innerWidth - nextW));
+        }
+
+        if (wasSnappedTop && wasSnappedBottom) {
+          nextY = nextVp.top;
+          nextH = Math.max(MIN_MODAL_HEIGHT, nextVp.height);
+        } else if (wasSnappedTop) {
+          nextY = nextVp.top;
+        } else if (wasSnappedBottom) {
+          nextY = Math.max(0, nextVp.bottom - nextH);
+        } else {
+          nextY = clamp(b.y, 0, Math.max(0, window.innerHeight - HEADER_HEIGHT_PX));
+        }
+
+        if (
+          nextX === b.x &&
+          nextY === b.y &&
+          nextW === b.width &&
+          nextH === b.height
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          bounds: {
+            x: Math.round(nextX),
+            y: Math.round(nextY),
+            width: Math.round(nextW),
+            height: Math.round(nextH),
+          },
+        };
+      });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [state.open, viewportRef]);
+
+  // Local resize & header-drag previews so window dragging/resizing never re-renders App.tsx mid-drag
+  const [resizePreview, setResizePreview] = useState<RevDateModalBounds | null>(null);
+  const [dragPreviewPos, setDragPreviewPos] = useState<{ x: number; y: number } | null>(null);
+  const latestDragPosRef = useRef<{ x: number; y: number } | null>(null);
+  const [isResizing, setIsResizing] = useState(false);
+  const resizeDragRef = useRef<{
+    dir: ResizeDir;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    orig: RevDateModalBounds;
+  } | null>(null);
+  const latestResizeRef = useRef<RevDateModalBounds | null>(null);
+
+  const fallbackBounds = useMemo(() => {
+    const initZoom =
+      latestPropsRef.current.rememberedView?.zoom ?? computeInitialZoom(resolvedPageDim.width);
+    return computeDefaultBounds(
+      resolvedPageDim.width,
+      resolvedPageDim.height,
+      initZoom,
+      targetPage
+    );
+  }, [
+    resolvedPageDim.width,
+    resolvedPageDim.height,
+    targetPage,
+    computeInitialZoom,
+    computeDefaultBounds,
+  ]);
+  const fallbackBoundsRef = useRef(fallbackBounds);
+  fallbackBoundsRef.current = fallbackBounds;
+
+  const savedBounds = state.bounds ?? fallbackBounds;
+  const activeBounds: RevDateModalBounds = state.isMaximized
+    ? {
+        x: 0,
+        y: winSize.tabStripBottom,
+        width: winSize.w,
+        height: Math.max(MIN_MODAL_HEIGHT, winSize.h - winSize.tabStripBottom),
+      }
+    : resizePreview ??
+      (dragPreviewPos ? { ...savedBounds, x: dragPreviewPos.x, y: dragPreviewPos.y } : savedBounds);
+
+  const {
+    touchingEdges,
+    flatCorners,
+    beginDrag,
+    applyDrag,
+    endDrag,
+    commitCurrentAnchor,
+  } = useUiPanelSnap({
+    id: MODAL_ID,
+    enabled: state.open && !state.isMaximized,
+    panelRef,
+    isModalWithBackdrop: false,
+    persistAnchor: false,
+    defaultSize: {
+      width: activeBounds.width,
+      height: state.isMinimized ? HEADER_HEIGHT_PX : activeBounds.height,
+    },
+    position: !state.isMaximized ? { x: activeBounds.x, y: activeBounds.y } : null,
+    onPositionChange: (pos, source) => {
+      if (state.isMaximized) return;
+      if (source === 'open' || source === 'drag') return;
+      onUpdateStateRef.current((prev) => {
+        const cur = prev.bounds ?? fallbackBoundsRef.current;
+        if (cur.x === pos.x && cur.y === pos.y) return prev;
+        return {
+          ...prev,
+          bounds: { ...cur, x: pos.x, y: pos.y },
+        };
+      });
+    },
+  });
+
+  // Header drag tracking (local preview during move, single commit on pointerup)
+  const headerDragRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
+  const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (state.isMaximized) return;
+    if ((e.target as HTMLElement).closest('button')) return;
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const rect = panelRef.current?.getBoundingClientRect();
+    const origX = rect ? rect.left : activeBounds.x;
+    const origY = rect ? rect.top : activeBounds.y;
+    headerDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origX,
+      origY,
+    };
+    latestDragPosRef.current = { x: origX, y: origY };
+    beginDrag(origX, origY);
+  };
+
+  const handleHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!headerDragRef.current) return;
+    const dx = e.clientX - headerDragRef.current.startX;
+    const dy = e.clientY - headerDragRef.current.startY;
+    const snapped = applyDrag(
+      headerDragRef.current.origX + dx,
+      headerDragRef.current.origY + dy,
+      e.ctrlKey
+    );
+    latestDragPosRef.current = snapped;
+    setDragPreviewPos(snapped);
+  };
+
+  const handleHeaderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!headerDragRef.current) return;
+    headerDragRef.current = null;
+    const committedPos = latestDragPosRef.current;
+    latestDragPosRef.current = null;
+    setDragPreviewPos(null);
+    endDrag(committedPos ?? undefined);
+    if (committedPos) {
+      onUpdateStateRef.current((prev) => {
+        const cur = prev.bounds ?? fallbackBoundsRef.current;
+        if (cur.x === committedPos.x && cur.y === committedPos.y) return prev;
+        return {
+          ...prev,
+          bounds: { ...cur, x: committedPos.x, y: committedPos.y },
+        };
+      });
+    }
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  };
+
+  // Edge & corner resize tracking with viewport edge snapping
+  useEffect(() => {
+    if (!isResizing) return;
+
+    const handleResizeMove = (e: PointerEvent) => {
+      const d = resizeDragRef.current;
+      if (!d || e.pointerId !== d.pointerId) return;
+
+      const dx = e.clientX - d.startX;
+      const dy = e.clientY - d.startY;
+      const vpRect = getPdfViewportRect(viewportRef);
+      const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
+      const snapSettings = loadUiSnapSettings();
+      const snapRadius = snapSettings.uiSnapEnabled && !e.ctrlKey ? snapSettings.uiSnapRadiusPx : 0;
+
+      let left = d.orig.x;
+      let top = d.orig.y;
+      let right = d.orig.x + d.orig.width;
+      let bottom = d.orig.y + d.orig.height;
+
+      if (d.dir.includes('e')) {
+        right = clamp(d.orig.x + d.orig.width + dx, left + MIN_MODAL_WIDTH, vw);
+        if (snapRadius > 0) {
+          if (Math.abs(right - vpRect.right) <= snapRadius) right = vpRect.right;
+          else if (Math.abs(right - vw) <= snapRadius) right = vw;
+        }
+      } else if (d.dir.includes('w')) {
+        left = clamp(d.orig.x + dx, 0, right - MIN_MODAL_WIDTH);
+        if (snapRadius > 0) {
+          if (Math.abs(left - vpRect.left) <= snapRadius) left = vpRect.left;
+          else if (Math.abs(left) <= snapRadius) left = 0;
+        }
+      }
+
+      if (d.dir.includes('s')) {
+        bottom = clamp(d.orig.y + d.orig.height + dy, top + MIN_MODAL_HEIGHT, vh);
+        if (snapRadius > 0) {
+          if (Math.abs(bottom - vpRect.bottom) <= snapRadius) bottom = vpRect.bottom;
+          else if (Math.abs(bottom - vh) <= snapRadius) bottom = vh;
+        }
+      } else if (d.dir.includes('n')) {
+        top = clamp(d.orig.y + dy, 0, bottom - MIN_MODAL_HEIGHT);
+        if (snapRadius > 0) {
+          if (Math.abs(top - vpRect.top) <= snapRadius) top = vpRect.top;
+          else if (Math.abs(top - ribbonBottom) <= snapRadius) top = ribbonBottom;
+          else if (Math.abs(top) <= snapRadius) top = 0;
+        }
+      }
+
+      const next: RevDateModalBounds = {
+        x: Math.round(left),
+        y: Math.round(top),
+        width: Math.max(MIN_MODAL_WIDTH, Math.round(right - left)),
+        height: Math.max(MIN_MODAL_HEIGHT, Math.round(bottom - top)),
+      };
+      latestResizeRef.current = next;
+      setResizePreview(next);
+    };
+
+    const handleResizeEnd = (e: PointerEvent) => {
+      const d = resizeDragRef.current;
+      if (!d || e.pointerId !== d.pointerId) return;
+      resizeDragRef.current = null;
+      const committed = latestResizeRef.current;
+      latestResizeRef.current = null;
+      setResizePreview(null);
+      setIsResizing(false);
+      if (committed) {
+        onUpdateStateRef.current((prev) => ({ ...prev, bounds: committed }));
+        commitCurrentAnchor({
+          x: committed.x,
+          y: committed.y,
+          width: committed.width,
+          height: state.isMinimized ? HEADER_HEIGHT_PX : committed.height,
+        });
+      }
+    };
+
+    window.addEventListener('pointermove', handleResizeMove);
+    window.addEventListener('pointerup', handleResizeEnd);
+    window.addEventListener('pointercancel', handleResizeEnd);
+    return () => {
+      window.removeEventListener('pointermove', handleResizeMove);
+      window.removeEventListener('pointerup', handleResizeEnd);
+      window.removeEventListener('pointercancel', handleResizeEnd);
+    };
+  }, [isResizing, viewportRef, commitCurrentAnchor, state.isMinimized]);
+
+  const startResize = (dir: ResizeDir) => (e: React.PointerEvent<HTMLDivElement>) => {
+    if (state.isMaximized || state.isMinimized) return;
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const orig = { ...activeBounds };
+    resizeDragRef.current = {
+      dir,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      orig,
+    };
+    latestResizeRef.current = orig;
+    setIsResizing(true);
+  };
+
+  // =========================================================================
+  // Independent Modal Viewport State (Zoom, Pan, Smooth Animation, Render)
+  // =========================================================================
+  const [viewState, setViewState] = useState<RevDateRememberedView>(() => ({
+    zoom: state.rememberedView?.zoom ?? computeInitialZoom(resolvedPageDim.width),
+    normCenterX: state.rememberedView?.normCenterX ?? 0.92,
+    normCenterY: state.rememberedView?.normCenterY ?? 0.65,
+  }));
+  const viewStateRef = useRef<RevDateRememberedView>(viewState);
+  viewStateRef.current = viewState;
+
+  const [hostSize, setHostSize] = useState<{ w: number; h: number }>({
+    w: Math.max(120, activeBounds.width),
+    h: Math.max(120, activeBounds.height - HEADER_HEIGHT_PX),
+  });
+  const hostSizeRef = useRef(hostSize);
+  hostSizeRef.current = hostSize;
+
+  useEffect(() => {
+    const el = canvasHostRef.current;
+    if (!el || state.isMinimized || !state.open) return;
+    const updateSize = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        setHostSize({ w: r.width, h: r.height });
+      }
+    };
+    updateSize();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(updateSize);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+  }, [state.open, state.isMinimized, state.isMaximized, activeBounds.width, activeBounds.height]);
+
+  const [isPageRendered, setIsPageRendered] = useState(false);
+  const [renderError, setRenderError] = useState<string | null>(null);
+  const [isScanningTitleBlock, setIsScanningTitleBlock] = useState(false);
+  const [activeHighlightMatch, setActiveHighlightMatch] = useState<RevDateKeywordMatch | null>(
+    null
+  );
+  const [pendingOcrJump, setPendingOcrJump] = useState<{
+    match: RevDateKeywordMatch;
+    targetCenter: { normCenterX: number; normCenterY: number };
+  } | null>(null);
+
+  // Monotonically incrementing request ID, lastLoadedKey guard & cancellation handles
+  const requestIdRef = useRef(0);
+  const lastLoadedKeyRef = useRef<string | null>(null);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const activePdfRenderTaskRef = useRef<RenderTask | null>(null);
+  const userInteractedForRequestRef = useRef(false);
+  const panAnimRafRef = useRef<number | null>(null);
+  const wheelPersistTimerRef = useRef<number | null>(null);
+  const renderedBackingScaleRef = useRef<number>(0);
+  const renderedPageKeyRef = useRef<string>('');
+  const storedCacheKeysRef = useRef<Set<string>>(new Set());
+  const backingCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const stopPanAnimation = useCallback(() => {
+    if (panAnimRafRef.current !== null) {
+      window.cancelAnimationFrame(panAnimRafRef.current);
+      panAnimRafRef.current = null;
+    }
+  }, []);
+
+  const clearWheelPersistTimer = useCallback(() => {
+    if (wheelPersistTimerRef.current !== null) {
+      window.clearTimeout(wheelPersistTimerRef.current);
+      wheelPersistTimerRef.current = null;
+    }
+  }, []);
+
+  // Stable callback (reads onUpdateStateRef) — never causes downstream effect re-runs
+  const persistRememberedView = useCallback((nextView: RevDateRememberedView) => {
+    clearWheelPersistTimer();
+    const rounded: RevDateRememberedView = {
+      zoom: Math.round(nextView.zoom * 10000) / 10000,
+      normCenterX: Math.round(nextView.normCenterX * 100000) / 100000,
+      normCenterY: Math.round(nextView.normCenterY * 100000) / 100000,
+    };
+    pendingRememberedViewRef.current = null;
+    latestPropsRef.current.rememberedView = rounded;
+    onUpdateStateRef.current((prev) => {
+      const cur = prev.rememberedView;
+      if (
+        cur &&
+        cur.zoom === rounded.zoom &&
+        cur.normCenterX === rounded.normCenterX &&
+        cur.normCenterY === rounded.normCenterY
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        rememberedView: rounded,
+      };
+    });
+  }, [clearWheelPersistTimer]);
+
+  const scheduleDebouncedPersistView = useCallback(
+    (nextView: RevDateRememberedView, delayMs = 240) => {
+      clearWheelPersistTimer();
+      const rounded: RevDateRememberedView = {
+        zoom: Math.round(nextView.zoom * 10000) / 10000,
+        normCenterX: Math.round(nextView.normCenterX * 100000) / 100000,
+        normCenterY: Math.round(nextView.normCenterY * 100000) / 100000,
+      };
+      // Keep ref immediately up to date in case user switches pages before timer settles
+      pendingRememberedViewRef.current = rounded;
+      latestPropsRef.current.rememberedView = rounded;
+      wheelPersistTimerRef.current = window.setTimeout(() => {
+        wheelPersistTimerRef.current = null;
+        persistRememberedView(viewStateRef.current);
+      }, delayMs);
+    },
+    [clearWheelPersistTimer, persistRememberedView]
+  );
+
+  const smoothPanTo = useCallback(
+    (target: { normCenterX: number; normCenterY: number }, saveToMemory = false) => {
+      stopPanAnimation();
+      const startX = viewStateRef.current.normCenterX;
+      const startY = viewStateRef.current.normCenterY;
+      const endX = clamp(target.normCenterX, 0, 1);
+      const endY = clamp(target.normCenterY, 0, 1);
+      const durationMs = 260;
+      const startTime = performance.now();
+
+      const step = (now: number) => {
+        const t = Math.min(1, (now - startTime) / durationMs);
+        // Cubic ease-out
+        const eased = 1 - Math.pow(1 - t, 3);
+        const curX = startX + (endX - startX) * eased;
+        const curY = startY + (endY - startY) * eased;
+        setViewState((prev) => ({
+          ...prev,
+          normCenterX: curX,
+          normCenterY: curY,
+        }));
+        if (t < 1) {
+          panAnimRafRef.current = window.requestAnimationFrame(step);
+        } else {
+          panAnimRafRef.current = null;
+          if (saveToMemory) {
+            persistRememberedView({
+              zoom: viewStateRef.current.zoom,
+              normCenterX: endX,
+              normCenterY: endY,
+            });
+          }
+        }
+      };
+
+      panAnimRafRef.current = window.requestAnimationFrame(step);
+    },
+    [stopPanAnimation, persistRememberedView]
+  );
+
+  // Paint backing canvas onto visible display canvas whenever backing canvas or visibility updates
+  const paintDisplayCanvasFromBacking = useCallback(() => {
+    const src = backingCanvasRef.current;
+    const dst = displayCanvasRef.current;
+    if (!src || !dst || src.width <= 0 || src.height <= 0) return;
+    if (dst.width !== src.width || dst.height !== src.height) {
+      dst.width = src.width;
+      dst.height = src.height;
+    }
+    const ctx = dst.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, dst.width, dst.height);
+    ctx.drawImage(src, 0, 0);
+  }, []);
+
+  // Re-paint when restoring from minimized state
+  useEffect(() => {
+    if (state.open && !state.isMinimized && isPageRendered) {
+      paintDisplayCanvasFromBacking();
+    }
+  }, [state.open, state.isMinimized, isPageRendered, paintDisplayCanvasFromBacking]);
+
+  // Helper: compute backing scale targets matching PdfPageCanvas L1 units
+  const computeBackingScaleTargets = useCallback(
+    (pageW: number, pageH: number, desiredCssScale: number) => {
+      const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+      const inspectCssScale = latestPropsRef.current.blueprintInspectScale;
+      const effectiveCssScale = Math.max(desiredCssScale, inspectCssScale);
+
+      const rawBackingScale = effectiveCssScale * dpr;
+      const maxDim = Math.max(1, pageW, pageH);
+      const resolvedMaxDimPx = pageRenderCache.resolveSinglePassMaxDimPx(
+        pageW,
+        pageH,
+        rawBackingScale,
+        4096
+      );
+      let cappedAtMaxDim = maxDim * rawBackingScale > resolvedMaxDimPx;
+      let targetBackingScale = cappedAtMaxDim ? resolvedMaxDimPx / maxDim : rawBackingScale;
+      if (
+        Math.round(pageW * targetBackingScale) * Math.round(pageH * targetBackingScale) >
+        16_777_216
+      ) {
+        cappedAtMaxDim = maxDim * rawBackingScale > 4096;
+        targetBackingScale = cappedAtMaxDim ? 4096 / maxDim : rawBackingScale;
+      }
+
+      const inspectBackingScale =
+        resolveInspectBackingScale(inspectCssScale, pageW, pageH, dpr) * dpr;
+      const minAcceptableBackingScale = Math.min(targetBackingScale, inspectBackingScale);
+
+      return {
+        effectiveCssScale,
+        targetBackingScale,
+        inspectBackingScale,
+        minAcceptableBackingScale,
+        cappedAtMaxDim,
+      };
+    },
+    []
+  );
+
+  // Synchronous L1 cache hit probe & paint (zero re-render, NEVER writes back to cache)
+  const tryPaintFromSharedL1CacheSync = useCallback(
+    (
+      tabId: string,
+      revision: number,
+      pageNum: number,
+      pageW: number,
+      pageH: number,
+      desiredCssScale: number
+    ): boolean => {
+      const { minAcceptableBackingScale } = computeBackingScaleTargets(
+        pageW,
+        pageH,
+        desiredCssScale
+      );
+      const cachedL1 = pageRenderCache.getL1EntryAtLeastScale(
+        tabId,
+        revision,
+        pageNum,
+        minAcceptableBackingScale,
+        0.05
+      );
+      if (!cachedL1 || cachedL1.width <= 0 || cachedL1.height <= 0) {
+        return false;
+      }
+      const backing = backingCanvasRef.current ?? document.createElement('canvas');
+      backing.width = cachedL1.width;
+      backing.height = cachedL1.height;
+      const bCtx = backing.getContext('2d', { alpha: false });
+      if (!bCtx) return false;
+      bCtx.fillStyle = '#FFFFFF';
+      bCtx.fillRect(0, 0, backing.width, backing.height);
+      bCtx.drawImage(cachedL1.bitmap, 0, 0);
+      backingCanvasRef.current = backing;
+      renderedBackingScaleRef.current = cachedL1.scale;
+      renderedPageKeyRef.current = `${tabId}:${revision}:${pageNum}`;
+      paintDisplayCanvasFromBacking();
+      return true;
+    },
+    [computeBackingScaleTargets, paintDisplayCanvasFromBacking]
+  );
+
+  // Core helper: obtain or render `pageNum` at >= targetScale, reading/writing shared `pageRenderCache`
+  const renderPageIntoBackingCanvas = useCallback(
+    async (params: {
+      reqId: number;
+      tabId: string;
+      revision: number;
+      pageNum: number;
+      pageW: number;
+      pageH: number;
+      desiredCssScale: number;
+      signal: AbortSignal;
+      skipCacheLookup?: boolean;
+    }): Promise<boolean> => {
+      const {
+        reqId,
+        tabId,
+        revision,
+        pageNum,
+        pageW,
+        pageH,
+        desiredCssScale,
+        signal,
+        skipCacheLookup = false,
+      } = params;
+      const isCancelled = () => requestIdRef.current !== reqId || signal.aborted;
+
+      const {
+        effectiveCssScale,
+        targetBackingScale,
+        inspectBackingScale,
+        cappedAtMaxDim,
+      } = computeBackingScaleTargets(pageW, pageH, desiredCssScale);
+
+      // 1. Check shared pageRenderCache first: zero re-render and ZERO write-back when retrieved from cache!
+      if (!skipCacheLookup) {
+        if (tryPaintFromSharedL1CacheSync(tabId, revision, pageNum, pageW, pageH, desiredCssScale)) {
+          return !isCancelled();
+        }
+      }
+
+      if (isCancelled()) return false;
+
+      // 2. Render fresh via PDFium (desktop) or PDF.js, then store newly rendered bitmap ONCE into pageRenderCache
+      const widthPx = Math.max(1, Math.round(pageW * targetBackingScale));
+      const heightPx = Math.max(1, Math.round(pageH * targetBackingScale));
+      const storeDedupeKey = `${tabId}:${revision}:${pageNum}:${Math.round(targetBackingScale * 1000)}`;
+
+      const canStoreNewlyRendered = (): boolean => {
+        if (isCancelled()) return false;
+        if (targetBackingScale < inspectBackingScale * 0.94) return false;
+        if (storedCacheKeysRef.current.has(storeDedupeKey)) return false;
+        // Do not overwrite an existing equal-or-higher-res L1 bitmap
+        const existingAtOrAbove = pageRenderCache.getL1EntryAtLeastScale(
+          tabId,
+          revision,
+          pageNum,
+          targetBackingScale,
+          0.02
+        );
+        return !existingAtOrAbove;
+      };
+
+      // Try desktop PDFium fast renderer first if active
+      if (latestPropsRef.current.isDesktopPdfiumActive && pageRenderCache.isPdfiumAvailable()) {
+        try {
+          const activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+          const registered =
+            pageRenderCache.isPdfiumDocRegistered(tabId, activeRev) ||
+            (await pageRenderCache.waitForPdfiumDocRegistered(tabId, activeRev));
+          if (registered && !isCancelled()) {
+            const bmp = await pageRenderCache.renderPageToImageBitmapViaPdfium({
+              docKey: tabId,
+              revision: activeRev,
+              pageIndex: pageNum - 1,
+              widthPx,
+              heightPx,
+              tier: 'fg',
+            });
+            if (isCancelled()) {
+              try {
+                bmp.close();
+              } catch {
+                // ignore
+              }
+              return false;
+            }
+            const backing = backingCanvasRef.current ?? document.createElement('canvas');
+            backing.width = bmp.width;
+            backing.height = bmp.height;
+            const bCtx = backing.getContext('2d', { alpha: false });
+            if (bCtx) {
+              bCtx.fillStyle = '#FFFFFF';
+              bCtx.fillRect(0, 0, backing.width, backing.height);
+              bCtx.drawImage(bmp, 0, 0);
+              backingCanvasRef.current = backing;
+              renderedBackingScaleRef.current = targetBackingScale;
+              renderedPageKeyRef.current = `${tabId}:${revision}:${pageNum}`;
+              paintDisplayCanvasFromBacking();
+            }
+
+            // Store the newly rendered ImageBitmap ONCE into pageRenderCache if >= Inspect Zoom
+            if (canStoreNewlyRendered()) {
+              storedCacheKeysRef.current.add(storeDedupeKey);
+              pageRenderCache.putL1Bitmap(
+                tabId,
+                revision,
+                pageNum,
+                bmp,
+                targetBackingScale,
+                undefined,
+                { cappedAtMaxDim, targetActiveScale: effectiveCssScale }
+              );
+            } else {
+              try {
+                bmp.close();
+              } catch {
+                // ignore
+              }
+            }
+            return true;
+          }
+        } catch {
+          if (isCancelled()) return false;
+          // Fall through cleanly to PDF.js render
+        }
+      }
+
+      // PDF.js render path
+      const doc =
+        latestPropsRef.current.pdfDoc ?? (await ensurePdfJsDoc(tabId, 'rev-date-modal-render'));
+      if (!doc || isCancelled()) return false;
+      if (pageNum < 1 || pageNum > doc.numPages) return false;
+
+      const page = await doc.getPage(pageNum);
+      if (isCancelled()) return false;
+
+      const baseVp = page.getViewport({ scale: 1 });
+      const actualW = Math.max(1, baseVp.width);
+      const actualH = Math.max(1, baseVp.height);
+      const vp = page.getViewport({ scale: targetBackingScale });
+      const offscreen = document.createElement('canvas');
+      offscreen.width = Math.max(1, Math.round(vp.width));
+      offscreen.height = Math.max(1, Math.round(vp.height));
+      const ctx = offscreen.getContext('2d', { alpha: false });
+      if (!ctx) return false;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, offscreen.width, offscreen.height);
+
+      const renderTask = page.render({ canvasContext: ctx, canvas: offscreen, viewport: vp });
+      activePdfRenderTaskRef.current = renderTask;
+      try {
+        await renderTask.promise;
+      } catch (err) {
+        if (isCancelled()) return false;
+        throw err;
+      } finally {
+        if (activePdfRenderTaskRef.current === renderTask) {
+          activePdfRenderTaskRef.current = null;
+        }
+      }
+
+      if (isCancelled()) return false;
+
+      if (Math.abs(actualW - pageW) > 1.5 || Math.abs(actualH - pageH) > 1.5) {
+        setResolvedPageDim({ width: actualW, height: actualH });
+      }
+
+      backingCanvasRef.current = offscreen;
+      renderedBackingScaleRef.current = targetBackingScale;
+      renderedPageKeyRef.current = `${tabId}:${revision}:${pageNum}`;
+      paintDisplayCanvasFromBacking();
+
+      // Store newly rendered bitmap ONCE into shared pageRenderCache
+      if (canStoreNewlyRendered()) {
+        storedCacheKeysRef.current.add(storeDedupeKey);
+        void pageRenderCache.putL1FromCanvas(
+          tabId,
+          revision,
+          pageNum,
+          offscreen,
+          targetBackingScale,
+          undefined,
+          { cappedAtMaxDim, targetActiveScale: effectiveCssScale }
+        );
+      }
+      return true;
+    },
+    [computeBackingScaleTargets, tryPaintFromSharedL1CacheSync, paintDisplayCanvasFromBacking]
+  );
+
+  // =========================================================================
+  // Progressive 4-Step Loading Pipeline — Runs ONLY when (open, activeDocTabId, targetPage) changes
+  // =========================================================================
+  useEffect(() => {
+    if (!state.open || state.targetPage === null || !activeDocTabId) {
+      lastLoadedKeyRef.current = null;
+      requestIdRef.current += 1;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+      try {
+        activePdfRenderTaskRef.current?.cancel();
+      } catch {
+        // ignore
+      }
+      activePdfRenderTaskRef.current = null;
+      stopPanAnimation();
+      clearWheelPersistTimer();
+      setIsScanningTitleBlock(false);
+      setPendingOcrJump(null);
+      latestPropsRef.current.onLoadingPageChange(null);
+      return;
+    }
+
+    const loadKey = `${activeDocTabId}:${state.targetPage}`;
+    if (lastLoadedKeyRef.current === loadKey) {
+      // Already loaded/loading this exact (tabId, targetPage) — never re-run on unrelated re-renders
+      return;
+    }
+    lastLoadedKeyRef.current = loadKey;
+
+    const myReqId = ++requestIdRef.current;
+    activeAbortRef.current?.abort();
+    const abortCtrl = new AbortController();
+    activeAbortRef.current = abortCtrl;
+    try {
+      activePdfRenderTaskRef.current?.cancel();
+    } catch {
+      // ignore
+    }
+    activePdfRenderTaskRef.current = null;
+    stopPanAnimation();
+    clearWheelPersistTimer();
+    userInteractedForRequestRef.current = false;
+
+    const pageNum = state.targetPage;
+    const tabId = activeDocTabId;
+    const revisionAtStart = latestPropsRef.current.pdfDocRevision;
+    const isCancelled = () => requestIdRef.current !== myReqId || abortCtrl.signal.aborted;
+
+    const knownDimAtStart =
+      latestPropsRef.current.pageDimensions[pageNum] ||
+      latestPropsRef.current.pageDimensions[1];
+    const initialPageW = Math.max(1, knownDimAtStart?.width || 2592);
+    const initialPageH = Math.max(1, knownDimAtStart?.height || 1728);
+    const rememberedAtStart = latestPropsRef.current.rememberedView;
+    const initialTargetZoom =
+      rememberedAtStart?.zoom ?? computeInitialZoom(initialPageW);
+
+    // Step 1 (0ms Instant Shell): check for immediate L1 cache hit BEFORE showing any loading spinner
+    setRenderError(null);
+    setPendingOcrJump(null);
+    setActiveHighlightMatch(null);
+    setIsScanningTitleBlock(false);
+
+    const immediateCacheHit = tryPaintFromSharedL1CacheSync(
+      tabId,
+      revisionAtStart,
+      pageNum,
+      initialPageW,
+      initialPageH,
+      initialTargetZoom
+    );
+
+    if (immediateCacheHit) {
+      setIsPageRendered(true);
+      latestPropsRef.current.onLoadingPageChange(null);
+    } else {
+      setIsPageRendered(false);
+      latestPropsRef.current.onLoadingPageChange(pageNum);
+    }
+
+    const runPipeline = async () => {
+      try {
+        let pageW = initialPageW;
+        let pageH = initialPageH;
+
+        if (!knownDimAtStart && latestPropsRef.current.pdfDoc) {
+          try {
+            const p = await latestPropsRef.current.pdfDoc.getPage(pageNum);
+            if (isCancelled()) return;
+            const vp1 = p.getViewport({ scale: 1 });
+            if (vp1.width > 0 && vp1.height > 0) {
+              pageW = vp1.width;
+              pageH = vp1.height;
+              setResolvedPageDim({ width: pageW, height: pageH });
+            }
+          } catch {
+            // keep fallback dimensions
+          }
+        }
+
+        const remembered = rememberedAtStart;
+        const targetZoom = remembered?.zoom ?? computeInitialZoom(pageW);
+        const region = resolveTitleBlockSearchRegion(
+          tabId,
+          revisionAtStart,
+          pageNum,
+          pageW,
+          pageH
+        );
+        const vpW = Math.max(120, hostSizeRef.current.w);
+        const vpH = Math.max(120, hostSizeRef.current.h);
+
+        // Step 2 (~5-15ms Fast Search, ONLY when no remembered pan/zoom exists yet)
+        let fastMatch: RevDateKeywordMatch | null = null;
+        const pageOcrAtStart = latestPropsRef.current.ocrBlocksByPage[pageNum] || [];
+
+        if (!remembered) {
+          fastMatch = await runFastRevDateBackgroundSearch({
+            tabId,
+            revision: revisionAtStart,
+            pageNumber: pageNum,
+            pageW,
+            pageH,
+            region,
+            cachedOcrBlocks: pageOcrAtStart,
+            pdfDoc: latestPropsRef.current.pdfDoc,
+            isCancelled,
+          });
+          if (isCancelled()) return;
+        }
+
+        // Compute initial framing
+        let initialCenter: { normCenterX: number; normCenterY: number };
+        if (remembered) {
+          initialCenter = {
+            normCenterX: remembered.normCenterX,
+            normCenterY: remembered.normCenterY,
+          };
+        } else if (fastMatch) {
+          initialCenter = computeMatchFramingCenter({
+            match: fastMatch,
+            region,
+            viewportW: vpW,
+            viewportH: vpH,
+            pageH,
+            zoom: targetZoom,
+          });
+          setActiveHighlightMatch(fastMatch);
+        } else {
+          initialCenter = computeFallbackFramingCenter({
+            region,
+            viewportH: vpH,
+            pageH,
+            zoom: targetZoom,
+          });
+        }
+
+        if (!userInteractedForRequestRef.current) {
+          const nextInitView: RevDateRememberedView = {
+            zoom: targetZoom,
+            normCenterX: initialCenter.normCenterX,
+            normCenterY: initialCenter.normCenterY,
+          };
+          viewStateRef.current = nextInitView;
+          setViewState(nextInitView);
+        }
+
+        // Step 3: Render Page (skip if immediate L1 cache hit already painted!) & Clear Button Spinner
+        if (!immediateCacheHit) {
+          const ok = await renderPageIntoBackingCanvas({
+            reqId: myReqId,
+            tabId,
+            revision: revisionAtStart,
+            pageNum,
+            pageW,
+            pageH,
+            desiredCssScale: targetZoom,
+            signal: abortCtrl.signal,
+          });
+
+          if (isCancelled()) return;
+
+          if (ok) {
+            setIsPageRendered(true);
+          } else {
+            setRenderError('Unable to render page preview.');
+          }
+          latestPropsRef.current.onLoadingPageChange(null);
+        } else {
+          // Ensure display canvas has the backing bitmap painted after React renders
+          paintDisplayCanvasFromBacking();
+        }
+
+        // Step 4: Cropped Accurate OCR (ONLY if no remembered view, no fast-search match, AND page has no cached ocrBlocks)
+        if (!remembered && !fastMatch && pageOcrAtStart.length === 0) {
+          setIsScanningTitleBlock(true);
+          try {
+            const doc =
+              latestPropsRef.current.pdfDoc ??
+              (await ensurePdfJsDoc(tabId, 'rev-date-cropped-ocr'));
+            if (!doc || isCancelled()) return;
+            const pageProxy = await doc.getPage(pageNum);
+            if (isCancelled()) return;
+
+            const rectPt = {
+              left: region.sheetBoxLeft * pageW,
+              top: 0,
+              right: region.sheetBoxRight * pageW,
+              bottom: region.sheetBoxTop * pageH,
+            };
+
+            const ocrBlocks = await getOcrGeometryEngine().recognizePdfRegion({
+              page: pageProxy,
+              pageNumber: pageNum,
+              rectPt,
+              signal: abortCtrl.signal,
+            });
+
+            if (isCancelled()) return;
+
+            if (ocrBlocks.length > 0) {
+              latestPropsRef.current.onMergePageOcrBlocks(tabId, pageNum, ocrBlocks);
+
+              const ocrMatch = searchRevisionKeywordsInOcrBlocks(ocrBlocks, region, pageW, pageH);
+              if (ocrMatch && !isCancelled()) {
+                const curZoom = viewStateRef.current.zoom;
+                const targetCenter = computeMatchFramingCenter({
+                  match: ocrMatch,
+                  region,
+                  viewportW: Math.max(120, hostSizeRef.current.w),
+                  viewportH: Math.max(120, hostSizeRef.current.h),
+                  pageH,
+                  zoom: curZoom,
+                });
+                setActiveHighlightMatch(ocrMatch);
+
+                if (!userInteractedForRequestRef.current) {
+                  // Smoothly pan to frame the match since user hasn't manually moved the view yet
+                  smoothPanTo(targetCenter, false);
+                } else {
+                  // User already started panning/zooming — do NOT yank their view; show non-intrusive pill
+                  setPendingOcrJump({
+                    match: ocrMatch,
+                    targetCenter,
+                  });
+                }
+              }
+            }
+          } catch (err) {
+            if (!isCancelled() && (err as { name?: string })?.name !== 'AbortError') {
+              console.warn('[RevisionDateModal] Cropped title-block OCR failed:', err);
+            }
+          } finally {
+            if (!isCancelled()) {
+              setIsScanningTitleBlock(false);
+            }
+          }
+        }
+      } catch (err) {
+        if (!isCancelled()) {
+          console.warn('[RevisionDateModal] Failed to load page:', err);
+          setRenderError('Failed to load page preview.');
+          latestPropsRef.current.onLoadingPageChange(null);
+        }
+      }
+    };
+
+    void runPipeline();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.open, activeDocTabId, state.targetPage]);
+
+  // Clean up timers, abort controllers, animations & card spinner ONLY on unmount
+  useEffect(() => {
+    return () => {
+      requestIdRef.current += 1;
+      lastLoadedKeyRef.current = null;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+      try {
+        activePdfRenderTaskRef.current?.cancel();
+      } catch {
+        // ignore
+      }
+      activePdfRenderTaskRef.current = null;
+      stopPanAnimation();
+      if (wheelPersistTimerRef.current !== null) {
+        window.clearTimeout(wheelPersistTimerRef.current);
+        wheelPersistTimerRef.current = null;
+        persistRememberedView(viewStateRef.current);
+      }
+      latestPropsRef.current.onLoadingPageChange(null);
+    };
+  }, [stopPanAnimation, persistRememberedView]);
+
+  // Debounced sharp re-render when user zooms significantly higher than the currently rendered bitmap scale
+  // (Never resets isPageRendered or shows the loading spinner!)
+  useEffect(() => {
+    if (
+      !state.open ||
+      state.isMinimized ||
+      !isPageRendered ||
+      !activeDocTabId ||
+      state.targetPage === null
+    ) {
+      return;
+    }
+    const rev = latestPropsRef.current.pdfDocRevision;
+    const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+    const neededBacking = viewState.zoom * dpr;
+    const maxDim = Math.max(1, resolvedPageDim.width, resolvedPageDim.height);
+    const maxCap = pageRenderCache.resolveSinglePassMaxDimPx(
+      resolvedPageDim.width,
+      resolvedPageDim.height,
+      neededBacking,
+      4096
+    );
+    const cappedNeeded = Math.min(neededBacking, maxCap / maxDim);
+
+    if (
+      renderedPageKeyRef.current === `${activeDocTabId}:${rev}:${state.targetPage}` &&
+      renderedBackingScaleRef.current >= cappedNeeded * 0.88
+    ) {
+      return;
+    }
+
+    const reqIdAtSchedule = requestIdRef.current;
+    const pageNum = state.targetPage;
+    const timer = window.setTimeout(() => {
+      if (requestIdRef.current !== reqIdAtSchedule || !activeAbortRef.current) return;
+      void renderPageIntoBackingCanvas({
+        reqId: reqIdAtSchedule,
+        tabId: activeDocTabId,
+        revision: rev,
+        pageNum,
+        pageW: resolvedPageDim.width,
+        pageH: resolvedPageDim.height,
+        desiredCssScale: viewState.zoom,
+        signal: activeAbortRef.current.signal,
+      });
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [
+    state.open,
+    state.isMinimized,
+    state.targetPage,
+    isPageRendered,
+    activeDocTabId,
+    viewState.zoom,
+    resolvedPageDim.width,
+    resolvedPageDim.height,
+    renderPageIntoBackingCanvas,
+  ]);
+
+  // =========================================================================
+  // Independent Drag-to-Pan & Wheel/Button Zoom Handlers (100% Local During Interaction)
+  // =========================================================================
+  const panDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origCenterX: number;
+    origCenterY: number;
+    didMove: boolean;
+  } | null>(null);
+  const [isPanning, setIsPanning] = useState(false);
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopPanAnimation();
+    clearWheelPersistTimer();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    panDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origCenterX: viewStateRef.current.normCenterX,
+      origCenterY: viewStateRef.current.normCenterY,
+      didMove: false,
+    };
+    setIsPanning(true);
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = panDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.didMove && Math.hypot(dx, dy) >= 2) {
+      drag.didMove = true;
+      userInteractedForRequestRef.current = true;
+    }
+    const renderedW = Math.max(1, resolvedPageDim.width * viewStateRef.current.zoom);
+    const renderedH = Math.max(1, resolvedPageDim.height * viewStateRef.current.zoom);
+    const nextX = clamp(drag.origCenterX - dx / renderedW, 0, 1);
+    const nextY = clamp(drag.origCenterY - dy / renderedH, 0, 1);
+    const nextView: RevDateRememberedView = {
+      ...viewStateRef.current,
+      normCenterX: nextX,
+      normCenterY: nextY,
+    };
+    viewStateRef.current = nextView;
+    setViewState(nextView);
+  };
+
+  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = panDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    panDragRef.current = null;
+    setIsPanning(false);
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    if (drag.didMove) {
+      // Commit remembered pan/zoom to parent ONCE on pointerup
+      persistRememberedView(viewStateRef.current);
+    }
+  };
+
+  // Native non-passive wheel listener so zooming inside the modal never scrolls the main PDF viewport
+  // Updates ONLY local state during wheel ticks; persists to parent ONCE on debounced settle!
+  useEffect(() => {
+    const host = canvasHostRef.current;
+    if (!host || !state.open || state.isMinimized) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      stopPanAnimation();
+      userInteractedForRequestRef.current = true;
+
+      const cur = viewStateRef.current;
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      const nextZoom = clamp(cur.zoom * factor, MIN_ZOOM, MAX_ZOOM);
+      if (Math.abs(nextZoom - cur.zoom) < 0.0001) return;
+
+      const rect = host.getBoundingClientRect();
+      const cursorOffX = e.clientX - (rect.left + rect.width * 0.5);
+      const cursorOffY = e.clientY - (rect.top + rect.height * 0.5);
+
+      const oldW = Math.max(1, resolvedPageDim.width * cur.zoom);
+      const oldH = Math.max(1, resolvedPageDim.height * cur.zoom);
+      const newW = Math.max(1, resolvedPageDim.width * nextZoom);
+      const newH = Math.max(1, resolvedPageDim.height * nextZoom);
+
+      // Keep the page point directly beneath the cursor anchored during zoom
+      const pagePtNormX = cur.normCenterX + cursorOffX / oldW;
+      const pagePtNormY = cur.normCenterY + cursorOffY / oldH;
+      const nextCenterX = clamp(pagePtNormX - cursorOffX / newW, 0, 1);
+      const nextCenterY = clamp(pagePtNormY - cursorOffY / newH, 0, 1);
+
+      const nextView: RevDateRememberedView = {
+        zoom: nextZoom,
+        normCenterX: nextCenterX,
+        normCenterY: nextCenterY,
+      };
+      viewStateRef.current = nextView;
+      setViewState(nextView);
+      scheduleDebouncedPersistView(nextView, 240);
+    };
+
+    host.addEventListener('wheel', handleWheel, { passive: false });
+    return () => host.removeEventListener('wheel', handleWheel);
+  }, [
+    state.open,
+    state.isMinimized,
+    resolvedPageDim.width,
+    resolvedPageDim.height,
+    stopPanAnimation,
+    scheduleDebouncedPersistView,
+  ]);
+
+  const applyButtonZoom = useCallback(
+    (nextZoomRaw: number) => {
+      stopPanAnimation();
+      userInteractedForRequestRef.current = true;
+      const nextZoom = clamp(nextZoomRaw, MIN_ZOOM, MAX_ZOOM);
+      const nextView: RevDateRememberedView = {
+        ...viewStateRef.current,
+        zoom: nextZoom,
+      };
+      viewStateRef.current = nextView;
+      setViewState(nextView);
+      scheduleDebouncedPersistView(nextView, 180);
+    },
+    [stopPanAnimation, scheduleDebouncedPersistView]
+  );
+
+  // Rendered page geometry inside the modal canvas host
+  const renderedPageW = resolvedPageDim.width * viewState.zoom;
+  const renderedPageH = resolvedPageDim.height * viewState.zoom;
+  const pageLeftPx = hostSize.w * 0.5 - viewState.normCenterX * renderedPageW;
+  const pageTopPx = hostSize.h * 0.5 - viewState.normCenterY * renderedPageH;
+
+  const zoomPercent = Math.round(viewState.zoom * 100);
+  const titleLabel = sheetMeta?.sheetNumber
+    ? `Rev. Date — ${sheetMeta.sheetNumber}`
+    : `Rev. Date — Page ${targetPage}`;
+
+  return (
+    <OverlayPortal id={MODAL_ID} open={state.open}>
+      {({ zIndex, bringToFront }) => (
+        <div
+          ref={panelRef}
+          data-rev-date-modal="true"
+          data-overlay-floating="true"
+          onPointerDownCapture={bringToFront}
+          style={{
+            top: activeBounds.y,
+            left: activeBounds.x,
+            width: activeBounds.width,
+            ...(state.isMinimized ? {} : { height: activeBounds.height }),
+            zIndex,
+          }}
+          className="fixed flex flex-col select-none pointer-events-auto"
+        >
+          {/* Header Bar */}
+          <div
+            onPointerDown={handleHeaderPointerDown}
+            onPointerMove={handleHeaderPointerMove}
+            onPointerUp={handleHeaderPointerUp}
+            onPointerCancel={handleHeaderPointerUp}
+            title={state.isMaximized ? 'Revision Date Viewer (Maximized)' : 'Drag to move Revision Date modal'}
+            style={
+              state.isMaximized
+                ? { borderRadius: 0 }
+                : {
+                    ...(flatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
+                    ...(flatCorners.tr ? { borderTopRightRadius: 0 } : {}),
+                    ...(state.isMinimized && flatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
+                    ...(state.isMinimized && flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+                  }
+            }
+            className={`shrink-0 h-9 flex items-center justify-between gap-1.5 px-2.5 bg-slate-100 border border-slate-300 shadow-md ${
+              state.isMaximized ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'
+            } ${state.isMinimized ? 'rounded-lg' : 'rounded-t-lg'}`}
+          >
+            {/* Left: Grab Handle + Title + Page Badge + OCR Status */}
+            <div className="flex items-center gap-1.5 min-w-0">
+              <GripHorizontal className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <span className="text-xs font-semibold text-slate-800 tracking-tight truncate">
+                {titleLabel}
+              </span>
+              {sheetMeta?.sheetNumber && (
+                <span className="text-[10px] font-medium text-slate-600 bg-slate-200/80 px-1 py-px rounded tabular-nums shrink-0">
+                  p.{targetPage}
+                </span>
+              )}
+              {isScanningTitleBlock && (
+                <span className="inline-flex items-center gap-1 text-[10px] font-medium text-sky-700 bg-sky-100/90 border border-sky-200 px-1.5 py-0.5 rounded shrink-0">
+                  <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                  <span className="truncate">Scanning title block...</span>
+                </span>
+              )}
+            </div>
+
+            {/* Right: Zoom Controls + Window Controls (Pin, Minimize, Maximize, Close) */}
+            <div className="flex items-center gap-1 shrink-0">
+              {!state.isMinimized && (
+                <div className="flex items-center bg-white border border-slate-300 rounded overflow-hidden mr-0.5">
+                  <button
+                    type="button"
+                    onClick={() => applyButtonZoom(viewStateRef.current.zoom / 1.2)}
+                    title="Zoom out"
+                    aria-label="Zoom out Revision Date viewport"
+                    className="p-1 text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+                  >
+                    <ZoomOut className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyButtonZoom(blueprintInspectScale)}
+                    title={`Reset zoom to Blueprint Inspect Zoom (${Math.round(blueprintInspectScale * 100)}%)`}
+                    aria-label="Reset zoom to Blueprint Inspect Zoom"
+                    className="px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-slate-700 hover:bg-slate-100 border-x border-slate-200 transition-colors"
+                  >
+                    {zoomPercent}%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyButtonZoom(viewStateRef.current.zoom * 1.2)}
+                    title="Zoom in"
+                    aria-label="Zoom in Revision Date viewport"
+                    className="p-1 text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+                  >
+                    <ZoomIn className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+
+              {/* Pin / Unpin */}
+              <button
+                type="button"
+                onClick={() => onUpdateState((prev) => ({ ...prev, isPinned: !prev.isPinned }))}
+                title={
+                  state.isPinned
+                    ? 'Pinned — stays open across viewport & ribbon clicks'
+                    : 'Unpinned — closes when clicking main PDF viewport or ribbon'
+                }
+                aria-label={state.isPinned ? 'Unpin Revision Date modal' : 'Pin Revision Date modal'}
+                aria-pressed={state.isPinned}
+                className={`p-1 rounded border transition-colors ${
+                  state.isPinned
+                    ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
+                    : 'bg-white text-slate-500 border-slate-300 hover:text-slate-900 hover:bg-slate-50'
+                }`}
+              >
+                {state.isPinned ? <Pin className="w-3.5 h-3.5" /> : <PinOff className="w-3.5 h-3.5" />}
+              </button>
+
+              {/* Minimize (placed next to Maximize & Close) */}
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateState((prev) => ({
+                    ...prev,
+                    isMinimized: !prev.isMinimized,
+                    ...(prev.isMaximized && !prev.isMinimized ? { isMaximized: false } : {}),
+                  }))
+                }
+                title={state.isMinimized ? 'Restore Revision Date modal' : 'Minimize to title bar'}
+                aria-label={
+                  state.isMinimized ? 'Restore Revision Date modal' : 'Minimize Revision Date modal'
+                }
+                aria-pressed={state.isMinimized}
+                className={`p-1 rounded transition-colors ${
+                  state.isMinimized
+                    ? 'bg-slate-200/90 text-slate-900 hover:bg-slate-300/80'
+                    : 'text-slate-500 hover:text-slate-900 hover:bg-slate-200/80'
+                }`}
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+
+              {/* Maximize / Restore */}
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateState((prev) => ({
+                    ...prev,
+                    isMaximized: !prev.isMaximized,
+                    isMinimized: false,
+                  }))
+                }
+                title={
+                  state.isMaximized
+                    ? 'Restore previous size and position'
+                    : 'Maximize below top tab bar'
+                }
+                aria-label={
+                  state.isMaximized
+                    ? 'Restore Revision Date modal size'
+                    : 'Maximize Revision Date modal'
+                }
+                aria-pressed={state.isMaximized}
+                className={`p-1 rounded transition-colors ${
+                  state.isMaximized
+                    ? 'bg-slate-200/90 text-slate-900 hover:bg-slate-300/80'
+                    : 'text-slate-500 hover:text-slate-900 hover:bg-slate-200/80'
+                }`}
+              >
+                {state.isMaximized ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                )}
+              </button>
+
+              {/* Close */}
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateState((prev) => ({
+                    ...prev,
+                    open: false,
+                    isMinimized: false,
+                  }))
+                }
+                title="Close Revision Date modal"
+                aria-label="Close Revision Date modal"
+                className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/80 transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Modal Viewport Body */}
+          {!state.isMinimized && (
+            <div
+              ref={canvasHostRef}
+              onPointerDown={handleCanvasPointerDown}
+              onPointerMove={handleCanvasPointerMove}
+              onPointerUp={handleCanvasPointerUp}
+              onPointerCancel={handleCanvasPointerUp}
+              style={
+                state.isMaximized
+                  ? { borderRadius: 0 }
+                  : {
+                      ...(flatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
+                      ...(flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+                    }
+              }
+              className={`relative flex-1 min-h-0 overflow-hidden bg-slate-200/90 border-x border-b border-slate-300 shadow-2xl rounded-b-lg ${
+                isPanning ? 'cursor-grabbing' : 'cursor-grab'
+              }`}
+            >
+              {/* Rendered PDF Page Canvas Layer */}
+              <div
+                style={{
+                  position: 'absolute',
+                  left: pageLeftPx,
+                  top: pageTopPx,
+                  width: renderedPageW,
+                  height: renderedPageH,
+                }}
+                className="bg-white shadow-md pointer-events-none"
+              >
+                <canvas
+                  ref={displayCanvasRef}
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    display: isPageRendered ? 'block' : 'none',
+                  }}
+                />
+                {/* Subtle match indicator overlay inside the modal only (never touches main viewport) */}
+                {isPageRendered && activeHighlightMatch && (
+                  <div
+                    aria-hidden="true"
+                    style={{
+                      position: 'absolute',
+                      left: `${activeHighlightMatch.x * 100}%`,
+                      top: `${activeHighlightMatch.y * 100}%`,
+                      width: `${Math.max(0.01, activeHighlightMatch.width) * 100}%`,
+                      height: `${Math.max(0.008, activeHighlightMatch.height) * 100}%`,
+                    }}
+                    className="rounded-xs bg-amber-300/25 ring-2 ring-amber-500/80 pointer-events-none"
+                  />
+                )}
+              </div>
+
+              {/* Loading Placeholder while initial render is in flight */}
+              {!isPageRendered && !renderError && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-100/85 text-slate-600 pointer-events-none">
+                  <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
+                  <span className="text-xs font-medium">Rendering Page {targetPage}...</span>
+                </div>
+              )}
+
+              {/* Error Fallback */}
+              {renderError && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-100/95 text-slate-600 p-4 text-center">
+                  <span className="text-xs font-medium text-rose-700">{renderError}</span>
+                </div>
+              )}
+
+              {/* Non-intrusive OCR Jump Pill when OCR finds a match AFTER user manually panned/zoomed */}
+              {pendingOcrJump && (
+                <div className="absolute top-2.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 pointer-events-auto">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const jumpTarget = pendingOcrJump.targetCenter;
+                      setPendingOcrJump(null);
+                      smoothPanTo(jumpTarget, true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-900/90 hover:bg-blue-700 text-white text-[11px] font-medium shadow-lg border border-white/15 backdrop-blur-xs transition-colors whitespace-nowrap"
+                  >
+                    <span>
+                      Found &ldquo;{pendingOcrJump.match.keyword}&rdquo; — Jump there?
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPendingOcrJump(null);
+                    }}
+                    title="Dismiss"
+                    aria-label="Dismiss jump prompt"
+                    className="p-1 rounded-full bg-slate-900/80 hover:bg-slate-800 text-slate-200 hover:text-white shadow-md transition-colors"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+
+              {/* Bottom-left subtle hint / reset memory button when a custom view is remembered */}
+              {isPageRendered && state.rememberedView && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    clearWheelPersistTimer();
+                    pendingRememberedViewRef.current = null;
+                    latestPropsRef.current.rememberedView = null;
+                    onUpdateStateRef.current((prev) => ({ ...prev, rememberedView: null }));
+                    const region = resolveTitleBlockSearchRegion(
+                      cacheTabId,
+                      latestPropsRef.current.pdfDocRevision,
+                      targetPage,
+                      resolvedPageDim.width,
+                      resolvedPageDim.height
+                    );
+                    const initZ = computeInitialZoom(resolvedPageDim.width);
+                    const fallback = computeFallbackFramingCenter({
+                      region,
+                      viewportH: hostSizeRef.current.h,
+                      pageH: resolvedPageDim.height,
+                      zoom: initZ,
+                    });
+                    const resetView: RevDateRememberedView = {
+                      zoom: initZ,
+                      normCenterX: fallback.normCenterX,
+                      normCenterY: fallback.normCenterY,
+                    };
+                    viewStateRef.current = resetView;
+                    setViewState(resetView);
+                  }}
+                  title="Clear remembered Revision Date pan & zoom for this PDF"
+                  className="absolute bottom-2 left-2 z-10 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/90 hover:bg-white text-[10px] font-medium text-slate-600 hover:text-slate-900 border border-slate-300/90 shadow-xs transition-colors"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  <span>Reset View</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* 8-Direction Resize Handles (when not minimized & not maximized) */}
+          {!state.isMinimized && !state.isMaximized && (
+            <>
+              <div
+                aria-hidden="true"
+                onPointerDown={startResize('n')}
+                title="Drag to resize height"
+                className="absolute left-3 right-3 -top-1 h-2 cursor-ns-resize z-20"
+              />
+              <div
+                aria-hidden="true"
+                onPointerDown={startResize('s')}
+                title="Drag to resize height"
+                className="absolute left-3 right-3 -bottom-1 h-2 cursor-ns-resize z-20"
+              />
+              <div
+                aria-hidden="true"
+                onPointerDown={startResize('w')}
+                title="Drag to resize width"
+                className="absolute top-3 bottom-3 -left-1 w-2 cursor-ew-resize z-20"
+              />
+              <div
+                aria-hidden="true"
+                onPointerDown={startResize('e')}
+                title="Drag to resize width"
+                className="absolute top-3 bottom-3 -right-1 w-2 cursor-ew-resize z-20"
+              />
+              <div
+                aria-hidden="true"
+                onPointerDown={startResize('nw')}
+                title="Drag to resize"
+                className="absolute -left-1 -top-1 w-3.5 h-3.5 cursor-nwse-resize z-30"
+              />
+              <div
+                aria-hidden="true"
+                onPointerDown={startResize('ne')}
+                title="Drag to resize"
+                className="absolute -right-1 -top-1 w-3.5 h-3.5 cursor-nesw-resize z-30"
+              />
+              <div
+                aria-hidden="true"
+                onPointerDown={startResize('sw')}
+                title="Drag to resize"
+                className="absolute -left-1 -bottom-1 w-3.5 h-3.5 cursor-nesw-resize z-30"
+              />
+              <div
+                aria-hidden="true"
+                onPointerDown={startResize('se')}
+                title="Drag to resize"
+                className="group/resize absolute right-0 bottom-0 w-4 h-4 cursor-nwse-resize z-30 flex items-end justify-end p-0.5 rounded-br-lg"
+              >
+                <svg
+                  viewBox="0 0 10 10"
+                  className="w-2.5 h-2.5 text-slate-400/80 group-hover/resize:text-blue-500 transition-colors pointer-events-none"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                >
+                  <path d="M9 4.5L4.5 9M9 7.5L7.5 9" />
+                </svg>
+              </div>
+            </>
+          )}
+
+          {/* Persistent muted accent seam line along any touching edge */}
+          {!state.isMaximized && touchingEdges.top && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {!state.isMaximized && touchingEdges.bottom && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {!state.isMaximized && touchingEdges.left && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 bottom-0 left-0 w-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+          {!state.isMaximized && touchingEdges.right && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 bottom-0 right-0 w-[1.5px] bg-blue-500/60 z-30"
+            />
+          )}
+        </div>
+      )}
+    </OverlayPortal>
+  );
+});
+RevisionDateModal.displayName = 'RevisionDateModal';

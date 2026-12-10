@@ -5,14 +5,14 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Eye,
-  EyeOff,
   FileOutput,
   FolderOutput,
   GripHorizontal,
   GripVertical,
   Link2,
   ListPlus,
+  Loader2,
+  Minus,
   Pin,
   PinOff,
   Printer,
@@ -125,6 +125,9 @@ interface PagesFloatingPanelProps {
   onExtractPage?: (pageNumber: number) => void;
   onDeletePage?: (pageNumber: number) => void;
   onOpenExportIndividualPdfs?: () => void;
+  onOpenRevDateModal?: (pageNumber: number) => void;
+  revDateLoadingPage?: number | null;
+  revDateActivePage?: number | null;
 }
 
 function formatPrintedBadgeTooltip(entry: PrintHistoryEntry): string {
@@ -227,6 +230,9 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   onExtractPage,
   onDeletePage,
   onOpenExportIndividualPdfs,
+  onOpenRevDateModal,
+  revDateLoadingPage = null,
+  revDateActivePage = null,
 }) => {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
@@ -1978,7 +1984,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
           }}
           className="fixed flex flex-col max-w-[calc(100vw-16px)] select-none pointer-events-auto"
         >
-          {/* Top Bar: Left = grab handle + "Pages"; Right (right to left) = Close (X), Dock (when undocked), Pin, Eye */}
+          {/* Top Bar: Left = grab handle + "Pages"; Right (right to left) = Close (X), Minimize (-), Dock (when undocked), Pin */}
           <div
             onPointerDown={handleHeaderPointerDown}
             onPointerMove={handleHeaderPointerMove}
@@ -2058,24 +2064,6 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
               )}
               <button
                 type="button"
-                onClick={onToggleCollapse}
-                title={isCollapsed ? 'Expand Pages panel' : 'Collapse Pages panel to top bar'}
-                aria-label={isCollapsed ? 'Expand Pages panel' : 'Collapse Pages panel'}
-                aria-pressed={isCollapsed}
-                className={`p-1 rounded border transition-colors ${
-                  isCollapsed
-                    ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
-                    : 'bg-white text-slate-600 border-slate-300 hover:text-blue-700 hover:border-blue-300 hover:bg-blue-50'
-                }`}
-              >
-                {isCollapsed ? (
-                  <EyeOff className="w-3.5 h-3.5" />
-                ) : (
-                  <Eye className="w-3.5 h-3.5" />
-                )}
-              </button>
-              <button
-                type="button"
                 onClick={onTogglePin}
                 title={
                   isPinned
@@ -2102,6 +2090,20 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                   Dock
                 </button>
               )}
+              <button
+                type="button"
+                onClick={onToggleCollapse}
+                title={isCollapsed ? 'Expand Pages panel' : 'Collapse Pages panel to top bar'}
+                aria-label={isCollapsed ? 'Expand Pages panel' : 'Collapse Pages panel'}
+                aria-pressed={isCollapsed}
+                className={`p-1 rounded transition-colors ${
+                  isCollapsed
+                    ? 'bg-slate-200/90 text-slate-900 hover:bg-slate-300/80'
+                    : 'text-slate-500 hover:text-slate-900 hover:bg-slate-200/80'
+                }`}
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
               <button
                 type="button"
                 onClick={onClose}
@@ -2461,10 +2463,40 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                             {description && (
                               <p
                                 title={description}
-                                className="mt-1 line-clamp-3 text-[11px] text-slate-600 leading-snug break-words"
+                                className="mt-1 line-clamp-2 text-[11px] text-slate-600 leading-snug break-words"
                               >
                                 {description}
                               </p>
+                            )}
+
+                            {onOpenRevDateModal && (
+                              <div className="mt-auto pt-1 flex items-center justify-end">
+                                <button
+                                  type="button"
+                                  data-rev-date-trigger="true"
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenRevDateModal(pageNum);
+                                  }}
+                                  title={`Inspect Revision Date on Page ${pageNum} without leaving current page`}
+                                  aria-label={`Open Revision Date viewer for Page ${pageNum}`}
+                                  aria-busy={revDateLoadingPage === pageNum}
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-semibold leading-none transition-colors ${
+                                    revDateLoadingPage === pageNum
+                                      ? 'bg-blue-50 text-blue-700 border-blue-300'
+                                      : revDateActivePage === pageNum
+                                      ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700 shadow-2xs'
+                                      : 'bg-white/95 text-slate-600 border-slate-300 hover:text-blue-700 hover:border-blue-300 hover:bg-blue-50/80'
+                                  }`}
+                                >
+                                  {revDateLoadingPage === pageNum && (
+                                    <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                                  )}
+                                  <span>Rev. Date</span>
+                                </button>
+                              </div>
                             )}
                           </div>
                         </div>

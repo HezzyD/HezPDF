@@ -1465,6 +1465,26 @@ class PageRenderCacheManager {
     return entry.bitmap;
   }
 
+  public getL1EntryAtLeastScale(
+    tabId: string,
+    revision: number,
+    pageNumber: number,
+    minScale: number,
+    tolerance = 0.04
+  ): { bitmap: ImageBitmap; scale: number; width: number; height: number } | null {
+    const key = makePageKey(tabId, revision, pageNumber);
+    const entry = this.l1Map.get(key);
+    if (!entry) return null;
+    if (entry.scale < minScale * (1 - tolerance)) return null;
+    entry.lastUsedAt = Date.now();
+    return {
+      bitmap: entry.bitmap,
+      scale: entry.scale,
+      width: entry.width,
+      height: entry.height,
+    };
+  }
+
   public putL1Bitmap(
     tabId: string,
     revision: number,
