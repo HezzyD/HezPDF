@@ -704,7 +704,7 @@ export default function App() {
         options?: {
           mode?: 'move' | 'copy';
           targetLabel?: string | null;
-          dropPosition?: { x: number; y: number } | null;
+          dropPosition?: { x: number; y: number; physW: number; physH: number; scale: number } | null;
         }
       ) => Promise<void>)
     | null
@@ -4747,6 +4747,17 @@ export default function App() {
         moveEvent: PointerEvent
       ) => {
         const bridge = getDesktopBridge();
+        if (!drag.stripRect) {
+          const rawStripRect = tabStripContainerRef.current?.getBoundingClientRect();
+          if (rawStripRect) {
+            drag.stripRect = {
+              left: rawStripRect.left,
+              right: rawStripRect.right,
+              top: rawStripRect.top,
+              bottom: rawStripRect.bottom,
+            };
+          }
+        }
         if (!drag.isDragging) {
           drag.isDragging = true;
           drag.prevBodyUserSelect = document.body.style.userSelect;
@@ -4894,8 +4905,30 @@ export default function App() {
           setTabContextMenu(null);
         }
 
-        // Right-click drags and lone-tab drags remain in ghost detach mode until release/cancel
+        // Right-click drags and lone-tab drags allow dragging back onto the tab strip to cancel
         if (drag.isRightClick || drag.isLoneTab) {
+          const insideStrip =
+            drag.stripRect !== null &&
+            moveEvent.clientX >= drag.stripRect.left - 12 &&
+            moveEvent.clientX <= drag.stripRect.right + 12 &&
+            moveEvent.clientY >= drag.stripRect.top - 12 &&
+            moveEvent.clientY <= drag.stripRect.bottom + 12;
+
+          if (insideStrip) {
+            if (drag.isDetaching) {
+              drag.isDetaching = false;
+              void getDesktopBridge()?.hideTabDetachGhost?.();
+              setTabDetachPreview(null);
+              setTabDragVisual(null);
+            }
+            return;
+          }
+
+          if (!drag.isDetaching) {
+            enterGhostDetachMode(drag, moveEvent);
+            return;
+          }
+
           const bridge = getDesktopBridge();
           if (!bridge?.showTabDetachGhost && !bridge?.showTabDetachGhostBitmap) {
             setTabDetachPreview({
@@ -5063,8 +5096,11 @@ export default function App() {
 
             const dropPosition = hovered
               ? {
-                  x: hovered.x / (hovered.scale || 1),
-                  y: hovered.y / (hovered.scale || 1),
+                  x: hovered.x,
+                  y: hovered.y,
+                  physW: hovered.physW,
+                  physH: hovered.physH,
+                  scale: hovered.scale,
                 }
               : null;
 
