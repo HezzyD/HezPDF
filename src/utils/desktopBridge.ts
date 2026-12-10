@@ -5,6 +5,14 @@ export interface DesktopOpenedFile {
   tabStateJson?: string | null;
 }
 
+export interface DesktopTabDropPosition {
+  x: number;
+  y: number;
+  physW: number;
+  physH: number;
+  scale: number;
+}
+
 export interface DesktopHoveredTabDropTarget {
   targetLabel: string;
   x: number;
@@ -271,7 +279,7 @@ export interface HezPdfDesktopBridge {
   dropTabIntoWindow?: (
     targetLabel: string,
     file: DesktopDropTabFilePayload,
-    dropPosition?: { x: number; y: number } | null
+    dropPosition?: DesktopTabDropPosition | null
   ) => Promise<boolean>;
   stageTransferFile?: (fileName: string, bytes: Uint8Array) => Promise<string | null>;
   getRenderEngineStatus?: () => Promise<DesktopRenderEngineStatus | null>;
@@ -532,7 +540,7 @@ async function stageTransferBytesForWindowHandoff(
 export async function dropTabIntoWindow(
   targetLabel: string,
   file: DesktopDropTabFilePayload,
-  dropPosition?: { x: number; y: number } | null
+  dropPosition?: DesktopTabDropPosition | null
 ): Promise<boolean> {
   const invoke = getTauriInvoke();
   if (!invoke) return false;
@@ -608,7 +616,7 @@ export const desktopBridge: {
   dropTabIntoWindow?: (
     targetLabel: string,
     file: DesktopDropTabFilePayload,
-    dropPosition?: { x: number; y: number } | null
+    dropPosition?: DesktopTabDropPosition | null
   ) => Promise<boolean>;
 } = {
   getClipboardSequenceNumber,

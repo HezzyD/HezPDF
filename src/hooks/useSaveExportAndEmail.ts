@@ -96,7 +96,7 @@ export interface UseSaveExportAndEmailParams {
       options?: {
         mode?: 'move' | 'copy';
         targetLabel?: string | null;
-        dropPosition?: { x: number; y: number } | null;
+        dropPosition?: { x: number; y: number; physW: number; physH: number; scale: number } | null;
       }
     ) => Promise<void>) | null
   >;
@@ -451,7 +451,7 @@ export function useSaveExportAndEmail({
     options?: {
       mode?: 'move' | 'copy';
       targetLabel?: string | null;
-      dropPosition?: { x: number; y: number } | null;
+      dropPosition?: { x: number; y: number; physW: number; physH: number; scale: number } | null;
     }
   ): Promise<void> => {
     const desktop = getDesktopBridge();
