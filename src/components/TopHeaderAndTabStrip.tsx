@@ -98,6 +98,7 @@ export interface TopHeaderAndTabStripProps {
   >;
   reopenableClosedTabs: ClosedTabHistoryEntry[];
   handleReopenClosedTab: (entry?: ClosedTabHistoryEntry) => void | Promise<unknown>;
+  closedWindowCount: number;
   openFileInputRef: React.MutableRefObject<HTMLInputElement | null>;
   insertFileInputRef: React.MutableRefObject<HTMLInputElement | null>;
   pendingInsertPlacement: 'start' | 'after-current' | 'end';
@@ -166,6 +167,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     setTabContextMenu,
     reopenableClosedTabs,
     handleReopenClosedTab,
+    closedWindowCount,
     openFileInputRef,
     insertFileInputRef,
     pendingInsertPlacement,
@@ -431,7 +433,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     const menuWidth = 232;
     const prevRows = Math.min(reopenableClosedTabs.length, 6);
     const menuHeight =
-      (tabId ? 236 : 168) +
+      (tabId ? 268 : 200) +
       (tabId && filePath ? 36 : 0) +
       (prevRows > 0 ? 32 + prevRows * 28 : 48);
     const left = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
@@ -993,6 +995,21 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                       >
                         <RotateCcw className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                         <span>Reopen Closed Tab</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={closedWindowCount <= 0}
+                        onClick={() => {
+                          if (closedWindowCount <= 0) return;
+                          setTabContextMenu(null);
+                          setTabModeMenu(null);
+                          void getDesktopBridge()?.restoreLastClosedWindow?.();
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-700"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        <span>Restore Closed Window</span>
                       </button>
                       <div className="mt-0.5 mb-1">
                         <div className="px-2.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">

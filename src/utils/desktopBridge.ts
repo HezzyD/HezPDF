@@ -1,8 +1,14 @@
+import type { SavedWindowBounds } from '../types/pdf';
+export type { SavedWindowBounds };
+
 export interface DesktopOpenedFile {
   path: string;
   name: string;
   bytes?: Uint8Array;
   tabStateJson?: string | null;
+  transferPath?: string | null;
+  retainTransferFile?: boolean;
+  insertAtTabIndex?: number | null;
 }
 
 export interface DesktopTabDropPosition {
@@ -29,6 +35,8 @@ export interface DesktopDropTabFilePayload {
   bytes?: Uint8Array | null;
   isDirty?: boolean;
   useBytes?: boolean;
+  retainTransferFile?: boolean;
+  insertAtTabIndex?: number | null;
   tabStateJson?: string | null;
 }
 
@@ -282,6 +290,23 @@ export interface HezPdfDesktopBridge {
     dropPosition?: DesktopTabDropPosition | null
   ) => Promise<boolean>;
   stageTransferFile?: (fileName: string, bytes: Uint8Array) => Promise<string | null>;
+  getWindowSnapshotInfo?: () => Promise<{ label: string; bounds: SavedWindowBounds } | null>;
+  recordClosedWindow?: (
+    bounds: SavedWindowBounds,
+    files: DesktopDropTabFilePayload[]
+  ) => Promise<void>;
+  getClosedWindowCount?: () => Promise<number>;
+  restoreLastClosedWindow?: () => Promise<boolean>;
+  restoreWindowAtBounds?: (
+    bounds: SavedWindowBounds,
+    files: DesktopDropTabFilePayload[]
+  ) => Promise<boolean>;
+  restoreTabToWindow?: (
+    targetLabel: string,
+    file: DesktopDropTabFilePayload,
+    insertAtIndex?: number | null
+  ) => Promise<boolean>;
+  deleteTransferFile?: (path: string) => Promise<void>;
   getRenderEngineStatus?: () => Promise<DesktopRenderEngineStatus | null>;
   registerPdfDocPath?: (docKey: string, revision: number, path: string) => Promise<void>;
   registerPdfDocBytes?: (docKey: string, revision: number, bytes: Uint8Array) => Promise<void>;
@@ -493,7 +518,7 @@ export async function getHoveredTabDropTarget(): Promise<DesktopHoveredTabDropTa
   }
 }
 
-async function stageTransferBytesForWindowHandoff(
+export async function stageTransferBytesForWindowHandoff(
   fileName: string,
   bytes?: Uint8Array | null,
   existingTransferPath?: string | null
@@ -561,6 +586,11 @@ export async function dropTabIntoWindow(
         name: file.name,
         path: file.path ?? null,
         transferPath,
+        retainTransferFile: Boolean(file.retainTransferFile),
+        insertAtTabIndex:
+          typeof file.insertAtTabIndex === 'number' && Number.isFinite(file.insertAtTabIndex)
+            ? file.insertAtTabIndex
+            : null,
         tabStateJson: file.tabStateJson ?? null,
       },
       dropPosition: dropPosition ?? null,
@@ -568,6 +598,166 @@ export async function dropTabIntoWindow(
     return result !== false;
   } catch {
     return false;
+  }
+}
+
+export async function getWindowSnapshotInfo(): Promise<{
+  label: string;
+  bounds: SavedWindowBounds;
+} | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    const info = await invoke<{ label: string; bounds: SavedWindowBounds } | null>(
+      'desktop_get_window_snapshot_info'
+    );
+    if (!info || typeof info.label !== 'string' || !info.bounds) {
+      return null;
+    }
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+async function prepareWireTabFiles(
+  files: DesktopDropTabFilePayload[],
+  forceRetainTransferFile: boolean
+): Promise<
+  Array<{
+    name: string;
+    path: string | null;
+    transferPath: string | null;
+    retainTransferFile: boolean;
+    insertAtTabIndex: number | null;
+    tabStateJson: string | null;
+  }>
+> {
+  const prepared: Array<{
+    name: string;
+    path: string | null;
+    transferPath: string | null;
+    retainTransferFile: boolean;
+    insertAtTabIndex: number | null;
+    tabStateJson: string | null;
+  }> = [];
+  for (const file of files) {
+    const hasPath = Boolean(file.path && file.path.trim());
+    const needsStaging =
+      !file.transferPath &&
+      Boolean(file.bytes && file.bytes.byteLength > 0) &&
+      (file.useBytes === true || file.isDirty === true || !hasPath);
+    const transferPath = needsStaging
+      ? await stageTransferBytesForWindowHandoff(file.name, file.bytes, file.transferPath)
+      : file.transferPath ?? null;
+    prepared.push({
+      name: file.name,
+      path: file.path ?? null,
+      transferPath,
+      retainTransferFile: forceRetainTransferFile ? true : Boolean(file.retainTransferFile),
+      insertAtTabIndex:
+        typeof file.insertAtTabIndex === 'number' && Number.isFinite(file.insertAtTabIndex)
+          ? file.insertAtTabIndex
+          : null,
+      tabStateJson: file.tabStateJson ?? null,
+    });
+  }
+  return prepared;
+}
+
+export async function recordClosedWindow(
+  bounds: SavedWindowBounds,
+  files: DesktopDropTabFilePayload[]
+): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke || !files || files.length === 0) return;
+  try {
+    const wireFiles = await prepareWireTabFiles(files, true);
+    await invoke<void>('desktop_record_closed_window', {
+      bounds,
+      files: wireFiles,
+    });
+  } catch {
+    // ignore if closed-window recording command is unavailable
+  }
+}
+
+export async function getClosedWindowCount(): Promise<number> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return 0;
+  try {
+    const count = await invoke<number>('desktop_get_closed_window_count');
+    return typeof count === 'number' && Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function restoreLastClosedWindow(): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return false;
+  try {
+    const ok = await invoke<boolean>('desktop_restore_last_closed_window');
+    return ok !== false;
+  } catch {
+    return false;
+  }
+}
+
+export async function restoreWindowAtBounds(
+  bounds: SavedWindowBounds,
+  files: DesktopDropTabFilePayload[]
+): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke || !files || files.length === 0) return false;
+  try {
+    const wireFiles = await prepareWireTabFiles(files, false);
+    const ok = await invoke<boolean>('desktop_restore_window_at_bounds', {
+      bounds,
+      files: wireFiles,
+    });
+    return ok !== false;
+  } catch {
+    return false;
+  }
+}
+
+export async function restoreTabToWindow(
+  targetLabel: string,
+  file: DesktopDropTabFilePayload,
+  insertAtIndex?: number | null
+): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke || !targetLabel) return false;
+  try {
+    const [wireFile] = await prepareWireTabFiles([file], false);
+    const resolvedIndex =
+      typeof insertAtIndex === 'number' && Number.isFinite(insertAtIndex)
+        ? Math.floor(insertAtIndex)
+        : wireFile.insertAtTabIndex;
+    const ok = await invoke<boolean>('desktop_restore_tab_to_window', {
+      targetLabel,
+      file: {
+        ...wireFile,
+        insertAtTabIndex: resolvedIndex,
+      },
+      insertAtIndex: resolvedIndex,
+    });
+    return ok !== false;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteTransferFile(path: string): Promise<void> {
+  const trimmed = typeof path === 'string' ? path.trim() : '';
+  if (!trimmed) return;
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  try {
+    await invoke<void>('desktop_delete_transfer_file', { path: trimmed });
+  } catch {
+    // ignore cleanup failures
   }
 }
 
@@ -618,6 +808,23 @@ export const desktopBridge: {
     file: DesktopDropTabFilePayload,
     dropPosition?: DesktopTabDropPosition | null
   ) => Promise<boolean>;
+  getWindowSnapshotInfo?: () => Promise<{ label: string; bounds: SavedWindowBounds } | null>;
+  recordClosedWindow?: (
+    bounds: SavedWindowBounds,
+    files: DesktopDropTabFilePayload[]
+  ) => Promise<void>;
+  getClosedWindowCount?: () => Promise<number>;
+  restoreLastClosedWindow?: () => Promise<boolean>;
+  restoreWindowAtBounds?: (
+    bounds: SavedWindowBounds,
+    files: DesktopDropTabFilePayload[]
+  ) => Promise<boolean>;
+  restoreTabToWindow?: (
+    targetLabel: string,
+    file: DesktopDropTabFilePayload,
+    insertAtIndex?: number | null
+  ) => Promise<boolean>;
+  deleteTransferFile?: (path: string) => Promise<void>;
 } = {
   getClipboardSequenceNumber,
   showTabDetachGhost,
@@ -628,6 +835,13 @@ export const desktopBridge: {
   showTabDragContextMenu,
   getHoveredTabDropTarget,
   dropTabIntoWindow,
+  getWindowSnapshotInfo,
+  recordClosedWindow,
+  getClosedWindowCount,
+  restoreLastClosedWindow,
+  restoreWindowAtBounds,
+  restoreTabToWindow,
+  deleteTransferFile,
 };
 
 export function getDesktopBridge(): HezPdfDesktopBridge | null {
@@ -660,6 +874,27 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
     }
     if (typeof bridge.dropTabIntoWindow !== 'function') {
       bridge.dropTabIntoWindow = dropTabIntoWindow;
+    }
+    if (typeof bridge.getWindowSnapshotInfo !== 'function') {
+      bridge.getWindowSnapshotInfo = getWindowSnapshotInfo;
+    }
+    if (typeof bridge.recordClosedWindow !== 'function') {
+      bridge.recordClosedWindow = recordClosedWindow;
+    }
+    if (typeof bridge.getClosedWindowCount !== 'function') {
+      bridge.getClosedWindowCount = getClosedWindowCount;
+    }
+    if (typeof bridge.restoreLastClosedWindow !== 'function') {
+      bridge.restoreLastClosedWindow = restoreLastClosedWindow;
+    }
+    if (typeof bridge.restoreWindowAtBounds !== 'function') {
+      bridge.restoreWindowAtBounds = restoreWindowAtBounds;
+    }
+    if (typeof bridge.restoreTabToWindow !== 'function') {
+      bridge.restoreTabToWindow = restoreTabToWindow;
+    }
+    if (typeof bridge.deleteTransferFile !== 'function') {
+      bridge.deleteTransferFile = deleteTransferFile;
     }
     return bridge;
   }

@@ -30,7 +30,11 @@ import { pageRenderCache } from '../utils/pageRenderCache';
 import { extractTabStateForStorage } from '../utils/workspacePersistence';
 import { PdfFlattenError, extractPdfPages } from '../utils/pdfOperations';
 import { normalizeImportedPageGroups, remapRecordOnPageMap } from '../utils/pageGroups';
-import { dirnameFromPath, getDesktopBridge } from '../utils/desktopBridge';
+import {
+  dirnameFromPath,
+  getDesktopBridge,
+  stageTransferBytesForWindowHandoff,
+} from '../utils/desktopBridge';
 import type {
   EmailExtractedSaveResult,
   EmailSaveActionResult,
@@ -548,19 +552,46 @@ export function useSaveExportAndEmail({
           : Boolean(tab.viewModeUserOverridden),
       };
 
-      const tabStateJson = serializeDetachedTabState(tabStatePayload);
-
       if (targetLabel) {
         if (!desktop.dropTabIntoWindow) return;
+
+        let stagedTransferPath: string | null = null;
+        let retainTransferFile = false;
+
+        if (mode === 'move') {
+          const snapInfo = (await desktop.getWindowSnapshotInfo?.().catch(() => null)) ?? null;
+          const originalTabIndex = docTabsRef.current.findIndex((t) => t.id === tab.id);
+          const wasLastTabInWindow = docTabsRef.current.length <= 1;
+
+          if (bytesToSend.byteLength > 0) {
+            stagedTransferPath = await stageTransferBytesForWindowHandoff(outName, bytesToSend);
+          }
+          retainTransferFile = Boolean(stagedTransferPath);
+
+          if (snapInfo) {
+            tabStatePayload.__insertRestoreMeta = {
+              sourceWindowLabel: snapInfo.label,
+              sourceBounds: snapInfo.bounds,
+              originalTabIndex: originalTabIndex >= 0 ? originalTabIndex : 0,
+              wasLastTabInWindow,
+              transferPath: stagedTransferPath,
+            };
+          }
+        }
+
+        const tabStateJsonForDrop = serializeDetachedTabState(tabStatePayload);
+
         const dropped = await desktop.dropTabIntoWindow(
           targetLabel,
           {
             name: outName,
             path: pathToSend,
-            bytes: useBytes ? bytesToSend : null,
+            transferPath: stagedTransferPath,
+            bytes: stagedTransferPath ? null : useBytes ? bytesToSend : null,
             isDirty,
-            useBytes,
-            tabStateJson,
+            useBytes: Boolean(stagedTransferPath || useBytes),
+            retainTransferFile,
+            tabStateJson: tabStateJsonForDrop,
           },
           dropPosition
         );
@@ -572,10 +603,15 @@ export function useSaveExportAndEmail({
             executeCloseDocTab(tab.id);
           }
         } else {
+          if (stagedTransferPath) {
+            void desktop.deleteTransferFile?.(stagedTransferPath);
+          }
           showToast('Could not drop tab into target window.');
         }
         return;
       }
+
+      const tabStateJson = serializeDetachedTabState(tabStatePayload);
 
       if (!desktop.openFilesInNewWindow) return;
 

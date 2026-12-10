@@ -72,6 +72,8 @@ import {
   ViewHistoryEntry,
   parseDetachedTabStateJson,
   sanitizeUndoStackForHandoff,
+  serializeDetachedTabState,
+  stripInsertRestoreMetaFromTabStateJson,
 } from './types/pdf';
 import { getOcrGeometryEngine } from './utils/ocrEngine';
 import { classifyExtractedTextPagesAsScan } from './utils/scanDeskew';
@@ -281,6 +283,7 @@ import { SignatureStampsModal } from './components/SignatureStampsModal';
 import { ExportIndividualPdfsModal } from './components/ExportIndividualPdfsModal';
 import { PrintStudioModal } from './components/PrintStudioModal';
 import {
+  type DesktopDropTabFilePayload,
   type DesktopHardwareInfo,
   type DesktopOpenedFile,
   type DesktopRenderEngineStatus,
@@ -666,6 +669,29 @@ export default function App() {
     left: number;
     top: number;
   } | null>(null);
+  const [closedWindowCount, setClosedWindowCount] = useState<number>(0);
+  useEffect(() => {
+    if (!tabContextMenu) return;
+    let cancelled = false;
+    const desktop = getDesktopBridge();
+    if (!desktop?.getClosedWindowCount) {
+      setClosedWindowCount(0);
+      return;
+    }
+    void desktop
+      .getClosedWindowCount()
+      .then((count) => {
+        if (!cancelled) {
+          setClosedWindowCount(typeof count === 'number' && count > 0 ? Math.floor(count) : 0);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setClosedWindowCount(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tabContextMenu]);
   const [closedTabsHistory, setClosedTabsHistory] = useState<ClosedTabHistoryEntry[]>([]);
   const reopenableClosedTabs = useMemo(() => {
     if (closedTabsHistory.length === 0) return [];
@@ -3021,7 +3047,87 @@ export default function App() {
     desktop.setHasUnsavedChanges(hasAnyDirty);
   }, [dirtyTabIds, generalSettings.confirmCloseUnsavedTabs]);
 
+  const recordClosedDesktopWindowSnapshot = useCallback(
+    async (tabsSnapshot: PdfDocumentTab[], dirtyMapOverride?: Record<string, boolean>) => {
+      const desktop = getDesktopBridge();
+      if (!desktop?.getWindowSnapshotInfo || !desktop?.recordClosedWindow) return;
+      const openTabs = tabsSnapshot.filter((t) =>
+        Boolean(t.pdfBytes || (t.filePath && t.filePath.trim()))
+      );
+      if (openTabs.length === 0) return;
+
+      try {
+        const snapInfo = await desktop.getWindowSnapshotInfo();
+        if (!snapInfo?.bounds) return;
+
+        const dirtyMap = dirtyMapOverride ?? dirtyTabIdsRef.current;
+        const serializedFiles: DesktopDropTabFilePayload[] = [];
+        for (const tab of openTabs) {
+          const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
+          const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+          const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
+          const bytesToSend = workingBytes && workingBytes.byteLength > 0 ? workingBytes : null;
+          if (!bytesToSend && !hasSavedPath) continue;
+
+          const isDirty = Boolean(dirtyMap[tab.id]);
+          const useBytes = Boolean((isDirty || !hasSavedPath) && bytesToSend);
+          const tabStatePayload: DetachedTabStatePayload = {
+            isDirty,
+            annotations: tab.annotations || [],
+            undoStack: sanitizeUndoStackForHandoff(tab.undoStack),
+            redoStack: sanitizeUndoStackForHandoff(tab.redoStack),
+            ocrBlocks: tab.ocrBlocks || [],
+            ocrPageMeta: tab.ocrPageMeta || {},
+            detectedLinesByPage: tab.detectedLinesByPage || {},
+            pageDimensions: tab.pageDimensions || {},
+            importedPageGroups: tab.importedPageGroups || [],
+            pageQueues: tab.pageQueues || [],
+            activePageQueueId: tab.activePageQueueId ?? null,
+            printHistory: tab.printHistory || [],
+            printMarginSettings: tab.printMarginSettings,
+            distanceScale: tab.distanceScale,
+            measureSettings: tab.measureSettings,
+            hasEmbeddedHez: Boolean(tab.hasEmbeddedHez),
+            hasHezDistanceScale: Boolean(tab.hasHezDistanceScale),
+            currentPage: tab.currentPage || 1,
+            scale: tab.scale || 1.15,
+            fitMode: tab.fitMode,
+            zoomMode: tab.zoomMode,
+            scrollLeft: Number.isFinite(tab.scrollLeft) ? tab.scrollLeft : 0,
+            scrollTop: Number.isFinite(tab.scrollTop) ? tab.scrollTop : 0,
+            viewMode: tab.viewMode,
+            viewModeUserOverridden: Boolean(tab.viewModeUserOverridden),
+          };
+          const tabStateJson = serializeDetachedTabState(tabStatePayload);
+          serializedFiles.push({
+            name: tab.fileName || 'Document.pdf',
+            path: hasSavedPath ? tab.filePath! : null,
+            bytes: useBytes ? bytesToSend : null,
+            isDirty,
+            useBytes,
+            retainTransferFile: true,
+            tabStateJson,
+          });
+        }
+        if (serializedFiles.length > 0) {
+          await desktop.recordClosedWindow(snapInfo.bounds, serializedFiles);
+        }
+      } catch (err) {
+        console.warn('Failed to record closed window snapshot:', err);
+      }
+    },
+    []
+  );
+
   const finalizeDesktopWindowClose = async (hintIsLastWindow?: boolean) => {
+    try {
+      const openSnapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
+      if (openSnapshotTabs.length > 0) {
+        await recordClosedDesktopWindowSnapshot(openSnapshotTabs);
+      }
+    } catch {
+      // Never block window closing if recording closed window fails
+    }
     try {
       if (isTauriRuntime() && getAppUpdateState().status === 'ready') {
         const lastWindow = await isLastTauriWindow(hintIsLastWindow);
@@ -5451,7 +5557,9 @@ export default function App() {
       const idx = currentList.findIndex((t) => t.id === tabId);
       if (idx === -1) return;
 
-      recordClosedTabs([currentList[idx]]);
+      const closedTab = currentList[idx];
+      const dirtySnapshotBeforeClose = { ...dirtyTabIdsRef.current };
+      recordClosedTabs([closedTab]);
       cleanupClosedTabResources([tabId]);
       const remaining = currentList.filter((t) => t.id !== tabId);
       docTabsRef.current = remaining;
@@ -5473,6 +5581,7 @@ export default function App() {
               try {
                 const winCount = desktop.getWindowCount ? await desktop.getWindowCount() : 1;
                 if (winCount > 1) {
+                  await recordClosedDesktopWindowSnapshot([closedTab], dirtySnapshotBeforeClose);
                   await desktop.forceCloseWindow!();
                   return;
                 }
@@ -5497,6 +5606,7 @@ export default function App() {
       buildActiveTabSnapshot,
       cleanupClosedTabResources,
       hydrateTabToWorkspace,
+      recordClosedDesktopWindowSnapshot,
       recordClosedTabs,
       resetWorkspaceToCleanEmpty,
     ]
@@ -5574,6 +5684,7 @@ export default function App() {
     if (currentList.length === 0) return;
     if (currentList.length === 1 && !currentList[0]?.pdfBytes) return;
 
+    const dirtySnapshotBeforeClose = { ...dirtyTabIdsRef.current };
     recordClosedTabs(currentList);
     cleanupClosedTabResources(currentList.map((t) => t.id));
 
@@ -5585,6 +5696,7 @@ export default function App() {
         try {
           const winCount = desktop.getWindowCount ? await desktop.getWindowCount() : 1;
           if (winCount > 1) {
+            await recordClosedDesktopWindowSnapshot(currentList, dirtySnapshotBeforeClose);
             await desktop.forceCloseWindow!();
             return;
           }
@@ -5599,6 +5711,7 @@ export default function App() {
   }, [
     buildActiveTabSnapshot,
     cleanupClosedTabResources,
+    recordClosedDesktopWindowSnapshot,
     recordClosedTabs,
     resetWorkspaceToCleanEmpty,
   ]);
@@ -6709,6 +6822,7 @@ export default function App() {
       readBytes?: () => Promise<Uint8Array>;
       filePath?: string | null;
       tabStateJson?: string | null;
+      insertAtTabIndex?: number | null;
     }>,
     options?: { sourceKind?: 'os' | 'drag-drop' | 'import'; forceCurrentWindow?: boolean }
   ) => {
@@ -6718,7 +6832,10 @@ export default function App() {
     }
 
     const sourceKind = options?.sourceKind;
-    const forceCurrentWindow = Boolean(options?.forceCurrentWindow);
+    const hasExplicitTabIndex = incomingSources.some(
+      (s) => typeof s.insertAtTabIndex === 'number' && Number.isFinite(s.insertAtTabIndex)
+    );
+    const forceCurrentWindow = Boolean(options?.forceCurrentWindow || hasExplicitTabIndex);
     const currentGeneralSettings = generalSettingsRef.current;
     const hasOpenPdfInWindow = docTabsRef.current.some(
       (t) => Boolean(t.pdfBytes) || Boolean(t.isLoading)
@@ -6818,6 +6935,7 @@ export default function App() {
         readBytes?: () => Promise<Uint8Array>;
         filePath?: string | null;
         tabStateJson?: string | null;
+        insertAtTabIndex?: number | null;
       }> = [];
       for (const src of incomingSources) {
         const normalizedPath = src.filePath?.trim() || null;
@@ -6967,13 +7085,28 @@ export default function App() {
         delete tabScrollMapRef.current[snapshottedTabs[activeIdx].id];
       }
       const placeholderTabs = pendingEntries.map((entry) => entry.placeholderTab);
-      const tabsWithPlaceholders = activeIsEmpty
-        ? [
-            ...snapshottedTabs.slice(0, activeIdx),
-            ...placeholderTabs,
-            ...snapshottedTabs.slice(activeIdx + 1),
-          ]
-        : [...snapshottedTabs, ...placeholderTabs];
+      const explicitInsertIdx = pendingEntries.find(
+        (entry) =>
+          typeof entry.source.insertAtTabIndex === 'number' &&
+          Number.isFinite(entry.source.insertAtTabIndex)
+      )?.source.insertAtTabIndex;
+      let tabsWithPlaceholders: PdfDocumentTab[];
+      if (activeIsEmpty) {
+        tabsWithPlaceholders = [
+          ...snapshottedTabs.slice(0, activeIdx),
+          ...placeholderTabs,
+          ...snapshottedTabs.slice(activeIdx + 1),
+        ];
+      } else if (typeof explicitInsertIdx === 'number' && Number.isFinite(explicitInsertIdx)) {
+        const clampedIdx = Math.max(0, Math.min(Math.floor(explicitInsertIdx), snapshottedTabs.length));
+        tabsWithPlaceholders = [
+          ...snapshottedTabs.slice(0, clampedIdx),
+          ...placeholderTabs,
+          ...snapshottedTabs.slice(clampedIdx),
+        ];
+      } else {
+        tabsWithPlaceholders = [...snapshottedTabs, ...placeholderTabs];
+      }
       const initialActivePlaceholder = placeholderTabs[placeholderTabs.length - 1];
       docTabsRef.current = tabsWithPlaceholders;
       activeDocTabIdRef.current = initialActivePlaceholder.id;
@@ -8845,21 +8978,43 @@ export default function App() {
       .map((f) => {
         const hasPreloadedBytes = Boolean(f.bytes && f.bytes.byteLength > 0);
         const trimmedPath = f.path?.trim() || '';
+        const { cleanedTabStateJson, insertRestoreMeta } = stripInsertRestoreMetaFromTabStateJson(
+          f.tabStateJson
+        );
+        const retainedTempPath = insertRestoreMeta?.transferPath?.trim() || null;
+        const readPathForLazy =
+          trimmedPath || f.transferPath?.trim() || retainedTempPath || '';
+
+        // Dropped on New Tab instead of insert zone: strip __insertRestoreMeta and delete staged undo-retention temp file
+        if (retainedTempPath && (hasPreloadedBytes || retainedTempPath !== readPathForLazy)) {
+          void desktop?.deleteTransferFile?.(retainedTempPath);
+        }
+
         return {
           name: f.name || f.path.split(/[\\/]/).pop() || 'Document.pdf',
           bytes: hasPreloadedBytes ? f.bytes : undefined,
           readBytes:
-            !hasPreloadedBytes && trimmedPath && desktop?.readFileFromPath
+            !hasPreloadedBytes && readPathForLazy && desktop?.readFileFromPath
               ? async () => {
-                  const loaded = await desktop.readFileFromPath!(trimmedPath);
-                  if (!loaded?.bytes || loaded.bytes.byteLength === 0) {
-                    throw new Error(`Failed to read desktop file: ${trimmedPath}`);
+                  try {
+                    const loaded = await desktop.readFileFromPath!(readPathForLazy);
+                    if (!loaded?.bytes || loaded.bytes.byteLength === 0) {
+                      throw new Error(`Failed to read desktop file: ${readPathForLazy}`);
+                    }
+                    return loaded.bytes;
+                  } finally {
+                    if (retainedTempPath && retainedTempPath === readPathForLazy) {
+                      void desktop?.deleteTransferFile?.(retainedTempPath);
+                    }
                   }
-                  return loaded.bytes;
                 }
               : undefined,
           filePath: f.path,
-          tabStateJson: f.tabStateJson ?? null,
+          tabStateJson: cleanedTabStateJson,
+          insertAtTabIndex:
+            typeof f.insertAtTabIndex === 'number' && Number.isFinite(f.insertAtTabIndex)
+              ? f.insertAtTabIndex
+              : null,
         };
       });
     if (validSources.length === 0) {
@@ -11855,6 +12010,7 @@ export default function App() {
         setTabContextMenu={setTabContextMenu}
         reopenableClosedTabs={reopenableClosedTabs}
         handleReopenClosedTab={handleReopenClosedTab}
+        closedWindowCount={closedWindowCount}
         openFileInputRef={openFileInputRef}
         insertFileInputRef={insertFileInputRef}
         pendingInsertPlacement={pendingInsertPlacement}
