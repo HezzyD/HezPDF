@@ -60,6 +60,8 @@ interface SignatureStampsModalProps {
   activeStampId: string | null;
   onChangeStamps: (next: PredefinedStamp[]) => void;
   onSelectAndArmStamp: (stamp: PredefinedStamp) => void;
+  lockStampsByDefault?: boolean;
+  onChangeLockStampsByDefault?: (locked: boolean) => void;
   onClose: () => void;
 }
 
@@ -490,6 +492,8 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
   activeStampId,
   onChangeStamps,
   onSelectAndArmStamp,
+  lockStampsByDefault = false,
+  onChangeLockStampsByDefault,
   onClose,
 }) => {
   const [mode, setMode] = useState<ModalMode>('list');
@@ -1755,6 +1759,21 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                   Toggle visibility for the ribbon dropdown, drag or use arrows to reorder, edit sizing &amp; line-fit options, or add new items.
                 </span>
               </div>
+
+              {scope === 'stamp' && onChangeLockStampsByDefault && (
+                <label className="flex items-center gap-2.5 px-3 py-2 rounded-md border border-slate-200 bg-white hover:bg-slate-50 cursor-pointer select-none transition-colors">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(lockStampsByDefault)}
+                    onChange={(e) => onChangeLockStampsByDefault(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded border-slate-300 text-amber-600 focus:ring-amber-500 cursor-pointer"
+                  />
+                  <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span className="text-xs font-medium text-slate-800">
+                    Lock stamps by default (place multiple times)
+                  </span>
+                </label>
+              )}
 
               <div className="max-h-80 overflow-y-auto border border-slate-200 rounded-md divide-y divide-slate-200 bg-white">
                 {scopedItems.length === 0 ? (

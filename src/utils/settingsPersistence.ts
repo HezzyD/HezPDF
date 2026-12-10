@@ -88,6 +88,7 @@ const KEYS = {
   inspectZoomSettings: 'hezpdf.inspectZoomSettings.v1',
   pageQueueHotkeys: 'hezpdf.pageQueueHotkeys.v1',
   stamps: 'hezpdf.stamps.v1',
+  lockStampsByDefault: 'hezpdf.lockStampsByDefault.v1',
   defaultsV2Applied: 'hezpdf.defaultsMigration.v2',
   defaultsV3Applied: 'hezpdf.defaultsMigration.v3',
   defaultsV4Applied: 'hezpdf.defaultsMigration.v4',
@@ -911,7 +912,7 @@ export function saveToolLineCapLists(map: ToolLineCapListMap): void {
 
 export function loadSavedTextEntries(): SavedTextEntry[] {
   const saved = safeReadJson<SavedTextEntry[]>(KEYS.savedTextEntries);
-  if (!Array.isArray(saved) || saved.length === 0) {
+  if (!Array.isArray(saved)) {
     return createDefaultSavedTextEntries();
   }
   return saved
@@ -933,6 +934,7 @@ export function loadSavedTextEntries(): SavedTextEntry[] {
         ...(addressParts ? { addressParts } : {}),
         visible: typeof item.visible === 'boolean' ? item.visible : true,
         allowSplitting: typeof item.allowSplitting === 'boolean' ? item.allowSplitting : true,
+        ...(item.isDefaultPreset === true ? { isDefaultPreset: true } : {}),
       };
     });
 }
@@ -1095,6 +1097,15 @@ export function loadStamps(defaults: PredefinedStamp[]): PredefinedStamp[] {
 
 export function saveStamps(stamps: PredefinedStamp[]): void {
   safeWriteJson(KEYS.stamps, stamps);
+}
+
+export function loadLockStampsByDefault(): boolean {
+  const saved = safeReadJson<boolean>(KEYS.lockStampsByDefault);
+  return saved === true;
+}
+
+export function saveLockStampsByDefault(locked: boolean): void {
+  safeWriteJson(KEYS.lockStampsByDefault, locked);
 }
 
 export const DEFAULT_PAGES_PANEL_WIDTH = 312;

@@ -349,7 +349,28 @@ export function resolveSavedTextEntryValue(
 }
 
 export function createDefaultSavedTextEntries(): SavedTextEntry[] {
-  return [];
+  return [
+    {
+      id: 'default-date-mm-dd-yyyy',
+      kind: 'date',
+      text: '',
+      dateFormat: 'MM/DD/YYYY',
+      dateConfig: { mode: 'today' },
+      visible: true,
+      allowSplitting: true,
+      isDefaultPreset: true,
+    },
+    {
+      id: 'default-date-mmmm-do-yyyy',
+      kind: 'date',
+      text: '',
+      dateFormat: 'MMMM Do, YYYY',
+      dateConfig: { mode: 'today' },
+      visible: true,
+      allowSplitting: true,
+      isDefaultPreset: true,
+    },
+  ];
 }
 
 export function exportSavedTextJson(entries: SavedTextEntry[]): string {

@@ -1903,8 +1903,398 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     ]
   );
 
+  const resolveVisibleCenterPage = useCallback((): number => {
+    const delegates = delegatesRef.current;
+    let targetPage = currentPage;
+    const vpEl = delegates?.viewportRef.current ?? null;
+    if (vpEl && delegates) {
+      const vpRect = vpEl.getBoundingClientRect();
+      const vpCenterY = vpRect.top + vpRect.height / 2;
+      let bestDist = Infinity;
+      for (const [pStr, pgEl] of Object.entries(delegates.pageRefs.current)) {
+        if (!pgEl) continue;
+        const pr = pgEl.getBoundingClientRect();
+        if (vpCenterY >= pr.top && vpCenterY <= pr.bottom) {
+          targetPage = Number(pStr);
+          bestDist = 0;
+          break;
+        }
+        const d = vpCenterY < pr.top ? pr.top - vpCenterY : vpCenterY - pr.bottom;
+        if (d < bestDist) {
+          bestDist = d;
+          targetPage = Number(pStr);
+        }
+      }
+    }
+    return targetPage;
+  }, [currentPage, delegatesRef]);
+
+  const smoothCenterGroupOnPage = useCallback(
+    (
+      targetPage: number,
+      gCx: number,
+      gCy: number,
+      options?: { onlyIfOffscreen?: boolean }
+    ) => {
+      requestAnimationFrame(() => {
+        const latestDelegates = delegatesRef.current;
+        const vpNow = latestDelegates?.viewportRef.current;
+        const pgNow = latestDelegates?.pageRefs.current[targetPage];
+        if (!vpNow || !pgNow || !latestDelegates) return;
+        const vpRect = vpNow.getBoundingClientRect();
+        const pgRect = pgNow.getBoundingClientRect();
+        const groupClientX = pgRect.left + gCx * pgRect.width;
+        const groupClientY = pgRect.top + gCy * pgRect.height;
+        if (options?.onlyIfOffscreen) {
+          const margin = 24;
+          const isVisible =
+            groupClientX >= vpRect.left + margin &&
+            groupClientX <= vpRect.right - margin &&
+            groupClientY >= vpRect.top + margin &&
+            groupClientY <= vpRect.bottom - margin;
+          if (isVisible) return;
+        }
+        const targetMaxPan = Math.max(0, (pgRect.width - vpNow.clientWidth) / 2);
+        const basePanX =
+          targetMaxPan > 0
+            ? Math.max(-targetMaxPan, Math.min(targetMaxPan, latestDelegates.globalPanXRef.current))
+            : 0;
+        const nextPanX = Math.max(
+          -targetMaxPan,
+          Math.min(
+            targetMaxPan,
+            basePanX + (groupClientX - (vpRect.left + vpRect.width / 2))
+          )
+        );
+        latestDelegates.globalPanXRef.current = nextPanX;
+        latestDelegates.setGlobalPanX(nextPanX);
+        const scrollTop = vpNow.scrollTop + (groupClientY - (vpRect.top + vpRect.height / 2));
+        vpNow.scrollTo({
+          top: Math.max(0, scrollTop),
+          behavior: 'smooth',
+        });
+      });
+    },
+    [delegatesRef]
+  );
+
+  const handleSelectClipboardHistoryItem = useCallback(
+    (item: ClipboardPayload) => {
+      setClipboard(item);
+      if (item.kind === 'image') {
+        internalClipTrackRef.current = {
+          kind: 'snapshot',
+          sysText: '\u200B',
+          wroteSysClipboard: false,
+          windowBlurredSinceCopy: false,
+        };
+      } else if (item.kind === 'annotation') {
+        const items = item.annotations?.length
+          ? item.annotations
+          : item.annotation
+          ? [item.annotation]
+          : [];
+        const sysText =
+          items
+            .map((a) => (a.text || '').trim())
+            .filter(Boolean)
+            .join('\n') || '\u200B';
+        internalClipTrackRef.current = {
+          kind: 'annotation',
+          sysText,
+          wroteSysClipboard: false,
+          windowBlurredSinceCopy: false,
+        };
+      } else {
+        internalClipTrackRef.current = null;
+      }
+    },
+    []
+  );
+
+  const getAnnotationItemsFromPayload = (payload: ClipboardPayload): PdfAnnotation[] =>
+    payload.annotations && payload.annotations.length > 0
+      ? payload.annotations
+      : payload.annotation
+      ? [payload.annotation]
+      : [];
+
+  const pasteAtCursor = useCallback(
+    (item?: ClipboardPayload): boolean => {
+      setClipboardModalOpen(false);
+      const activeClip = item !== undefined ? item : clipboard;
+      if (!activeClip) return false;
+      if (item !== undefined) {
+        handleSelectClipboardHistoryItem(item);
+      }
+
+      if (activeClip.kind === 'text' && activeClip.text) {
+        armExternalPlainTextTypewriter(activeClip.text);
+        return true;
+      }
+
+      if (activeClip.kind === 'image' && activeClip.imageDataUrl) {
+        const targetPage = resolveVisibleCenterPage();
+        const dim =
+          pageDimensionsRef.current[targetPage] ||
+          pageDimensions[targetPage] ||
+          pageDimensions[currentPage] || { width: 612, height: 792 };
+        setPendingTypewriterText(null);
+        setSelectedAnnotationIds([]);
+        setPendingCursorPaste({
+          kind: 'external-image',
+          imageDataUrl: activeClip.imageDataUrl,
+          widthPt: activeClip.pdfWidth || Math.round(dim.width * 0.25),
+          heightPt: activeClip.pdfHeight || Math.round(dim.height * 0.16),
+        });
+        showToast('Snapshot ready — click anywhere on a page to place.');
+        return true;
+      }
+
+      if (activeClip.kind === 'annotation') {
+        const itemsToPaste = getAnnotationItemsFromPayload(activeClip);
+        if (itemsToPaste.length === 0) return false;
+        setPendingTypewriterText(null);
+        setSelectedAnnotationIds([]);
+        setPendingCursorPaste({
+          kind: 'annotations',
+          items: itemsToPaste.map(cloneAnnotationDeep),
+          sourcePageNumber: itemsToPaste[0].pageNumber,
+        });
+        showToast(
+          itemsToPaste.length === 1
+            ? 'Click anywhere on a page to paste item.'
+            : `Click anywhere on a page to paste ${itemsToPaste.length} items.`
+        );
+        return true;
+      }
+
+      return false;
+    },
+    [
+      armExternalPlainTextTypewriter,
+      clipboard,
+      currentPage,
+      handleSelectClipboardHistoryItem,
+      pageDimensions,
+      pageDimensionsRef,
+      resolveVisibleCenterPage,
+      setClipboardModalOpen,
+      setPendingTypewriterText,
+      setSelectedAnnotationIds,
+      showToast,
+    ]
+  );
+
+  const pasteInPlace = useCallback(
+    (item?: ClipboardPayload, targetPageOverride?: number): boolean => {
+      setClipboardModalOpen(false);
+      const activeClip = item !== undefined ? item : clipboard;
+      if (!activeClip || activeClip.kind !== 'annotation') return false;
+      if (item !== undefined) {
+        handleSelectClipboardHistoryItem(item);
+      }
+
+      const itemsToPaste = getAnnotationItemsFromPayload(activeClip);
+      if (itemsToPaste.length === 0) return false;
+
+      const targetPage = targetPageOverride ?? resolveVisibleCenterPage();
+      const gb = getGroupBoundsNorm(itemsToPaste);
+      const gCx = (gb.minX + gb.maxX) / 2;
+      const gCy = (gb.minY + gb.maxY) / 2;
+      const now = Date.now();
+      const pasted = itemsToPaste.map((annot, idx) =>
+        shiftAndCloneAnnotation(
+          annot,
+          targetPage,
+          0,
+          0,
+          `annot-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+          now
+        )
+      );
+      setPendingCursorPaste(null);
+      setPendingTypewriterText(null);
+      recordHistory();
+      setAnnotations((prev) => [...prev, ...pasted]);
+      handleSelectAnnotations(pasted.map((p) => p.id));
+      showToast(
+        `Pasted ${pasted.length} item${pasted.length > 1 ? 's' : ''} in place on Page ${targetPage}.`
+      );
+      smoothCenterGroupOnPage(targetPage, gCx, gCy, { onlyIfOffscreen: true });
+      return true;
+    },
+    [
+      clipboard,
+      handleSelectAnnotations,
+      handleSelectClipboardHistoryItem,
+      recordHistory,
+      resolveVisibleCenterPage,
+      setAnnotations,
+      setClipboardModalOpen,
+      setPendingTypewriterText,
+      showToast,
+      smoothCenterGroupOnPage,
+    ]
+  );
+
+  const pasteInView = useCallback(
+    (item?: ClipboardPayload, targetPageOverride?: number): boolean => {
+      setClipboardModalOpen(false);
+      const activeClip = item !== undefined ? item : clipboard;
+      if (!activeClip || activeClip.kind !== 'annotation') return false;
+      if (item !== undefined) {
+        handleSelectClipboardHistoryItem(item);
+      }
+
+      const itemsToPaste = getAnnotationItemsFromPayload(activeClip);
+      if (itemsToPaste.length === 0) return false;
+
+      const delegates = delegatesRef.current;
+      const vpEl = delegates?.viewportRef.current ?? null;
+      const targetPage = targetPageOverride ?? resolveVisibleCenterPage();
+      const gb = getGroupBoundsNorm(itemsToPaste);
+      const gCy = (gb.minY + gb.maxY) / 2;
+
+      let targetCy = gCy;
+      const pgEl = delegates?.pageRefs.current[targetPage];
+      if (vpEl && pgEl) {
+        const vpRect = vpEl.getBoundingClientRect();
+        const pgRect = pgEl.getBoundingClientRect();
+        if (pgRect.height > 1) {
+          const vpCenterY = vpRect.top + vpRect.height / 2;
+          targetCy = Math.max(0.02, Math.min(0.98, (vpCenterY - pgRect.top) / pgRect.height));
+        }
+      }
+      const dy = Math.max(-gb.minY, Math.min(1 - gb.maxY, targetCy - gCy));
+      const now = Date.now();
+      const pasted = itemsToPaste.map((annot, idx) =>
+        shiftAndCloneAnnotation(
+          annot,
+          targetPage,
+          0,
+          dy,
+          `annot-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+          now
+        )
+      );
+      setPendingCursorPaste(null);
+      setPendingTypewriterText(null);
+      recordHistory();
+      setAnnotations((prev) => [...prev, ...pasted]);
+      handleSelectAnnotations(pasted.map((p) => p.id));
+      showToast(
+        `Pasted ${pasted.length} item${pasted.length > 1 ? 's' : ''} in view on Page ${targetPage}.`
+      );
+      return true;
+    },
+    [
+      clipboard,
+      delegatesRef,
+      handleSelectAnnotations,
+      handleSelectClipboardHistoryItem,
+      recordHistory,
+      resolveVisibleCenterPage,
+      setAnnotations,
+      setClipboardModalOpen,
+      setPendingTypewriterText,
+      showToast,
+    ]
+  );
+
+  const pasteAtPoint = useCallback(
+    (targetPage: number, normX: number, normY: number, item?: ClipboardPayload): boolean => {
+      const activeClip = item !== undefined ? item : clipboard;
+      if (!activeClip) return false;
+      if (item !== undefined) {
+        handleSelectClipboardHistoryItem(item);
+      }
+
+      if (activeClip.kind === 'text' && activeClip.text) {
+        armExternalPlainTextTypewriter(activeClip.text);
+        return true;
+      }
+
+      if (activeClip.kind === 'image' && activeClip.imageDataUrl) {
+        const dim = pageDimensionsRef.current[targetPage] || { width: 612, height: 792 };
+        const widthPt = activeClip.pdfWidth || Math.round(dim.width * 0.25);
+        const heightPt = activeClip.pdfHeight || Math.round(dim.height * 0.16);
+        const wNorm = Math.min(0.95, widthPt / Math.max(1, dim.width));
+        const hNorm = Math.min(0.95, heightPt / Math.max(1, dim.height));
+        const xNorm = Math.max(0, Math.min(1 - wNorm, normX - wNorm / 2));
+        const yNorm = Math.max(0, Math.min(1 - hNorm, normY - hNorm / 2));
+        const id = `annot-paste-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        setPendingCursorPaste(null);
+        setPendingTypewriterText(null);
+        recordHistory();
+        setAnnotations((prev) => [
+          ...prev,
+          {
+            id,
+            type: 'image-stamp',
+            pageNumber: targetPage,
+            x: xNorm,
+            y: yNorm,
+            width: wNorm,
+            height: hNorm,
+            imageDataUrl: activeClip.imageDataUrl,
+            style: { ...activeStyle },
+            createdAt: Date.now(),
+          },
+        ]);
+        handleSelectAnnotations([id]);
+        showToast(`Placed image on Page ${targetPage}.`);
+        return true;
+      }
+
+      if (activeClip.kind === 'annotation') {
+        const itemsToPaste = getAnnotationItemsFromPayload(activeClip);
+        if (itemsToPaste.length === 0) return false;
+        const gb = getGroupBoundsNorm(itemsToPaste);
+        const gCx = (gb.minX + gb.maxX) / 2;
+        const gCy = (gb.minY + gb.maxY) / 2;
+        const dx = Math.max(-gb.minX, Math.min(1 - gb.maxX, normX - gCx));
+        const dy = Math.max(-gb.minY, Math.min(1 - gb.maxY, normY - gCy));
+        const now = Date.now();
+        const pasted = itemsToPaste.map((annot, idx) =>
+          shiftAndCloneAnnotation(
+            annot,
+            targetPage,
+            dx,
+            dy,
+            `annot-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+            now
+          )
+        );
+        setPendingCursorPaste(null);
+        setPendingTypewriterText(null);
+        recordHistory();
+        setAnnotations((prev) => [...prev, ...pasted]);
+        handleSelectAnnotations(pasted.map((p) => p.id));
+        showToast(
+          `Pasted ${pasted.length} item${pasted.length > 1 ? 's' : ''} onto Page ${targetPage}.`
+        );
+        return true;
+      }
+
+      return false;
+    },
+    [
+      activeStyle,
+      armExternalPlainTextTypewriter,
+      clipboard,
+      handleSelectAnnotations,
+      handleSelectClipboardHistoryItem,
+      pageDimensionsRef,
+      recordHistory,
+      setAnnotations,
+      setPendingTypewriterText,
+      showToast,
+    ]
+  );
+
   const executeInternalClipboardPaste = useCallback(
-    (forceCursor: boolean, overridePayload?: ClipboardPayload | null): boolean => {
+    (_forceCursor: boolean, overridePayload?: ClipboardPayload | null): boolean => {
       const activeClip = overridePayload !== undefined ? overridePayload : clipboard;
       if (!activeClip) return false;
 
@@ -1928,135 +2318,21 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       }
 
       if (activeClip.kind === 'annotation') {
-        const itemsToPaste =
-          activeClip.annotations && activeClip.annotations.length > 0
-            ? activeClip.annotations
-            : activeClip.annotation
-            ? [activeClip.annotation]
-            : [];
+        const itemsToPaste = getAnnotationItemsFromPayload(activeClip);
         if (itemsToPaste.length === 0) return false;
 
-        if (itemsToPaste.length === 1 || forceCursor) {
-          setPendingTypewriterText(null);
-          setSelectedAnnotationIds([]);
-          setPendingCursorPaste({
-            kind: 'annotations',
-            items: itemsToPaste.map(cloneAnnotationDeep),
-            sourcePageNumber: itemsToPaste[0].pageNumber,
-          });
-          showToast(
-            itemsToPaste.length === 1
-              ? 'Click anywhere on a page to paste item.'
-              : `Click anywhere on a page to paste ${itemsToPaste.length} items.`
-          );
-          return true;
-        }
-
-        const delegates = delegatesRef.current;
-        // Multi-item regular Ctrl+V paste: determine visible target page at viewport center
-        let targetPage = currentPage;
-        const vpEl = delegates?.viewportRef.current ?? null;
-        if (vpEl && delegates) {
-          const vpRect = vpEl.getBoundingClientRect();
-          const vpCenterY = vpRect.top + vpRect.height / 2;
-          let bestDist = Infinity;
-          for (const [pStr, pgEl] of Object.entries(delegates.pageRefs.current)) {
-            if (!pgEl) continue;
-            const pr = pgEl.getBoundingClientRect();
-            if (vpCenterY >= pr.top && vpCenterY <= pr.bottom) {
-              targetPage = Number(pStr);
-              bestDist = 0;
-              break;
-            }
-            const d = vpCenterY < pr.top ? pr.top - vpCenterY : vpCenterY - pr.bottom;
-            if (d < bestDist) {
-              bestDist = d;
-              targetPage = Number(pStr);
-            }
-          }
-        }
-
-        const isSamePage = itemsToPaste.every((it) => it.pageNumber === targetPage);
-        const gb = getGroupBoundsNorm(itemsToPaste);
-        const gCx = (gb.minX + gb.maxX) / 2;
-        const gCy = (gb.minY + gb.maxY) / 2;
-        const now = Date.now();
-
-        if (isSamePage) {
-          // Same Page: keep exact left spacing (dx = 0) and inter-item spacing;
-          // vertically center pasted group on viewport center.
-          let targetCy = gCy;
-          const pgEl = delegates?.pageRefs.current[targetPage];
-          if (vpEl && pgEl) {
-            const vpRect = vpEl.getBoundingClientRect();
-            const pgRect = pgEl.getBoundingClientRect();
-            if (pgRect.height > 1) {
-              const vpCenterY = vpRect.top + vpRect.height / 2;
-              targetCy = Math.max(0.02, Math.min(0.98, (vpCenterY - pgRect.top) / pgRect.height));
-            }
-          }
-          const dy = Math.max(-gb.minY, Math.min(1 - gb.maxY, targetCy - gCy));
-          const pasted = itemsToPaste.map((item, idx) =>
-            shiftAndCloneAnnotation(
-              item,
-              targetPage,
-              0,
-              dy,
-              `annot-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
-              now
-            )
-          );
-          recordHistory();
-          setAnnotations((prev) => [...prev, ...pasted]);
-          handleSelectAnnotations(pasted.map((p) => p.id));
-          showToast(`Pasted ${pasted.length} items onto Page ${targetPage}.`);
-        } else {
-          // Different Page: preserve exact relative coordinates from original page & auto-scroll viewport to center on group
-          const pasted = itemsToPaste.map((item, idx) =>
-            shiftAndCloneAnnotation(
-              item,
-              targetPage,
-              0,
-              0,
-              `annot-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
-              now
-            )
-          );
-          recordHistory();
-          setAnnotations((prev) => [...prev, ...pasted]);
-          handleSelectAnnotations(pasted.map((p) => p.id));
-          showToast(`Pasted ${pasted.length} items at exact coordinates on Page ${targetPage}.`);
-
-          requestAnimationFrame(() => {
-            const latestDelegates = delegatesRef.current;
-            const vpNow = latestDelegates?.viewportRef.current;
-            const pgNow = latestDelegates?.pageRefs.current[targetPage];
-            if (!vpNow || !pgNow || !latestDelegates) return;
-            const vpRect = vpNow.getBoundingClientRect();
-            const pgRect = pgNow.getBoundingClientRect();
-            const groupClientX = pgRect.left + gCx * pgRect.width;
-            const groupClientY = pgRect.top + gCy * pgRect.height;
-            const targetMaxPan = Math.max(0, (pgRect.width - vpNow.clientWidth) / 2);
-            const basePanX =
-              targetMaxPan > 0
-                ? Math.max(-targetMaxPan, Math.min(targetMaxPan, latestDelegates.globalPanXRef.current))
-                : 0;
-            const nextPanX = Math.max(
-              -targetMaxPan,
-              Math.min(
-                targetMaxPan,
-                basePanX + (groupClientX - (vpRect.left + vpRect.width / 2))
-              )
-            );
-            latestDelegates.globalPanXRef.current = nextPanX;
-            latestDelegates.setGlobalPanX(nextPanX);
-            const scrollTop = vpNow.scrollTop + (groupClientY - (vpRect.top + vpRect.height / 2));
-            vpNow.scrollTo({
-              top: Math.max(0, scrollTop),
-              behavior: 'smooth',
-            });
-          });
-        }
+        setPendingTypewriterText(null);
+        setSelectedAnnotationIds([]);
+        setPendingCursorPaste({
+          kind: 'annotations',
+          items: itemsToPaste.map(cloneAnnotationDeep),
+          sourcePageNumber: itemsToPaste[0].pageNumber,
+        });
+        showToast(
+          itemsToPaste.length === 1
+            ? 'Click anywhere on a page to paste item.'
+            : `Click anywhere on a page to paste ${itemsToPaste.length} items.`
+        );
         return true;
       }
 
@@ -2065,12 +2341,8 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     [
       clipboard,
       currentPage,
-      delegatesRef,
       pageDimensions,
       armExternalPlainTextTypewriter,
-      handleSelectAnnotations,
-      recordHistory,
-      setAnnotations,
       setPendingTypewriterText,
       setSelectedAnnotationIds,
       showToast,
@@ -2152,33 +2424,6 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     executeInternalClipboardPaste(false);
   };
 
-  const handleSelectClipboardHistoryItem = (item: ClipboardPayload) => {
-    setClipboard(item);
-    if (item.kind === 'image') {
-      internalClipTrackRef.current = {
-        kind: 'snapshot',
-        sysText: '\u200B',
-        wroteSysClipboard: false,
-        windowBlurredSinceCopy: false,
-      };
-    } else if (item.kind === 'annotation') {
-      const items = item.annotations?.length ? item.annotations : item.annotation ? [item.annotation] : [];
-      const sysText =
-        items
-          .map((a) => (a.text || '').trim())
-          .filter(Boolean)
-          .join('\n') || '\u200B';
-      internalClipTrackRef.current = {
-        kind: 'annotation',
-        sysText,
-        wroteSysClipboard: false,
-        windowBlurredSinceCopy: false,
-      };
-    } else {
-      internalClipTrackRef.current = null;
-    }
-  };
-
   const handlePasteClipboardHistoryItem = (item: ClipboardPayload) => {
     handleSelectClipboardHistoryItem(item);
     setClipboardModalOpen(false);
@@ -2218,7 +2463,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     return () => window.removeEventListener('blur', onBlur);
   }, []);
 
-  // Native Paste Listener (handles external images, external plain text -> typewriter preview, internal Ctrl+V / Ctrl+Shift+V)
+  // Native Paste Listener (handles external images, external plain text -> typewriter preview, internal Ctrl+V)
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const targetEl = e.target as HTMLElement | null;
@@ -2244,8 +2489,6 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       }
 
       lastPasteKeyRef.current.handled = true;
-      const wasShift =
-        Date.now() - lastPasteKeyRef.current.ts < 350 ? lastPasteKeyRef.current.shift : false;
 
       if (clipboardModalOpen) {
         setClipboardModalOpen(false);
@@ -2300,7 +2543,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         return;
       }
 
-      if (executeInternalClipboardPaste(wasShift)) {
+      if (executeInternalClipboardPaste(false)) {
         e.preventDefault();
       }
     };
@@ -2389,6 +2632,10 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     handleDuplicateSelected,
     performCopyOrCut,
     executeInternalClipboardPaste,
+    pasteAtCursor,
+    pasteInPlace,
+    pasteInView,
+    pasteAtPoint,
     handlePlaceCursorPaste,
     handlePasteClipboard,
     handleSelectClipboardHistoryItem,

@@ -7,9 +7,11 @@ import {
   ArrowDownToLine,
   ArrowUp,
   ArrowUpToLine,
+  ClipboardPaste,
   Copy,
   FileUp,
   Loader2,
+  LocateFixed,
   Lock,
   SlidersHorizontal,
   Trash2,
@@ -121,6 +123,7 @@ import {
   loadSnapOffsetSettings,
   loadSnapProximity,
   loadStamps,
+  loadLockStampsByDefault,
   loadSymbolAlignments,
   loadToolActivePresets,
   loadToolCapLinkSettings,
@@ -143,6 +146,7 @@ import {
   saveSnapOffsetSettings,
   saveSnapProximity,
   saveStamps,
+  saveLockStampsByDefault,
   saveSymbolAlignments,
   saveToolActivePresets,
   saveToolCapLinkSettings,
@@ -975,6 +979,13 @@ export default function App() {
     annotType: AnnotationType;
     typeLabel: string;
   } | null>(null);
+  const [pageContextMenu, setPageContextMenu] = useState<{
+    x: number;
+    y: number;
+    pageNumber: number;
+    normX: number;
+    normY: number;
+  } | null>(null);
 
   const activeStyle = toolStyles[activeTool] || DEFAULT_STYLE;
 
@@ -1021,6 +1032,14 @@ export default function App() {
   useEffect(() => {
     saveSavedTextPins(savedTextPins);
   }, [savedTextPins]);
+
+  const [lockStampsByDefault, setLockStampsByDefault] = useState<boolean>(() =>
+    loadLockStampsByDefault()
+  );
+
+  useEffect(() => {
+    saveLockStampsByDefault(lockStampsByDefault);
+  }, [lockStampsByDefault]);
 
   const [pendingTypewriterText, setPendingTypewriterText] = useState<string | null>(null);
   const [selectedSavedChunk, setSelectedSavedChunk] =
@@ -1617,6 +1636,9 @@ export default function App() {
       if (syncAll || key === 'hezpdf.stamps.v1') {
         setStamps(loadStamps(DEFAULT_STAMPS));
       }
+      if (syncAll || key === 'hezpdf.lockStampsByDefault.v1') {
+        setLockStampsByDefault(loadLockStampsByDefault());
+      }
       if (syncAll || key === 'hezpdf_show_unsnapped_crosshairs') {
         try {
           const saved = syncAll ? localStorage.getItem('hezpdf_show_unsnapped_crosshairs') : e.newValue;
@@ -1976,10 +1998,12 @@ export default function App() {
     handleDuplicateSelected,
     performCopyOrCut,
     executeInternalClipboardPaste,
+    pasteAtCursor,
+    pasteInPlace,
+    pasteInView,
+    pasteAtPoint,
     handlePlaceCursorPaste,
-    handlePasteClipboard,
     handleSelectClipboardHistoryItem,
-    handlePasteClipboardHistoryItem,
     handleRemoveClipboardHistoryItem,
     handleClearClipboardHistory,
   } = useAnnotationActions({
@@ -8542,7 +8566,7 @@ export default function App() {
         (pendingTypewriterText !== null || typewriterFromSavedTextRef.current);
 
       if (tool !== 'hand' && activeTool === tool && !resetFromSavedText) {
-        if (isMultiClick || keepTab) {
+        if (isMultiClick) {
           if (!keepTab) setActiveTab('home');
           return;
         }
@@ -8867,18 +8891,47 @@ export default function App() {
     [setSelectedAnnotationIds]
   );
 
-  const handleSelectStamp = useCallback((stamp: PredefinedStamp) => {
-    setPendingCursorPaste(null);
-    typewriterFromSavedTextRef.current = false;
-    setPendingTypewriterText(null);
-    setSelectedSavedChunk(null);
-    setActiveStamp(stamp);
-    setLockedTool(null);
-    setActiveTool('stamp');
-    setLastCreationTool('stamp');
-    setSelectedAnnotationIds([]);
-    setActiveTab('home');
-  }, [setSelectedAnnotationIds]);
+  const handleSelectStamp = useCallback(
+    (stamp: PredefinedStamp, options?: { lock?: boolean; keepCurrentTab?: boolean }) => {
+      setPendingCursorPaste(null);
+      typewriterFromSavedTextRef.current = false;
+      setPendingTypewriterText(null);
+      setSelectedSavedChunk(null);
+      setActiveStamp(stamp);
+      const shouldLock = options?.lock ?? lockStampsByDefault;
+      setLockedTool(shouldLock ? 'stamp' : null);
+      setActiveTool('stamp');
+      setLastCreationTool('stamp');
+      setSelectedAnnotationIds([]);
+      if (!options?.keepCurrentTab) {
+        setActiveTab('home');
+      }
+    },
+    [lockStampsByDefault, setSelectedAnnotationIds]
+  );
+
+  const handleToggleStampLock = useCallback(
+    (options?: { keepCurrentTab?: boolean }) => {
+      if (lockedTool === 'stamp') {
+        setLockedTool(null);
+        return;
+      }
+      const fallbackStamp =
+        activeStamp ||
+        stamps.find((s) => s.kind !== 'signature-image' && s.visible !== false) ||
+        stamps.find((s) => s.kind !== 'signature-image') ||
+        null;
+      if (!fallbackStamp) {
+        setSignatureStampsModalScope('stamp');
+        return;
+      }
+      handleSelectStamp(fallbackStamp, {
+        lock: true,
+        keepCurrentTab: options?.keepCurrentTab,
+      });
+    },
+    [activeStamp, handleSelectStamp, lockedTool, stamps]
+  );
 
   const handleCommitStampSize = useCallback((stampId: string, widthPt: number, heightPt: number) => {
     setStamps((prev) =>
@@ -9352,17 +9405,56 @@ export default function App() {
     ]
   );
 
-  // Close right-click context menu on outside click or scroll
+  // Close right-click context menus on outside click, resize, Escape, or tab switch
   useEffect(() => {
-    if (!contextMenu) return;
-    const close = () => setContextMenu(null);
+    if (!contextMenu && !pageContextMenu) return;
+    const close = () => {
+      setContextMenu(null);
+      setPageContextMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
     window.addEventListener('mousedown', close);
     window.addEventListener('resize', close);
+    window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('mousedown', close);
       window.removeEventListener('resize', close);
+      window.removeEventListener('keydown', onKey);
     };
-  }, [contextMenu]);
+  }, [contextMenu, pageContextMenu]);
+
+  useEffect(() => {
+    setPageContextMenu(null);
+  }, [activeDocTabId]);
+
+  const handleCanvasPageContextMenu = useCallback(
+    (e: React.MouseEvent, pageNumber: number, normX: number, normY: number) => {
+      if (!clipboard) return;
+      setContextMenu(null);
+      const menuWidth = 196;
+      const menuHeight = clipboard.kind === 'annotation' ? 104 : 72;
+      const clampedX = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, e.clientX));
+      const clampedY = Math.max(8, Math.min(window.innerHeight - menuHeight - 8, e.clientY));
+      setPageContextMenu({
+        x: clampedX,
+        y: clampedY,
+        pageNumber,
+        normX,
+        normY,
+      });
+    },
+    [clipboard]
+  );
+
+  const handleCanvasAnnotationContextMenuWithClose = useCallback(
+    (e: React.MouseEvent, annot: PdfAnnotation) => {
+      setPageContextMenu(null);
+      handleCanvasAnnotationContextMenu(e, annot);
+    },
+    [handleCanvasAnnotationContextMenu]
+  );
 
   // Live modifier key tracking (Ctrl inverts text/vector snap, Shift inverts angle snap, Alt enables Column Select in Text Select)
   useEffect(() => {
@@ -9884,6 +9976,17 @@ export default function App() {
           } else {
             handleCloseSavedTextWidget();
           }
+        } else if (
+          activeTool === 'stamp' ||
+          lockedTool === 'stamp' ||
+          activeTool === 'signature' ||
+          lockedTool === 'signature'
+        ) {
+          setPendingTypewriterText(null);
+          setLockedTool(null);
+          setActiveTool('hand');
+          setSelectedAnnotationIds([]);
+          setActiveTab('home');
         } else if (selectedAnnotationIds.length > 0) {
           handleSelectAnnotations([]);
         } else if (lockedTool !== null || activeTool !== 'hand') {
@@ -10137,10 +10240,9 @@ export default function App() {
         if (handled) {
           e.preventDefault();
         }
-      } else if (isMod && lowerKey === 'v') {
-        const shiftAtPress = e.shiftKey;
+      } else if (isMod && lowerKey === 'v' && !e.shiftKey) {
         lastPasteKeyRef.current = {
-          shift: shiftAtPress,
+          shift: false,
           ts: Date.now(),
           handled: false,
         };
@@ -10149,7 +10251,7 @@ export default function App() {
         window.setTimeout(() => {
           if (!lastPasteKeyRef.current.handled) {
             lastPasteKeyRef.current.handled = true;
-            executeInternalClipboardPaste(shiftAtPress);
+            executeInternalClipboardPaste(false);
           }
         }, 45);
       } else if (
@@ -11178,7 +11280,7 @@ export default function App() {
         isBusy={isBusy || Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId])}
         toolLineCapLists={toolLineCapLists}
         onOpenCapListModal={(tool) => setCapListModalTool(tool)}
-        savedTextCount={savedTextEntries.length}
+        savedTextCount={savedTextEntries.filter((e) => !e.isDefaultPreset).length}
         savedTextWidgetOpen={savedTextWidget.open}
         onToggleSavedTextWidget={handleToggleSavedTextWidget}
         stamps={stamps}
@@ -11186,6 +11288,8 @@ export default function App() {
         onSelectSignature={handleSelectSignature}
         activeStamp={activeStamp}
         onSelectStamp={handleSelectStamp}
+        onToggleStampLock={handleToggleStampLock}
+        lockStampsByDefault={lockStampsByDefault}
         openSignatureDropdownNonce={openSignatureDropdownNonce}
         openStampDropdownNonce={openStampDropdownNonce}
         isBlueprintMode={viewMode === 'blueprint'}
@@ -11515,6 +11619,7 @@ export default function App() {
                 onScroll={() => {
                   handleViewportScroll();
                   if (contextMenu) setContextMenu(null);
+                  if (pageContextMenu) setPageContextMenu(null);
                 }}
                 onPointerEnter={handleViewportPointerEnter}
                 onPointerDown={handleViewportPointerDown}
@@ -11752,7 +11857,9 @@ export default function App() {
                                 onBeginAnnotationEdit={recordHistory}
                                 onDeleteAnnotation={handleCanvasDeleteAnnotation}
                                 onPageDimensions={handlePageDimensions}
-                                onAnnotationContextMenu={handleCanvasAnnotationContextMenu}
+                                onAnnotationContextMenu={handleCanvasAnnotationContextMenuWithClose}
+                                hasClipboardContent={Boolean(clipboard)}
+                                onPageContextMenu={handleCanvasPageContextMenu}
                                 onSnapshotCaptured={handleCanvasSnapshotCaptured}
                                 onTextCopied={handleCanvasTextCopied}
                                 onRichTextSelectionChange={setRichTextSelection}
@@ -12296,6 +12403,52 @@ export default function App() {
         </OverlayPortal>
       )}
 
+      {/* RIGHT-CLICK PAGE CONTEXT MENU (PASTE ACTIONS) */}
+      {pageContextMenu && clipboard && (
+        <OverlayPortal id="page-context-menu">
+          {({ zIndex, bringToFront }) => (
+            <div
+              onPointerDownCapture={bringToFront}
+              onMouseDown={(e) => e.stopPropagation()}
+              style={{ left: pageContextMenu.x, top: pageContextMenu.y, zIndex }}
+              className="fixed w-48 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-xs text-slate-800 select-none"
+            >
+              <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 border-b border-slate-100">
+                Page {pageContextMenu.pageNumber}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  pasteAtPoint(
+                    pageContextMenu.pageNumber,
+                    pageContextMenu.normX,
+                    pageContextMenu.normY
+                  );
+                  setPageContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+              >
+                <ClipboardPaste className="w-3.5 h-3.5" />
+                <span>Paste Here</span>
+              </button>
+              {clipboard.kind === 'annotation' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    pasteInPlace(undefined, pageContextMenu.pageNumber);
+                    setPageContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+                >
+                  <LocateFixed className="w-3.5 h-3.5" />
+                  <span>Paste in Place</span>
+                </button>
+              )}
+            </div>
+          )}
+        </OverlayPortal>
+      )}
+
       {/* MODALS */}
       {rotateModalOpen && (
         <RotatePagesModal
@@ -12550,17 +12703,24 @@ export default function App() {
               setActiveSignature(item);
               setActiveTool('signature');
               setLastCreationTool('signature');
+              setLockedTool(null);
             } else {
               setActiveStamp(item);
               setActiveTool('stamp');
               setLastCreationTool('stamp');
+              setLockedTool(lockStampsByDefault ? 'stamp' : null);
             }
-            setLockedTool(null);
             setSelectedAnnotationIds([]);
             setActiveTab('home');
             setSignatureStampsModalScope(null);
-            showToast(`Click anywhere on a page to place "${item.label}".`);
+            showToast(
+              !isSig && lockStampsByDefault
+                ? `Click anywhere on a page to place "${item.label}" (locked for repeated placement · Esc to exit).`
+                : `Click anywhere on a page to place "${item.label}".`
+            );
           }}
+          lockStampsByDefault={lockStampsByDefault}
+          onChangeLockStampsByDefault={setLockStampsByDefault}
           onClose={() => setSignatureStampsModalScope(null)}
         />
       )}
@@ -12571,7 +12731,9 @@ export default function App() {
           clipboard={clipboard}
           history={clipboardHistory}
           onClose={() => setClipboardModalOpen(false)}
-          onPasteToPage={handlePasteClipboard}
+          onPasteAtCursor={pasteAtCursor}
+          onPasteInPlace={pasteInPlace}
+          onPasteInView={pasteInView}
           onClear={() => {
             setClipboard(null);
             if (clipboardHistory.length === 0) {
@@ -12579,7 +12741,6 @@ export default function App() {
             }
           }}
           onSelectHistoryItem={handleSelectClipboardHistoryItem}
-          onPasteHistoryItem={handlePasteClipboardHistoryItem}
           onRemoveHistoryItem={handleRemoveClipboardHistoryItem}
           onClearHistory={handleClearClipboardHistory}
         />
