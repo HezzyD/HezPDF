@@ -858,6 +858,33 @@ export type StructuralCacheOp =
   | { kind: 'rotate'; pages: number[] }
   | { kind: 'deskew'; pages: number[] };
 
+export interface SavedWindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isMaximized: boolean;
+}
+
+export interface InsertRestoreMeta {
+  sourceWindowLabel: string;
+  sourceBounds: SavedWindowBounds;
+  originalTabIndex: number;
+  wasLastTabInWindow: boolean;
+  transferPath: string | null;
+}
+
+export interface DetachedSourceRestoreInfo {
+  sourceWindowLabel: string;
+  sourceBounds: SavedWindowBounds;
+  originalTabIndex: number;
+  wasLastTabInWindow: boolean;
+  fileName: string;
+  filePath: string | null;
+  transferPath: string | null;
+  tabStateJson: string | null;
+}
+
 export interface StructuralUndoPayload {
   kind: 'structural';
   label: string;
@@ -872,6 +899,7 @@ export interface StructuralUndoPayload {
   ocrBlocks?: OcrResultBlock[];
   ocrPageMeta?: Record<number, OcrPageState>;
   detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+  detachedSourceRestore?: DetachedSourceRestoreInfo | null;
 }
 
 export type UndoHistoryEntry = PdfAnnotation[] | StructuralUndoPayload;
@@ -912,6 +940,7 @@ export interface DetachedTabStatePayload {
   scrollTop?: number;
   viewMode?: DocumentViewMode;
   viewModeUserOverridden?: boolean;
+  __insertRestoreMeta?: InsertRestoreMeta | null;
 }
 
 function containsBinarySnapshot(value: unknown, depth = 0): boolean {
@@ -988,6 +1017,26 @@ export function parseDetachedTabStateJson(
   } catch {
     return null;
   }
+}
+
+export function stripInsertRestoreMetaFromTabStateJson(raw?: string | null): {
+  cleanedTabStateJson: string | null;
+  insertRestoreMeta: InsertRestoreMeta | null;
+} {
+  if (!raw || typeof raw !== 'string' || !raw.trim()) {
+    return { cleanedTabStateJson: null, insertRestoreMeta: null };
+  }
+  const parsed = parseDetachedTabStateJson(raw);
+  if (!parsed) {
+    return { cleanedTabStateJson: raw, insertRestoreMeta: null };
+  }
+  const meta = parsed.__insertRestoreMeta ?? null;
+  if (!meta) {
+    return { cleanedTabStateJson: raw, insertRestoreMeta: null };
+  }
+  const { __insertRestoreMeta: _omitted, ...rest } = parsed;
+  const cleanedTabStateJson = serializeDetachedTabState(rest);
+  return { cleanedTabStateJson, insertRestoreMeta: meta };
 }
 
 export interface PdfDocumentTab {

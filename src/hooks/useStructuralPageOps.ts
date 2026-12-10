@@ -3,6 +3,8 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { PDFDocument } from 'pdf-lib';
 import {
   parseDetachedTabStateJson,
+  stripInsertRestoreMetaFromTabStateJson,
+  type DetachedSourceRestoreInfo,
   type DeskewJobState,
   type DeskewRunDiagnostics,
   type DistanceScale,
@@ -209,6 +211,7 @@ export interface UseStructuralPageOpsParams {
     preOcrBlocks?: OcrResultBlock[];
     preOcrPageMeta?: Record<number, OcrPageState>;
     preDetectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+    detachedSourceRestore?: DetachedSourceRestoreInfo | null;
   }) => Promise<StructuralUndoPayload | null>;
   rollbackStructuralUndoPoint: (tabId: string | null, blobKey: string | null) => void;
   requestPdfPassword: (targetFileName: string) => (isRetry: boolean) => Promise<string | null>;
@@ -816,7 +819,10 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
   const handleInsertSourcesAtPlacement = async (
     sources: Array<{ name: string; bytes: Uint8Array }>,
     placement: 'start' | 'after-current' | 'after-page' | 'end',
-    explicitAfterPage?: number
+    explicitAfterPage?: number,
+    options?: {
+      detachedSourceRestore?: DetachedSourceRestoreInfo | null;
+    }
   ) => {
     if (!pdfBytes) return;
     if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
@@ -896,6 +902,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           preOcrBlocks: ocrBlocksRef.current,
           preOcrPageMeta: ocrPageMetaRef.current,
           preDetectedLinesByPage: detectedLinesByPageRef.current,
+          detachedSourceRestore: options?.detachedSourceRestore ?? null,
         });
       }
 
@@ -1123,21 +1130,41 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       return lower.endsWith('.pdf') || lower.endsWith('.hez');
     });
     const validSources: Array<{ name: string; bytes: Uint8Array }> = [];
+    let detachedSourceRestore: DetachedSourceRestoreInfo | null = null;
     for (const f of candidates) {
       const name = f.name || f.path.split(/[\\/]/).pop() || 'Document.pdf';
+      const { cleanedTabStateJson, insertRestoreMeta } = stripInsertRestoreMetaFromTabStateJson(
+        f.tabStateJson
+      );
       let bytes = f.bytes && f.bytes.byteLength > 0 ? f.bytes : undefined;
-      if (!bytes && f.path?.trim() && desktop?.readFileFromPath) {
-        try {
-          const loaded = await desktop.readFileFromPath(f.path.trim());
-          if (loaded?.bytes && loaded.bytes.byteLength > 0) {
-            bytes = loaded.bytes;
+      if (!bytes && desktop?.readFileFromPath) {
+        const readCandidatePath =
+          f.transferPath?.trim() || insertRestoreMeta?.transferPath?.trim() || f.path?.trim() || '';
+        if (readCandidatePath) {
+          try {
+            const loaded = await desktop.readFileFromPath(readCandidatePath);
+            if (loaded?.bytes && loaded.bytes.byteLength > 0) {
+              bytes = loaded.bytes;
+            }
+          } catch (err) {
+            console.error('Failed to read desktop file for insertion:', readCandidatePath, err);
           }
-        } catch (err) {
-          console.error('Failed to read desktop file for insertion:', f.path, err);
         }
       }
       if (bytes && bytes.byteLength > 0) {
-        const parsedTabState = parseDetachedTabStateJson(f.tabStateJson);
+        if (!detachedSourceRestore && insertRestoreMeta) {
+          detachedSourceRestore = {
+            sourceWindowLabel: insertRestoreMeta.sourceWindowLabel,
+            sourceBounds: insertRestoreMeta.sourceBounds,
+            originalTabIndex: insertRestoreMeta.originalTabIndex,
+            wasLastTabInWindow: insertRestoreMeta.wasLastTabInWindow,
+            fileName: name,
+            filePath: f.path?.trim() || null,
+            transferPath: insertRestoreMeta.transferPath ?? f.transferPath ?? null,
+            tabStateJson: cleanedTabStateJson,
+          };
+        }
+        const parsedTabState = parseDetachedTabStateJson(cleanedTabStateJson);
         if (parsedTabState) {
           const parsedAnnotations = Array.isArray(parsedTabState.annotations)
             ? parsedTabState.annotations
@@ -1214,7 +1241,9 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     if (validSources.length === 0) {
       return;
     }
-    await handleInsertSourcesAtPlacement(validSources, placement, explicitAfterPage);
+    await handleInsertSourcesAtPlacement(validSources, placement, explicitAfterPage, {
+      detachedSourceRestore,
+    });
   };
 
   const handleDeletePages = async (rangeStr: string) => {

@@ -249,14 +249,26 @@ export function collectStructuralBlobKeys(entries: UndoHistoryEntry[]): string[]
   return keys;
 }
 
+export function collectDetachedRestoreTransferPaths(entries: UndoHistoryEntry[]): string[] {
+  const paths: string[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (isStructuralUndoPayload(entry) && entry.detachedSourceRestore?.transferPath) {
+      paths.push(entry.detachedSourceRestore.transferPath);
+    }
+  }
+  return paths;
+}
+
 export function trimUndoRedoStack(
   stack: UndoHistoryEntry[],
   evictFrom: 'oldest' | 'newest'
-): { nextStack: UndoHistoryEntry[]; evictedBlobKeys: string[] } {
+): { nextStack: UndoHistoryEntry[]; evictedBlobKeys: string[]; evictedTransferPaths: string[] } {
   let structuralCount = 0;
   let ramCount = 0;
   const keepIndices = new Set<number>();
   const evictedBlobKeys: string[] = [];
+  const evictedTransferPaths: string[] = [];
 
   if (evictFrom === 'oldest') {
     for (let i = stack.length - 1; i >= 0; i--) {
@@ -265,8 +277,11 @@ export function trimUndoRedoStack(
         if (structuralCount < MAX_STRUCTURAL_UNDO_ENTRIES) {
           structuralCount += 1;
           keepIndices.add(i);
-        } else if (entry.blobKey) {
-          evictedBlobKeys.push(entry.blobKey);
+        } else {
+          if (entry.blobKey) evictedBlobKeys.push(entry.blobKey);
+          if (entry.detachedSourceRestore?.transferPath) {
+            evictedTransferPaths.push(entry.detachedSourceRestore.transferPath);
+          }
         }
       } else if (ramCount < MAX_RAM_UNDO_ENTRIES) {
         ramCount += 1;
@@ -280,8 +295,11 @@ export function trimUndoRedoStack(
         if (structuralCount < MAX_STRUCTURAL_UNDO_ENTRIES) {
           structuralCount += 1;
           keepIndices.add(i);
-        } else if (entry.blobKey) {
-          evictedBlobKeys.push(entry.blobKey);
+        } else {
+          if (entry.blobKey) evictedBlobKeys.push(entry.blobKey);
+          if (entry.detachedSourceRestore?.transferPath) {
+            evictedTransferPaths.push(entry.detachedSourceRestore.transferPath);
+          }
         }
       } else if (ramCount < MAX_RAM_UNDO_ENTRIES) {
         ramCount += 1;
@@ -291,7 +309,7 @@ export function trimUndoRedoStack(
   }
 
   const nextStack = stack.filter((_, idx) => keepIndices.has(idx));
-  return { nextStack, evictedBlobKeys };
+  return { nextStack, evictedBlobKeys, evictedTransferPaths };
 }
 
 export function clonePageQueuesSnapshot(queues: PageQueue[]): PageQueue[] {

@@ -5,6 +5,7 @@ import {
   AnnotationStyle,
   AnnotationType,
   ClipboardPayload,
+  DetachedSourceRestoreInfo,
   DocumentViewMode,
   ImportedPageGroup,
   LayerDirection,
@@ -91,6 +92,7 @@ import {
   cloneAnnotationDeep,
   cloneImportedPageGroupsSnapshot,
   clonePageQueuesSnapshot,
+  collectDetachedRestoreTransferPaths,
   collectStructuralBlobKeys,
   findAffectedAnnotationPage,
   getGroupBoundsNorm,
@@ -101,6 +103,7 @@ import {
   toolKeyForAnnotation,
   trimUndoRedoStack,
 } from '../utils/appHelpers';
+import { type DesktopDropTabFilePayload, getDesktopBridge } from '../utils/desktopBridge';
 import { releaseLazyPdfJsDocForTab } from '../utils/pdfJsLazyLoader';
 
 export interface AnnotationContextMenuState {
@@ -470,6 +473,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       preOcrBlocks?: OcrResultBlock[];
       preOcrPageMeta?: Record<number, OcrPageState>;
       preDetectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+      detachedSourceRestore?: DetachedSourceRestoreInfo | null;
     }): Promise<StructuralUndoPayload | null> => {
       const {
         tabId,
@@ -485,6 +489,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         preOcrBlocks,
         preOcrPageMeta,
         preDetectedLinesByPage,
+        detachedSourceRestore,
       } = pushParams;
       if (!tabId || !preBytes || preBytes.byteLength === 0) return null;
 
@@ -514,6 +519,16 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         ocrBlocks: preOcrBlocks ? [...preOcrBlocks] : undefined,
         ocrPageMeta: preOcrPageMeta ? { ...preOcrPageMeta } : undefined,
         detectedLinesByPage: preDetectedLinesByPage ? { ...preDetectedLinesByPage } : undefined,
+        detachedSourceRestore: detachedSourceRestore ?? null,
+      };
+
+      const cleanupTransferPaths = (paths: string[]) => {
+        if (paths.length === 0) return;
+        const desktop = getDesktopBridge();
+        if (!desktop?.deleteTransferFile) return;
+        for (const p of paths) {
+          void desktop.deleteTransferFile(p);
+        }
       };
 
       if (activeDocTabIdRef.current === tabId) {
@@ -521,13 +536,15 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         if (discardedRedoKeys.length > 0) {
           void deleteUndoBlobs(discardedRedoKeys);
         }
-        const { nextStack, evictedBlobKeys } = trimUndoRedoStack(
+        cleanupTransferPaths(collectDetachedRestoreTransferPaths(redoStackRef.current));
+        const { nextStack, evictedBlobKeys, evictedTransferPaths } = trimUndoRedoStack(
           [...undoStackRef.current, payload],
           'oldest'
         );
         if (evictedBlobKeys.length > 0) {
           void deleteUndoBlobs(evictedBlobKeys);
         }
+        cleanupTransferPaths(evictedTransferPaths);
         undoStackRef.current = nextStack;
         redoStackRef.current = [];
         setUndoStackState(nextStack);
@@ -540,13 +557,15 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
             if (discardedRedoKeys.length > 0) {
               void deleteUndoBlobs(discardedRedoKeys);
             }
-            const { nextStack, evictedBlobKeys } = trimUndoRedoStack(
+            cleanupTransferPaths(collectDetachedRestoreTransferPaths(t.redoStack || []));
+            const { nextStack, evictedBlobKeys, evictedTransferPaths } = trimUndoRedoStack(
               [...(t.undoStack || []), payload],
               'oldest'
             );
             if (evictedBlobKeys.length > 0) {
               void deleteUndoBlobs(evictedBlobKeys);
             }
+            cleanupTransferPaths(evictedTransferPaths);
             return {
               ...t,
               undoStack: nextStack,
@@ -739,6 +758,12 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       }
       getOcrGeometryEngine().clearDocCache(tabId);
 
+      // Capture and immediately clear detachedSourceRestore on undo so Redo (Ctrl+Y) never closes a restored window
+      const detachedSourceRestoreMeta = isUndo ? entry.detachedSourceRestore ?? null : null;
+      if (isUndo && entry.detachedSourceRestore) {
+        entry.detachedSourceRestore = null;
+      }
+
       const oppositePayload: StructuralUndoPayload = {
         kind: 'structural',
         label: entry.label,
@@ -753,16 +778,23 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         ocrBlocks: [...delegates.ocrBlocksRef.current],
         ocrPageMeta: { ...delegates.ocrPageMetaRef.current },
         detectedLinesByPage: { ...delegates.detectedLinesByPageRef.current },
+        detachedSourceRestore: null,
       };
 
       if (isUndo) {
         const nextUndo = undoStackRef.current.slice(0, -1);
-        const { nextStack: nextRedo, evictedBlobKeys } = trimUndoRedoStack(
+        const { nextStack: nextRedo, evictedBlobKeys, evictedTransferPaths } = trimUndoRedoStack(
           [oppositePayload, ...redoStackRef.current],
           'newest'
         );
         if (evictedBlobKeys.length > 0) {
           void deleteUndoBlobs(evictedBlobKeys);
+        }
+        if (evictedTransferPaths.length > 0) {
+          const desktop = getDesktopBridge();
+          for (const p of evictedTransferPaths) {
+            void desktop?.deleteTransferFile?.(p);
+          }
         }
         undoStackRef.current = nextUndo;
         redoStackRef.current = nextRedo;
@@ -770,12 +802,18 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         setRedoStackState(nextRedo);
       } else {
         const nextRedo = redoStackRef.current.slice(1);
-        const { nextStack: nextUndo, evictedBlobKeys } = trimUndoRedoStack(
+        const { nextStack: nextUndo, evictedBlobKeys, evictedTransferPaths } = trimUndoRedoStack(
           [...undoStackRef.current, oppositePayload],
           'oldest'
         );
         if (evictedBlobKeys.length > 0) {
           void deleteUndoBlobs(evictedBlobKeys);
+        }
+        if (evictedTransferPaths.length > 0) {
+          const desktop = getDesktopBridge();
+          for (const p of evictedTransferPaths) {
+            void desktop?.deleteTransferFile?.(p);
+          }
         }
         undoStackRef.current = nextUndo;
         redoStackRef.current = nextRedo;
@@ -885,6 +923,33 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       void savePersistedTabBinary(tabId, nextOrigBytes, targetBytes);
       // Delete consumed disk snapshot once replaced so zero orphaned files accumulate
       void deleteUndoBlob(entry.blobKey);
+
+      if (detachedSourceRestoreMeta) {
+        const desktop = getDesktopBridge();
+        const restoreFile: DesktopDropTabFilePayload = {
+          name: detachedSourceRestoreMeta.fileName,
+          path: detachedSourceRestoreMeta.filePath,
+          transferPath: detachedSourceRestoreMeta.transferPath,
+          tabStateJson: detachedSourceRestoreMeta.tabStateJson,
+          insertAtTabIndex: detachedSourceRestoreMeta.originalTabIndex,
+        };
+        void (async () => {
+          try {
+            const restoredInWindow = await desktop?.restoreTabToWindow?.(
+              detachedSourceRestoreMeta.sourceWindowLabel,
+              restoreFile,
+              detachedSourceRestoreMeta.originalTabIndex
+            );
+            if (!restoredInWindow) {
+              await desktop?.restoreWindowAtBounds?.(detachedSourceRestoreMeta.sourceBounds, [
+                restoreFile,
+              ]);
+            }
+          } catch (restoreErr) {
+            console.warn('Failed to restore detached source tab on undo:', restoreErr);
+          }
+        })();
+      }
       return true;
     },
     [
