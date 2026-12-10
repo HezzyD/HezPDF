@@ -14180,6 +14180,7 @@ export default function App() {
             ocrBlocksByPage={ocrBlocksByPage}
             mainZoomScale={scale}
             inspectZoomSettings={inspectZoomSettings}
+            onUpdateInspectZoomSettings={handleUpdateInspectZoomSettings}
             viewportRef={viewportRef}
             tabStripContainerRef={tabStripContainerRef}
             onLoadingPageChange={setRevDateLoadingPage}
