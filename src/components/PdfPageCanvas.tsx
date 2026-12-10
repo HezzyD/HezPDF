@@ -116,6 +116,7 @@ import {
   extractColumnBoxFromRect,
 } from '../utils/columnSelect';
 import { getStrokeDashArray } from '../utils/styleCapabilities';
+import { getGroupBoundsNorm, shiftAndCloneAnnotation } from '../utils/appHelpers';
 import {
   getAnnotationRuns,
   getEditableSelectionOffsets,
@@ -9555,6 +9556,66 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     getVisibleBoundsPt,
   ]);
 
+  // Live cursor-following ghost preview for pendingCursorPaste (annotations & external images)
+  const cursorPastePreview = useMemo(() => {
+    if (
+      !pendingCursorPaste ||
+      !cursorPt ||
+      drawDraft ||
+      dragActionRef.current ||
+      inspectorPickActive
+    ) {
+      return null;
+    }
+    const normX = cursorPt.xPt / Math.max(1, baseSize.width);
+    const normY = cursorPt.yPt / Math.max(1, baseSize.height);
+
+    if (pendingCursorPaste.kind === 'external-image') {
+      const wNorm = Math.min(0.95, pendingCursorPaste.widthPt / Math.max(1, baseSize.width));
+      const hNorm = Math.min(0.95, pendingCursorPaste.heightPt / Math.max(1, baseSize.height));
+      const xNorm = Math.max(0, Math.min(1 - wNorm, normX - wNorm / 2));
+      const yNorm = Math.max(0, Math.min(1 - hNorm, normY - hNorm / 2));
+      return {
+        kind: 'external-image' as const,
+        imageDataUrl: pendingCursorPaste.imageDataUrl,
+        xNorm,
+        yNorm,
+        wNorm,
+        hNorm,
+      };
+    }
+
+    const items = pendingCursorPaste.items;
+    if (items.length === 0) return null;
+    const gb = getGroupBoundsNorm(items);
+    const gCx = (gb.minX + gb.maxX) / 2;
+    const gCy = (gb.minY + gb.maxY) / 2;
+    const dx = Math.max(-gb.minX, Math.min(1 - gb.maxX, normX - gCx));
+    const dy = Math.max(-gb.minY, Math.min(1 - gb.maxY, normY - gCy));
+    const shiftedItems = items.map((item, idx) =>
+      shiftAndCloneAnnotation(
+        item,
+        pageNumber,
+        dx,
+        dy,
+        `ghost-paste-${idx}-${item.id}`,
+        item.createdAt
+      )
+    );
+    return {
+      kind: 'annotations' as const,
+      items: shiftedItems,
+    };
+  }, [
+    pendingCursorPaste,
+    cursorPt,
+    drawDraft,
+    inspectorPickActive,
+    baseSize.width,
+    baseSize.height,
+    pageNumber,
+  ]);
+
   const liveHoverMarginSeams = useMemo<TextboxPrintMarginBump[]>(() => {
     if (!snapToPrintMarginsEnabled || ctrlPressed || drawDraft || dragActionRef.current) {
       return [];
@@ -9912,9 +9973,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     handleTextLayerCopyRef.current(e);
   }, []);
 
-  // Clear hover cursor & pending RAF when switching away from snap-hover tools
+  // Clear hover cursor & pending RAF when switching away from snap-hover tools and cursor paste
   useEffect(() => {
-    if (!isHoverSnapTool(activeTool)) {
+    if (!isHoverSnapTool(activeTool) && !isArmedCursorPaste) {
       if (cursorMoveRafRef.current !== null) {
         cancelAnimationFrame(cursorMoveRafRef.current);
         cursorMoveRafRef.current = null;
@@ -9922,7 +9983,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       pendingCursorClientRef.current = null;
       setCursorPt((prev) => (prev === null ? null : null));
     }
-  }, [activeTool]);
+  }, [activeTool, isArmedCursorPaste]);
 
   // Global window pointer move/up during drag, resize, or shape creation
   useEffect(() => {
@@ -11246,6 +11307,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
     if (pendingCursorPaste) {
       e.stopPropagation();
+      setCursorPt(null);
       onPlaceCursorPaste(
         pageNumber,
         xPt / Math.max(1, baseSize.width),
@@ -12481,10 +12543,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           }
         }
         if (
-          isHoverSnapTool(activeTool) &&
+          (isHoverSnapTool(activeTool) || Boolean(pendingCursorPaste)) &&
           !drawDraft &&
           !dragActionRef.current &&
-          !pendingCursorPaste &&
           !inspectorPickActive
         ) {
           pendingCursorClientRef.current = { x: e.clientX, y: e.clientY };
@@ -12662,11 +12723,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       )}
 
       {/* 4. Unified Placed Annotations Layer (exact pageAnnotations[] z-order across all vector, highlight, callout & HTML types) */}
-      {pageAnnotations.map((annot) => {
-        const isSelected = selectedSet.has(annot.id);
-        const isEditing = editingAnnotId === annot.id;
-        const bypassHit = shouldBypassAnnotationHit(annot) && !isEditing;
-        const isHovered = hoveredAnnotId === annot.id && !shouldBypassAnnotationHit(annot);
+      {(() => {
+        const renderPlacedAnnotation = (annot: PdfAnnotation, isGhostPreview = false) => {
+        const isSelected = !isGhostPreview && selectedSet.has(annot.id);
+        const isEditing = !isGhostPreview && editingAnnotId === annot.id;
+        const bypassHit = isGhostPreview || (shouldBypassAnnotationHit(annot) && !isEditing);
+        const isHovered =
+          !isGhostPreview && hoveredAnnotId === annot.id && !shouldBypassAnnotationHit(annot);
         const isHoveredBody = !bypassHit && hoveredAnnotId === annot.id;
         const isHighlightedSelection = isSelected;
 
@@ -14134,7 +14197,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             )}
           </div>
         );
-      })}
+        };
+        return (
+          <>
+            {pageAnnotations.map((annot) => renderPlacedAnnotation(annot, false))}
+            {cursorPastePreview?.kind === 'annotations' && (
+              <div
+                className="absolute inset-0 pointer-events-none"
+                style={{
+                  opacity: 0.68,
+                  zIndex: BASE_TIER_Z.CANVAS.GHOST_PREVIEW,
+                }}
+              >
+                {cursorPastePreview.items.map((ghostAnnot) =>
+                  renderPlacedAnnotation(ghostAnnot, true)
+                )}
+              </div>
+            )}
+          </>
+        );
+      })()}
 
       {/* 4b. Active Area-Highlight Draft Multiply Background Layer (direct child of isolated containerRef) */}
       {drawDraft?.kind === 'box' &&
@@ -14945,6 +15027,27 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             </div>
           );
         })()}
+
+      {cursorPastePreview?.kind === 'external-image' && (
+        <div
+          className="absolute pointer-events-none border border-dashed border-blue-500/80 bg-blue-50/15 overflow-hidden"
+          style={{
+            zIndex: BASE_TIER_Z.CANVAS.GHOST_PREVIEW,
+            left: `${cursorPastePreview.xNorm * widthPx}px`,
+            top: `${cursorPastePreview.yNorm * heightPx}px`,
+            width: `${cursorPastePreview.wNorm * widthPx}px`,
+            height: `${cursorPastePreview.hNorm * heightPx}px`,
+            opacity: 0.68,
+          }}
+        >
+          <img
+            src={cursorPastePreview.imageDataUrl}
+            alt="Paste preview"
+            draggable={false}
+            className="w-full h-full object-contain select-none"
+          />
+        </div>
+      )}
 
       {/* 7. Top Selection Indicators, Resize Handles & Tag Lock Overlay (line SVG mounted only when a line/arrow/distance is selected) */}
       {hasSelectedLineAnnotation && (

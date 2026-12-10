@@ -2698,6 +2698,37 @@ export const ClipboardModal: React.FC<{
             )}
           </div>
         )}
+
+        {/* Compact Paste Placement Rules reference */}
+        <div className="pt-2.5 border-t border-slate-200">
+          <div className="bg-slate-50/80 border border-slate-200/80 rounded-md px-3 py-2 space-y-1">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+              Paste Placement Rules
+            </div>
+            <ul className="space-y-0.5 text-[11px] leading-snug text-slate-600">
+              <li>
+                <span className="font-semibold text-slate-700">Single annotation (Ctrl+V):</span>{' '}
+                Shows live cursor preview — click anywhere on a page to place.
+              </li>
+              <li>
+                <span className="font-semibold text-slate-700">Multiple annotations (Ctrl+V, same page):</span>{' '}
+                Pastes immediately, keeping horizontal position &amp; spacing and centering vertically in view.
+              </li>
+              <li>
+                <span className="font-semibold text-slate-700">Multiple annotations (Ctrl+V, different page):</span>{' '}
+                Pastes at exact original coordinates and scrolls to the group.
+              </li>
+              <li>
+                <span className="font-semibold text-slate-700">Any selection (Ctrl+Shift+V):</span>{' '}
+                Shows live cursor preview — click anywhere to place as a group.
+              </li>
+              <li>
+                <span className="font-semibold text-slate-700">External text / images:</span>{' '}
+                Plain text opens Typewriter preview; images show cursor preview.
+              </li>
+            </ul>
+          </div>
+        </div>
       </div>
     </ModalShell>
   );

@@ -10361,6 +10361,12 @@ export default function App() {
       ) {
         return;
       }
+      if (selectedAnnotations.length > 0) {
+        if (performCopyOrCut(false)) {
+          e.preventDefault();
+        }
+        return;
+      }
       const sel = window.getSelection();
       const normalized = extractNormalizedTextLayerSelection(sel);
       if (normalized === null || normalized.trim().length === 0) return;
@@ -10391,7 +10397,15 @@ export default function App() {
     };
     document.addEventListener('copy', onDocumentCopy);
     return () => document.removeEventListener('copy', onDocumentCopy);
-  }, [activeDocTabId, pdfDocRevision, pushClipboardItem, showToast, textSelectCopyFormat]);
+  }, [
+    activeDocTabId,
+    pdfDocRevision,
+    performCopyOrCut,
+    pushClipboardItem,
+    selectedAnnotations,
+    showToast,
+    textSelectCopyFormat,
+  ]);
 
   const clearAllDragHoverState = useCallback(() => {
     lastDragClientYRef.current = null;

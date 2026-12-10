@@ -1788,57 +1788,59 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const performCopyOrCut = useCallback(
     (isCut: boolean): boolean => {
-      const sel = window.getSelection();
-      const normalizedText = extractNormalizedTextLayerSelection(sel);
-      const winSel = normalizedText ?? sel?.toString() ?? '';
-      if (!isCut && winSel.trim().length > 0 && selectedAnnotations.length === 0) {
-        pushClipboardItem({
-          kind: 'text',
-          text: winSel,
-          label: 'Selected Text',
-          timestamp: Date.now(),
-        });
-        internalClipTrackRef.current = null;
-        if (textSelectCopyFormat === 'rich') {
-          const tabKey = activeDocTabId || 'default';
-          const styledHtml = buildStyledSelectionHtml(
-            sel,
-            (pNum) => getPageUniversalData(tabKey, pdfDocRevision, pNum)?.textItems
-          );
-          if (
-            styledHtml &&
+      if (selectedAnnotations.length === 0) {
+        if (isCut) return false;
+        const sel = window.getSelection();
+        const normalizedText = extractNormalizedTextLayerSelection(sel);
+        const winSel = normalizedText ?? sel?.toString() ?? '';
+        if (winSel.trim().length > 0) {
+          pushClipboardItem({
+            kind: 'text',
+            text: winSel,
+            label: 'Selected Text',
+            timestamp: Date.now(),
+          });
+          internalClipTrackRef.current = null;
+          if (textSelectCopyFormat === 'rich') {
+            const tabKey = activeDocTabId || 'default';
+            const styledHtml = buildStyledSelectionHtml(
+              sel,
+              (pNum) => getPageUniversalData(tabKey, pdfDocRevision, pNum)?.textItems
+            );
+            if (
+              styledHtml &&
+              typeof navigator !== 'undefined' &&
+              navigator.clipboard &&
+              typeof navigator.clipboard.write === 'function' &&
+              typeof ClipboardItem !== 'undefined'
+            ) {
+              void navigator.clipboard
+                .write([
+                  new ClipboardItem({
+                    'text/plain': new Blob([winSel], { type: 'text/plain' }),
+                    'text/html': new Blob([styledHtml], { type: 'text/html' }),
+                  }),
+                ])
+                .catch(() => {
+                  void writeCleanClipboardPayload(winSel);
+                });
+            } else {
+              void writeCleanClipboardPayload(winSel);
+            }
+          } else if (
             typeof navigator !== 'undefined' &&
             navigator.clipboard &&
-            typeof navigator.clipboard.write === 'function' &&
-            typeof ClipboardItem !== 'undefined'
+            typeof navigator.clipboard.writeText === 'function'
           ) {
-            void navigator.clipboard
-              .write([
-                new ClipboardItem({
-                  'text/plain': new Blob([winSel], { type: 'text/plain' }),
-                  'text/html': new Blob([styledHtml], { type: 'text/html' }),
-                }),
-              ])
-              .catch(() => {
-                void writeCleanClipboardPayload(winSel);
-              });
-          } else {
-            void writeCleanClipboardPayload(winSel);
+            void navigator.clipboard.writeText(winSel).catch(() => {
+              // Ignore clipboard errors
+            });
           }
-        } else if (
-          typeof navigator !== 'undefined' &&
-          navigator.clipboard &&
-          typeof navigator.clipboard.writeText === 'function'
-        ) {
-          void navigator.clipboard.writeText(winSel).catch(() => {
-            // Ignore clipboard errors
-          });
+          showToast('Copied selected text to clipboard.');
+          return true;
         }
-        showToast('Copied selected text to clipboard.');
-        return true;
+        return false;
       }
-
-      if (selectedAnnotations.length === 0) return false;
 
       const clones = selectedAnnotations.map(cloneAnnotationDeep);
       const sysText =
@@ -2279,12 +2281,18 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         ((clipboard.annotations && clipboard.annotations.length > 0) || Boolean(clipboard.annotation));
       const hasInternalSnapshot = clipboard?.kind === 'image' && Boolean(clipboard.imageDataUrl);
 
+      const normalizeClipboardNewlines = (s: string) =>
+        s.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const normalizedPlainText = normalizeClipboardNewlines(plainText);
+      const normalizedTrackText = track ? normalizeClipboardNewlines(track.sysText) : '';
       const isExternalPlainText =
         plainText.length > 0 &&
         ((!hasInternalAnnot && !hasInternalSnapshot) ||
           !track ||
-          (track.wroteSysClipboard && plainText !== track.sysText) ||
-          (!track.wroteSysClipboard && track.windowBlurredSinceCopy && plainText !== track.sysText));
+          (track.wroteSysClipboard && normalizedPlainText !== normalizedTrackText) ||
+          (!track.wroteSysClipboard &&
+            track.windowBlurredSinceCopy &&
+            normalizedPlainText !== normalizedTrackText));
 
       if (isExternalPlainText) {
         e.preventDefault();
