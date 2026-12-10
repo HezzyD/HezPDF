@@ -1,31 +1,40 @@
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::sync::{Mutex, OnceLock};
     use std::thread;
 
     use windows::core::w;
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{
+        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
-        DrawTextW, EndPaint, FillRect, GetStockObject, InvalidateRect, RoundRect, SelectObject,
-        SetBkMode, SetTextColor, SetWindowRgn, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+        BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
+        CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+        FillRect, GetStockObject, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor,
+        SetWindowRgn, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        BLENDFUNCTION, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
         DT_SINGLELINE, DT_VCENTER, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
         FONT_QUALITY, HGDIOBJ, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
-        GetMessageW, KillTimer, PostMessageW, RegisterClassW, SetLayeredWindowAttributes,
-        SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-        HWND_TOPMOST, LWA_ALPHA, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+        GetMessageW, GetWindowLongW, KillTimer, PostMessageW, RegisterClassW,
+        SetLayeredWindowAttributes, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow,
+        TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST,
+        LWA_ALPHA, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
         WM_APP, WM_ERASEBKGND, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const GHOST_W: i32 = 248;
     const GHOST_H: i32 = 58;
+    const MAX_BITMAP_W: u32 = 640;
+    const MAX_BITMAP_H: u32 = 480;
     const HEADER_H: i32 = 24;
     const CORNER_RADIUS: i32 = 12;
     const CURSOR_OFFSET_X: i32 = -40;
@@ -33,11 +42,20 @@ mod imp {
 
     const WM_GHOST_SHOW: u32 = WM_APP + 1;
     const WM_GHOST_HIDE: u32 = WM_APP + 2;
+    const WM_GHOST_SHOW_BITMAP: u32 = WM_APP + 3;
     const FOLLOW_TIMER_ID: usize = 1;
     const FOLLOW_INTERVAL_MS: u32 = 16;
 
+    struct GhostBitmap {
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+    }
+
     static GHOST_HWND: OnceLock<isize> = OnceLock::new();
     static GHOST_FILENAME: OnceLock<Mutex<String>> = OnceLock::new();
+    static GHOST_BITMAP: OnceLock<Mutex<Option<GhostBitmap>>> = OnceLock::new();
+    static BITMAP_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
     const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
         COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -45,6 +63,10 @@ mod imp {
 
     fn filename_store() -> &'static Mutex<String> {
         GHOST_FILENAME.get_or_init(|| Mutex::new(String::from("Document.pdf")))
+    }
+
+    fn bitmap_store() -> &'static Mutex<Option<GhostBitmap>> {
+        GHOST_BITMAP.get_or_init(|| Mutex::new(None))
     }
 
     fn ensure_ghost_hwnd() -> Option<HWND> {
@@ -146,6 +168,96 @@ mod imp {
         }
     }
 
+    unsafe fn reset_layered_ex_style(hwnd: HWND) {
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style & !(WS_EX_LAYERED.0 as i32));
+        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | (WS_EX_LAYERED.0 as i32));
+    }
+
+    unsafe fn apply_bitmap_layered_window(hwnd: HWND, bmp: &GhostBitmap) -> bool {
+        let width = bmp.width as i32;
+        let height = bmp.height as i32;
+
+        if BITMAP_MODE_ACTIVE.load(Ordering::Relaxed) == false {
+            let _ = SetWindowRgn(hwnd, None, false);
+            reset_layered_ex_style(hwnd);
+            BITMAP_MODE_ACTIVE.store(true, Ordering::Relaxed);
+        }
+
+        let mem_dc = CreateCompatibleDC(None);
+        if mem_dc.is_invalid() {
+            return false;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let hbmp = match CreateDIBSection(
+            Some(mem_dc),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            None,
+            0,
+        ) {
+            Ok(b) if !b.is_invalid() && !bits_ptr.is_null() => b,
+            _ => {
+                let _ = DeleteDC(mem_dc);
+                return false;
+            }
+        };
+
+        std::ptr::copy_nonoverlapping(bmp.bgra.as_ptr(), bits_ptr as *mut u8, bmp.bgra.len());
+        let old_bmp = SelectObject(mem_dc, HGDIOBJ(hbmp.0));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let dst_pt = POINT {
+            x: pt.x + CURSOR_OFFSET_X,
+            y: pt.y + CURSOR_OFFSET_Y,
+        };
+        let src_pt = POINT { x: 0, y: 0 };
+        let size = SIZE {
+            cx: width,
+            cy: height,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+
+        let updated = UpdateLayeredWindow(
+            hwnd,
+            None,
+            Some(&dst_pt),
+            Some(&size),
+            Some(mem_dc),
+            Some(&src_pt),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        )
+        .is_ok();
+
+        let _ = SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        let _ = DeleteDC(mem_dc);
+        updated
+    }
+
     unsafe extern "system" fn ghost_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -154,10 +266,48 @@ mod imp {
     ) -> LRESULT {
         match msg {
             WM_GHOST_SHOW => {
-                reposition_to_cursor(hwnd);
+                if BITMAP_MODE_ACTIVE.swap(false, Ordering::Relaxed) {
+                    reset_layered_ex_style(hwnd);
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 235, LWA_ALPHA);
+                    let rgn = CreateRoundRectRgn(
+                        0,
+                        0,
+                        GHOST_W + 1,
+                        GHOST_H + 1,
+                        CORNER_RADIUS,
+                        CORNER_RADIUS,
+                    );
+                    if !rgn.is_invalid() {
+                        let _ = SetWindowRgn(hwnd, Some(rgn), false);
+                    }
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            pt.x + CURSOR_OFFSET_X,
+                            pt.y + CURSOR_OFFSET_Y,
+                            GHOST_W,
+                            GHOST_H,
+                            SWP_NOACTIVATE,
+                        );
+                    }
+                } else {
+                    reposition_to_cursor(hwnd);
+                }
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetTimer(Some(hwnd), FOLLOW_TIMER_ID, FOLLOW_INTERVAL_MS, None);
+                LRESULT(0)
+            }
+            WM_GHOST_SHOW_BITMAP => {
+                let pending = bitmap_store().lock().ok().and_then(|mut g| g.take());
+                if let Some(bmp) = pending {
+                    if apply_bitmap_layered_window(hwnd, &bmp) {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        let _ = SetTimer(Some(hwnd), FOLLOW_TIMER_ID, FOLLOW_INTERVAL_MS, None);
+                    }
+                }
                 LRESULT(0)
             }
             WM_GHOST_HIDE => {
@@ -350,6 +500,53 @@ mod imp {
         }
     }
 
+    pub fn show_bitmap(width: u32, height: u32, rgba: Vec<u8>) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            return Err("Ghost bitmap dimensions must be non-zero".to_string());
+        }
+        if width > MAX_BITMAP_W || height > MAX_BITMAP_H {
+            return Err(format!(
+                "Ghost bitmap dimensions ({width}x{height}) exceed max {MAX_BITMAP_W}x{MAX_BITMAP_H}"
+            ));
+        }
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "Ghost bitmap dimensions overflow".to_string())?;
+        if rgba.len() != expected_len {
+            return Err(format!(
+                "Ghost bitmap byte length mismatch: expected {expected_len}, got {}",
+                rgba.len()
+            ));
+        }
+
+        let mut bgra = Vec::with_capacity(expected_len);
+        for px in rgba.chunks_exact(4) {
+            let r = px[0] as u16;
+            let g = px[1] as u16;
+            let b = px[2] as u16;
+            let a = px[3] as u16;
+            bgra.push(((b * a) / 255) as u8);
+            bgra.push(((g * a) / 255) as u8);
+            bgra.push(((r * a) / 255) as u8);
+            bgra.push(a as u8);
+        }
+
+        if let Ok(mut guard) = bitmap_store().lock() {
+            *guard = Some(GhostBitmap {
+                width,
+                height,
+                bgra,
+            });
+        }
+        if let Some(hwnd) = ensure_ghost_hwnd() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_GHOST_SHOW_BITMAP, WPARAM(0), LPARAM(0));
+            }
+        }
+        Ok(())
+    }
+
     pub fn hide() {
         if let Some(&raw) = GHOST_HWND.get() {
             if raw != 0 {
@@ -369,11 +566,22 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     pub fn show(_file_name: String) {}
+    pub fn show_bitmap(_width: u32, _height: u32, _rgba: Vec<u8>) -> Result<(), String> {
+        Ok(())
+    }
     pub fn hide() {}
 }
 
 pub fn show_tab_detach_ghost(file_name: String) {
     imp::show(file_name);
+}
+
+pub fn show_tab_detach_ghost_bitmap(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> Result<(), String> {
+    imp::show_bitmap(width, height, rgba)
 }
 
 pub fn hide_tab_detach_ghost() {

@@ -27,6 +27,33 @@ fn show_tab_detach_ghost(file_name: String) {
 }
 
 #[tauri::command]
+fn show_tab_detach_ghost_bitmap(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let parse_dim = |name: &str| -> Result<u32, String> {
+        request
+            .headers()
+            .get(name)
+            .ok_or_else(|| format!("Missing {name} header"))?
+            .to_str()
+            .map_err(|e| format!("Invalid {name} header: {e}"))?
+            .trim()
+            .parse::<u32>()
+            .map_err(|e| format!("Invalid {name} value: {e}"))
+    };
+
+    let width = parse_dim("x-ghost-width")?;
+    let height = parse_dim("x-ghost-height")?;
+
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("Expected raw binary body for show_tab_detach_ghost_bitmap".to_string());
+        }
+    };
+
+    tab_detach_ghost::show_tab_detach_ghost_bitmap(width, height, bytes)
+}
+
+#[tauri::command]
 fn hide_tab_detach_ghost() {
     tab_detach_ghost::hide_tab_detach_ghost();
 }
@@ -76,6 +103,7 @@ pub struct PendingWindowFile {
     pub target_current_window: bool,
     pub source_kind: String,
     pub drop_position: Option<DropPositionDto>,
+    pub tab_state_json: Option<String>,
 }
 
 const TEMP_TRANSFER_DIR_NAME: &str = "HezPDF-Transfer";
@@ -279,6 +307,7 @@ pub struct IncomingNewWindowFile {
     #[serde(alias = "bytes_base64")]
     pub bytes_base64: Option<String>,
     pub bytes: Option<Vec<u8>>,
+    pub tab_state_json: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -292,6 +321,7 @@ pub struct PendingFileDto {
     pub target_current_window: bool,
     pub source_kind: String,
     pub drop_position: Option<DropPositionDto>,
+    pub tab_state_json: Option<String>,
 }
 
 fn is_supported_pdf_path(path: &std::path::Path) -> bool {
@@ -341,6 +371,7 @@ fn queue_and_notify_window(
                 target_current_window,
                 source_kind: source_kind.to_string(),
                 drop_position,
+                tab_state_json: None,
             }
         })
         .collect();
@@ -846,6 +877,7 @@ async fn desktop_open_files_in_new_window(
             target_current_window: true,
             source_kind: "os".to_string(),
             drop_position: None,
+            tab_state_json: file.tab_state_json,
         });
     }
 
@@ -888,6 +920,7 @@ fn desktop_take_pending_open_files(
                 target_current_window: f.target_current_window,
                 source_kind: f.source_kind,
                 drop_position: f.drop_position,
+                tab_state_json: f.tab_state_json,
             }
         })
         .collect()
@@ -1423,7 +1456,11 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
         bytes = path ? undefined : new Uint8Array(0);
       }
       const name = item.name || (path ? basename(path) : 'document.pdf');
-      normalized.push({ path, name, bytes });
+      const entry = { path, name, bytes };
+      if (typeof item.tabStateJson === 'string') {
+        entry.tabStateJson = item.tabStateJson;
+      }
+      normalized.push(entry);
     }
     return normalized;
   }
@@ -1496,20 +1533,25 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
           file.bytes instanceof ArrayBuffer ||
           Array.isArray(file.bytes))
       );
-      const isDirtyOrInMemory = !rawPath || Boolean(file && (file.isDirty || file.dirty));
+      const isDirtyOrInMemory =
+        !rawPath || Boolean(file && (file.isDirty || file.dirty || file.useBytes));
+      const tabStateJson =
+        file && typeof file.tabStateJson === 'string' ? file.tabStateJson : null;
 
       if (isDirtyOrInMemory && hasBytes) {
         const transferPath = await stageTransferFile(name, file.bytes);
         payload.push({
           name,
-          path: null,
+          path: rawPath,
           transferPath,
+          tabStateJson,
         });
       } else {
         payload.push({
           name,
           path: rawPath,
           transferPath: null,
+          tabStateJson,
         });
       }
     }
@@ -1592,7 +1634,6 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
                 });
               }
             }
-            path = '';
           } else {
             bytes =
               item.bytes instanceof Uint8Array
@@ -1614,6 +1655,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
             path,
             name,
             bytes,
+            tabStateJson: typeof item.tabStateJson === 'string' ? item.tabStateJson : undefined,
             targetCurrentWindow: Boolean(item.targetCurrentWindow),
             sourceKind: item.sourceKind || 'os',
             dropPosition: toCssDropCoords(item.dropPosition),
@@ -2366,6 +2408,7 @@ pub fn run() {
             desktop_render::desktop_prewarm_search_index,
             desktop_render::desktop_search_document,
             show_tab_detach_ghost,
+            show_tab_detach_ghost_bitmap,
             hide_tab_detach_ghost,
         ])
         .setup(|app| {
