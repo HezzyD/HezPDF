@@ -178,11 +178,21 @@ function drawPlaceholderSheet(
   }
 }
 
+function resolveViewportBackground(viewportEl?: HTMLElement | null): string {
+  if (viewportEl && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const bg = window.getComputedStyle(viewportEl).backgroundColor?.trim();
+    if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+      return bg;
+    }
+  }
+  return '#cbd5e1';
+}
+
 export function buildTabDetachGhostBitmap(opts: {
   fileName: string;
   isDirty?: boolean;
   isBlueprintMode?: boolean;
-  sourceCanvas?: HTMLCanvasElement | null;
+  viewportEl?: HTMLElement | null;
 }): { width: number; height: number; rgba: Uint8Array } | null {
   if (typeof document === 'undefined') return null;
 
@@ -309,57 +319,88 @@ export function buildTabDetachGhostBitmap(opts: {
     }
   }
 
-  // 4) Real Shrunk Viewport (remaining height)
-  const vpY = ribbonY + RIBBON_H;
-  const vpH = CARD_H - TAB_BAR_H - RIBBON_H;
-  ctx.fillStyle = '#cbd5e1';
-  ctx.fillRect(CARD_X, vpY, CARD_W, vpH);
+  // 4) Real Full-Width Viewport Capture (cropped naturally from the top, zero artificial margins)
+  const miniViewportTop = ribbonY + RIBBON_H;
+  const miniViewportH = CARD_H - TAB_BAR_H - RIBBON_H;
+  const destViewportW = CARD_W;
+  const viewportBg = resolveViewportBackground(opts.viewportEl);
 
-  const vpPad = 8;
-  const availX = CARD_X + vpPad;
-  const availY = vpY + vpPad;
-  const availW = CARD_W - vpPad * 2;
-  const availH = vpH - vpPad * 2;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(CARD_X, miniViewportTop, destViewportW, miniViewportH);
+  ctx.clip();
 
-  const src = opts.sourceCanvas;
-  let drewLiveCanvas = false;
-  if (src && src.width > 0 && src.height > 0) {
-    const scale = Math.min(availW / src.width, availH / src.height);
-    const drawW = Math.max(1, Math.round(src.width * scale));
-    const drawH = Math.max(1, Math.round(src.height * scale));
-    const drawX = Math.round(availX + (availW - drawW) / 2);
-    const drawY = Math.round(availY + (availH - drawH) / 2);
+  ctx.fillStyle = viewportBg;
+  ctx.fillRect(CARD_X, miniViewportTop, destViewportW, miniViewportH);
 
-    try {
-      // Subtle page shadow + white page backing
-      ctx.save();
-      ctx.shadowColor = 'rgba(15, 23, 42, 0.18)';
-      ctx.shadowBlur = 4;
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 1.5;
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(drawX, drawY, drawW, drawH);
-      ctx.restore();
+  let drewLiveViewport = false;
+  const viewportEl = opts.viewportEl;
+  if (viewportEl) {
+    const viewportRect = viewportEl.getBoundingClientRect();
+    if (viewportRect.width > 0 && viewportRect.height > 0) {
+      const scale = destViewportW / viewportRect.width;
+      const canvases = viewportEl.querySelectorAll('canvas');
 
-      ctx.save();
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'medium';
-      ctx.drawImage(src, drawX, drawY, drawW, drawH);
-      ctx.restore();
 
-      // Subtle 1px page border
-      ctx.strokeStyle = 'rgba(15, 23, 42, 0.18)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(drawX + 0.5, drawY + 0.5, drawW - 1, drawH - 1);
-      drewLiveCanvas = true;
-    } catch {
-      drewLiveCanvas = false;
+      for (let i = 0; i < canvases.length; i++) {
+        const srcCanvas = canvases[i];
+        if (srcCanvas.width <= 0 || srcCanvas.height <= 0) continue;
+
+        const canvasRect = srcCanvas.getBoundingClientRect();
+        if (canvasRect.width <= 0 || canvasRect.height <= 0) continue;
+
+        const interLeft = Math.max(canvasRect.left, viewportRect.left);
+        const interTop = Math.max(canvasRect.top, viewportRect.top);
+        const interRight = Math.min(canvasRect.right, viewportRect.right);
+        const interBottom = Math.min(canvasRect.bottom, viewportRect.bottom);
+        const interWidth = interRight - interLeft;
+        const interHeight = interBottom - interTop;
+        if (interWidth <= 0 || interHeight <= 0) continue;
+
+        const destX = CARD_X + (interLeft - viewportRect.left) * scale;
+        const destY = miniViewportTop + (interTop - viewportRect.top) * scale;
+        const destW = interWidth * scale;
+        const destH = interHeight * scale;
+        if (destY >= miniViewportTop + miniViewportH) continue;
+
+        const pxPerCssX = srcCanvas.width / canvasRect.width;
+        const pxPerCssY = srcCanvas.height / canvasRect.height;
+        const sx = Math.max(0, (interLeft - canvasRect.left) * pxPerCssX);
+        const sy = Math.max(0, (interTop - canvasRect.top) * pxPerCssY);
+        const sw = Math.min(srcCanvas.width - sx, interWidth * pxPerCssX);
+        const sh = Math.min(srcCanvas.height - sy, interHeight * pxPerCssY);
+        if (sw <= 0 || sh <= 0) continue;
+
+        try {
+          if (!srcCanvas.classList.contains('absolute')) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(destX, destY, destW, destH);
+          }
+          ctx.drawImage(srcCanvas, sx, sy, sw, sh, destX, destY, destW, destH);
+          drewLiveViewport = true;
+        } catch {
+          // Skip unreadable/tainted canvas and keep checking remaining canvases
+        }
+      }
     }
   }
 
-  if (!drewLiveCanvas) {
-    drawPlaceholderSheet(ctx, availX, availY, availW, availH, isBlueprintMode);
+  if (!drewLiveViewport) {
+    const vpPad = 8;
+    drawPlaceholderSheet(
+      ctx,
+      CARD_X + vpPad,
+      miniViewportTop + vpPad,
+      destViewportW - vpPad * 2,
+      miniViewportH - vpPad * 2,
+      isBlueprintMode
+    );
   }
+
+  // End mini-viewport clip
+  ctx.restore();
 
   // End rounded-card clip
   ctx.restore();

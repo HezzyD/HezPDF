@@ -64,6 +64,7 @@ export interface TopHeaderAndTabStripProps {
   tabStripContainerRef: React.MutableRefObject<HTMLDivElement | null>;
   tabElementRefs: React.MutableRefObject<Record<string, HTMLDivElement | null>>;
   suppressNextTabClickRef: React.MutableRefObject<boolean>;
+  suppressNextTabContextMenuRef: React.MutableRefObject<boolean>;
   tabDragVisual: {
     tabId: string;
     offsetX: number;
@@ -157,6 +158,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     tabStripContainerRef,
     tabElementRefs,
     suppressNextTabClickRef,
+    suppressNextTabContextMenuRef,
     tabDragVisual,
     tabModeMenu,
     setTabModeMenu,
@@ -448,6 +450,12 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
       <header
         data-hezpdf-titlebar="true"
         onContextMenu={(e) => {
+          if (suppressNextTabContextMenuRef.current) {
+            e.preventDefault();
+            e.stopPropagation();
+            suppressNextTabContextMenuRef.current = false;
+            return;
+          }
           const target = e.target as HTMLElement | null;
           if (target?.closest('button, input, [role="tab"]')) return;
           openTabContextMenuAt(e, null, null);
@@ -533,7 +541,15 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
         <div
           ref={tabStripContainerRef}
           data-tauri-drag-region=""
-          onContextMenu={(e) => openTabContextMenuAt(e, null, null)}
+          onContextMenu={(e) => {
+            if (suppressNextTabContextMenuRef.current) {
+              e.preventDefault();
+              e.stopPropagation();
+              suppressNextTabContextMenuRef.current = false;
+              return;
+            }
+            openTabContextMenuAt(e, null, null);
+          }}
           className="relative flex items-stretch min-w-0 flex-1 h-full overflow-hidden"
         >
           <div
@@ -625,6 +641,12 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                     }
                   }}
                   onContextMenu={(e) => {
+                    if (suppressNextTabContextMenuRef.current) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      suppressNextTabContextMenuRef.current = false;
+                      return;
+                    }
                     openTabContextMenuAt(e, tab.id, tab.filePath ?? null);
                   }}
                   onClick={(e) => {

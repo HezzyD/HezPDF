@@ -5,6 +5,25 @@ export interface DesktopOpenedFile {
   tabStateJson?: string | null;
 }
 
+export interface DesktopHoveredTabDropTarget {
+  targetLabel: string;
+  x: number;
+  y: number;
+  physW: number;
+  physH: number;
+  scale: number;
+}
+
+export interface DesktopDropTabFilePayload {
+  name: string;
+  path?: string | null;
+  transferPath?: string | null;
+  bytes?: Uint8Array | null;
+  isDirty?: boolean;
+  useBytes?: boolean;
+  tabStateJson?: string | null;
+}
+
 export interface DesktopHardwareInfo {
   cpuPhysicalCores?: number;
   physicalCores?: number;
@@ -246,6 +265,15 @@ export interface HezPdfDesktopBridge {
   ) => () => void;
   getHardwareInfo?: () => Promise<DesktopHardwareInfo | null>;
   getWindowCount?: () => Promise<number>;
+  moveWindowToCursor?: () => Promise<void>;
+  showTabDragContextMenu?: (items: string[]) => Promise<number | null>;
+  getHoveredTabDropTarget?: () => Promise<DesktopHoveredTabDropTarget | null>;
+  dropTabIntoWindow?: (
+    targetLabel: string,
+    file: DesktopDropTabFilePayload,
+    dropPosition?: { x: number; y: number } | null
+  ) => Promise<boolean>;
+  stageTransferFile?: (fileName: string, bytes: Uint8Array) => Promise<string | null>;
   getRenderEngineStatus?: () => Promise<DesktopRenderEngineStatus | null>;
   registerPdfDocPath?: (docKey: string, revision: number, path: string) => Promise<void>;
   registerPdfDocBytes?: (docKey: string, revision: number, bytes: Uint8Array) => Promise<void>;
@@ -413,16 +441,185 @@ export async function hideTabDetachGhost(): Promise<void> {
   }
 }
 
+export async function getWindowCount(): Promise<number> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return 1;
+  try {
+    const count = await invoke<number>('desktop_get_window_count');
+    return typeof count === 'number' && Number.isFinite(count) && count >= 1 ? count : 1;
+  } catch {
+    return 1;
+  }
+}
+
+export async function moveWindowToCursor(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('desktop_move_window_to_cursor');
+}
+
+export async function showTabDragContextMenu(items: string[]): Promise<number | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    const idx = await invoke<number | null>('show_tab_drag_context_menu', { items });
+    return typeof idx === 'number' && Number.isFinite(idx) ? idx : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getHoveredTabDropTarget(): Promise<DesktopHoveredTabDropTarget | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    const target = await invoke<DesktopHoveredTabDropTarget | null>(
+      'desktop_get_hovered_tab_target'
+    );
+    if (!target || typeof target.targetLabel !== 'string' || !target.targetLabel) {
+      return null;
+    }
+    return target;
+  } catch {
+    return null;
+  }
+}
+
+async function stageTransferBytesForWindowHandoff(
+  fileName: string,
+  bytes?: Uint8Array | null,
+  existingTransferPath?: string | null
+): Promise<string | null> {
+  if (existingTransferPath && existingTransferPath.trim()) {
+    return existingTransferPath.trim();
+  }
+  if (!bytes || bytes.byteLength === 0) {
+    return null;
+  }
+  const bridge = typeof window !== 'undefined' ? window.__HEZPDF_DESKTOP__ : undefined;
+  if (typeof bridge?.stageTransferFile === 'function') {
+    try {
+      const staged = await bridge.stageTransferFile(fileName, bytes);
+      if (staged && staged.trim()) return staged.trim();
+    } catch {
+      // fall through
+    }
+  }
+  const invoke = getTauriInvoke();
+  if (invoke) {
+    try {
+      const staged = await invoke<string | null>('desktop_stage_transfer_file', bytes, {
+        headers: {
+          'x-file-name': encodeURIComponent(fileName || 'Document.pdf'),
+        },
+      });
+      if (typeof staged === 'string' && staged.trim()) return staged.trim();
+    } catch {
+      // fall through to temp file staging if available
+    }
+  }
+  if (typeof bridge?.writeTempEmailFile === 'function') {
+    try {
+      const tempPath = await bridge.writeTempEmailFile(fileName || 'Document.pdf', bytes);
+      if (typeof tempPath === 'string' && tempPath.trim()) return tempPath.trim();
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+export async function dropTabIntoWindow(
+  targetLabel: string,
+  file: DesktopDropTabFilePayload,
+  dropPosition?: { x: number; y: number } | null
+): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return false;
+  const shouldStageBytes =
+    !file.transferPath &&
+    Boolean(file.bytes && file.bytes.byteLength > 0) &&
+    file.useBytes !== false;
+  const transferPath = shouldStageBytes
+    ? await stageTransferBytesForWindowHandoff(file.name, file.bytes, file.transferPath)
+    : file.transferPath ?? null;
+  if (shouldStageBytes && !transferPath) {
+    return false;
+  }
+  try {
+    const result = await invoke<boolean>('desktop_drop_tab_into_window', {
+      targetLabel,
+      file: {
+        name: file.name,
+        path: file.path ?? null,
+        transferPath,
+        tabStateJson: file.tabStateJson ?? null,
+      },
+      dropPosition: dropPosition ?? null,
+    });
+    return result !== false;
+  } catch {
+    return false;
+  }
+}
+
+export async function startCurrentWindowDragging(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const tauriGlobal = (
+    window as unknown as {
+      __TAURI__?: {
+        window?: { getCurrentWindow?: () => { startDragging?: () => Promise<void> } };
+        webviewWindow?: {
+          getCurrentWebviewWindow?: () => { startDragging?: () => Promise<void> };
+        };
+      };
+    }
+  ).__TAURI__;
+  const winHandle =
+    tauriGlobal?.window?.getCurrentWindow?.() ??
+    tauriGlobal?.webviewWindow?.getCurrentWebviewWindow?.();
+  if (winHandle && typeof winHandle.startDragging === 'function') {
+    try {
+      await winHandle.startDragging();
+      return true;
+    } catch {
+      // fall through to Tauri v2 plugin invoke
+    }
+  }
+  const invoke = getTauriInvoke();
+  if (!invoke) return false;
+  try {
+    await invoke<void>('plugin:window|start_dragging');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export const desktopBridge: {
   getClipboardSequenceNumber?: () => Promise<number | null>;
   showTabDetachGhost?: (fileName: string) => Promise<void>;
   showTabDetachGhostBitmap?: (width: number, height: number, rgba: Uint8Array) => Promise<void>;
   hideTabDetachGhost?: () => Promise<void>;
+  getWindowCount?: () => Promise<number>;
+  moveWindowToCursor?: () => Promise<void>;
+  showTabDragContextMenu?: (items: string[]) => Promise<number | null>;
+  getHoveredTabDropTarget?: () => Promise<DesktopHoveredTabDropTarget | null>;
+  dropTabIntoWindow?: (
+    targetLabel: string,
+    file: DesktopDropTabFilePayload,
+    dropPosition?: { x: number; y: number } | null
+  ) => Promise<boolean>;
 } = {
   getClipboardSequenceNumber,
   showTabDetachGhost,
   showTabDetachGhostBitmap,
   hideTabDetachGhost,
+  getWindowCount,
+  moveWindowToCursor,
+  showTabDragContextMenu,
+  getHoveredTabDropTarget,
+  dropTabIntoWindow,
 };
 
 export function getDesktopBridge(): HezPdfDesktopBridge | null {
@@ -440,6 +637,21 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
     }
     if (typeof bridge.hideTabDetachGhost !== 'function') {
       bridge.hideTabDetachGhost = hideTabDetachGhost;
+    }
+    if (typeof bridge.getWindowCount !== 'function') {
+      bridge.getWindowCount = getWindowCount;
+    }
+    if (typeof bridge.moveWindowToCursor !== 'function') {
+      bridge.moveWindowToCursor = moveWindowToCursor;
+    }
+    if (typeof bridge.showTabDragContextMenu !== 'function') {
+      bridge.showTabDragContextMenu = showTabDragContextMenu;
+    }
+    if (typeof bridge.getHoveredTabDropTarget !== 'function') {
+      bridge.getHoveredTabDropTarget = getHoveredTabDropTarget;
+    }
+    if (typeof bridge.dropTabIntoWindow !== 'function') {
+      bridge.dropTabIntoWindow = dropTabIntoWindow;
     }
     return bridge;
   }

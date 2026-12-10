@@ -286,6 +286,7 @@ import {
   type DesktopRenderEngineStatus,
   dirnameFromPath,
   getDesktopBridge,
+  startCurrentWindowDragging,
 } from './utils/desktopBridge';
 import { buildTabDetachGhostBitmap } from './utils/tabDetachSnapshot';
 import {
@@ -697,7 +698,17 @@ export default function App() {
     x: number;
     y: number;
   } | null>(null);
-  const detachTabToNewWindowRef = useRef<((tabId: string) => Promise<void>) | null>(null);
+  const detachTabToNewWindowRef = useRef<
+    | ((
+        tabId: string,
+        options?: {
+          mode?: 'move' | 'copy';
+          targetLabel?: string | null;
+          dropPosition?: { x: number; y: number } | null;
+        }
+      ) => Promise<void>)
+    | null
+  >(null);
   const tabPointerDragRef = useRef<{
     tabId: string;
     fileName: string;
@@ -709,6 +720,9 @@ export default function App() {
     didReorder: boolean;
     canDetach: boolean;
     isDetaching: boolean;
+    isRightClick: boolean;
+    isLoneTab: boolean;
+    loneTabCheckingWindowCount: boolean;
     stripRect: { left: number; right: number; top: number; bottom: number } | null;
     tabWidth: number;
     gapPx: number;
@@ -719,6 +733,7 @@ export default function App() {
   } | null>(null);
   const tabPointerCleanupRef = useRef<(() => void) | null>(null);
   const suppressNextTabClickRef = useRef<boolean>(false);
+  const suppressNextTabContextMenuRef = useRef<boolean>(false);
   const pendingTabFlipsRef = useRef<Array<{ tabId: string; fromDeltaX: number }>>([]);
   const [pageDimensions, setPageDimensions] = useState<Record<number, PageDimension>>({});
   const pageDimensionsRef = useRef<Record<number, PageDimension>>(pageDimensions);
@@ -4673,16 +4688,20 @@ export default function App() {
   // Chrome-style pointer-event live dragging to reorder open document tabs & Drop-to-Detach (avoids HTML5 DnD conflicts on WebView2)
   const handleTabPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>, tabId: string) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 && e.button !== 2) return;
       if ((e.target as HTMLElement | null)?.closest('[data-tab-close-btn="true"]')) return;
-      if (docTabsRef.current.length <= 1) return;
+      if (docTabsRef.current.length === 0) return;
+
+      const desktop = getDesktopBridge();
+      const isRightClick = e.button === 2;
+      const isLoneTab = docTabsRef.current.length === 1;
+      if ((isLoneTab || isRightClick) && !desktop) return;
 
       tabPointerCleanupRef.current?.();
       tabPointerCleanupRef.current = null;
 
       const draggedTab = docTabsRef.current.find((t) => t.id === tabId);
-      const canDetach =
-        docTabsRef.current.length >= 2 && Boolean(getDesktopBridge()?.openFilesInNewWindow);
+      const canDetach = Boolean(desktop?.openFilesInNewWindow || desktop?.dropTabIntoWindow);
 
       const dragState = {
         tabId,
@@ -4695,6 +4714,9 @@ export default function App() {
         didReorder: false,
         canDetach,
         isDetaching: false,
+        isRightClick,
+        isLoneTab,
+        loneTabCheckingWindowCount: false,
         stripRect: null as { left: number; right: number; top: number; bottom: number } | null,
         tabWidth: 0,
         gapPx: 4,
@@ -4705,20 +4727,122 @@ export default function App() {
       };
       tabPointerDragRef.current = dragState;
 
+      const installOneShotContextMenuBlocker = () => {
+        suppressNextTabContextMenuRef.current = true;
+        const onContextMenuBlock = (cmEvent: MouseEvent) => {
+          cmEvent.preventDefault();
+          cmEvent.stopPropagation();
+          suppressNextTabContextMenuRef.current = false;
+          window.removeEventListener('contextmenu', onContextMenuBlock, true);
+        };
+        window.addEventListener('contextmenu', onContextMenuBlock, true);
+        window.setTimeout(() => {
+          window.removeEventListener('contextmenu', onContextMenuBlock, true);
+          suppressNextTabContextMenuRef.current = false;
+        }, 400);
+      };
+
+      const enterGhostDetachMode = (
+        drag: typeof dragState,
+        moveEvent: PointerEvent
+      ) => {
+        const bridge = getDesktopBridge();
+        if (!drag.isDragging) {
+          drag.isDragging = true;
+          drag.prevBodyUserSelect = document.body.style.userSelect;
+          document.body.style.userSelect = 'none';
+          setTabModeMenu(null);
+          setTabContextMenu(null);
+        }
+        if (!drag.isDetaching) {
+          drag.isDetaching = true;
+          const draggedTabObj = docTabsRef.current.find((t) => t.id === drag.tabId);
+          const tabFileName = draggedTabObj?.fileName || drag.fileName || 'Document.pdf';
+          const isActiveDraggedTab = drag.tabId === activeDocTabIdRef.current;
+          const isDirtyDraggedTab = Boolean(dirtyTabIdsRef.current[drag.tabId]);
+          const isBlueprintDraggedTab = isActiveDraggedTab
+            ? viewModeRef.current === 'blueprint'
+            : draggedTabObj?.viewMode === 'blueprint';
+
+          const snap = bridge?.showTabDetachGhostBitmap
+            ? buildTabDetachGhostBitmap({
+                fileName: tabFileName,
+                isDirty: isDirtyDraggedTab,
+                isBlueprintMode: isBlueprintDraggedTab,
+                viewportEl: isActiveDraggedTab ? viewportRef.current : null,
+              })
+            : null;
+
+          if (snap && bridge?.showTabDetachGhostBitmap) {
+            void bridge
+              .showTabDetachGhostBitmap(snap.width, snap.height, snap.rgba)
+              .catch(() => {
+                void bridge?.showTabDetachGhost?.(tabFileName);
+              });
+          } else {
+            void bridge?.showTabDetachGhost?.(tabFileName);
+          }
+          setTabDragVisual({ tabId: drag.tabId, offsetX: 0, isDetaching: true });
+        }
+        if (!bridge?.showTabDetachGhost && !bridge?.showTabDetachGhostBitmap) {
+          setTabDetachPreview({
+            tabId: drag.tabId,
+            fileName: drag.fileName,
+            x: moveEvent.clientX,
+            y: moveEvent.clientY,
+          });
+        }
+      };
+
       const onPointerMove = (moveEvent: PointerEvent) => {
         const drag = tabPointerDragRef.current;
         if (!drag || moveEvent.pointerId !== drag.pointerId) return;
+        if (drag.loneTabCheckingWindowCount) return;
 
         if (!drag.isDragging) {
-          const moveDist = drag.canDetach
-            ? Math.hypot(
-                moveEvent.clientX - drag.startClientX,
-                moveEvent.clientY - drag.startClientY
-              )
-            : Math.abs(moveEvent.clientX - drag.startClientX);
+          const moveDist =
+            drag.canDetach || drag.isRightClick || drag.isLoneTab
+              ? Math.hypot(
+                  moveEvent.clientX - drag.startClientX,
+                  moveEvent.clientY - drag.startClientY
+                )
+              : Math.abs(moveEvent.clientX - drag.startClientX);
           if (moveDist < 5) {
             return;
           }
+
+          // Right-click drag >= 5px: suppress DOM context menu and immediately enter ghost detach mode
+          if (drag.isRightClick) {
+            installOneShotContextMenuBlocker();
+            enterGhostDetachMode(drag, moveEvent);
+            return;
+          }
+
+          // Lone-tab left-click drag >= 5px: start native OS window drag if single window, or ghost detach if >= 2 windows
+          if (drag.isLoneTab || docTabsRef.current.length <= 1) {
+            drag.isLoneTab = true;
+            drag.loneTabCheckingWindowCount = true;
+            const bridge = getDesktopBridge();
+            void (async () => {
+              const windowCount = (await bridge?.getWindowCount?.().catch(() => 1)) ?? 1;
+              if (tabPointerDragRef.current !== drag) return;
+              drag.loneTabCheckingWindowCount = false;
+
+              if (windowCount <= 1) {
+                suppressNextTabClickRef.current = true;
+                window.setTimeout(() => {
+                  suppressNextTabClickRef.current = false;
+                }, 0);
+                finishDrag(undefined, true);
+                void startCurrentWindowDragging();
+                return;
+              }
+
+              enterGhostDetachMode(drag, moveEvent);
+            })();
+            return;
+          }
+
           const tabs = docTabsRef.current;
           if (tabs.length <= 1) return;
 
@@ -4770,6 +4894,20 @@ export default function App() {
           setTabContextMenu(null);
         }
 
+        // Right-click drags and lone-tab drags remain in ghost detach mode until release/cancel
+        if (drag.isRightClick || drag.isLoneTab) {
+          const bridge = getDesktopBridge();
+          if (!bridge?.showTabDetachGhost && !bridge?.showTabDetachGhostBitmap) {
+            setTabDetachPreview({
+              tabId: drag.tabId,
+              fileName: drag.fileName,
+              x: moveEvent.clientX,
+              y: moveEvent.clientY,
+            });
+          }
+          return;
+        }
+
         // Check Drop-to-Detach thresholds when dragging with >= 2 tabs on desktop
         if (drag.canDetach && drag.stripRect && docTabsRef.current.length >= 2) {
           const pastDown = moveEvent.clientY > drag.stripRect.bottom + 36;
@@ -4778,87 +4916,7 @@ export default function App() {
           const shouldDetach = pastDown || pastLeft || pastRight;
 
           if (shouldDetach) {
-            const desktop = getDesktopBridge();
-            if (!drag.isDetaching) {
-              drag.isDetaching = true;
-              const draggedTabObj = docTabsRef.current.find((t) => t.id === drag.tabId);
-              const tabFileName = draggedTabObj?.fileName || drag.fileName || 'Document.pdf';
-              const isActiveDraggedTab = drag.tabId === activeDocTabIdRef.current;
-              const isDirtyDraggedTab = Boolean(dirtyTabIdsRef.current[drag.tabId]);
-              const isBlueprintDraggedTab = isActiveDraggedTab
-                ? viewModeRef.current === 'blueprint'
-                : draggedTabObj?.viewMode === 'blueprint';
-
-              let sourceCanvas: HTMLCanvasElement | null = null;
-              if (isActiveDraggedTab && viewportRef.current) {
-                const vpRect = viewportRef.current.getBoundingClientRect();
-                const canvases = viewportRef.current.querySelectorAll('canvas');
-                let bestCanvas: HTMLCanvasElement | null = null;
-                let bestVisibleArea = -1;
-                let bestTotalArea = -1;
-                let bestIsFullPage = false;
-
-                for (let i = 0; i < canvases.length; i++) {
-                  const c = canvases[i];
-                  if (c.width <= 0 || c.height <= 0) continue;
-                  const rect = c.getBoundingClientRect();
-                  if (rect.width <= 0 || rect.height <= 0) continue;
-                  const isFullPage = !c.classList.contains('absolute');
-                  const interW = Math.max(
-                    0,
-                    Math.min(rect.right, vpRect.right) - Math.max(rect.left, vpRect.left)
-                  );
-                  const interH = Math.max(
-                    0,
-                    Math.min(rect.bottom, vpRect.bottom) - Math.max(rect.top, vpRect.top)
-                  );
-                  const visibleArea = interW * interH;
-                  const totalArea = rect.width * rect.height;
-
-                  const betterCandidate =
-                    !bestCanvas ||
-                    (isFullPage && !bestIsFullPage) ||
-                    (isFullPage === bestIsFullPage &&
-                      (visibleArea > bestVisibleArea ||
-                        (visibleArea === bestVisibleArea && totalArea > bestTotalArea)));
-                  if (betterCandidate) {
-                    bestCanvas = c;
-                    bestVisibleArea = visibleArea;
-                    bestTotalArea = totalArea;
-                    bestIsFullPage = isFullPage;
-                  }
-                }
-                sourceCanvas = bestCanvas;
-              }
-
-              const snap = desktop?.showTabDetachGhostBitmap
-                ? buildTabDetachGhostBitmap({
-                    fileName: tabFileName,
-                    isDirty: isDirtyDraggedTab,
-                    isBlueprintMode: isBlueprintDraggedTab,
-                    sourceCanvas,
-                  })
-                : null;
-
-              if (snap && desktop?.showTabDetachGhostBitmap) {
-                void desktop
-                  .showTabDetachGhostBitmap(snap.width, snap.height, snap.rgba)
-                  .catch(() => {
-                    void desktop?.showTabDetachGhost?.(tabFileName);
-                  });
-              } else {
-                void desktop?.showTabDetachGhost?.(tabFileName);
-              }
-              setTabDragVisual({ tabId: drag.tabId, offsetX: 0, isDetaching: true });
-            }
-            if (!desktop?.showTabDetachGhost && !desktop?.showTabDetachGhostBitmap) {
-              setTabDetachPreview({
-                tabId: drag.tabId,
-                fileName: drag.fileName,
-                x: moveEvent.clientX,
-                y: moveEvent.clientY,
-              });
-            }
+            enterGhostDetachMode(drag, moveEvent);
             return;
           }
 
@@ -4975,31 +5033,96 @@ export default function App() {
         tabPointerCleanupRef.current = null;
         tabPointerDragRef.current = null;
 
-        void getDesktopBridge()?.hideTabDetachGhost?.();
+        const bridge = getDesktopBridge();
 
-        if (drag.isDragging) {
-          document.body.style.userSelect = drag.prevBodyUserSelect;
-          setTabDragVisual(null);
-          setTabDetachPreview(null);
-          suppressNextTabClickRef.current = true;
-          window.setTimeout(() => {
-            suppressNextTabClickRef.current = false;
-          }, 0);
-
-          if (!cancelled && drag.isDetaching) {
-            void detachTabToNewWindowRef.current?.(drag.tabId);
-            return;
+        if (!drag.isDragging) {
+          if (cancelled) {
+            void bridge?.hideTabDetachGhost?.();
           }
+          return;
+        }
 
-          if (drag.didReorder) {
-            const finalTabs = docTabsRef.current;
-            const persistedIds = finalTabs.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
-            const activeTab = finalTabs.find((t) => t.id === activeDocTabIdRef.current);
-            void savePersistedSessionMeta(
-              activeTab?.pdfBytes ? activeTab.id : persistedIds[0] ?? null,
-              persistedIds
-            );
-          }
+        document.body.style.userSelect = drag.prevBodyUserSelect;
+        setTabDragVisual(null);
+        setTabDetachPreview(null);
+        suppressNextTabClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextTabClickRef.current = false;
+        }, 0);
+        if (drag.isRightClick) {
+          installOneShotContextMenuBlocker();
+        }
+
+        if (!cancelled && drag.isDetaching) {
+          const draggedTabId = drag.tabId;
+          const wasRightClick = drag.isRightClick;
+          void (async () => {
+            // Query hovered drop target BEFORE hiding the ghost (hide clears hovered target on native side)
+            const hovered = (await bridge?.getHoveredTabDropTarget?.().catch(() => null)) ?? null;
+            await bridge?.hideTabDetachGhost?.().catch(() => undefined);
+
+            const dropPosition = hovered
+              ? {
+                  x: hovered.x / (hovered.scale || 1),
+                  y: hovered.y / (hovered.scale || 1),
+                }
+              : null;
+
+            let action: 'move' | 'copy' | 'cancel' = 'move';
+            if (wasRightClick) {
+              const isLoneNow = docTabsRef.current.length <= 1;
+              const items = hovered
+                ? ['Move here', 'Copy here (keep original open)', 'Cancel']
+                : [
+                    isLoneNow ? 'Move window here' : 'Move to new window',
+                    'Duplicate in new window',
+                    'Cancel',
+                  ];
+              const choice = await bridge?.showTabDragContextMenu?.(items).catch(() => null);
+              if (choice === 0) {
+                action = 'move';
+              } else if (choice === 1) {
+                action = 'copy';
+              } else {
+                action = 'cancel';
+              }
+            }
+
+            if (action === 'cancel') return;
+
+            if (hovered) {
+              await detachTabToNewWindowRef.current?.(draggedTabId, {
+                mode: action,
+                targetLabel: hovered.targetLabel,
+                dropPosition,
+              });
+              return;
+            }
+
+            if (docTabsRef.current.length <= 1 && action === 'move') {
+              await bridge?.moveWindowToCursor?.();
+              return;
+            }
+
+            await detachTabToNewWindowRef.current?.(draggedTabId, {
+              mode: action,
+              targetLabel: null,
+              dropPosition: null,
+            });
+          })();
+          return;
+        }
+
+        void bridge?.hideTabDetachGhost?.();
+
+        if (drag.didReorder) {
+          const finalTabs = docTabsRef.current;
+          const persistedIds = finalTabs.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
+          const activeTab = finalTabs.find((t) => t.id === activeDocTabIdRef.current);
+          void savePersistedSessionMeta(
+            activeTab?.pdfBytes ? activeTab.id : persistedIds[0] ?? null,
+            persistedIds
+          );
         }
       };
 
@@ -11688,6 +11811,7 @@ export default function App() {
         tabStripContainerRef={tabStripContainerRef}
         tabElementRefs={tabElementRefs}
         suppressNextTabClickRef={suppressNextTabClickRef}
+        suppressNextTabContextMenuRef={suppressNextTabContextMenuRef}
         tabDragVisual={tabDragVisual}
         tabModeMenu={tabModeMenu}
         setTabModeMenu={setTabModeMenu}

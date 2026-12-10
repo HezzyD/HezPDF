@@ -90,7 +90,16 @@ export interface UseSaveExportAndEmailParams {
   dirtyTabIdsRef: React.MutableRefObject<Record<string, boolean>>;
   bgSanitizePromisesRef: React.MutableRefObject<Record<string, Promise<Uint8Array | null>>>;
   savedFileHandleByTabRef: React.MutableRefObject<Record<string, BrowserFileSystemFileHandle>>;
-  detachTabToNewWindowRef: React.MutableRefObject<((tabId: string) => Promise<void>) | null>;
+  detachTabToNewWindowRef: React.MutableRefObject<
+    ((
+      tabId: string,
+      options?: {
+        mode?: 'move' | 'copy';
+        targetLabel?: string | null;
+        dropPosition?: { x: number; y: number } | null;
+      }
+    ) => Promise<void>) | null
+  >;
   viewportRef: React.MutableRefObject<HTMLDivElement | null>;
   pendingScrollRestoreRef: React.MutableRefObject<{
     tabId: string;
@@ -436,13 +445,27 @@ export function useSaveExportAndEmail({
     return { outBytes, sanitizationSummary };
   };
 
-  // Detach a dragged tab into a new HezPDF desktop window with freeze-proof full state handoff (no PDF flattening)
-  const handleDetachTabToNewWindow = async (tabId: string): Promise<void> => {
+  // Detach or transfer a dragged tab into a new or existing HezPDF desktop window with freeze-proof full state handoff (no PDF flattening)
+  const handleDetachTabToNewWindow = async (
+    tabId: string,
+    options?: {
+      mode?: 'move' | 'copy';
+      targetLabel?: string | null;
+      dropPosition?: { x: number; y: number } | null;
+    }
+  ): Promise<void> => {
     const desktop = getDesktopBridge();
     if (!desktop) return;
 
+    const mode = options?.mode ?? 'move';
+    const targetLabel = options?.targetLabel?.trim() || null;
+    const dropPosition = options?.dropPosition ?? null;
+
     const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
-    if (snapshotTabs.length < 2) return;
+    if (!targetLabel && mode === 'move' && snapshotTabs.length < 2) {
+      await desktop.moveWindowToCursor?.();
+      return;
+    }
     const tab = snapshotTabs.find((t) => t.id === tabId);
     if (!tab) return;
 
@@ -451,12 +474,14 @@ export function useSaveExportAndEmail({
       const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
       const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
       if ((!workingBytes || workingBytes.byteLength === 0) && !hasSavedPath) {
-        await desktop.openNewBlankWindow?.({ dropAtCursor: true });
-        executeCloseDocTab(tab.id);
+        if (!targetLabel) {
+          await desktop.openNewBlankWindow?.({ dropAtCursor: true });
+          if (mode === 'move') {
+            executeCloseDocTab(tab.id);
+          }
+        }
         return;
       }
-
-      if (!desktop.openFilesInNewWindow) return;
 
       const isActiveTab = tab.id === activeDocTabIdRef.current;
       const isDirty = Boolean(dirtyTabIdsRef.current[tab.id]);
@@ -525,6 +550,35 @@ export function useSaveExportAndEmail({
 
       const tabStateJson = serializeDetachedTabState(tabStatePayload);
 
+      if (targetLabel) {
+        if (!desktop.dropTabIntoWindow) return;
+        const dropped = await desktop.dropTabIntoWindow(
+          targetLabel,
+          {
+            name: outName,
+            path: pathToSend,
+            bytes: useBytes ? bytesToSend : null,
+            isDirty,
+            useBytes,
+            tabStateJson,
+          },
+          dropPosition
+        );
+        if (dropped) {
+          if (mode === 'move') {
+            if (docTabsRef.current.length <= 1) {
+              desktop.setHasUnsavedChanges?.(false);
+            }
+            executeCloseDocTab(tab.id);
+          }
+        } else {
+          showToast('Could not drop tab into target window.');
+        }
+        return;
+      }
+
+      if (!desktop.openFilesInNewWindow) return;
+
       const opened = await desktop.openFilesInNewWindow(
         [
           {
@@ -539,7 +593,9 @@ export function useSaveExportAndEmail({
         { dropAtCursor: true }
       );
       if (opened) {
-        executeCloseDocTab(tab.id);
+        if (mode === 'move') {
+          executeCloseDocTab(tab.id);
+        }
       } else {
         showToast('Could not open tab in a new window.');
       }
