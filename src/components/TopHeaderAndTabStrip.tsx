@@ -9,11 +9,13 @@ import {
   Loader2,
   Plus,
   Printer,
+  RotateCcw,
   Save,
   SquarePlus,
   X,
 } from 'lucide-react';
 import {
+  ClosedTabHistoryEntry,
   DeskewJobState,
   DocumentViewMode,
   GeneralAppSettings,
@@ -80,19 +82,21 @@ export interface TopHeaderAndTabStripProps {
     } | null>
   >;
   tabContextMenu: {
-    tabId: string;
+    tabId: string | null;
     filePath: string | null;
     left: number;
     top: number;
   } | null;
   setTabContextMenu: React.Dispatch<
     React.SetStateAction<{
-      tabId: string;
+      tabId: string | null;
       filePath: string | null;
       left: number;
       top: number;
     } | null>
   >;
+  reopenableClosedTabs: ClosedTabHistoryEntry[];
+  handleReopenClosedTab: (entry?: ClosedTabHistoryEntry) => void | Promise<unknown>;
   openFileInputRef: React.MutableRefObject<HTMLInputElement | null>;
   insertFileInputRef: React.MutableRefObject<HTMLInputElement | null>;
   pendingInsertPlacement: 'start' | 'after-current' | 'end';
@@ -158,6 +162,8 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     setTabModeMenu,
     tabContextMenu,
     setTabContextMenu,
+    reopenableClosedTabs,
+    handleReopenClosedTab,
     openFileInputRef,
     insertFileInputRef,
     pendingInsertPlacement,
@@ -280,12 +286,35 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     const TAB_FILENAME_MIN_PX = 72;
     const NEW_WINDOW_BTN_RESERVE_PX = 30; // 26px button + 4px gap
     const NEW_TAB_BTN_RESERVE_PX = showNewTabButton ? 30 : 0; // 26px button + 4px gap
+    const MIN_DRAG_BUFFER_PX = 40; // Guaranteed right-edge window-drag floor even with many tabs
+    const rawTargetDragBufferPx =
+      count <= 2
+        ? 152
+        : count === 3
+        ? 116
+        : count === 4
+        ? 84
+        : count === 5
+        ? 60
+        : MIN_DRAG_BUFFER_PX;
+    // Cap generous buffer on narrow half-screen windows so 1-2 tabs remain readable while still leaving open grab space
+    const reservedDragBufferPx =
+      tabStripWidth > 0
+        ? Math.min(
+            rawTargetDragBufferPx,
+            Math.max(MIN_DRAG_BUFFER_PX, Math.round(tabStripWidth * 0.28))
+          )
+        : rawTargetDragBufferPx;
     const totalGapsPx = Math.max(0, count - 1) * TAB_GAP_PX;
     const availableWidth =
       tabStripWidth > 0
         ? Math.max(
             0,
-            tabStripWidth - NEW_WINDOW_BTN_RESERVE_PX - NEW_TAB_BTN_RESERVE_PX - totalGapsPx
+            tabStripWidth -
+              NEW_WINDOW_BTN_RESERVE_PX -
+              NEW_TAB_BTN_RESERVE_PX -
+              reservedDragBufferPx -
+              totalGapsPx
           )
         : count * TAB_MAX_PX;
 
@@ -389,11 +418,40 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     tabStripWidth,
   ]);
 
+  const openTabContextMenuAt = (
+    e: React.MouseEvent,
+    tabId: string | null,
+    filePath: string | null
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setTabModeMenu(null);
+    const menuWidth = 232;
+    const prevRows = Math.min(reopenableClosedTabs.length, 6);
+    const menuHeight =
+      (tabId ? 236 : 168) +
+      (tabId && filePath ? 36 : 0) +
+      (prevRows > 0 ? 32 + prevRows * 28 : 48);
+    const left = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
+    const top = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
+    setTabContextMenu({
+      tabId,
+      filePath,
+      left,
+      top,
+    });
+  };
+
   return (
     <>
       {/* 1. TOP BAR WITH QUICK ACCESS TOOLBAR & MULTI-PDF TAB STRIP */}
       <header
         data-hezpdf-titlebar="true"
+        onContextMenu={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('button, input, [role="tab"]')) return;
+          openTabContextMenuAt(e, null, null);
+        }}
         style={{ zIndex: TOOLBAR_TIER_Z.HEADER }}
         className="relative h-[36px] px-2 bg-slate-900 text-white flex items-stretch justify-between gap-1.5 shrink-0 border-b border-slate-800"
       >
@@ -474,6 +532,8 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
         {/* Middle + Right Tab Strip with Coverable Far-Right HezPDF Branding */}
         <div
           ref={tabStripContainerRef}
+          data-tauri-drag-region=""
+          onContextMenu={(e) => openTabContextMenuAt(e, null, null)}
           className="relative flex items-stretch min-w-0 flex-1 h-full overflow-hidden"
         >
           <div
@@ -488,6 +548,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
           <div
             role="tablist"
             aria-label="Open PDF Documents"
+            data-tauri-drag-region=""
             className="relative z-10 flex items-stretch gap-1 min-w-0 flex-1 overflow-x-auto h-full"
           >
             <button
@@ -564,25 +625,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                     }
                   }}
                   onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setTabModeMenu(null);
-                    const menuWidth = 200;
-                    const menuHeight = tab.filePath ? 196 : 156;
-                    const left = Math.max(
-                      8,
-                      Math.min(e.clientX, window.innerWidth - menuWidth - 8)
-                    );
-                    const top = Math.max(
-                      8,
-                      Math.min(e.clientY, window.innerHeight - menuHeight - 8)
-                    );
-                    setTabContextMenu({
-                      tabId: tab.id,
-                      filePath: tab.filePath ?? null,
-                      left,
-                      top,
-                    });
+                    openTabContextMenuAt(e, tab.id, tab.filePath ?? null);
                   }}
                   onClick={(e) => {
                     if (suppressNextTabClickRef.current) {
@@ -877,11 +920,16 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
               {({ zIndex }) =>
                 tabContextMenu ? (() => {
                   const desktopReveal = getDesktopBridge()?.revealInExplorer;
-                  const revealPath = tabContextMenu.filePath;
+                  const targetTabId = tabContextMenu.tabId;
+                  const revealPath = targetTabId ? tabContextMenu.filePath : null;
                   const canCloseAll = !(docTabs.length <= 1 && !docTabs[0]?.pdfBytes);
-                  const canCloseOthers = docTabs.length > 1;
-                  const anchorIdx = docTabs.findIndex((t) => t.id === tabContextMenu.tabId);
-                  const hasTabsToRight = anchorIdx !== -1 && anchorIdx < docTabs.length - 1;
+                  const canCloseOthers = Boolean(targetTabId) && docTabs.length > 1;
+                  const anchorIdx = targetTabId
+                    ? docTabs.findIndex((t) => t.id === targetTabId)
+                    : -1;
+                  const hasTabsToRight =
+                    Boolean(targetTabId) && anchorIdx !== -1 && anchorIdx < docTabs.length - 1;
+                  const canReopenClosed = reopenableClosedTabs.length > 0;
                   return (
                     <div
                       ref={tabContextMenuRef}
@@ -893,7 +941,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                         top: tabContextMenu.top,
                         zIndex,
                       }}
-                      className="w-48 bg-white border border-slate-200 rounded-lg shadow-xl py-1 text-left select-none"
+                      className="w-56 bg-white border border-slate-200 rounded-lg shadow-xl py-1 text-left select-none"
                     >
                       <button
                         type="button"
@@ -907,6 +955,57 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                         <SquarePlus className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                         <span>New Blank Window</span>
                       </button>
+                      <div className="my-1 border-t border-slate-100" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!canReopenClosed}
+                        onClick={() => {
+                          if (!canReopenClosed) return;
+                          const latest = reopenableClosedTabs[0];
+                          setTabContextMenu(null);
+                          setTabModeMenu(null);
+                          void handleReopenClosedTab(latest);
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-700"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        <span>Reopen Closed Tab</span>
+                      </button>
+                      <div className="mt-0.5 mb-1">
+                        <div className="px-2.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                          Previous Tabs
+                        </div>
+                        {reopenableClosedTabs.length === 0 ? (
+                          <div className="px-2.5 py-1 text-[11px] text-slate-400 italic">
+                            No closed tabs
+                          </div>
+                        ) : (
+                          <div className="max-h-[180px] overflow-y-auto px-1 space-y-0.5">
+                            {reopenableClosedTabs.map((entry) => (
+                              <button
+                                key={entry.key}
+                                type="button"
+                                role="menuitem"
+                                title={
+                                  entry.filePath
+                                    ? `${entry.fileName}\n${entry.filePath}`
+                                    : entry.fileName
+                                }
+                                onClick={() => {
+                                  setTabContextMenu(null);
+                                  setTabModeMenu(null);
+                                  void handleReopenClosedTab(entry);
+                                }}
+                                className="w-full flex items-center gap-2 px-1.5 py-1 rounded text-left text-xs text-slate-700 hover:bg-slate-100 hover:text-slate-950 transition-colors"
+                              >
+                                <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                <span className="truncate">{entry.fileName}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                       <div className="my-1 border-t border-slate-100" />
                       <button
                         type="button"
@@ -928,8 +1027,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                         role="menuitem"
                         disabled={!canCloseOthers}
                         onClick={() => {
-                          if (!canCloseOthers) return;
-                          const targetTabId = tabContextMenu.tabId;
+                          if (!canCloseOthers || !targetTabId) return;
                           setTabContextMenu(null);
                           setTabModeMenu(null);
                           handleCloseOtherTabs(targetTabId);
@@ -944,8 +1042,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                         role="menuitem"
                         disabled={!hasTabsToRight}
                         onClick={() => {
-                          if (!hasTabsToRight) return;
-                          const targetTabId = tabContextMenu.tabId;
+                          if (!hasTabsToRight || !targetTabId) return;
                           setTabContextMenu(null);
                           setTabModeMenu(null);
                           handleCloseTabsToRight(targetTabId);
@@ -991,7 +1088,23 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                 </span>
               </button>
             )}
+
+            {/* Open dark drag-space filler to the right of the last tab / + button */}
+            <div
+              data-tauri-drag-region=""
+              data-hezpdf-empty-tabstrip="true"
+              aria-hidden="true"
+              className="flex-1 min-w-0 -ml-1 h-full"
+            />
           </div>
+
+          {/* Guaranteed minimum right-edge drag buffer so the window stays grabbable even with many tabs */}
+          <div
+            data-tauri-drag-region=""
+            data-hezpdf-empty-tabstrip="true"
+            aria-hidden="true"
+            className="relative z-10 w-[40px] shrink-0 h-full"
+          />
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
@@ -1151,10 +1264,32 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
         }}
       </OverlayPortal>
 
-      {/* Drop-to-Detach Mini HezPDF Window Preview Pill */}
-      <OverlayPortal id="tab-detach-preview-pill" open={Boolean(tabDetachPreview)}>
+      {/* Frosted Viewport Cue below the tab strip while detaching a tab */}
+      <OverlayPortal id="tab-detach-viewport-cue" open={Boolean(tabDragVisual?.isDetaching)}>
+        {() => (
+          <div
+            style={{ zIndex: OVERLAY_TIER_Z.TOAST + 100 }}
+            className="fixed inset-x-0 top-[36px] bottom-0 bg-white/75 backdrop-blur-[2px] flex items-center justify-center pointer-events-none select-none"
+          >
+            <div className="px-5 py-3.5 rounded-xl bg-white/95 border border-slate-200/90 shadow-lg ring-1 ring-slate-900/5 text-center space-y-1">
+              <div className="text-sm font-semibold text-slate-800">
+                Release anywhere to open in a new window
+              </div>
+              <div className="text-xs text-slate-500">
+                Drag back to tab bar to cancel
+              </div>
+            </div>
+          </div>
+        )}
+      </OverlayPortal>
+
+      {/* Drop-to-Detach Mini HezPDF Window Preview Pill (web/browser fallback only) */}
+      <OverlayPortal
+        id="tab-detach-preview-pill"
+        open={Boolean(tabDetachPreview) && !getDesktopBridge()?.showTabDetachGhost}
+      >
         {() => {
-          if (!tabDetachPreview) return null;
+          if (!tabDetachPreview || getDesktopBridge()?.showTabDetachGhost) return null;
           const cardWidth = 240;
           const cardHeight = 84;
           const left = Math.max(

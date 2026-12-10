@@ -320,6 +320,8 @@ export interface HezPdfDesktopBridge {
   ) => Promise<() => void>;
   // TODO(linux): fallback when clipboard sequence tracking is unavailable
   getClipboardSequenceNumber?: () => Promise<number | null>;
+  showTabDetachGhost?: (fileName: string) => Promise<void>;
+  hideTabDetachGhost?: () => Promise<void>;
 }
 
 interface TauriInternalsInvokeLike {
@@ -332,6 +334,16 @@ declare global {
   }
 }
 
+function getTauriInvoke(): TauriInternalsInvokeLike['invoke'] | null {
+  if (typeof window === 'undefined') return null;
+  const invoke =
+    (window as unknown as { __TAURI_INTERNALS__?: TauriInternalsInvokeLike }).__TAURI_INTERNALS__
+      ?.invoke ??
+    (window as unknown as { __TAURI__?: { core?: TauriInternalsInvokeLike } }).__TAURI__?.core
+      ?.invoke;
+  return typeof invoke === 'function' ? invoke : null;
+}
+
 export async function getClipboardSequenceNumber(): Promise<number | null> {
   if (typeof window === 'undefined') return null;
   const bridge = window.__HEZPDF_DESKTOP__;
@@ -339,12 +351,8 @@ export async function getClipboardSequenceNumber(): Promise<number | null> {
   if (bridge?.platform && bridge.platform !== 'windows') {
     return null;
   }
-  const invoke =
-    (window as unknown as { __TAURI_INTERNALS__?: TauriInternalsInvokeLike }).__TAURI_INTERNALS__
-      ?.invoke ??
-    (window as unknown as { __TAURI__?: { core?: TauriInternalsInvokeLike } }).__TAURI__?.core
-      ?.invoke;
-  if (typeof invoke !== 'function') {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
     return null;
   }
   try {
@@ -355,10 +363,34 @@ export async function getClipboardSequenceNumber(): Promise<number | null> {
   }
 }
 
+export async function showTabDetachGhost(fileName: string): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  try {
+    await invoke<void>('show_tab_detach_ghost', { fileName });
+  } catch {
+    // ignore if native ghost window command is unavailable
+  }
+}
+
+export async function hideTabDetachGhost(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  try {
+    await invoke<void>('hide_tab_detach_ghost');
+  } catch {
+    // ignore if native ghost window command is unavailable
+  }
+}
+
 export const desktopBridge: {
   getClipboardSequenceNumber?: () => Promise<number | null>;
+  showTabDetachGhost?: (fileName: string) => Promise<void>;
+  hideTabDetachGhost?: () => Promise<void>;
 } = {
   getClipboardSequenceNumber,
+  showTabDetachGhost,
+  hideTabDetachGhost,
 };
 
 export function getDesktopBridge(): HezPdfDesktopBridge | null {
@@ -367,6 +399,12 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
   if (bridge && bridge.isDesktop === true) {
     if (typeof bridge.getClipboardSequenceNumber !== 'function') {
       bridge.getClipboardSequenceNumber = getClipboardSequenceNumber;
+    }
+    if (typeof bridge.showTabDetachGhost !== 'function') {
+      bridge.showTabDetachGhost = showTabDetachGhost;
+    }
+    if (typeof bridge.hideTabDetachGhost !== 'function') {
+      bridge.hideTabDetachGhost = hideTabDetachGhost;
     }
     return bridge;
   }
