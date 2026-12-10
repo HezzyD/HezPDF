@@ -1,33 +1,51 @@
+use serde::Serialize;
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoveredTabTargetDto {
+    pub target_label: String,
+    pub x: f64,
+    pub y: f64,
+    pub phys_w: u32,
+    pub phys_h: u32,
+    pub scale: f64,
+}
+
 #[cfg(windows)]
 mod imp {
+    use super::HoveredTabTargetDto;
     use std::ffi::c_void;
     use std::mem::size_of;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Mutex, OnceLock};
     use std::thread;
+    use tauri::Manager;
 
-    use windows::core::w;
+    use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{
         COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
         CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-        FillRect, GetStockObject, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor,
-        SetWindowRgn, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        BLENDFUNCTION, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-        DT_SINGLELINE, DT_VCENTER, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
-        FONT_QUALITY, HGDIOBJ, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+        FillRect, GetStockObject, InvalidateRect, RoundRect, ScreenToClient, SelectObject,
+        SetBkMode, SetTextColor, SetWindowRgn, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT,
+        DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FONT_CHARSET, FONT_CLIP_PRECISION,
+        FONT_OUTPUT_PRECISION, FONT_QUALITY, HGDIOBJ, NULL_BRUSH, PAINTSTRUCT, PS_SOLID,
+        TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
-        GetMessageW, GetWindowLongW, KillTimer, PostMessageW, RegisterClassW,
-        SetLayeredWindowAttributes, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow,
-        TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST,
-        LWA_ALPHA, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-        WM_APP, WM_ERASEBKGND, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+        DispatchMessageW, GetAncestor, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongW,
+        KillTimer, PostMessageW, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes,
+        SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+        UpdateLayeredWindow, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWL_EXSTYLE,
+        HWND_TOPMOST, LWA_ALPHA, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE,
+        SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP,
+        WM_ERASEBKGND, WM_NULL, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
@@ -52,10 +70,24 @@ mod imp {
         bgra: Vec<u8>,
     }
 
+    #[derive(Clone)]
+    struct HoveredTargetState {
+        label: String,
+        hwnd: isize,
+        x: f64,
+        y: f64,
+        phys_w: u32,
+        phys_h: u32,
+        scale: f64,
+    }
+
     static GHOST_HWND: OnceLock<isize> = OnceLock::new();
     static GHOST_FILENAME: OnceLock<Mutex<String>> = OnceLock::new();
     static GHOST_BITMAP: OnceLock<Mutex<Option<GhostBitmap>>> = OnceLock::new();
     static BITMAP_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static APP_HANDLE: OnceLock<Mutex<Option<tauri::AppHandle>>> = OnceLock::new();
+    static SOURCE_HWND: AtomicIsize = AtomicIsize::new(0);
+    static HOVERED_TARGET: OnceLock<Mutex<Option<HoveredTargetState>>> = OnceLock::new();
 
     const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
         COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -67,6 +99,145 @@ mod imp {
 
     fn bitmap_store() -> &'static Mutex<Option<GhostBitmap>> {
         GHOST_BITMAP.get_or_init(|| Mutex::new(None))
+    }
+
+    fn app_handle_store() -> &'static Mutex<Option<tauri::AppHandle>> {
+        APP_HANDLE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn hovered_target_store() -> &'static Mutex<Option<HoveredTargetState>> {
+        HOVERED_TARGET.get_or_init(|| Mutex::new(None))
+    }
+
+    fn set_app_and_source(app: tauri::AppHandle, source_hwnd: isize) {
+        if let Ok(mut guard) = app_handle_store().lock() {
+            *guard = Some(app);
+        }
+        SOURCE_HWND.store(source_hwnd, Ordering::Relaxed);
+    }
+
+    fn clear_hovered_target() {
+        let prev = hovered_target_store().lock().ok().and_then(|mut g| g.take());
+        if let Some(prev_state) = prev {
+            if let Some(app) = app_handle_store().lock().ok().and_then(|g| g.clone()) {
+                if let Some(wv) = app.get_webview_window(&prev_state.label) {
+                    let _ = wv.eval("window.__HEZPDF_NATIVE_DRAG_EVENT__?.({ type: 'leave' });");
+                }
+            }
+        }
+    }
+
+    unsafe fn update_hover_target(ghost_hwnd: HWND, pt: POINT) {
+        let app = match app_handle_store().lock().ok().and_then(|g| g.clone()) {
+            Some(a) => a,
+            None => return,
+        };
+
+        let hit_hwnd = WindowFromPoint(pt);
+        if hit_hwnd.is_invalid() || hit_hwnd.0.is_null() {
+            clear_hovered_target();
+            return;
+        }
+
+        let root_hwnd = GetAncestor(hit_hwnd, GA_ROOT);
+        let root_raw = root_hwnd.0 as isize;
+        let source_raw = SOURCE_HWND.load(Ordering::Relaxed);
+        if root_hwnd.is_invalid()
+            || root_hwnd.0.is_null()
+            || root_hwnd == ghost_hwnd
+            || (source_raw != 0 && root_raw == source_raw)
+        {
+            clear_hovered_target();
+            return;
+        }
+
+        let matched = app.webview_windows().into_iter().find(|(_, wv)| {
+            wv.hwnd()
+                .ok()
+                .map(|h| (h.0 as isize) == root_raw)
+                .unwrap_or(false)
+        });
+
+        let Some((target_label, target_wv)) = matched else {
+            clear_hovered_target();
+            return;
+        };
+
+        let mut client_pt = pt;
+        let _ = ScreenToClient(root_hwnd, &mut client_pt);
+        let mut rect = RECT::default();
+        let _ = GetClientRect(root_hwnd, &mut rect);
+        let phys_w = (rect.right - rect.left).max(0) as u32;
+        let phys_h = (rect.bottom - rect.top).max(0) as u32;
+        let scale = target_wv.scale_factor().unwrap_or(1.0);
+        let x = client_pt.x as f64;
+        let y = client_pt.y as f64;
+
+        let new_state = HoveredTargetState {
+            label: target_label.clone(),
+            hwnd: root_raw,
+            x,
+            y,
+            phys_w,
+            phys_h,
+            scale,
+        };
+
+        enum HoverTransition {
+            Enter,
+            Over,
+            LeaveAndEnter(String),
+            Unchanged,
+        }
+
+        let transition = if let Ok(mut guard) = hovered_target_store().lock() {
+            let tr = match guard.as_ref() {
+                None => HoverTransition::Enter,
+                Some(prev) if prev.hwnd != root_raw => {
+                    HoverTransition::LeaveAndEnter(prev.label.clone())
+                }
+                Some(prev) => {
+                    if (prev.x - x).abs() > 0.5
+                        || (prev.y - y).abs() > 0.5
+                        || prev.phys_w != phys_w
+                        || prev.phys_h != phys_h
+                    {
+                        HoverTransition::Over
+                    } else {
+                        HoverTransition::Unchanged
+                    }
+                }
+            };
+            if !matches!(tr, HoverTransition::Unchanged) {
+                *guard = Some(new_state);
+            }
+            tr
+        } else {
+            HoverTransition::Unchanged
+        };
+
+        match transition {
+            HoverTransition::Enter => {
+                let _ = target_wv.eval(format!(
+                    "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({{ type: 'enter', x: {x}, y: {y}, physW: {phys_w}, physH: {phys_h}, scale: {scale}, hasPdf: true }});"
+                ));
+            }
+            HoverTransition::Over => {
+                let _ = target_wv.eval(format!(
+                    "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({{ type: 'over', x: {x}, y: {y}, physW: {phys_w}, physH: {phys_h}, scale: {scale}, hasPdf: true }});"
+                ));
+            }
+            HoverTransition::LeaveAndEnter(prev_label) => {
+                if let Some(prev_wv) = app.get_webview_window(&prev_label) {
+                    let _ =
+                        prev_wv.eval("window.__HEZPDF_NATIVE_DRAG_EVENT__?.({ type: 'leave' });");
+                }
+                let _ = target_wv.eval(format!(
+                    "window.__HEZPDF_NATIVE_DRAG_EVENT__?.({{ type: 'enter', x: {x}, y: {y}, physW: {phys_w}, physH: {phys_h}, scale: {scale}, hasPdf: true }});"
+                ));
+            }
+            HoverTransition::Unchanged => {}
+        }
     }
 
     fn ensure_ghost_hwnd() -> Option<HWND> {
@@ -153,7 +324,7 @@ mod imp {
         }
     }
 
-    unsafe fn reposition_to_cursor(hwnd: HWND) {
+    unsafe fn reposition_to_cursor(hwnd: HWND) -> Option<POINT> {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {
             let _ = SetWindowPos(
@@ -165,6 +336,9 @@ mod imp {
                 0,
                 SWP_NOSIZE | SWP_NOACTIVATE,
             );
+            Some(pt)
+        } else {
+            None
         }
     }
 
@@ -317,7 +491,9 @@ mod imp {
             }
             WM_TIMER => {
                 if wparam.0 == FOLLOW_TIMER_ID {
-                    reposition_to_cursor(hwnd);
+                    if let Some(pt) = reposition_to_cursor(hwnd) {
+                        update_hover_target(hwnd, pt);
+                    }
                 }
                 LRESULT(0)
             }
@@ -485,7 +661,8 @@ mod imp {
         }
     }
 
-    pub fn show(file_name: String) {
+    pub fn show(app: tauri::AppHandle, source_hwnd: isize, file_name: String) {
+        set_app_and_source(app, source_hwnd);
         if let Ok(mut guard) = filename_store().lock() {
             *guard = if file_name.trim().is_empty() {
                 String::from("Document.pdf")
@@ -500,7 +677,14 @@ mod imp {
         }
     }
 
-    pub fn show_bitmap(width: u32, height: u32, rgba: Vec<u8>) -> Result<(), String> {
+    pub fn show_bitmap(
+        app: tauri::AppHandle,
+        source_hwnd: isize,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> Result<(), String> {
+        set_app_and_source(app, source_hwnd);
         if width == 0 || height == 0 {
             return Err("Ghost bitmap dimensions must be non-zero".to_string());
         }
@@ -548,6 +732,8 @@ mod imp {
     }
 
     pub fn hide() {
+        clear_hovered_target();
+        SOURCE_HWND.store(0, Ordering::Relaxed);
         if let Some(&raw) = GHOST_HWND.get() {
             if raw != 0 {
                 unsafe {
@@ -561,29 +747,156 @@ mod imp {
             }
         }
     }
+
+    pub fn get_current_hovered_target() -> Option<HoveredTabTargetDto> {
+        hovered_target_store().lock().ok().and_then(|guard| {
+            guard.as_ref().map(|s| HoveredTabTargetDto {
+                target_label: s.label.clone(),
+                x: s.x,
+                y: s.y,
+                phys_w: s.phys_w,
+                phys_h: s.phys_h,
+                scale: s.scale,
+            })
+        })
+    }
+
+    pub fn show_context_menu(items: Vec<String>) -> Option<usize> {
+        if !items.iter().any(|s| !s.is_empty()) {
+            return None;
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<Option<usize>>(1);
+        let spawn_res = thread::Builder::new()
+            .name("hezpdf-tab-context-menu".to_string())
+            .spawn(move || unsafe {
+                let hinstance: HINSTANCE = match GetModuleHandleW(None) {
+                    Ok(h) => h.into(),
+                    Err(_) => {
+                        let _ = tx.send(None);
+                        return;
+                    }
+                };
+
+                let hwnd = match CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinstance),
+                    None,
+                ) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        let _ = tx.send(None);
+                        return;
+                    }
+                };
+
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_err() {
+                    let _ = DestroyWindow(hwnd);
+                    let _ = tx.send(None);
+                    return;
+                }
+
+                let hmenu = match CreatePopupMenu() {
+                    Ok(m) => m,
+                    Err(_) => {
+                        let _ = DestroyWindow(hwnd);
+                        let _ = tx.send(None);
+                        return;
+                    }
+                };
+
+                for (idx, label) in items.iter().enumerate() {
+                    if label.is_empty() {
+                        continue;
+                    }
+                    let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                    let _ = AppendMenuW(hmenu, MF_STRING, idx + 1, PCWSTR(wide.as_ptr()));
+                }
+
+                let _ = SetForegroundWindow(hwnd);
+                let cmd = TrackPopupMenu(
+                    hmenu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                    pt.x,
+                    pt.y,
+                    Some(0),
+                    hwnd,
+                    None,
+                );
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                let _ = DestroyMenu(hmenu);
+                let _ = DestroyWindow(hwnd);
+
+                let selected = if cmd.0 > 0 {
+                    Some((cmd.0 as usize) - 1)
+                } else {
+                    None
+                };
+                let _ = tx.send(selected);
+            });
+
+        if spawn_res.is_err() {
+            return None;
+        }
+        rx.recv().ok().flatten()
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
-    pub fn show(_file_name: String) {}
-    pub fn show_bitmap(_width: u32, _height: u32, _rgba: Vec<u8>) -> Result<(), String> {
+    use super::HoveredTabTargetDto;
+
+    pub fn show(_app: tauri::AppHandle, _source_hwnd: isize, _file_name: String) {}
+    pub fn show_bitmap(
+        _app: tauri::AppHandle,
+        _source_hwnd: isize,
+        _width: u32,
+        _height: u32,
+        _rgba: Vec<u8>,
+    ) -> Result<(), String> {
         Ok(())
     }
     pub fn hide() {}
+    pub fn get_current_hovered_target() -> Option<HoveredTabTargetDto> {
+        None
+    }
+    pub fn show_context_menu(_items: Vec<String>) -> Option<usize> {
+        None
+    }
 }
 
-pub fn show_tab_detach_ghost(file_name: String) {
-    imp::show(file_name);
+pub fn show_tab_detach_ghost(app: tauri::AppHandle, source_hwnd: isize, file_name: String) {
+    imp::show(app, source_hwnd, file_name);
 }
 
 pub fn show_tab_detach_ghost_bitmap(
+    app: tauri::AppHandle,
+    source_hwnd: isize,
     width: u32,
     height: u32,
     rgba: Vec<u8>,
 ) -> Result<(), String> {
-    imp::show_bitmap(width, height, rgba)
+    imp::show_bitmap(app, source_hwnd, width, height, rgba)
 }
 
 pub fn hide_tab_detach_ghost() {
     imp::hide();
+}
+
+pub fn get_current_hovered_tab_target() -> Option<HoveredTabTargetDto> {
+    imp::get_current_hovered_target()
+}
+
+pub fn show_tab_drag_context_menu(items: Vec<String>) -> Option<usize> {
+    imp::show_context_menu(items)
 }

@@ -22,12 +22,17 @@ use tauri::{LogicalPosition, LogicalSize, Manager, State, WebviewWindow, Webview
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 #[tauri::command]
-fn show_tab_detach_ghost(file_name: String) {
-    tab_detach_ghost::show_tab_detach_ghost(file_name);
+fn show_tab_detach_ghost(app: tauri::AppHandle, window: WebviewWindow, file_name: String) {
+    let source_hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    tab_detach_ghost::show_tab_detach_ghost(app, source_hwnd, file_name);
 }
 
 #[tauri::command]
-fn show_tab_detach_ghost_bitmap(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+fn show_tab_detach_ghost_bitmap(
+    app: tauri::AppHandle,
+    window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
     let parse_dim = |name: &str| -> Result<u32, String> {
         request
             .headers()
@@ -50,12 +55,72 @@ fn show_tab_detach_ghost_bitmap(request: tauri::ipc::Request<'_>) -> Result<(), 
         }
     };
 
-    tab_detach_ghost::show_tab_detach_ghost_bitmap(width, height, bytes)
+    let source_hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    tab_detach_ghost::show_tab_detach_ghost_bitmap(app, source_hwnd, width, height, bytes)
 }
 
 #[tauri::command]
 fn hide_tab_detach_ghost() {
     tab_detach_ghost::hide_tab_detach_ghost();
+}
+
+#[tauri::command]
+fn desktop_get_hovered_tab_target() -> Option<tab_detach_ghost::HoveredTabTargetDto> {
+    tab_detach_ghost::get_current_hovered_tab_target()
+}
+
+#[tauri::command]
+async fn desktop_move_window_to_cursor(
+    app: tauri::AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let (orig_w, orig_h) = window
+        .inner_size()
+        .ok()
+        .map(|sz| {
+            let logical: LogicalSize<f64> = sz.to_logical(scale);
+            (logical.width.max(320.0), logical.height.max(240.0))
+        })
+        .unwrap_or((1280.0, 800.0));
+    let src_pos = window.outer_position().ok().map(|p| {
+        let logical: LogicalPosition<f64> = p.to_logical(scale);
+        (logical.x, logical.y)
+    });
+    let src_monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+
+    if let Some((new_w, new_h, x, y)) = compute_drop_at_cursor_placement(
+        &app,
+        &window,
+        scale,
+        orig_w,
+        orig_h,
+        src_pos,
+        src_monitor.as_ref(),
+    ) {
+        if (new_h - orig_h).abs() > 0.5 || (new_w - orig_w).abs() > 0.5 {
+            window
+                .set_size(LogicalSize::new(new_w, new_h))
+                .map_err(|e| e.to_string())?;
+        }
+        window
+            .set_position(LogicalPosition::new(x, y))
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn show_tab_drag_context_menu(items: Vec<String>) -> Option<usize> {
+    tauri::async_runtime::spawn_blocking(move || tab_detach_ghost::show_tab_drag_context_menu(items))
+        .await
+        .ok()
+        .flatten()
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -342,6 +407,30 @@ fn extract_pdf_paths_from_args(args: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn queue_pending_entries_and_notify(
+    app: &tauri::AppHandle,
+    target_label: &str,
+    entries: Vec<PendingWindowFile>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+
+    let state = app.state::<DesktopAppState>();
+    if let Ok(mut pending) = state.pending_files_by_window.lock() {
+        pending
+            .entry(target_label.to_string())
+            .or_default()
+            .extend(entries);
+    }
+
+    if let Some(window) = app.get_webview_window(target_label) {
+        let _ = window.eval(
+            "window.__HEZPDF_FLUSH_PENDING_FILES__ && window.__HEZPDF_FLUSH_PENDING_FILES__();",
+        );
+    }
+}
+
 fn queue_and_notify_window(
     app: &tauri::AppHandle,
     target_label: &str,
@@ -376,19 +465,7 @@ fn queue_and_notify_window(
         })
         .collect();
 
-    let state = app.state::<DesktopAppState>();
-    if let Ok(mut pending) = state.pending_files_by_window.lock() {
-        pending
-            .entry(target_label.to_string())
-            .or_default()
-            .extend(entries);
-    }
-
-    if let Some(window) = app.get_webview_window(target_label) {
-        let _ = window.eval(
-            "window.__HEZPDF_FLUSH_PENDING_FILES__ && window.__HEZPDF_FLUSH_PENDING_FILES__();",
-        );
-    }
+    queue_pending_entries_and_notify(app, target_label, entries);
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -500,6 +577,81 @@ fn attach_close_guard(window: &WebviewWindow) {
     });
 }
 
+fn compute_drop_at_cursor_placement(
+    app: &tauri::AppHandle,
+    src: &WebviewWindow,
+    src_scale: f64,
+    w: f64,
+    mut h: f64,
+    src_pos: Option<(f64, f64)>,
+    src_monitor: Option<&tauri::Monitor>,
+) -> Option<(f64, f64, f64, f64)> {
+    let cursor = app
+        .cursor_position()
+        .ok()
+        .or_else(|| src.cursor_position().ok())?;
+
+    let target_monitor = app
+        .monitor_from_point(cursor.x, cursor.y)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            app.available_monitors().ok().and_then(|monitors| {
+                monitors.into_iter().find(|m| {
+                    let mp = m.position();
+                    let ms = m.size();
+                    let x0 = mp.x as f64;
+                    let y0 = mp.y as f64;
+                    let x1 = x0 + ms.width as f64;
+                    let y1 = y0 + ms.height as f64;
+                    cursor.x >= x0 && cursor.x < x1 && cursor.y >= y0 && cursor.y < y1
+                })
+            })
+        })
+        .or_else(|| src_monitor.cloned());
+
+    let is_different_monitor = match (&target_monitor, src_monitor) {
+        (Some(tm), Some(sm)) => tm.position() != sm.position() || tm.size() != sm.size(),
+        _ => false,
+    };
+
+    let target_scale = target_monitor
+        .as_ref()
+        .map(|m| m.scale_factor())
+        .unwrap_or(src_scale);
+    let cursor_x = cursor.x / target_scale;
+    let cursor_y = cursor.y / target_scale;
+
+    let src_h = h;
+    let mut x = cursor_x - (w / 2.0);
+    let mut y = if is_different_monitor {
+        cursor_y - 20.0
+    } else if let Some((_, src_y)) = src_pos {
+        if cursor_y <= src_y - (src_h * 0.5) {
+            cursor_y - 20.0
+        } else {
+            src_y
+        }
+    } else {
+        cursor_y - 20.0
+    };
+
+    if let Some(m) = target_monitor {
+        let m_scale = m.scale_factor();
+        let work = m.work_area();
+        let work_x = work.position.x as f64 / m_scale;
+        let work_y = work.position.y as f64 / m_scale;
+        let work_w = work.size.width as f64 / m_scale;
+        let work_h = work.size.height as f64 / m_scale;
+
+        h = h.min(work_h).max(240.0);
+        x = x.clamp(work_x, (work_x + work_w - w).max(work_x));
+        y = y.clamp(work_y, (work_y + work_h - h).max(work_y));
+    }
+
+    Some((w, h, x, y))
+}
+
 pub fn spawn_hezpdf_window(
     app: &tauri::AppHandle,
     source_window: Option<&WebviewWindow>,
@@ -530,76 +682,22 @@ pub fn spawn_hezpdf_window(
             .flatten()
             .or_else(|| src.primary_monitor().ok().flatten());
 
-        let cursor_phys = if drop_at_cursor {
-            app.cursor_position()
-                .ok()
-                .or_else(|| src.cursor_position().ok())
+        let cursor_placement = if drop_at_cursor {
+            compute_drop_at_cursor_placement(
+                app,
+                src,
+                src_scale,
+                w,
+                h,
+                src_pos,
+                src_monitor.as_ref(),
+            )
         } else {
             None
         };
 
-        if let Some(cursor) = cursor_phys {
-            let target_monitor = app
-                .monitor_from_point(cursor.x, cursor.y)
-                .ok()
-                .flatten()
-                .or_else(|| {
-                    app.available_monitors().ok().and_then(|monitors| {
-                        monitors.into_iter().find(|m| {
-                            let mp = m.position();
-                            let ms = m.size();
-                            let x0 = mp.x as f64;
-                            let y0 = mp.y as f64;
-                            let x1 = x0 + ms.width as f64;
-                            let y1 = y0 + ms.height as f64;
-                            cursor.x >= x0 && cursor.x < x1 && cursor.y >= y0 && cursor.y < y1
-                        })
-                    })
-                })
-                .or_else(|| src_monitor.clone());
-
-            let is_different_monitor = match (&target_monitor, &src_monitor) {
-                (Some(tm), Some(sm)) => {
-                    tm.position() != sm.position() || tm.size() != sm.size()
-                }
-                _ => false,
-            };
-
-            let target_scale = target_monitor
-                .as_ref()
-                .map(|m| m.scale_factor())
-                .unwrap_or(src_scale);
-            let cursor_x = cursor.x / target_scale;
-            let cursor_y = cursor.y / target_scale;
-
-            let src_h = h;
-            let mut x = cursor_x - (w / 2.0);
-            let mut y = if is_different_monitor {
-                cursor_y - 20.0
-            } else if let Some((_, src_y)) = src_pos {
-                if cursor_y <= src_y - (src_h * 0.5) {
-                    cursor_y - 20.0
-                } else {
-                    src_y
-                }
-            } else {
-                cursor_y - 20.0
-            };
-
-            if let Some(m) = target_monitor {
-                let m_scale = m.scale_factor();
-                let work = m.work_area();
-                let work_x = work.position.x as f64 / m_scale;
-                let work_y = work.position.y as f64 / m_scale;
-                let work_w = work.size.width as f64 / m_scale;
-                let work_h = work.size.height as f64 / m_scale;
-
-                h = h.min(work_h).max(240.0);
-                x = x.clamp(work_x, (work_x + work_w - w).max(work_x));
-                y = y.clamp(work_y, (work_y + work_h - h).max(work_y));
-            }
-
-            (w, h, Some((x, y)))
+        if let Some((placed_w, placed_h, x, y)) = cursor_placement {
+            (placed_w, placed_h, Some((x, y)))
         } else {
             let mut pos = src_pos.map(|(x, y)| (x + 36.0, y));
 
@@ -846,6 +944,37 @@ fn desktop_delete_transfer_file(path: String) -> Result<(), String> {
     Ok(())
 }
 
+fn incoming_file_to_pending(
+    file: IncomingNewWindowFile,
+    source_kind: &str,
+    drop_position: Option<DropPositionDto>,
+) -> Result<PendingWindowFile, String> {
+    let normalized_path = file.path.filter(|p| !p.trim().is_empty());
+    let normalized_transfer_path = file.transfer_path.filter(|p| !p.trim().is_empty());
+    let delete_after_read = normalized_transfer_path.is_some();
+    let bytes = if normalized_path.is_some() || normalized_transfer_path.is_some() {
+        Vec::new()
+    } else if let Some(ref b64) = file.bytes_base64 {
+        decode_base64(b64)?
+    } else if let Some(raw) = file.bytes {
+        raw
+    } else {
+        Vec::new()
+    };
+
+    Ok(PendingWindowFile {
+        path: normalized_path,
+        transfer_path: normalized_transfer_path,
+        delete_after_read,
+        name: file.name,
+        bytes,
+        target_current_window: true,
+        source_kind: source_kind.to_string(),
+        drop_position,
+        tab_state_json: file.tab_state_json,
+    })
+}
+
 #[tauri::command]
 async fn desktop_open_files_in_new_window(
     app: tauri::AppHandle,
@@ -855,30 +984,7 @@ async fn desktop_open_files_in_new_window(
 ) -> Result<bool, String> {
     let mut initial_files = Vec::with_capacity(files.len());
     for file in files {
-        let normalized_path = file.path.filter(|p| !p.trim().is_empty());
-        let normalized_transfer_path = file.transfer_path.filter(|p| !p.trim().is_empty());
-        let delete_after_read = normalized_transfer_path.is_some();
-        let bytes = if normalized_path.is_some() || normalized_transfer_path.is_some() {
-            Vec::new()
-        } else if let Some(ref b64) = file.bytes_base64 {
-            decode_base64(b64)?
-        } else if let Some(raw) = file.bytes {
-            raw
-        } else {
-            Vec::new()
-        };
-
-        initial_files.push(PendingWindowFile {
-            path: normalized_path,
-            transfer_path: normalized_transfer_path,
-            delete_after_read,
-            name: file.name,
-            bytes,
-            target_current_window: true,
-            source_kind: "os".to_string(),
-            drop_position: None,
-            tab_state_json: file.tab_state_json,
-        });
+        initial_files.push(incoming_file_to_pending(file, "os", None)?);
     }
 
     spawn_hezpdf_window(
@@ -887,6 +993,24 @@ async fn desktop_open_files_in_new_window(
         initial_files,
         drop_at_cursor.unwrap_or(false),
     )?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn desktop_drop_tab_into_window(
+    app: tauri::AppHandle,
+    target_label: String,
+    file: IncomingNewWindowFile,
+    drop_position: Option<DropPositionDto>,
+) -> Result<bool, String> {
+    let target_wv = app
+        .get_webview_window(&target_label)
+        .ok_or_else(|| format!("Target window '{target_label}' not found"))?;
+
+    let _ = target_wv.eval("window.__HEZPDF_NATIVE_DRAG_EVENT__?.({ type: 'leave' });");
+
+    let pending_file = incoming_file_to_pending(file, "drag-drop", drop_position)?;
+    queue_pending_entries_and_notify(&app, &target_label, vec![pending_file]);
     Ok(true)
 }
 
@@ -2410,6 +2534,10 @@ pub fn run() {
             show_tab_detach_ghost,
             show_tab_detach_ghost_bitmap,
             hide_tab_detach_ghost,
+            desktop_get_hovered_tab_target,
+            desktop_drop_tab_into_window,
+            desktop_move_window_to_cursor,
+            show_tab_drag_context_menu,
         ])
         .setup(|app| {
             desktop_email::clear_temp_email_dir_internal();
