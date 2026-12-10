@@ -1,9 +1,10 @@
-﻿mod desktop_email;
+mod desktop_email;
 mod desktop_fs;
 mod desktop_hw;
 mod desktop_print;
 mod desktop_render;
 mod pdfium_worker;
+mod tab_detach_ghost;
 
 pub use desktop_render::{
     DesktopDocOutlineAndLabelsResult, DesktopFastOpenPdfInfo, DesktopPageTextResult,
@@ -19,6 +20,16 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tauri::{LogicalPosition, LogicalSize, Manager, State, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+#[tauri::command]
+fn show_tab_detach_ghost(file_name: String) {
+    tab_detach_ghost::show_tab_detach_ghost(file_name);
+}
+
+#[tauri::command]
+fn hide_tab_detach_ghost() {
+    tab_detach_ghost::hide_tab_detach_ghost();
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2353,7 +2364,9 @@ pub fn run() {
             desktop_render::desktop_extract_title_block_text_batch,
             desktop_render::desktop_get_doc_outline_and_labels,
             desktop_render::desktop_prewarm_search_index,
-            desktop_render::desktop_search_document
+            desktop_render::desktop_search_document,
+            show_tab_detach_ghost,
+            hide_tab_detach_ghost,
         ])
         .setup(|app| {
             desktop_email::clear_temp_email_dir_internal();
