@@ -174,6 +174,7 @@ export function getAnnotationHoverGlowMetrics(
     annot.type === 'form-radio' ||
     annot.type === 'form-dropdown' ||
     annot.type === 'form-listbox' ||
+    annot.type === 'form-button' ||
     annot.type === 'image-stamp';
 
   return computeHoverGlowMetrics(

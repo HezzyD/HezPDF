@@ -1451,3 +1451,153 @@ export function setEditableSelectionOffsets(
     return false;
   }
 }
+
+function escapeXmlEntities(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function formatCssFontFamilyName(family?: string): string {
+  const cleaned = (family || 'Helvetica').replace(/['"]/g, '').trim();
+  if (!cleaned) return 'Helvetica';
+  const lower = cleaned.toLowerCase();
+  if (lower.includes('times')) return 'Times New Roman';
+  if (lower.includes('courier')) return 'Courier';
+  if (lower.includes('helvetica') || lower.includes('arial')) return 'Helvetica';
+  return cleaned;
+}
+
+function formatCssFontFamilyValue(familyName: string): string {
+  return /\s/.test(familyName) ? `'${familyName}'` : familyName;
+}
+
+function normalizePdfHexColor(color?: string): string {
+  const raw = (color || '').trim();
+  if (!raw || raw.toLowerCase() === 'transparent') return '#000000';
+  if (/^#[0-9a-fA-F]{6}$/.test(raw)) return raw.toUpperCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(raw)) {
+    const r = raw[1];
+    const g = raw[2];
+    const b = raw[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
+  }
+  return '#000000';
+}
+
+function formatPtNumber(size: number): string {
+  const clamped = Math.max(4, Math.min(300, Math.round(size * 10) / 10));
+  return Number.isInteger(clamped) ? String(clamped) : String(clamped);
+}
+
+/**
+ * Builds an ISO 32000-1 `/DS` Default Style CSS string from an AnnotationStyle.
+ * Example: `font: 12pt Helvetica; color: #000000; text-align: left`
+ */
+export function buildPdfDefaultStyleString(style: AnnotationStyle): string {
+  const fontSizePt = style.fontSize && style.fontSize > 0 ? style.fontSize : 12;
+  const familyName = formatCssFontFamilyName(style.fontFamily);
+  const fontParts: string[] = [];
+  if (style.fontStyle === 'italic') fontParts.push('italic');
+  if (style.fontWeight === 'bold') fontParts.push('bold');
+  fontParts.push(`${formatPtNumber(fontSizePt)}pt`);
+  fontParts.push(formatCssFontFamilyValue(familyName));
+  const color = normalizePdfHexColor(style.textColor);
+  const align =
+    style.textAlign === 'center' || style.textAlign === 'right' || style.textAlign === 'justify'
+      ? style.textAlign
+      : 'left';
+  return `font: ${fontParts.join(' ')}; color: ${color}; text-align: ${align}`;
+}
+
+/**
+ * Serializes `RichTextRun[]` into an ISO 32000-1 `/RV` XHTML rich-text value string
+ * compatible with Adobe Acrobat and Foxit PDF readers.
+ */
+export function serializeRunsToPdfRichTextXhtml(
+  runs: RichTextRun[],
+  baseStyle: AnnotationStyle,
+  textAlign?: string
+): string {
+  const normalized = normalizeRuns(runs, baseStyle);
+  const lines = splitRunsIntoLines(normalized);
+
+  const align =
+    textAlign === 'center' || textAlign === 'right' || textAlign === 'justify'
+      ? textAlign
+      : baseStyle.textAlign === 'center' ||
+        baseStyle.textAlign === 'right' ||
+        baseStyle.textAlign === 'justify'
+      ? baseStyle.textAlign
+      : 'left';
+
+  const baseFamily = formatCssFontFamilyName(baseStyle.fontFamily);
+  const baseSize = baseStyle.fontSize && baseStyle.fontSize > 0 ? baseStyle.fontSize : 12;
+  const baseBold = baseStyle.fontWeight === 'bold';
+  const baseItalic = baseStyle.fontStyle === 'italic';
+  const baseUnderline = Boolean(baseStyle.underline);
+  const baseColor = normalizePdfHexColor(baseStyle.textColor);
+
+  const pStyleAttr = align !== 'left' ? ` style="text-align:${align};"` : '';
+
+  const paragraphs = lines.map((line) => {
+    if (line.length === 0) {
+      return `<p${pStyleAttr}>&#160;</p>`;
+    }
+
+    const segHtml = line
+      .map((seg) => {
+        const escaped = escapeXmlEntities(seg.text);
+        if (!seg.style) return escaped;
+
+        const cssDecls: string[] = [];
+        if (seg.style.fontFamily !== undefined) {
+          const segFamily = formatCssFontFamilyName(seg.style.fontFamily);
+          if (segFamily !== baseFamily) {
+            cssDecls.push(`font-family:${formatCssFontFamilyValue(segFamily)}`);
+          }
+        }
+        if (seg.style.fontSize !== undefined && seg.style.fontSize > 0) {
+          if (Math.abs(seg.style.fontSize - baseSize) > 0.05) {
+            cssDecls.push(`font-size:${formatPtNumber(seg.style.fontSize)}pt`);
+          }
+        }
+        if (seg.style.fontWeight !== undefined) {
+          const segBold = seg.style.fontWeight === 'bold';
+          if (segBold !== baseBold) {
+            cssDecls.push(`font-weight:${segBold ? 'bold' : 'normal'}`);
+          }
+        }
+        if (seg.style.fontStyle !== undefined) {
+          const segItalic = seg.style.fontStyle === 'italic';
+          if (segItalic !== baseItalic) {
+            cssDecls.push(`font-style:${segItalic ? 'italic' : 'normal'}`);
+          }
+        }
+        if (seg.style.textColor !== undefined) {
+          const segColor = normalizePdfHexColor(seg.style.textColor);
+          if (segColor !== baseColor) {
+            cssDecls.push(`color:${segColor}`);
+          }
+        }
+        if (seg.style.underline !== undefined) {
+          const segUnderline = Boolean(seg.style.underline);
+          if (segUnderline !== baseUnderline) {
+            cssDecls.push(`text-decoration:${segUnderline ? 'underline' : 'none'}`);
+          }
+        }
+
+        if (cssDecls.length === 0) return escaped;
+        return `<span style="${cssDecls.join(';')}">${escaped}</span>`;
+      })
+      .join('');
+
+    return `<p${pStyleAttr}>${segHtml || '&#160;'}</p>`;
+  });
+
+  return `<?xml version="1.0"?><body xmlns="http://www.w3.org/1999/xhtml" xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/" xfa:APIVersion="Acrobat:21.0.0" xfa:spec="2.0.2">${paragraphs.join('')}</body>`;
+}
+

@@ -11,11 +11,13 @@ import {
   ClipboardPaste,
   Copy,
   FileUp,
+  Info,
   Loader2,
   LocateFixed,
   Lock,
   SlidersHorizontal,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   AnnotationStyle,
@@ -46,6 +48,7 @@ import {
   OcrSpeedMode,
   PageDimension,
   PageQueue,
+  PageTabOrderMode,
   PdfAnnotation,
   PdfDocumentTab,
   ClosedTabHistoryEntry,
@@ -80,6 +83,11 @@ import {
 } from './types/pdf';
 import { getOcrGeometryEngine } from './utils/ocrEngine';
 import { classifyExtractedTextPagesAsScan } from './utils/scanDeskew';
+import {
+  getOrderedFocusableFormFields,
+  snapshotGeometricTabOrder,
+} from './utils/formTabOrder';
+import { recomputeFormCalculations } from './utils/formFieldFormatters';
 import {
   buildCleanClipboardHtml,
   extractNormalizedTextLayerSelection,
@@ -1066,6 +1074,7 @@ export default function App() {
     setActiveRadioGroupName(nextGroupName);
     setActiveTool('form-radio');
   }, [activeRadioGroupName]);
+  const [lastAssignedTabNumber, setLastAssignedTabNumber] = useState<number | null>(null);
   const [ctrlPressed, setCtrlPressed] = useState<boolean>(false);
   const [shiftPressed, setShiftPressed] = useState<boolean>(false);
   const [altPressed, setAltPressed] = useState<boolean>(false);
@@ -2154,6 +2163,7 @@ export default function App() {
     handleCanvasSnapshotCaptured,
     handleCanvasTextCopied,
     handleUpdateStyle,
+    handleApplyFillFormFieldStyle,
     handleRichTextShortcut,
     handleChangeTextCase,
     handleToggleTextList,
@@ -2190,6 +2200,11 @@ export default function App() {
     setCurrentPage,
     fileNameRef,
     viewModeRef,
+    focusedFillFormFieldId,
+    getActiveCalculationOrder: () => {
+      const tid = activeDocTabIdRef.current;
+      return tid ? docTabsRef.current.find((t) => t.id === tid)?.calculationOrder : undefined;
+    },
     pageDimensions,
     pageDimensionsRef,
     setPageDimensions,
@@ -6227,10 +6242,26 @@ export default function App() {
           const sanitizedBytes = result.cleanPdfBytes;
           let workingBytes = sanitizedBytes;
           let ingestedAnnotations: PdfAnnotation[] = [];
+          let ingestedPageTabOrders: Record<number, PageTabOrderMode> | undefined;
+          let ingestedCalculationOrder: string[] | undefined;
+          let detectedCustomFormJs = false;
+          let detectedXfaForm = false;
 
           if (!isHezProject && result.hasIngestableAnnotations !== false) {
             try {
               const ingested = await ingestPdfAnnotations(sanitizedBytes);
+              if (ingested.hasXfaForm) {
+                detectedXfaForm = true;
+              }
+              if (ingested.hasCustomFormJs) {
+                detectedCustomFormJs = true;
+              }
+              if (ingested.calculationOrder && ingested.calculationOrder.length > 0) {
+                ingestedCalculationOrder = ingested.calculationOrder;
+              }
+              if (ingested.pageTabOrders && Object.keys(ingested.pageTabOrders).length > 0) {
+                ingestedPageTabOrders = ingested.pageTabOrders;
+              }
               if (ingested.ingestedAnnotations.length > 0) {
                 workingBytes = ingested.cleanedBytes;
                 ingestedAnnotations = ingested.ingestedAnnotations;
@@ -6296,6 +6327,19 @@ export default function App() {
               pdfBytes: workingBytes,
               originalRawPdfBytes: nextOrig,
               annotations: nextAnnotations,
+              ...(ingestedPageTabOrders
+                ? {
+                    pageTabOrders: {
+                      ...ingestedPageTabOrders,
+                      ...(t.pageTabOrders || {}),
+                    },
+                  }
+                : {}),
+              ...(ingestedCalculationOrder && !t.calculationOrder?.length
+                ? { calculationOrder: ingestedCalculationOrder }
+                : {}),
+              ...(detectedCustomFormJs ? { hasCustomFormJs: true } : {}),
+              ...(detectedXfaForm ? { hasXfaForm: true } : {}),
               updatedAt: Date.now(),
             };
           });
@@ -8128,9 +8172,25 @@ export default function App() {
 
                         let cleanBytes = cleanBaseBytes;
                         let externalIngestedAnnots: PdfAnnotation[] = [];
+                        let externalPageTabOrders: Record<number, PageTabOrderMode> | undefined;
+                        let externalCalculationOrder: string[] | undefined;
+                        let fastHezHasCustomFormJs = false;
+                        let fastHezHasXfa = false;
                         if (fastHez.hasExternalAnnots) {
                           try {
                             const ingested = await ingestPdfAnnotations(cleanBaseBytes);
+                            if (ingested.hasXfaForm) {
+                              fastHezHasXfa = true;
+                            }
+                            if (ingested.hasCustomFormJs) {
+                              fastHezHasCustomFormJs = true;
+                            }
+                            if (ingested.calculationOrder && ingested.calculationOrder.length > 0) {
+                              externalCalculationOrder = ingested.calculationOrder;
+                            }
+                            if (ingested.pageTabOrders && Object.keys(ingested.pageTabOrders).length > 0) {
+                              externalPageTabOrders = ingested.pageTabOrders;
+                            }
                             if (ingested.ingestedAnnotations.length > 0) {
                               cleanBytes = ingested.cleanedBytes;
                               externalIngestedAnnots = ingested.ingestedAnnotations;
@@ -8239,9 +8299,22 @@ export default function App() {
                           ocrBlocks: liveOcrStage2,
                           importedPageGroups: stage2Groups,
                           pageQueues: liveQueuesStage2,
+                          ...(externalPageTabOrders
+                            ? {
+                                pageTabOrders: {
+                                  ...externalPageTabOrders,
+                                  ...(existingTabStage2.pageTabOrders || {}),
+                                },
+                              }
+                            : {}),
+                          ...(externalCalculationOrder && !existingTabStage2.calculationOrder?.length
+                            ? { calculationOrder: externalCalculationOrder }
+                            : {}),
+                          ...(fastHezHasCustomFormJs ? { hasCustomFormJs: true } : {}),
                           hasEmbeddedHez: hasDetachedState
                             ? existingTabStage2.hasEmbeddedHez
                             : true,
+                          ...(fastHezHasXfa ? { hasXfaForm: true } : {}),
                           isLoading: false,
                           updatedAt: nowStage2,
                         };
@@ -8695,6 +8768,24 @@ export default function App() {
                       activePageQueueId: resolvedActiveQueueId,
                       printHistory: restoredPrintHistory,
                       printMarginSettings: restoredPrintMargins,
+                      ...(!hasDetachedStateCaseC &&
+                      loadedBg.pageTabOrders &&
+                      Object.keys(loadedBg.pageTabOrders).length > 0
+                        ? {
+                            pageTabOrders: {
+                              ...loadedBg.pageTabOrders,
+                              ...(existingTab.pageTabOrders || {}),
+                            },
+                          }
+                        : {}),
+                      ...(!hasDetachedStateCaseC &&
+                      loadedBg.calculationOrder &&
+                      loadedBg.calculationOrder.length > 0
+                        ? { calculationOrder: loadedBg.calculationOrder }
+                        : {}),
+                      ...(!hasDetachedStateCaseC && loadedBg.hasCustomFormJs
+                        ? { hasCustomFormJs: true }
+                        : {}),
                       ...(!hasDetachedStateCaseC && uModBg?.distanceScale
                         ? { distanceScale: uModBg.distanceScale }
                         : {}),
@@ -9106,6 +9197,13 @@ export default function App() {
           activePageQueueId: restoredActiveQueueId,
           printHistory: restoredPrintHistory,
           printMarginSettings: restoredPrintMargins,
+          ...(loaded.pageTabOrders && Object.keys(loaded.pageTabOrders).length > 0
+            ? { pageTabOrders: loaded.pageTabOrders }
+            : {}),
+          ...(loaded.calculationOrder && loaded.calculationOrder.length > 0
+            ? { calculationOrder: loaded.calculationOrder }
+            : {}),
+          ...(loaded.hasCustomFormJs ? { hasCustomFormJs: true } : {}),
           currentPage: restoredCurrentPage,
           scale: restoredScale,
           fitMode: (hasDetachedState ? restoredTabState?.fitMode : undefined) || uMod?.fitMode || 'fit-width',
@@ -9136,6 +9234,8 @@ export default function App() {
           previousViewMode: hasDetachedState
             ? restoredTabState?.previousViewMode
             : uMod?.previousViewMode,
+          hasXfaForm: Boolean(loaded.hasXfaForm),
+          xfaBannerDismissed: false,
           isLoading: false,
           createdAt: now,
           updatedAt: now,
@@ -9656,14 +9756,16 @@ export default function App() {
   }, [exitFormMode, handleSavePdf]);
 
   const handleSetFormDefaults = useCallback(() => {
-    const formFieldCount = annotationsRef.current.filter((a) => isFormFieldType(a.type)).length;
+    const formFieldCount = annotationsRef.current.filter(
+      (a) => isFormFieldType(a.type) && a.type !== 'form-button'
+    ).length;
     if (formFieldCount === 0) {
       showToast('No form fields found in this document.');
       return;
     }
     commitAnnotationsEdit((prev) =>
       prev.map((annot) => {
-        if (!isFormFieldType(annot.type)) return annot;
+        if (!isFormFieldType(annot.type) || annot.type === 'form-button') return annot;
         if (annot.type === 'form-checkbox' || annot.type === 'form-radio') {
           return {
             ...annot,
@@ -9704,53 +9806,536 @@ export default function App() {
     );
   }, [commitAnnotationsEdit, showToast]);
 
+  const resetMatchingFormFieldsToDefaults = useCallback(
+    (filter?: { fieldNames?: string[]; exclude?: boolean }) => {
+      const targetNameSet =
+        filter?.fieldNames && filter.fieldNames.length > 0
+          ? new Set(filter.fieldNames.map((n) => n.trim()).filter(Boolean))
+          : null;
+      const shouldReset = (a: PdfAnnotation): boolean => {
+        if (!isFormFieldType(a.type) || a.type === 'form-button' || a.formField?.readOnly) {
+          return false;
+        }
+        if (!targetNameSet || targetNameSet.size === 0) return true;
+        const name = (a.fieldName || '').trim();
+        const inSet = name.length > 0 && targetNameSet.has(name);
+        return filter?.exclude ? !inSet : inSet;
+      };
+      const editableFields = annotationsRef.current.filter(shouldReset);
+      if (editableFields.length === 0) {
+        showToast('No editable form fields to reset.');
+        return;
+      }
+      commitAnnotationsEdit((prev) => {
+        const resetMapped = prev.map((annot) => {
+          if (!shouldReset(annot)) return annot;
+          if (annot.type === 'form-checkbox' || annot.type === 'form-radio') {
+            return {
+              ...annot,
+              formField: {
+                ...(annot.formField || {}),
+                checked: Boolean(annot.formField?.defaultChecked),
+              },
+            };
+          }
+          if (annot.type === 'form-dropdown' || annot.type === 'form-listbox') {
+            const defSel = annot.formField?.defaultSelectedValues?.length
+              ? [...annot.formField.defaultSelectedValues]
+              : annot.formField?.defaultValue
+              ? [annot.formField.defaultValue]
+              : [];
+            return {
+              ...annot,
+              text: defSel[0] || annot.formField?.defaultValue || '',
+              formField: {
+                ...(annot.formField || {}),
+                selectedValues: defSel,
+              },
+            };
+          }
+          const nextDefaultText = annot.formField?.defaultValue || '';
+          const markDirty =
+            annot.type === 'form-textfield' &&
+            nextDefaultText !== (annot.text || '') &&
+            Boolean(annot.formField?.richTextValue) &&
+            !annot.formField?.richTextDirty;
+          return {
+            ...annot,
+            text: nextDefaultText,
+            ...(markDirty
+              ? {
+                  formField: {
+                    ...(annot.formField || {}),
+                    richTextDirty: true,
+                  },
+                }
+              : {}),
+          };
+        });
+        const tid = activeDocTabIdRef.current;
+        const tabCalcOrder = tid
+          ? docTabsRef.current.find((t) => t.id === tid)?.calculationOrder
+          : undefined;
+        const calcUpdates = recomputeFormCalculations(resetMapped, tabCalcOrder);
+        if (calcUpdates.size === 0) return resetMapped;
+        return resetMapped.map((a) => {
+          const nextVal = calcUpdates.get(a.id);
+          if (nextVal === undefined) return a;
+          const markDirty =
+            a.type === 'form-textfield' &&
+            Boolean(a.formField?.richTextValue) &&
+            !a.formField?.richTextDirty;
+          return {
+            ...a,
+            text: nextVal,
+            ...(markDirty
+              ? {
+                  formField: {
+                    ...(a.formField || {}),
+                    richTextDirty: true,
+                  },
+                }
+              : {}),
+          };
+        });
+      });
+      showToast(
+        `Reset ${editableFields.length} form field${
+          editableFields.length === 1 ? '' : 's'
+        } to default values.`
+      );
+    },
+    [commitAnnotationsEdit, showToast]
+  );
+
   const handleClearFormFields = useCallback(() => {
-    const editableFields = annotationsRef.current.filter(
-      (a) => isFormFieldType(a.type) && !a.formField?.readOnly
+    resetMatchingFormFieldsToDefaults();
+  }, [resetMatchingFormFieldsToDefaults]);
+
+  const activeTabForTabOrder = useMemo(
+    () => (activeDocTabId ? docTabs.find((t) => t.id === activeDocTabId) ?? null : null),
+    [activeDocTabId, docTabs]
+  );
+  const activeTabPageTabOrders = activeTabForTabOrder?.pageTabOrders;
+  const currentPageTabOrderMode: PageTabOrderMode =
+    activeTabPageTabOrders?.[currentPage] ?? 'R';
+  const tabOrderToolActive = Boolean(
+    viewMode === 'form' && activeTabForTabOrder?.tabOrderToolActive
+  );
+  const showTabNumbers = Boolean(
+    viewMode === 'form' && (activeTabForTabOrder?.showTabNumbers || tabOrderToolActive)
+  );
+
+  useEffect(() => {
+    setLastAssignedTabNumber(null);
+  }, [activeDocTabId, currentPage, viewMode]);
+
+  useEffect(() => {
+    if (viewMode === 'form') return;
+    const tid = activeDocTabIdRef.current;
+    if (!tid) return;
+    const tab = docTabsRef.current.find((t) => t.id === tid);
+    if (!tab?.tabOrderToolActive) return;
+    const nextTabs = docTabsRef.current.map((t) =>
+      t.id === tid ? { ...t, tabOrderToolActive: false } : t
     );
-    if (editableFields.length === 0) {
-      showToast('No editable form fields to reset.');
-      return;
+    docTabsRef.current = nextTabs;
+    setDocTabs(nextTabs);
+  }, [viewMode]);
+
+  const updateActiveTabTabOrderMeta = useCallback(
+    (updater: (tab: PdfDocumentTab) => PdfDocumentTab) => {
+      const tid = activeDocTabIdRef.current;
+      if (!tid) return;
+      const nextTabs = docTabsRef.current.map((t) => (t.id === tid ? updater(t) : t));
+      docTabsRef.current = nextTabs;
+      setDocTabs(nextTabs);
+    },
+    []
+  );
+
+  const handleChangeCalculationOrder = useCallback(
+    (nextOrder: string[]) => {
+      const cleanedOrder = nextOrder
+        .map((n) => n.trim())
+        .filter((n, idx, arr) => n.length > 0 && arr.indexOf(n) === idx);
+      updateActiveTabTabOrderMeta((t) => ({
+        ...t,
+        calculationOrder: cleanedOrder.length > 0 ? cleanedOrder : undefined,
+      }));
+      const calcUpdates = recomputeFormCalculations(annotationsRef.current, cleanedOrder);
+      if (calcUpdates.size > 0) {
+        commitAnnotationsEdit((prev) => {
+          const freshUpdates = recomputeFormCalculations(prev, cleanedOrder);
+          if (freshUpdates.size === 0) return prev;
+          return prev.map((a) => {
+            const nextVal = freshUpdates.get(a.id);
+            if (nextVal === undefined) return a;
+            const markDirty =
+              a.type === 'form-textfield' &&
+              Boolean(a.formField?.richTextValue) &&
+              !a.formField?.richTextDirty;
+            return {
+              ...a,
+              text: nextVal,
+              ...(markDirty
+                ? { formField: { ...(a.formField || {}), richTextDirty: true } }
+                : {}),
+            };
+          });
+        });
+      }
+    },
+    [commitAnnotationsEdit, updateActiveTabTabOrderMeta]
+  );
+
+  const handleFormFieldUpdate = useCallback(
+    (annotId: string, patch: Partial<PdfAnnotation>) => {
+      const existing = annotationsRef.current.find((a) => a.id === annotId);
+      const hasCalcChange =
+        Boolean(patch.formField && 'calculationRule' in patch.formField) ||
+        patch.fieldName !== undefined;
+
+      if (existing && hasCalcChange) {
+        const prevName = (existing.fieldName || '').trim();
+        const nextName = (
+          (patch.fieldName !== undefined ? patch.fieldName : existing.fieldName) || ''
+        ).trim();
+        const nextCalcRule =
+          patch.formField && 'calculationRule' in patch.formField
+            ? patch.formField.calculationRule
+            : existing.formField?.calculationRule;
+
+        const tid = activeDocTabIdRef.current;
+        const tab = tid ? docTabsRef.current.find((t) => t.id === tid) : undefined;
+        if (tab) {
+          let nextOrder = [...(tab.calculationOrder || [])];
+          if (prevName && nextName && prevName !== nextName) {
+            nextOrder = nextOrder
+              .map((n) => (n === prevName ? nextName : n))
+              .filter((n, idx, arr) => arr.indexOf(n) === idx);
+          }
+
+          if (nextCalcRule) {
+            if (nextName && !nextOrder.includes(nextName)) {
+              nextOrder.push(nextName);
+            }
+          } else {
+            const namesToMaybeRemove = new Set([prevName, nextName].filter(Boolean));
+            if (namesToMaybeRemove.size > 0) {
+              nextOrder = nextOrder.filter((name) => {
+                if (!namesToMaybeRemove.has(name)) return true;
+                const anotherHasCalc = annotationsRef.current.some(
+                  (a) =>
+                    a.id !== annotId &&
+                    (a.fieldName || '').trim() === name &&
+                    Boolean(a.formField?.calculationRule)
+                );
+                return anotherHasCalc;
+              });
+            }
+          }
+
+          const prevOrder = tab.calculationOrder || [];
+          const orderChanged =
+            nextOrder.length !== prevOrder.length ||
+            nextOrder.some((n, idx) => n !== prevOrder[idx]);
+          if (orderChanged) {
+            updateActiveTabTabOrderMeta((t) => ({
+              ...t,
+              calculationOrder: nextOrder.length > 0 ? nextOrder : undefined,
+            }));
+          }
+        }
+      }
+
+      handleUpdateAnnotation(annotId, patch);
+    },
+    [handleUpdateAnnotation, updateActiveTabTabOrderMeta]
+  );
+
+  const handleToggleTabOrderTool = useCallback(() => {
+    setLastAssignedTabNumber(null);
+    const tid = activeDocTabIdRef.current;
+    const tab = tid ? docTabsRef.current.find((t) => t.id === tid) : undefined;
+    const nextActive = !tab?.tabOrderToolActive;
+    updateActiveTabTabOrderMeta((t) => ({
+      ...t,
+      tabOrderToolActive: nextActive,
+    }));
+    if (nextActive) {
+      setActiveTool('annot-select');
+      setSelectedAnnotationIds([]);
     }
-    commitAnnotationsEdit((prev) =>
-      prev.map((annot) => {
-        if (!isFormFieldType(annot.type) || annot.formField?.readOnly) return annot;
-        if (annot.type === 'form-checkbox' || annot.type === 'form-radio') {
-          return {
-            ...annot,
-            formField: {
-              ...(annot.formField || {}),
-              checked: Boolean(annot.formField?.defaultChecked),
-            },
-          };
+  }, [setActiveTool, setSelectedAnnotationIds, updateActiveTabTabOrderMeta]);
+
+  const handleToggleShowTabNumbers = useCallback(() => {
+    updateActiveTabTabOrderMeta((t) => ({
+      ...t,
+      showTabNumbers: !t.showTabNumbers,
+    }));
+  }, [updateActiveTabTabOrderMeta]);
+
+  const handleChangeCurrentPageTabOrderMode = useCallback(
+    (mode: PageTabOrderMode) => {
+      const pageNum = currentPageRef.current || 1;
+      const tid = activeDocTabIdRef.current;
+      const tab = tid ? docTabsRef.current.find((t) => t.id === tid) : undefined;
+      const prevMode: PageTabOrderMode = tab?.pageTabOrders?.[pageNum] ?? 'R';
+      if (mode === 'manual' && prevMode !== 'manual') {
+        const pageFields = annotationsRef.current.filter(
+          (a) => a.pageNumber === pageNum && isFormFieldType(a.type)
+        );
+        if (pageFields.length > 0) {
+          const snapshot = snapshotGeometricTabOrder(pageFields, prevMode);
+          commitAnnotationsEdit((prev) =>
+            prev.map((a) => {
+              const idx = snapshot.get(a.id);
+              if (idx === undefined) return a;
+              return {
+                ...a,
+                formField: { ...(a.formField || {}), tabOrderIndex: idx },
+              };
+            })
+          );
         }
-        if (annot.type === 'form-dropdown' || annot.type === 'form-listbox') {
-          const defSel = annot.formField?.defaultSelectedValues?.length
-            ? [...annot.formField.defaultSelectedValues]
-            : annot.formField?.defaultValue
-            ? [annot.formField.defaultValue]
-            : [];
-          return {
-            ...annot,
-            text: defSel[0] || annot.formField?.defaultValue || '',
-            formField: {
-              ...(annot.formField || {}),
-              selectedValues: defSel,
-            },
-          };
+      }
+      updateActiveTabTabOrderMeta((t) => ({
+        ...t,
+        pageTabOrders: {
+          ...(t.pageTabOrders || {}),
+          [pageNum]: mode,
+        },
+      }));
+    },
+    [commitAnnotationsEdit, updateActiveTabTabOrderMeta]
+  );
+
+  const handleApplyTabOrderModeToAllPages = useCallback(
+    (mode: PageTabOrderMode) => {
+      const total = Math.max(1, numPagesRef.current || 1);
+      const tid = activeDocTabIdRef.current;
+      const tab = tid ? docTabsRef.current.find((t) => t.id === tid) : undefined;
+      const prevMap = tab?.pageTabOrders || {};
+      if (mode === 'manual') {
+        const combinedSnapshot = new Map<string, number>();
+        for (let p = 1; p <= total; p++) {
+          const prevMode: PageTabOrderMode = prevMap[p] ?? 'R';
+          if (prevMode !== 'manual') {
+            const pageFields = annotationsRef.current.filter(
+              (a) => a.pageNumber === p && isFormFieldType(a.type)
+            );
+            if (pageFields.length > 0) {
+              const snap = snapshotGeometricTabOrder(pageFields, prevMode);
+              snap.forEach((v, k) => combinedSnapshot.set(k, v));
+            }
+          }
         }
+        if (combinedSnapshot.size > 0) {
+          commitAnnotationsEdit((prev) =>
+            prev.map((a) => {
+              const idx = combinedSnapshot.get(a.id);
+              if (idx === undefined) return a;
+              return {
+                ...a,
+                formField: { ...(a.formField || {}), tabOrderIndex: idx },
+              };
+            })
+          );
+        }
+      }
+      const nextOrders: Record<number, PageTabOrderMode> = {};
+      for (let p = 1; p <= total; p++) {
+        nextOrders[p] = mode;
+      }
+      updateActiveTabTabOrderMeta((t) => ({
+        ...t,
+        pageTabOrders: nextOrders,
+      }));
+      const modeLabel = mode === 'R' ? 'Row' : mode === 'C' ? 'Column' : 'Manual';
+      showToast(`Applied ${modeLabel} tab order to all ${total} page${total === 1 ? '' : 's'}.`);
+    },
+    [commitAnnotationsEdit, showToast, updateActiveTabTabOrderMeta]
+  );
+
+  const handleClearCurrentPageTabOrder = useCallback(() => {
+    const pageNum = currentPageRef.current || 1;
+    setLastAssignedTabNumber(null);
+    updateActiveTabTabOrderMeta((t) => ({
+      ...t,
+      pageTabOrders: {
+        ...(t.pageTabOrders || {}),
+        [pageNum]: 'manual',
+      },
+    }));
+    const pageFields = annotationsRef.current.filter(
+      (a) => a.pageNumber === pageNum && isFormFieldType(a.type)
+    );
+    if (pageFields.length > 0) {
+      commitAnnotationsEdit((prev) =>
+        prev.map((a) => {
+          if (a.pageNumber !== pageNum || !isFormFieldType(a.type)) return a;
+          const nextFormField = { ...(a.formField || {}) };
+          delete nextFormField.tabOrderIndex;
+          return { ...a, formField: nextFormField };
+        })
+      );
+    }
+    showToast(`Cleared tab order on Page ${pageNum}. All fields moved to End.`);
+  }, [commitAnnotationsEdit, showToast, updateActiveTabTabOrderMeta]);
+
+  const handleEnsureManualModeAndApplyTabOrder = useCallback(
+    (
+      pageNum: number,
+      updates: Map<string, number | undefined>,
+      options?: { skipHistory?: boolean; snapshotBeforeManual?: Map<string, number> }
+    ) => {
+      updateActiveTabTabOrderMeta((t) => {
+        if (t.pageTabOrders?.[pageNum] === 'manual') return t;
         return {
-          ...annot,
-          text: annot.formField?.defaultValue || '',
+          ...t,
+          pageTabOrders: {
+            ...(t.pageTabOrders || {}),
+            [pageNum]: 'manual',
+          },
         };
-      })
-    );
-    showToast(
-      `Reset ${editableFields.length} form field${
-        editableFields.length === 1 ? '' : 's'
-      } to default values.`
-    );
-  }, [commitAnnotationsEdit, showToast]);
+      });
+      const applyUpdater = (prev: PdfAnnotation[]): PdfAnnotation[] =>
+        prev.map((a) => {
+          if (a.pageNumber !== pageNum || !isFormFieldType(a.type)) return a;
+          let hasChange = false;
+          let nextIdx: number | undefined = a.formField?.tabOrderIndex;
+          if (options?.snapshotBeforeManual?.has(a.id)) {
+            nextIdx = options.snapshotBeforeManual.get(a.id);
+            hasChange = true;
+          }
+          if (updates.has(a.id)) {
+            nextIdx = updates.get(a.id);
+            hasChange = true;
+          }
+          if (!hasChange) return a;
+          const nextFormField = { ...(a.formField || {}) };
+          if (nextIdx === undefined) {
+            delete nextFormField.tabOrderIndex;
+          } else {
+            nextFormField.tabOrderIndex = nextIdx;
+          }
+          return { ...a, formField: nextFormField };
+        });
+
+      if (options?.skipHistory) {
+        const next = applyUpdater(annotationsRef.current);
+        annotationsRef.current = next;
+        setAnnotations(next);
+      } else {
+        commitAnnotationsEdit(applyUpdater);
+      }
+    },
+    [commitAnnotationsEdit, setAnnotations, updateActiveTabTabOrderMeta]
+  );
+
+  const handleExecuteFormButtonAction = useCallback(
+    (annot: PdfAnnotation) => {
+      const actionType = annot.formField?.buttonActionType || 'none';
+      if (actionType === 'none') return;
+      if (actionType === 'reset') {
+        resetMatchingFormFieldsToDefaults({
+          fieldNames: annot.formField?.buttonResetFields,
+          exclude: annot.formField?.buttonResetExclude,
+        });
+        return;
+      }
+      if (actionType === 'print') {
+        void handlePrintPdf();
+        return;
+      }
+      if (actionType === 'goto') {
+        const total = Math.max(1, numPagesRef.current || 1);
+        const rawPage = annot.formField?.buttonActionPage ?? 1;
+        const targetPage = Math.max(1, Math.min(total, Math.round(rawPage)));
+        jumpToPage(targetPage, { historyLabel: 'Button Jump' });
+        return;
+      }
+      if (actionType === 'uri') {
+        const rawUrl = (annot.formField?.buttonActionUrl || '').trim();
+        if (!/^(https?:\/\/|mailto:)/i.test(rawUrl)) {
+          showToast('Button URL must start with http://, https://, or mailto:.');
+          return;
+        }
+        const tauriGlobal = (window as unknown as {
+          __TAURI__?: {
+            opener?: { openUrl?: (url: string) => Promise<void> };
+            shell?: { open?: (url: string) => Promise<void> };
+          };
+        }).__TAURI__;
+        if (tauriGlobal?.opener?.openUrl) {
+          void tauriGlobal.opener.openUrl(rawUrl).catch(() => {
+            showToast(`Could not open URL: ${rawUrl}`);
+          });
+          return;
+        }
+        if (tauriGlobal?.shell?.open) {
+          void tauriGlobal.shell.open(rawUrl).catch(() => {
+            showToast(`Could not open URL: ${rawUrl}`);
+          });
+          return;
+        }
+        const link = document.createElement('a');
+        link.href = rawUrl;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }
+    },
+    [handlePrintPdf, jumpToPage, resetMatchingFormFieldsToDefaults, showToast]
+  );
+
+  const handleFillFormTabNavigate = useCallback(
+    (currentAnnotId: string, shiftKey: boolean): boolean => {
+      const tid = activeDocTabIdRef.current;
+      const tab = tid ? docTabsRef.current.find((t) => t.id === tid) : undefined;
+      const ordered = getOrderedFocusableFormFields(
+        annotationsRef.current,
+        tab?.pageTabOrders
+      );
+      if (ordered.length <= 1) return false;
+      const curIdx = ordered.findIndex((a) => a.id === currentAnnotId);
+      if (curIdx < 0) return false;
+      const nextIdx = (curIdx + (shiftKey ? -1 : 1) + ordered.length) % ordered.length;
+      const target = ordered[nextIdx];
+      if (!target) return false;
+
+      const tryFocus = (): boolean => {
+        const selector = `[data-form-field-id="${target.id}"]`;
+        const el = document.querySelector<HTMLElement>(selector);
+        if (!el) return false;
+        el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        el.focus({ preventScroll: true });
+        return true;
+      };
+
+      if (target.pageNumber === currentPageRef.current && tryFocus()) {
+        return true;
+      }
+
+      if (target.pageNumber !== currentPageRef.current) {
+        jumpToPage(target.pageNumber, { skipHistory: true });
+      }
+      let attempts = 0;
+      const pollFocus = () => {
+        if (tryFocus()) return;
+        attempts += 1;
+        if (attempts < 16) {
+          window.setTimeout(pollFocus, 35);
+        }
+      };
+      requestAnimationFrame(pollFocus);
+      return true;
+    },
+    [jumpToPage]
+  );
 
   const handleConfirmApplyFormTextFormattingToAll = useCallback(() => {
     const sourceId = applyToAllFormTextSourceId;
@@ -11237,6 +11822,7 @@ export default function App() {
         'form-radio': ['radio button', 'radio buttons'],
         'form-dropdown': ['dropdown', 'dropdowns'],
         'form-listbox': ['list box', 'list boxes'],
+        'form-button': ['button', 'buttons'],
         ink: ['ink stroke', 'ink strokes'],
       };
 
@@ -11686,6 +12272,7 @@ export default function App() {
           'form-radio': 'form-radio',
           'form-dropdown': 'form-dropdown',
           'form-listbox': 'form-listbox',
+          'form-button': 'form-button',
         };
 
         const mappedType = CREATION_TOOL_TO_ANNOT_TYPE[activeTool];
@@ -12771,7 +13358,8 @@ export default function App() {
             ? annotations.find((a) => a.id === focusedFillFormFieldId) ?? null
             : null
         }
-        onUpdateFormFieldAnnotation={(annotId, patch) => handleUpdateAnnotation(annotId, patch)}
+        onUpdateFormFieldAnnotation={handleFormFieldUpdate}
+        onApplyFillFormFieldStyle={handleApplyFillFormFieldStyle}
         onOpenFormFieldPropertiesModal={(annotId) => setFormFieldPropsAnnotId(annotId)}
         onRequestApplyFormTextFormattingToAll={(annotId) => setApplyToAllFormTextSourceId(annotId)}
         activeStyle={activeStyle}
@@ -12782,7 +13370,7 @@ export default function App() {
         onUpdateCapAlignmentForCap={handleUpdateCapAlignmentForCap}
         onUpdateFieldName={(name) => {
           if (selectedAnnotationIds.length === 1) {
-            handleUpdateAnnotation(selectedAnnotationIds[0], { fieldName: name });
+            handleFormFieldUpdate(selectedAnnotationIds[0], { fieldName: name });
           }
         }}
         onChangeTextCase={handleChangeTextCase}
@@ -12872,6 +13460,16 @@ export default function App() {
         onChangeFormModeOtherMarkupsMode={handleChangeFormModeOtherMarkupsMode}
         activeRadioGroupName={activeRadioGroupName}
         onStartNewRadioGroup={handleStartNewRadioGroup}
+        currentPageTabOrderMode={currentPageTabOrderMode}
+        onChangeCurrentPageTabOrderMode={handleChangeCurrentPageTabOrderMode}
+        onApplyTabOrderModeToAllPages={handleApplyTabOrderModeToAllPages}
+        tabOrderToolActive={tabOrderToolActive}
+        onToggleTabOrderTool={handleToggleTabOrderTool}
+        showTabNumbers={showTabNumbers}
+        onToggleShowTabNumbers={handleToggleShowTabNumbers}
+        onClearCurrentPageTabOrder={handleClearCurrentPageTabOrder}
+        calculationOrder={activeTabForTabOrder?.calculationOrder}
+        onChangeCalculationOrder={handleChangeCalculationOrder}
         onOpenAdjustSnapModal={handleOpenAdjustSnapModal}
         insertionMode={showManualInsertionGlow}
         onOpenInsertionModeModal={() => setInsertionModalOpen(true)}
@@ -13191,6 +13789,72 @@ export default function App() {
             </div>
           ) : (
             <div className="relative flex-1 min-h-0 flex flex-col">
+              {(() => {
+                const activeDocTab = activeDocTabId
+                  ? docTabs.find((t) => t.id === activeDocTabId)
+                  : undefined;
+                if (!activeDocTab?.hasXfaForm || activeDocTab.xfaBannerDismissed) return null;
+                return (
+                  <div className="flex items-center justify-between gap-3 px-4 py-1.5 bg-amber-50 border-b border-amber-200 text-amber-900 text-xs shrink-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span className="truncate">
+                        This PDF uses Adobe XFA form technology &mdash; some dynamic fields or scripts may require Adobe Acrobat.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDocTabs((prev) =>
+                          prev.map((t) =>
+                            t.id === activeDocTab.id ? { ...t, xfaBannerDismissed: true } : t
+                          )
+                        );
+                      }}
+                      title="Dismiss XFA form notice"
+                      aria-label="Dismiss XFA form notice"
+                      className="p-0.5 rounded hover:bg-amber-200/60 text-amber-700 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })()}
+              {(() => {
+                const activeDocTab = activeDocTabId
+                  ? docTabs.find((t) => t.id === activeDocTabId)
+                  : undefined;
+                if (!activeDocTab?.hasCustomFormJs || activeDocTab.customJsBannerDismissed) {
+                  return null;
+                }
+                return (
+                  <div className="flex items-center justify-between gap-3 px-4 py-1.5 bg-sky-50 border-b border-sky-200 text-sky-900 text-xs shrink-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Info className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                      <span className="truncate">
+                        This PDF contains custom JavaScript actions &mdash; scripts are preserved verbatim on save, but custom scripts do not execute in HezPDF.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDocTabs((prev) =>
+                          prev.map((t) =>
+                            t.id === activeDocTab.id
+                              ? { ...t, customJsBannerDismissed: true }
+                              : t
+                          )
+                        );
+                      }}
+                      title="Dismiss custom JavaScript notice"
+                      aria-label="Dismiss custom JavaScript notice"
+                      className="p-0.5 rounded hover:bg-sky-200/60 text-sky-700 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })()}
               <div
                 ref={viewportRef}
                 data-pdf-viewport="true"
@@ -13384,6 +14048,14 @@ export default function App() {
                                 formModeOtherMarkupsMode={formModeOtherMarkupsMode}
                                 tempFormFieldColor={tempFormFieldColor}
                                 activeRadioGroupName={activeRadioGroupName}
+                                pageTabOrderMode={activeTabPageTabOrders?.[pageNum] ?? 'R'}
+                                tabOrderToolActive={tabOrderToolActive}
+                                showTabNumbers={showTabNumbers}
+                                lastAssignedTabNumber={lastAssignedTabNumber}
+                                onChangeLastAssignedTabNumber={setLastAssignedTabNumber}
+                                onEnsureManualModeAndApplyTabOrder={handleEnsureManualModeAndApplyTabOrder}
+                                onExecuteFormButtonAction={handleExecuteFormButtonAction}
+                                onFillFormTabNavigate={handleFillFormTabNavigate}
                                 focusedFillFormFieldId={focusedFillFormFieldId}
                                 onChangeFocusedFillFormFieldId={setFocusedFillFormFieldId}
                                 savedTextEntries={savedTextEntries}
@@ -14816,7 +15488,10 @@ export default function App() {
               annotation={targetAnnot}
               allAnnotations={annotations}
               pageDimensionsPt={pageDimensions[targetAnnot.pageNumber] || { width: 612, height: 792 }}
-              onSave={(patch) => handleUpdateAnnotation(targetAnnot.id, patch)}
+              numPages={numPages}
+              calculationOrder={activeTabForTabOrder?.calculationOrder}
+              onChangeCalculationOrder={handleChangeCalculationOrder}
+              onSave={(patch) => handleFormFieldUpdate(targetAnnot.id, patch)}
               onClose={() => setFormFieldPropsAnnotId(null)}
             />
           );

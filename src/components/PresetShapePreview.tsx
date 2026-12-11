@@ -291,34 +291,86 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
     );
   }
 
-  // Form Text Field (text formatting only — no border or fill swatch)
-  if (tool === 'form-textfield') {
-    const textHl = preset.overrideValues?.textHighlightColor;
-    const hasTextHl = Boolean(textHl && textHl !== 'transparent');
-    const isBold = preset.overrideValues?.fontWeight === 'bold';
-    const isItalic = preset.overrideValues?.fontStyle === 'italic';
-    const isUnderline = Boolean(preset.overrideValues?.underline);
+  // Form Fields (border + fill + text/mark preview)
+  if (
+    tool === 'form-textfield' ||
+    tool === 'form-dropdown' ||
+    tool === 'form-listbox' ||
+    tool === 'form-button' ||
+    tool === 'form-checkbox' ||
+    tool === 'form-radio'
+  ) {
+    const hasBorder = border !== 'none' && borderOp > 0;
+    const hasFill = fill !== 'none' && fillOp > 0;
+    if (tool === 'form-radio') {
+      return (
+        <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+          <circle
+            cx="10"
+            cy="9"
+            r="6.5"
+            fill={hasFill ? fill : 'none'}
+            fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
+            stroke={hasBorder ? border : '#CBD5E1'}
+            strokeOpacity={hasBorder ? borderOp : 0.9}
+            strokeWidth={hasBorder ? '1.6' : '0.9'}
+            strokeDasharray={hasBorder ? dash : '2 1.5'}
+          />
+          <circle cx="10" cy="9" r="3" fill={resolvedTextColor} fillOpacity={resolvedTextOp} />
+        </svg>
+      );
+    }
+    if (tool === 'form-checkbox') {
+      return (
+        <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+          <rect
+            x="3.5"
+            y="2.5"
+            width="13"
+            height="13"
+            rx="1.8"
+            fill={hasFill ? fill : 'none'}
+            fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
+            stroke={hasBorder ? border : '#CBD5E1'}
+            strokeOpacity={hasBorder ? borderOp : 0.9}
+            strokeWidth={hasBorder ? '1.6' : '0.9'}
+            strokeDasharray={hasBorder ? dash : '2 1.5'}
+          />
+          <polyline
+            points="6.2,9.2 8.8,11.8 13.8,6.2"
+            fill="none"
+            stroke={resolvedTextColor}
+            strokeOpacity={resolvedTextOp}
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    }
     return (
       <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
-        {hasTextHl && (
+        {(hasBorder || hasFill) && (
           <rect
-            x="3"
-            y="4"
-            width="14"
-            height="10"
+            x="2"
+            y="3"
+            width="16"
+            height="12"
             rx="1.5"
-            fill={textHl}
-            fillOpacity={0.85}
+            fill={hasFill ? fill : 'none'}
+            fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
+            stroke={hasBorder ? border : '#CBD5E1'}
+            strokeOpacity={hasBorder ? borderOp : 0.9}
+            strokeWidth={hasBorder ? '1.6' : '0.9'}
+            strokeDasharray={hasBorder ? dash : '2 1.5'}
           />
         )}
         <text
           x="10"
-          y="12.5"
+          y="12.4"
           textAnchor="middle"
           fontSize="10"
-          fontWeight={isBold ? '800' : '600'}
-          fontStyle={isItalic ? 'italic' : 'normal'}
-          textDecoration={isUnderline ? 'underline' : undefined}
+          fontWeight="700"
           fontFamily="sans-serif"
           fill={resolvedTextColor}
           fillOpacity={resolvedTextOp}

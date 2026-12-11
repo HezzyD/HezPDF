@@ -84,6 +84,10 @@ import {
   CircleDot,
   Plus,
   Flag,
+  MousePointerClick,
+  Eye,
+  Calculator,
+  Hash,
 } from 'lucide-react';
 import {
   AlignOperation,
@@ -111,10 +115,13 @@ import {
   TextListType,
   TextSelectCopyFormat,
   ToolCapLinkSettingsMap,
+  FormBorderStyle,
+  FormButtonActionType,
   FormCheckMarkStyle,
   FormChoiceOption,
   FormFieldConfig,
   FormModeOtherMarkupsMode,
+  PageTabOrderMode,
   ToolId,
   ToolLineCapListMap,
   ToolSnapSettings,
@@ -180,6 +187,11 @@ import {
   getCategorizedFlagsForTypes,
   getFormFieldFlagChecked,
 } from '../utils/formFieldFlags';
+import {
+  FormFormatCalcControls,
+  getCalcBadgeLabel,
+  getFormatBadgeLabel,
+} from './FormFormatCalcControls';
 
 export function isCreationToolId(tool: ToolId): boolean {
   return (
@@ -336,8 +348,23 @@ interface RibbonToolbarProps {
   allAnnotations?: PdfAnnotation[];
   focusedFillFormField?: PdfAnnotation | null;
   onUpdateFormFieldAnnotation?: (id: string, patch: Partial<PdfAnnotation>) => void;
+  onApplyFillFormFieldStyle?: (
+    id: string,
+    stylePatch: Partial<AnnotationStyle>,
+    formFieldPatch?: Partial<FormFieldConfig>
+  ) => void;
   onOpenFormFieldPropertiesModal?: (id: string) => void;
   onRequestApplyFormTextFormattingToAll?: (sourceAnnotId: string) => void;
+  currentPageTabOrderMode?: PageTabOrderMode;
+  onChangeCurrentPageTabOrderMode?: (mode: PageTabOrderMode) => void;
+  onApplyTabOrderModeToAllPages?: (mode: PageTabOrderMode) => void;
+  tabOrderToolActive?: boolean;
+  onToggleTabOrderTool?: () => void;
+  showTabNumbers?: boolean;
+  onToggleShowTabNumbers?: () => void;
+  onClearCurrentPageTabOrder?: () => void;
+  calculationOrder?: string[];
+  onChangeCalculationOrder?: (nextOrder: string[]) => void;
 }
 
 interface LargeButtonProps {
@@ -863,6 +890,12 @@ function getContextRelevance(
     'typewriter',
     'image-stamp',
     'text-stamp',
+    'form-textfield',
+    'form-checkbox',
+    'form-radio',
+    'form-dropdown',
+    'form-listbox',
+    'form-button',
   ]);
 
   const showFillColor = has([
@@ -874,6 +907,12 @@ function getContextRelevance(
     'typewriter',
     'textbox',
     'callout',
+    'form-textfield',
+    'form-checkbox',
+    'form-radio',
+    'form-dropdown',
+    'form-listbox',
+    'form-button',
   ]);
 
   const showLineWidth = has([
@@ -888,6 +927,12 @@ function getContextRelevance(
     'typewriter',
     'textbox',
     'callout',
+    'form-textfield',
+    'form-checkbox',
+    'form-radio',
+    'form-dropdown',
+    'form-listbox',
+    'form-button',
   ]);
 
   const showLineStyle = has([
@@ -901,6 +946,12 @@ function getContextRelevance(
     'typewriter',
     'textbox',
     'callout',
+    'form-textfield',
+    'form-checkbox',
+    'form-radio',
+    'form-dropdown',
+    'form-listbox',
+    'form-button',
   ]);
 
   const showLineCaps = types.some((t) => isLineCapToolOrType(t));
@@ -1076,8 +1127,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   allAnnotations = [],
   focusedFillFormField = null,
   onUpdateFormFieldAnnotation,
+  onApplyFillFormFieldStyle,
   onOpenFormFieldPropertiesModal,
   onRequestApplyFormTextFormattingToAll,
+  currentPageTabOrderMode = 'R',
+  onChangeCurrentPageTabOrderMode,
+  onApplyTabOrderModeToAllPages,
+  tabOrderToolActive = false,
+  onToggleTabOrderTool,
+  showTabNumbers = false,
+  onToggleShowTabNumbers,
+  onClearCurrentPageTabOrder,
+  calculationOrder,
+  onChangeCalculationOrder,
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -1143,6 +1205,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [formChoicesPos, setFormChoicesPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [formFlagsOpen, setFormFlagsOpen] = useState(false);
   const [formFlagsPos, setFormFlagsPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [formFormatOpen, setFormFormatOpen] = useState(false);
+  const [formFormatPos, setFormFormatPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [formCalcOpen, setFormCalcOpen] = useState(false);
+  const [formCalcPos, setFormCalcPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [newChoiceLabelDraft, setNewChoiceLabelDraft] = useState('');
   const [newChoiceExportDraft, setNewChoiceExportDraft] = useState('');
   const [spacingOpen, setSpacingOpen] = useState(false);
@@ -1227,6 +1293,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const formChoicesMenuRef = useRef<HTMLDivElement | null>(null);
   const formFlagsRef = useRef<HTMLDivElement | null>(null);
   const formFlagsMenuRef = useRef<HTMLDivElement | null>(null);
+  const formFormatRef = useRef<HTMLDivElement | null>(null);
+  const formFormatMenuRef = useRef<HTMLDivElement | null>(null);
+  const formCalcRef = useRef<HTMLDivElement | null>(null);
+  const formCalcMenuRef = useRef<HTMLDivElement | null>(null);
   const spacingRef = useRef<HTMLDivElement | null>(null);
   const spacingMenuRef = useRef<HTMLDivElement | null>(null);
   const caseRef = useRef<HTMLDivElement | null>(null);
@@ -1454,6 +1524,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     fieldColorOpen ||
     formChoicesOpen ||
     formFlagsOpen ||
+    formFormatOpen ||
+    formCalcOpen ||
     spacingOpen ||
     caseOpen ||
     lineWidthOpen ||
@@ -1558,6 +1630,20 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         !formFlagsMenuRef.current?.contains(target)
       ) {
         setFormFlagsOpen(false);
+      }
+      if (
+        formFormatOpen &&
+        !formFormatRef.current?.contains(target) &&
+        !formFormatMenuRef.current?.contains(target)
+      ) {
+        setFormFormatOpen(false);
+      }
+      if (
+        formCalcOpen &&
+        !formCalcRef.current?.contains(target) &&
+        !formCalcMenuRef.current?.contains(target)
+      ) {
+        setFormCalcOpen(false);
       }
       if (
         spacingOpen &&
@@ -1681,6 +1767,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setFieldColorOpen(false);
         setFormChoicesOpen(false);
         setFormFlagsOpen(false);
+        setFormFormatOpen(false);
+        setFormCalcOpen(false);
         setSpacingOpen(false);
         setCaseOpen(false);
         setLineWidthOpen(false);
@@ -1717,6 +1805,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     fieldColorOpen,
     formChoicesOpen,
     formFlagsOpen,
+    formFormatOpen,
+    formCalcOpen,
     spacingOpen,
     caseOpen,
     lineWidthOpen,
@@ -1817,7 +1907,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     !isFormMode &&
     selectedAnnotations.length === 0 &&
     focusedFillFormField &&
-    isTextCapableFormFieldType(focusedFillFormField.type)
+    isTextCapableFormFieldType(focusedFillFormField.type) &&
+    focusedFillFormField.type !== 'form-button'
       ? focusedFillFormField
       : null;
 
@@ -1892,14 +1983,20 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     patch: Partial<AnnotationStyle>,
     formFieldPatch?: Partial<FormFieldConfig>
   ) => {
-    if (activeFillFormField && onUpdateFormFieldAnnotation) {
-      onUpdateFormFieldAnnotation(activeFillFormField.id, {
-        style: { ...activeFillFormField.style, ...patch },
-        ...(formFieldPatch
-          ? { formField: { ...(activeFillFormField.formField || {}), ...formFieldPatch } }
-          : {}),
-      });
-      return;
+    if (activeFillFormField) {
+      if (onApplyFillFormFieldStyle) {
+        onApplyFillFormFieldStyle(activeFillFormField.id, patch, formFieldPatch);
+        return;
+      }
+      if (onUpdateFormFieldAnnotation) {
+        onUpdateFormFieldAnnotation(activeFillFormField.id, {
+          style: { ...activeFillFormField.style, ...patch },
+          ...(formFieldPatch
+            ? { formField: { ...(activeFillFormField.formField || {}), ...formFieldPatch } }
+            : {}),
+        });
+        return;
+      }
     }
     if (
       singleSelected &&
@@ -2091,6 +2188,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           label: 'List Box',
           title: 'Form List Box — Click to activate, double-click to lock sticky mode',
         };
+      case 'form-button':
+        return {
+          icon: <MousePointerClick className="w-[17px] h-[17px]" />,
+          label: 'Button',
+          title: 'Form Pushbutton — Click to activate, double-click to lock sticky mode',
+        };
       case 'signature':
         return {
           icon: <PenTool className="w-[17px] h-[17px]" />,
@@ -2124,6 +2227,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     selectedAnnotations.length > 0
       ? selectedAnnotations.every((a) => a.type === 'form-checkbox' || a.type === 'form-radio')
       : formatTool === 'form-checkbox' || formatTool === 'form-radio';
+
+  const isOnlyFormFieldTarget =
+    !activeFillFormField &&
+    (selectedAnnotations.length > 0
+      ? selectedAnnotations.every((a) => isFormFieldType(a.type))
+      : Boolean(formatTool && isFormFieldType(formatTool)));
 
   const targetFormTextAnnot =
     activeFillFormField ||
@@ -5404,14 +5513,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
             {/* 2. BORDER & FILL SECTION — Dense 2-High Tool-Specific Presets + Color Palette Modal Trigger */}
             {!activeFillFormField && formatTool !== 'signature' && formatTool !== 'stamp' && (
-              <RibbonGroup
-                label={
-                  formatTool && isTextCapableFormFieldType(formatTool)
-                    ? 'Text Presets'
-                    : 'Border & Fill'
-                }
-                compact
-              >
+              <RibbonGroup label="Border & Fill" compact>
                 <div
                   className={`flex items-center gap-1 ${
                     colorPresetsDisabled ? 'opacity-40 pointer-events-none grayscale' : ''
@@ -5466,11 +5568,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     type="button"
                     disabled={colorPresetsDisabled}
                     onClick={onOpenPresetModal}
-                    title={
-                      formatTool === 'form-textfield'
-                        ? 'Text Style & Manage Presets'
-                        : 'Border & Fill Color Studio / Opacity / Manage Presets'
-                    }
+                    title="Border & Fill Color Studio / Opacity / Manage Presets"
                     className="flex flex-col items-center justify-center gap-0.5 w-[32px] h-[62px] rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700 text-slate-700 transition-colors shrink-0"
                   >
                     <Palette className="w-4 h-4" />
@@ -5480,8 +5578,218 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </RibbonGroup>
             )}
 
+            {/* 3B. FORM FIELD BORDER & FILL CONTROLS (Form Mode) */}
+            {!activeFillFormField &&
+              isFormMode &&
+              isOnlyFormFieldTarget &&
+              (() => {
+                const primaryFfAnnot =
+                  selectedAnnotations.find((a) => isFormFieldType(a.type)) || null;
+                const curBorderColor = effectiveStyle.strokeColor || 'transparent';
+                const curFillColor = effectiveStyle.fillColor || 'transparent';
+                const curBorderWidth =
+                  primaryFfAnnot?.formField?.borderWidth ?? effectiveStyle.strokeWidth ?? 0;
+                const curBorderStyle: FormBorderStyle =
+                  primaryFfAnnot?.formField?.borderStyle ??
+                  (effectiveStyle.lineStyle === 'dashed' ? 'dashed' : 'solid');
+                const borderColorNorm = curBorderColor.toUpperCase();
+                const fillColorNorm = curFillColor.toUpperCase();
+                const isStandardWidth = [0, 1, 2, 3].includes(curBorderWidth);
+
+                const applyBorderColor = (nextHex: string) => {
+                  if (nextHex === 'transparent') {
+                    applyRibbonStylePatch(
+                      {
+                        strokeColor: 'transparent',
+                        borderOpacity: 0,
+                        strokeWidth: 0,
+                      },
+                      { borderWidth: 0 }
+                    );
+                  } else {
+                    const nextWidth = curBorderWidth > 0 ? curBorderWidth : 1;
+                    const nextStyle: FormBorderStyle = curBorderStyle || 'solid';
+                    applyRibbonStylePatch(
+                      {
+                        strokeColor: nextHex,
+                        borderOpacity: 1,
+                        strokeWidth: nextWidth,
+                        lineStyle: nextStyle === 'dashed' ? 'dashed' : 'solid',
+                      },
+                      { borderWidth: nextWidth, borderStyle: nextStyle }
+                    );
+                  }
+                };
+
+                const applyFillColor = (nextHex: string) => {
+                  if (nextHex === 'transparent') {
+                    applyRibbonStylePatch({ fillColor: 'transparent', fillOpacity: 0 });
+                  } else {
+                    applyRibbonStylePatch({ fillColor: nextHex, fillOpacity: 1 });
+                  }
+                };
+
+                return (
+                  <RibbonGroup label="Border & Style">
+                    <div
+                      className={`flex flex-col justify-center gap-1 ${
+                        formatDisabled ? 'opacity-40 pointer-events-none' : ''
+                      }`}
+                    >
+                      {/* Row 1: Border Color + Border Width */}
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[10px] font-medium text-slate-500 w-9 shrink-0">
+                          Border
+                        </span>
+                        <button
+                          type="button"
+                          title="No Border (Transparent)"
+                          onClick={() => applyBorderColor('transparent')}
+                          className={`w-4 h-4 rounded-xs border text-[9px] font-bold flex items-center justify-center shrink-0 ${
+                            curBorderColor === 'transparent' || curBorderWidth <= 0
+                              ? 'ring-2 ring-blue-600 ring-offset-1 bg-white border-slate-400 text-red-600'
+                              : 'bg-white border-slate-300 text-slate-500 hover:border-slate-400'
+                          }`}
+                        >
+                          &times;
+                        </button>
+                        {['#0F172A', '#2563EB', '#DC2626', '#64748B'].map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => applyBorderColor(hex)}
+                            style={{ backgroundColor: hex }}
+                            title={`Border Color ${hex}`}
+                            className={`w-4 h-4 rounded-xs border shrink-0 ${
+                              curBorderWidth > 0 && borderColorNorm === hex
+                                ? 'ring-2 ring-blue-600 ring-offset-1'
+                                : 'border-slate-300'
+                            }`}
+                          />
+                        ))}
+                        <input
+                          type="color"
+                          aria-label="Custom Border Color"
+                          value={
+                            curBorderColor === 'transparent' ? '#0F172A' : curBorderColor
+                          }
+                          onChange={(e) => applyBorderColor(e.target.value.toUpperCase())}
+                          className="w-4 h-4 rounded border border-slate-300 cursor-pointer p-0 bg-white shrink-0"
+                        />
+                        <select
+                          aria-label="Border Width"
+                          title="AcroForm Border Width (/BS /W)"
+                          value={curBorderWidth}
+                          onChange={(e) => {
+                            const w = Number(e.target.value);
+                            if (!Number.isFinite(w)) return;
+                            if (w <= 0) {
+                              applyRibbonStylePatch(
+                                { strokeWidth: 0, borderOpacity: 0 },
+                                { borderWidth: 0 }
+                              );
+                            } else {
+                              const nextStroke =
+                                curBorderColor === 'transparent' ? '#0F172A' : curBorderColor;
+                              const nextStyle: FormBorderStyle = curBorderStyle || 'solid';
+                              applyRibbonStylePatch(
+                                {
+                                  strokeColor: nextStroke,
+                                  borderOpacity: 1,
+                                  strokeWidth: w,
+                                  lineStyle: nextStyle === 'dashed' ? 'dashed' : 'solid',
+                                },
+                                { borderWidth: w, borderStyle: nextStyle }
+                              );
+                            }
+                          }}
+                          className="h-[22px] px-1 text-[10.5px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                        >
+                          {!isStandardWidth && (
+                            <option value={curBorderWidth}>{curBorderWidth} pt</option>
+                          )}
+                          <option value={0}>0 pt</option>
+                          <option value={1}>1 pt</option>
+                          <option value={2}>2 pt</option>
+                          <option value={3}>3 pt</option>
+                        </select>
+                      </div>
+
+                      {/* Row 2: Fill Color + Border Style */}
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[10px] font-medium text-slate-500 w-9 shrink-0">
+                          Fill
+                        </span>
+                        <button
+                          type="button"
+                          title="No Fill (Transparent)"
+                          onClick={() => applyFillColor('transparent')}
+                          className={`w-4 h-4 rounded-xs border text-[9px] font-bold flex items-center justify-center shrink-0 ${
+                            curFillColor === 'transparent'
+                              ? 'ring-2 ring-blue-600 ring-offset-1 bg-white border-slate-400 text-red-600'
+                              : 'bg-white border-slate-300 text-slate-500 hover:border-slate-400'
+                          }`}
+                        >
+                          &times;
+                        </button>
+                        {['#FFFFFF', '#EFF6FF', '#FEF9C3', '#F1F5F9'].map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => applyFillColor(hex)}
+                            style={{ backgroundColor: hex }}
+                            title={`Fill Color ${hex}`}
+                            className={`w-4 h-4 rounded-xs border shrink-0 ${
+                              fillColorNorm === hex
+                                ? 'ring-2 ring-blue-600 ring-offset-1'
+                                : 'border-slate-300'
+                            }`}
+                          />
+                        ))}
+                        <input
+                          type="color"
+                          aria-label="Custom Fill Color"
+                          value={curFillColor === 'transparent' ? '#FFFFFF' : curFillColor}
+                          onChange={(e) => applyFillColor(e.target.value.toUpperCase())}
+                          className="w-4 h-4 rounded border border-slate-300 cursor-pointer p-0 bg-white shrink-0"
+                        />
+                        <select
+                          aria-label="Border Style"
+                          title="AcroForm Border Style (/BS /S)"
+                          value={curBorderStyle}
+                          onChange={(e) => {
+                            const nextStyle = e.target.value as FormBorderStyle;
+                            const nextWidth = curBorderWidth > 0 ? curBorderWidth : 1;
+                            const nextStroke =
+                              curBorderColor === 'transparent' ? '#0F172A' : curBorderColor;
+                            applyRibbonStylePatch(
+                              {
+                                strokeColor: nextStroke,
+                                borderOpacity: 1,
+                                strokeWidth: nextWidth,
+                                lineStyle: nextStyle === 'dashed' ? 'dashed' : 'solid',
+                              },
+                              { borderWidth: nextWidth, borderStyle: nextStyle }
+                            );
+                          }}
+                          className="h-[22px] px-1 text-[10.5px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                        >
+                          <option value="solid">Solid</option>
+                          <option value="dashed">Dashed</option>
+                          <option value="beveled">Beveled</option>
+                          <option value="inset">Inset</option>
+                          <option value="underline">Underline</option>
+                        </select>
+                      </div>
+                    </div>
+                  </RibbonGroup>
+                );
+              })()}
+
             {/* 3. LINE STYLE SECTION — Line Thickness (top) + Line Style (bottom) */}
-            {formatTool !== 'signature' &&
+            {!activeFillFormField &&
+              !isOnlyFormFieldTarget &&
+              formatTool !== 'signature' &&
               formatTool !== 'stamp' &&
               (!ctx.hasContext || ctx.showLineWidth || ctx.showLineStyle) && (
               <RibbonGroup label="Line Style">
@@ -6211,7 +6519,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           })
                         }
                       />
-                      {!isOnlyFormTextField && (
+                      {(!isOnlyFormTextField ||
+                        Boolean(
+                          activeFillFormField?.type === 'form-textfield' &&
+                            activeFillFormField.formField?.richText
+                        )) && (
                         <IconToggleBtn
                           icon={<Underline className="w-3.5 h-3.5" />}
                           title="Underline"
@@ -7266,11 +7578,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     </div>
                   </RibbonGroup>
 
-                  {/* 7B. FIELD VALUE / CHOICES */}
+                  {/* 7B. FIELD VALUE / CHOICES / BUTTON ACTION */}
                   <RibbonGroup
                     label={
-                      singleSelected.type === 'form-dropdown' ||
-                      singleSelected.type === 'form-listbox'
+                      singleSelected.type === 'form-button'
+                        ? 'Button Action'
+                        : singleSelected.type === 'form-dropdown' ||
+                          singleSelected.type === 'form-listbox'
                         ? 'Choices & Default'
                         : 'Field Value'
                     }
@@ -7602,6 +7916,105 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           </label>
                         </>
                       )}
+
+                      {singleSelected.type === 'form-button' && (() => {
+                        const actionType: FormButtonActionType = ff.buttonActionType ?? 'none';
+                        const isHezCreatedButton = ff.originalFlags === undefined;
+                        return (
+                          <>
+                            <div className="flex items-center gap-1.5">
+                              <label
+                                className="flex items-center gap-1 text-[10px] font-medium text-slate-600"
+                                title="Button label caption (/MK /CA)"
+                              >
+                                <span className="shrink-0">Caption</span>
+                                <input
+                                  type="text"
+                                  value={ff.buttonCaption ?? ''}
+                                  onChange={(e) =>
+                                    updateSelectedFormField({ buttonCaption: e.target.value })
+                                  }
+                                  placeholder="Button"
+                                  className="w-24 h-[22px] px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                                />
+                              </label>
+                              <label
+                                className="flex items-center gap-1 text-[10px] font-medium text-slate-600"
+                                title="Click action executed in Fill Mode and exported as PDF /A action"
+                              >
+                                <span className="shrink-0">Action</span>
+                                <select
+                                  value={actionType}
+                                  onChange={(e) => {
+                                    const nextAction = e.target.value as FormButtonActionType;
+                                    const autoScreenOnly =
+                                      isHezCreatedButton &&
+                                      (nextAction === 'reset' || nextAction === 'print');
+                                    updateSelectedFormField({
+                                      buttonActionType: nextAction,
+                                      ...(autoScreenOnly ? { noPrint: true } : {}),
+                                      ...(nextAction === 'goto' && !ff.buttonActionPage
+                                        ? { buttonActionPage: 1 }
+                                        : {}),
+                                    });
+                                  }}
+                                  className="w-24 h-[22px] px-1 text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                                >
+                                  <option value="none">None</option>
+                                  <option value="reset">Reset Form</option>
+                                  <option value="print">Print</option>
+                                  <option value="uri">Open URL</option>
+                                  <option value="goto">Go to Page</option>
+                                </select>
+                              </label>
+                            </div>
+
+                            {actionType === 'uri' && (
+                              <label
+                                className="flex items-center gap-1 text-[10px] font-medium text-slate-600"
+                                title="External URL (http://, https://, or mailto:)"
+                              >
+                                <span className="shrink-0">URL</span>
+                                <input
+                                  type="text"
+                                  value={ff.buttonActionUrl ?? ''}
+                                  onChange={(e) =>
+                                    updateSelectedFormField({ buttonActionUrl: e.target.value })
+                                  }
+                                  placeholder="https://example.com or mailto:..."
+                                  className="flex-1 min-w-[160px] h-[22px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                                />
+                              </label>
+                            )}
+
+                            {actionType === 'goto' && (
+                              <label
+                                className="flex items-center gap-1 text-[10px] font-medium text-slate-600"
+                                title="Target page number (1-based)"
+                              >
+                                <span className="shrink-0">Target Page</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={Math.max(1, numPages || 999)}
+                                  value={ff.buttonActionPage ?? 1}
+                                  onChange={(e) => {
+                                    const parsed = parseInt(e.target.value, 10);
+                                    const clamped = Number.isFinite(parsed)
+                                      ? Math.max(1, Math.min(Math.max(1, numPages || 999), parsed))
+                                      : 1;
+                                    updateSelectedFormField({ buttonActionPage: clamped });
+                                  }}
+                                  className="w-16 h-[22px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                                />
+                                <span className="text-[10px] text-slate-400">
+                                  / {Math.max(1, numPages || 1)}
+                                </span>
+                              </label>
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
                   </RibbonGroup>
                 </>
@@ -7661,13 +8074,178 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   }
                 };
 
+                const isSingleTextField =
+                  isSingleFormField && primaryFormField.type === 'form-textfield';
+                const formatBadge = isSingleTextField
+                  ? getFormatBadgeLabel(primaryFormField.formField?.formatRule)
+                  : null;
+                const calcBadge = isSingleTextField
+                  ? getCalcBadgeLabel(primaryFormField.formField?.calculationRule)
+                  : null;
+
                 return (
-                  <RibbonGroup label="Field Flags" isLast>
+                  <RibbonGroup label={isSingleTextField ? 'Field Rules & Flags' : 'Field Flags'} isLast>
                     <div className="flex items-center gap-1.5">
+                      {isSingleTextField && (
+                        <>
+                          {/* Format & Validation Popover */}
+                          <div ref={formFormatRef} className="relative">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                setFormFlagsOpen(false);
+                                setFormCalcOpen(false);
+                                setFormFormatPos(computeFixedPos(e.currentTarget, 328));
+                                setFormFormatOpen((v) => !v);
+                              }}
+                              title="Configure display format & range validation (/AA /F, /K, /V)"
+                              className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
+                                formFormatOpen
+                                  ? 'bg-blue-600 border-blue-600 text-white'
+                                  : formatBadge
+                                  ? 'bg-blue-50/80 border-blue-300 text-blue-800 hover:bg-blue-100'
+                                  : 'border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700'
+                              }`}
+                            >
+                              <Hash className="w-3.5 h-3.5 shrink-0" />
+                              <span className="flex items-center gap-0.5 max-w-[106px]">
+                                <span className="truncate">
+                                  {formatBadge ? `Format: ${formatBadge}` : 'Format'}
+                                </span>
+                                <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                              </span>
+                            </button>
+
+                            <OverlayPortal id="ribbon-form-format-popover" open={formFormatOpen}>
+                              {({ zIndex, bringToFront }) => (
+                                <div
+                                  ref={formFormatMenuRef}
+                                  data-ribbon-popover="true"
+                                  onMouseDownCapture={handleToolbarMouseDownCapture}
+                                  onPointerDownCapture={bringToFront}
+                                  style={{
+                                    top: formFormatPos.top,
+                                    left: formFormatPos.left,
+                                    zIndex,
+                                  }}
+                                  className="fixed w-[328px] bg-white border border-slate-200 rounded-md shadow-2xl overflow-hidden text-xs text-slate-800"
+                                >
+                                  <div className="flex items-center justify-between px-3 py-2 border-b border-slate-100 bg-slate-50/80">
+                                    <span className="text-[11px] font-semibold text-slate-800">
+                                      Format &amp; Validation
+                                    </span>
+                                    <span className="text-[10px] font-mono text-slate-500">
+                                      /AA /F /K /V
+                                    </span>
+                                  </div>
+                                  <div className="max-h-[380px] overflow-y-auto p-3">
+                                    <FormFormatCalcControls
+                                      fieldName={primaryFormField.fieldName}
+                                      formField={primaryFormField.formField}
+                                      allAnnotations={allAnnotations}
+                                      calculationOrder={calculationOrder}
+                                      onChangeCalculationOrder={onChangeCalculationOrder}
+                                      onChangeFormField={(patch) => {
+                                        if (!onUpdateFormFieldAnnotation) return;
+                                        onUpdateFormFieldAnnotation(primaryFormField.id, {
+                                          formField: {
+                                            ...(primaryFormField.formField || {}),
+                                            ...patch,
+                                          },
+                                        });
+                                      }}
+                                      section="format"
+                                      compact
+                                    />
+                                  </div>
+                                </div>
+                              )}
+                            </OverlayPortal>
+                          </div>
+
+                          {/* Auto-Calculation & /CO Popover */}
+                          <div ref={formCalcRef} className="relative">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                setFormFlagsOpen(false);
+                                setFormFormatOpen(false);
+                                setFormCalcPos(computeFixedPos(e.currentTarget, 336));
+                                setFormCalcOpen((v) => !v);
+                              }}
+                              title="Configure auto-calculation & calculation order (/AA /C, /CO)"
+                              className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
+                                formCalcOpen
+                                  ? 'bg-blue-600 border-blue-600 text-white'
+                                  : calcBadge
+                                  ? 'bg-emerald-50/80 border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+                                  : 'border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700'
+                              }`}
+                            >
+                              <Calculator className="w-3.5 h-3.5 shrink-0" />
+                              <span className="flex items-center gap-0.5 max-w-[112px]">
+                                <span className="truncate">
+                                  {calcBadge ? `Calc: ${calcBadge}` : 'Calculate'}
+                                </span>
+                                <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                              </span>
+                            </button>
+
+                            <OverlayPortal id="ribbon-form-calc-popover" open={formCalcOpen}>
+                              {({ zIndex, bringToFront }) => (
+                                <div
+                                  ref={formCalcMenuRef}
+                                  data-ribbon-popover="true"
+                                  onMouseDownCapture={handleToolbarMouseDownCapture}
+                                  onPointerDownCapture={bringToFront}
+                                  style={{
+                                    top: formCalcPos.top,
+                                    left: formCalcPos.left,
+                                    zIndex,
+                                  }}
+                                  className="fixed w-[336px] bg-white border border-slate-200 rounded-md shadow-2xl overflow-hidden text-xs text-slate-800"
+                                >
+                                  <div className="flex items-center justify-between px-3 py-2 border-b border-slate-100 bg-slate-50/80">
+                                    <span className="text-[11px] font-semibold text-slate-800">
+                                      Auto-Calculation
+                                    </span>
+                                    <span className="text-[10px] font-mono text-slate-500">
+                                      /AA /C &amp; /CO
+                                    </span>
+                                  </div>
+                                  <div className="max-h-[400px] overflow-y-auto p-3">
+                                    <FormFormatCalcControls
+                                      fieldName={primaryFormField.fieldName}
+                                      formField={primaryFormField.formField}
+                                      allAnnotations={allAnnotations}
+                                      calculationOrder={calculationOrder}
+                                      onChangeCalculationOrder={onChangeCalculationOrder}
+                                      onChangeFormField={(patch) => {
+                                        if (!onUpdateFormFieldAnnotation) return;
+                                        onUpdateFormFieldAnnotation(primaryFormField.id, {
+                                          formField: {
+                                            ...(primaryFormField.formField || {}),
+                                            ...patch,
+                                          },
+                                        });
+                                      }}
+                                      section="calculate"
+                                      compact
+                                    />
+                                  </div>
+                                </div>
+                              )}
+                            </OverlayPortal>
+                          </div>
+                        </>
+                      )}
+
                       <div ref={formFlagsRef} className="relative">
                         <button
                           type="button"
                           onClick={(e) => {
+                            setFormFormatOpen(false);
+                            setFormCalcOpen(false);
                             setFormFlagsPos(computeFixedPos(e.currentTarget, 316));
                             setFormFlagsOpen((v) => !v);
                           }}
@@ -8233,6 +8811,103 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 }
                 onDoubleClick={() => onLockTool('form-listbox', { keepCurrentTab: true })}
               />
+              <LargeRibbonButton
+                icon={<MousePointerClick className="w-[18px] h-[18px]" />}
+                label="Button"
+                title="Create Interactive Pushbutton (Reset, Print, Open URL, or Go to Page; double-click to lock)"
+                active={activeTool === 'form-button'}
+                locked={lockedTool === 'form-button'}
+                onClick={(e) =>
+                  onSelectTool('form-button', e.detail >= 2, { keepCurrentTab: true })
+                }
+                onDoubleClick={() => onLockTool('form-button', { keepCurrentTab: true })}
+              />
+            </RibbonGroup>
+
+            <RibbonGroup label="Tab Order">
+              <LargeRibbonButton
+                icon={<ListOrdered className="w-[18px] h-[18px]" />}
+                label="Tab Order"
+                title="Interactive Tab Order tool — Click a field or drag a box over fields to assign sequential tab numbers"
+                active={tabOrderToolActive}
+                disabled={isBusy}
+                onClick={() => onToggleTabOrderTool?.()}
+              />
+              <div className="flex flex-col justify-center gap-1 h-[60px]">
+                <div className="flex items-center gap-1">
+                  <div
+                    className="inline-flex rounded border border-slate-300 bg-slate-50 overflow-hidden"
+                    title="Page Tab Order mode (/Tabs): Row (left-to-right), Column (top-to-bottom), or Manual custom sequence"
+                  >
+                    {(
+                      [
+                        { id: 'R', label: 'Row' },
+                        { id: 'C', label: 'Column' },
+                        { id: 'manual', label: 'Manual' },
+                      ] as Array<{ id: PageTabOrderMode; label: string }>
+                    ).map((opt) => {
+                      const active = currentPageTabOrderMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => onChangeCurrentPageTabOrderMode?.(opt.id)}
+                          className={`px-2 h-[22px] text-[10.5px] font-medium transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-700 hover:bg-slate-200/70'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    title={`Apply "${
+                      currentPageTabOrderMode === 'R'
+                        ? 'Row'
+                        : currentPageTabOrderMode === 'C'
+                        ? 'Column'
+                        : 'Manual'
+                    }" tab order mode to all pages in this document`}
+                    onClick={() => onApplyTabOrderModeToAllPages?.(currentPageTabOrderMode)}
+                    className="px-1.5 h-[22px] rounded border border-slate-300 bg-white hover:bg-slate-100 text-[10px] font-medium text-slate-700 whitespace-nowrap transition-colors cursor-pointer"
+                  >
+                    Apply to All
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    title="Switch current page to Manual mode and clear all fields on this page to End so you can box-number cleanly from 1"
+                    onClick={() => onClearCurrentPageTabOrder?.()}
+                    className="inline-flex items-center gap-1 px-2 h-[22px] rounded border border-slate-300 bg-white hover:bg-rose-50 hover:border-rose-300 hover:text-rose-700 text-[10.5px] font-medium text-slate-700 transition-colors cursor-pointer"
+                  >
+                    <Eraser className="w-3 h-3" />
+                    <span>Clear Page</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    title="Preview tab order badges on all form fields"
+                    onClick={() => onToggleShowTabNumbers?.()}
+                    className={`inline-flex items-center gap-1 px-2 h-[22px] rounded border text-[10.5px] font-medium transition-colors cursor-pointer ${
+                      showTabNumbers || tabOrderToolActive
+                        ? 'bg-indigo-50 border-indigo-400 text-indigo-700'
+                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Eye className="w-3 h-3" />
+                    <span>Show Numbers</span>
+                  </button>
+                </div>
+              </div>
             </RibbonGroup>
 
             <RibbonGroup label="Default Values">

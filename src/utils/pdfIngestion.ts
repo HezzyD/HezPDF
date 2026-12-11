@@ -4,13 +4,19 @@ import {
   PDFDocument,
   PDFName,
   PDFNumber,
+  PDFRawStream,
   PDFRef,
+  PDFStream,
+  decodePDFRawStream,
 } from 'pdf-lib';
 import {
   AnnotationStyle,
+  FormBorderStyle,
   FormCheckMarkStyle,
   FormChoiceOption,
   FormFieldConfig,
+  FormRawAaScripts,
+  PageTabOrderMode,
   PdfAnnotation,
   RichTextRun,
   TextAlignment,
@@ -30,9 +36,15 @@ import {
   parsePdfColorArray,
   parseRichContent,
 } from './pdfAnnotationParser';
-import { rotateAnnotationsForPages } from './pdfOperations';
-import { normalizeRuns } from './richText';
-import { STANDARD_PDF_FONT_HELVETICA } from './styleCapabilities';
+import { inspectManagedPdfPushbutton, rotateAnnotationsForPages } from './pdfOperations';
+import {
+  isStandardAcrobatScript,
+  parseAcrobatCalculateScript,
+  parseAcrobatFormatScript,
+  parseAcrobatValidateScript,
+} from './formFieldFormatters';
+import { normalizeRuns, runsToPlainText } from './richText';
+import { isFormFieldType, STANDARD_PDF_FONT_HELVETICA } from './styleCapabilities';
 import { resolveProprietarySymbolGlyph } from './stampSymbols';
 import { fitImportedTypewriterBox } from './typewriterLayout';
 
@@ -106,6 +118,10 @@ function hasAnyRunStyleOverride(runs: RichTextRun[]): boolean {
 export interface PdfIngestionResult {
   cleanedBytes: Uint8Array;
   ingestedAnnotations: PdfAnnotation[];
+  hasXfaForm?: boolean;
+  pageTabOrders?: Record<number, PageTabOrderMode>;
+  calculationOrder?: string[];
+  hasCustomFormJs?: boolean;
 }
 
 /**
@@ -203,15 +219,122 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
       return undefined;
     };
 
+    const decodePdfStringOrStream = (val: unknown): string => {
+      const resolved = resolve(val);
+      if (resolved instanceof PDFRawStream) {
+        try {
+          const bytes = decodePDFRawStream(resolved).decode();
+          if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+            return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+          }
+          if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+            return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+          }
+          return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        } catch {
+          return '';
+        }
+      }
+      if (resolved instanceof PDFStream) {
+        try {
+          return new TextDecoder('utf-8', { fatal: false }).decode(resolved.getContents());
+        } catch {
+          return '';
+        }
+      }
+      return decodePdfTextRaw(resolved);
+    };
+
     const acroForm = resolve(pdfDoc.catalog.get(PDFName.of('AcroForm')));
+    const hasXfaForm = Boolean(
+      acroForm instanceof PDFDict && acroForm.get(PDFName.of('XFA'))
+    );
     const acroFormFontMap =
       acroForm instanceof PDFDict
         ? extractFontResourceMap(acroForm.get(PDFName.of('DR')), resolve)
         : new Map<string, string>();
+    const calculationOrder: string[] = [];
+    if (acroForm instanceof PDFDict) {
+      const coArr = resolve(acroForm.get(PDFName.of('CO')));
+      if (coArr instanceof PDFArray) {
+        const seenCo = new Set<string>();
+        for (let ci = 0; ci < coArr.size(); ci++) {
+          const coEntry = resolve(coArr.get(ci));
+          if (coEntry instanceof PDFDict) {
+            const qName = getFullQualifiedFieldName(coEntry);
+            if (qName && !seenCo.has(qName)) {
+              seenCo.add(qName);
+              calculationOrder.push(qName);
+            }
+          }
+        }
+      }
+    }
+    let hasCustomFormJs = false;
     let hasRemainingSigWidget = false;
+    const pageTabOrders: Record<number, PageTabOrderMode> = {};
+
+    const extractWidgetAaMeta = (widgetDict: PDFDict): Partial<FormFieldConfig> => {
+      // Collect /AA from widget and ancestors (child overrides parent per key)
+      const chain: PDFDict[] = [];
+      const visited = new Set<PDFDict>();
+      let curr: PDFDict | undefined = widgetDict;
+      let depth = 0;
+      while (curr && !visited.has(curr) && depth < 16) {
+        visited.add(curr);
+        const aaObj = resolve(curr.get(PDFName.of('AA')));
+        if (aaObj instanceof PDFDict) {
+          chain.push(aaObj);
+        }
+        const parent = resolve(curr.get(PDFName.of('Parent')));
+        curr = parent instanceof PDFDict ? parent : undefined;
+        depth++;
+      }
+      if (chain.length === 0) return {};
+
+      const rawAaScripts: FormRawAaScripts = {};
+      const keys: Array<'F' | 'K' | 'V' | 'C'> = ['F', 'K', 'V', 'C'];
+      for (const k of keys) {
+        for (const aaDict of chain) {
+          const actionObj = resolve(aaDict.get(PDFName.of(k)));
+          if (!(actionObj instanceof PDFDict)) continue;
+          const actionType = readNameStr(actionObj.get(PDFName.of('S')));
+          const jsRaw = actionObj.get(PDFName.of('JS'));
+          if ((actionType === 'JavaScript' || jsRaw !== undefined) && jsRaw !== undefined) {
+            const jsStr = decodePdfStringOrStream(jsRaw);
+            if (jsStr.trim().length > 0) {
+              rawAaScripts[k] = jsStr;
+              if (!isStandardAcrobatScript(jsStr)) {
+                hasCustomFormJs = true;
+              }
+            }
+            break;
+          }
+        }
+      }
+
+      if (Object.keys(rawAaScripts).length === 0) return {};
+
+      const formatRule = rawAaScripts.F ? parseAcrobatFormatScript(rawAaScripts.F) : null;
+      const validationRule = rawAaScripts.V ? parseAcrobatValidateScript(rawAaScripts.V) : null;
+      const calculationRule = rawAaScripts.C ? parseAcrobatCalculateScript(rawAaScripts.C) : null;
+
+      return {
+        rawAaScripts,
+        ...(formatRule ? { formatRule } : {}),
+        ...(validationRule ? { validationRule } : {}),
+        ...(calculationRule ? { calculationRule } : {}),
+      };
+    };
 
     pages.forEach((page, pIdx) => {
       const pageNumber = pIdx + 1;
+      const rawTabsName = readNameStr(page.node.get(PDFName.of('Tabs')));
+      const pageTabMode: PageTabOrderMode =
+        rawTabsName === 'R' ? 'R' : rawTabsName === 'C' ? 'C' : 'manual';
+      pageTabOrders[pageNumber] = pageTabMode;
+      let manualTabSeq = 0;
+
       const annotsRaw = resolve(page.node.get(PDFName.of('Annots')));
       if (!(annotsRaw instanceof PDFArray) || annotsRaw.size() === 0) return;
 
@@ -336,9 +459,11 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
           continue;
         }
 
-        // Skip Hidden (bit 2) and NoView (bit 6 / value 32) annotations
-        const annotFlags = readOptionalNumber(dict.get(PDFName.of('F'))) ?? 0;
-        if ((annotFlags & 2) !== 0 || (annotFlags & 32) !== 0) {
+        // Skip Hidden (bit 2) and NoView (bit 6 / value 32) non-Widget annotations;
+        // Widget form fields ingest their /F flags into FormFieldConfig instead of being dropped.
+        const rawAnnotF = readOptionalNumber(dict.get(PDFName.of('F')));
+        const annotFlags = rawAnnotF ?? 0;
+        if (subtype !== 'Widget' && ((annotFlags & 2) !== 0 || (annotFlags & 32) !== 0)) {
           remainingRefs.push(rawEntry);
           continue;
         }
@@ -346,7 +471,8 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
 
         const ft = readNameStr(getInheritable(dict, 'FT'));
         if (ft === 'Sig') {
-          pageModified = true;
+          hasRemainingSigWidget = true;
+          remainingRefs.push(rawEntry);
           continue;
         }
 
@@ -1225,6 +1351,24 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             mkCaStr = decodePdfTextNormalized(mkDict.get(PDFName.of('CA')));
           }
 
+          const bsDict = resolve(dict.get(PDFName.of('BS')));
+          let rawBsWidth: number | undefined;
+          let parsedFormBorderStyle: FormBorderStyle | undefined;
+          if (bsDict instanceof PDFDict) {
+            rawBsWidth = readOptionalNumber(bsDict.get(PDFName.of('W')));
+            const bsStyleName = readNameStr(bsDict.get(PDFName.of('S')));
+            if (bsStyleName === 'S') parsedFormBorderStyle = 'solid';
+            else if (bsStyleName === 'D') parsedFormBorderStyle = 'dashed';
+            else if (bsStyleName === 'B') parsedFormBorderStyle = 'beveled';
+            else if (bsStyleName === 'I') parsedFormBorderStyle = 'inset';
+            else if (bsStyleName === 'U') parsedFormBorderStyle = 'underline';
+          }
+          if (!parsedFormBorderStyle && borderInfo.lineStyle === 'dashed') {
+            parsedFormBorderStyle = 'dashed';
+          }
+          const explicitBsOrBorderWidth =
+            rawBsWidth !== undefined ? rawBsWidth : borderInfo.explicitWidth;
+
           const resolvedStrokeColor = hasExplicitEmptyBorder
             ? 'transparent'
             : mkBorderHex || 'transparent';
@@ -1232,9 +1376,26 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
           const resolvedStrokeWidth =
             resolvedStrokeColor === 'transparent'
               ? 0
-              : borderInfo.explicitWidth !== undefined
-              ? borderInfo.explicitWidth
-              : 1;
+              : explicitBsOrBorderWidth !== undefined
+                ? Math.max(0, explicitBsOrBorderWidth)
+                : 1;
+          const resolvedFormBorderStyle: FormBorderStyle | undefined =
+            resolvedStrokeWidth > 0 ? parsedFormBorderStyle || 'solid' : parsedFormBorderStyle;
+
+          const annotVisibilityFlags = {
+            hidden: Boolean(annotFlags & (1 << 1)),
+            noPrint: rawAnnotF !== undefined ? !Boolean(annotFlags & (1 << 2)) : false,
+            noView: Boolean(annotFlags & (1 << 5)),
+            annotLocked: Boolean(annotFlags & (1 << 7)),
+            ...(rawAnnotF !== undefined ? { originalAnnotFlags: rawAnnotF } : {}),
+          };
+          const widgetBorderMeta = {
+            ...(resolvedStrokeWidth > 0 || explicitBsOrBorderWidth !== undefined
+              ? { borderWidth: resolvedStrokeWidth }
+              : {}),
+            ...(resolvedFormBorderStyle ? { borderStyle: resolvedFormBorderStyle } : {}),
+          };
+          const widgetAaMeta = extractWidgetAaMeta(dict);
 
           if (ft === 'Tx') {
             const maxLenNum = readOptionalNumber(getInheritable(dict, 'MaxLen'));
@@ -1243,6 +1404,13 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             const qVal = readOptionalNumber(getInheritable(dict, 'Q')) ?? 0;
             const textAlign: TextAlignment =
               qVal === 1 ? 'center' : qVal === 2 ? 'right' : 'left';
+
+            const rvRaw = getInheritable(dict, 'RV');
+            const richTextValue = rvRaw !== undefined ? decodePdfStringOrStream(rvRaw) : '';
+            const dsRaw = getInheritable(dict, 'DS');
+            const defaultStyle = dsRaw !== undefined ? decodePdfStringOrStream(dsRaw) : '';
+            const dsCss = defaultStyle ? parseCssStyleDeclarations(defaultStyle) : {};
+            const rvParsed = richTextValue ? parseRichContent(richTextValue, dsCss) : null;
 
             const widgetCcw =
               mkRotCcw !== undefined
@@ -1263,6 +1431,11 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               fileSelect: Boolean(ffFlags & (1 << 20)),
               doNotSpellCheck: Boolean(ffFlags & (1 << 22)),
               richText: Boolean(ffFlags & (1 << 25)),
+              ...annotVisibilityFlags,
+              ...widgetBorderMeta,
+              ...widgetAaMeta,
+              ...(richTextValue ? { richTextValue, richTextDirty: false } : {}),
+              ...(defaultStyle ? { defaultStyle } : {}),
               ...(maxLength !== undefined ? { maxLength } : {}),
               ...(defaultVal ? { defaultValue: defaultVal } : {}),
               ...(tooltipVal ? { tooltip: tooltipVal } : {}),
@@ -1272,6 +1445,46 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               ...(daRaw ? { originalDa: daRaw } : {}),
             };
 
+            const txStyle = makeStyle({
+              strokeColor: resolvedStrokeColor,
+              fillColor: resolvedFillColor,
+              borderOpacity:
+                resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
+              fillOpacity: resolvedFillColor === 'transparent' ? 0 : 1,
+              strokeWidth: resolvedStrokeWidth,
+              lineStyle: resolvedFormBorderStyle === 'dashed' ? 'dashed' : 'solid',
+              fontSize:
+                daStyle.shrinkToFit === true
+                  ? 0
+                  : daStyle.fontSize || dsCss.fontSize || apInfo.dominantTextFontSizePt || 11,
+              fontFamily:
+                daStyle.fontFamily ||
+                dsCss.fontFamily ||
+                apInfo.dominantFontFamily ||
+                STANDARD_PDF_FONT_HELVETICA,
+              fontWeight:
+                daStyle.fontWeight || dsCss.fontWeight || apInfo.dominantFontWeight || 'normal',
+              fontStyle:
+                daStyle.fontStyle || dsCss.fontStyle || apInfo.dominantFontStyle || 'normal',
+              textColor:
+                daStyle.textColor || dsCss.textColor || apInfo.dominantTextColor || '#0F172A',
+              textAlign: rvParsed?.textAlign || dsCss.textAlign || textAlign,
+              verticalAlign: multiline ? 'top' : 'middle',
+            });
+
+            let resolvedTxText = fieldVal || defaultVal || '';
+            let resolvedTxRuns: RichTextRun[] | undefined;
+            if (rvParsed && rvParsed.runs.length > 0) {
+              const normalizedRvRuns = normalizeRuns(rvParsed.runs, txStyle);
+              const rvPlain = runsToPlainText(normalizedRvRuns);
+              if (rvPlain) {
+                resolvedTxText = rvPlain;
+              }
+              if (hasAnyRunStyleOverride(normalizedRvRuns)) {
+                resolvedTxRuns = normalizedRvRuns;
+              }
+            }
+
             created = {
               id: nextId(),
               type: 'form-textfield',
@@ -1279,35 +1492,82 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               ...baseRect,
               ...(widgetCwRot !== 0 ? { rotation: widgetCwRot } : {}),
               fieldName: fieldName || `Field_${seq}`,
-              text: fieldVal || defaultVal || '',
-              textAlign,
+              text: resolvedTxText,
+              ...(resolvedTxRuns ? { runs: resolvedTxRuns } : {}),
+              textAlign: txStyle.textAlign || textAlign,
               formField,
-              style: makeStyle({
-                strokeColor: resolvedStrokeColor,
-                fillColor: resolvedFillColor,
-                borderOpacity:
-                  resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
-                fillOpacity: resolvedFillColor === 'transparent' ? 0 : 1,
-                strokeWidth: resolvedStrokeWidth,
-                lineStyle: borderInfo.lineStyle || 'solid',
-                fontSize:
-                  daStyle.shrinkToFit === true
-                    ? 0
-                    : daStyle.fontSize || apInfo.dominantTextFontSizePt || 11,
-                fontFamily:
-                  daStyle.fontFamily || apInfo.dominantFontFamily || STANDARD_PDF_FONT_HELVETICA,
-                fontWeight: daStyle.fontWeight || apInfo.dominantFontWeight || 'normal',
-                fontStyle: daStyle.fontStyle || apInfo.dominantFontStyle || 'normal',
-                textColor: daStyle.textColor || apInfo.dominantTextColor || '#0F172A',
-                textAlign,
-                verticalAlign: multiline ? 'top' : 'middle',
-              }),
+              style: txStyle,
               createdAt: baseTime + seq,
             };
           } else if (ft === 'Btn') {
-            // Preserve Pushbutton fields (bit 17 -> 1 << 16) untouched in the PDF
             const isPushbutton = Boolean(ffFlags & (1 << 16));
-            if (!isPushbutton) {
+            if (isPushbutton) {
+              // Safely ingest ONLY pushbuttons with no custom icon (/MK /I) and empty or supported standard action
+              const inspectedBtn = inspectManagedPdfPushbutton(dict, pdfDoc, pages);
+              if (inspectedBtn.managed) {
+                const qVal = readOptionalNumber(getInheritable(dict, 'Q')) ?? 1;
+                const textAlign: TextAlignment =
+                  qVal === 0 ? 'left' : qVal === 2 ? 'right' : 'center';
+                const widgetCcw =
+                  mkRotCcw !== undefined
+                    ? normalizeOrthoDeg(mkRotCcw)
+                    : apInfo.dominantTextCcwDeg ?? (isNoRotate && pageRot !== 0 ? pageRot : 0);
+                const widgetCwRot = normalizeOrthoDeg(-widgetCcw);
+
+                const formField: FormFieldConfig = {
+                  shrinkToFit: daStyle.shrinkToFit === true,
+                  readOnly: Boolean(ffFlags & (1 << 0)),
+                  required: Boolean(ffFlags & (1 << 1)),
+                  noExport: Boolean(ffFlags & (1 << 2)),
+                  ...annotVisibilityFlags,
+                  ...widgetBorderMeta,
+                  ...widgetAaMeta,
+                  buttonCaption: mkCaStr || fieldVal || 'Button',
+                  buttonActionType: inspectedBtn.actionType,
+                  ...(inspectedBtn.url !== undefined ? { buttonActionUrl: inspectedBtn.url } : {}),
+                  ...(inspectedBtn.page !== undefined ? { buttonActionPage: inspectedBtn.page } : {}),
+                  ...(inspectedBtn.resetFields ? { buttonResetFields: inspectedBtn.resetFields } : {}),
+                  ...(inspectedBtn.resetExclude ? { buttonResetExclude: true } : {}),
+                  ...(tooltipVal ? { tooltip: tooltipVal } : {}),
+                  ...(mappingNameVal ? { mappingName: mappingNameVal } : {}),
+                  mappingNameAutoSync: false,
+                  originalFlags: ffFlags,
+                  ...(daRaw ? { originalDa: daRaw } : {}),
+                };
+
+                created = {
+                  id: nextId(),
+                  type: 'form-button',
+                  pageNumber,
+                  ...baseRect,
+                  ...(widgetCwRot !== 0 ? { rotation: widgetCwRot } : {}),
+                  fieldName: fieldName || `Button_${seq}`,
+                  textAlign,
+                  formField,
+                  style: makeStyle({
+                    strokeColor: resolvedStrokeColor,
+                    fillColor: resolvedFillColor,
+                    borderOpacity:
+                      resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
+                    fillOpacity: resolvedFillColor === 'transparent' ? 0 : 1,
+                    strokeWidth: resolvedStrokeWidth,
+                    lineStyle: resolvedFormBorderStyle === 'dashed' ? 'dashed' : 'solid',
+                    fontSize:
+                      daStyle.shrinkToFit === true
+                        ? 0
+                        : daStyle.fontSize || apInfo.dominantTextFontSizePt || 11,
+                    fontFamily:
+                      daStyle.fontFamily || apInfo.dominantFontFamily || STANDARD_PDF_FONT_HELVETICA,
+                    fontWeight: daStyle.fontWeight || apInfo.dominantFontWeight || 'normal',
+                    fontStyle: daStyle.fontStyle || apInfo.dominantFontStyle || 'normal',
+                    textColor: daStyle.textColor || apInfo.dominantTextColor || '#0F172A',
+                    textAlign,
+                    verticalAlign: 'middle',
+                  }),
+                  createdAt: baseTime + seq,
+                };
+              }
+            } else {
               const isRadio = Boolean(ffFlags & (1 << 15));
 
               // Extract real on-state exportValue from /AP /N keys (first key !== 'Off')
@@ -1358,6 +1618,9 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
                 readOnly: Boolean(ffFlags & (1 << 0)),
                 required: Boolean(ffFlags & (1 << 1)),
                 noExport: Boolean(ffFlags & (1 << 2)),
+                ...annotVisibilityFlags,
+                ...widgetBorderMeta,
+                ...widgetAaMeta,
                 ...(isRadio
                   ? {
                       noToggleToOff: Boolean(ffFlags & (1 << 14)),
@@ -1389,7 +1652,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
                     resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
                   fillOpacity: resolvedFillColor === 'transparent' ? 0 : 1,
                   strokeWidth: resolvedStrokeWidth,
-                  lineStyle: borderInfo.lineStyle || 'solid',
+                  lineStyle: resolvedFormBorderStyle === 'dashed' ? 'dashed' : 'solid',
                   textColor: daStyle.textColor || apInfo.dominantTextColor || '#0F172A',
                 }),
                 createdAt: baseTime + seq,
@@ -1452,6 +1715,19 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
                 : apInfo.dominantTextCcwDeg ?? (isNoRotate && pageRot !== 0 ? pageRot : 0);
             const widgetCwRot = normalizeOrthoDeg(-widgetCcw);
 
+            const tiNum = !isCombo
+              ? readOptionalNumber(getInheritable(dict, 'TI'))
+              : undefined;
+            const listTopIndex =
+              tiNum !== undefined && Number.isFinite(tiNum) && tiNum >= 0
+                ? Math.floor(tiNum)
+                : undefined;
+            const rawIndices = !isCombo
+              ? readNumArray(getInheritable(dict, 'I'))
+                  .map((n) => Math.floor(n))
+                  .filter((n) => Number.isFinite(n) && n >= 0)
+              : [];
+
             const formField: FormFieldConfig = {
               shrinkToFit: daStyle.shrinkToFit === true,
               readOnly: Boolean(ffFlags & (1 << 0)),
@@ -1459,13 +1735,20 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               noExport: Boolean(ffFlags & (1 << 2)),
               sortOptions: Boolean(ffFlags & (1 << 19)),
               commitOnSelChange: Boolean(ffFlags & (1 << 26)),
+              ...annotVisibilityFlags,
+              ...widgetBorderMeta,
+              ...widgetAaMeta,
               options,
               ...(isCombo
                 ? {
                     allowCustomText,
                     doNotSpellCheck: Boolean(ffFlags & (1 << 22)),
                   }
-                : { multiSelect }),
+                : {
+                    multiSelect,
+                    ...(listTopIndex !== undefined ? { listTopIndex } : {}),
+                    ...(rawIndices.length > 0 ? { selectedIndices: rawIndices } : {}),
+                  }),
               ...(multiSelect
                 ? {
                     selectedValues: initialValues,
@@ -1497,7 +1780,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
                   resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
                 fillOpacity: resolvedFillColor === 'transparent' ? 0 : 1,
                 strokeWidth: resolvedStrokeWidth,
-                lineStyle: borderInfo.lineStyle || 'solid',
+                lineStyle: resolvedFormBorderStyle === 'dashed' ? 'dashed' : 'solid',
                 fontSize:
                   daStyle.shrinkToFit === true
                     ? 0
@@ -1587,10 +1870,20 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
                 ? rotateAnnotationsForPages([created], [pageNumber], pageRot)[0]
                 : created;
             // Ensure imported typewriter boxes fit their full text + caret buffer in the final displayed frame
-            const finalAnnot =
+            let finalAnnot =
               rotatedAnnot.type === 'typewriter'
                 ? fitImportedTypewriterBox(rotatedAnnot, displayedW, displayedH)
                 : rotatedAnnot;
+            if (pageTabMode === 'manual' && isFormFieldType(finalAnnot.type)) {
+              manualTabSeq++;
+              finalAnnot = {
+                ...finalAnnot,
+                formField: {
+                  ...(finalAnnot.formField || {}),
+                  tabOrderIndex: manualTabSeq,
+                },
+              };
+            }
             ingested.push(finalAnnot);
             pageModified = true;
           } else {
@@ -1613,7 +1906,14 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
     });
 
     if (!modifiedPdf) {
-      return { cleanedBytes: pdfBytes, ingestedAnnotations: [] };
+      return {
+        cleanedBytes: pdfBytes,
+        ingestedAnnotations: [],
+        hasXfaForm,
+        pageTabOrders,
+        ...(calculationOrder.length > 0 ? { calculationOrder } : {}),
+        ...(hasCustomFormJs ? { hasCustomFormJs: true } : {}),
+      };
     }
 
     if (acroForm instanceof PDFDict) {
@@ -1645,8 +1945,20 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
     }
 
     const cleanedBytes = await pdfDoc.save({ useObjectStreams: false });
-    return { cleanedBytes, ingestedAnnotations: ingested };
+    return {
+      cleanedBytes,
+      ingestedAnnotations: ingested,
+      hasXfaForm,
+      pageTabOrders,
+      ...(calculationOrder.length > 0 ? { calculationOrder } : {}),
+      ...(hasCustomFormJs ? { hasCustomFormJs: true } : {}),
+    };
   } catch {
-    return { cleanedBytes: pdfBytes, ingestedAnnotations: [] };
+    return {
+      cleanedBytes: pdfBytes,
+      ingestedAnnotations: [],
+      hasXfaForm: false,
+      pageTabOrders: {},
+    };
   }
 }

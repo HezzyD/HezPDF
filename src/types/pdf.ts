@@ -137,8 +137,11 @@ export type ToolId =
   | 'form-radio'
   | 'form-dropdown'
   | 'form-listbox'
+  | 'form-button'
   | 'signature'
   | 'stamp';
+
+export type ToolType = ToolId;
 
 export type FitMode = 'custom' | 'fit-width' | 'fit-page';
 export type ZoomMode = 'actual' | 'fit-page' | 'fit-width' | 'fit-visible' | 'custom';
@@ -177,6 +180,7 @@ export type AnnotationType =
   | 'form-radio'
   | 'form-dropdown'
   | 'form-listbox'
+  | 'form-button'
   | 'signature'
   | 'image-stamp'
   | 'ink';
@@ -221,9 +225,48 @@ export interface AnnotationStyle {
 
 export type FormCheckMarkStyle = 'check' | 'cross' | 'circle' | 'square' | 'diamond' | 'star';
 
+export type FormBorderStyle = 'solid' | 'dashed' | 'beveled' | 'inset' | 'underline';
+
+export type FormButtonActionType = 'none' | 'reset' | 'print' | 'uri' | 'goto';
+
+export type PageTabOrderMode = 'R' | 'C' | 'manual';
+
 export interface FormChoiceOption {
   label: string;
   exportValue?: string;
+}
+
+export type FormFormatRule =
+  | { kind: 'none' }
+  | {
+      kind: 'number';
+      decimals: number;
+      sepStyle: number;
+      negStyle: number;
+      currency: string;
+      currencyPrepend: boolean;
+    }
+  | { kind: 'percent'; decimals: number; sepStyle: number }
+  | { kind: 'date'; format: string }
+  | { kind: 'special'; subtype: 'zip' | 'zip4' | 'phone' | 'ssn' };
+
+export interface FormValidationRule {
+  min?: number;
+  max?: number;
+  includeMin?: boolean;
+  includeMax?: boolean;
+}
+
+export interface FormCalculationRule {
+  op: 'SUM' | 'AVG' | 'PRD' | 'MIN' | 'MAX';
+  sourceFieldNames: string[];
+}
+
+export interface FormRawAaScripts {
+  F?: string;
+  K?: string;
+  V?: string;
+  C?: string;
 }
 
 export interface FormFieldConfig {
@@ -242,6 +285,13 @@ export interface FormFieldConfig {
   richText?: boolean; // PDF /Ff bit 26 (33554432), textfield
   radiosInUnison?: boolean; // PDF /Ff bit 26 (33554432), radio
   commitOnSelChange?: boolean; // PDF /Ff bit 27 (67108864), dropdown/listbox
+  hidden?: boolean; // PDF /F bit 2 (1 << 1 = 2)
+  noPrint?: boolean; // inverse of PDF /F Print bit 3 (1 << 2 = 4)
+  noView?: boolean; // PDF /F bit 6 (1 << 5 = 32)
+  annotLocked?: boolean; // PDF /F bit 8 (1 << 7 = 128)
+  originalAnnotFlags?: number; // Raw PDF /F bitfield preserved across round-trips
+  borderStyle?: FormBorderStyle; // PDF /BS /S ('S'|'D'|'B'|'I'|'U')
+  borderWidth?: number; // PDF /BS /W or /Border[2] in pt
   maxLength?: number; // PDF /MaxLen
   defaultValue?: string; // PDF /DV
   tooltip?: string; // PDF /TU
@@ -256,6 +306,22 @@ export interface FormFieldConfig {
   multiSelect?: boolean; // PDF /Ff bit 22 MultiSelect (1 << 21) for list boxes
   selectedValues?: string[]; // for multi-select list boxes; single-select uses annot.text
   defaultSelectedValues?: string[]; // for multi-select list box /DV
+  listTopIndex?: number; // PDF /TI list box top visible option index
+  selectedIndices?: number[]; // PDF /I list box selected option indices
+  buttonCaption?: string; // PDF /MK /CA pushbutton caption
+  buttonActionType?: FormButtonActionType;
+  buttonActionUrl?: string; // for 'uri'
+  buttonActionPage?: number; // 1-based page number for 'goto'
+  buttonResetFields?: string[]; // optional /ResetForm /Fields subset
+  buttonResetExclude?: boolean; // /ResetForm /Flags bit 1
+  tabOrderIndex?: number; // 1-based manual order on its page; undefined in 'manual' mode means unassigned ('End')
+  formatRule?: FormFormatRule;
+  validationRule?: FormValidationRule;
+  calculationRule?: FormCalculationRule;
+  rawAaScripts?: FormRawAaScripts; // Verbatim PDF /AA JavaScript strings
+  richTextValue?: string; // PDF /RV rich text XML string
+  defaultStyle?: string; // PDF /DS default style CSS string
+  richTextDirty?: boolean; // true once user edits plain text in Fill Mode so stale /RV is omitted on export
   originalFlags?: number;
   originalDa?: string;
 }
@@ -1129,10 +1195,18 @@ export interface PdfDocumentTab {
   measureSettings: MeasureSettings;
   hasEmbeddedHez?: boolean;
   hasHezDistanceScale?: boolean;
+  hasXfaForm?: boolean;
+  xfaBannerDismissed?: boolean;
+  calculationOrder?: string[]; // ordered qualified fieldNames from /AcroForm /CO
+  hasCustomFormJs?: boolean;
+  customJsBannerDismissed?: boolean;
   viewMode?: DocumentViewMode;
   viewModeUserOverridden?: boolean;
   previousViewMode?: 'default' | 'blueprint';
   formModeOtherMarkupsMode?: FormModeOtherMarkupsMode;
+  pageTabOrders?: Record<number, PageTabOrderMode>;
+  tabOrderToolActive?: boolean;
+  showTabNumbers?: boolean;
   revDateModalState?: RevDateModalState;
   isLoading?: boolean;
   createdAt: number;

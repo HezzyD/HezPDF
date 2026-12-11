@@ -285,6 +285,10 @@ function findImageXObjectPages(doc: PDFDocument): PageImageXObjectInfo[] {
 }
 
 function detectIngestableAnnotations(doc: PDFDocument): boolean {
+  const acroForm = resolvePdfObj(doc, doc.catalog.get(PDFName.of('AcroForm')));
+  if (acroForm instanceof PDFDict && acroForm.get(PDFName.of('XFA'))) {
+    return true;
+  }
   const pages = doc.getPages();
   for (let i = 0; i < pages.length; i++) {
     const annotsArr = resolvePdfObj(doc, pages[i].node.get(PDFName.of('Annots')));

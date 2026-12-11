@@ -74,9 +74,15 @@ import {
   DistanceScale,
   ExportDiagnosticReport,
   ExportSanitizationSummary,
+  FormBorderStyle,
+  FormButtonActionType,
+  FormCalculationRule,
   FormCheckMarkStyle,
   FormChoiceOption,
   FormFieldConfig,
+  FormFormatRule,
+  FormRawAaScripts,
+  FormValidationRule,
   GeneralAppSettings,
   ImportedPageGroup,
   LineCapListConfig,
@@ -167,6 +173,7 @@ import {
   getCategorizedFlagsForTypes,
   getFormFieldFlagChecked,
 } from '../utils/formFieldFlags';
+import { FormFormatCalcControls } from './FormFormatCalcControls';
 import {
   BLUEPRINT_CACHE_OTHER_KEY,
   DEFAULT_BLUEPRINT_CACHE_SORT_ORDER,
@@ -11975,6 +11982,9 @@ interface FormFieldPropertiesModalProps {
   annotation: PdfAnnotation;
   allAnnotations?: PdfAnnotation[];
   pageDimensionsPt: { width: number; height: number };
+  numPages?: number;
+  calculationOrder?: string[];
+  onChangeCalculationOrder?: (nextOrder: string[]) => void;
   onSave: (patch: Partial<PdfAnnotation>) => void;
   onClose: () => void;
 }
@@ -12002,17 +12012,25 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
   annotation,
   allAnnotations = [],
   pageDimensionsPt,
+  numPages = 1,
+  calculationOrder,
+  onChangeCalculationOrder,
   onSave,
   onClose,
 }) => {
+  const isTextField = annotation.type === 'form-textfield';
   const isCheckbox = annotation.type === 'form-checkbox';
   const isRadio = annotation.type === 'form-radio';
   const isCheckOrRadio = isCheckbox || isRadio;
   const isDropdown = annotation.type === 'form-dropdown';
   const isListbox = annotation.type === 'form-listbox';
   const isChoiceField = isDropdown || isListbox;
+  const isButton = annotation.type === 'form-button';
+  const isHezCreatedButton = isButton && annotation.formField?.originalFlags === undefined;
 
-  const [activeTab, setActiveTab] = useState<'general' | 'appearance' | 'options' | 'position'>('general');
+  const [activeTab, setActiveTab] = useState<
+    'general' | 'appearance' | 'options' | 'formatCalc' | 'position'
+  >('general');
   const [fieldName, setFieldName] = useState(annotation.fieldName || '');
   const [tooltip, setTooltip] = useState(annotation.formField?.tooltip || '');
   const [mappingNameAutoSync, setMappingNameAutoSync] = useState<boolean>(
@@ -12063,9 +12081,26 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
       : []
   );
 
+  const [buttonCaption, setButtonCaption] = useState<string>(
+    annotation.formField?.buttonCaption ?? 'Button'
+  );
+  const [buttonActionType, setButtonActionType] = useState<FormButtonActionType>(
+    annotation.formField?.buttonActionType ?? 'none'
+  );
+  const [buttonActionUrl, setButtonActionUrl] = useState<string>(
+    annotation.formField?.buttonActionUrl ?? ''
+  );
+  const [buttonActionPage, setButtonActionPage] = useState<number>(
+    annotation.formField?.buttonActionPage ?? 1
+  );
+
   const [readOnly, setReadOnly] = useState(Boolean(annotation.formField?.readOnly));
   const [required, setRequired] = useState(Boolean(annotation.formField?.required));
   const [noExport, setNoExport] = useState(Boolean(annotation.formField?.noExport));
+  const [hidden, setHidden] = useState(Boolean(annotation.formField?.hidden));
+  const [noPrint, setNoPrint] = useState(Boolean(annotation.formField?.noPrint));
+  const [noView, setNoView] = useState(Boolean(annotation.formField?.noView));
+  const [annotLocked, setAnnotLocked] = useState(Boolean(annotation.formField?.annotLocked));
 
   const [shrinkToFit, setShrinkToFit] = useState(Boolean(annotation.formField?.shrinkToFit));
   const [fontFamily, setFontFamily] = useState(
@@ -12082,14 +12117,19 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
 
   const [strokeColor, setStrokeColor] = useState(annotation.style.strokeColor || 'transparent');
   const [borderOpacity, setBorderOpacity] = useState<number>(annotation.style.borderOpacity ?? 0);
-  const [strokeWidth, setStrokeWidth] = useState<number>(annotation.style.strokeWidth ?? 1);
-  const [lineStyle, setLineStyle] = useState<LineStyle>(annotation.style.lineStyle || 'solid');
+  const [borderWidth, setBorderWidth] = useState<number>(
+    annotation.formField?.borderWidth ?? annotation.style.strokeWidth ?? 0
+  );
+  const [borderStyle, setBorderStyle] = useState<FormBorderStyle>(
+    annotation.formField?.borderStyle ??
+      (annotation.style.lineStyle === 'dashed' ? 'dashed' : 'solid')
+  );
 
   const [fillColor, setFillColor] = useState(annotation.style.fillColor || 'transparent');
   const [fillOpacity, setFillOpacity] = useState<number>(annotation.style.fillOpacity ?? 0);
 
   const [textAlign, setTextAlign] = useState<TextAlignment>(
-    annotation.style.textAlign || annotation.textAlign || 'left'
+    annotation.style.textAlign || annotation.textAlign || (isButton ? 'center' : 'left')
   );
   const [multiline, setMultiline] = useState(Boolean(annotation.formField?.multiline));
   const [password, setPassword] = useState(Boolean(annotation.formField?.password));
@@ -12115,6 +12155,22 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
   const [maxLengthStr, setMaxLengthStr] = useState<string>(
     annotation.formField?.maxLength ? String(annotation.formField.maxLength) : ''
   );
+  const [formatRule, setFormatRule] = useState<FormFormatRule | undefined>(
+    annotation.formField?.formatRule
+  );
+  const [validationRule, setValidationRule] = useState<FormValidationRule | undefined>(
+    annotation.formField?.validationRule
+  );
+  const [calculationRule, setCalculationRule] = useState<FormCalculationRule | undefined>(
+    annotation.formField?.calculationRule
+  );
+  const [rawAaScripts, setRawAaScripts] = useState<FormRawAaScripts | undefined>(
+    annotation.formField?.rawAaScripts
+  );
+  const [draftCalculationOrder, setDraftCalculationOrder] = useState<string[] | undefined>(
+    calculationOrder ? [...calculationOrder] : undefined
+  );
+  const [calcOrderDirty, setCalcOrderDirty] = useState(false);
 
   const pw = Math.max(72, pageDimensionsPt.width || 612);
   const ph = Math.max(72, pageDimensionsPt.height || 792);
@@ -12158,6 +12214,8 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
       ? 'Dropdown_1'
       : isListbox
       ? 'ListBox_1'
+      : isButton
+      ? 'Button_1'
       : 'TextField_1';
     const cleanFieldName = fieldName.trim() || defaultFallbackName;
     const cleanMappingName = mappingNameAutoSync
@@ -12169,6 +12227,7 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
       exportValue: o.exportValue && o.exportValue.trim() ? o.exportValue.trim() : undefined,
     }));
 
+    const cleanBorderWidth = Math.max(0, Math.min(12, borderWidth));
     const nextFormField: FormFieldConfig = {
       ...annotation.formField,
       tooltip: tooltip.trim() || undefined,
@@ -12177,6 +12236,12 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
       readOnly,
       required,
       noExport,
+      hidden,
+      noPrint,
+      noView,
+      annotLocked,
+      borderWidth: cleanBorderWidth,
+      borderStyle,
       ...(isCheckOrRadio
         ? {
             checked,
@@ -12206,6 +12271,17 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
               ? [defaultValue]
               : [],
           }
+        : isButton
+        ? {
+            shrinkToFit,
+            buttonCaption: buttonCaption,
+            buttonActionType,
+            buttonActionUrl: buttonActionType === 'uri' ? buttonActionUrl.trim() : undefined,
+            buttonActionPage:
+              buttonActionType === 'goto'
+                ? Math.max(1, Math.min(Math.max(1, numPages || 999), Math.floor(buttonActionPage || 1)))
+                : undefined,
+          }
         : {
             shrinkToFit,
             multiline,
@@ -12217,6 +12293,10 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
             richText,
             maxLength: cleanMaxLen,
             defaultValue,
+            formatRule,
+            validationRule,
+            calculationRule,
+            rawAaScripts,
           }),
     };
 
@@ -12232,12 +12312,12 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
       textOpacity: 1,
       strokeColor,
       borderOpacity: strokeColor === 'transparent' ? 0 : borderOpacity,
-      strokeWidth: Math.max(0, Math.min(12, strokeWidth)),
-      lineStyle,
+      strokeWidth: cleanBorderWidth,
+      lineStyle: borderStyle === 'dashed' ? 'dashed' : 'solid',
       fillColor,
       fillOpacity: fillColor === 'transparent' ? 0 : fillOpacity,
       textAlign,
-      verticalAlign: isListbox || (!isChoiceField && multiline) ? 'top' : 'middle',
+      verticalAlign: isListbox || (!isChoiceField && !isButton && multiline) ? 'top' : 'middle',
       lineHeight: 1.15,
       opacity: 1,
     };
@@ -12248,14 +12328,18 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
     const nextX = Math.max(0, Math.min(1 - nextW, leftPt / pw));
     const nextY = Math.max(0, Math.min(1 - nextH, topPt / ph));
 
-    const resolvedText = isCheckOrRadio
-      ? ''
-      : isListbox
-      ? selectedValues[0] || ''
-      : cleanMaxLen && !isChoiceField
-      ? valueText.slice(0, cleanMaxLen)
-      : valueText;
+    const resolvedText =
+      isCheckOrRadio || isButton
+        ? ''
+        : isListbox
+        ? selectedValues[0] || ''
+        : cleanMaxLen && !isChoiceField
+        ? valueText.slice(0, cleanMaxLen)
+        : valueText;
 
+    if (calcOrderDirty && draftCalculationOrder && onChangeCalculationOrder) {
+      onChangeCalculationOrder(draftCalculationOrder);
+    }
     onSave({
       fieldName: cleanFieldName,
       text: resolvedText,
@@ -12278,34 +12362,53 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
     ? 'Dropdown Properties'
     : isListbox
     ? 'List Box Properties'
+    : isButton
+    ? 'Button Properties'
     : 'Text Field Properties';
 
   return (
     <ModalShell title={modalTitle} onClose={onClose} maxWidth="max-w-lg">
       <div className="space-y-3">
         {/* Tabs */}
-        <div className="flex items-center gap-1 border-b border-slate-200 -mx-4 px-4 pb-2">
+        <div className="flex items-center gap-1 border-b border-slate-200 -mx-4 px-4 pb-2 flex-wrap">
           {(
             [
               { id: 'general', label: 'General' },
               { id: 'appearance', label: 'Appearance' },
               { id: 'options', label: 'Options' },
+              ...(isTextField ? ([{ id: 'formatCalc', label: 'Format & Calc' }] as const) : []),
               { id: 'position', label: 'Position & Size' },
             ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors ${
-                activeTab === tab.id
-                  ? 'bg-blue-600 text-white'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+          ).map((tab) => {
+            const hasActiveFormatCalc =
+              tab.id === 'formatCalc' &&
+              Boolean(
+                (formatRule && formatRule.kind !== 'none') ||
+                  validationRule ||
+                  calculationRule
+              );
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded transition-colors ${
+                  activeTab === tab.id
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <span>{tab.label}</span>
+                {hasActiveFormatCalc && (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      activeTab === tab.id ? 'bg-white' : 'bg-blue-500'
+                    }`}
+                  />
+                )}
+              </button>
+            );
+          })}
         </div>
 
         {/* Tab Body */}
@@ -12386,7 +12489,7 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                 </p>
               </div>
 
-              {/* Categorized General Flags from shared catalog */}
+              {/* Categorized General & Visibility Flags from shared catalog */}
               {(() => {
                 const parsedMaxForFlag = parseInt(maxLengthStr.trim(), 10);
                 const draftFlagConfig: FormFieldConfig = {
@@ -12394,6 +12497,10 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                   readOnly,
                   required,
                   noExport,
+                  hidden,
+                  noPrint,
+                  noView,
+                  annotLocked,
                   multiline,
                   password,
                   scrollLongText,
@@ -12412,42 +12519,60 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                       ? parsedMaxForFlag
                       : undefined,
                 };
-                const generalGroup = getCategorizedFlagsForTypes([annotation.type], {
+                const catalogGroups = getCategorizedFlagsForTypes([annotation.type], {
                   isEditableDropdown: isDropdown ? allowCustomText : undefined,
-                }).find((g) => g.category === 'general');
-                if (!generalGroup) return null;
+                }).filter((g) => g.category === 'general' || g.category === 'visibility');
+                if (catalogGroups.length === 0) return null;
                 return (
-                  <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
-                    <div className="text-[11px] font-semibold text-slate-700">
-                      {generalGroup.label} Flags
-                    </div>
-                    <div className="space-y-1.5">
-                      {generalGroup.flags.map((def) => {
-                        const checkedNow = getFormFieldFlagChecked(def.key, draftFlagConfig);
-                        return (
-                          <label
-                            key={def.key}
-                            className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checkedNow}
-                              onChange={(e) => {
-                                const patch = buildFormFieldFlagPatch(def.key, e.target.checked);
-                                if (patch.readOnly !== undefined) setReadOnly(patch.readOnly);
-                                if (patch.required !== undefined) setRequired(patch.required);
-                                if (patch.noExport !== undefined) setNoExport(patch.noExport);
-                              }}
-                              className="mt-0.5 accent-blue-600 shrink-0"
-                            />
-                            <div className="leading-tight">
-                              <div className="font-medium text-slate-800">{def.label}</div>
-                              <div className="text-[10px] text-slate-500">{def.description}</div>
-                            </div>
-                          </label>
-                        );
-                      })}
-                    </div>
+                  <div className="space-y-2.5">
+                    {catalogGroups.map((group) => (
+                      <div
+                        key={group.category}
+                        className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2"
+                      >
+                        <div className="text-[11px] font-semibold text-slate-700">
+                          {group.label} Flags
+                        </div>
+                        <div className="space-y-1.5">
+                          {group.flags.map((def) => {
+                            const checkedNow = getFormFieldFlagChecked(def.key, draftFlagConfig);
+                            return (
+                              <label
+                                key={def.key}
+                                className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checkedNow}
+                                  onChange={(e) => {
+                                    const patch = buildFormFieldFlagPatch(
+                                      def.key,
+                                      e.target.checked
+                                    );
+                                    if (patch.readOnly !== undefined) setReadOnly(patch.readOnly);
+                                    if (patch.required !== undefined) setRequired(patch.required);
+                                    if (patch.noExport !== undefined) setNoExport(patch.noExport);
+                                    if (patch.hidden !== undefined) setHidden(patch.hidden);
+                                    if (patch.noPrint !== undefined) setNoPrint(patch.noPrint);
+                                    if (patch.noView !== undefined) setNoView(patch.noView);
+                                    if (patch.annotLocked !== undefined) {
+                                      setAnnotLocked(patch.annotLocked);
+                                    }
+                                  }}
+                                  className="mt-0.5 accent-blue-600 shrink-0"
+                                />
+                                <div className="leading-tight">
+                                  <div className="font-medium text-slate-800">{def.label}</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    {def.description}
+                                  </div>
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 );
               })()}
@@ -12552,7 +12677,7 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                 </div>
               </div>
 
-              {/* Border Color, Thickness, Style & Opacity */}
+              {/* Border Color, Width, Style & Opacity */}
               <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-semibold text-slate-700">Border Color</span>
@@ -12563,36 +12688,66 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                     presets={FORM_FIELD_COLOR_PRESETS}
                     onChange={(c) => {
                       setStrokeColor(c);
-                      if (c !== 'transparent' && borderOpacity === 0) setBorderOpacity(1);
+                      if (c !== 'transparent') {
+                        if (borderOpacity === 0) setBorderOpacity(1);
+                        if (!borderWidth || borderWidth === 0) {
+                          setBorderWidth(1);
+                          if (!borderStyle) setBorderStyle('solid');
+                        }
+                      } else {
+                        setBorderOpacity(0);
+                        setBorderWidth(0);
+                      }
                     }}
                   />
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <label className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-slate-600">Thickness (pt)</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={12}
-                      step={0.5}
-                      value={strokeWidth}
+                    <span className="text-[11px] text-slate-600">Border Width</span>
+                    <select
+                      value={borderWidth}
                       onChange={(e) => {
                         const n = parseFloat(e.target.value);
-                        if (Number.isFinite(n)) setStrokeWidth(n);
+                        if (!Number.isFinite(n)) return;
+                        setBorderWidth(n);
+                        if (n > 0) {
+                          if (strokeColor === 'transparent') setStrokeColor('#0F172A');
+                          if (borderOpacity === 0) setBorderOpacity(1);
+                        } else {
+                          setBorderOpacity(0);
+                        }
                       }}
-                      className="w-16 px-2 py-1 text-xs font-mono tabular-nums border border-slate-300 bg-white rounded"
-                    />
+                      className="px-2 py-1 text-xs font-mono tabular-nums border border-slate-300 bg-white rounded"
+                    >
+                      {![0, 1, 2, 3].includes(borderWidth) && (
+                        <option value={borderWidth}>{borderWidth} pt</option>
+                      )}
+                      <option value={0}>0 pt (None)</option>
+                      <option value={1}>1 pt (Thin)</option>
+                      <option value={2}>2 pt (Medium)</option>
+                      <option value={3}>3 pt (Thick)</option>
+                    </select>
                   </label>
                   <label className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-slate-600">Line Style</span>
+                    <span className="text-[11px] text-slate-600">Border Style</span>
                     <select
-                      value={lineStyle}
-                      onChange={(e) => setLineStyle(e.target.value as LineStyle)}
+                      value={borderStyle}
+                      onChange={(e) => {
+                        const nextStyle = e.target.value as FormBorderStyle;
+                        setBorderStyle(nextStyle);
+                        if (borderWidth === 0) {
+                          setBorderWidth(1);
+                          if (strokeColor === 'transparent') setStrokeColor('#0F172A');
+                          if (borderOpacity === 0) setBorderOpacity(1);
+                        }
+                      }}
                       className="px-2 py-1 text-xs border border-slate-300 bg-white rounded"
                     >
                       <option value="solid">Solid</option>
                       <option value="dashed">Dashed</option>
-                      <option value="dotted">Dotted</option>
+                      <option value="beveled">Beveled</option>
+                      <option value="inset">Inset</option>
+                      <option value="underline">Underline</option>
                     </select>
                   </label>
                 </div>
@@ -12651,7 +12806,117 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
 
           {activeTab === 'options' && (
             <div className="space-y-3">
-              {isCheckOrRadio ? (
+              {isButton ? (
+                <>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-700">
+                        Caption (<code className="text-[10px] font-mono text-slate-600">/MK /CA</code>)
+                      </span>
+                      <input
+                        type="text"
+                        value={buttonCaption}
+                        onChange={(e) => setButtonCaption(e.target.value)}
+                        placeholder="Button"
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                      />
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-700">
+                        Click Action (<code className="text-[10px] font-mono text-slate-600">/A</code>)
+                      </span>
+                      <select
+                        value={buttonActionType}
+                        onChange={(e) => {
+                          const nextAction = e.target.value as FormButtonActionType;
+                          setButtonActionType(nextAction);
+                          if (
+                            isHezCreatedButton &&
+                            (nextAction === 'reset' || nextAction === 'print')
+                          ) {
+                            setNoPrint(true);
+                          }
+                        }}
+                        className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded bg-white focus:outline-none focus:border-blue-500"
+                      >
+                        <option value="none">None</option>
+                        <option value="reset">Reset Form</option>
+                        <option value="print">Print</option>
+                        <option value="uri">Open URL</option>
+                        <option value="goto">Go to Page</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {buttonActionType === 'uri' && (
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-700">Target URL</span>
+                      <input
+                        type="text"
+                        value={buttonActionUrl}
+                        onChange={(e) => setButtonActionUrl(e.target.value)}
+                        placeholder="https://example.com or mailto:user@example.com"
+                        className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                      />
+                      <p className="text-[10px] text-slate-500">
+                        Opens externally in Fill Mode when using a valid <code className="font-mono">http://</code>, <code className="font-mono">https://</code>, or <code className="font-mono">mailto:</code> URL.
+                      </p>
+                    </label>
+                  )}
+
+                  {buttonActionType === 'goto' && (
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-700">
+                        Target Page (1–{Math.max(1, numPages || 1)})
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={Math.max(1, numPages || 999)}
+                        value={buttonActionPage}
+                        onChange={(e) => {
+                          const parsed = parseInt(e.target.value, 10);
+                          if (Number.isFinite(parsed)) {
+                            setButtonActionPage(
+                              Math.max(1, Math.min(Math.max(1, numPages || 999), parsed))
+                            );
+                          }
+                        }}
+                        className="w-28 px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                      />
+                    </label>
+                  )}
+
+                  {(buttonActionType === 'reset' || buttonActionType === 'print') && (
+                    <p className="text-[10px] text-slate-500 leading-snug bg-slate-50 border border-slate-200 rounded p-2">
+                      {buttonActionType === 'reset'
+                        ? 'Resets editable form fields to their default values in a single undoable step. Screen Only (No Print) is enabled automatically for HezPDF-created action buttons and can be toggled in the General tab.'
+                        : 'Triggers the Print dialog in Fill Mode and exports a standard PDF /Named /Print action. Screen Only (No Print) is enabled automatically for HezPDF-created action buttons and can be toggled in the General tab.'}
+                    </p>
+                  )}
+
+                  <div className="space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-700">Caption Alignment</span>
+                    <div className="flex items-center gap-1.5">
+                      {(['left', 'center', 'right'] as TextAlignment[]).map((al) => (
+                        <button
+                          key={al}
+                          type="button"
+                          onClick={() => setTextAlign(al)}
+                          className={`px-3 py-1 text-xs font-medium capitalize rounded border ${
+                            textAlign === al
+                              ? 'bg-blue-50 border-blue-500 text-blue-700'
+                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {al}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : isCheckOrRadio ? (
                 <>
                   <div className="grid grid-cols-2 gap-2.5">
                     <label className="block space-y-1">
@@ -13185,6 +13450,42 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                 </>
               )}
             </div>
+          )}
+
+          {activeTab === 'formatCalc' && isTextField && (
+            <FormFormatCalcControls
+              fieldName={fieldName}
+              formField={{
+                ...annotation.formField,
+                tooltip,
+                mappingName,
+                readOnly,
+                formatRule,
+                validationRule,
+                calculationRule,
+                rawAaScripts,
+              }}
+              allAnnotations={allAnnotations}
+              calculationOrder={draftCalculationOrder}
+              onChangeCalculationOrder={
+                onChangeCalculationOrder
+                  ? (nextOrder) => {
+                      setDraftCalculationOrder(nextOrder);
+                      setCalcOrderDirty(true);
+                    }
+                  : undefined
+              }
+              onChangeFormField={(patch) => {
+                if ('formatRule' in patch) setFormatRule(patch.formatRule);
+                if ('validationRule' in patch) setValidationRule(patch.validationRule);
+                if ('calculationRule' in patch) setCalculationRule(patch.calculationRule);
+                if ('rawAaScripts' in patch) setRawAaScripts(patch.rawAaScripts);
+                if ('readOnly' in patch && patch.readOnly !== undefined) {
+                  setReadOnly(patch.readOnly);
+                }
+              }}
+              section="all"
+            />
           )}
 
           {activeTab === 'position' && (
