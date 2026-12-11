@@ -351,6 +351,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
         : tab.viewMode ||
           (hasBlueprintPageDimensions(tab.pageDimensions) ? 'blueprint' : 'default');
       const isBlueprintTab = tabViewMode === 'blueprint';
+      const isFormTab = tabViewMode === 'form';
       const isDirty = Boolean(dirtyTabIds[tab.id]);
       const isOpenElsewhere = Boolean(
         tab.filePath && openElsewherePaths.has(tab.filePath.trim().toLowerCase())
@@ -363,7 +364,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
         20 +
         22 +
         (isDirty ? 10 : 0) +
-        (isActive && isBlueprintTab ? 28 : 0) +
+        (isActive && isBlueprintTab ? 28 : isActive && isFormTab ? 40 : 0) +
         (isOpenElsewhere ? 78 : 0) +
         8;
       return Math.min(TAB_MAX_PX, Math.max(TAB_FILENAME_MIN_PX, Math.ceil(textPx + overheadPx)));
@@ -588,6 +589,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                 : tab.viewMode ||
                   (hasBlueprintPageDimensions(tab.pageDimensions) ? 'blueprint' : 'default');
               const isBlueprintTab = tabViewMode === 'blueprint';
+              const isFormTab = tabViewMode === 'form';
               const isDirty = Boolean(dirtyTabIds[tab.id]);
               const isOpenElsewhere = Boolean(
                 tab.filePath && openElsewherePaths.has(tab.filePath.trim().toLowerCase())
@@ -606,7 +608,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                 ? openElsewhereTooltip
                 : isActive
                 ? `${tooltipBase}\nClick to switch view mode (${
-                    isBlueprintTab ? 'Blueprint Mode' : 'Default Mode'
+                    isBlueprintTab ? 'Blueprint Mode' : isFormTab ? 'Form Mode' : 'Default Mode'
                   })`
                 : tooltipBase;
 
@@ -699,6 +701,10 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                           ? isOpenElsewhere
                             ? 'bg-sky-100 text-slate-900 font-semibold border-x border-sky-300 border-t-2 border-t-red-500'
                             : 'bg-sky-100 text-slate-900 font-semibold border-t border-x border-sky-300'
+                          : isFormTab
+                          ? isOpenElsewhere
+                            ? 'bg-indigo-100 text-slate-900 font-semibold border-x border-indigo-300 border-t-2 border-t-red-500'
+                            : 'bg-indigo-100 text-slate-900 font-semibold border-t border-x border-indigo-300'
                           : isOpenElsewhere
                           ? 'bg-slate-50 text-slate-900 font-semibold border-x border-slate-300/40 border-t-2 border-t-red-500'
                           : 'bg-slate-50 text-slate-900 font-semibold border-t border-x border-slate-300/40'
@@ -745,6 +751,8 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                           className={`flex items-center justify-center p-0.5 rounded transition-colors shrink-0 ${
                             isBlueprintTab
                               ? 'text-slate-500 hover:text-slate-900 hover:bg-sky-200/80'
+                              : isFormTab
+                              ? 'text-slate-500 hover:text-slate-900 hover:bg-indigo-200/80'
                               : 'text-slate-400 hover:text-slate-800 hover:bg-slate-200/80'
                           }`}
                         >
@@ -771,6 +779,8 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                               isActive
                                 ? isBlueprintTab
                                   ? 'text-sky-700'
+                                  : isFormTab
+                                  ? 'text-indigo-700'
                                   : 'text-blue-600'
                                 : 'text-slate-400 group-hover:text-slate-300'
                             }`}
@@ -820,6 +830,14 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                           BP
                         </span>
                       )}
+                      {isActive && isFormTab && !isCompactTab && (
+                        <span
+                          title="Form Mode active"
+                          className="px-1 py-0 rounded bg-indigo-200/90 text-indigo-800 text-[9px] font-bold tracking-wide leading-[14px] shrink-0"
+                        >
+                          FORM
+                        </span>
+                      )}
                       <button
                         type="button"
                         data-tab-close-btn="true"
@@ -836,6 +854,8 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                           isActive
                             ? isBlueprintTab
                               ? 'text-slate-500 hover:text-slate-900 hover:bg-sky-200/80'
+                              : isFormTab
+                              ? 'text-slate-500 hover:text-slate-900 hover:bg-indigo-200/80'
                               : 'text-slate-400 hover:text-slate-800 hover:bg-slate-200/80'
                             : 'text-slate-400 hover:text-white hover:bg-slate-600'
                         }`}
@@ -914,6 +934,29 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                           </span>
                           <span className="block text-[11px] text-slate-500 leading-snug">
                             Large-format CAD drawings &amp; takeoff layout
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={viewMode === 'form'}
+                        onClick={() => handleSelectTabViewMode('form')}
+                        className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
+                          viewMode === 'form'
+                            ? 'bg-indigo-50 text-slate-900'
+                            : 'text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-indigo-700">
+                          {viewMode === 'form' && <Check className="w-3.5 h-3.5" />}
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-xs font-semibold text-slate-900">
+                            Form Mode
+                          </span>
+                          <span className="block text-[11px] text-slate-500 leading-snug">
+                            Create, move &amp; configure interactive form fields
                           </span>
                         </span>
                       </button>

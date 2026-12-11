@@ -291,36 +291,39 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
     );
   }
 
-  // Form Text Field
+  // Form Text Field (text formatting only — no border or fill swatch)
   if (tool === 'form-textfield') {
-    const hasBorder = border !== 'none' && borderOp > 0;
-    const hasFill = fill !== 'none' && fillOp > 0;
+    const textHl = preset.overrideValues?.textHighlightColor;
+    const hasTextHl = Boolean(textHl && textHl !== 'transparent');
+    const isBold = preset.overrideValues?.fontWeight === 'bold';
+    const isItalic = preset.overrideValues?.fontStyle === 'italic';
+    const isUnderline = Boolean(preset.overrideValues?.underline);
     return (
       <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
-        <rect
-          x="2"
-          y="3.5"
-          width="16"
-          height="11"
-          rx="1.5"
-          fill={fill}
-          fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
-          stroke={hasBorder ? border : '#CBD5E1'}
-          strokeOpacity={hasBorder ? borderOp : 0.9}
-          strokeWidth={hasBorder ? '1.6' : '0.9'}
-          strokeDasharray={hasBorder ? dash : '2 1.5'}
-        />
+        {hasTextHl && (
+          <rect
+            x="3"
+            y="4"
+            width="14"
+            height="10"
+            rx="1.5"
+            fill={textHl}
+            fillOpacity={0.85}
+          />
+        )}
         <text
           x="10"
-          y="12.2"
+          y="12.5"
           textAnchor="middle"
-          fontSize="9.2"
-          fontWeight="800"
+          fontSize="10"
+          fontWeight={isBold ? '800' : '600'}
+          fontStyle={isItalic ? 'italic' : 'normal'}
+          textDecoration={isUnderline ? 'underline' : undefined}
           fontFamily="sans-serif"
           fill={resolvedTextColor}
           fillOpacity={resolvedTextOp}
         >
-          A
+          Aa
         </text>
       </svg>
     );

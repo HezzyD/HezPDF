@@ -42,6 +42,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Move,
+  ArrowLeft,
   ArrowUpToLine,
   ArrowUp,
   ArrowDown,
@@ -76,6 +77,9 @@ import {
   Unlink,
   Edit3,
   Sparkles,
+  Save,
+  BookmarkCheck,
+  Eraser,
 } from 'lucide-react';
 import {
   AlignOperation,
@@ -103,6 +107,7 @@ import {
   TextListType,
   TextSelectCopyFormat,
   ToolCapLinkSettingsMap,
+  FormModeOtherMarkupsMode,
   ToolId,
   ToolLineCapListMap,
   ToolSnapSettings,
@@ -280,6 +285,17 @@ interface RibbonToolbarProps {
   onCreateQuickTag?: (text: string) => boolean;
   showTagInput?: boolean;
   isBlueprintMode?: boolean;
+  isFormMode?: boolean;
+  onEnterFormMode?: () => void;
+  onExitFormMode?: () => void;
+  onSaveFormForOthers?: () => void;
+  onExitAndFlattenForm?: () => void;
+  onSetFormDefaults?: () => void;
+  onClearFormFields?: () => void;
+  tempFormFieldColor?: string;
+  onChangeTempFormFieldColor?: (color: string) => void;
+  formModeOtherMarkupsMode?: FormModeOtherMarkupsMode;
+  onChangeFormModeOtherMarkupsMode?: (mode: FormModeOtherMarkupsMode) => void;
   onFutureButtonClick?: () => void;
   onOpenEmailModal?: () => void;
   viewHistory?: ViewHistoryEntry[];
@@ -822,7 +838,6 @@ function getContextRelevance(
     'textbox',
     'callout',
     'typewriter',
-    'form-textfield',
     'image-stamp',
     'text-stamp',
   ]);
@@ -836,7 +851,6 @@ function getContextRelevance(
     'typewriter',
     'textbox',
     'callout',
-    'form-textfield',
   ]);
 
   const showLineWidth = has([
@@ -851,7 +865,6 @@ function getContextRelevance(
     'typewriter',
     'textbox',
     'callout',
-    'form-textfield',
   ]);
 
   const showLineStyle = has([
@@ -865,7 +878,6 @@ function getContextRelevance(
     'typewriter',
     'textbox',
     'callout',
-    'form-textfield',
   ]);
 
   const showLineCaps = types.some((t) => isLineCapToolOrType(t));
@@ -1006,6 +1018,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onCreateQuickTag,
   showTagInput = true,
   isBlueprintMode = false,
+  isFormMode = false,
+  onEnterFormMode,
+  onExitFormMode,
+  onSaveFormForOthers,
+  onExitAndFlattenForm,
+  onSetFormDefaults,
+  onClearFormFields,
+  tempFormFieldColor = '#3B82F6',
+  onChangeTempFormFieldColor,
+  formModeOtherMarkupsMode = 'locked',
+  onChangeFormModeOtherMarkupsMode,
   onFutureButtonClick,
   onOpenEmailModal,
   viewHistory = [],
@@ -1084,6 +1107,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [moreTextPos, setMoreTextPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [textColorOpen, setTextColorOpen] = useState(false);
   const [textColorPos, setTextColorPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [fieldColorOpen, setFieldColorOpen] = useState(false);
+  const [fieldColorPos, setFieldColorPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [spacingOpen, setSpacingOpen] = useState(false);
   const [spacingPos, setSpacingPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [caseOpen, setCaseOpen] = useState(false);
@@ -1160,6 +1185,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const moreTextMenuRef = useRef<HTMLDivElement | null>(null);
   const textColorRef = useRef<HTMLDivElement | null>(null);
   const textColorMenuRef = useRef<HTMLDivElement | null>(null);
+  const fieldColorRef = useRef<HTMLDivElement | null>(null);
+  const fieldColorMenuRef = useRef<HTMLDivElement | null>(null);
   const spacingRef = useRef<HTMLDivElement | null>(null);
   const spacingMenuRef = useRef<HTMLDivElement | null>(null);
   const caseRef = useRef<HTMLDivElement | null>(null);
@@ -1384,6 +1411,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     fontDropOpen ||
     moreTextOpen ||
     textColorOpen ||
+    fieldColorOpen ||
     spacingOpen ||
     caseOpen ||
     lineWidthOpen ||
@@ -1467,6 +1495,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         !textColorMenuRef.current?.contains(target)
       ) {
         setTextColorOpen(false);
+      }
+      if (
+        fieldColorOpen &&
+        !fieldColorRef.current?.contains(target) &&
+        !fieldColorMenuRef.current?.contains(target)
+      ) {
+        setFieldColorOpen(false);
       }
       if (
         spacingOpen &&
@@ -1587,6 +1622,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setFontDropOpen(false);
         setMoreTextOpen(false);
         setTextColorOpen(false);
+        setFieldColorOpen(false);
         setSpacingOpen(false);
         setCaseOpen(false);
         setLineWidthOpen(false);
@@ -1620,6 +1656,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     fontDropOpen,
     moreTextOpen,
     textColorOpen,
+    fieldColorOpen,
     spacingOpen,
     caseOpen,
     lineWidthOpen,
@@ -1646,6 +1683,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     setMeasureAdvOpen(false);
     setCapAdvOpen(false);
     setAutoGrowMarginOpen(false);
+    setFieldColorOpen(false);
     if (skipNextStampDropCloseRef.current) {
       skipNextStampDropCloseRef.current = false;
     } else {
@@ -1935,6 +1973,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     selectedAnnotations.length > 0
       ? selectedAnnotations.every((a) => a.type === 'signature')
       : formatTool === 'signature';
+
+  const isOnlyFormTextField =
+    selectedAnnotations.length > 0
+      ? selectedAnnotations.every((a) => a.type === 'form-textfield')
+      : formatTool === 'form-textfield';
 
   const formatDisabled = !ctx.hasContext && selectedAnnotations.length === 0;
   const colorPresetsDisabled = formatDisabled || isSignatureSelected;
@@ -2893,6 +2936,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           >
             Arrange / Align
           </button>
+          {isFormMode && (
+            <button
+              type="button"
+              onClick={() => onTabChange('forms')}
+              className={`px-3.5 h-7 text-xs font-semibold rounded-t-md transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'forms'
+                  ? 'bg-white text-indigo-700 border-t border-x border-slate-200 -mb-[5px] pb-[5px]'
+                  : 'text-indigo-700/85 hover:text-indigo-900 hover:bg-indigo-100/60'
+              }`}
+            >
+              Form Fields
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-0.5 text-[11px] text-slate-600 whitespace-nowrap shrink-0">
@@ -4565,20 +4621,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
             <RibbonGroup label="Forms" isLast>
               <LargeRibbonButton
-                icon={<Wand2 className="w-[18px] h-[18px]" />}
-                label="Form Recog."
-                title="Form Field Recognition — Auto-detect fields on page"
-                disabled={isBusy}
-                onClick={onRunFormRecognition}
-              />
-              <LargeRibbonButton
                 icon={<FormInput className="w-[18px] h-[18px]" />}
-                label="Text Field"
-                title="Create Interactive Form Text Field (double-click to lock)"
-                active={activeTool === 'form-textfield'}
-                locked={lockedTool === 'form-textfield'}
-                onClick={(e) => onSelectTool('form-textfield', e.detail >= 2)}
-                onDoubleClick={() => onLockTool('form-textfield')}
+                label="Create Forms"
+                title={
+                  isFormMode
+                    ? 'Form Mode active — Switch to Form Fields tab'
+                    : 'Enter Form Mode to create, move & configure interactive form fields'
+                }
+                active={isFormMode}
+                disabled={isBusy}
+                onClick={() => onEnterFormMode?.()}
               />
             </RibbonGroup>
           </>
@@ -5197,7 +5249,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
             {/* 2. BORDER & FILL SECTION — Dense 2-High Tool-Specific Presets + Color Palette Modal Trigger */}
             {formatTool !== 'signature' && formatTool !== 'stamp' && (
-              <RibbonGroup label="Border & Fill" compact>
+              <RibbonGroup
+                label={formatTool === 'form-textfield' ? 'Text Presets' : 'Border & Fill'}
+                compact
+              >
                 <div
                   className={`flex items-center gap-1 ${
                     colorPresetsDisabled ? 'opacity-40 pointer-events-none grayscale' : ''
@@ -5252,7 +5307,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     type="button"
                     disabled={colorPresetsDisabled}
                     onClick={onOpenPresetModal}
-                    title="Border & Fill Color Studio / Opacity / Manage Presets"
+                    title={
+                      formatTool === 'form-textfield'
+                        ? 'Text Style & Manage Presets'
+                        : 'Border & Fill Color Studio / Opacity / Manage Presets'
+                    }
                     className="flex flex-col items-center justify-center gap-0.5 w-[32px] h-[62px] rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700 text-slate-700 transition-colors shrink-0"
                   >
                     <Palette className="w-4 h-4" />
@@ -5980,13 +6039,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           })
                         }
                       />
-                      <IconToggleBtn
-                        icon={<Underline className="w-3.5 h-3.5" />}
-                        title="Underline"
-                        disabled={formatDisabled}
-                        active={Boolean(effectiveStyle.underline)}
-                        onClick={() => onUpdateStyle({ underline: !effectiveStyle.underline })}
-                      />
+                      {!isOnlyFormTextField && (
+                        <IconToggleBtn
+                          icon={<Underline className="w-3.5 h-3.5" />}
+                          title="Underline"
+                          disabled={formatDisabled}
+                          active={Boolean(effectiveStyle.underline)}
+                          onClick={() => onUpdateStyle({ underline: !effectiveStyle.underline })}
+                        />
+                      )}
 
                       {/* Change Case Dropdown (moved between Underline and More) */}
                       <div ref={caseRef} className="relative">
@@ -6045,122 +6106,124 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       </div>
 
                       {/* "More" Text Styles Popover (compact single-icon button) */}
-                      <div ref={moreTextRef} className="relative">
-                        <button
-                          type="button"
-                          disabled={formatDisabled}
-                          onClick={(e) => {
-                            setMoreTextPos(computeFixedPos(e.currentTarget, 240));
-                            setMoreTextOpen((v) => !v);
-                          }}
-                          title="More Font Options (Strikethrough, Superscript, Subscript, Scale & Spacing)"
-                          className={`w-[24px] h-[24px] flex items-center justify-center rounded transition-colors shrink-0 ${
-                            moreTextOpen ||
-                            effectiveStyle.strikethrough ||
-                            (effectiveStyle.textScript && effectiveStyle.textScript !== 'normal')
-                              ? 'bg-blue-100 text-blue-700 ring-1 ring-blue-300'
-                              : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-                          }`}
-                        >
-                          <MoreHorizontal className="w-3.5 h-3.5" />
-                        </button>
+                      {!isOnlyFormTextField && (
+                        <div ref={moreTextRef} className="relative">
+                          <button
+                            type="button"
+                            disabled={formatDisabled}
+                            onClick={(e) => {
+                              setMoreTextPos(computeFixedPos(e.currentTarget, 240));
+                              setMoreTextOpen((v) => !v);
+                            }}
+                            title="More Font Options (Strikethrough, Superscript, Subscript, Scale & Spacing)"
+                            className={`w-[24px] h-[24px] flex items-center justify-center rounded transition-colors shrink-0 ${
+                              moreTextOpen ||
+                              effectiveStyle.strikethrough ||
+                              (effectiveStyle.textScript && effectiveStyle.textScript !== 'normal')
+                                ? 'bg-blue-100 text-blue-700 ring-1 ring-blue-300'
+                                : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+                            }`}
+                          >
+                            <MoreHorizontal className="w-3.5 h-3.5" />
+                          </button>
 
-                        <OverlayPortal id="ribbon-more-text-popover" open={moreTextOpen}>
-                          {({ zIndex, bringToFront }) => (
-                            <div
-                              ref={moreTextMenuRef}
-                              data-ribbon-popover="true"
-                              onMouseDownCapture={handleToolbarMouseDownCapture}
-                              onPointerDownCapture={bringToFront}
-                              style={{ top: moreTextPos.top, left: moreTextPos.left, zIndex }}
-                              className="fixed w-60 bg-white border border-slate-200 rounded-md shadow-2xl p-3 space-y-2.5 text-xs"
-                            >
-                            <div className="flex items-center gap-1 border-b border-slate-100 pb-2">
-                              <IconToggleBtn
-                                icon={<Strikethrough className="w-3.5 h-3.5" />}
-                                title="Strikethrough"
-                                active={Boolean(effectiveStyle.strikethrough)}
-                                onClick={() =>
-                                  onUpdateStyle({ strikethrough: !effectiveStyle.strikethrough })
-                                }
-                              />
-                              <IconToggleBtn
-                                icon={<Superscript className="w-3.5 h-3.5" />}
-                                title="Superscript (X²)"
-                                active={effectiveStyle.textScript === 'superscript'}
-                                onClick={() =>
-                                  onUpdateStyle({
-                                    textScript:
-                                      effectiveStyle.textScript === 'superscript'
-                                        ? 'normal'
-                                        : 'superscript',
-                                  })
-                                }
-                              />
-                              <IconToggleBtn
-                                icon={<Subscript className="w-3.5 h-3.5" />}
-                                title="Subscript (X₂)"
-                                active={effectiveStyle.textScript === 'subscript'}
-                                onClick={() =>
-                                  onUpdateStyle({
-                                    textScript:
-                                      effectiveStyle.textScript === 'subscript'
-                                        ? 'normal'
-                                        : 'subscript',
-                                  })
-                                }
-                              />
+                          <OverlayPortal id="ribbon-more-text-popover" open={moreTextOpen}>
+                            {({ zIndex, bringToFront }) => (
+                              <div
+                                ref={moreTextMenuRef}
+                                data-ribbon-popover="true"
+                                onMouseDownCapture={handleToolbarMouseDownCapture}
+                                onPointerDownCapture={bringToFront}
+                                style={{ top: moreTextPos.top, left: moreTextPos.left, zIndex }}
+                                className="fixed w-60 bg-white border border-slate-200 rounded-md shadow-2xl p-3 space-y-2.5 text-xs"
+                              >
+                              <div className="flex items-center gap-1 border-b border-slate-100 pb-2">
+                                <IconToggleBtn
+                                  icon={<Strikethrough className="w-3.5 h-3.5" />}
+                                  title="Strikethrough"
+                                  active={Boolean(effectiveStyle.strikethrough)}
+                                  onClick={() =>
+                                    onUpdateStyle({ strikethrough: !effectiveStyle.strikethrough })
+                                  }
+                                />
+                                <IconToggleBtn
+                                  icon={<Superscript className="w-3.5 h-3.5" />}
+                                  title="Superscript (X²)"
+                                  active={effectiveStyle.textScript === 'superscript'}
+                                  onClick={() =>
+                                    onUpdateStyle({
+                                      textScript:
+                                        effectiveStyle.textScript === 'superscript'
+                                          ? 'normal'
+                                          : 'superscript',
+                                    })
+                                  }
+                                />
+                                <IconToggleBtn
+                                  icon={<Subscript className="w-3.5 h-3.5" />}
+                                  title="Subscript (X₂)"
+                                  active={effectiveStyle.textScript === 'subscript'}
+                                  onClick={() =>
+                                    onUpdateStyle({
+                                      textScript:
+                                        effectiveStyle.textScript === 'subscript'
+                                          ? 'normal'
+                                          : 'subscript',
+                                    })
+                                  }
+                                />
+                              </div>
+
+                              <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
+                                <span>Horizontal Scale (%)</span>
+                                <input
+                                  type="number"
+                                  min={50}
+                                  max={200}
+                                  step={5}
+                                  value={effectiveStyle.charScaleX ?? 100}
+                                  onChange={(e) => {
+                                    const v = Math.max(50, Math.min(200, Number(e.target.value) || 100));
+                                    onUpdateStyle({ charScaleX: v });
+                                  }}
+                                  className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                                />
+                              </label>
+
+                              <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
+                                <span>Character Spacing (pt)</span>
+                                <input
+                                  type="number"
+                                  min={-2}
+                                  max={12}
+                                  step={0.5}
+                                  value={effectiveStyle.letterSpacing ?? 0}
+                                  onChange={(e) =>
+                                    onUpdateStyle({ letterSpacing: Number(e.target.value) || 0 })
+                                  }
+                                  className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                                />
+                              </label>
+
+                              <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
+                                <span>Word Spacing (pt)</span>
+                                <input
+                                  type="number"
+                                  min={-2}
+                                  max={24}
+                                  step={0.5}
+                                  value={effectiveStyle.wordSpacing ?? 0}
+                                  onChange={(e) =>
+                                    onUpdateStyle({ wordSpacing: Number(e.target.value) || 0 })
+                                  }
+                                  className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                                />
+                              </label>
                             </div>
-
-                            <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
-                              <span>Horizontal Scale (%)</span>
-                              <input
-                                type="number"
-                                min={50}
-                                max={200}
-                                step={5}
-                                value={effectiveStyle.charScaleX ?? 100}
-                                onChange={(e) => {
-                                  const v = Math.max(50, Math.min(200, Number(e.target.value) || 100));
-                                  onUpdateStyle({ charScaleX: v });
-                                }}
-                                className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
-                              />
-                            </label>
-
-                            <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
-                              <span>Character Spacing (pt)</span>
-                              <input
-                                type="number"
-                                min={-2}
-                                max={12}
-                                step={0.5}
-                                value={effectiveStyle.letterSpacing ?? 0}
-                                onChange={(e) =>
-                                  onUpdateStyle({ letterSpacing: Number(e.target.value) || 0 })
-                                }
-                                className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
-                              />
-                            </label>
-
-                            <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
-                              <span>Word Spacing (pt)</span>
-                              <input
-                                type="number"
-                                min={-2}
-                                max={24}
-                                step={0.5}
-                                value={effectiveStyle.wordSpacing ?? 0}
-                                onChange={(e) =>
-                                  onUpdateStyle({ wordSpacing: Number(e.target.value) || 0 })
-                                }
-                                className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
-                              />
-                            </label>
-                          </div>
-                          )}
-                        </OverlayPortal>
-                      </div>
+                            )}
+                          </OverlayPortal>
+                        </div>
+                      )}
 
                       <div className="w-px h-4 bg-slate-200 mx-0.5" />
 
@@ -6173,7 +6236,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             setTextColorPos(computeFixedPos(e.currentTarget, 260));
                             setTextColorOpen((v) => !v);
                           }}
-                          title="Text Color & Text Background Highlight"
+                          title={
+                            isOnlyFormTextField
+                              ? 'Text Color'
+                              : 'Text Color & Text Background Highlight'
+                          }
                           className={`flex items-center gap-0.5 px-1.5 h-[24px] rounded border transition-colors ${
                             textColorOpen
                               ? 'bg-blue-50 border-blue-400 text-blue-700'
@@ -6198,10 +6265,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               onMouseDownCapture={handleToolbarMouseDownCapture}
                               onPointerDownCapture={bringToFront}
                               style={{ top: textColorPos.top, left: textColorPos.left, zIndex }}
-                              className="fixed w-64 bg-white border border-slate-200 rounded-md shadow-2xl p-3 space-y-2.5"
+                              className={`fixed ${
+                                isOnlyFormTextField ? 'w-36' : 'w-64'
+                              } bg-white border border-slate-200 rounded-md shadow-2xl p-3 space-y-2.5`}
                             >
                             {/* Dual Menu: Text Ink Color + Background Highlight Color */}
-                            <div className="grid grid-cols-2 gap-3">
+                            <div className={isOnlyFormTextField ? 'space-y-1.5' : 'grid grid-cols-2 gap-3'}>
                               {/* Text Color */}
                               <div className="space-y-1.5">
                                 <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
@@ -6234,47 +6303,49 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               </div>
 
                               {/* Text Highlight Color */}
-                              <div className="space-y-1.5 border-l border-slate-100 pl-3">
-                                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                                  Highlight
-                                </span>
-                                <div className="grid grid-cols-4 gap-1">
-                                  {QUICK_HIGHLIGHT_COLORS.map((hex) => (
-                                    <button
-                                      key={hex}
-                                      type="button"
-                                      onClick={() => onUpdateStyle({ textHighlightColor: hex })}
-                                      title={hex === 'transparent' ? 'No Highlight' : hex}
-                                      style={{
-                                        backgroundColor: hex === 'transparent' ? '#FFFFFF' : hex,
-                                      }}
-                                      className={`w-5 h-5 rounded border text-[9px] flex items-center justify-center ${
-                                        (effectiveStyle.textHighlightColor || 'transparent') === hex
-                                          ? 'ring-2 ring-blue-600 ring-offset-1'
-                                          : 'border-slate-300'
-                                      }`}
-                                    >
-                                      {hex === 'transparent' ? '∅' : ''}
-                                    </button>
-                                  ))}
+                              {!isOnlyFormTextField && (
+                                <div className="space-y-1.5 border-l border-slate-100 pl-3">
+                                  <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                    Highlight
+                                  </span>
+                                  <div className="grid grid-cols-4 gap-1">
+                                    {QUICK_HIGHLIGHT_COLORS.map((hex) => (
+                                      <button
+                                        key={hex}
+                                        type="button"
+                                        onClick={() => onUpdateStyle({ textHighlightColor: hex })}
+                                        title={hex === 'transparent' ? 'No Highlight' : hex}
+                                        style={{
+                                          backgroundColor: hex === 'transparent' ? '#FFFFFF' : hex,
+                                        }}
+                                        className={`w-5 h-5 rounded border text-[9px] flex items-center justify-center ${
+                                          (effectiveStyle.textHighlightColor || 'transparent') === hex
+                                            ? 'ring-2 ring-blue-600 ring-offset-1'
+                                            : 'border-slate-300'
+                                        }`}
+                                      >
+                                        {hex === 'transparent' ? '∅' : ''}
+                                      </button>
+                                    ))}
+                                  </div>
+                                  <input
+                                    type="color"
+                                    aria-label="Custom Text Highlight Color"
+                                    value={
+                                      effectiveStyle.textHighlightColor &&
+                                      effectiveStyle.textHighlightColor !== 'transparent'
+                                        ? effectiveStyle.textHighlightColor
+                                        : '#FFED00'
+                                    }
+                                    onChange={(e) =>
+                                      onUpdateStyle({
+                                        textHighlightColor: e.target.value.toUpperCase(),
+                                      })
+                                    }
+                                    className="w-full h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white"
+                                  />
                                 </div>
-                                <input
-                                  type="color"
-                                  aria-label="Custom Text Highlight Color"
-                                  value={
-                                    effectiveStyle.textHighlightColor &&
-                                    effectiveStyle.textHighlightColor !== 'transparent'
-                                      ? effectiveStyle.textHighlightColor
-                                      : '#FFED00'
-                                  }
-                                  onChange={(e) =>
-                                    onUpdateStyle({
-                                      textHighlightColor: e.target.value.toUpperCase(),
-                                    })
-                                  }
-                                  className="w-full h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white"
-                                />
-                              </div>
+                              )}
                             </div>
                           </div>
                           )}
@@ -6285,150 +6356,152 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 </RibbonGroup>
 
                 {/* PARAGRAPH & LISTS GROUP */}
-                <RibbonGroup label="Paragraph">
+                <RibbonGroup label={isOnlyFormTextField ? 'Alignment' : 'Paragraph'}>
                   <div
                     className={`flex flex-col justify-center gap-1 ${
                       formatDisabled ? 'opacity-40 pointer-events-none' : ''
                     }`}
                   >
                     {/* Top Row: Bulleted List, Numbered List, Indentation, Line Spacing, Change Case */}
-                    <div className="flex items-center gap-0.5">
-                      <IconToggleBtn
-                        icon={<List className="w-3.5 h-3.5" />}
-                        title="Bulleted List"
-                        disabled={formatDisabled}
-                        active={effectiveStyle.listType === 'bullet'}
-                        onClick={() =>
-                          onToggleTextList(
-                            effectiveStyle.listType === 'bullet' ? 'none' : 'bullet'
-                          )
-                        }
-                      />
-                      <IconToggleBtn
-                        icon={<ListOrdered className="w-3.5 h-3.5" />}
-                        title="Numbered List"
-                        disabled={formatDisabled}
-                        active={effectiveStyle.listType === 'number'}
-                        onClick={() =>
-                          onToggleTextList(
-                            effectiveStyle.listType === 'number' ? 'none' : 'number'
-                          )
-                        }
-                      />
-
-                      <div className="w-px h-4 bg-slate-200 mx-0.5" />
-
-                      <IconToggleBtn
-                        icon={<IndentDecrease className="w-3.5 h-3.5" />}
-                        title="Decrease Indent"
-                        disabled={formatDisabled || (effectiveStyle.textIndentLevel ?? 0) <= 0}
-                        onClick={() =>
-                          onUpdateStyle({
-                            textIndentLevel: Math.max(0, (effectiveStyle.textIndentLevel ?? 0) - 1),
-                          })
-                        }
-                      />
-                      <IconToggleBtn
-                        icon={<IndentIncrease className="w-3.5 h-3.5" />}
-                        title="Increase Indent"
-                        disabled={formatDisabled || (effectiveStyle.textIndentLevel ?? 0) >= 6}
-                        onClick={() =>
-                          onUpdateStyle({
-                            textIndentLevel: Math.min(6, (effectiveStyle.textIndentLevel ?? 0) + 1),
-                          })
-                        }
-                      />
-
-                      <div className="w-px h-4 bg-slate-200 mx-0.5" />
-
-                      {/* Line & Paragraph Spacing Dropdown (ListCollapse) */}
-                      <div ref={spacingRef} className="relative">
-                        <button
-                          type="button"
+                    {!isOnlyFormTextField && (
+                      <div className="flex items-center gap-0.5">
+                        <IconToggleBtn
+                          icon={<List className="w-3.5 h-3.5" />}
+                          title="Bulleted List"
                           disabled={formatDisabled}
-                          onClick={(e) => {
-                            setSpacingPos(computeFixedPos(e.currentTarget, 210));
-                            setSpacingOpen((v) => !v);
-                          }}
-                          title="Line and Paragraph Spacing"
-                          className={`flex items-center gap-0.5 px-1 h-[24px] rounded transition-colors ${
-                            spacingOpen
-                              ? 'bg-blue-100 text-blue-700'
-                              : 'text-slate-700 hover:bg-slate-100'
-                          }`}
-                        >
-                          <ListCollapse className="w-3.5 h-3.5" />
-                          <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
-                        </button>
+                          active={effectiveStyle.listType === 'bullet'}
+                          onClick={() =>
+                            onToggleTextList(
+                              effectiveStyle.listType === 'bullet' ? 'none' : 'bullet'
+                            )
+                          }
+                        />
+                        <IconToggleBtn
+                          icon={<ListOrdered className="w-3.5 h-3.5" />}
+                          title="Numbered List"
+                          disabled={formatDisabled}
+                          active={effectiveStyle.listType === 'number'}
+                          onClick={() =>
+                            onToggleTextList(
+                              effectiveStyle.listType === 'number' ? 'none' : 'number'
+                            )
+                          }
+                        />
 
-                        <OverlayPortal id="ribbon-spacing-popover" open={spacingOpen}>
-                          {({ zIndex, bringToFront }) => (
-                            <div
-                              ref={spacingMenuRef}
-                              data-ribbon-popover="true"
-                              onMouseDownCapture={handleToolbarMouseDownCapture}
-                              onPointerDownCapture={bringToFront}
-                              style={{ top: spacingPos.top, left: spacingPos.left, zIndex }}
-                              className="fixed w-52 bg-white border border-slate-200 rounded-md shadow-xl p-2.5 space-y-2 text-xs"
-                            >
-                            <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
-                              Line Spacing
+                        <div className="w-px h-4 bg-slate-200 mx-0.5" />
+
+                        <IconToggleBtn
+                          icon={<IndentDecrease className="w-3.5 h-3.5" />}
+                          title="Decrease Indent"
+                          disabled={formatDisabled || (effectiveStyle.textIndentLevel ?? 0) <= 0}
+                          onClick={() =>
+                            onUpdateStyle({
+                              textIndentLevel: Math.max(0, (effectiveStyle.textIndentLevel ?? 0) - 1),
+                            })
+                          }
+                        />
+                        <IconToggleBtn
+                          icon={<IndentIncrease className="w-3.5 h-3.5" />}
+                          title="Increase Indent"
+                          disabled={formatDisabled || (effectiveStyle.textIndentLevel ?? 0) >= 6}
+                          onClick={() =>
+                            onUpdateStyle({
+                              textIndentLevel: Math.min(6, (effectiveStyle.textIndentLevel ?? 0) + 1),
+                            })
+                          }
+                        />
+
+                        <div className="w-px h-4 bg-slate-200 mx-0.5" />
+
+                        {/* Line & Paragraph Spacing Dropdown (ListCollapse) */}
+                        <div ref={spacingRef} className="relative">
+                          <button
+                            type="button"
+                            disabled={formatDisabled}
+                            onClick={(e) => {
+                              setSpacingPos(computeFixedPos(e.currentTarget, 210));
+                              setSpacingOpen((v) => !v);
+                            }}
+                            title="Line and Paragraph Spacing"
+                            className={`flex items-center gap-0.5 px-1 h-[24px] rounded transition-colors ${
+                              spacingOpen
+                                ? 'bg-blue-100 text-blue-700'
+                                : 'text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            <ListCollapse className="w-3.5 h-3.5" />
+                            <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
+                          </button>
+
+                          <OverlayPortal id="ribbon-spacing-popover" open={spacingOpen}>
+                            {({ zIndex, bringToFront }) => (
+                              <div
+                                ref={spacingMenuRef}
+                                data-ribbon-popover="true"
+                                onMouseDownCapture={handleToolbarMouseDownCapture}
+                                onPointerDownCapture={bringToFront}
+                                style={{ top: spacingPos.top, left: spacingPos.left, zIndex }}
+                                className="fixed w-52 bg-white border border-slate-200 rounded-md shadow-xl p-2.5 space-y-2 text-xs"
+                              >
+                              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                                Line Spacing
+                              </div>
+                              <div className="grid grid-cols-3 gap-1">
+                                {[1.0, 1.15, 1.25, 1.5, 2.0, 2.5].map((lh) => (
+                                  <button
+                                    key={lh}
+                                    type="button"
+                                    onClick={() => onUpdateStyle({ lineHeight: lh })}
+                                    className={`py-1 rounded border text-[11px] font-mono tabular-nums ${
+                                      (effectiveStyle.lineHeight ?? 1) === lh
+                                        ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    {lh}
+                                  </button>
+                                ))}
+                              </div>
+                              <div className="border-t border-slate-100 pt-2 space-y-1.5">
+                                <label className="flex items-center justify-between text-[11px] text-slate-700">
+                                  <span>Space Before (pt)</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={48}
+                                    step={2}
+                                    value={effectiveStyle.spaceBefore ?? 0}
+                                    onChange={(e) =>
+                                      onUpdateStyle({
+                                        spaceBefore: Math.max(0, Number(e.target.value) || 0),
+                                      })
+                                    }
+                                    className="w-14 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                                  />
+                                </label>
+                                <label className="flex items-center justify-between text-[11px] text-slate-700">
+                                  <span>Space After (pt)</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={48}
+                                    step={2}
+                                    value={effectiveStyle.spaceAfter ?? 0}
+                                    onChange={(e) =>
+                                      onUpdateStyle({
+                                        spaceAfter: Math.max(0, Number(e.target.value) || 0),
+                                      })
+                                    }
+                                    className="w-14 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                                  />
+                                </label>
+                              </div>
                             </div>
-                            <div className="grid grid-cols-3 gap-1">
-                              {[1.0, 1.15, 1.25, 1.5, 2.0, 2.5].map((lh) => (
-                                <button
-                                  key={lh}
-                                  type="button"
-                                  onClick={() => onUpdateStyle({ lineHeight: lh })}
-                                  className={`py-1 rounded border text-[11px] font-mono tabular-nums ${
-                                    (effectiveStyle.lineHeight ?? 1) === lh
-                                      ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
-                                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                                  }`}
-                                >
-                                  {lh}
-                                </button>
-                              ))}
-                            </div>
-                            <div className="border-t border-slate-100 pt-2 space-y-1.5">
-                              <label className="flex items-center justify-between text-[11px] text-slate-700">
-                                <span>Space Before (pt)</span>
-                                <input
-                                  type="number"
-                                  min={0}
-                                  max={48}
-                                  step={2}
-                                  value={effectiveStyle.spaceBefore ?? 0}
-                                  onChange={(e) =>
-                                    onUpdateStyle({
-                                      spaceBefore: Math.max(0, Number(e.target.value) || 0),
-                                    })
-                                  }
-                                  className="w-14 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
-                                />
-                              </label>
-                              <label className="flex items-center justify-between text-[11px] text-slate-700">
-                                <span>Space After (pt)</span>
-                                <input
-                                  type="number"
-                                  min={0}
-                                  max={48}
-                                  step={2}
-                                  value={effectiveStyle.spaceAfter ?? 0}
-                                  onChange={(e) =>
-                                    onUpdateStyle({
-                                      spaceAfter: Math.max(0, Number(e.target.value) || 0),
-                                    })
-                                  }
-                                  className="w-14 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
-                                />
-                              </label>
-                            </div>
-                          </div>
-                          )}
-                        </OverlayPortal>
+                            )}
+                          </OverlayPortal>
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     {/* Bottom Row: Horizontal Alignment + Vertical Alignment (Top, Middle, Bottom) */}
                     <div className="flex items-center gap-0.5">
@@ -6453,55 +6526,59 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         active={effectiveStyle.textAlign === 'right'}
                         onClick={() => onUpdateStyle({ textAlign: 'right' })}
                       />
-                      <IconToggleBtn
-                        icon={<AlignJustify className="w-3.5 h-3.5" />}
-                        title="Justify Text"
-                        disabled={formatDisabled}
-                        active={effectiveStyle.textAlign === 'justify'}
-                        onClick={() => onUpdateStyle({ textAlign: 'justify' })}
-                      />
+                      {!isOnlyFormTextField && (
+                        <>
+                          <IconToggleBtn
+                            icon={<AlignJustify className="w-3.5 h-3.5" />}
+                            title="Justify Text"
+                            disabled={formatDisabled}
+                            active={effectiveStyle.textAlign === 'justify'}
+                            onClick={() => onUpdateStyle({ textAlign: 'justify' })}
+                          />
 
-                      <div className="w-px h-4 bg-slate-200 mx-0.5" />
+                          <div className="w-px h-4 bg-slate-200 mx-0.5" />
 
-                      <IconToggleBtn
-                        icon={
-                          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-                            <line x1="2" y1="2.2" x2="12" y2="2.2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-                            <line x1="3.5" y1="5.4" x2="10.5" y2="5.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                            <line x1="4.5" y1="8.4" x2="9.5" y2="8.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                          </svg>
-                        }
-                        title="Align Text Top"
-                        disabled={formatDisabled}
-                        active={(effectiveStyle.verticalAlign || 'top') === 'top'}
-                        onClick={() => onUpdateStyle({ verticalAlign: 'top' })}
-                      />
-                      <IconToggleBtn
-                        icon={
-                          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-                            <line x1="2" y1="7" x2="12" y2="7" stroke="currentColor" strokeWidth="1.3" strokeOpacity="0.4" strokeLinecap="round" />
-                            <line x1="3" y1="4.5" x2="11" y2="4.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                            <line x1="4.5" y1="9.5" x2="9.5" y2="9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                          </svg>
-                        }
-                        title="Center Text Vertically"
-                        disabled={formatDisabled}
-                        active={effectiveStyle.verticalAlign === 'middle'}
-                        onClick={() => onUpdateStyle({ verticalAlign: 'middle' })}
-                      />
-                      <IconToggleBtn
-                        icon={
-                          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-                            <line x1="4.5" y1="5.6" x2="9.5" y2="5.6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                            <line x1="3.5" y1="8.6" x2="10.5" y2="8.6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                            <line x1="2" y1="11.8" x2="12" y2="11.8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-                          </svg>
-                        }
-                        title="Align Text Bottom"
-                        disabled={formatDisabled}
-                        active={effectiveStyle.verticalAlign === 'bottom'}
-                        onClick={() => onUpdateStyle({ verticalAlign: 'bottom' })}
-                      />
+                          <IconToggleBtn
+                            icon={
+                              <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+                                <line x1="2" y1="2.2" x2="12" y2="2.2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                                <line x1="3.5" y1="5.4" x2="10.5" y2="5.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                                <line x1="4.5" y1="8.4" x2="9.5" y2="8.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                              </svg>
+                            }
+                            title="Align Text Top"
+                            disabled={formatDisabled}
+                            active={(effectiveStyle.verticalAlign || 'top') === 'top'}
+                            onClick={() => onUpdateStyle({ verticalAlign: 'top' })}
+                          />
+                          <IconToggleBtn
+                            icon={
+                              <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+                                <line x1="2" y1="7" x2="12" y2="7" stroke="currentColor" strokeWidth="1.3" strokeOpacity="0.4" strokeLinecap="round" />
+                                <line x1="3" y1="4.5" x2="11" y2="4.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                                <line x1="4.5" y1="9.5" x2="9.5" y2="9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                              </svg>
+                            }
+                            title="Center Text Vertically"
+                            disabled={formatDisabled}
+                            active={effectiveStyle.verticalAlign === 'middle'}
+                            onClick={() => onUpdateStyle({ verticalAlign: 'middle' })}
+                          />
+                          <IconToggleBtn
+                            icon={
+                              <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+                                <line x1="4.5" y1="5.6" x2="9.5" y2="5.6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                                <line x1="3.5" y1="8.6" x2="10.5" y2="8.6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                                <line x1="2" y1="11.8" x2="12" y2="11.8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                              </svg>
+                            }
+                            title="Align Text Bottom"
+                            disabled={formatDisabled}
+                            active={effectiveStyle.verticalAlign === 'bottom'}
+                            onClick={() => onUpdateStyle({ verticalAlign: 'bottom' })}
+                          />
+                        </>
+                      )}
                     </div>
                   </div>
                 </RibbonGroup>
@@ -7108,6 +7185,263 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             </RibbonGroup>
           </>
         )}
+
+        {/* =================================================================== */}
+        {/* TAB 4: FORM FIELDS (visible only in Form Mode)                      */}
+        {/* =================================================================== */}
+        {activeTab === 'forms' && isFormMode && (
+          <>
+            <RibbonGroup label="Form Mode">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  title="Exit Form Mode and return to filling form fields (no forced save)"
+                  onClick={() => onExitFormMode?.()}
+                  className="flex flex-col items-center justify-center gap-1 px-2.5 h-[60px] rounded-md border border-indigo-300 bg-indigo-600 text-white hover:bg-indigo-700 active:bg-indigo-800 shadow-sm transition-colors cursor-pointer shrink-0"
+                >
+                  <ArrowLeft className="w-[18px] h-[18px] shrink-0" />
+                  <span className="text-[11px] font-semibold leading-tight whitespace-nowrap">
+                    Return to Fill Form
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  title="Save PDF with interactive AcroForm fields preserved so others can fill out the form"
+                  onClick={() => onSaveFormForOthers?.()}
+                  className="flex flex-col items-center justify-center gap-1 px-2.5 h-[60px] rounded-md border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 hover:border-indigo-300 active:bg-indigo-200/80 disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+                >
+                  <Save className="w-[18px] h-[18px] shrink-0" />
+                  <span className="text-[11px] font-semibold leading-tight whitespace-nowrap">
+                    Save Form for Others
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  title="Exit Form Mode and save a flattened PDF (form fields burned into page graphics)"
+                  onClick={() => onExitAndFlattenForm?.()}
+                  className="flex flex-col items-center justify-center gap-1 px-2.5 h-[60px] rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 hover:border-slate-300 active:bg-slate-200/70 disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+                >
+                  <Layers className="w-[18px] h-[18px] shrink-0" />
+                  <span className="text-[11px] font-semibold leading-tight whitespace-nowrap">
+                    Exit &amp; Flatten
+                  </span>
+                </button>
+              </div>
+            </RibbonGroup>
+
+            <RibbonGroup label="Form Fields">
+              <LargeRibbonButton
+                icon={<Wand2 className="w-[18px] h-[18px]" />}
+                label="Form Recog."
+                title="Form Field Recognition — Auto-detect fields on page"
+                disabled={isBusy}
+                onClick={onRunFormRecognition}
+              />
+              <LargeRibbonButton
+                icon={<FormInput className="w-[18px] h-[18px]" />}
+                label="Text Field"
+                title="Create Interactive Form Text Field (double-click to lock)"
+                active={activeTool === 'form-textfield'}
+                locked={lockedTool === 'form-textfield'}
+                onClick={(e) =>
+                  onSelectTool('form-textfield', e.detail >= 2, { keepCurrentTab: true })
+                }
+                onDoubleClick={() => onLockTool('form-textfield', { keepCurrentTab: true })}
+              />
+            </RibbonGroup>
+
+            <RibbonGroup label="Default Values">
+              <LargeRibbonButton
+                icon={<BookmarkCheck className="w-[18px] h-[18px]" />}
+                label="Set Defaults"
+                title="Save current typed values as the default values for all form fields"
+                disabled={isBusy}
+                onClick={() => onSetFormDefaults?.()}
+              />
+              <LargeRibbonButton
+                icon={<Eraser className="w-[18px] h-[18px]" />}
+                label="Clear Form"
+                title="Reset all form fields back to their default values"
+                disabled={isBusy}
+                onClick={() => onClearFormFields?.()}
+              />
+            </RibbonGroup>
+
+            <RibbonGroup label="Field Appearance">
+              <div ref={fieldColorRef} className="relative">
+                <button
+                  type="button"
+                  title="Global temporary color for all form fields (applies to both HezPDF and imported PDF form fields; temporary display only and not printed or saved when flattened)"
+                  onClick={(e) => {
+                    setFieldColorPos(computeFixedPos(e.currentTarget, 224));
+                    setFieldColorOpen((v) => !v);
+                  }}
+                  className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[60px] rounded-md border transition-colors cursor-pointer shrink-0 ${
+                    fieldColorOpen
+                      ? 'bg-blue-50 border-blue-400 text-blue-700 shadow-xs'
+                      : 'bg-white border-transparent hover:bg-slate-100 hover:border-slate-200 text-slate-700'
+                  }`}
+                >
+                  <span
+                    className="w-7 h-[18px] rounded-[3px] flex items-center justify-center shadow-2xs"
+                    style={{
+                      backgroundColor: `${tempFormFieldColor}24`,
+                      border: `1.5px solid ${tempFormFieldColor}`,
+                    }}
+                  >
+                    <span
+                      className="w-3.5 h-[2px] rounded-full opacity-70"
+                      style={{ backgroundColor: tempFormFieldColor }}
+                    />
+                  </span>
+                  <span className="flex items-center gap-0.5 text-[10.5px] font-medium leading-tight whitespace-nowrap">
+                    <span>Field Color</span>
+                    <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
+                  </span>
+                </button>
+
+                <OverlayPortal id="ribbon-field-color-popover" open={fieldColorOpen}>
+                  {({ zIndex, bringToFront }) => {
+                    const normalizedFieldColor = /^#[0-9a-fA-F]{6}$/.test(tempFormFieldColor)
+                      ? tempFormFieldColor.toUpperCase()
+                      : '#3B82F6';
+                    const fieldColorPresets = [
+                      '#3B82F6',
+                      '#2563EB',
+                      '#0EA5E9',
+                      '#10B981',
+                      '#F59E0B',
+                      '#EF4444',
+                      '#8B5CF6',
+                      '#64748B',
+                    ];
+                    return (
+                      <div
+                        ref={fieldColorMenuRef}
+                        data-ribbon-popover="true"
+                        onMouseDownCapture={handleToolbarMouseDownCapture}
+                        onPointerDownCapture={bringToFront}
+                        style={{ top: fieldColorPos.top, left: fieldColorPos.left, zIndex }}
+                        className="fixed w-56 bg-white border border-slate-200 rounded-md shadow-2xl p-3 space-y-2.5"
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                            Field Color
+                          </span>
+                          {normalizedFieldColor !== '#3B82F6' && (
+                            <button
+                              type="button"
+                              onClick={() => onChangeTempFormFieldColor?.('#3B82F6')}
+                              className="text-[10px] font-medium text-blue-600 hover:text-blue-700 hover:underline cursor-pointer"
+                            >
+                              Reset
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {fieldColorPresets.map((hex) => (
+                            <button
+                              key={hex}
+                              type="button"
+                              title={hex === '#3B82F6' ? 'Default Blue (#3B82F6)' : hex}
+                              onClick={() => onChangeTempFormFieldColor?.(hex)}
+                              style={{ backgroundColor: hex }}
+                              className={`h-6 rounded border cursor-pointer transition-transform active:scale-95 ${
+                                normalizedFieldColor === hex
+                                  ? 'ring-2 ring-blue-600 ring-offset-1 border-white'
+                                  : 'border-slate-300 hover:scale-105'
+                              }`}
+                            />
+                          ))}
+                        </div>
+
+                        <div className="flex items-center gap-2 pt-1 border-t border-slate-100">
+                          <input
+                            type="color"
+                            aria-label="Custom Form Field Color"
+                            value={normalizedFieldColor}
+                            onChange={(e) =>
+                              onChangeTempFormFieldColor?.(e.target.value.toUpperCase())
+                            }
+                            className="w-8 h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white shrink-0"
+                          />
+                          <span className="text-[11px] font-mono text-slate-600 select-all">
+                            {normalizedFieldColor}
+                          </span>
+                        </div>
+
+                        <p className="text-[10px] leading-snug text-slate-500">
+                          Applies to all HezPDF &amp; imported form fields. Temporary only — not printed or saved when flattened.
+                        </p>
+                      </div>
+                    );
+                  }}
+                </OverlayPortal>
+              </div>
+            </RibbonGroup>
+
+            <RibbonGroup label="Other Markups" isLast>
+              <div className="flex flex-col justify-center gap-1 px-1">
+                <div
+                  role="group"
+                  aria-label="Other Markups visibility and interaction mode in Form Mode"
+                  className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100/80 p-0.5"
+                >
+                  {(
+                    [
+                      {
+                        mode: 'locked' as const,
+                        label: 'Locked',
+                        title:
+                          'Non-form annotations stay at full opacity but are non-interactive (excluded from click and marquee selection)',
+                      },
+                      {
+                        mode: 'dimmed' as const,
+                        label: 'Dimmed',
+                        title:
+                          'Non-form annotations render at 30% opacity and are locked to declutter busy pages while laying out forms',
+                      },
+                      {
+                        mode: 'editable' as const,
+                        label: 'Editable',
+                        title:
+                          'Non-form annotations remain fully visible and interactive right inside Form Mode',
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const isActiveMode = formModeOtherMarkupsMode === item.mode;
+                    return (
+                      <button
+                        key={item.mode}
+                        type="button"
+                        title={item.title}
+                        aria-pressed={isActiveMode}
+                        onClick={() => onChangeFormModeOtherMarkupsMode?.(item.mode)}
+                        className={`px-2.5 py-1 rounded-[5px] text-[11px] font-semibold transition-all cursor-pointer select-none whitespace-nowrap ${
+                          isActiveMode
+                            ? 'bg-indigo-600 text-white shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900 hover:bg-white/70'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <span className="text-[10px] text-slate-500 text-center leading-none">
+                  {formModeOtherMarkupsMode === 'locked'
+                    ? 'Visible, click-through'
+                    : formModeOtherMarkupsMode === 'dimmed'
+                    ? '30% opacity, click-through'
+                    : 'Selectable & editable'}
+                </span>
+              </div>
+            </RibbonGroup>
+          </>
+        )}
         </div>
         {canScrollRibbonRight && (
           <div className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center pr-1 pl-4 bg-gradient-to-l from-white via-white/95 to-transparent">
@@ -7123,6 +7457,18 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           </div>
         )}
       </div>
+
+      {/* Subtle Non-Flat Form Mode Indicator Strip */}
+      {isFormMode && (
+        <div className="px-3 py-1 bg-indigo-50/85 border-t border-indigo-200/80 flex items-center justify-between gap-2 text-[11px] text-indigo-900 select-none">
+          <div className="flex items-center gap-2">
+            <FormInput className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <span className="font-medium">
+              Form Mode — Saving keeps form fields interactive (not flattened) for others to fill out.
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Contextual Measure Scale Bar on Home tab */}
       {activeTab === 'home' && ctx.showDistanceScale && (

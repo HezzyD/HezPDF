@@ -1,6 +1,7 @@
 import {
   DistanceScale,
   DocumentPrintMarginSettings,
+  DocumentViewMode,
   FitMode,
   ImportedPageGroup,
   MeasureSettings,
@@ -57,6 +58,9 @@ export interface StoredTabState {
   distanceScale: DistanceScale;
   measureSettings: MeasureSettings;
   hasEmbeddedHez?: boolean;
+  viewMode?: DocumentViewMode;
+  viewModeUserOverridden?: boolean;
+  previousViewMode?: 'default' | 'blueprint';
   createdAt: number;
   updatedAt: number;
 }
@@ -162,6 +166,9 @@ export function extractTabStateForStorage(
     distanceScale: tab.distanceScale,
     measureSettings: tab.measureSettings,
     hasEmbeddedHez: tab.hasEmbeddedHez,
+    viewMode: tab.viewMode,
+    viewModeUserOverridden: tab.viewModeUserOverridden,
+    previousViewMode: tab.previousViewMode,
     createdAt: tab.createdAt,
     updatedAt: tab.updatedAt,
   };
@@ -366,6 +373,18 @@ export async function loadPersistedWorkspace(): Promise<PersistedWorkspaceSnapsh
             distanceScale: st.distanceScale,
             measureSettings: st.measureSettings,
             hasEmbeddedHez: st.hasEmbeddedHez,
+            viewMode:
+              st.viewMode === 'default' || st.viewMode === 'blueprint' || st.viewMode === 'form'
+                ? st.viewMode
+                : undefined,
+            viewModeUserOverridden:
+              typeof st.viewModeUserOverridden === 'boolean'
+                ? st.viewModeUserOverridden
+                : undefined,
+            previousViewMode:
+              st.previousViewMode === 'default' || st.previousViewMode === 'blueprint'
+                ? st.previousViewMode
+                : undefined,
             createdAt: st.createdAt || Date.now(),
             updatedAt: st.updatedAt || Date.now(),
           });

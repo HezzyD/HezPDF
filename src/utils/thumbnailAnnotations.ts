@@ -21,6 +21,7 @@ import { getAnnotationRuns } from './richText';
 import { computeFormFieldFontSizePt, resolveCanvasFontFamily, wrapTextToWidthPt } from './formFieldFit';
 import { computeTextboxBoxMetrics, resolveRotatedBoxGeometry } from './textboxLayout';
 import { computeTypewriterFitScale, resolveTypewriterLocalSizePt } from './typewriterLayout';
+import { loadTempFormFieldColor } from './settingsPersistence';
 
 /**
  * Produces a deterministic digest string for a single page's annotations + measurement display config
@@ -33,7 +34,9 @@ export function computePageAnnotationsSignature(
 ): string {
   if (pageAnnotations.length === 0) return 'empty';
   const hasDistance = pageAnnotations.some((a) => a.type === 'distance');
+  const hasFormField = pageAnnotations.some((a) => a.type === 'form-textfield');
   const payload = {
+    ...(hasFormField ? { fc: loadTempFormFieldColor() } : {}),
     annots: pageAnnotations.map((a) => ({
       id: a.id,
       t: a.type,
@@ -373,6 +376,7 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
   baseHeightPt: number;
   measureSettings: MeasureSettings;
   distanceScale: DistanceScale;
+  tempFormFieldColor?: string;
 }): Promise<void> {
   const {
     ctx,
@@ -383,7 +387,9 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
     baseHeightPt,
     measureSettings,
     distanceScale,
+    tempFormFieldColor,
   } = params;
+  const resolvedTempFormFieldColor = tempFormFieldColor || loadTempFormFieldColor();
 
   if (pageAnnotations.length === 0) return;
 
@@ -804,16 +810,22 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
     }
 
     if (annot.type === 'form-textfield') {
-      const fillOp = (annot.style.fillOpacity ?? 0.85) * opacity;
-      const borderColor = stroke !== 'none' ? stroke : '#94A3B8';
-      const fillBg = fill !== 'none' ? fill : 'rgba(239, 246, 255, 0.85)';
+      const borderColor = stampColorToRgba(
+        resolvedTempFormFieldColor,
+        0.72 * opacity,
+        'rgba(59, 130, 246, 0.72)'
+      );
+      const fillBg = stampColorToRgba(
+        resolvedTempFormFieldColor,
+        0.14 * opacity,
+        'rgba(59, 130, 246, 0.14)'
+      );
       ctx.save();
       ctx.fillStyle = fillBg;
-      ctx.globalAlpha = fill !== 'none' ? Math.max(0, Math.min(1, fillOp)) : 1;
+      ctx.globalAlpha = 1;
       ctx.fillRect(x, y, w, h);
       ctx.strokeStyle = borderColor;
       ctx.lineWidth = 0.75;
-      ctx.globalAlpha = 1;
       ctx.strokeRect(x, y, w, h);
       const ffFontPt = computeFormFieldFontSizePt({
         text: annot.text || '',

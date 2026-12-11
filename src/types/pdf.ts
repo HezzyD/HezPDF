@@ -1,6 +1,6 @@
-export type RibbonTab = 'home' | 'format' | 'align';
+export type RibbonTab = 'home' | 'format' | 'align' | 'forms';
 
-export type DocumentViewMode = 'default' | 'blueprint';
+export type DocumentViewMode = 'default' | 'blueprint' | 'form';
 
 export type LineStyle = 'solid' | 'dashed' | 'dotted';
 
@@ -221,6 +221,7 @@ export interface FormFieldConfig {
   scrollLongText?: boolean; // inverse of DoNotScroll bit 24 (8388608)
   maxLength?: number; // PDF /MaxLen
   defaultValue?: string; // PDF /DV
+  tooltip?: string; // PDF /TU
   originalFlags?: number;
   originalDa?: string;
 }
@@ -940,6 +941,7 @@ export interface DetachedTabStatePayload {
   scrollTop?: number;
   viewMode?: DocumentViewMode;
   viewModeUserOverridden?: boolean;
+  previousViewMode?: 'default' | 'blueprint';
   __insertRestoreMeta?: InsertRestoreMeta | null;
 }
 
@@ -1062,6 +1064,8 @@ export interface RevDateModalState {
   rememberedView: RevDateRememberedView | null;
 }
 
+export type FormModeOtherMarkupsMode = 'locked' | 'dimmed' | 'editable';
+
 export interface PdfDocumentTab {
   id: string;
   fileName: string;
@@ -1093,6 +1097,8 @@ export interface PdfDocumentTab {
   hasHezDistanceScale?: boolean;
   viewMode?: DocumentViewMode;
   viewModeUserOverridden?: boolean;
+  previousViewMode?: 'default' | 'blueprint';
+  formModeOtherMarkupsMode?: FormModeOtherMarkupsMode;
   revDateModalState?: RevDateModalState;
   isLoading?: boolean;
   createdAt: number;
