@@ -141,8 +141,10 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
 
     const getInheritable = (dict: PDFDict, key: string): unknown => {
       let curr: PDFDict | undefined = dict;
+      const visited = new Set<PDFDict>();
       let depth = 0;
-      while (curr && depth < 4) {
+      while (curr && !visited.has(curr) && depth < 16) {
+        visited.add(curr);
         const direct = resolve(curr.get(PDFName.of(key)));
         if (direct !== undefined) return direct;
         const parent = resolve(curr.get(PDFName.of('Parent')));
@@ -150,6 +152,25 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
         depth++;
       }
       return undefined;
+    };
+
+    const getFullQualifiedFieldName = (dict: PDFDict): string => {
+      const parts: string[] = [];
+      const visited = new Set<PDFDict>();
+      let curr: PDFDict | undefined = dict;
+      while (curr && !visited.has(curr)) {
+        visited.add(curr);
+        const tRaw = resolve(curr.get(PDFName.of('T')));
+        if (tRaw !== undefined) {
+          const segment = decodePdfTextNormalized(tRaw).trim();
+          if (segment) {
+            parts.push(segment);
+          }
+        }
+        const parent = resolve(curr.get(PDFName.of('Parent')));
+        curr = parent instanceof PDFDict ? parent : undefined;
+      }
+      return parts.reverse().join('.');
     };
 
     const readNumArray = (val: unknown): number[] => {
@@ -187,6 +208,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
       acroForm instanceof PDFDict
         ? extractFontResourceMap(acroForm.get(PDFName.of('DR')), resolve)
         : new Map<string, string>();
+    let hasRemainingSigWidget = false;
 
     pages.forEach((page, pIdx) => {
       const pageNumber = pIdx + 1;
@@ -1178,7 +1200,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             createdAt: baseTime + seq,
           };
         } else if (subtype === 'Widget' && baseRect) {
-          const fieldName = decodePdfTextNormalized(getInheritable(dict, 'T'));
+          const fieldName = getFullQualifiedFieldName(dict);
           const fieldVal = decodePdfTextNormalized(getInheritable(dict, 'V'));
           const defaultVal = decodePdfTextNormalized(getInheritable(dict, 'DV'));
           const tooltipVal = decodePdfTextNormalized(getInheritable(dict, 'TU'));
@@ -1235,8 +1257,12 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               password: Boolean(ffFlags & (1 << 13)),
               readOnly: Boolean(ffFlags & (1 << 0)),
               required: Boolean(ffFlags & (1 << 1)),
+              noExport: Boolean(ffFlags & (1 << 2)),
               comb: Boolean(ffFlags & (1 << 24)),
               scrollLongText: !Boolean(ffFlags & (1 << 23)),
+              fileSelect: Boolean(ffFlags & (1 << 20)),
+              doNotSpellCheck: Boolean(ffFlags & (1 << 22)),
+              richText: Boolean(ffFlags & (1 << 25)),
               ...(maxLength !== undefined ? { maxLength } : {}),
               ...(defaultVal ? { defaultValue: defaultVal } : {}),
               ...(tooltipVal ? { tooltip: tooltipVal } : {}),
@@ -1279,91 +1305,96 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               createdAt: baseTime + seq,
             };
           } else if (ft === 'Btn') {
-            // Skip Pushbutton fields (bit 17 -> 1 << 16)
+            // Preserve Pushbutton fields (bit 17 -> 1 << 16) untouched in the PDF
             const isPushbutton = Boolean(ffFlags & (1 << 16));
-            if (isPushbutton) {
-              pageModified = true;
-              continue;
-            }
-            const isRadio = Boolean(ffFlags & (1 << 15));
+            if (!isPushbutton) {
+              const isRadio = Boolean(ffFlags & (1 << 15));
 
-            // Extract real on-state exportValue from /AP /N keys (first key !== 'Off')
-            let exportValue = '';
-            const apDict = resolve(dict.get(PDFName.of('AP')));
-            if (apDict instanceof PDFDict) {
-              const nObj = resolve(apDict.get(PDFName.of('N')));
-              if (nObj instanceof PDFDict) {
-                for (const [kName] of nObj.entries()) {
-                  const keyStr = readNameStr(kName);
-                  if (keyStr && keyStr !== 'Off') {
-                    exportValue = keyStr;
-                    break;
+              // Extract real on-state exportValue from /AP /N keys (first key !== 'Off')
+              let exportValue = '';
+              const apDict = resolve(dict.get(PDFName.of('AP')));
+              if (apDict instanceof PDFDict) {
+                const nObj = resolve(apDict.get(PDFName.of('N')));
+                if (nObj instanceof PDFDict) {
+                  for (const [kName] of nObj.entries()) {
+                    const keyStr = readNameStr(kName);
+                    if (keyStr && keyStr !== 'Off') {
+                      exportValue = keyStr;
+                      break;
+                    }
                   }
                 }
               }
+              if (!exportValue) {
+                exportValue = isRadio ? `Option_${seq}` : 'Yes';
+              }
+
+              const asVal = readNameStr(dict.get(PDFName.of('AS')));
+              const vStr = readNameStr(getInheritable(dict, 'V')) || fieldVal;
+              const dvStr = readNameStr(getInheritable(dict, 'DV')) || defaultVal;
+
+              const checked = Boolean(
+                (asVal && (asVal === exportValue || asVal !== 'Off')) ||
+                  (!asVal &&
+                    vStr &&
+                    (vStr === exportValue || (!isRadio && (vStr === 'Yes' || vStr !== 'Off'))))
+              );
+              const defaultChecked = Boolean(
+                dvStr && (dvStr === exportValue || (!isRadio && dvStr !== 'Off'))
+              );
+
+              let markStyle: FormCheckMarkStyle = isRadio ? 'circle' : 'check';
+              if (mkCaStr) {
+                const caChar = mkCaStr.trim();
+                if (caChar === '4') markStyle = 'check';
+                else if (caChar === '8' || caChar === '5') markStyle = 'cross';
+                else if (caChar === 'l') markStyle = 'circle';
+                else if (caChar === 'n') markStyle = 'square';
+                else if (caChar === 'u') markStyle = 'diamond';
+                else if (caChar === 'H') markStyle = 'star';
+              }
+
+              const formField: FormFieldConfig = {
+                readOnly: Boolean(ffFlags & (1 << 0)),
+                required: Boolean(ffFlags & (1 << 1)),
+                noExport: Boolean(ffFlags & (1 << 2)),
+                ...(isRadio
+                  ? {
+                      noToggleToOff: Boolean(ffFlags & (1 << 14)),
+                      radiosInUnison: Boolean(ffFlags & (1 << 25)),
+                    }
+                  : {}),
+                checked,
+                defaultChecked,
+                exportValue,
+                markStyle,
+                ...(tooltipVal ? { tooltip: tooltipVal } : {}),
+                ...(mappingNameVal ? { mappingName: mappingNameVal } : {}),
+                mappingNameAutoSync: false,
+                originalFlags: ffFlags,
+                ...(daRaw ? { originalDa: daRaw } : {}),
+              };
+
+              created = {
+                id: nextId(),
+                type: isRadio ? 'form-radio' : 'form-checkbox',
+                pageNumber,
+                ...baseRect,
+                fieldName: fieldName || (isRadio ? `RadioGroup_1` : `Checkbox_${seq}`),
+                formField,
+                style: makeStyle({
+                  strokeColor: resolvedStrokeColor,
+                  fillColor: resolvedFillColor,
+                  borderOpacity:
+                    resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
+                  fillOpacity: resolvedFillColor === 'transparent' ? 0 : 1,
+                  strokeWidth: resolvedStrokeWidth,
+                  lineStyle: borderInfo.lineStyle || 'solid',
+                  textColor: daStyle.textColor || apInfo.dominantTextColor || '#0F172A',
+                }),
+                createdAt: baseTime + seq,
+              };
             }
-            if (!exportValue) {
-              exportValue = isRadio ? `Option_${seq}` : 'Yes';
-            }
-
-            const asVal = readNameStr(dict.get(PDFName.of('AS')));
-            const vStr = readNameStr(getInheritable(dict, 'V')) || fieldVal;
-            const dvStr = readNameStr(getInheritable(dict, 'DV')) || defaultVal;
-
-            const checked = Boolean(
-              (asVal && (asVal === exportValue || asVal !== 'Off')) ||
-                (!asVal &&
-                  vStr &&
-                  (vStr === exportValue || (!isRadio && (vStr === 'Yes' || vStr !== 'Off'))))
-            );
-            const defaultChecked = Boolean(
-              dvStr && (dvStr === exportValue || (!isRadio && dvStr !== 'Off'))
-            );
-
-            let markStyle: FormCheckMarkStyle = isRadio ? 'circle' : 'check';
-            if (mkCaStr) {
-              const caChar = mkCaStr.trim();
-              if (caChar === '4') markStyle = 'check';
-              else if (caChar === '8' || caChar === '5') markStyle = 'cross';
-              else if (caChar === 'l') markStyle = 'circle';
-              else if (caChar === 'n') markStyle = 'square';
-              else if (caChar === 'u') markStyle = 'diamond';
-              else if (caChar === 'H') markStyle = 'star';
-            }
-
-            const formField: FormFieldConfig = {
-              readOnly: Boolean(ffFlags & (1 << 0)),
-              required: Boolean(ffFlags & (1 << 1)),
-              checked,
-              defaultChecked,
-              exportValue,
-              markStyle,
-              ...(tooltipVal ? { tooltip: tooltipVal } : {}),
-              ...(mappingNameVal ? { mappingName: mappingNameVal } : {}),
-              mappingNameAutoSync: false,
-              originalFlags: ffFlags,
-              ...(daRaw ? { originalDa: daRaw } : {}),
-            };
-
-            created = {
-              id: nextId(),
-              type: isRadio ? 'form-radio' : 'form-checkbox',
-              pageNumber,
-              ...baseRect,
-              fieldName: fieldName || (isRadio ? `RadioGroup_1` : `Checkbox_${seq}`),
-              formField,
-              style: makeStyle({
-                strokeColor: resolvedStrokeColor,
-                fillColor: resolvedFillColor,
-                borderOpacity:
-                  resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
-                fillOpacity: resolvedFillColor === 'transparent' ? 0 : 1,
-                strokeWidth: resolvedStrokeWidth,
-                lineStyle: borderInfo.lineStyle || 'solid',
-                textColor: daStyle.textColor || apInfo.dominantTextColor || '#0F172A',
-              }),
-              createdAt: baseTime + seq,
-            };
           } else if (ft === 'Ch') {
             // PDF Choice fields: Combo (bit 18 -> 1 << 17) = Dropdown, otherwise List Box
             const isCombo = Boolean(ffFlags & (1 << 17));
@@ -1425,8 +1456,16 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               shrinkToFit: daStyle.shrinkToFit === true,
               readOnly: Boolean(ffFlags & (1 << 0)),
               required: Boolean(ffFlags & (1 << 1)),
+              noExport: Boolean(ffFlags & (1 << 2)),
+              sortOptions: Boolean(ffFlags & (1 << 19)),
+              commitOnSelChange: Boolean(ffFlags & (1 << 26)),
               options,
-              ...(isCombo ? { allowCustomText } : { multiSelect }),
+              ...(isCombo
+                ? {
+                    allowCustomText,
+                    doNotSpellCheck: Boolean(ffFlags & (1 << 22)),
+                  }
+                : { multiSelect }),
               ...(multiSelect
                 ? {
                     selectedValues: initialValues,
@@ -1474,8 +1513,8 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               createdAt: baseTime + seq,
             };
           } else if (ft === 'Sig') {
-            pageModified = true;
-            continue;
+            // Preserve digital signature widgets untouched in the PDF
+            hasRemainingSigWidget = true;
           }
         }
 
@@ -1578,7 +1617,31 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
     }
 
     if (acroForm instanceof PDFDict) {
-      acroForm.delete(PDFName.of('SigFlags'));
+      let hasSigFieldInAcroForm = hasRemainingSigWidget;
+      if (!hasSigFieldInAcroForm) {
+        const visitedSigScan = new Set<PDFDict>();
+        const scanArrayForSig = (arr: PDFArray, inheritedFt?: string): boolean => {
+          for (let i = 0; i < arr.size(); i++) {
+            const obj = resolve(arr.get(i));
+            if (!(obj instanceof PDFDict) || visitedSigScan.has(obj)) continue;
+            visitedSigScan.add(obj);
+            const ftHere = readNameStr(obj.get(PDFName.of('FT'))) || inheritedFt;
+            if (ftHere === 'Sig') return true;
+            const kids = resolve(obj.get(PDFName.of('Kids')));
+            if (kids instanceof PDFArray && scanArrayForSig(kids, ftHere)) {
+              return true;
+            }
+          }
+          return false;
+        };
+        const fieldsArr = resolve(acroForm.get(PDFName.of('Fields')));
+        if (fieldsArr instanceof PDFArray) {
+          hasSigFieldInAcroForm = scanArrayForSig(fieldsArr);
+        }
+      }
+      if (!hasSigFieldInAcroForm) {
+        acroForm.delete(PDFName.of('SigFlags'));
+      }
     }
 
     const cleanedBytes = await pdfDoc.save({ useObjectStreams: false });

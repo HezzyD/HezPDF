@@ -232,8 +232,16 @@ export interface FormFieldConfig {
   password?: boolean; // PDF /Ff bit 14 (8192)
   readOnly?: boolean; // PDF /Ff bit 1 (1)
   required?: boolean; // PDF /Ff bit 2 (2)
+  noExport?: boolean; // PDF /Ff bit 3 (4)
+  noToggleToOff?: boolean; // PDF /Ff bit 15 (16384), radio
+  sortOptions?: boolean; // PDF /Ff bit 20 (524288), dropdown/listbox
+  fileSelect?: boolean; // PDF /Ff bit 21 (1048576), textfield
+  doNotSpellCheck?: boolean; // PDF /Ff bit 23 (4194304), textfield/editable dropdown
   comb?: boolean; // PDF /Ff bit 25 (16777216)
   scrollLongText?: boolean; // inverse of DoNotScroll bit 24 (8388608)
+  richText?: boolean; // PDF /Ff bit 26 (33554432), textfield
+  radiosInUnison?: boolean; // PDF /Ff bit 26 (33554432), radio
+  commitOnSelChange?: boolean; // PDF /Ff bit 27 (67108864), dropdown/listbox
   maxLength?: number; // PDF /MaxLen
   defaultValue?: string; // PDF /DV
   tooltip?: string; // PDF /TU
