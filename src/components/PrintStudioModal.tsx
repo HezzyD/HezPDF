@@ -71,6 +71,7 @@ import { formatPageRange, normalizeQueuePages } from '../utils/pageQueues';
 import { parsePageRange } from '../utils/pdfOperations';
 import { pageRenderCache } from '../utils/pageRenderCache';
 import { drawAnnotationsOnThumbnailCanvas } from '../utils/thumbnailAnnotations';
+import { isFormFieldType } from '../utils/styleCapabilities';
 import { OverlayPortal } from '../utils/uiStacking';
 import {
   computeCenteredBelowRibbonPosition,
@@ -255,7 +256,7 @@ export function filterAnnotationsForPrintWhat(
     case 'form-fields-only':
       return {
         shouldRenderPdfPage: false,
-        filteredAnnotations: pageAnnotations.filter((a) => a.type === 'form-textfield'),
+        filteredAnnotations: pageAnnotations.filter((a) => isFormFieldType(a.type)),
       };
     case 'document-and-markups':
     default:

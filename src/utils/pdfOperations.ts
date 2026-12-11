@@ -13,10 +13,14 @@ import {
   PDFOperator,
   PDFOperatorNames,
   PDFPage,
+  PDFRadioGroup,
   PDFRef,
   PDFStream,
   PDFString,
   PDFTextField,
+  PDFCheckBox,
+  PDFDropdown,
+  PDFOptionList,
   StandardFonts,
   TextAlignment,
   degrees,
@@ -34,6 +38,7 @@ import {
   DistanceUnit,
   ExportLayoutWarning,
   ExportSanitizationSummary,
+  FormCheckMarkStyle,
   FractionPrecision,
   LayerDirection,
   LineCapAlign,
@@ -1079,7 +1084,13 @@ export async function flattenAnnotationsToPdf(
         );
         let defaultValSanReport: ReturnType<typeof sanitizeTextForWinAnsiDetailed> | null = null;
         let nextDefaultVal = annot.formField?.defaultValue;
-        if (annot.type === 'form-textfield' && !annot.text && annot.formField?.defaultValue) {
+        if (
+          (annot.type === 'form-textfield' ||
+            annot.type === 'form-dropdown' ||
+            annot.type === 'form-listbox') &&
+          !annot.text &&
+          annot.formField?.defaultValue
+        ) {
           const baseFont = pickPdfFont(
             annot.style.fontFamily,
             annot.style.fontWeight,
@@ -2868,6 +2879,310 @@ export async function flattenAnnotationsToPdf(
         break;
       }
 
+      case 'form-checkbox':
+      case 'form-radio': {
+        const isRadio = annot.type === 'form-radio';
+        const hasAuthorBorder =
+          Boolean(annot.style.strokeColor) &&
+          annot.style.strokeColor !== 'transparent' &&
+          (annot.style.strokeWidth ?? 0) > 0 &&
+          (annot.style.borderOpacity ?? 1) > 0;
+        const hasAuthorFill =
+          Boolean(annot.style.fillColor) &&
+          annot.style.fillColor !== 'transparent' &&
+          (annot.style.fillOpacity ?? 0) > 0;
+
+        if (hasAuthorBorder || hasAuthorFill) {
+          if (isRadio) {
+            const cx = x + w / 2;
+            const cy = bottomY + h / 2;
+            const r = Math.max(2, Math.min(w, h) / 2);
+            page.drawCircle({
+              x: cx,
+              y: cy,
+              size: r,
+              color: hasAuthorFill ? fillColor : undefined,
+              opacity: hasAuthorFill ? fillOp : undefined,
+              borderColor: hasAuthorBorder ? strokeColor : undefined,
+              borderWidth: hasAuthorBorder ? Math.max(0.5, strokeWidth) : 0,
+              borderOpacity: hasAuthorBorder ? borderOp : 0,
+            });
+          } else {
+            page.drawRectangle({
+              x,
+              y: bottomY,
+              width: w,
+              height: h,
+              color: hasAuthorFill ? fillColor : undefined,
+              opacity: hasAuthorFill ? fillOp : undefined,
+              borderColor: hasAuthorBorder ? strokeColor : undefined,
+              borderWidth: hasAuthorBorder ? Math.max(0.5, strokeWidth) : 0,
+              borderOpacity: hasAuthorBorder ? borderOp : 0,
+            });
+          }
+        }
+
+        if (annot.formField?.checked) {
+          const markStyle: FormCheckMarkStyle =
+            annot.formField.markStyle || (isRadio ? 'circle' : 'check');
+          const boxSize = Math.max(4, Math.min(w, h));
+          const cx = x + w / 2;
+          const cy = bottomY + h / 2;
+          const markThickness = Math.max(1.2, boxSize * 0.14);
+
+          if (markStyle === 'check') {
+            const half = boxSize * 0.32;
+            const x1 = cx - half * 0.9;
+            const y1 = cy - half * 0.08;
+            const x2 = cx - half * 0.22;
+            const y2 = cy - half * 0.72;
+            const x3 = cx + half * 0.95;
+            const y3 = cy + half * 0.75;
+            page.drawLine({
+              start: { x: x1, y: y1 },
+              end: { x: x2, y: y2 },
+              thickness: markThickness,
+              color: textColor,
+              opacity,
+              lineCap: PdfLineCapStyle.Round,
+            });
+            page.drawLine({
+              start: { x: x2, y: y2 },
+              end: { x: x3, y: y3 },
+              thickness: markThickness,
+              color: textColor,
+              opacity,
+              lineCap: PdfLineCapStyle.Round,
+            });
+          } else if (markStyle === 'cross') {
+            const half = boxSize * 0.28;
+            page.drawLine({
+              start: { x: cx - half, y: cy - half },
+              end: { x: cx + half, y: cy + half },
+              thickness: markThickness,
+              color: textColor,
+              opacity,
+              lineCap: PdfLineCapStyle.Round,
+            });
+            page.drawLine({
+              start: { x: cx - half, y: cy + half },
+              end: { x: cx + half, y: cy - half },
+              thickness: markThickness,
+              color: textColor,
+              opacity,
+              lineCap: PdfLineCapStyle.Round,
+            });
+          } else if (markStyle === 'circle') {
+            page.drawCircle({
+              x: cx,
+              y: cy,
+              size: Math.max(1.5, boxSize * 0.26),
+              color: textColor,
+              opacity,
+            });
+          } else if (markStyle === 'square') {
+            const sq = Math.max(3, boxSize * 0.5);
+            page.drawRectangle({
+              x: cx - sq / 2,
+              y: cy - sq / 2,
+              width: sq,
+              height: sq,
+              color: textColor,
+              opacity,
+            });
+          } else if (markStyle === 'diamond') {
+            const r = boxSize * 0.3;
+            const dPath = `M 0 ${-r} L ${r} 0 L 0 ${r} L ${-r} 0 Z`;
+            page.drawSvgPath(dPath, {
+              x: cx,
+              y: cy,
+              color: textColor,
+              opacity,
+            });
+          } else if (markStyle === 'star') {
+            const rOut = boxSize * 0.33;
+            const rIn = rOut * 0.42;
+            const pts: string[] = [];
+            for (let i = 0; i < 10; i++) {
+              const rad = -Math.PI / 2 + (i * Math.PI) / 5;
+              const r = i % 2 === 0 ? rOut : rIn;
+              const px = Number((Math.cos(rad) * r).toFixed(3));
+              const py = Number((Math.sin(rad) * r).toFixed(3));
+              pts.push(`${i === 0 ? 'M' : 'L'} ${px} ${py}`);
+            }
+            pts.push('Z');
+            page.drawSvgPath(pts.join(' '), {
+              x: cx,
+              y: cy,
+              color: textColor,
+              opacity,
+            });
+          }
+        }
+        break;
+      }
+
+      case 'form-dropdown': {
+        const hasAuthorBorder =
+          Boolean(annot.style.strokeColor) &&
+          annot.style.strokeColor !== 'transparent' &&
+          (annot.style.strokeWidth ?? 0) > 0 &&
+          (annot.style.borderOpacity ?? 1) > 0;
+        const hasAuthorFill =
+          Boolean(annot.style.fillColor) &&
+          annot.style.fillColor !== 'transparent' &&
+          (annot.style.fillOpacity ?? 0) > 0;
+        if (hasAuthorBorder || hasAuthorFill) {
+          page.drawRectangle({
+            x,
+            y: bottomY,
+            width: w,
+            height: h,
+            color: hasAuthorFill ? fillColor : undefined,
+            opacity: hasAuthorFill ? fillOp : undefined,
+            borderColor: hasAuthorBorder ? strokeColor : undefined,
+            borderWidth: hasAuthorBorder ? Math.max(0.5, strokeWidth) : 0,
+            borderOpacity: hasAuthorBorder ? borderOp : 0,
+          });
+        }
+
+        const rawVal = annot.text || annot.formField?.defaultValue || '';
+        const options = annot.formField?.options || [];
+        const matchedOpt = options.find(
+          (o) => (o.exportValue ?? o.label) === rawVal || o.label === rawVal
+        );
+        let content = matchedOpt ? matchedOpt.label : rawVal;
+        content = sanitizePdfWinAnsiText(content.replace(/\r?\n/g, ' '), activePdfFont, false);
+        if (content) {
+          const maxFormFontSize = annot.style.fontSize ?? 11;
+          const effectiveFontSize = computeFormFieldFontSizePt({
+            text: content,
+            boxWidthPt: w,
+            boxHeightPt: h,
+            maxFontSizePt: maxFormFontSize,
+            shrinkToFit: Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0,
+            multiline: false,
+            lineHeight: 1.15,
+            customMeasureWidth: (s, sz) => activePdfFont.widthOfTextAtSize(s, sz),
+          });
+          const padXPt = 4;
+          const align =
+            annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
+              ? annot.style.textAlign
+              : 'left';
+          const lineW = activePdfFont.widthOfTextAtSize(content, effectiveFontSize);
+          let offsetX = padXPt;
+          if (align === 'center') offsetX = Math.max(padXPt, (w - lineW) / 2);
+          else if (align === 'right') offsetX = Math.max(padXPt, w - lineW - padXPt);
+          const singleBaselineY = bottomY + Math.max(1, (h - effectiveFontSize * 0.72) / 2);
+          page.drawText(content, {
+            x: x + offsetX,
+            y: singleBaselineY,
+            size: effectiveFontSize,
+            font: activePdfFont,
+            color: textColor,
+            opacity,
+          });
+        }
+        break;
+      }
+
+      case 'form-listbox': {
+        const hasAuthorBorder =
+          Boolean(annot.style.strokeColor) &&
+          annot.style.strokeColor !== 'transparent' &&
+          (annot.style.strokeWidth ?? 0) > 0 &&
+          (annot.style.borderOpacity ?? 1) > 0;
+        const hasAuthorFill =
+          Boolean(annot.style.fillColor) &&
+          annot.style.fillColor !== 'transparent' &&
+          (annot.style.fillOpacity ?? 0) > 0;
+        if (hasAuthorBorder || hasAuthorFill) {
+          page.drawRectangle({
+            x,
+            y: bottomY,
+            width: w,
+            height: h,
+            color: hasAuthorFill ? fillColor : undefined,
+            opacity: hasAuthorFill ? fillOp : undefined,
+            borderColor: hasAuthorBorder ? strokeColor : undefined,
+            borderWidth: hasAuthorBorder ? Math.max(0.5, strokeWidth) : 0,
+            borderOpacity: hasAuthorBorder ? borderOp : 0,
+          });
+        }
+
+        const options = annot.formField?.options || [];
+        if (options.length > 0) {
+          const isMulti = Boolean(annot.formField?.multiSelect);
+          const selectedList =
+            isMulti &&
+            Array.isArray(annot.formField?.selectedValues) &&
+            annot.formField.selectedValues.length > 0
+              ? annot.formField.selectedValues
+              : isMulti &&
+                Array.isArray(annot.formField?.defaultSelectedValues) &&
+                annot.formField.defaultSelectedValues.length > 0
+              ? annot.formField.defaultSelectedValues
+              : annot.text || annot.formField?.defaultValue
+              ? [annot.text || annot.formField?.defaultValue || '']
+              : [];
+          const selectedSet = new Set(selectedList);
+
+          const isAutoSz = Boolean(annot.formField?.shrinkToFit) || !annot.style.fontSize;
+          const effectiveFontSize = isAutoSz
+            ? Math.max(6, Math.min(11, (h - 4) / Math.max(1, options.length * 1.25)))
+            : Math.max(4, Math.min(72, annot.style.fontSize));
+          const rowH = effectiveFontSize * 1.25;
+          const padXPt = 4;
+          const padYPt = 2;
+          const align =
+            annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
+              ? annot.style.textAlign
+              : 'left';
+
+          for (let idx = 0; idx < options.length; idx++) {
+            const opt = options[idx];
+            const rowTopY = topY - padYPt - idx * rowH;
+            const rowBottomY = rowTopY - rowH;
+            if (rowBottomY < bottomY) break;
+
+            const optVal = opt.exportValue ?? opt.label;
+            const isRowSelected = selectedSet.has(optVal) || selectedSet.has(opt.label);
+            if (isRowSelected) {
+              page.drawRectangle({
+                x: x + 1,
+                y: Math.max(bottomY + 1, rowBottomY),
+                width: Math.max(2, w - 2),
+                height: rowH,
+                color: rgb(0.23, 0.51, 0.96),
+                opacity: 0.16,
+              });
+            }
+
+            const cleanLabel = sanitizePdfWinAnsiText(
+              (opt.label || optVal).replace(/\r?\n/g, ' '),
+              activePdfFont,
+              false
+            );
+            if (!cleanLabel) continue;
+            const lineW = activePdfFont.widthOfTextAtSize(cleanLabel, effectiveFontSize);
+            let offsetX = padXPt;
+            if (align === 'center') offsetX = Math.max(padXPt, (w - lineW) / 2);
+            else if (align === 'right') offsetX = Math.max(padXPt, w - lineW - padXPt);
+            const baselineY = rowBottomY + Math.max(1, (rowH - effectiveFontSize * 0.72) / 2);
+            page.drawText(cleanLabel, {
+              x: x + offsetX,
+              y: baselineY,
+              size: effectiveFontSize,
+              font: activePdfFont,
+              color: textColor,
+              opacity,
+            });
+          }
+        }
+        break;
+      }
+
       case 'signature':
       case 'image-stamp': {
         const symbolDef = annot.stampSymbolId ? getStampSymbolById(annot.stampSymbolId) : undefined;
@@ -3151,12 +3466,22 @@ export async function writeAcroFormFieldsToPdf(
   }
 
   const textFields = formAnnotations.filter((a) => a.type === 'form-textfield');
-  if (textFields.length === 0) {
-    log('No form-textfield annotations to write to AcroForm');
+  const checkboxFields = formAnnotations.filter((a) => a.type === 'form-checkbox');
+  const radioFields = formAnnotations.filter((a) => a.type === 'form-radio');
+  const dropdownFields = formAnnotations.filter((a) => a.type === 'form-dropdown');
+  const listboxFields = formAnnotations.filter((a) => a.type === 'form-listbox');
+  const totalFormFields =
+    textFields.length +
+    checkboxFields.length +
+    radioFields.length +
+    dropdownFields.length +
+    listboxFields.length;
+  if (totalFormFields === 0) {
+    log('No form field annotations to write to AcroForm');
     return;
   }
 
-  log(`Embedding standard fonts for ${textFields.length} AcroForm text field(s)`);
+  log(`Embedding standard fonts for ${totalFormFields} AcroForm field widget(s)`);
   const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const helveticaOblique = await pdfDoc.embedFont(StandardFonts.HelveticaOblique);
@@ -3194,7 +3519,7 @@ export async function writeAcroFormFieldsToPdf(
 
   // Collect all explicit field names to avoid fallback collisions
   const usedNames = new Set<string>();
-  for (const annot of textFields) {
+  for (const annot of formAnnotations) {
     const trimmed = (annot.fieldName || '').trim();
     if (trimmed) usedNames.add(trimmed);
   }
@@ -3363,6 +3688,13 @@ export async function writeAcroFormFieldsToPdf(
       } else {
         textField.acroField.dict.delete(PDFName.of('TU'));
       }
+
+      const rawMappingName = (annot.formField?.mappingName || '').trim();
+      if (rawMappingName.length > 0) {
+        textField.acroField.dict.set(PDFName.of('TM'), PDFHexString.fromText(rawMappingName));
+      } else {
+        textField.acroField.dict.delete(PDFName.of('TM'));
+      }
     }
 
     const hasExplicitBorder =
@@ -3404,10 +3736,602 @@ export async function writeAcroFormFieldsToPdf(
     }
   }
 
+  const markStyleToCaChar = (
+    style: FormCheckMarkStyle | undefined,
+    isRadio: boolean
+  ): string => {
+    const resolved = style || (isRadio ? 'circle' : 'check');
+    if (resolved === 'cross') return '8';
+    if (resolved === 'circle') return 'l';
+    if (resolved === 'square') return 'n';
+    if (resolved === 'diamond') return 'u';
+    if (resolved === 'star') return 'H';
+    return '4';
+  };
+
+  // --- Checkboxes (PDFCheckBox) ---
+  const checkBoxByName = new Map<
+    string,
+    {
+      checkBox: PDFCheckBox;
+      widgetsMeta: Array<{
+        annot: PdfAnnotation;
+        hasExplicitBorder: boolean;
+        hasExplicitFill: boolean;
+        exportVal: string;
+      }>;
+    }
+  >();
+
+  for (const rawAnnot of checkboxFields) {
+    const pageIndex = rawAnnot.pageNumber - 1;
+    if (pageIndex < 0 || pageIndex >= pages.length) continue;
+    const page = pages[pageIndex];
+
+    const pageRot = normalizeDeg(page.getRotation().angle);
+    const rawCwRot = normalizeAngleDeg(rawAnnot.rotation || 0);
+    const relCw = normalizeAngleDeg(rawCwRot - pageRot);
+    const ccwDeg = normalizeAngleDeg(-relCw);
+
+    const annot =
+      pageRot !== 0
+        ? rotateAnnotationsForPages([rawAnnot], [rawAnnot.pageNumber], -pageRot)[0]
+        : rawAnnot;
+
+    const { width: pw, height: ph } = page.getSize();
+    const x = annot.x * pw;
+    const w = Math.max(4, annot.width * pw);
+    const h = Math.max(4, annot.height * ph);
+    const topY = ph - annot.y * ph;
+    const bottomY = topY - h;
+    const y = bottomY;
+
+    const rawName = (annot.fieldName || '').trim();
+    const resolvedName = rawName || nextFallbackFieldName();
+    const exportVal = (annot.formField?.exportValue || '').trim() || 'Yes';
+
+    let cbEntry = checkBoxByName.get(resolvedName);
+    const isFirstCbWidget = !cbEntry;
+    if (!cbEntry) {
+      let checkBox: PDFCheckBox;
+      try {
+        checkBox = form.createCheckBox(resolvedName);
+      } catch {
+        const safeName = resolvedName.replace(/\./g, '_');
+        const uniqueSafeName = usedNames.has(safeName) ? nextFallbackFieldName() : safeName;
+        usedNames.add(uniqueSafeName);
+        checkBox = form.createCheckBox(uniqueSafeName);
+      }
+      cbEntry = { checkBox, widgetsMeta: [] };
+      checkBoxByName.set(resolvedName, cbEntry);
+    }
+
+    const { checkBox } = cbEntry;
+
+    if (isFirstCbWidget) {
+      if (annot.formField?.readOnly) checkBox.enableReadOnly();
+      else checkBox.disableReadOnly();
+
+      if (annot.formField?.required) checkBox.enableRequired();
+      else checkBox.disableRequired();
+
+      const rawTooltip = (annot.formField?.tooltip || '').trim();
+      if (rawTooltip.length > 0) {
+        checkBox.acroField.dict.set(PDFName.of('TU'), PDFHexString.fromText(rawTooltip));
+      } else {
+        checkBox.acroField.dict.delete(PDFName.of('TU'));
+      }
+
+      const rawMappingName = (annot.formField?.mappingName || '').trim();
+      if (rawMappingName.length > 0) {
+        checkBox.acroField.dict.set(PDFName.of('TM'), PDFHexString.fromText(rawMappingName));
+      } else {
+        checkBox.acroField.dict.delete(PDFName.of('TM'));
+      }
+    }
+
+    const hasExplicitBorder =
+      Boolean(annot.style.strokeColor) &&
+      annot.style.strokeColor !== 'transparent' &&
+      (annot.style.strokeWidth ?? 0) > 0 &&
+      (annot.style.borderOpacity ?? 1) > 0;
+    const hasExplicitFill =
+      Boolean(annot.style.fillColor) &&
+      annot.style.fillColor !== 'transparent' &&
+      (annot.style.fillOpacity ?? 0) > 0;
+    const textColorRgb = hexToRgb(annot.style.textColor || '#0F172A');
+
+    checkBox.addToPage(page, {
+      x,
+      y,
+      width: w,
+      height: h,
+      textColor: textColorRgb,
+      backgroundColor: hasExplicitFill ? hexToRgb(annot.style.fillColor) : undefined,
+      borderColor: hasExplicitBorder ? hexToRgb(annot.style.strokeColor) : undefined,
+      borderWidth: hasExplicitBorder ? Math.max(0.5, annot.style.strokeWidth || 1) : 0,
+      rotate: degrees(ccwDeg),
+    });
+
+    if (annot.formField?.checked) {
+      checkBox.check();
+    }
+
+    cbEntry.widgetsMeta.push({
+      annot,
+      hasExplicitBorder,
+      hasExplicitFill,
+      exportVal,
+    });
+  }
+
+  // --- Radio Buttons (PDFRadioGroup) ---
+  const radioGroupByName = new Map<
+    string,
+    {
+      radioGroup: PDFRadioGroup;
+      usedOptions: Set<string>;
+      selectedOption?: string;
+      defaultOption?: string;
+      widgetsMeta: Array<{
+        annot: PdfAnnotation;
+        hasExplicitBorder: boolean;
+        hasExplicitFill: boolean;
+        optionName: string;
+      }>;
+    }
+  >();
+
+  for (const rawAnnot of radioFields) {
+    const pageIndex = rawAnnot.pageNumber - 1;
+    if (pageIndex < 0 || pageIndex >= pages.length) continue;
+    const page = pages[pageIndex];
+
+    const pageRot = normalizeDeg(page.getRotation().angle);
+    const rawCwRot = normalizeAngleDeg(rawAnnot.rotation || 0);
+    const relCw = normalizeAngleDeg(rawCwRot - pageRot);
+    const ccwDeg = normalizeAngleDeg(-relCw);
+
+    const annot =
+      pageRot !== 0
+        ? rotateAnnotationsForPages([rawAnnot], [rawAnnot.pageNumber], -pageRot)[0]
+        : rawAnnot;
+
+    const { width: pw, height: ph } = page.getSize();
+    const x = annot.x * pw;
+    const w = Math.max(4, annot.width * pw);
+    const h = Math.max(4, annot.height * ph);
+    const topY = ph - annot.y * ph;
+    const bottomY = topY - h;
+    const y = bottomY;
+
+    const rawName = (annot.fieldName || '').trim();
+    const resolvedName = rawName || 'RadioGroup_1';
+
+    let rgEntry = radioGroupByName.get(resolvedName);
+    const isFirstRgWidget = !rgEntry;
+    if (!rgEntry) {
+      let radioGroup: PDFRadioGroup;
+      try {
+        radioGroup = form.createRadioGroup(resolvedName);
+      } catch {
+        const safeName = resolvedName.replace(/\./g, '_');
+        const uniqueSafeName = usedNames.has(safeName) ? nextFallbackFieldName() : safeName;
+        usedNames.add(uniqueSafeName);
+        radioGroup = form.createRadioGroup(uniqueSafeName);
+      }
+      rgEntry = {
+        radioGroup,
+        usedOptions: new Set<string>(),
+        widgetsMeta: [],
+      };
+      radioGroupByName.set(resolvedName, rgEntry);
+    }
+
+    const { radioGroup } = rgEntry;
+
+    if (isFirstRgWidget) {
+      if (annot.formField?.readOnly) radioGroup.enableReadOnly();
+      else radioGroup.disableReadOnly();
+
+      if (annot.formField?.required) radioGroup.enableRequired();
+      else radioGroup.disableRequired();
+
+      const rawTooltip = (annot.formField?.tooltip || '').trim();
+      if (rawTooltip.length > 0) {
+        radioGroup.acroField.dict.set(PDFName.of('TU'), PDFHexString.fromText(rawTooltip));
+      } else {
+        radioGroup.acroField.dict.delete(PDFName.of('TU'));
+      }
+
+      const rawMappingName = (annot.formField?.mappingName || '').trim();
+      if (rawMappingName.length > 0) {
+        radioGroup.acroField.dict.set(PDFName.of('TM'), PDFHexString.fromText(rawMappingName));
+      } else {
+        radioGroup.acroField.dict.delete(PDFName.of('TM'));
+      }
+    }
+
+    let baseOptName = (annot.formField?.exportValue || '').trim();
+    if (!baseOptName || baseOptName === 'Off') {
+      baseOptName = `Option_${rgEntry.widgetsMeta.length + 1}`;
+    }
+    let optionName = baseOptName;
+    let optSuffix = 2;
+    while (rgEntry.usedOptions.has(optionName)) {
+      optionName = `${baseOptName}_${optSuffix}`;
+      optSuffix++;
+    }
+    rgEntry.usedOptions.add(optionName);
+
+    const hasExplicitBorder =
+      Boolean(annot.style.strokeColor) &&
+      annot.style.strokeColor !== 'transparent' &&
+      (annot.style.strokeWidth ?? 0) > 0 &&
+      (annot.style.borderOpacity ?? 1) > 0;
+    const hasExplicitFill =
+      Boolean(annot.style.fillColor) &&
+      annot.style.fillColor !== 'transparent' &&
+      (annot.style.fillOpacity ?? 0) > 0;
+    const textColorRgb = hexToRgb(annot.style.textColor || '#0F172A');
+
+    radioGroup.addOptionToPage(optionName, page, {
+      x,
+      y,
+      width: w,
+      height: h,
+      textColor: textColorRgb,
+      backgroundColor: hasExplicitFill ? hexToRgb(annot.style.fillColor) : undefined,
+      borderColor: hasExplicitBorder ? hexToRgb(annot.style.strokeColor) : undefined,
+      borderWidth: hasExplicitBorder ? Math.max(0.5, annot.style.strokeWidth || 1) : 0,
+      rotate: degrees(ccwDeg),
+    });
+
+    if (annot.formField?.checked) {
+      rgEntry.selectedOption = optionName;
+    }
+    if (annot.formField?.defaultChecked) {
+      rgEntry.defaultOption = optionName;
+    }
+
+    rgEntry.widgetsMeta.push({
+      annot,
+      hasExplicitBorder,
+      hasExplicitFill,
+      optionName,
+    });
+  }
+
+  for (const rgEntry of radioGroupByName.values()) {
+    if (rgEntry.selectedOption) {
+      try {
+        rgEntry.radioGroup.select(rgEntry.selectedOption);
+      } catch {
+        // Fallback applied below
+      }
+    }
+  }
+
   try {
     form.updateFieldAppearances(helvetica);
   } catch (err) {
     log(`Warning: form.updateFieldAppearances fallback (${String(err)})`);
+  }
+
+  // Post-process checkbox and radio widgets to apply custom exportValue, /DV, /MK /CA markStyle, and strip default /BC /BG when transparent
+  for (const { checkBox, widgetsMeta } of checkBoxByName.values()) {
+    const widgets = checkBox.acroField.getWidgets();
+    const primaryMeta = widgetsMeta[0];
+    const anyChecked = widgetsMeta.some((m) => Boolean(m.annot.formField?.checked));
+    const anyDefaultChecked = widgetsMeta.some((m) => Boolean(m.annot.formField?.defaultChecked));
+    const primaryExportVal = primaryMeta?.exportVal || 'Yes';
+
+    for (let idx = 0; idx < widgets.length; idx++) {
+      const wWidget = widgets[idx];
+      const meta = widgetsMeta[idx] || primaryMeta;
+      if (!wWidget || !meta) continue;
+
+      const expVal = meta.exportVal || 'Yes';
+      if (expVal !== 'Yes') {
+        const apObj = pdfDoc.context.lookup(wWidget.dict.get(PDFName.of('AP')));
+        if (apObj instanceof PDFDict) {
+          const nObj = pdfDoc.context.lookup(apObj.get(PDFName.of('N')));
+          if (nObj instanceof PDFDict) {
+            const yesStream = nObj.get(PDFName.of('Yes'));
+            if (yesStream) {
+              nObj.set(PDFName.of(expVal), yesStream);
+              nObj.delete(PDFName.of('Yes'));
+            }
+          }
+        }
+      }
+
+      const isWidgetChecked = Boolean(meta.annot.formField?.checked) || anyChecked;
+      wWidget.dict.set(PDFName.of('AS'), PDFName.of(isWidgetChecked ? expVal : 'Off'));
+
+      const rawMk = pdfDoc.context.lookup(wWidget.dict.get(PDFName.of('MK')));
+      let mkDict: PDFDict;
+      if (rawMk instanceof PDFDict) {
+        mkDict = rawMk;
+      } else {
+        mkDict = pdfDoc.context.obj({});
+        wWidget.dict.set(PDFName.of('MK'), mkDict);
+      }
+      mkDict.set(
+        PDFName.of('CA'),
+        PDFString.of(markStyleToCaChar(meta.annot.formField?.markStyle, false))
+      );
+      if (!meta.hasExplicitBorder) {
+        mkDict.delete(PDFName.of('BC'));
+      }
+      if (!meta.hasExplicitFill) {
+        mkDict.delete(PDFName.of('BG'));
+      }
+    }
+
+    checkBox.acroField.dict.set(
+      PDFName.of('V'),
+      PDFName.of(anyChecked ? primaryExportVal : 'Off')
+    );
+    if (anyDefaultChecked) {
+      checkBox.acroField.dict.set(PDFName.of('DV'), PDFName.of(primaryExportVal));
+    } else {
+      checkBox.acroField.dict.delete(PDFName.of('DV'));
+    }
+  }
+
+  for (const { radioGroup, selectedOption, defaultOption, widgetsMeta } of radioGroupByName.values()) {
+    const widgets = radioGroup.acroField.getWidgets();
+    for (let idx = 0; idx < widgets.length; idx++) {
+      const wWidget = widgets[idx];
+      const meta = widgetsMeta[idx];
+      if (!wWidget || !meta) continue;
+
+      const rawMk = pdfDoc.context.lookup(wWidget.dict.get(PDFName.of('MK')));
+      let mkDict: PDFDict;
+      if (rawMk instanceof PDFDict) {
+        mkDict = rawMk;
+      } else {
+        mkDict = pdfDoc.context.obj({});
+        wWidget.dict.set(PDFName.of('MK'), mkDict);
+      }
+      mkDict.set(
+        PDFName.of('CA'),
+        PDFString.of(markStyleToCaChar(meta.annot.formField?.markStyle, true))
+      );
+      if (!meta.hasExplicitBorder) {
+        mkDict.delete(PDFName.of('BC'));
+      }
+      if (!meta.hasExplicitFill) {
+        mkDict.delete(PDFName.of('BG'));
+      }
+    }
+
+    if (selectedOption) {
+      radioGroup.acroField.dict.set(PDFName.of('V'), PDFName.of(selectedOption));
+    } else {
+      radioGroup.acroField.dict.set(PDFName.of('V'), PDFName.of('Off'));
+    }
+    if (defaultOption) {
+      radioGroup.acroField.dict.set(PDFName.of('DV'), PDFName.of(defaultOption));
+    } else {
+      radioGroup.acroField.dict.delete(PDFName.of('DV'));
+    }
+  }
+
+  // --- Dropdowns (PDFDropdown) & List Boxes (PDFOptionList) ---
+  const choiceFields = [...dropdownFields, ...listboxFields];
+  const choiceByName = new Map<
+    string,
+    {
+      field: PDFDropdown | PDFOptionList;
+      daString: string;
+      font: PDFFont;
+    }
+  >();
+
+  for (const rawAnnot of choiceFields) {
+    const isDropdown = rawAnnot.type === 'form-dropdown';
+    const pageIndex = rawAnnot.pageNumber - 1;
+    if (pageIndex < 0 || pageIndex >= pages.length) continue;
+    const page = pages[pageIndex];
+
+    const pageRot = normalizeDeg(page.getRotation().angle);
+    const rawCwRot = normalizeAngleDeg(rawAnnot.rotation || 0);
+    const relCw = normalizeAngleDeg(rawCwRot - pageRot);
+    const ccwDeg = normalizeAngleDeg(-relCw);
+
+    const annot =
+      pageRot !== 0
+        ? rotateAnnotationsForPages([rawAnnot], [rawAnnot.pageNumber], -pageRot)[0]
+        : rawAnnot;
+
+    const { width: pw, height: ph } = page.getSize();
+    const x = annot.x * pw;
+    const w = Math.max(4, annot.width * pw);
+    const h = Math.max(4, annot.height * ph);
+    const topY = ph - annot.y * ph;
+    const bottomY = topY - h;
+    const y = bottomY;
+
+    const rawName = (annot.fieldName || '').trim();
+    const resolvedName = rawName || nextFallbackFieldName();
+
+    const activePdfFont = pickPdfFont(
+      annot.style.fontFamily,
+      annot.style.fontWeight,
+      annot.style.fontStyle
+    );
+    const textColorRgb = hexToRgb(annot.style.textColor || '#000000');
+
+    const isAutoFontSize =
+      Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0;
+    const daFontSize = isAutoFontSize
+      ? 0
+      : Math.max(4, Math.min(144, Number(annot.style.fontSize ?? 11)));
+    const fmtNum = (n: number) => Number(n.toFixed(4)).toString();
+    const daString = `${fmtNum(textColorRgb.red)} ${fmtNum(textColorRgb.green)} ${fmtNum(textColorRgb.blue)} rg /${activePdfFont.name} ${fmtNum(daFontSize)} Tf`;
+
+    const mapKey = `${isDropdown ? 'dd' : 'lb'}:${resolvedName}`;
+    let entry = choiceByName.get(mapKey);
+    const isFirstWidgetForField = !entry;
+    if (!entry) {
+      let field: PDFDropdown | PDFOptionList;
+      try {
+        field = isDropdown
+          ? form.createDropdown(resolvedName)
+          : form.createOptionList(resolvedName);
+      } catch {
+        const safeName = resolvedName.replace(/\./g, '_');
+        const uniqueSafeName = usedNames.has(safeName) ? nextFallbackFieldName() : safeName;
+        usedNames.add(uniqueSafeName);
+        field = isDropdown
+          ? form.createDropdown(uniqueSafeName)
+          : form.createOptionList(uniqueSafeName);
+      }
+      entry = { field, daString, font: activePdfFont };
+      choiceByName.set(mapKey, entry);
+    }
+
+    const { field } = entry;
+
+    if (isFirstWidgetForField) {
+      const readOnly = Boolean(annot.formField?.readOnly);
+      const required = Boolean(annot.formField?.required);
+      const allowCustomText = isDropdown && Boolean(annot.formField?.allowCustomText);
+      const multiSelect = !isDropdown && Boolean(annot.formField?.multiSelect);
+
+      if (readOnly) field.enableReadOnly();
+      else field.disableReadOnly();
+
+      if (required) field.enableRequired();
+      else field.disableRequired();
+
+      if (isDropdown) {
+        const dd = field as PDFDropdown;
+        if (allowCustomText) dd.enableEditing();
+        else dd.disableEditing();
+      } else {
+        const lb = field as PDFOptionList;
+        if (multiSelect) lb.enableMultiselect();
+        else lb.disableMultiselect();
+      }
+
+      const align =
+        annot.style.textAlign === 'center'
+          ? 1
+          : annot.style.textAlign === 'right'
+          ? 2
+          : 0;
+      field.acroField.dict.set(PDFName.of('Q'), PDFNumber.of(align));
+
+      const rawOptions = annot.formField?.options || [];
+      if (rawOptions.length > 0) {
+        const optArray = pdfDoc.context.obj(
+          rawOptions.map((opt) => {
+            const lbl = sanitizePdfWinAnsiText(opt.label || '', activePdfFont, false);
+            if (opt.exportValue !== undefined && opt.exportValue !== opt.label) {
+              const exp = sanitizePdfWinAnsiText(opt.exportValue, activePdfFont, false);
+              return pdfDoc.context.obj([
+                PDFHexString.fromText(exp),
+                PDFHexString.fromText(lbl),
+              ]);
+            }
+            return PDFHexString.fromText(lbl);
+          })
+        );
+        field.acroField.dict.set(PDFName.of('Opt'), optArray);
+      } else {
+        field.acroField.dict.delete(PDFName.of('Opt'));
+      }
+
+      const writeChoiceValueOrArray = (key: 'V' | 'DV', values: string[]) => {
+        const cleanVals = values
+          .map((v) => sanitizePdfWinAnsiText(v.replace(/\r?\n/g, ' '), activePdfFont, false))
+          .filter((v) => v.length > 0);
+        if (cleanVals.length === 0) {
+          field.acroField.dict.delete(PDFName.of(key));
+        } else if (!isDropdown && multiSelect && cleanVals.length > 1) {
+          field.acroField.dict.set(
+            PDFName.of(key),
+            pdfDoc.context.obj(cleanVals.map((v) => PDFHexString.fromText(v)))
+          );
+        } else {
+          field.acroField.dict.set(PDFName.of(key), PDFHexString.fromText(cleanVals[0]));
+        }
+      };
+
+      const vValues =
+        !isDropdown &&
+        Boolean(annot.formField?.multiSelect) &&
+        Array.isArray(annot.formField?.selectedValues)
+          ? annot.formField.selectedValues
+          : annot.text
+          ? [annot.text]
+          : [];
+      writeChoiceValueOrArray('V', vValues);
+
+      const dvValues =
+        !isDropdown &&
+        Boolean(annot.formField?.multiSelect) &&
+        Array.isArray(annot.formField?.defaultSelectedValues)
+          ? annot.formField.defaultSelectedValues
+          : annot.formField?.defaultValue
+          ? [annot.formField.defaultValue]
+          : [];
+      writeChoiceValueOrArray('DV', dvValues);
+
+      const rawTooltip = (annot.formField?.tooltip || '').trim();
+      if (rawTooltip.length > 0) {
+        field.acroField.dict.set(PDFName.of('TU'), PDFHexString.fromText(rawTooltip));
+      } else {
+        field.acroField.dict.delete(PDFName.of('TU'));
+      }
+
+      const rawMappingName = (annot.formField?.mappingName || '').trim();
+      if (rawMappingName.length > 0) {
+        field.acroField.dict.set(PDFName.of('TM'), PDFHexString.fromText(rawMappingName));
+      } else {
+        field.acroField.dict.delete(PDFName.of('TM'));
+      }
+    }
+
+    const hasExplicitBorder =
+      Boolean(annot.style.strokeColor) &&
+      annot.style.strokeColor !== 'transparent' &&
+      (annot.style.strokeWidth ?? 0) > 0 &&
+      (annot.style.borderOpacity ?? 1) > 0;
+    const hasExplicitFill =
+      Boolean(annot.style.fillColor) &&
+      annot.style.fillColor !== 'transparent' &&
+      (annot.style.fillOpacity ?? 0) > 0;
+
+    field.addToPage(page, {
+      x,
+      y,
+      width: w,
+      height: h,
+      textColor: textColorRgb,
+      backgroundColor: hasExplicitFill ? hexToRgb(annot.style.fillColor) : undefined,
+      borderColor: hasExplicitBorder ? hexToRgb(annot.style.strokeColor) : undefined,
+      borderWidth: hasExplicitBorder ? Math.max(0.5, annot.style.strokeWidth || 1) : 0,
+      rotate: degrees(ccwDeg),
+      font: activePdfFont,
+    });
+
+    const widgets = field.acroField.getWidgets();
+    const latestWidget = widgets[widgets.length - 1];
+    if (latestWidget) {
+      const mkObj = pdfDoc.context.lookup(latestWidget.dict.get(PDFName.of('MK')));
+      if (mkObj instanceof PDFDict) {
+        if (!hasExplicitBorder) {
+          mkObj.delete(PDFName.of('BC'));
+        }
+        if (!hasExplicitFill) {
+          mkObj.delete(PDFName.of('BG'));
+        }
+      }
+    }
   }
 
   // Register used fonts in /AcroForm /DR /Font and write exact /DA strings (preserving `0 Tf` for Auto-size)
@@ -3434,9 +4358,15 @@ export async function writeAcroFormFieldsToPdf(
     fontDict.set(PDFName.of(font.name), font.ref);
     textField.acroField.dict.set(PDFName.of('DA'), PDFString.of(daString));
   }
+  for (const { field, daString, font } of choiceByName.values()) {
+    fontDict.set(PDFName.of(font.name), font.ref);
+    field.acroField.dict.set(PDFName.of('DA'), PDFString.of(daString));
+  }
 
   form.acroForm.dict.set(PDFName.of('NeedAppearances'), PDFBool.True);
-  log(`Wrote ${fieldByName.size} AcroForm field(s) across ${textFields.length} widget(s)`);
+  const totalDistinctFields =
+    fieldByName.size + checkBoxByName.size + radioGroupByName.size + choiceByName.size;
+  log(`Wrote ${totalDistinctFields} AcroForm field(s) across ${totalFormFields} widget(s)`);
 }
 
 /**

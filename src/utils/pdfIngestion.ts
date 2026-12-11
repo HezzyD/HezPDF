@@ -8,6 +8,8 @@ import {
 } from 'pdf-lib';
 import {
   AnnotationStyle,
+  FormCheckMarkStyle,
+  FormChoiceOption,
   FormFieldConfig,
   PdfAnnotation,
   RichTextRun,
@@ -1180,30 +1182,45 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
           const fieldVal = decodePdfTextNormalized(getInheritable(dict, 'V'));
           const defaultVal = decodePdfTextNormalized(getInheritable(dict, 'DV'));
           const tooltipVal = decodePdfTextNormalized(getInheritable(dict, 'TU'));
+          const mappingNameVal = decodePdfTextNormalized(getInheritable(dict, 'TM'));
+          const ffFlags = readOptionalNumber(getInheritable(dict, 'Ff')) ?? 0;
+
+          const mkDict = resolve(dict.get(PDFName.of('MK')));
+          let mkBorderHex: string | null = null;
+          let mkBgHex: string | null = null;
+          let hasExplicitEmptyBorder = false;
+          let mkRotCcw: number | undefined;
+          let mkCaStr = '';
+          if (mkDict instanceof PDFDict) {
+            const bcParsed = parsePdfColorArray(mkDict.get(PDFName.of('BC')), resolve);
+            if (bcParsed.presence === 'empty') hasExplicitEmptyBorder = true;
+            else if (bcParsed.presence === 'color') mkBorderHex = bcParsed.hex;
+
+            const bgParsed = parsePdfColorArray(mkDict.get(PDFName.of('BG')), resolve);
+            if (bgParsed.presence === 'color') mkBgHex = bgParsed.hex;
+
+            mkRotCcw = readOptionalNumber(mkDict.get(PDFName.of('R')));
+            mkCaStr = decodePdfTextNormalized(mkDict.get(PDFName.of('CA')));
+          }
+
+          const resolvedStrokeColor = hasExplicitEmptyBorder
+            ? 'transparent'
+            : mkBorderHex || 'transparent';
+          const resolvedFillColor = mkBgHex || 'transparent';
+          const resolvedStrokeWidth =
+            resolvedStrokeColor === 'transparent'
+              ? 0
+              : borderInfo.explicitWidth !== undefined
+              ? borderInfo.explicitWidth
+              : 1;
+
           if (ft === 'Tx') {
-            const ffFlags = readOptionalNumber(getInheritable(dict, 'Ff')) ?? 0;
             const maxLenNum = readOptionalNumber(getInheritable(dict, 'MaxLen'));
             const maxLength =
               maxLenNum !== undefined && maxLenNum > 0 ? Math.round(maxLenNum) : undefined;
             const qVal = readOptionalNumber(getInheritable(dict, 'Q')) ?? 0;
             const textAlign: TextAlignment =
               qVal === 1 ? 'center' : qVal === 2 ? 'right' : 'left';
-
-            const mkDict = resolve(dict.get(PDFName.of('MK')));
-            let mkBorderHex: string | null = null;
-            let mkBgHex: string | null = null;
-            let hasExplicitEmptyBorder = false;
-            let mkRotCcw: number | undefined;
-            if (mkDict instanceof PDFDict) {
-              const bcParsed = parsePdfColorArray(mkDict.get(PDFName.of('BC')), resolve);
-              if (bcParsed.presence === 'empty') hasExplicitEmptyBorder = true;
-              else if (bcParsed.presence === 'color') mkBorderHex = bcParsed.hex;
-
-              const bgParsed = parsePdfColorArray(mkDict.get(PDFName.of('BG')), resolve);
-              if (bgParsed.presence === 'color') mkBgHex = bgParsed.hex;
-
-              mkRotCcw = readOptionalNumber(mkDict.get(PDFName.of('R')));
-            }
 
             const widgetCcw =
               mkRotCcw !== undefined
@@ -1223,20 +1240,11 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               ...(maxLength !== undefined ? { maxLength } : {}),
               ...(defaultVal ? { defaultValue: defaultVal } : {}),
               ...(tooltipVal ? { tooltip: tooltipVal } : {}),
+              ...(mappingNameVal ? { mappingName: mappingNameVal } : {}),
+              mappingNameAutoSync: false,
               originalFlags: ffFlags,
               ...(daRaw ? { originalDa: daRaw } : {}),
             };
-
-            const resolvedStrokeColor = hasExplicitEmptyBorder
-              ? 'transparent'
-              : mkBorderHex || 'transparent';
-            const resolvedFillColor = mkBgHex || 'transparent';
-            const resolvedStrokeWidth =
-              resolvedStrokeColor === 'transparent'
-                ? 0
-                : borderInfo.explicitWidth !== undefined
-                ? borderInfo.explicitWidth
-                : 1;
 
             created = {
               id: nextId(),
@@ -1271,25 +1279,200 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               createdAt: baseTime + seq,
             };
           } else if (ft === 'Btn') {
-            const asVal = readNameStr(dict.get(PDFName.of('AS')));
-            const vName = readNameStr(getInheritable(dict, 'V'));
-            const isChecked =
-              (asVal && asVal !== 'Off') || (vName && vName !== 'Off') || fieldVal === 'Yes';
-            if (isChecked) {
-              created = {
-                id: nextId(),
-                type: 'checkmark',
-                pageNumber,
-                ...baseRect,
-                style: makeStyle({
-                  strokeColor: '#000000',
-                  textColor: '#000000',
-                  strokeWidth: 2.5,
-                  borderOpacity: 1,
-                }),
-                createdAt: baseTime + seq,
-              };
+            // Skip Pushbutton fields (bit 17 -> 1 << 16)
+            const isPushbutton = Boolean(ffFlags & (1 << 16));
+            if (isPushbutton) {
+              pageModified = true;
+              continue;
             }
+            const isRadio = Boolean(ffFlags & (1 << 15));
+
+            // Extract real on-state exportValue from /AP /N keys (first key !== 'Off')
+            let exportValue = '';
+            const apDict = resolve(dict.get(PDFName.of('AP')));
+            if (apDict instanceof PDFDict) {
+              const nObj = resolve(apDict.get(PDFName.of('N')));
+              if (nObj instanceof PDFDict) {
+                for (const [kName] of nObj.entries()) {
+                  const keyStr = readNameStr(kName);
+                  if (keyStr && keyStr !== 'Off') {
+                    exportValue = keyStr;
+                    break;
+                  }
+                }
+              }
+            }
+            if (!exportValue) {
+              exportValue = isRadio ? `Option_${seq}` : 'Yes';
+            }
+
+            const asVal = readNameStr(dict.get(PDFName.of('AS')));
+            const vStr = readNameStr(getInheritable(dict, 'V')) || fieldVal;
+            const dvStr = readNameStr(getInheritable(dict, 'DV')) || defaultVal;
+
+            const checked = Boolean(
+              (asVal && (asVal === exportValue || asVal !== 'Off')) ||
+                (!asVal &&
+                  vStr &&
+                  (vStr === exportValue || (!isRadio && (vStr === 'Yes' || vStr !== 'Off'))))
+            );
+            const defaultChecked = Boolean(
+              dvStr && (dvStr === exportValue || (!isRadio && dvStr !== 'Off'))
+            );
+
+            let markStyle: FormCheckMarkStyle = isRadio ? 'circle' : 'check';
+            if (mkCaStr) {
+              const caChar = mkCaStr.trim();
+              if (caChar === '4') markStyle = 'check';
+              else if (caChar === '8' || caChar === '5') markStyle = 'cross';
+              else if (caChar === 'l') markStyle = 'circle';
+              else if (caChar === 'n') markStyle = 'square';
+              else if (caChar === 'u') markStyle = 'diamond';
+              else if (caChar === 'H') markStyle = 'star';
+            }
+
+            const formField: FormFieldConfig = {
+              readOnly: Boolean(ffFlags & (1 << 0)),
+              required: Boolean(ffFlags & (1 << 1)),
+              checked,
+              defaultChecked,
+              exportValue,
+              markStyle,
+              ...(tooltipVal ? { tooltip: tooltipVal } : {}),
+              ...(mappingNameVal ? { mappingName: mappingNameVal } : {}),
+              mappingNameAutoSync: false,
+              originalFlags: ffFlags,
+              ...(daRaw ? { originalDa: daRaw } : {}),
+            };
+
+            created = {
+              id: nextId(),
+              type: isRadio ? 'form-radio' : 'form-checkbox',
+              pageNumber,
+              ...baseRect,
+              fieldName: fieldName || (isRadio ? `RadioGroup_1` : `Checkbox_${seq}`),
+              formField,
+              style: makeStyle({
+                strokeColor: resolvedStrokeColor,
+                fillColor: resolvedFillColor,
+                borderOpacity:
+                  resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
+                fillOpacity: resolvedFillColor === 'transparent' ? 0 : 1,
+                strokeWidth: resolvedStrokeWidth,
+                lineStyle: borderInfo.lineStyle || 'solid',
+                textColor: daStyle.textColor || apInfo.dominantTextColor || '#0F172A',
+              }),
+              createdAt: baseTime + seq,
+            };
+          } else if (ft === 'Ch') {
+            // PDF Choice fields: Combo (bit 18 -> 1 << 17) = Dropdown, otherwise List Box
+            const isCombo = Boolean(ffFlags & (1 << 17));
+            const allowCustomText = isCombo && Boolean(ffFlags & (1 << 18));
+            const multiSelect = !isCombo && Boolean(ffFlags & (1 << 21));
+            const qVal = readOptionalNumber(getInheritable(dict, 'Q')) ?? 0;
+            const textAlign: TextAlignment =
+              qVal === 1 ? 'center' : qVal === 2 ? 'right' : 'left';
+
+            const options: FormChoiceOption[] = [];
+            const optObj = resolve(getInheritable(dict, 'Opt'));
+            if (optObj instanceof PDFArray) {
+              for (let oi = 0; oi < optObj.size(); oi++) {
+                const rawItem = resolve(optObj.get(oi));
+                if (rawItem instanceof PDFArray && rawItem.size() >= 2) {
+                  const rawExp = resolve(rawItem.get(0));
+                  const rawLbl = resolve(rawItem.get(1));
+                  const expVal = decodePdfTextNormalized(rawExp) || readNameStr(rawExp);
+                  const lblVal =
+                    decodePdfTextNormalized(rawLbl) || readNameStr(rawLbl) || expVal;
+                  options.push({
+                    label: lblVal,
+                    ...(expVal !== undefined ? { exportValue: expVal } : {}),
+                  });
+                } else {
+                  const lblVal = decodePdfTextNormalized(rawItem) || readNameStr(rawItem);
+                  options.push({ label: lblVal });
+                }
+              }
+            }
+
+            const parseChoiceValueArray = (rawValObj: unknown): string[] => {
+              const resolvedVal = resolve(rawValObj as any);
+              if (resolvedVal instanceof PDFArray) {
+                const out: string[] = [];
+                for (let vi = 0; vi < resolvedVal.size(); vi++) {
+                  const elem = resolve(resolvedVal.get(vi));
+                  const s = decodePdfTextNormalized(elem) || readNameStr(elem);
+                  if (s) out.push(s);
+                }
+                return out;
+              }
+              const single = decodePdfTextNormalized(resolvedVal) || readNameStr(resolvedVal);
+              return single ? [single] : [];
+            };
+
+            const vArr = parseChoiceValueArray(getInheritable(dict, 'V'));
+            const dvArr = parseChoiceValueArray(getInheritable(dict, 'DV'));
+            const initialValues = vArr.length > 0 ? vArr : dvArr;
+            const primaryText = initialValues[0] || '';
+
+            const widgetCcw =
+              mkRotCcw !== undefined
+                ? normalizeOrthoDeg(mkRotCcw)
+                : apInfo.dominantTextCcwDeg ?? (isNoRotate && pageRot !== 0 ? pageRot : 0);
+            const widgetCwRot = normalizeOrthoDeg(-widgetCcw);
+
+            const formField: FormFieldConfig = {
+              shrinkToFit: daStyle.shrinkToFit === true,
+              readOnly: Boolean(ffFlags & (1 << 0)),
+              required: Boolean(ffFlags & (1 << 1)),
+              options,
+              ...(isCombo ? { allowCustomText } : { multiSelect }),
+              ...(multiSelect
+                ? {
+                    selectedValues: initialValues,
+                    ...(dvArr.length > 0 ? { defaultSelectedValues: dvArr } : {}),
+                  }
+                : {}),
+              ...(dvArr[0] ? { defaultValue: dvArr[0] } : {}),
+              ...(tooltipVal ? { tooltip: tooltipVal } : {}),
+              ...(mappingNameVal ? { mappingName: mappingNameVal } : {}),
+              mappingNameAutoSync: false,
+              originalFlags: ffFlags,
+              ...(daRaw ? { originalDa: daRaw } : {}),
+            };
+
+            created = {
+              id: nextId(),
+              type: isCombo ? 'form-dropdown' : 'form-listbox',
+              pageNumber,
+              ...baseRect,
+              ...(widgetCwRot !== 0 ? { rotation: widgetCwRot } : {}),
+              fieldName: fieldName || (isCombo ? `Dropdown_${seq}` : `ListBox_${seq}`),
+              text: primaryText,
+              textAlign,
+              formField,
+              style: makeStyle({
+                strokeColor: resolvedStrokeColor,
+                fillColor: resolvedFillColor,
+                borderOpacity:
+                  resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
+                fillOpacity: resolvedFillColor === 'transparent' ? 0 : 1,
+                strokeWidth: resolvedStrokeWidth,
+                lineStyle: borderInfo.lineStyle || 'solid',
+                fontSize:
+                  daStyle.shrinkToFit === true
+                    ? 0
+                    : daStyle.fontSize || apInfo.dominantTextFontSizePt || 11,
+                fontFamily:
+                  daStyle.fontFamily || apInfo.dominantFontFamily || STANDARD_PDF_FONT_HELVETICA,
+                fontWeight: daStyle.fontWeight || apInfo.dominantFontWeight || 'normal',
+                fontStyle: daStyle.fontStyle || apInfo.dominantFontStyle || 'normal',
+                textColor: daStyle.textColor || apInfo.dominantTextColor || '#0F172A',
+                textAlign,
+                verticalAlign: isCombo ? 'middle' : 'top',
+              }),
+              createdAt: baseTime + seq,
+            };
           } else if (ft === 'Sig') {
             pageModified = true;
             continue;

@@ -28,6 +28,7 @@ import {
   VectorLineSnapTarget,
   ZoomMode,
 } from '../types/pdf';
+import { isFormFieldType } from './styleCapabilities';
 import { sanitizeDocumentPrintMarginSettings } from './printMarginSettings';
 import { normalizeImportedPageGroups } from './pageGroups';
 import { sanitizePageQueues } from './pageQueues';
@@ -1027,7 +1028,7 @@ export async function exportPdfWithHezProject(params: {
 
   const annotationsToFlatten = flattenFormFields
     ? annotations
-    : annotations.filter((a) => a.type !== 'form-textfield');
+    : annotations.filter((a) => !isFormFieldType(a.type));
 
   // Draw reversible visual appearances into newly appended `/HezOverlay true` content streams
   const visualOverlayBytes =
@@ -1065,7 +1066,7 @@ export async function exportPdfWithHezProject(params: {
   });
 
   if (!flattenFormFields) {
-    const formFieldAnnotations = sanitizedAnnotations.filter((a) => a.type === 'form-textfield');
+    const formFieldAnnotations = sanitizedAnnotations.filter((a) => isFormFieldType(a.type));
     await writeAcroFormFieldsToPdf(outDoc, formFieldAnnotations, stepLogs);
   } else {
     // Ensure any stale /AcroForm /Fields or widgets are cleared when saving flattened
@@ -1074,7 +1075,7 @@ export async function exportPdfWithHezProject(params: {
 
   const payloadAnnotations = flattenFormFields
     ? sanitizedAnnotations
-    : sanitizedAnnotations.filter((a) => a.type !== 'form-textfield');
+    : sanitizedAnnotations.filter((a) => !isFormFieldType(a.type));
 
   const vectorLines = payloadAnnotations.filter(
     (a) => a.type === 'line' || a.type === 'arrow' || a.type === 'distance'

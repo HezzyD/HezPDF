@@ -51,7 +51,9 @@ import {
   formatToolOrTypeLabel,
   generatePresetAutoName,
   getPresetTargetBucketTool,
+  isFormFieldType,
   isTextCapableToolOrType,
+  toExcelSafeMappingName,
 } from '../utils/styleCapabilities';
 import {
   applyTextboxAutoGrow,
@@ -1070,7 +1072,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           ? ids
           : ids.filter((id) => {
               const target = annotationsRef.current.find((a) => a.id === id);
-              return !target || target.type !== 'form-textfield';
+              return !target || !isFormFieldType(target.type);
             });
       const prevCount = selectedAnnotationIds.length;
       if (
@@ -1125,8 +1127,110 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const handleUpdateAnnotation = useCallback(
     (id: string, patch: Partial<PdfAnnotation>, options?: { skipHistory?: boolean }) => {
-      const updater = (prev: PdfAnnotation[]) =>
-        prev.map((a) => (a.id === id ? { ...a, ...patch } : a));
+      const updater = (prev: PdfAnnotation[]) => {
+        const target = prev.find((a) => a.id === id);
+        if (!target) return prev;
+
+        let mergedPatch = patch;
+        if (
+          patch.fieldName !== undefined &&
+          target.formField?.mappingNameAutoSync === true &&
+          patch.formField?.mappingName === undefined
+        ) {
+          const nextFormField = {
+            ...(patch.formField || target.formField),
+            mappingName: toExcelSafeMappingName(patch.fieldName),
+          };
+          mergedPatch = {
+            ...patch,
+            formField: nextFormField,
+          };
+        }
+
+        const updatedTarget: PdfAnnotation = { ...target, ...mergedPatch };
+        const targetFieldName = (updatedTarget.fieldName || '').trim();
+
+        const shouldMirrorTextField =
+          (updatedTarget.type === 'form-textfield' ||
+            updatedTarget.type === 'form-dropdown' ||
+            updatedTarget.type === 'form-listbox') &&
+          (mergedPatch.text !== undefined ||
+            mergedPatch.formField?.selectedValues !== undefined) &&
+          targetFieldName.length > 0;
+
+        const shouldMirrorCheckbox =
+          updatedTarget.type === 'form-checkbox' &&
+          mergedPatch.formField?.checked !== undefined &&
+          targetFieldName.length > 0;
+
+        const shouldMirrorRadio =
+          updatedTarget.type === 'form-radio' &&
+          mergedPatch.formField?.checked !== undefined &&
+          targetFieldName.length > 0;
+
+        const targetExportVal =
+          (updatedTarget.formField?.exportValue || '').trim() ||
+          (updatedTarget.type === 'form-radio' ? 'Option_1' : 'Yes');
+
+        return prev.map((a) => {
+          if (a.id === id) {
+            return updatedTarget;
+          }
+          if (
+            shouldMirrorTextField &&
+            a.type === updatedTarget.type &&
+            (a.fieldName || '').trim() === targetFieldName
+          ) {
+            return {
+              ...a,
+              ...(mergedPatch.text !== undefined ? { text: mergedPatch.text } : {}),
+              ...(mergedPatch.formField?.selectedValues !== undefined
+                ? {
+                    formField: {
+                      ...(a.formField || {}),
+                      selectedValues: mergedPatch.formField.selectedValues,
+                    },
+                  }
+                : {}),
+            };
+          }
+          if (
+            shouldMirrorCheckbox &&
+            a.type === 'form-checkbox' &&
+            (a.fieldName || '').trim() === targetFieldName &&
+            ((a.formField?.exportValue || '').trim() || 'Yes') === targetExportVal
+          ) {
+            return {
+              ...a,
+              formField: {
+                ...(a.formField || {}),
+                checked: Boolean(mergedPatch.formField?.checked),
+              },
+            };
+          }
+          if (
+            shouldMirrorRadio &&
+            a.type === 'form-radio' &&
+            (a.fieldName || '').trim() === targetFieldName
+          ) {
+            const peerExportVal = (a.formField?.exportValue || '').trim() || 'Option_1';
+            const nextChecked = mergedPatch.formField?.checked
+              ? peerExportVal === targetExportVal
+              : peerExportVal === targetExportVal
+              ? false
+              : Boolean(a.formField?.checked);
+            if (Boolean(a.formField?.checked) === nextChecked) return a;
+            return {
+              ...a,
+              formField: {
+                ...(a.formField || {}),
+                checked: nextChecked,
+              },
+            };
+          }
+          return a;
+        });
+      };
       if (options?.skipHistory) {
         setAnnotations(updater);
       } else {
@@ -1164,7 +1268,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         ? ids
         : ids.filter((id) => {
             const target = annotationsRef.current.find((a) => a.id === id);
-            return target && target.type !== 'form-textfield';
+            return target && !isFormFieldType(target.type);
           });
       if (deletableIds.length === 0) return;
       const idSet = new Set(deletableIds);
@@ -1199,10 +1303,10 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     (id: string) => {
       handleDeleteAnnotations([id]);
       if (lockedToolRef.current === null && selectedAnnotationIdsRef.current.length <= 1) {
-        setActiveTab('home');
+        setActiveTab(viewModeRef.current === 'form' ? 'forms' : 'home');
       }
     },
-    [handleDeleteAnnotations, lockedToolRef, setActiveTab]
+    [handleDeleteAnnotations, lockedToolRef, setActiveTab, viewModeRef]
   );
 
   const handleCanvasAnnotationContextMenu = useCallback(
@@ -1873,7 +1977,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       const effectiveSelectedAnnotations =
         viewModeRef.current === 'form'
           ? selectedAnnotations
-          : selectedAnnotations.filter((a) => a.type !== 'form-textfield');
+          : selectedAnnotations.filter((a) => !isFormFieldType(a.type));
       if (effectiveSelectedAnnotations.length === 0) {
         if (isCut) return false;
         const sel = window.getSelection();

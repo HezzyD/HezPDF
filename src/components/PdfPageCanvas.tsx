@@ -25,6 +25,7 @@ import {
   DebugHighlightSelection,
   DistanceScale,
   DocumentPrintMarginSettings,
+  FormCheckMarkStyle,
   FormModeOtherMarkupsMode,
   LineCapAlign,
   LineCapStyle,
@@ -120,7 +121,11 @@ import {
   detectMultiColumnSplits,
   extractColumnBoxFromRect,
 } from '../utils/columnSelect';
-import { getStrokeDashArray } from '../utils/styleCapabilities';
+import {
+  getStrokeDashArray,
+  isFormFieldType,
+  toExcelSafeMappingName,
+} from '../utils/styleCapabilities';
 import { getAnnotBoundsNorm, getGroupBoundsNorm, shiftAndCloneAnnotation } from '../utils/appHelpers';
 import {
   getAnnotationRuns,
@@ -267,6 +272,9 @@ export interface PdfPageCanvasProps {
   isFormMode?: boolean;
   tempFormFieldColor?: string;
   formModeOtherMarkupsMode?: FormModeOtherMarkupsMode;
+  activeRadioGroupName?: string;
+  focusedFillFormFieldId?: string | null;
+  onChangeFocusedFillFormFieldId?: (id: string | null) => void;
   onPrimaryRenderComplete?: (pageNumber: number, renderedScale: number) => void;
   activeTool: ToolId;
   activeStyle: AnnotationStyle;
@@ -399,6 +407,10 @@ const BOX_CREATION_TOOLS = new Set<ToolId>([
   'textbox',
   'callout',
   'form-textfield',
+  'form-checkbox',
+  'form-radio',
+  'form-dropdown',
+  'form-listbox',
   'snapshot',
 ]);
 
@@ -412,6 +424,10 @@ const FIRST_POINT_SNAP_HOVER_TOOLS = new Set<ToolId>([
   'textbox',
   'callout',
   'form-textfield',
+  'form-checkbox',
+  'form-radio',
+  'form-dropdown',
+  'form-listbox',
   'line',
   'arrow',
   'distance',
@@ -3585,6 +3601,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
 );
 
 interface FormTextFieldInputProps {
+  fieldId?: string;
   value: string;
   placeholder: string;
   samplePreviewText?: string;
@@ -3612,6 +3629,7 @@ interface FormTextFieldInputProps {
 
 const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
   ({
+    fieldId,
     value,
     placeholder,
     samplePreviewText,
@@ -3707,6 +3725,8 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
           </div>
           <input
             type={isPassword ? 'password' : 'text'}
+            data-form-free-text="true"
+            data-form-field-id={fieldId}
             value={value}
             readOnly={readOnly}
             tabIndex={tabIndex}
@@ -3778,6 +3798,8 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
             </div>
           )}
           <textarea
+            data-form-free-text="true"
+            data-form-field-id={fieldId}
             value={value}
             readOnly={readOnly}
             tabIndex={tabIndex}
@@ -3854,6 +3876,8 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
         )}
         <input
           type={isPassword ? 'password' : 'text'}
+          data-form-free-text="true"
+          data-form-field-id={fieldId}
           value={value}
           readOnly={readOnly}
           tabIndex={tabIndex}
@@ -3906,6 +3930,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   isFormMode = false,
   tempFormFieldColor = '#3B82F6',
   formModeOtherMarkupsMode = 'locked',
+  activeRadioGroupName = 'RadioGroup_1',
+  focusedFillFormFieldId = null,
+  onChangeFocusedFillFormFieldId,
   onPrimaryRenderComplete,
   activeTool,
   activeStyle,
@@ -4683,10 +4710,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
   const [hoveredFormFieldId, setHoveredFormFieldId] = useState<string | null>(null);
   const [focusedFormFieldId, setFocusedFormFieldId] = useState<string | null>(null);
+  const [openEditableDropdownId, setOpenEditableDropdownId] = useState<string | null>(null);
 
   const shouldBypassAnnotationHit = useCallback(
     (annot: PdfAnnotation): boolean => {
-      if (isFormMode && formModeOtherMarkupsMode !== 'editable' && annot.type !== 'form-textfield') {
+      if (isFormMode && formModeOtherMarkupsMode !== 'editable' && !isFormFieldType(annot.type)) {
         return true;
       }
       if (isArmedCursorPaste) return true;
@@ -9945,8 +9973,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     (annots: PdfAnnotation[], x1: number, y1: number, x2: number, y2: number): string[] => {
       const hits: string[] = [];
       for (const a of annots) {
-        if (!isFormMode && a.type === 'form-textfield') continue;
-        if (isFormMode && formModeOtherMarkupsMode !== 'editable' && a.type !== 'form-textfield') {
+        if (!isFormMode && isFormFieldType(a.type)) continue;
+        if (isFormMode && formModeOtherMarkupsMode !== 'editable' && !isFormFieldType(a.type)) {
           continue;
         }
         const b = getAnnotFullBoundsNorm(a);
@@ -11999,9 +12027,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const isTextual =
           drawDraft.tool === 'textbox' ||
           drawDraft.tool === 'callout' ||
-          drawDraft.tool === 'form-textfield';
+          drawDraft.tool === 'form-textfield' ||
+          drawDraft.tool === 'form-dropdown' ||
+          drawDraft.tool === 'form-listbox';
+        const isCheckboxOrRadioTool =
+          drawDraft.tool === 'form-checkbox' || drawDraft.tool === 'form-radio';
 
-        if (!isClick || isTextual) {
+        if (!isClick || isTextual || isCheckboxOrRadioTool) {
           const upCfg = resolveEffectiveSnapConfig({
             tool: drawDraft.tool,
             settingsMap: toolSnapSettings,
@@ -12010,14 +12042,24 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             shiftPressed: e.shiftKey,
           });
           const isSquareTextboxDrop = drawDraft.tool === 'textbox' && upCfg.circleSnap;
-          const wPt = isClick ? (isSquareTextboxDrop ? 80 : 160) : Math.max(12, drawDraft.wPt);
+          const wPt = isClick
+            ? isCheckboxOrRadioTool
+              ? 14
+              : isSquareTextboxDrop
+              ? 80
+              : 160
+            : Math.max(isCheckboxOrRadioTool ? 8 : 12, drawDraft.wPt);
           const hPt = isClick
-            ? drawDraft.tool === 'form-textfield'
+            ? isCheckboxOrRadioTool
+              ? 14
+              : drawDraft.tool === 'form-textfield' || drawDraft.tool === 'form-dropdown'
               ? 24
+              : drawDraft.tool === 'form-listbox'
+              ? 64
               : isSquareTextboxDrop
               ? 80
               : 56
-            : Math.max(12, drawDraft.hPt);
+            : Math.max(isCheckboxOrRadioTool ? 8 : 12, drawDraft.hPt);
           const rightMarginX = baseSize.width - resolvedPrintMarginsPt.right;
           const snappedToRightPrintMargin =
             isClick &&
@@ -12028,9 +12070,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             Math.abs(drawDraft.startXPt - rightMarginX) <= 1.5;
           const rawDropXPt = snappedToRightPrintMargin
             ? Math.max(0, rightMarginX - wPt)
+            : isClick && isCheckboxOrRadioTool
+            ? Math.max(0, drawDraft.startXPt - wPt / 2)
             : drawDraft.xPt;
+          const rawDropYPt =
+            isClick && isCheckboxOrRadioTool
+              ? Math.max(0, drawDraft.startYPt - hPt / 2)
+              : drawDraft.yPt;
           const xPt = Math.min(Math.max(0, rawDropXPt), Math.max(0, baseSize.width - wPt));
-          const yPt = Math.min(Math.max(0, drawDraft.yPt), Math.max(0, baseSize.height - hPt));
+          const yPt = Math.min(Math.max(0, rawDropYPt), Math.max(0, baseSize.height - hPt));
           const id = `annot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
           const normX = xPt / Math.max(1, baseSize.width);
           const normY = yPt / Math.max(1, baseSize.height);
@@ -12063,7 +12111,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   const docAnnots = allAnnotationsRef?.current ?? annotations;
                   const existingNames = new Set<string>();
                   for (const a of docAnnots) {
-                    if (a.type === 'form-textfield' && a.fieldName) {
+                    if (isFormFieldType(a.type) && a.fieldName) {
                       existingNames.add(a.fieldName.trim());
                     }
                   }
@@ -12071,16 +12119,112 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   while (existingNames.has(`TextField_${nextIdx}`)) {
                     nextIdx++;
                   }
+                  const fn = `TextField_${nextIdx}`;
                   return {
-                    fieldName: `TextField_${nextIdx}`,
-                    formField: { multiline: false, shrinkToFit: false },
+                    fieldName: fn,
+                    formField: {
+                      multiline: false,
+                      shrinkToFit: false,
+                      mappingName: toExcelSafeMappingName(fn),
+                      mappingNameAutoSync: true,
+                    },
+                  };
+                })()
+              : drawDraft.tool === 'form-checkbox'
+              ? (() => {
+                  const docAnnots = allAnnotationsRef?.current ?? annotations;
+                  const existingNames = new Set<string>();
+                  for (const a of docAnnots) {
+                    if (isFormFieldType(a.type) && a.fieldName) {
+                      existingNames.add(a.fieldName.trim());
+                    }
+                  }
+                  let nextIdx = 1;
+                  while (existingNames.has(`Checkbox_${nextIdx}`)) {
+                    nextIdx++;
+                  }
+                  const fn = `Checkbox_${nextIdx}`;
+                  return {
+                    fieldName: fn,
+                    formField: {
+                      checked: false,
+                      defaultChecked: false,
+                      exportValue: 'Yes',
+                      markStyle: 'check' as FormCheckMarkStyle,
+                      mappingName: toExcelSafeMappingName(fn),
+                      mappingNameAutoSync: true,
+                    },
+                  };
+                })()
+              : drawDraft.tool === 'form-radio'
+              ? (() => {
+                  const docAnnots = allAnnotationsRef?.current ?? annotations;
+                  const groupName = (activeRadioGroupName || '').trim() || 'RadioGroup_1';
+                  const usedOptions = new Set<string>();
+                  let groupMappingName: string | undefined;
+                  let groupMappingAutoSync = true;
+                  for (const a of docAnnots) {
+                    if (a.type === 'form-radio' && (a.fieldName || '').trim() === groupName) {
+                      const ev = (a.formField?.exportValue || '').trim();
+                      if (ev) usedOptions.add(ev);
+                      if (groupMappingName === undefined && a.formField?.mappingName) {
+                        groupMappingName = a.formField.mappingName;
+                        groupMappingAutoSync = a.formField.mappingNameAutoSync !== false;
+                      }
+                    }
+                  }
+                  let optIdx = usedOptions.size + 1;
+                  while (usedOptions.has(`Option_${optIdx}`)) {
+                    optIdx++;
+                  }
+                  return {
+                    fieldName: groupName,
+                    formField: {
+                      checked: false,
+                      defaultChecked: false,
+                      exportValue: `Option_${optIdx}`,
+                      markStyle: 'circle' as FormCheckMarkStyle,
+                      mappingName: groupMappingName ?? toExcelSafeMappingName(groupName),
+                      mappingNameAutoSync: groupMappingAutoSync,
+                    },
+                  };
+                })()
+              : drawDraft.tool === 'form-dropdown' || drawDraft.tool === 'form-listbox'
+              ? (() => {
+                  const isDropdown = drawDraft.tool === 'form-dropdown';
+                  const prefix = isDropdown ? 'Dropdown' : 'ListBox';
+                  const docAnnots = allAnnotationsRef?.current ?? annotations;
+                  const existingNames = new Set<string>();
+                  for (const a of docAnnots) {
+                    if (isFormFieldType(a.type) && a.fieldName) {
+                      existingNames.add(a.fieldName.trim());
+                    }
+                  }
+                  let nextIdx = 1;
+                  while (existingNames.has(`${prefix}_${nextIdx}`)) {
+                    nextIdx++;
+                  }
+                  const fn = `${prefix}_${nextIdx}`;
+                  return {
+                    fieldName: fn,
+                    formField: {
+                      shrinkToFit: false,
+                      ...(isDropdown ? { allowCustomText: false } : { multiSelect: false }),
+                      options: [
+                        { label: 'Option 1' },
+                        { label: 'Option 2' },
+                        { label: 'Option 3' },
+                      ],
+                      mappingName: toExcelSafeMappingName(fn),
+                      mappingNameAutoSync: true,
+                    },
                   };
                 })()
               : {}),
             style: {
               ...activeStyle,
               ...(snappedToRightPrintMargin ? { textAlign: 'right' } : {}),
-              ...(drawDraft.tool === 'form-textfield'
+              ...(isFormFieldType(drawDraft.tool)
                 ? {
                     strokeColor: 'transparent',
                     strokeWidth: 0,
@@ -12258,6 +12402,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
+
+    if (focusedFillFormFieldId) {
+      onChangeFocusedFillFormFieldId?.(null);
+    }
+    if (openEditableDropdownId) {
+      setOpenEditableDropdownId(null);
+    }
+    if (focusedFormFieldId) {
+      setFocusedFormFieldId(null);
+    }
 
     const { xPt, yPt } = clientToPt(e.clientX, e.clientY);
 
@@ -12726,7 +12880,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
   const startMoveAnnotation = (e: React.PointerEvent, annot: PdfAnnotation) => {
     if (e.button !== 0 || inspectorPickActive || pendingCursorPaste) return;
-    if (!isFormMode && annot.type === 'form-textfield') return;
+    if (!isFormMode && isFormFieldType(annot.type)) return;
     if (shouldBypassAnnotationHit(annot)) return;
     if (editingAnnotId === annot.id) return;
     e.stopPropagation();
@@ -12743,8 +12897,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       // Shift+click: select contiguous range from anchor to clicked annotation in reading order (top-to-bottom y, left-to-right x)
       const ordered = pageAnnotations
         .filter((a) => {
-          if (!isFormMode && a.type === 'form-textfield') return false;
-          if (isFormMode && formModeOtherMarkupsMode !== 'editable' && a.type !== 'form-textfield') {
+          if (!isFormMode && isFormFieldType(a.type)) return false;
+          if (isFormMode && formModeOtherMarkupsMode !== 'editable' && !isFormFieldType(a.type)) {
             return false;
           }
           return true;
@@ -12831,7 +12985,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
   const startResizeHandle = (e: React.PointerEvent, annot: PdfAnnotation, handle: HandleDir) => {
     if (e.button !== 0 || inspectorPickActive || shouldBypassAnnotationHit(annot)) return;
-    if (!isFormMode && annot.type === 'form-textfield') return;
+    if (!isFormMode && isFormFieldType(annot.type)) return;
     e.stopPropagation();
     const { xPt, yPt } = clientToPt(e.clientX, e.clientY);
     dragActionRef.current = {
@@ -13673,12 +13827,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           selectedSet.has(selectedAnnotationIds[0])
         ) {
           const targetAnnot = pageAnnotations.find((a) => a.id === selectedAnnotationIds[0]);
-          if (!isFormMode && targetAnnot?.type === 'form-textfield') return;
+          if (!isFormMode && isFormFieldType(targetAnnot?.type)) return;
           if (
             isFormMode &&
             formModeOtherMarkupsMode !== 'editable' &&
             targetAnnot &&
-            targetAnnot.type !== 'form-textfield'
+            !isFormFieldType(targetAnnot.type)
           ) {
             return;
           }
@@ -13799,18 +13953,22 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       {(() => {
         const docAnnotsForCounts = allAnnotationsRef?.current ?? pageAnnotations;
         const fieldNameCountMap = new Map<string, number>();
+        const checkedRadioGroupNames = new Set<string>();
         for (const a of docAnnotsForCounts) {
-          if (a.type === 'form-textfield') {
+          if (isFormFieldType(a.type)) {
             const fn = (a.fieldName || '').trim();
             if (fn) {
               fieldNameCountMap.set(fn, (fieldNameCountMap.get(fn) || 0) + 1);
+              if (a.type === 'form-radio' && a.formField?.checked) {
+                checkedRadioGroupNames.add(fn);
+              }
             }
           }
         }
         const activeLinkedFieldNames = new Set<string>();
         if (isFormMode) {
           for (const a of docAnnotsForCounts) {
-            if (a.type !== 'form-textfield') continue;
+            if (!isFormFieldType(a.type)) continue;
             const fn = (a.fieldName || '').trim();
             if (!fn || (fieldNameCountMap.get(fn) || 0) < 2) continue;
             if (
@@ -13824,11 +13982,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
 
         const renderPlacedAnnotation = (annot: PdfAnnotation, isGhostPreview = false) => {
-        const isLockedFormField = !isFormMode && annot.type === 'form-textfield';
+        const isLockedFormField = !isFormMode && isFormFieldType(annot.type);
         const isNonFormLockedOrDimmedInFormMode =
-          isFormMode && formModeOtherMarkupsMode !== 'editable' && annot.type !== 'form-textfield';
+          isFormMode && formModeOtherMarkupsMode !== 'editable' && !isFormFieldType(annot.type);
         const isNonFormDimmedInFormMode =
-          isFormMode && formModeOtherMarkupsMode === 'dimmed' && annot.type !== 'form-textfield';
+          isFormMode && formModeOtherMarkupsMode === 'dimmed' && !isFormFieldType(annot.type);
         const isSelected =
           !isGhostPreview &&
           !isLockedFormField &&
@@ -13854,14 +14012,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const y = annot.y * heightPx;
         const wRaw = annot.width * widthPx;
         const hRaw = annot.height * heightPx;
-        const w = Math.max(12, wRaw);
-        const h = Math.max(12, hRaw);
+        const minAnnotPx = isFormFieldType(annot.type) ? 4 : 12;
+        const w = Math.max(minAnnotPx, wRaw);
+        const h = Math.max(minAnnotPx, hRaw);
 
         const isHtmlWrapperAnnot =
           annot.type === 'textbox' ||
           annot.type === 'callout' ||
           annot.type === 'typewriter' ||
-          annot.type === 'form-textfield' ||
+          isFormFieldType(annot.type) ||
           annot.type === 'signature' ||
           annot.type === 'image-stamp';
         const svgDimMultiplier = isNonFormDimmedInFormMode && !isHtmlWrapperAnnot ? 0.3 : 1;
@@ -15036,28 +15195,65 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           );
         }
 
-        // --- Typewriter, Form Text Field, Signature & Stamp ---
+        // --- Typewriter, Form Fields (Text, Checkbox, Radio, Dropdown, ListBox), Signature & Stamp ---
         const isTypewriter = annot.type === 'typewriter';
-        const isFormField = annot.type === 'form-textfield';
+        const isFormField = isFormFieldType(annot.type);
+        const isCheckboxOrRadio = annot.type === 'form-checkbox' || annot.type === 'form-radio';
+        const isRadioField = annot.type === 'form-radio';
+        const isDropdownField = annot.type === 'form-dropdown';
+        const isListboxField = annot.type === 'form-listbox';
         const symbolDef = annot.stampSymbolId ? getStampSymbolById(annot.stampSymbolId) : undefined;
         const fillOp = (annot.style.fillOpacity ?? 0) * opacity;
-        const formMeasureText = isFormField
-          ? annot.text || annot.formField?.defaultValue || (isFormMode ? 'Sample' : '')
-          : '';
-        const formFontSizePt = isFormField
-          ? computeFormFieldFontSizePt({
-              text: formMeasureText,
-              boxWidthPt: annot.width * baseSize.width,
-              boxHeightPt: annot.height * baseSize.height,
-              maxFontSizePt: annot.style.fontSize ?? 12,
-              shrinkToFit: Boolean(annot.formField?.shrinkToFit),
-              multiline: Boolean(annot.formField?.multiline),
-              lineHeight: 1.15,
-              fontFamily: annot.style.fontFamily,
-              fontWeight: annot.style.fontWeight === 'bold' ? 'bold' : 'normal',
-              fontStyle: annot.style.fontStyle === 'italic' ? 'italic' : 'normal',
-            })
-          : annot.style.fontSize || 12;
+        const formMeasureText =
+          annot.type === 'form-textfield'
+            ? annot.text || annot.formField?.defaultValue || (isFormMode ? 'Sample' : '')
+            : isDropdownField
+            ? (() => {
+                const rawVal = annot.text || annot.formField?.defaultValue || '';
+                const matched = (annot.formField?.options || []).find(
+                  (o) => (o.exportValue ?? o.label) === rawVal || o.label === rawVal
+                );
+                if (matched) return matched.label;
+                if (rawVal) return rawVal;
+                return isFormMode
+                  ? annot.formField?.options?.[0]?.label || 'Sample'
+                  : '';
+              })()
+            : '';
+        const formFontSizePt =
+          annot.type === 'form-textfield' || isDropdownField
+            ? computeFormFieldFontSizePt({
+                text: formMeasureText,
+                boxWidthPt: Math.max(
+                  12,
+                  annot.width * baseSize.width - (isDropdownField ? 14 : 0)
+                ),
+                boxHeightPt: annot.height * baseSize.height,
+                maxFontSizePt:
+                  annot.style.fontSize && annot.style.fontSize > 0
+                    ? annot.style.fontSize
+                    : 11,
+                shrinkToFit:
+                  Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0,
+                multiline:
+                  annot.type === 'form-textfield' && Boolean(annot.formField?.multiline),
+                lineHeight: 1.15,
+                fontFamily: annot.style.fontFamily,
+                fontWeight: annot.style.fontWeight === 'bold' ? 'bold' : 'normal',
+                fontStyle: annot.style.fontStyle === 'italic' ? 'italic' : 'normal',
+              })
+            : isListboxField
+            ? Boolean(annot.formField?.shrinkToFit) || !annot.style.fontSize
+              ? Math.max(
+                  6,
+                  Math.min(
+                    11,
+                    (annot.height * baseSize.height - 4) /
+                      Math.max(1, (annot.formField?.options?.length || 3) * 1.25)
+                  )
+                )
+              : annot.style.fontSize
+            : annot.style.fontSize || 12;
 
         const twLocal = isTypewriter
           ? resolveTypewriterLocalSizePt(annot, baseSize.width, baseSize.height)
@@ -15098,10 +15294,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             ? `${twRawLocalW / 2}px ${twRawLocalH / 2}px`
             : undefined;
         const formAlignItems = isFormField
-          ? annot.formField?.multiline
+          ? (annot.type === 'form-textfield' && annot.formField?.multiline) || isListboxField
             ? 'flex-start'
             : 'center'
           : undefined;
+        const formJustifyContent = isCheckboxOrRadio ? 'center' : undefined;
 
         const trimmedFieldName = isFormField ? (annot.fieldName || '').trim() : '';
         const fieldLinkCount =
@@ -15109,7 +15306,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const isLinkedFormField = isFormField && fieldLinkCount >= 2;
         const isFormFieldHovered =
           isFormField && (hoveredFormFieldId === annot.id || isHoveredBody);
-        const isFormFieldFocused = isFormField && focusedFormFieldId === annot.id;
+        const isFormFieldFocused =
+          isFormField &&
+          (focusedFormFieldId === annot.id || (!isFormMode && focusedFillFormFieldId === annot.id));
+        const isEditableDropdownPopoverOpen =
+          isDropdownField && Boolean(annot.formField?.allowCustomText) && openEditableDropdownId === annot.id;
         const isLinkedTwinHighlighted =
           isFormMode &&
           isLinkedFormField &&
@@ -15147,9 +15348,23 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         let formFieldStyleOverrides: React.CSSProperties = {};
         if (isFormField) {
           const isReadOnly = Boolean(annot.formField?.readOnly);
-          const hasTextVal = Boolean(annot.text && annot.text.length > 0);
-          const isRequiredEmpty = Boolean(annot.formField?.required) && !hasTextVal;
-          const formCornerRadiusPx = `${Math.max(1.5, Math.min(3.5, 3 * scale))}px`;
+          const hasTextVal = isCheckboxOrRadio
+            ? Boolean(annot.formField?.checked)
+            : isListboxField
+            ? Boolean(
+                (annot.formField?.multiSelect &&
+                  Array.isArray(annot.formField?.selectedValues) &&
+                  annot.formField.selectedValues.length > 0) ||
+                  (annot.text && annot.text.length > 0)
+              )
+            : Boolean(annot.text && annot.text.length > 0);
+          const isRadioGroupSatisfied =
+            isRadioField && trimmedFieldName ? checkedRadioGroupNames.has(trimmedFieldName) : hasTextVal;
+          const isRequiredEmpty =
+            Boolean(annot.formField?.required) && (isRadioField ? !isRadioGroupSatisfied : !hasTextVal);
+          const formCornerRadiusPx = isRadioField
+            ? '9999px'
+            : `${Math.max(1.5, Math.min(3.5, 3 * scale))}px`;
 
           if (isFormMode) {
             // 2. Form Creation Mode Visuals ("WYSIWYG Layout Blueprint")
@@ -15160,8 +15375,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             formFieldStyleOverrides = {
               display: 'flex',
               alignItems: formAlignItems,
+              justifyContent: formJustifyContent,
               overflow: 'visible',
               lineHeight: 0,
+              borderRadius: isRadioField ? '9999px' : undefined,
               backgroundColor: hasAuthorFormFill ? authorFormFillColor : 'transparent',
               border: hasAuthorFormBorder
                 ? `${authorFormBorderPx}px ${authorFormBorderStyle} ${authorFormBorderColor}`
@@ -15187,8 +15404,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             formFieldStyleOverrides = {
               display: 'flex',
               alignItems: formAlignItems,
+              justifyContent: formJustifyContent,
               overflow: 'hidden',
               lineHeight: 0,
+              borderRadius: isRadioField ? '9999px' : undefined,
               backgroundColor: hasAuthorFormFill ? authorFormFillColor : 'transparent',
               border: hasAuthorFormBorder
                 ? `${authorFormBorderPx}px ${authorFormBorderStyle} ${authorFormBorderColor}`
@@ -15407,7 +15626,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 : `${Math.max(divMinOrFixedH, twEditingMinHPx)}px`,
               minHeight: useAutoLegacyTypewriterHeight ? `${divMinOrFixedH}px` : undefined,
               zIndex:
-                isFormField && (isSelected || isFormFieldHovered || isFormFieldFocused)
+                isFormField && isEditableDropdownPopoverOpen
+                  ? BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS + 20
+                  : isFormField && (isSelected || isFormFieldHovered || isFormFieldFocused)
                   ? BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS + 2
                   : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
               opacity: htmlWrapperDimOpacity,
@@ -15434,11 +15655,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 : isLockedFormField
                 ? annot.formField?.readOnly
                   ? 'default'
+                  : isCheckboxOrRadio || (isDropdownField && !annot.formField?.allowCustomText) || isListboxField
+                  ? 'pointer'
                   : 'text'
                 : isEditing
                 ? 'text'
                 : 'move',
               ...formFieldStyleOverrides,
+              ...(isEditableDropdownPopoverOpen ? { overflow: 'visible' } : {}),
+              justifyContent: formJustifyContent ?? formFieldStyleOverrides.justifyContent,
             }}
             onPointerEnter={() => {
               if (!bypassHit && !isLockedFormField) setHoveredAnnotId(annot.id);
@@ -15551,12 +15776,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               />
             )}
 
-            {annot.type === 'form-textfield' && (
+            {isFormField && (
               <>
                 {isFormMode && isLinkedFormField && (
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute top-0.5 right-0.5 z-10 flex items-center justify-center rounded-[3px] px-1 py-0.5 text-white shadow-2xs"
+                    className={`pointer-events-none absolute z-10 flex items-center justify-center rounded-[3px] text-white shadow-2xs ${
+                      isCheckboxOrRadio ? '-top-2 -right-2 px-0.5 py-0.5' : 'top-0.5 right-0.5 px-1 py-0.5'
+                    }`}
                     style={{
                       backgroundColor:
                         toRgba(tempFormFieldColor, 0.88) || tempFormFieldColor,
@@ -15583,6 +15810,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     <span className="max-w-[180px] truncate">
                       {trimmedFieldName || 'Unnamed'}
                     </span>
+                    {isRadioField && (
+                      <span className="rounded bg-black/20 px-1 py-[1px] font-mono text-[9px] font-medium">
+                        {annot.formField?.exportValue || 'Option_1'}
+                      </span>
+                    )}
                     {isLinkedFormField && (
                       <span className="inline-flex items-center gap-0.5 rounded bg-white/25 px-1 py-[1px] text-[9px] font-bold">
                         <Link2 className="w-2.5 h-2.5 shrink-0" />
@@ -15591,8 +15823,134 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     )}
                   </div>
                 )}
+              </>
+            )}
 
+            {isCheckboxOrRadio && (() => {
+              const markStyle: FormCheckMarkStyle =
+                annot.formField?.markStyle || (isRadioField ? 'circle' : 'check');
+              const isCheckedNow = Boolean(annot.formField?.checked);
+              const showMark =
+                isCheckedNow || (isFormMode && Boolean(annot.formField?.defaultChecked)) || isFormMode;
+              const markOpacity =
+                isCheckedNow || (isFormMode && Boolean(annot.formField?.defaultChecked)) ? 1 : 0.35;
+              const markColor =
+                toRgba(annot.style.textColor || '#0F172A', opacity) ||
+                annot.style.textColor ||
+                '#0F172A';
+              const isReadOnly = Boolean(annot.formField?.readOnly);
+
+              const handleToggleCheckOrRadio = () => {
+                if (isFormMode || isReadOnly) return;
+                if (isRadioField) {
+                  if (!isCheckedNow) {
+                    onUpdateAnnotation(annot.id, {
+                      formField: {
+                        ...(annot.formField || {}),
+                        checked: true,
+                      },
+                    });
+                  }
+                } else {
+                  onUpdateAnnotation(annot.id, {
+                    formField: {
+                      ...(annot.formField || {}),
+                      checked: !isCheckedNow,
+                    },
+                  });
+                }
+              };
+
+              return (
+                <div
+                  role={isRadioField ? 'radio' : 'checkbox'}
+                  aria-checked={isCheckedNow}
+                  aria-readonly={isReadOnly || undefined}
+                  title={annot.formField?.tooltip || undefined}
+                  tabIndex={!isFormMode ? (isReadOnly ? -1 : 0) : -1}
+                  onFocus={() => {
+                    setFocusedFormFieldId(annot.id);
+                    if (!isFormMode && !isReadOnly) {
+                      onChangeFocusedFillFormFieldId?.(annot.id);
+                    }
+                  }}
+                  onBlur={() =>
+                    setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev))
+                  }
+                  onPointerDown={(e) => {
+                    if (!isFormMode) {
+                      e.stopPropagation();
+                    }
+                  }}
+                  onClick={(e) => {
+                    if (!isFormMode) {
+                      e.stopPropagation();
+                      handleToggleCheckOrRadio();
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (!isFormMode && !isReadOnly && (e.key === ' ' || e.key === 'Enter')) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      handleToggleCheckOrRadio();
+                    }
+                  }}
+                  className={`w-full h-full flex items-center justify-center outline-none select-none ${
+                    isFormMode ? 'pointer-events-none' : isReadOnly ? 'cursor-default' : 'cursor-pointer'
+                  }`}
+                >
+                  {showMark && (
+                    <svg
+                      viewBox="0 0 24 24"
+                      className="w-[78%] h-[78%] pointer-events-none select-none shrink-0"
+                      style={{ opacity: markOpacity }}
+                      aria-hidden="true"
+                    >
+                      {markStyle === 'check' && (
+                        <path
+                          d="M4.5 12.6L9.6 17.7L19.5 6.3"
+                          fill="none"
+                          stroke={markColor}
+                          strokeWidth="2.8"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      )}
+                      {markStyle === 'cross' && (
+                        <path
+                          d="M6 6L18 18M18 6L6 18"
+                          fill="none"
+                          stroke={markColor}
+                          strokeWidth="2.8"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      )}
+                      {markStyle === 'circle' && (
+                        <circle cx="12" cy="12" r="5.6" fill={markColor} />
+                      )}
+                      {markStyle === 'square' && (
+                        <rect x="6" y="6" width="12" height="12" rx="1.2" fill={markColor} />
+                      )}
+                      {markStyle === 'diamond' && (
+                        <polygon points="12,4.5 19.5,12 12,19.5 4.5,12" fill={markColor} />
+                      )}
+                      {markStyle === 'star' && (
+                        <polygon
+                          points="12,3.5 14.3,9.2 20.4,9.6 15.7,13.6 17.2,19.6 12,16.3 6.8,19.6 8.3,13.6 3.6,9.6 9.7,9.2"
+                          fill={markColor}
+                        />
+                      )}
+                    </svg>
+                  )}
+                </div>
+              );
+            })()}
+
+            {annot.type === 'form-textfield' && (
+              <>
                 <FormTextFieldInput
+                  fieldId={annot.id}
                   value={annot.text || ''}
                   placeholder=""
                   samplePreviewText={
@@ -15629,9 +15987,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       : 'left'
                   }
                   stopPointerDown={!isFormMode || isSelected}
-                  onFocus={() => setFocusedFormFieldId(annot.id)}
+                  onFocus={() => {
+                    setFocusedFormFieldId(annot.id);
+                    if (!isFormMode && !annot.formField?.readOnly) {
+                      onChangeFocusedFillFormFieldId?.(annot.id);
+                    }
+                  }}
                   onBlur={() => {
-                    setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
+                    if (!wasRecentRibbonInteraction()) {
+                      setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
+                    }
                     if (textEditHistoryRecordedRef.current === annot.id) {
                       textEditHistoryRecordedRef.current = null;
                     }
@@ -15680,6 +16045,402 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 />
               </>
             )}
+
+            {isDropdownField && (() => {
+              const options = annot.formField?.options || [];
+              const isReadOnly = Boolean(annot.formField?.readOnly);
+              const allowCustomText = Boolean(annot.formField?.allowCustomText);
+              const rawVal = annot.text || '';
+              const defaultVal = annot.formField?.defaultValue || '';
+              const matchedOpt = options.find(
+                (o) => (o.exportValue ?? o.label) === rawVal || o.label === rawVal
+              );
+              const defaultOpt = options.find(
+                (o) => (o.exportValue ?? o.label) === defaultVal || o.label === defaultVal
+              );
+              const displayLabel = matchedOpt ? matchedOpt.label : rawVal;
+              const previewLabel =
+                displayLabel ||
+                (defaultOpt ? defaultOpt.label : defaultVal) ||
+                (isFormMode ? options[0]?.label || 'Sample' : '');
+              const isShowingSamplePreview = !displayLabel && Boolean(previewLabel);
+              const padX = Math.max(1, 4 * scale);
+              const chevronSizePx = Math.max(10, Math.min(16, 13 * scale));
+              const resolvedFontFamily = resolveCanvasFontFamily(annot.style.fontFamily);
+              const resolvedFontSizePx = formFontSizePt * scale;
+              const resolvedFontWeight = annot.style.fontWeight === 'bold' ? 'bold' : 'normal';
+              const resolvedFontStyle = annot.style.fontStyle === 'italic' ? 'italic' : 'normal';
+              const resolvedTextColor =
+                toRgba(annot.style.textColor || '#0F172A', opacity) ||
+                annot.style.textColor ||
+                '#0F172A';
+              const resolvedTextAlign =
+                annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
+                  ? annot.style.textAlign
+                  : 'left';
+
+              if (isFormMode || isReadOnly) {
+                return (
+                  <div
+                    title={annot.formField?.tooltip || undefined}
+                    className={`relative w-full h-full flex items-center justify-between overflow-hidden select-none ${
+                      isFormMode ? 'pointer-events-none' : 'cursor-default'
+                    }`}
+                    style={{
+                      padding: `0 ${padX}px`,
+                      fontFamily: resolvedFontFamily,
+                      fontSize: `${resolvedFontSizePx}px`,
+                      fontWeight: resolvedFontWeight,
+                      fontStyle: resolvedFontStyle,
+                      color: resolvedTextColor,
+                      lineHeight: 1,
+                    }}
+                  >
+                    <span
+                      className="flex-1 truncate"
+                      style={{
+                        textAlign: resolvedTextAlign,
+                        opacity:
+                          isShowingSamplePreview && !defaultVal ? 0.35 : 1,
+                      }}
+                    >
+                      {isFormMode ? previewLabel : displayLabel}
+                    </span>
+                    {isFormMode && (
+                      <ChevronDown
+                        className="shrink-0 ml-1 opacity-60"
+                        style={{ width: `${chevronSizePx}px`, height: `${chevronSizePx}px` }}
+                      />
+                    )}
+                  </div>
+                );
+              }
+
+              if (allowCustomText) {
+                const flipPopoverAbove = divTop + divMinOrFixedH + 135 > heightPx && divTop > 135;
+                return (
+                  <div
+                    className="relative w-full h-full flex items-center"
+                    style={{ lineHeight: 0, boxSizing: 'border-box' }}
+                  >
+                    <input
+                      type="text"
+                      data-form-free-text="true"
+                      data-form-field-id={annot.id}
+                      value={displayLabel}
+                      title={annot.formField?.tooltip || undefined}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                      }}
+                      onClick={() => {
+                        setOpenEditableDropdownId(annot.id);
+                      }}
+                      onFocus={() => {
+                        setFocusedFormFieldId(annot.id);
+                        onChangeFocusedFillFormFieldId?.(annot.id);
+                        setOpenEditableDropdownId(annot.id);
+                      }}
+                      onBlur={() => {
+                        if (!wasRecentRibbonInteraction()) {
+                          setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
+                        }
+                        setOpenEditableDropdownId((prev) => (prev === annot.id ? null : prev));
+                        if (textEditHistoryRecordedRef.current === annot.id) {
+                          textEditHistoryRecordedRef.current = null;
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          e.stopPropagation();
+                          setOpenEditableDropdownId(null);
+                        } else if (e.key === 'ArrowDown') {
+                          setOpenEditableDropdownId(annot.id);
+                        }
+                      }}
+                      onChange={(e) => {
+                        const san = sanitizeTextForWinAnsiDetailed(e.target.value, {
+                          preserveTabs: false,
+                        });
+                        if (san.changed) {
+                          const toast = formatSanitizationToast(san);
+                          if (toast) onSanitizationNotice(toast);
+                        }
+                        if (textEditHistoryRecordedRef.current !== annot.id) {
+                          onBeginAnnotationEdit?.();
+                          textEditHistoryRecordedRef.current = annot.id;
+                        }
+                        onUpdateAnnotation(annot.id, { text: san.text }, { skipHistory: true });
+                      }}
+                      className="flex-1 min-w-0 h-full bg-transparent outline-none"
+                      style={{
+                        display: 'block',
+                        boxSizing: 'border-box',
+                        paddingLeft: `${padX}px`,
+                        paddingRight: '2px',
+                        fontFamily: resolvedFontFamily,
+                        fontSize: `${resolvedFontSizePx}px`,
+                        fontWeight: resolvedFontWeight,
+                        fontStyle: resolvedFontStyle,
+                        lineHeight: 1,
+                        color: resolvedTextColor,
+                        textAlign: resolvedTextAlign,
+                      }}
+                    />
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                      }}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setFocusedFormFieldId(annot.id);
+                        onChangeFocusedFillFormFieldId?.(annot.id);
+                        setOpenEditableDropdownId((prev) =>
+                          prev === annot.id ? null : annot.id
+                        );
+                      }}
+                      className="shrink-0 h-full px-1 flex items-center justify-center text-slate-600 hover:text-slate-900"
+                      title="Show choices"
+                    >
+                      <ChevronDown
+                        style={{ width: `${chevronSizePx}px`, height: `${chevronSizePx}px` }}
+                      />
+                    </button>
+
+                    {isEditableDropdownPopoverOpen && options.length > 0 && (
+                      <div
+                        onPointerDown={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }}
+                        className="absolute left-0 right-0 z-30 max-h-40 overflow-y-auto rounded-md border border-slate-300 bg-white shadow-lg py-0.5 select-none"
+                        style={
+                          flipPopoverAbove
+                            ? { bottom: 'calc(100% + 2px)' }
+                            : { top: 'calc(100% + 2px)' }
+                        }
+                      >
+                        {options.map((opt, idx) => {
+                          const optVal = opt.exportValue ?? opt.label;
+                          const isSelectedOpt =
+                            rawVal === optVal || rawVal === opt.label;
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                textEditHistoryRecordedRef.current = null;
+                                onUpdateAnnotation(annot.id, { text: optVal });
+                                setOpenEditableDropdownId(null);
+                              }}
+                              className={`w-full px-2 py-1 text-left truncate transition-colors ${
+                                isSelectedOpt
+                                  ? 'bg-blue-50 text-blue-700 font-semibold'
+                                  : 'text-slate-800 hover:bg-slate-100'
+                              }`}
+                              style={{
+                                fontFamily: resolvedFontFamily,
+                                fontSize: `${Math.max(11, Math.min(14, resolvedFontSizePx))}px`,
+                                lineHeight: 1.25,
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              const selectOptionsHasValue =
+                !rawVal ||
+                options.some((o) => (o.exportValue ?? o.label) === rawVal || o.label === rawVal);
+
+              return (
+                <div className="relative w-full h-full flex items-center overflow-hidden">
+                  <select
+                    value={matchedOpt ? matchedOpt.exportValue ?? matchedOpt.label : rawVal}
+                    title={annot.formField?.tooltip || undefined}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                    }}
+                    onFocus={() => {
+                      setFocusedFormFieldId(annot.id);
+                      onChangeFocusedFillFormFieldId?.(annot.id);
+                    }}
+                    onBlur={() => {
+                      if (!wasRecentRibbonInteraction()) {
+                        setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
+                      }
+                    }}
+                    onChange={(e) => {
+                      onUpdateAnnotation(annot.id, { text: e.target.value });
+                    }}
+                    className="w-full h-full bg-transparent outline-none cursor-pointer appearance-none"
+                    style={{
+                      paddingLeft: `${padX}px`,
+                      paddingRight: `${chevronSizePx + 6}px`,
+                      fontFamily: resolvedFontFamily,
+                      fontSize: `${resolvedFontSizePx}px`,
+                      fontWeight: resolvedFontWeight,
+                      fontStyle: resolvedFontStyle,
+                      color: resolvedTextColor,
+                      textAlign: resolvedTextAlign,
+                      lineHeight: 1,
+                    }}
+                  >
+                    <option value="">—</option>
+                    {!selectOptionsHasValue && (
+                      <option value={rawVal}>{rawVal}</option>
+                    )}
+                    {options.map((opt, idx) => (
+                      <option key={idx} value={opt.exportValue ?? opt.label}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    className="pointer-events-none absolute right-1 shrink-0 opacity-70"
+                    style={{
+                      width: `${chevronSizePx}px`,
+                      height: `${chevronSizePx}px`,
+                      color: resolvedTextColor,
+                    }}
+                  />
+                </div>
+              );
+            })()}
+
+            {isListboxField && (() => {
+              const options = annot.formField?.options || [];
+              const isReadOnly = Boolean(annot.formField?.readOnly);
+              const isMulti = Boolean(annot.formField?.multiSelect);
+              const selectedList =
+                isMulti && Array.isArray(annot.formField?.selectedValues)
+                  ? annot.formField.selectedValues
+                  : annot.text
+                  ? [annot.text]
+                  : isFormMode
+                  ? isMulti && Array.isArray(annot.formField?.defaultSelectedValues)
+                    ? annot.formField.defaultSelectedValues
+                    : annot.formField?.defaultValue
+                    ? [annot.formField.defaultValue]
+                    : []
+                  : [];
+              const selectedSet = new Set(selectedList);
+              const padX = Math.max(1, 4 * scale);
+              const padY = Math.max(1, 2 * scale);
+              const resolvedFontFamily = resolveCanvasFontFamily(annot.style.fontFamily);
+              const resolvedFontSizePx = formFontSizePt * scale;
+              const resolvedFontWeight = annot.style.fontWeight === 'bold' ? 'bold' : 'normal';
+              const resolvedFontStyle = annot.style.fontStyle === 'italic' ? 'italic' : 'normal';
+              const resolvedTextColor =
+                toRgba(annot.style.textColor || '#0F172A', opacity) ||
+                annot.style.textColor ||
+                '#0F172A';
+              const resolvedTextAlign =
+                annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
+                  ? annot.style.textAlign
+                  : 'left';
+
+              return (
+                <div
+                  role="listbox"
+                  aria-multiselectable={isMulti || undefined}
+                  aria-readonly={isReadOnly || undefined}
+                  title={annot.formField?.tooltip || undefined}
+                  tabIndex={!isFormMode && !isReadOnly ? 0 : -1}
+                  onPointerDown={(e) => {
+                    if (!isFormMode) e.stopPropagation();
+                  }}
+                  onFocus={() => {
+                    setFocusedFormFieldId(annot.id);
+                    if (!isFormMode && !isReadOnly) {
+                      onChangeFocusedFillFormFieldId?.(annot.id);
+                    }
+                  }}
+                  onBlur={() => {
+                    if (!wasRecentRibbonInteraction()) {
+                      setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
+                    }
+                  }}
+                  className={`w-full h-full overflow-y-auto outline-none select-none ${
+                    isFormMode ? 'pointer-events-none' : isReadOnly ? 'cursor-default' : 'cursor-pointer'
+                  }`}
+                >
+                  {options.map((opt, idx) => {
+                    const optVal = opt.exportValue ?? opt.label;
+                    const isRowSelected =
+                      selectedSet.has(optVal) || selectedSet.has(opt.label);
+                    return (
+                      <div
+                        key={idx}
+                        role="option"
+                        aria-selected={isRowSelected}
+                        onClick={(e) => {
+                          if (isFormMode || isReadOnly) return;
+                          e.stopPropagation();
+                          setFocusedFormFieldId(annot.id);
+                          onChangeFocusedFillFormFieldId?.(annot.id);
+                          if (isMulti && (e.ctrlKey || e.metaKey)) {
+                            const currentArr = Array.isArray(annot.formField?.selectedValues)
+                              ? annot.formField.selectedValues
+                              : annot.text
+                              ? [annot.text]
+                              : [];
+                            const nextArr = currentArr.includes(optVal)
+                              ? currentArr.filter((v) => v !== optVal)
+                              : [...currentArr, optVal];
+                            onUpdateAnnotation(annot.id, {
+                              text: nextArr[0] || '',
+                              formField: {
+                                ...(annot.formField || {}),
+                                selectedValues: nextArr,
+                              },
+                            });
+                          } else {
+                            onUpdateAnnotation(annot.id, {
+                              text: optVal,
+                              ...(isMulti
+                                ? {
+                                    formField: {
+                                      ...(annot.formField || {}),
+                                      selectedValues: [optVal],
+                                    },
+                                  }
+                                : {}),
+                            });
+                          }
+                        }}
+                        className="truncate transition-colors"
+                        style={{
+                          padding: `${padY}px ${padX}px`,
+                          fontFamily: resolvedFontFamily,
+                          fontSize: `${resolvedFontSizePx}px`,
+                          fontWeight: isRowSelected ? 'bold' : resolvedFontWeight,
+                          fontStyle: resolvedFontStyle,
+                          color: resolvedTextColor,
+                          textAlign: resolvedTextAlign,
+                          lineHeight: 1.2,
+                          backgroundColor: isRowSelected
+                            ? toRgba(tempFormFieldColor, 0.22) || 'rgba(59, 130, 246, 0.22)'
+                            : 'transparent',
+                        }}
+                      >
+                        {opt.label}
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
 
             {(annot.type === 'signature' || annot.type === 'image-stamp') && (
               <div className="w-full h-full flex items-center justify-center overflow-hidden">
@@ -16725,7 +17486,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         style={{ zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE }}
       >
         {pageAnnotations.map((annot) => {
-          const isLockedFormField = !isFormMode && annot.type === 'form-textfield';
+          const isLockedFormField = !isFormMode && isFormFieldType(annot.type);
           const isSelected = !isLockedFormField && selectedSet.has(annot.id);
           const isEditing = editingAnnotId === annot.id;
           const bypassHit = shouldBypassAnnotationHit(annot) && !isEditing;

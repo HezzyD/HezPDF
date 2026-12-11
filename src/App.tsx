@@ -182,7 +182,9 @@ import {
   LOCKED_TYPEWRITER_PRESET,
   getPresetTargetBucketTool,
   getPresetsForTool,
+  isFormFieldType,
   isLineCapToolOrType,
+  isTextCapableFormFieldType,
   isTextCapableToolOrType,
 } from './utils/styleCapabilities';
 import {
@@ -504,6 +506,9 @@ export default function App() {
     (v) => setTabUiFieldForTab(activeDocTabIdRef.current, 'formFieldPropsAnnotId', v),
     [setTabUiFieldForTab]
   );
+
+  const [focusedFillFormFieldId, setFocusedFillFormFieldId] = useState<string | null>(null);
+  const [applyToAllFormTextSourceId, setApplyToAllFormTextSourceId] = useState<string | null>(null);
 
   const printModalOpen = activeTabUi.printModalOpen;
   const setPrintModalOpenForTab = useCallback(
@@ -1037,13 +1042,29 @@ export default function App() {
         setSelectedAnnotationIds((prev) =>
           prev.filter((id) => {
             const target = annotationsRef.current.find((a) => a.id === id);
-            return target?.type === 'form-textfield';
+            return isFormFieldType(target?.type);
           })
         );
       }
     },
     []
   );
+  const [activeRadioGroupName, setActiveRadioGroupName] = useState<string>('RadioGroup_1');
+  const handleStartNewRadioGroup = useCallback(() => {
+    const existingGroupNames = new Set(
+      annotationsRef.current
+        .filter((a) => a.type === 'form-radio' && a.fieldName)
+        .map((a) => (a.fieldName || '').trim())
+    );
+    existingGroupNames.add(activeRadioGroupName.trim());
+    let nextIdx = 1;
+    while (existingGroupNames.has(`RadioGroup_${nextIdx}`)) {
+      nextIdx++;
+    }
+    const nextGroupName = `RadioGroup_${nextIdx}`;
+    setActiveRadioGroupName(nextGroupName);
+    setActiveTool('form-radio');
+  }, [activeRadioGroupName]);
   const [ctrlPressed, setCtrlPressed] = useState<boolean>(false);
   const [shiftPressed, setShiftPressed] = useState<boolean>(false);
   const [altPressed, setAltPressed] = useState<boolean>(false);
@@ -2936,8 +2957,8 @@ export default function App() {
       setSelectedSavedChunk(null);
       if (resolvedViewMode !== 'form') {
         setActiveTab((prev) => (prev === 'forms' ? 'home' : prev));
-        setLockedTool((prev) => (prev === 'form-textfield' ? null : prev));
-        setActiveTool((prev) => (prev === 'form-textfield' ? 'hand' : prev));
+        setLockedTool((prev) => (isFormFieldType(prev) ? null : prev));
+        setActiveTool((prev) => (isFormFieldType(prev) ? 'hand' : prev));
       }
       if (!tab.pdfBytes && !(tab.numPages && tab.numPages > 0) && lockedToolRef.current === null) {
         setActiveTab((prev) =>
@@ -3575,13 +3596,13 @@ export default function App() {
   );
 
   const applyFormModeExitCleanup = useCallback(() => {
-    setLockedTool((prev) => (prev === 'form-textfield' ? null : prev));
-    setActiveTool((prev) => (prev === 'form-textfield' ? 'hand' : prev));
+    setLockedTool((prev) => (isFormFieldType(prev) ? null : prev));
+    setActiveTool((prev) => (isFormFieldType(prev) ? 'hand' : prev));
     setSelectedAnnotationIds((prev) => {
       if (prev.length === 0) return prev;
       const formFieldIds = new Set(
         annotationsRef.current
-          .filter((a) => a.type === 'form-textfield')
+          .filter((a) => isFormFieldType(a.type))
           .map((a) => a.id)
       );
       if (formFieldIds.size === 0) return prev;
@@ -3589,7 +3610,7 @@ export default function App() {
       return next.length === prev.length ? prev : next;
     });
     setFormFieldPropsAnnotId(null);
-    setContextMenu((prev) => (prev?.annotType === 'form-textfield' ? null : prev));
+    setContextMenu((prev) => (isFormFieldType(prev?.annotType) ? null : prev));
     setActiveTab((prev) => (prev === 'forms' ? 'home' : prev));
   }, [annotationsRef, setSelectedAnnotationIds]);
 
@@ -3634,7 +3655,7 @@ export default function App() {
           setSelectedAnnotationIds((prev) =>
             prev.filter((id) => {
               const target = annotationsRef.current.find((a) => a.id === id);
-              return target?.type === 'form-textfield';
+              return isFormFieldType(target?.type);
             })
           );
         }
@@ -3720,6 +3741,7 @@ export default function App() {
   );
 
   const exitFormMode = useCallback(() => {
+    setFocusedFillFormFieldId(null);
     const targetTabId = activeDocTabIdRef.current;
     const existingTab = targetTabId
       ? docTabsRef.current.find((t) => t.id === targetTabId)
@@ -3732,6 +3754,7 @@ export default function App() {
   }, [handleSelectTabViewMode, resolveNonFormFallbackMode]);
 
   const handleEnterFormMode = useCallback(() => {
+    setFocusedFillFormFieldId(null);
     if (viewModeRef.current === 'form') {
       setActiveTab('forms');
       return;
@@ -9632,14 +9655,38 @@ export default function App() {
   }, [exitFormMode, handleSavePdf]);
 
   const handleSetFormDefaults = useCallback(() => {
-    const formFieldCount = annotationsRef.current.filter((a) => a.type === 'form-textfield').length;
+    const formFieldCount = annotationsRef.current.filter((a) => isFormFieldType(a.type)).length;
     if (formFieldCount === 0) {
-      showToast('No form text fields found in this document.');
+      showToast('No form fields found in this document.');
       return;
     }
     commitAnnotationsEdit((prev) =>
       prev.map((annot) => {
-        if (annot.type !== 'form-textfield') return annot;
+        if (!isFormFieldType(annot.type)) return annot;
+        if (annot.type === 'form-checkbox' || annot.type === 'form-radio') {
+          return {
+            ...annot,
+            formField: {
+              ...(annot.formField || {}),
+              defaultChecked: Boolean(annot.formField?.checked),
+            },
+          };
+        }
+        if (annot.type === 'form-dropdown' || annot.type === 'form-listbox') {
+          const curSel = annot.formField?.selectedValues?.length
+            ? [...annot.formField.selectedValues]
+            : annot.text
+            ? [annot.text]
+            : [];
+          return {
+            ...annot,
+            formField: {
+              ...(annot.formField || {}),
+              defaultValue: curSel[0] || annot.text || '',
+              defaultSelectedValues: curSel,
+            },
+          };
+        }
         return {
           ...annot,
           formField: {
@@ -9650,7 +9697,7 @@ export default function App() {
       })
     );
     showToast(
-      `Saved current text as default values for ${formFieldCount} form field${
+      `Saved current values as defaults for ${formFieldCount} form field${
         formFieldCount === 1 ? '' : 's'
       }.`
     );
@@ -9658,15 +9705,39 @@ export default function App() {
 
   const handleClearFormFields = useCallback(() => {
     const editableFields = annotationsRef.current.filter(
-      (a) => a.type === 'form-textfield' && !a.formField?.readOnly
+      (a) => isFormFieldType(a.type) && !a.formField?.readOnly
     );
     if (editableFields.length === 0) {
-      showToast('No editable form text fields to clear.');
+      showToast('No editable form fields to reset.');
       return;
     }
     commitAnnotationsEdit((prev) =>
       prev.map((annot) => {
-        if (annot.type !== 'form-textfield' || annot.formField?.readOnly) return annot;
+        if (!isFormFieldType(annot.type) || annot.formField?.readOnly) return annot;
+        if (annot.type === 'form-checkbox' || annot.type === 'form-radio') {
+          return {
+            ...annot,
+            formField: {
+              ...(annot.formField || {}),
+              checked: Boolean(annot.formField?.defaultChecked),
+            },
+          };
+        }
+        if (annot.type === 'form-dropdown' || annot.type === 'form-listbox') {
+          const defSel = annot.formField?.defaultSelectedValues?.length
+            ? [...annot.formField.defaultSelectedValues]
+            : annot.formField?.defaultValue
+            ? [annot.formField.defaultValue]
+            : [];
+          return {
+            ...annot,
+            text: defSel[0] || annot.formField?.defaultValue || '',
+            formField: {
+              ...(annot.formField || {}),
+              selectedValues: defSel,
+            },
+          };
+        }
         return {
           ...annot,
           text: annot.formField?.defaultValue || '',
@@ -9679,6 +9750,51 @@ export default function App() {
       } to default values.`
     );
   }, [commitAnnotationsEdit, showToast]);
+
+  const handleConfirmApplyFormTextFormattingToAll = useCallback(() => {
+    const sourceId = applyToAllFormTextSourceId;
+    setApplyToAllFormTextSourceId(null);
+    if (!sourceId) return;
+    const sourceAnnot = annotationsRef.current.find((a) => a.id === sourceId);
+    if (!sourceAnnot || !isTextCapableFormFieldType(sourceAnnot.type)) return;
+
+    const srcStyle = sourceAnnot.style;
+    const srcShrinkToFit = Boolean(sourceAnnot.formField?.shrinkToFit);
+    const srcAlign = srcStyle.textAlign || sourceAnnot.textAlign || 'left';
+
+    const targetCount = annotationsRef.current.filter((a) =>
+      isTextCapableFormFieldType(a.type)
+    ).length;
+
+    commitAnnotationsEdit((prev) =>
+      prev.map((annot) => {
+        if (!isTextCapableFormFieldType(annot.type)) return annot;
+        return {
+          ...annot,
+          textAlign: srcAlign,
+          style: {
+            ...annot.style,
+            fontFamily: srcStyle.fontFamily,
+            fontSize: srcStyle.fontSize,
+            fontWeight: srcStyle.fontWeight,
+            fontStyle: srcStyle.fontStyle,
+            textColor: srcStyle.textColor,
+            textAlign: srcAlign,
+          },
+          formField: {
+            ...(annot.formField || {}),
+            shrinkToFit: srcShrinkToFit,
+          },
+        };
+      })
+    );
+
+    showToast(
+      `Applied text formatting to all ${targetCount} text/choice form field${
+        targetCount === 1 ? '' : 's'
+      }.`
+    );
+  }, [applyToAllFormTextSourceId, commitAnnotationsEdit, showToast]);
 
   const quickActionsRef = useRef({
     handleSavePdf,
@@ -10781,7 +10897,7 @@ export default function App() {
 
   const handleCanvasAnnotationContextMenuWithClose = useCallback(
     (e: React.MouseEvent, annot: PdfAnnotation) => {
-      if (viewModeRef.current !== 'form' && annot.type === 'form-textfield') {
+      if (viewModeRef.current !== 'form' && isFormFieldType(annot.type)) {
         return;
       }
       setPageContextMenu(null);
@@ -11085,6 +11201,10 @@ export default function App() {
         signature: ['signature', 'signatures'],
         checkmark: ['checkmark', 'checkmarks'],
         'form-textfield': ['text field', 'text fields'],
+        'form-checkbox': ['checkbox', 'checkboxes'],
+        'form-radio': ['radio button', 'radio buttons'],
+        'form-dropdown': ['dropdown', 'dropdowns'],
+        'form-listbox': ['list box', 'list boxes'],
         ink: ['ink stroke', 'ink strokes'],
       };
 
@@ -11100,14 +11220,14 @@ export default function App() {
         : 'annotations';
 
       const isFormMode = viewModeRef.current === 'form';
-      if (!isFormMode && filterType === 'form-textfield') {
+      if (!isFormMode && isFormFieldType(filterType)) {
         return;
       }
       const eligibleAnnotations = isFormMode
         ? formModeOtherMarkupsModeRef.current === 'editable'
           ? annotations
-          : annotations.filter((a) => a.type === 'form-textfield')
-        : annotations.filter((a) => a.type !== 'form-textfield');
+          : annotations.filter((a) => isFormFieldType(a.type))
+        : annotations.filter((a) => !isFormFieldType(a.type));
       const docMatches = filterType
         ? eligibleAnnotations.filter((a) => a.type === filterType)
         : eligibleAnnotations;
@@ -11154,11 +11274,11 @@ export default function App() {
           ? ids
           : ids.filter((id) => {
               const target = annotationsRef.current.find((a) => a.id === id);
-              return target?.type === 'form-textfield';
+              return isFormFieldType(target?.type);
             })
         : ids.filter((id) => {
             const target = annotationsRef.current.find((a) => a.id === id);
-            return target && target.type !== 'form-textfield';
+            return target && !isFormFieldType(target.type);
           });
       if (movableIds.length === 0 || (dirX === 0 && dirY === 0)) return;
       const stepPt = options?.shiftKey ? nudgeStepPt * 5 : nudgeStepPt;
@@ -11242,6 +11362,10 @@ export default function App() {
           }
           return;
         }
+        if (applyToAllFormTextSourceId) {
+          setApplyToAllFormTextSourceId(null);
+          return;
+        }
         if (formFieldPropsAnnotId) {
           setFormFieldPropsAnnotId(null);
           return;
@@ -11311,6 +11435,7 @@ export default function App() {
           activeEl.blur();
         }
 
+        setFocusedFillFormFieldId(null);
         setContextMenu(null);
         setSearchOpen(false);
         if (columnSelection !== null || columnSelectMode !== 'none') {
@@ -11525,6 +11650,10 @@ export default function App() {
           signature: 'signature',
           checkmark: 'checkmark',
           'form-textfield': 'form-textfield',
+          'form-checkbox': 'form-checkbox',
+          'form-radio': 'form-radio',
+          'form-dropdown': 'form-dropdown',
+          'form-listbox': 'form-listbox',
         };
 
         const mappedType = CREATION_TOOL_TO_ANNOT_TYPE[activeTool];
@@ -11552,7 +11681,7 @@ export default function App() {
           const pageHasAnnotations = annotations.some(
             (a) =>
               a.pageNumber === currentPage &&
-              (viewModeRef.current === 'form' || a.type !== 'form-textfield')
+              (viewModeRef.current === 'form' || !isFormFieldType(a.type))
           );
           const resolvedTarget: 'annotation' | 'text' =
             lastHandTargetRef.current ?? (pageHasAnnotations ? 'annotation' : 'text');
@@ -11628,11 +11757,11 @@ export default function App() {
             ? selectedAnnotationIds
             : selectedAnnotationIds.filter((id) => {
                 const target = annotationsRef.current.find((a) => a.id === id);
-                return target?.type === 'form-textfield';
+                return isFormFieldType(target?.type);
               })
           : selectedAnnotationIds.filter((id) => {
               const target = annotationsRef.current.find((a) => a.id === id);
-              return target && target.type !== 'form-textfield';
+              return target && !isFormFieldType(target.type);
             });
         if (deletableIds.length > 0) {
           e.preventDefault();
@@ -11653,11 +11782,11 @@ export default function App() {
             ? selectedAnnotationIds
             : selectedAnnotationIds.filter((id) => {
                 const target = annotationsRef.current.find((a) => a.id === id);
-                return target?.type === 'form-textfield';
+                return isFormFieldType(target?.type);
               })
           : selectedAnnotationIds.filter((id) => {
               const target = annotationsRef.current.find((a) => a.id === id);
-              return target && target.type !== 'form-textfield';
+              return target && !isFormFieldType(target.type);
             });
         if (movableIds.length > 0) {
           e.preventDefault();
@@ -12603,7 +12732,16 @@ export default function App() {
         onOpenClipboardPopover={() => setClipboardModalOpen(true)}
         clipboard={clipboard}
         annotationCount={annotations.length}
+        allAnnotations={annotations}
         selectedAnnotations={selectedAnnotations}
+        focusedFillFormField={
+          focusedFillFormFieldId
+            ? annotations.find((a) => a.id === focusedFillFormFieldId) ?? null
+            : null
+        }
+        onUpdateFormFieldAnnotation={(annotId, patch) => handleUpdateAnnotation(annotId, patch)}
+        onOpenFormFieldPropertiesModal={(annotId) => setFormFieldPropsAnnotId(annotId)}
+        onRequestApplyFormTextFormattingToAll={(annotId) => setApplyToAllFormTextSourceId(annotId)}
         activeStyle={activeStyle}
         onUpdateStyle={(patch) => handleUpdateStyle(patch)}
         toolCapLinkSettings={toolCapLinkSettings}
@@ -12700,6 +12838,8 @@ export default function App() {
         onChangeTempFormFieldColor={handleChangeTempFormFieldColor}
         formModeOtherMarkupsMode={formModeOtherMarkupsMode}
         onChangeFormModeOtherMarkupsMode={handleChangeFormModeOtherMarkupsMode}
+        activeRadioGroupName={activeRadioGroupName}
+        onStartNewRadioGroup={handleStartNewRadioGroup}
         onOpenAdjustSnapModal={handleOpenAdjustSnapModal}
         insertionMode={showManualInsertionGlow}
         onOpenInsertionModeModal={() => setInsertionModalOpen(true)}
@@ -13211,6 +13351,9 @@ export default function App() {
                                 isFormMode={viewMode === 'form'}
                                 formModeOtherMarkupsMode={formModeOtherMarkupsMode}
                                 tempFormFieldColor={tempFormFieldColor}
+                                activeRadioGroupName={activeRadioGroupName}
+                                focusedFillFormFieldId={focusedFillFormFieldId}
+                                onChangeFocusedFillFormFieldId={setFocusedFillFormFieldId}
                                 onPrimaryRenderComplete={handlePrimaryPageRenderComplete}
                                 activeTool={activeTool}
                                 activeStyle={activeStyle}
@@ -13713,7 +13856,7 @@ export default function App() {
       </div>
 
       {/* RIGHT-CLICK ANNOTATION CONTEXT MENU */}
-      {contextMenu && !(viewMode !== 'form' && contextMenu.annotType === 'form-textfield') && (
+      {contextMenu && !(viewMode !== 'form' && isFormFieldType(contextMenu.annotType)) && (
         <OverlayPortal id="annotation-context-menu">
           {({ zIndex, bringToFront }) => (
             <div
@@ -13729,7 +13872,7 @@ export default function App() {
           </div>
           {viewMode === 'form' &&
             selectedAnnotationIds.length <= 1 &&
-            contextMenu.annotType === 'form-textfield' && (
+            isFormFieldType(contextMenu.annotType) && (
             <>
               <button
                 type="button"
@@ -14634,12 +14777,59 @@ export default function App() {
             <FormFieldPropertiesModal
               key={`form-field-props-${activeDocTabId || 'no-tab'}-${targetAnnot.id}`}
               annotation={targetAnnot}
+              allAnnotations={annotations}
               pageDimensionsPt={pageDimensions[targetAnnot.pageNumber] || { width: 612, height: 792 }}
               onSave={(patch) => handleUpdateAnnotation(targetAnnot.id, patch)}
               onClose={() => setFormFieldPropsAnnotId(null)}
             />
           );
         })()}
+
+      {applyToAllFormTextSourceId && (
+        <div
+          className="fixed inset-0 flex items-center justify-center bg-slate-900/50 backdrop-blur-[1px] p-4"
+          style={{ zIndex: OVERLAY_TIER_Z.TOAST - 10 }}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              setApplyToAllFormTextSourceId(null);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2.5 px-5 py-3.5 bg-amber-50 border-b border-amber-200/80">
+              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-900">
+                Apply Text Formatting to All Form Fields?
+              </h3>
+            </div>
+            <div className="px-5 py-4 space-y-2.5 text-xs text-slate-700 leading-relaxed">
+              <p>
+                The original maker of this form did not intend for this; use with caution. Are you
+                sure you want to change all the fields on this form?
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2 px-5 py-3 bg-slate-50 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setApplyToAllFormTextSourceId(null)}
+                className="px-3.5 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmApplyFormTextFormattingToAll}
+                className="px-3.5 py-1.5 rounded-md bg-amber-600 hover:bg-amber-700 text-xs font-semibold text-white shadow-xs transition-colors cursor-pointer"
+              >
+                Apply to All Fields
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {formModeEmailWarningOpen && (
         <div
