@@ -1179,6 +1179,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
           const fieldName = decodePdfTextNormalized(getInheritable(dict, 'T'));
           const fieldVal = decodePdfTextNormalized(getInheritable(dict, 'V'));
           const defaultVal = decodePdfTextNormalized(getInheritable(dict, 'DV'));
+          const tooltipVal = decodePdfTextNormalized(getInheritable(dict, 'TU'));
           if (ft === 'Tx') {
             const ffFlags = readOptionalNumber(getInheritable(dict, 'Ff')) ?? 0;
             const maxLenNum = readOptionalNumber(getInheritable(dict, 'MaxLen'));
@@ -1221,19 +1222,21 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               scrollLongText: !Boolean(ffFlags & (1 << 23)),
               ...(maxLength !== undefined ? { maxLength } : {}),
               ...(defaultVal ? { defaultValue: defaultVal } : {}),
+              ...(tooltipVal ? { tooltip: tooltipVal } : {}),
               originalFlags: ffFlags,
               ...(daRaw ? { originalDa: daRaw } : {}),
             };
 
             const resolvedStrokeColor = hasExplicitEmptyBorder
               ? 'transparent'
-              : mkBorderHex || parsedStroke || '#60A5FA';
+              : mkBorderHex || 'transparent';
+            const resolvedFillColor = mkBgHex || 'transparent';
             const resolvedStrokeWidth =
-              borderInfo.explicitWidth !== undefined
-                ? borderInfo.explicitWidth
-                : hasExplicitEmptyBorder
+              resolvedStrokeColor === 'transparent'
                 ? 0
-                : 1.5;
+                : borderInfo.explicitWidth !== undefined
+                ? borderInfo.explicitWidth
+                : 1;
 
             created = {
               id: nextId(),
@@ -1247,13 +1250,16 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               formField,
               style: makeStyle({
                 strokeColor: resolvedStrokeColor,
-                fillColor: mkBgHex || parsedFill || '#EFF6FF',
+                fillColor: resolvedFillColor,
                 borderOpacity:
                   resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
-                fillOpacity: mkBgHex || parsedFill ? 1 : 0.88,
+                fillOpacity: resolvedFillColor === 'transparent' ? 0 : 1,
                 strokeWidth: resolvedStrokeWidth,
                 lineStyle: borderInfo.lineStyle || 'solid',
-                fontSize: daStyle.fontSize || apInfo.dominantTextFontSizePt || 11,
+                fontSize:
+                  daStyle.shrinkToFit === true
+                    ? 0
+                    : daStyle.fontSize || apInfo.dominantTextFontSizePt || 11,
                 fontFamily:
                   daStyle.fontFamily || apInfo.dominantFontFamily || STANDARD_PDF_FONT_HELVETICA,
                 fontWeight: daStyle.fontWeight || apInfo.dominantFontWeight || 'normal',

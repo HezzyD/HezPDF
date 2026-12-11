@@ -1065,18 +1065,25 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const handleSelectAnnotations = useCallback(
     (ids: string[]) => {
+      const filteredIds =
+        viewModeRef.current === 'form'
+          ? ids
+          : ids.filter((id) => {
+              const target = annotationsRef.current.find((a) => a.id === id);
+              return !target || target.type !== 'form-textfield';
+            });
       const prevCount = selectedAnnotationIds.length;
       if (
         savedTextPopulatedAnnotIdRef.current &&
-        !ids.includes(savedTextPopulatedAnnotIdRef.current)
+        !filteredIds.includes(savedTextPopulatedAnnotIdRef.current)
       ) {
         savedTextPopulatedAnnotIdRef.current = null;
         setSavedTextSelectionResetNonce((n) => n + 1);
       }
-      setSelectedAnnotationIds(ids);
-      if (ids.length === 1) {
+      setSelectedAnnotationIds(filteredIds);
+      if (filteredIds.length === 1) {
         setActiveTab('format');
-      } else if (ids.length > 1) {
+      } else if (filteredIds.length > 1) {
         setActiveTab('align');
       } else if (prevCount > 0 && lockedTool === null) {
         setActiveTab('home');
@@ -1089,6 +1096,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       setActiveTab,
       setSavedTextSelectionResetNonce,
       setSelectedAnnotationIds,
+      viewModeRef,
     ]
   );
 
@@ -1151,7 +1159,15 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
   const handleDeleteAnnotations = useCallback(
     (ids: string[]) => {
       if (ids.length === 0) return;
-      const idSet = new Set(ids);
+      const isFormMode = viewModeRef.current === 'form';
+      const deletableIds = isFormMode
+        ? ids
+        : ids.filter((id) => {
+            const target = annotationsRef.current.find((a) => a.id === id);
+            return target && target.type !== 'form-textfield';
+          });
+      if (deletableIds.length === 0) return;
+      const idSet = new Set(deletableIds);
       if (savedTextPopulatedAnnotIdRef.current && idSet.has(savedTextPopulatedAnnotIdRef.current)) {
         savedTextPopulatedAnnotIdRef.current = null;
         setSavedTextSelectionResetNonce((n) => n + 1);
@@ -1164,6 +1180,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       savedTextPopulatedAnnotIdRef,
       setSavedTextSelectionResetNonce,
       setSelectedAnnotationIds,
+      viewModeRef,
     ]
   );
 
@@ -1853,7 +1870,11 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const performCopyOrCut = useCallback(
     (isCut: boolean): boolean => {
-      if (selectedAnnotations.length === 0) {
+      const effectiveSelectedAnnotations =
+        viewModeRef.current === 'form'
+          ? selectedAnnotations
+          : selectedAnnotations.filter((a) => a.type !== 'form-textfield');
+      if (effectiveSelectedAnnotations.length === 0) {
         if (isCut) return false;
         const sel = window.getSelection();
         const normalizedText = extractNormalizedTextLayerSelection(sel);
@@ -1907,7 +1928,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         return false;
       }
 
-      const clones = selectedAnnotations.map(cloneAnnotationDeep);
+      const clones = effectiveSelectedAnnotations.map(cloneAnnotationDeep);
       const sysText =
         clones
           .map((a) => (a.text || '').trim())
@@ -1944,7 +1965,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
       if (isCut) {
         const cutCount = clones.length;
-        handleDeleteAnnotations(selectedAnnotationIds);
+        handleDeleteAnnotations(effectiveSelectedAnnotations.map((a) => a.id));
         if (lockedTool === null) setActiveTab('home');
         setContextMenu(null);
         showToast(`Cut ${cutCount} annotation${cutCount > 1 ? 's' : ''}.`);
@@ -1958,11 +1979,11 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       pdfDocRevision,
       textSelectCopyFormat,
       selectedAnnotations,
-      selectedAnnotationIds,
       lockedTool,
       handleDeleteAnnotations,
       pushClipboardItem,
       setActiveTab,
+      viewModeRef,
       setContextMenu,
       showToast,
     ]

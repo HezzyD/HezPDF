@@ -24,7 +24,7 @@ export function resolveCanvasFontFamily(fontFamily?: string): string {
   return 'Helvetica, Arial, sans-serif';
 }
 
-function measureTextWidthPt(
+export function measureTextWidthPt(
   text: string,
   fontSizePt: number,
   fontFamily?: string,
@@ -100,6 +100,44 @@ export interface ComputeFormFieldFontSizeParams {
   customMeasureWidth?: (str: string, fontSizePt: number) => number;
 }
 
+export interface CheckFormFieldTextFitParams {
+  text: string;
+  boxWidthPt: number;
+  boxHeightPt: number;
+  fontSizePt: number;
+  multiline?: boolean;
+  lineHeight?: number;
+  fontFamily?: string;
+  fontWeight?: 'normal' | 'bold';
+  fontStyle?: 'normal' | 'italic';
+}
+
+export function doesFormFieldTextFitPt({
+  text,
+  boxWidthPt,
+  boxHeightPt,
+  fontSizePt,
+  multiline = false,
+  lineHeight = 1.15,
+  fontFamily = STANDARD_PDF_FONT_HELVETICA || STANDARD_PDF_FONT_TIMES || STANDARD_PDF_FONT_COURIER,
+  fontWeight = 'normal',
+  fontStyle = 'normal',
+}: CheckFormFieldTextFitParams): boolean {
+  if (!text) return true;
+  const availW = Math.max(8, boxWidthPt - 8);
+  const availH = Math.max(6, boxHeightPt - (multiline ? 6 : 2));
+  const measure = (s: string, sz: number) =>
+    measureTextWidthPt(s, sz, fontFamily, fontWeight, fontStyle);
+
+  if (!multiline) {
+    const single = text.replace(/\r?\n/g, ' ');
+    return measure(single, fontSizePt) <= availW;
+  }
+
+  const wrapped = wrapTextToWidthPt(text, availW, fontSizePt, measure);
+  return wrapped.length * fontSizePt * lineHeight <= availH;
+}
+
 /**
  * Computes the effective font size in PDF points for a form text field.
  * When `shrinkToFit` is enabled, uses binary search to find the largest font size
@@ -129,8 +167,8 @@ export function computeFormFieldFontSizePt({
     customMeasureWidth ||
     ((s: string, sz: number) => measureTextWidthPt(s, sz, fontFamily, fontWeight, fontStyle));
 
-  const availW = Math.max(8, boxWidthPt - 10);
-  const availH = Math.max(6, boxHeightPt - (multiline ? 8 : 4));
+  const availW = Math.max(8, boxWidthPt - 8);
+  const availH = Math.max(6, boxHeightPt - (multiline ? 6 : 4));
 
   const singleLineHeightCeiling = multiline
     ? safeMax

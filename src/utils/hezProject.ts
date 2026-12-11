@@ -33,7 +33,7 @@ import { normalizeImportedPageGroups } from './pageGroups';
 import { sanitizePageQueues } from './pageQueues';
 import { ingestPdfAnnotations } from './pdfIngestion';
 import { deduplicateIccProfiles, pruneUnreferencedObjects } from './pdfCompression';
-import { flattenAnnotationsToPdf } from './pdfOperations';
+import { flattenAnnotationsToPdf, writeAcroFormFieldsToPdf } from './pdfOperations';
 import {
   createPdfJsLoadingTask,
   ensurePdfJsWorkerConfigured,
@@ -79,6 +79,7 @@ export interface HezUserModifications {
   printMarginSettings?: DocumentPrintMarginSettings;
   viewMode?: DocumentViewMode;
   viewModeUserOverridden?: boolean;
+  previousViewMode?: 'default' | 'blueprint';
   modifiedAt: number;
 }
 
@@ -978,6 +979,7 @@ export async function exportPdfWithHezProject(params: {
   userModifications: HezUserModifications;
   stepLogs?: string[];
   exportSanitizationOut?: ExportSanitizationSummary;
+  flattenFormFields?: boolean;
 }): Promise<Uint8Array> {
   const {
     originalRawPdfBytes,
@@ -995,13 +997,16 @@ export async function exportPdfWithHezProject(params: {
     userModifications,
     stepLogs,
     exportSanitizationOut,
+    flattenFormFields = true,
   } = params;
 
   const log = (msg: string) => {
     if (stepLogs) stepLogs.push(`[${new Date().toISOString()}] ${msg}`);
   };
 
-  log(`Starting HezPDF export for "${fileName}" (${annotations.length} annotation(s))`);
+  log(
+    `Starting HezPDF export for "${fileName}" (${annotations.length} annotation(s), flattenFormFields=${flattenFormFields})`
+  );
 
   // Ensure workingPdfBytes is normalized BEFORE drawing reversible /HezOverlay streams
   let cleanWorkingBytes = workingPdfBytes;
@@ -1020,12 +1025,16 @@ export async function exportPdfWithHezProject(params: {
     cleanWorkingBytes = sanitized.cleanPdfBytes;
   }
 
+  const annotationsToFlatten = flattenFormFields
+    ? annotations
+    : annotations.filter((a) => a.type !== 'form-textfield');
+
   // Draw reversible visual appearances into newly appended `/HezOverlay true` content streams
   const visualOverlayBytes =
-    annotations.length > 0
+    annotationsToFlatten.length > 0
       ? await flattenAnnotationsToPdf(
           cleanWorkingBytes,
-          annotations,
+          annotationsToFlatten,
           userModifications.measureSettings,
           stepLogs,
           exportSanitizationOut,
@@ -1040,8 +1049,8 @@ export async function exportPdfWithHezProject(params: {
     updateMetadata: false,
   });
 
-  if (annotations.length === 0) {
-    // Defensively strip any stale /HezOverlay streams when saving with zero annotations
+  if (annotationsToFlatten.length === 0) {
+    // Defensively strip any stale /HezOverlay streams when saving with zero flattened annotations
     stripHezOverlayStreams(outDoc);
   }
 
@@ -1055,10 +1064,22 @@ export async function exportPdfWithHezProject(params: {
     return san.changed ? { ...a, text: san.text, runs: san.runs } : a;
   });
 
-  const vectorLines = sanitizedAnnotations.filter(
+  if (!flattenFormFields) {
+    const formFieldAnnotations = sanitizedAnnotations.filter((a) => a.type === 'form-textfield');
+    await writeAcroFormFieldsToPdf(outDoc, formFieldAnnotations, stepLogs);
+  } else {
+    // Ensure any stale /AcroForm /Fields or widgets are cleared when saving flattened
+    await writeAcroFormFieldsToPdf(outDoc, [], stepLogs);
+  }
+
+  const payloadAnnotations = flattenFormFields
+    ? sanitizedAnnotations
+    : sanitizedAnnotations.filter((a) => a.type !== 'form-textfield');
+
+  const vectorLines = payloadAnnotations.filter(
     (a) => a.type === 'line' || a.type === 'arrow' || a.type === 'distance'
   );
-  const textLayers = sanitizedAnnotations
+  const textLayers = payloadAnnotations
     .filter((a) => typeof a.text === 'string' && a.text.length > 0)
     .map((a) => ({
       id: a.id,
@@ -1096,7 +1117,7 @@ export async function exportPdfWithHezProject(params: {
     storageFormat: 'catalog-hez-overlay',
     exportedAt: Date.now(),
     fileName,
-    annotations: sanitizedAnnotations,
+    annotations: payloadAnnotations,
     vectorLines,
     textLayers,
     ocrBlocks,

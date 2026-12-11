@@ -4,8 +4,10 @@ import {
   LineJoinStyle as PdfLineJoinStyle,
   PDFArray,
   PDFBool,
+  PDFDict,
   PDFDocument,
   PDFFont,
+  PDFHexString,
   PDFName,
   PDFNumber,
   PDFOperator,
@@ -13,7 +15,10 @@ import {
   PDFPage,
   PDFRef,
   PDFStream,
+  PDFString,
+  PDFTextField,
   StandardFonts,
+  TextAlignment,
   degrees,
   popGraphicsState,
   pushGraphicsState,
@@ -2709,124 +2714,103 @@ export async function flattenAnnotationsToPdf(
               activePdfFont.widthOfTextAtSize(chunk, sz)
             );
           };
+          const maxFormFontSize = annot.style.fontSize ?? 12;
+          const lhRatio = 1.15;
           const effectiveFontSize = computeFormFieldFontSizePt({
             text: content,
             boxWidthPt: w,
             boxHeightPt: h,
-            maxFontSizePt: fontSize,
+            maxFontSizePt: maxFormFontSize,
             shrinkToFit: Boolean(annot.formField?.shrinkToFit),
             multiline: Boolean(annot.formField?.multiline),
-            lineHeight: annot.style.lineHeight ?? 1,
+            lineHeight: lhRatio,
             customMeasureWidth: measureFormStr,
           });
           const formTabStopWidth = Math.max(
             1,
             activePdfFont.widthOfTextAtSize(' ', effectiveFontSize) * 4
           );
-          const align = annot.style.textAlign || annot.textAlign || 'left';
-          const vAlign = annot.style.verticalAlign || 'middle';
-          const indentPt = (annot.style.textIndentLevel ?? 0) * 14;
-          const spaceBeforePt = annot.style.spaceBefore ?? 0;
-          const spaceAfterPt = annot.style.spaceAfter ?? 0;
-          const lhRatio = annot.style.lineHeight ?? 1;
+          const align =
+            annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
+              ? annot.style.textAlign
+              : 'left';
           const lineH = effectiveFontSize * lhRatio;
-          const hasTextBg = Boolean(
-            annot.style.textHighlightColor && annot.style.textHighlightColor !== 'transparent'
-          );
-          const textBgColor = hasTextBg ? hexToRgb(annot.style.textHighlightColor!) : undefined;
+          const isCombField =
+            Boolean(annot.formField?.comb) &&
+            (annot.formField?.maxLength ?? 0) > 0 &&
+            !annot.formField?.multiline;
 
           if (ccwDeg === 0) {
-            const lines = annot.formField?.multiline
-              ? wrapTextToWidthPt(
-                  content,
-                  Math.max(12, w - 12 - indentPt),
-                  effectiveFontSize,
-                  measureFormStr
-                )
-              : [content.replace(/\r?\n/g, ' ')];
-            const totalBlockH = lines.length * lineH + spaceBeforePt + spaceAfterPt;
-            const innerH = Math.max(effectiveFontSize, h - 8);
-            const vShiftPt =
-              vAlign === 'middle'
-                ? Math.max(0, (innerH - totalBlockH) / 2)
-                : vAlign === 'bottom'
-                ? Math.max(0, innerH - totalBlockH)
-                : 0;
-            lines.forEach((line, idx) => {
-              const lineW = line ? measureFormStr(line, effectiveFontSize) : 0;
-              let offsetX = 6 + indentPt;
-              if (align === 'center') offsetX = Math.max(6, (w - lineW) / 2);
-              else if (align === 'right') offsetX = Math.max(6, w - lineW - 6);
-              const tx = x + offsetX;
-              const ty =
-                topY -
-                (!annot.formField?.multiline
-                  ? Math.max(2, (h - effectiveFontSize * 0.78) / 2 + effectiveFontSize * 0.78)
-                  : 6 + vShiftPt + spaceBeforePt + effectiveFontSize + idx * lineH);
-              const finalTy = !annot.formField?.multiline
-                ? bottomY + Math.max(2, (h - effectiveFontSize * 0.72) / 2)
-                : ty;
-              if (finalTy < bottomY + 1) return;
-              if (hasTextBg && textBgColor && lineW > 0) {
-                page.drawRectangle({
-                  x: tx - 1,
-                  y: finalTy - effectiveFontSize * 0.22,
-                  width: Math.min(Math.max(10, w - 12), lineW + 2),
-                  height: effectiveFontSize * 1.12,
-                  color: textBgColor,
-                  opacity: opacity * 0.85,
+            if (isCombField && annot.formField?.maxLength && annot.formField.maxLength > 0) {
+              const combMaxLen = annot.formField.maxLength;
+              const cellW = w / combMaxLen;
+              const singleContent = content.replace(/\r?\n/g, ' ').slice(0, combMaxLen);
+              const singleBaselineY = bottomY + Math.max(1, (h - effectiveFontSize * 0.72) / 2);
+
+              for (let idx = 0; idx < singleContent.length; idx++) {
+                const ch = singleContent[idx];
+                if (!ch || ch === ' ') continue;
+                const chW = activePdfFont.widthOfTextAtSize(ch, effectiveFontSize);
+                const cellX = x + idx * cellW;
+                const tx = cellX + Math.max(0, (cellW - chW) / 2);
+                page.drawText(ch, {
+                  x: tx,
+                  y: singleBaselineY,
+                  size: effectiveFontSize,
+                  font: activePdfFont,
+                  color: textColor,
+                  opacity,
                 });
               }
-              if (line) {
-                const parts = line.split(/(\t)/g);
-                let curX = tx;
-                for (const part of parts) {
-                  if (!part) continue;
-                  if (part === '\t') {
-                    curX = computeNextTabX(tx, curX, formTabStopWidth);
-                  } else {
-                    page.drawText(part, {
-                      x: curX,
-                      y: finalTy,
-                      size: effectiveFontSize,
-                      font: activePdfFont,
-                      color: textColor,
-                      opacity: textOp,
-                    });
-                    curX += activePdfFont.widthOfTextAtSize(part, effectiveFontSize);
+            } else {
+              const padXPt = 4;
+              const padYPt = 3;
+              const lines = annot.formField?.multiline
+                ? wrapTextToWidthPt(
+                    content,
+                    Math.max(8, w - padXPt * 2),
+                    effectiveFontSize,
+                    measureFormStr
+                  )
+                : [content.replace(/\r?\n/g, ' ')];
+              const singleBaselineY = bottomY + Math.max(1, (h - effectiveFontSize * 0.72) / 2);
+              lines.forEach((line, idx) => {
+                const lineW = line ? measureFormStr(line, effectiveFontSize) : 0;
+                let offsetX = padXPt;
+                if (align === 'center') offsetX = Math.max(padXPt, (w - lineW) / 2);
+                else if (align === 'right') offsetX = Math.max(padXPt, w - lineW - padXPt);
+                const tx = x + offsetX;
+                const finalTy = !annot.formField?.multiline
+                  ? singleBaselineY
+                  : topY - (padYPt + effectiveFontSize * 0.85 + idx * lineH);
+                if (finalTy < bottomY + 1) return;
+                if (line) {
+                  const parts = line.split(/(\t)/g);
+                  let curX = tx;
+                  for (const part of parts) {
+                    if (!part) continue;
+                    if (part === '\t') {
+                      curX = computeNextTabX(tx, curX, formTabStopWidth);
+                    } else {
+                      page.drawText(part, {
+                        x: curX,
+                        y: finalTy,
+                        size: effectiveFontSize,
+                        font: activePdfFont,
+                        color: textColor,
+                        opacity,
+                      });
+                      curX += activePdfFont.widthOfTextAtSize(part, effectiveFontSize);
+                    }
                   }
                 }
-              }
-              if (annot.style.underline && lineW > 0) {
-                page.drawLine({
-                  start: { x: tx, y: finalTy - Math.max(1.2, effectiveFontSize * 0.1) },
-                  end: {
-                    x: Math.min(x + w - 4, tx + lineW),
-                    y: finalTy - Math.max(1.2, effectiveFontSize * 0.1),
-                  },
-                  thickness: Math.max(0.75, effectiveFontSize * 0.06),
-                  color: textColor,
-                  opacity: textOp,
-                });
-              }
-              if (annot.style.strikethrough && lineW > 0) {
-                page.drawLine({
-                  start: { x: tx, y: finalTy + effectiveFontSize * 0.32 },
-                  end: {
-                    x: Math.min(x + w - 4, tx + lineW),
-                    y: finalTy + effectiveFontSize * 0.32,
-                  },
-                  thickness: Math.max(0.75, effectiveFontSize * 0.06),
-                  color: textColor,
-                  opacity: textOp,
-                });
-              }
-            });
+              });
+            }
           } else {
             const textMaxW =
               ccwDeg === 90 || ccwDeg === 270
-                ? Math.max(24, h - 12)
-                : Math.max(24, w - 12);
+                ? Math.max(24, h - 8)
+                : Math.max(24, w - 8);
             const lines = annot.formField?.multiline
               ? wrapTextToWidthPt(content, textMaxW, effectiveFontSize, measureFormStr)
               : [content.replace(/\r?\n/g, ' ')];
@@ -2847,17 +2831,17 @@ export async function flattenAnnotationsToPdf(
                 ? -1
                 : Math.sin((ccwDeg * Math.PI) / 180);
             lines.forEach((line, idx) => {
-              let tx0 = x + 6;
-              let ty0 = topY - effectiveFontSize - 6 - idx * lineH;
+              let tx0 = x + 4;
+              let ty0 = topY - effectiveFontSize - 3 - idx * lineH;
               if (ccwDeg === 90) {
-                tx0 = x + effectiveFontSize + 6 + idx * lineH;
-                ty0 = bottomY + 6;
+                tx0 = x + effectiveFontSize + 3 + idx * lineH;
+                ty0 = bottomY + 4;
               } else if (ccwDeg === 180) {
-                tx0 = x + w - 6;
-                ty0 = bottomY + effectiveFontSize + 6 + idx * lineH;
+                tx0 = x + w - 4;
+                ty0 = bottomY + effectiveFontSize + 3 + idx * lineH;
               } else if (ccwDeg === 270) {
-                tx0 = x + w - effectiveFontSize - 6 - idx * lineH;
-                ty0 = topY - 6;
+                tx0 = x + w - effectiveFontSize - 3 - idx * lineH;
+                ty0 = topY - 4;
               }
               const parts = line.split(/(\t)/g);
               let relAlong = 0;
@@ -2873,7 +2857,7 @@ export async function flattenAnnotationsToPdf(
                     font: activePdfFont,
                     color: textColor,
                     rotate: degrees(ccwDeg),
-                    opacity: textOp,
+                    opacity,
                   });
                   relAlong += activePdfFont.widthOfTextAtSize(part, effectiveFontSize);
                 }
@@ -3128,6 +3112,331 @@ export async function flattenAnnotationsToPdf(
 
   log('All annotations flattened; serializing output PDF bytes');
   return pdfDoc.save({ useObjectStreams: false });
+}
+
+/**
+ * Writes `form-textfield` annotations as native interactive PDF AcroForm widget fields.
+ * Preserves shared/linked field names by reusing the same `PDFTextField` instance and attaching
+ * each annotation as an additional widget on its page (`textField.addToPage(page, ...)`).
+ */
+export async function writeAcroFormFieldsToPdf(
+  pdfDoc: PDFDocument,
+  formAnnotations: PdfAnnotation[],
+  stepLogs?: string[]
+): Promise<void> {
+  const log = (msg: string) => {
+    if (stepLogs) stepLogs.push(msg);
+  };
+
+  const pages = pdfDoc.getPages();
+  const form = pdfDoc.getForm();
+
+  // Clear any stale fields in /AcroForm /Fields and any lingering /Subtype /Widget page annotations
+  // so re-saving never collides with previously ingested field dictionaries.
+  form.acroForm.dict.set(PDFName.of('Fields'), pdfDoc.context.obj([]));
+  for (const page of pages) {
+    const annotsArr = page.node.Annots();
+    if (annotsArr instanceof PDFArray) {
+      for (let i = annotsArr.size() - 1; i >= 0; i--) {
+        const ref = annotsArr.get(i);
+        const obj = pdfDoc.context.lookup(ref);
+        if (obj instanceof PDFDict) {
+          const subtype = obj.get(PDFName.of('Subtype'));
+          if (subtype instanceof PDFName && subtype.decodeText() === 'Widget') {
+            annotsArr.remove(i);
+          }
+        }
+      }
+    }
+  }
+
+  const textFields = formAnnotations.filter((a) => a.type === 'form-textfield');
+  if (textFields.length === 0) {
+    log('No form-textfield annotations to write to AcroForm');
+    return;
+  }
+
+  log(`Embedding standard fonts for ${textFields.length} AcroForm text field(s)`);
+  const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const helveticaOblique = await pdfDoc.embedFont(StandardFonts.HelveticaOblique);
+  const helveticaBoldOblique = await pdfDoc.embedFont(StandardFonts.HelveticaBoldOblique);
+  const times = await pdfDoc.embedFont(StandardFonts.TimesRoman);
+  const timesBold = await pdfDoc.embedFont(StandardFonts.TimesRomanBold);
+  const timesItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanItalic);
+  const timesBoldItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanBoldItalic);
+  const courier = await pdfDoc.embedFont(StandardFonts.Courier);
+  const courierBold = await pdfDoc.embedFont(StandardFonts.CourierBold);
+  const courierOblique = await pdfDoc.embedFont(StandardFonts.CourierOblique);
+  const courierBoldOblique = await pdfDoc.embedFont(StandardFonts.CourierBoldOblique);
+
+  const pickPdfFont = (family?: string, weight?: string, style?: string): PDFFont => {
+    const f = (family || '').toLowerCase();
+    const isBold = weight === 'bold';
+    const isItalic = style === 'italic';
+    if (f.includes('times') || f.includes('georgia') || f.includes('serif')) {
+      if (isBold && isItalic) return timesBoldItalic;
+      if (isBold) return timesBold;
+      if (isItalic) return timesItalic;
+      return times;
+    }
+    if (f.includes('courier') || f.includes('mono') || f.includes('consolas')) {
+      if (isBold && isItalic) return courierBoldOblique;
+      if (isBold) return courierBold;
+      if (isItalic) return courierOblique;
+      return courier;
+    }
+    if (isBold && isItalic) return helveticaBoldOblique;
+    if (isBold) return helveticaBold;
+    if (isItalic) return helveticaOblique;
+    return helvetica;
+  };
+
+  // Collect all explicit field names to avoid fallback collisions
+  const usedNames = new Set<string>();
+  for (const annot of textFields) {
+    const trimmed = (annot.fieldName || '').trim();
+    if (trimmed) usedNames.add(trimmed);
+  }
+  let fallbackCounter = 1;
+  const nextFallbackFieldName = (): string => {
+    while (usedNames.has(`Field_${fallbackCounter}`)) {
+      fallbackCounter++;
+    }
+    const generated = `Field_${fallbackCounter}`;
+    usedNames.add(generated);
+    fallbackCounter++;
+    return generated;
+  };
+
+  const fieldByName = new Map<
+    string,
+    {
+      textField: PDFTextField;
+      daString: string;
+      font: PDFFont;
+    }
+  >();
+
+  for (const rawAnnot of textFields) {
+    const pageIndex = rawAnnot.pageNumber - 1;
+    if (pageIndex < 0 || pageIndex >= pages.length) continue;
+    const page = pages[pageIndex];
+
+    const pageRot = normalizeDeg(page.getRotation().angle);
+    const rawCwRot = normalizeAngleDeg(rawAnnot.rotation || 0);
+    const relCw = normalizeAngleDeg(rawCwRot - pageRot);
+    const ccwDeg = normalizeAngleDeg(-relCw);
+
+    const annot =
+      pageRot !== 0
+        ? rotateAnnotationsForPages([rawAnnot], [rawAnnot.pageNumber], -pageRot)[0]
+        : rawAnnot;
+
+    const { width: pw, height: ph } = page.getSize();
+    const x = annot.x * pw;
+    const w = Math.max(4, annot.width * pw);
+    const h = Math.max(4, annot.height * ph);
+    const topY = ph - annot.y * ph;
+    const bottomY = topY - h;
+    const y = bottomY;
+
+    const rawName = (annot.fieldName || '').trim();
+    const resolvedName = rawName || nextFallbackFieldName();
+
+    const activePdfFont = pickPdfFont(
+      annot.style.fontFamily,
+      annot.style.fontWeight,
+      annot.style.fontStyle
+    );
+    const textColorRgb = hexToRgb(annot.style.textColor || '#000000');
+
+    const isAutoFontSize =
+      Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0;
+    const daFontSize = isAutoFontSize
+      ? 0
+      : Math.max(4, Math.min(144, Number(annot.style.fontSize ?? 12)));
+    const fmtNum = (n: number) => Number(n.toFixed(4)).toString();
+    const daString = `${fmtNum(textColorRgb.red)} ${fmtNum(textColorRgb.green)} ${fmtNum(textColorRgb.blue)} rg /${activePdfFont.name} ${fmtNum(daFontSize)} Tf`;
+
+    let entry = fieldByName.get(resolvedName);
+    const isFirstWidgetForField = !entry;
+    if (!entry) {
+      let textField: PDFTextField;
+      try {
+        textField = form.createTextField(resolvedName);
+      } catch {
+        const safeName = resolvedName.replace(/\./g, '_');
+        const uniqueSafeName = usedNames.has(safeName) ? nextFallbackFieldName() : safeName;
+        usedNames.add(uniqueSafeName);
+        textField = form.createTextField(uniqueSafeName);
+      }
+      entry = { textField, daString, font: activePdfFont };
+      fieldByName.set(resolvedName, entry);
+    }
+
+    const { textField } = entry;
+
+    if (isFirstWidgetForField) {
+      const multiline = Boolean(annot.formField?.multiline);
+      const password = Boolean(annot.formField?.password);
+      const readOnly = Boolean(annot.formField?.readOnly);
+      const required = Boolean(annot.formField?.required);
+      const scrollLongText = annot.formField?.scrollLongText !== false;
+      const maxLen =
+        typeof annot.formField?.maxLength === 'number' && annot.formField.maxLength > 0
+          ? Math.floor(annot.formField.maxLength)
+          : 0;
+      const comb =
+        Boolean(annot.formField?.comb) && !multiline && !password && maxLen > 0;
+
+      if (multiline) textField.enableMultiline();
+      else textField.disableMultiline();
+
+      if (password) textField.enablePassword();
+      else textField.disablePassword();
+
+      if (readOnly) textField.enableReadOnly();
+      else textField.disableReadOnly();
+
+      if (required) textField.enableRequired();
+      else textField.disableRequired();
+
+      if (!scrollLongText) textField.disableScrolling();
+      else textField.enableScrolling();
+
+      if (maxLen > 0) {
+        textField.setMaxLength(maxLen);
+      }
+
+      if (comb) textField.enableCombing();
+      else textField.disableCombing();
+
+      const align =
+        annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
+          ? annot.style.textAlign
+          : 'left';
+      textField.setAlignment(
+        align === 'center'
+          ? TextAlignment.Center
+          : align === 'right'
+          ? TextAlignment.Right
+          : TextAlignment.Left
+      );
+
+      let rawVal = annot.text ?? '';
+      if (!multiline) {
+        rawVal = rawVal.replace(/\r?\n/g, ' ');
+      }
+      let sanitizedVal = sanitizePdfWinAnsiText(rawVal, activePdfFont, false);
+      if (maxLen > 0 && sanitizedVal.length > maxLen) {
+        sanitizedVal = sanitizedVal.slice(0, maxLen);
+      }
+      if (sanitizedVal.length > 0) {
+        try {
+          textField.setText(sanitizedVal);
+        } catch {
+          textField.acroField.dict.set(PDFName.of('V'), PDFHexString.fromText(sanitizedVal));
+        }
+      } else {
+        textField.acroField.dict.delete(PDFName.of('V'));
+      }
+
+      const rawDv = annot.formField?.defaultValue ?? '';
+      if (rawDv.length > 0) {
+        const sanitizedDv = sanitizePdfWinAnsiText(
+          multiline ? rawDv : rawDv.replace(/\r?\n/g, ' '),
+          activePdfFont,
+          false
+        );
+        textField.acroField.dict.set(
+          PDFName.of('DV'),
+          PDFHexString.fromText(maxLen > 0 ? sanitizedDv.slice(0, maxLen) : sanitizedDv)
+        );
+      } else {
+        textField.acroField.dict.delete(PDFName.of('DV'));
+      }
+
+      const rawTooltip = (annot.formField?.tooltip || '').trim();
+      if (rawTooltip.length > 0) {
+        textField.acroField.dict.set(PDFName.of('TU'), PDFHexString.fromText(rawTooltip));
+      } else {
+        textField.acroField.dict.delete(PDFName.of('TU'));
+      }
+    }
+
+    const hasExplicitBorder =
+      Boolean(annot.style.strokeColor) &&
+      annot.style.strokeColor !== 'transparent' &&
+      (annot.style.strokeWidth ?? 0) > 0 &&
+      (annot.style.borderOpacity ?? 1) > 0;
+    const hasExplicitFill =
+      Boolean(annot.style.fillColor) &&
+      annot.style.fillColor !== 'transparent' &&
+      (annot.style.fillOpacity ?? 0) > 0;
+
+    textField.addToPage(page, {
+      x,
+      y,
+      width: w,
+      height: h,
+      textColor: textColorRgb,
+      backgroundColor: hasExplicitFill ? hexToRgb(annot.style.fillColor) : undefined,
+      borderColor: hasExplicitBorder ? hexToRgb(annot.style.strokeColor) : undefined,
+      borderWidth: hasExplicitBorder ? Math.max(0.5, annot.style.strokeWidth || 1) : 0,
+      rotate: degrees(ccwDeg),
+      font: activePdfFont,
+    });
+
+    // Ensure transparent fields omit /BC and /BG in /MK so external viewers apply their own highlight
+    const widgets = textField.acroField.getWidgets();
+    const latestWidget = widgets[widgets.length - 1];
+    if (latestWidget) {
+      const mkObj = pdfDoc.context.lookup(latestWidget.dict.get(PDFName.of('MK')));
+      if (mkObj instanceof PDFDict) {
+        if (!hasExplicitBorder) {
+          mkObj.delete(PDFName.of('BC'));
+        }
+        if (!hasExplicitFill) {
+          mkObj.delete(PDFName.of('BG'));
+        }
+      }
+    }
+  }
+
+  try {
+    form.updateFieldAppearances(helvetica);
+  } catch (err) {
+    log(`Warning: form.updateFieldAppearances fallback (${String(err)})`);
+  }
+
+  // Register used fonts in /AcroForm /DR /Font and write exact /DA strings (preserving `0 Tf` for Auto-size)
+  const existingDr = pdfDoc.context.lookup(form.acroForm.dict.get(PDFName.of('DR')));
+  let drDict: PDFDict;
+  if (existingDr instanceof PDFDict) {
+    drDict = existingDr;
+  } else {
+    drDict = pdfDoc.context.obj({});
+    form.acroForm.dict.set(PDFName.of('DR'), drDict);
+  }
+  const existingFontDict = pdfDoc.context.lookup(drDict.get(PDFName.of('Font')));
+  let fontDict: PDFDict;
+  if (existingFontDict instanceof PDFDict) {
+    fontDict = existingFontDict;
+  } else {
+    fontDict = pdfDoc.context.obj({});
+    drDict.set(PDFName.of('Font'), fontDict);
+  }
+  fontDict.set(PDFName.of(helvetica.name), helvetica.ref);
+  fontDict.set(PDFName.of('Helv'), helvetica.ref);
+
+  for (const { textField, daString, font } of fieldByName.values()) {
+    fontDict.set(PDFName.of(font.name), font.ref);
+    textField.acroField.dict.set(PDFName.of('DA'), PDFString.of(daString));
+  }
+
+  form.acroForm.dict.set(PDFName.of('NeedAppearances'), PDFBool.True);
+  log(`Wrote ${fieldByName.size} AcroForm field(s) across ${textFields.length} widget(s)`);
 }
 
 /**

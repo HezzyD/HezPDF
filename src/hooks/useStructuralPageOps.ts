@@ -120,6 +120,7 @@ export interface UseStructuralPageOpsParams {
   zoomMode: ZoomMode;
   viewMode: DocumentViewMode;
   viewModeUserOverridden: boolean;
+  previousViewMode?: 'default' | 'blueprint';
   distanceScale: DistanceScale;
   measureSettings: MeasureSettings;
   printHistory: PrintHistoryEntry[];
@@ -273,6 +274,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     zoomMode,
     viewMode,
     viewModeUserOverridden,
+    previousViewMode,
     distanceScale,
     measureSettings,
     printHistory,
@@ -1214,6 +1216,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
                   printMarginSettings: parsedTabState.printMarginSettings,
                   viewMode: parsedTabState.viewMode,
                   viewModeUserOverridden: parsedTabState.viewModeUserOverridden,
+                  previousViewMode: parsedTabState.previousViewMode,
                   modifiedAt: Date.now(),
                 },
               });
@@ -1892,6 +1895,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
             printHistory,
             viewMode,
             viewModeUserOverridden,
+            previousViewMode,
             modifiedAt: Date.now(),
           },
           stepLogs,

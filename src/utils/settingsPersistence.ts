@@ -86,6 +86,7 @@ const KEYS = {
   quickTagSettings: 'hezpdf.quickTagSettings.v1',
   generalSettings: 'hezpdf.generalSettings.v1',
   inspectZoomSettings: 'hezpdf.inspectZoomSettings.v1',
+  tempFormFieldColor: 'hezpdf.tempFormFieldColor.v1',
   pageQueueHotkeys: 'hezpdf.pageQueueHotkeys.v1',
   stamps: 'hezpdf.stamps.v1',
   lockStampsByDefault: 'hezpdf.lockStampsByDefault.v1',
@@ -1380,6 +1381,43 @@ export function saveInspectZoomSettings(settings: InspectZoomSettings): void {
     blueprint12ptPx,
     linked,
   });
+}
+
+export const DEFAULT_TEMP_FORM_FIELD_COLOR = '#3B82F6';
+
+function sanitizeTempFormFieldColor(raw: unknown): string {
+  if (typeof raw !== 'string') return DEFAULT_TEMP_FORM_FIELD_COLOR;
+  const trimmed = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const r = trimmed[1];
+    const g = trimmed[2];
+    const b = trimmed[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
+  }
+  return DEFAULT_TEMP_FORM_FIELD_COLOR;
+}
+
+export function loadTempFormFieldColor(): string {
+  const saved = safeReadJson<unknown>(KEYS.tempFormFieldColor);
+  if (typeof saved === 'string') {
+    return sanitizeTempFormFieldColor(saved);
+  }
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(KEYS.tempFormFieldColor);
+      if (raw) return sanitizeTempFormFieldColor(raw);
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return DEFAULT_TEMP_FORM_FIELD_COLOR;
+}
+
+export function saveTempFormFieldColor(color: string): void {
+  safeWriteJson(KEYS.tempFormFieldColor, sanitizeTempFormFieldColor(color));
 }
 
 

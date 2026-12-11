@@ -72,6 +72,8 @@ export interface UseSaveExportAndEmailParams {
   viewMode: DocumentViewMode;
   viewModeRef: React.MutableRefObject<DocumentViewMode>;
   viewModeUserOverridden: boolean;
+  previousViewMode?: 'default' | 'blueprint';
+  previousViewModeRef?: React.MutableRefObject<'default' | 'blueprint' | undefined>;
   annotations: PdfAnnotation[];
   annotationsRef: React.MutableRefObject<PdfAnnotation[]>;
   undoStackRef: React.MutableRefObject<UndoHistoryEntry[]>;
@@ -171,6 +173,8 @@ export function useSaveExportAndEmail({
   viewMode,
   viewModeRef,
   viewModeUserOverridden,
+  previousViewMode,
+  previousViewModeRef,
   annotations,
   annotationsRef,
   undoStackRef,
@@ -276,8 +280,13 @@ export function useSaveExportAndEmail({
   const buildExportPdfBytes = async (
     outName: string,
     stepLogs: string[],
-    overrideWorkingBytes?: Uint8Array
-  ): Promise<{ outBytes: Uint8Array; sanitizationSummary: ExportSanitizationSummary }> => {
+    overrideWorkingBytes?: Uint8Array,
+    options?: { flattenFormFields?: boolean }
+  ): Promise<{
+    outBytes: Uint8Array;
+    sanitizationSummary: ExportSanitizationSummary;
+    flattenFormFields: boolean;
+  }> => {
     const workingBytes = overrideWorkingBytes ?? pdfBytesRef.current ?? pdfBytes;
     if (!workingBytes) {
       throw new Error('No PDF document loaded.');
@@ -313,9 +322,10 @@ export function useSaveExportAndEmail({
     const liveCurrentPage = currentPageRef.current || currentPage;
     const liveFileName = fileNameRef.current || fileName;
     const liveViewMode = viewModeRef.current || viewMode;
+    const flattenFormFields = options?.flattenFormFields ?? (liveViewMode !== 'form');
 
     stepLogs.push(
-      `[${new Date().toISOString()}] Preparing output "${outName}" from "${liveFileName}" (${liveNumPages} pages, ${liveAnnotations.length} annotations)`
+      `[${new Date().toISOString()}] Preparing output "${outName}" from "${liveFileName}" (${liveNumPages} pages, ${liveAnnotations.length} annotations, flattenFormFields=${flattenFormFields})`
     );
     const exportGroups = normalizeImportedPageGroups(
       liveImportedPageGroups,
@@ -352,12 +362,14 @@ export function useSaveExportAndEmail({
         printMarginSettings: livePrintMarginSettings,
         viewMode: liveViewMode,
         viewModeUserOverridden,
+        previousViewMode: previousViewModeRef?.current ?? previousViewMode,
         modifiedAt: Date.now(),
       },
       stepLogs,
       exportSanitizationOut: sanitizationSummary,
+      flattenFormFields,
     });
-    return { outBytes, sanitizationSummary };
+    return { outBytes, sanitizationSummary, flattenFormFields };
   };
 
   // Build export PDF bytes for any specific tab snapshot (used by batch Save-on-Close)
@@ -365,8 +377,13 @@ export function useSaveExportAndEmail({
     tab: PdfDocumentTab,
     outName: string,
     stepLogs: string[],
-    overrideWorkingBytes?: Uint8Array
-  ): Promise<{ outBytes: Uint8Array; sanitizationSummary: ExportSanitizationSummary }> => {
+    overrideWorkingBytes?: Uint8Array,
+    options?: { flattenFormFields?: boolean }
+  ): Promise<{
+    outBytes: Uint8Array;
+    sanitizationSummary: ExportSanitizationSummary;
+    flattenFormFields: boolean;
+  }> => {
     const workingBytes = overrideWorkingBytes ?? tab.pdfBytes;
     if (!workingBytes) {
       throw new Error('No PDF document loaded.');
@@ -403,8 +420,9 @@ export function useSaveExportAndEmail({
       tab.id === activeDocTabIdRef.current ? numPagesRef.current : 0
     );
     const tabFileName = tab.fileName || 'document.pdf';
+    const flattenFormFields = options?.flattenFormFields ?? (tab.viewMode !== 'form');
     stepLogs.push(
-      `[${new Date().toISOString()}] Preparing close-save output "${outName}" from "${tabFileName}" (${tabPageCount} pages, ${tabAnnotations.length} annotations)`
+      `[${new Date().toISOString()}] Preparing close-save output "${outName}" from "${tabFileName}" (${tabPageCount} pages, ${tabAnnotations.length} annotations, flattenFormFields=${flattenFormFields})`
     );
     const exportGroups = normalizeImportedPageGroups(
       tabImportedPageGroups,
@@ -441,12 +459,14 @@ export function useSaveExportAndEmail({
         printMarginSettings: tabPrintMarginSettings,
         viewMode: tab.viewMode,
         viewModeUserOverridden: tab.viewModeUserOverridden,
+        previousViewMode: tab.previousViewMode,
         modifiedAt: Date.now(),
       },
       stepLogs,
       exportSanitizationOut: sanitizationSummary,
+      flattenFormFields,
     });
-    return { outBytes, sanitizationSummary };
+    return { outBytes, sanitizationSummary, flattenFormFields };
   };
 
   // Detach or transfer a dragged tab into a new or existing HezPDF desktop window with freeze-proof full state handoff (no PDF flattening)
@@ -550,6 +570,9 @@ export function useSaveExportAndEmail({
         viewModeUserOverridden: isActiveTab
           ? Boolean(viewModeUserOverridden)
           : Boolean(tab.viewModeUserOverridden),
+        previousViewMode: isActiveTab
+          ? previousViewModeRef?.current ?? previousViewMode
+          : tab.previousViewMode,
       };
 
       if (targetLabel) {
@@ -849,7 +872,8 @@ export function useSaveExportAndEmail({
   const notifyExportSanitizationAndToast = (
     verb: 'Exported' | 'Saved',
     outName: string,
-    sanitizationSummary: ExportSanitizationSummary
+    sanitizationSummary: ExportSanitizationSummary,
+    flattenFormFields = true
   ) => {
     if (
       sanitizationSummary.allStrippedOutliers.length > 0 ||
@@ -859,7 +883,9 @@ export function useSaveExportAndEmail({
       setExportSanitizationNotice(sanitizationSummary);
     }
     const layoutWarnCount = sanitizationSummary.layoutWarnings?.length ?? 0;
-    if (layoutWarnCount > 0) {
+    if (!flattenFormFields) {
+      showToast('Saved as fillable form (form fields kept interactive)');
+    } else if (layoutWarnCount > 0) {
       showToast(
         `${verb} ${outName} — all text preserved, but ${layoutWarnCount} annotation${
           layoutWarnCount === 1 ? '' : 's'
@@ -883,14 +909,14 @@ export function useSaveExportAndEmail({
         fileName,
         '{name}_edited'
       );
-      const { outBytes, sanitizationSummary } = await buildExportPdfBytes(
+      const { outBytes, sanitizationSummary, flattenFormFields } = await buildExportPdfBytes(
         outName,
         stepLogs,
         freshBytes
       );
       stepLogs.push(`[${new Date().toISOString()}] Triggering browser download (${outName})`);
       triggerDownload(outBytes, outName);
-      notifyExportSanitizationAndToast('Exported', outName, sanitizationSummary);
+      notifyExportSanitizationAndToast('Exported', outName, sanitizationSummary, flattenFormFields);
     } catch (err) {
       console.error(err);
       setExportDiagnostic(
@@ -908,7 +934,9 @@ export function useSaveExportAndEmail({
   };
 
   // Save As PDF (uses native desktop dialog when available, else File System Access API / download)
-  const handleSaveAsPdf = async (): Promise<EmailSaveActionResult> => {
+  const handleSaveAsPdf = async (options?: {
+    flattenFormFields?: boolean;
+  }): Promise<EmailSaveActionResult> => {
     if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
       return { saved: false };
     }
@@ -927,10 +955,11 @@ export function useSaveExportAndEmail({
       try {
         const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
         if (!freshBytes) return { saved: false };
-        const { outBytes, sanitizationSummary } = await buildExportPdfBytes(
+        const { outBytes, sanitizationSummary, flattenFormFields } = await buildExportPdfBytes(
           suggestedName,
           stepLogs,
-          freshBytes
+          freshBytes,
+          options
         );
         const activeTab = docTabsRef.current.find((t) => t.id === tabId);
         stepLogs.push(`[${new Date().toISOString()}] Opening native Save As dialog (${suggestedName})`);
@@ -965,7 +994,7 @@ export function useSaveExportAndEmail({
           return nextTabs;
         });
         markTabClean(tabId);
-        notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary);
+        notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary, flattenFormFields);
         return {
           saved: true,
           fileName: nextName,
@@ -1022,10 +1051,11 @@ export function useSaveExportAndEmail({
       const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
       if (!freshBytes) return { saved: false };
       const outName = pickedHandle?.name || suggestedName;
-      const { outBytes, sanitizationSummary } = await buildExportPdfBytes(
+      const { outBytes, sanitizationSummary, flattenFormFields } = await buildExportPdfBytes(
         outName,
         stepLogs,
-        freshBytes
+        freshBytes,
+        options
       );
       if (pickedHandle) {
         stepLogs.push(`[${new Date().toISOString()}] Writing directly to file handle (${outName})`);
@@ -1040,7 +1070,7 @@ export function useSaveExportAndEmail({
         triggerDownload(outBytes, outName);
       }
       markTabClean(tabId);
-      notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+      notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields);
       return {
         saved: true,
         fileName: outName,
@@ -1131,8 +1161,12 @@ export function useSaveExportAndEmail({
 
         if (pages === 'all') {
           const built = isActive
-            ? await buildExportPdfBytes(safeOutName, stepLogs, freshBytes)
-            : await buildExportPdfBytesForTab(tabObj!, safeOutName, stepLogs, freshBytes);
+            ? await buildExportPdfBytes(safeOutName, stepLogs, freshBytes, {
+                flattenFormFields: true,
+              })
+            : await buildExportPdfBytesForTab(tabObj!, safeOutName, stepLogs, freshBytes, {
+                flattenFormFields: true,
+              });
           return {
             workingBytes: freshBytes,
             exportBytes: built.outBytes,
@@ -1205,6 +1239,7 @@ export function useSaveExportAndEmail({
             modifiedAt: Date.now(),
           },
           stepLogs,
+          flattenFormFields: true,
         });
 
         return {
@@ -1711,7 +1746,9 @@ export function useSaveExportAndEmail({
   );
 
   // Save PDF (overwrites native filePath or cached browser handle silently, otherwise opens Save As)
-  const handleSavePdf = async (): Promise<EmailSaveActionResult> => {
+  const handleSavePdf = async (options?: {
+    flattenFormFields?: boolean;
+  }): Promise<EmailSaveActionResult> => {
     if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
       return { saved: false };
     }
@@ -1729,17 +1766,18 @@ export function useSaveExportAndEmail({
         const outName =
           activeTab.fileName ||
           resolveOutputPdfFilename(generalSettings.saveAsFilenameTemplate, fileName, '{name}');
-        const { outBytes, sanitizationSummary } = await buildExportPdfBytes(
+        const { outBytes, sanitizationSummary, flattenFormFields } = await buildExportPdfBytes(
           outName,
           stepLogs,
-          freshBytes
+          freshBytes,
+          options
         );
         stepLogs.push(
           `[${new Date().toISOString()}] Saving in-place via desktop bridge (${activeTab.filePath})`
         );
         await desktop.saveFileInPlace(activeTab.filePath, outBytes);
         markTabClean(tabId);
-        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields);
         return {
           saved: true,
           fileName: outName,
@@ -1765,12 +1803,12 @@ export function useSaveExportAndEmail({
 
     // On desktop without a filePath yet (e.g. extracted/untitled tab), route straight to Save As
     if (desktop?.saveFileAsDialog && !activeTab?.filePath) {
-      return handleSaveAsPdf();
+      return handleSaveAsPdf(options);
     }
 
     const existingHandle = savedFileHandleByTabRef.current[tabId];
     if (!existingHandle) {
-      return handleSaveAsPdf();
+      return handleSaveAsPdf(options);
     }
 
     setIsBusy(true);
@@ -1781,10 +1819,11 @@ export function useSaveExportAndEmail({
       const outName =
         existingHandle.name ||
         resolveOutputPdfFilename(generalSettings.saveAsFilenameTemplate, fileName, '{name}');
-      const { outBytes, sanitizationSummary } = await buildExportPdfBytes(
+      const { outBytes, sanitizationSummary, flattenFormFields } = await buildExportPdfBytes(
         outName,
         stepLogs,
-        freshBytes
+        freshBytes,
+        options
       );
       stepLogs.push(`[${new Date().toISOString()}] Overwriting cached file handle (${outName})`);
       const copy = new Uint8Array(outBytes.byteLength);
@@ -1803,7 +1842,7 @@ export function useSaveExportAndEmail({
         }
       }
       markTabClean(tabId);
-      notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+      notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields);
       return {
         saved: true,
         fileName: outName,
@@ -1825,6 +1864,11 @@ export function useSaveExportAndEmail({
     } finally {
       setIsBusy(false);
     }
+  };
+
+  // Explicit helper for "Save Form for Others" (always preserves interactive AcroForm fields)
+  const handleSaveFormForOthers = async (): Promise<EmailSaveActionResult> => {
+    return handleSavePdf({ flattenFormFields: false });
   };
 
   // Save As for any open tab by ID (used for inline saving dirty open tabs in Email & Compress modal)
@@ -1858,12 +1902,8 @@ export function useSaveExportAndEmail({
       };
 
       if (desktop?.saveFileAsDialog) {
-        const { outBytes, sanitizationSummary } = await buildExportPdfBytesForTab(
-          tab,
-          suggestedName,
-          stepLogs,
-          workingBytes
-        );
+        const { outBytes, sanitizationSummary, flattenFormFields } =
+          await buildExportPdfBytesForTab(tab, suggestedName, stepLogs, workingBytes);
         const savedResult = await desktop.saveFileAsDialog({
           defaultName: suggestedName,
           defaultDir: dirnameFromPath(tab.filePath),
@@ -1891,7 +1931,7 @@ export function useSaveExportAndEmail({
           return nextTabs;
         });
         markTabClean(tab.id, cleanSnapshot);
-        notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary);
+        notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary, flattenFormFields);
         return {
           saved: true,
           fileName: nextName,
@@ -1923,12 +1963,8 @@ export function useSaveExportAndEmail({
       }
 
       const outName = pickedHandle?.name || suggestedName;
-      const { outBytes, sanitizationSummary } = await buildExportPdfBytesForTab(
-        tab,
-        outName,
-        stepLogs,
-        workingBytes
-      );
+      const { outBytes, sanitizationSummary, flattenFormFields } =
+        await buildExportPdfBytesForTab(tab, outName, stepLogs, workingBytes);
       if (pickedHandle) {
         const copy = new Uint8Array(outBytes.byteLength);
         copy.set(outBytes);
@@ -1956,7 +1992,7 @@ export function useSaveExportAndEmail({
         return nextTabs;
       });
       markTabClean(tab.id, cleanSnapshot);
-      notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+      notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields);
       return {
         saved: true,
         fileName: outName,
@@ -2020,15 +2056,11 @@ export function useSaveExportAndEmail({
             tab.fileName,
             '{name}'
           );
-        const { outBytes, sanitizationSummary } = await buildExportPdfBytesForTab(
-          tab,
-          outName,
-          stepLogs,
-          workingBytes
-        );
+        const { outBytes, sanitizationSummary, flattenFormFields } =
+          await buildExportPdfBytesForTab(tab, outName, stepLogs, workingBytes);
         await desktop.saveFileInPlace(tab.filePath, outBytes);
         markTabClean(tab.id, cleanSnapshot);
-        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields);
         return {
           saved: true,
           fileName: outName,
@@ -2046,12 +2078,8 @@ export function useSaveExportAndEmail({
             tab.fileName,
             '{name}'
           );
-        const { outBytes, sanitizationSummary } = await buildExportPdfBytesForTab(
-          tab,
-          outName,
-          stepLogs,
-          workingBytes
-        );
+        const { outBytes, sanitizationSummary, flattenFormFields } =
+          await buildExportPdfBytesForTab(tab, outName, stepLogs, workingBytes);
         const copy = new Uint8Array(outBytes.byteLength);
         copy.set(outBytes);
         try {
@@ -2068,7 +2096,7 @@ export function useSaveExportAndEmail({
           }
         }
         markTabClean(tab.id, cleanSnapshot);
-        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
+        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields);
         return {
           saved: true,
           fileName: outName,
@@ -2115,6 +2143,7 @@ export function useSaveExportAndEmail({
     handleSaveEmailExtractedPages,
     handleSaveCompressedCopy,
     handleSavePdf,
+    handleSaveFormForOthers,
     handleSaveTabAsById,
     handleSaveTabInPlaceById,
   };

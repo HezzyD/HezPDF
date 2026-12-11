@@ -49,7 +49,6 @@ import { ensurePdfJsDoc } from '../utils/pdfJsLazyLoader';
 import {
   REV_DATE_SEARCH_KEYWORDS,
   computeFallbackFramingCenter,
-  computeMatchFramingCenter,
   resolveTitleBlockSearchRegion,
   type RevDateKeyword,
   type RevDateKeywordMatch,
@@ -165,71 +164,36 @@ type OcrBlockWithOptionalWords = OcrResultBlock & {
   words?: readonly OcrWordBoxLike[];
 };
 
-interface KeywordSpanHit {
-  keyword: RevDateKeyword;
-  priorityIndex: number;
-  wordBoundary: boolean;
+interface TierKeywordSpan {
   matchStart: number;
   matchEnd: number;
   matchedText: string;
 }
 
-const WORD_BOUNDARY_SPAN_PATTERNS: Record<RevDateKeyword, RegExp> = {
-  revision: /\brevisions?\b|\brevision[a-z]*/gi,
-  rev: /\brev\.?(?=\b|\s|$|[:#\-/\d])|\brevs\b/gi,
-  issue: /\bissues?\b|\bissued\b|\bissue[a-z]*/gi,
-  issuance: /\bissuance[a-z]*/gi,
-  date: /\bdates?\b|\bdated\b|\bdate(?=[:.#\-/\s]|$)/gi,
+const STRICT_TIER_PATTERNS: Record<RevDateKeyword, RegExp> = {
+  revision: /\brevisions?\b/gi,
+  rev: /\brev\.(?=\s|$|[^a-z])|\brevs?\b/gi,
+  issue: /\b(?:issue|issued|issues)\b/gi,
+  issuance: /\bissuance\b/gi,
+  date: /\bdate\b/gi,
 };
 
-function findKeywordSpanHits(rawText: string): KeywordSpanHit[] {
+function findTierKeywordSpans(rawText: string, keyword: RevDateKeyword): TierKeywordSpan[] {
   if (!rawText || !rawText.trim()) return [];
-  const lower = rawText.toLowerCase();
-  const hits: KeywordSpanHit[] = [];
-
-  for (let i = 0; i < REV_DATE_SEARCH_KEYWORDS.length; i++) {
-    const kw = REV_DATE_SEARCH_KEYWORDS[i];
-    const re = new RegExp(WORD_BOUNDARY_SPAN_PATTERNS[kw].source, 'gi');
-    let matchedBoundary = false;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(rawText)) !== null) {
-      if (m[0].length === 0) {
-        re.lastIndex += 1;
-        continue;
-      }
-      matchedBoundary = true;
-      hits.push({
-        keyword: kw,
-        priorityIndex: i,
-        wordBoundary: true,
-        matchStart: m.index,
-        matchEnd: m.index + m[0].length,
-        matchedText: m[0],
-      });
+  const re = new RegExp(STRICT_TIER_PATTERNS[keyword].source, 'gi');
+  const hits: TierKeywordSpan[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rawText)) !== null) {
+    if (m[0].length === 0) {
+      re.lastIndex += 1;
+      continue;
     }
-
-    if (matchedBoundary) continue;
-
-    // Substring fallback (still avoiding false positives for "rev" inside words like "prevent"/"preview")
-    let searchPos = 0;
-    while (searchPos < lower.length) {
-      const idx = lower.indexOf(kw, searchPos);
-      if (idx === -1) break;
-      searchPos = idx + kw.length;
-      if (kw === 'rev' && idx > 0 && /[a-z]/i.test(rawText[idx - 1])) {
-        continue;
-      }
-      hits.push({
-        keyword: kw,
-        priorityIndex: i,
-        wordBoundary: false,
-        matchStart: idx,
-        matchEnd: idx + kw.length,
-        matchedText: rawText.slice(idx, idx + kw.length),
-      });
-    }
+    hits.push({
+      matchStart: m.index,
+      matchEnd: m.index + m[0].length,
+      matchedText: m[0],
+    });
   }
-
   return hits;
 }
 
@@ -312,51 +276,46 @@ function sliceBoxProportionallyToCharSpan(
   };
 }
 
-function compareRevDateWordMatches(a: RevDateKeywordMatch, b: RevDateKeywordMatch): number {
-  // 1. Strict keyword priority: revision > rev > issue > issuance > date
-  if (a.priorityIndex !== b.priorityIndex) {
-    return a.priorityIndex - b.priorityIndex;
-  }
-  // 2. Prefer clean word-boundary matches over loose substrings
-  if (a.wordBoundary !== b.wordBoundary) {
-    return a.wordBoundary ? -1 : 1;
-  }
-  // 3. Prefer native text over OCR when tied on exact same priority
-  if (a.source !== b.source) {
-    return a.source === 'native' ? -1 : 1;
-  }
-  // 4. Prefer the lowest match in the upper region (closest to revision schedule header just above sheetNumberBox)
-  const aCenterY = a.y + a.height * 0.5;
-  const bCenterY = b.y + b.height * 0.5;
-  if (Math.abs(bCenterY - aCenterY) > 0.004) {
-    return bCenterY - aCenterY;
-  }
-  return a.x - b.x;
+function pickLowestMatchInWinningTier(matches: RevDateKeywordMatch[]): RevDateKeywordMatch {
+  // All matches belong to the single highest-priority winning tier and are strictly above sheetBoxTop.
+  // Select the single lowest occurrence (largest y, closest to the revision schedule header).
+  matches.sort((a, b) => {
+    if (Math.abs(b.y - a.y) > 0.002) {
+      return b.y - a.y;
+    }
+    if (a.source !== b.source) {
+      return a.source === 'native' ? -1 : 1;
+    }
+    return a.x - b.x;
+  });
+  return matches[0];
 }
 
-function searchRevisionKeywordsInOcrBlocksWordLevel(
+function collectOcrMatchesForTier(
   pageBlocks: readonly OcrResultBlock[],
+  tierIndex: number,
+  keyword: RevDateKeyword,
   region: RevDateSearchRegion,
   pageW: number,
   pageH: number
-): RevDateKeywordMatch | null {
-  if (!pageBlocks || pageBlocks.length === 0) return null;
+): RevDateKeywordMatch[] {
+  if (!pageBlocks || pageBlocks.length === 0) return [];
   const safeW = Math.max(1, pageW);
   const safeH = Math.max(1, pageH);
-  const candidates: RevDateKeywordMatch[] = [];
+  const tierMatches: RevDateKeywordMatch[] = [];
 
   for (let i = 0; i < pageBlocks.length; i++) {
     const block = pageBlocks[i] as OcrBlockWithOptionalWords;
     const blockAngleDeg =
       typeof block.angleDeg === 'number' && Number.isFinite(block.angleDeg) ? block.angleDeg : 0;
 
-    // 1. Inspect word-level boxes first when present on the OCR block
+    // 1. Inspect individual word-level boxes when present on the OCR block
     if (Array.isArray(block.words) && block.words.length > 0) {
       for (let wIdx = 0; wIdx < block.words.length; wIdx++) {
         const word = block.words[wIdx];
         if (!word || !word.text) continue;
-        const hits = findKeywordSpanHits(word.text);
-        if (hits.length === 0) continue;
+        const spans = findTierKeywordSpans(word.text, keyword);
+        if (spans.length === 0) continue;
 
         const wAngleDeg =
           typeof word.angleDeg === 'number' && Number.isFinite(word.angleDeg)
@@ -368,16 +327,15 @@ function searchRevisionKeywordsInOcrBlocksWordLevel(
         const isHorizontalAxis = isRotatedVertical ? false : wPt >= hPt;
         const isBottomToTop = !isHorizontalAxis && wAngleDeg < 0;
 
-        for (let hIdx = 0; hIdx < hits.length; hIdx++) {
-          const hit = hits[hIdx];
-          const needsSlice =
-            hit.matchStart > 0 || hit.matchEnd < word.text.length;
+        for (let sIdx = 0; sIdx < spans.length; sIdx++) {
+          const span = spans[sIdx];
+          const needsSlice = span.matchStart > 0 || span.matchEnd < word.text.length;
           const subBox = needsSlice
             ? sliceBoxProportionallyToCharSpan(
                 { x: word.x, y: word.y, width: word.width, height: word.height },
                 word.text.length,
-                hit.matchStart,
-                hit.matchEnd,
+                span.matchStart,
+                span.matchEnd,
                 isHorizontalAxis,
                 isBottomToTop
               )
@@ -388,27 +346,27 @@ function searchRevisionKeywordsInOcrBlocksWordLevel(
             ? false
             : subBox.width * safeW >= subBox.height * safeH;
 
-          candidates.push({
-            keyword: hit.keyword,
-            priorityIndex: hit.priorityIndex,
-            matchedText: hit.matchedText,
+          tierMatches.push({
+            keyword,
+            priorityIndex: tierIndex,
+            matchedText: span.matchedText,
             source: 'ocr',
             x: subBox.x,
             y: subBox.y,
             width: subBox.width,
             height: subBox.height,
             isHorizontal,
-            wordBoundary: hit.wordBoundary,
+            wordBoundary: true,
           });
         }
       }
       continue;
     }
 
-    // 2. Fallback when block.words is missing/empty: slice the block's box proportionally along its primary axis
+    // 2. Fallback when block.words is unavailable: slice block rect along primary axis to single keyword span
     if (!block.text) continue;
-    const hits = findKeywordSpanHits(block.text);
-    if (hits.length === 0) continue;
+    const spans = findTierKeywordSpans(block.text, keyword);
+    if (spans.length === 0) continue;
 
     const wPt = block.width * safeW;
     const hPt = block.height * safeH;
@@ -416,13 +374,13 @@ function searchRevisionKeywordsInOcrBlocksWordLevel(
     const isHorizontalAxis = isRotatedVertical ? false : wPt >= hPt;
     const isBottomToTop = !isHorizontalAxis && blockAngleDeg < 0;
 
-    for (let hIdx = 0; hIdx < hits.length; hIdx++) {
-      const hit = hits[hIdx];
+    for (let sIdx = 0; sIdx < spans.length; sIdx++) {
+      const span = spans[sIdx];
       const subBox = sliceBoxProportionallyToCharSpan(
         { x: block.x, y: block.y, width: block.width, height: block.height },
         block.text.length,
-        hit.matchStart,
-        hit.matchEnd,
+        span.matchStart,
+        span.matchEnd,
         isHorizontalAxis,
         isBottomToTop
       );
@@ -431,98 +389,48 @@ function searchRevisionKeywordsInOcrBlocksWordLevel(
         ? false
         : subBox.width * safeW >= subBox.height * safeH;
 
-      candidates.push({
-        keyword: hit.keyword,
-        priorityIndex: hit.priorityIndex,
-        matchedText: hit.matchedText,
+      tierMatches.push({
+        keyword,
+        priorityIndex: tierIndex,
+        matchedText: span.matchedText,
         source: 'ocr',
         x: subBox.x,
         y: subBox.y,
         width: subBox.width,
         height: subBox.height,
         isHorizontal,
-        wordBoundary: hit.wordBoundary,
+        wordBoundary: true,
       });
     }
   }
 
-  // 3. Handle split adjacent horizontal OCR fragments (e.g. "RE" + "VISION"), strictly bounded to the matched fragment subset
-  const inRegionBlocks = pageBlocks.filter((b) =>
-    isSubBoxInSearchColumnAndAboveSheetBox(
-      { x: b.x, y: b.y, width: b.width, height: b.height },
-      region
-    )
-  );
-  const hLines: Array<{ items: OcrResultBlock[]; avgCy: number; avgH: number }> = [];
-  for (let i = 0; i < inRegionBlocks.length; i++) {
-    const b = inRegionBlocks[i];
-    if (b.height * safeH > b.width * safeW * 1.6) continue;
-    const cy = b.y + b.height * 0.5;
-    let found: (typeof hLines)[number] | null = null;
-    for (let j = 0; j < hLines.length; j++) {
-      const line = hLines[j];
-      if (Math.abs(cy - line.avgCy) <= Math.max(line.avgH, b.height) * 0.65) {
-        found = line;
-        break;
-      }
-    }
-    if (found) {
-      found.items.push(b);
-      const n = found.items.length;
-      found.avgCy = found.items.reduce((s, it) => s + it.y + it.height * 0.5, 0) / n;
-      found.avgH = found.items.reduce((s, it) => s + it.height, 0) / n;
-    } else {
-      hLines.push({ items: [b], avgCy: cy, avgH: b.height });
+  return tierMatches;
+}
+
+function searchRevisionKeywordsInOcrBlocksWordLevel(
+  pageBlocks: readonly OcrResultBlock[],
+  region: RevDateSearchRegion,
+  pageW: number,
+  pageH: number
+): RevDateKeywordMatch | null {
+  if (!pageBlocks || pageBlocks.length === 0) return null;
+
+  for (let tierIndex = 0; tierIndex < REV_DATE_SEARCH_KEYWORDS.length; tierIndex++) {
+    const keyword = REV_DATE_SEARCH_KEYWORDS[tierIndex];
+    const tierMatches = collectOcrMatchesForTier(
+      pageBlocks,
+      tierIndex,
+      keyword,
+      region,
+      pageW,
+      pageH
+    );
+    if (tierMatches.length > 0) {
+      return pickLowestMatchInWinningTier(tierMatches);
     }
   }
 
-  for (let i = 0; i < hLines.length; i++) {
-    const line = hLines[i];
-    if (line.items.length < 2) continue;
-    line.items.sort((a, b) => a.x - b.x);
-    let compact = '';
-    const spans: Array<{ item: OcrResultBlock; start: number; end: number }> = [];
-    for (let k = 0; k < line.items.length; k++) {
-      const part = line.items[k].text.trim();
-      if (!part) continue;
-      const start = compact.length;
-      compact += part;
-      spans.push({ item: line.items[k], start, end: compact.length });
-    }
-    const hits = findKeywordSpanHits(compact);
-    for (let hIdx = 0; hIdx < hits.length; hIdx++) {
-      const hit = hits[hIdx];
-      const overlapping = spans.filter((s) => s.end > hit.matchStart && s.start < hit.matchEnd);
-      if (overlapping.length < 2) continue;
-      const x0 = Math.min(...overlapping.map((s) => s.item.x));
-      const y0 = Math.min(...overlapping.map((s) => s.item.y));
-      const x1 = Math.max(...overlapping.map((s) => s.item.x + s.item.width));
-      const y1 = Math.max(...overlapping.map((s) => s.item.y + s.item.height));
-      const subBox = {
-        x: x0,
-        y: y0,
-        width: Math.max(0.003, x1 - x0),
-        height: Math.max(0.003, y1 - y0),
-      };
-      if (!isSubBoxInSearchColumnAndAboveSheetBox(subBox, region)) continue;
-      candidates.push({
-        keyword: hit.keyword,
-        priorityIndex: hit.priorityIndex,
-        matchedText: hit.matchedText,
-        source: 'ocr',
-        x: subBox.x,
-        y: subBox.y,
-        width: subBox.width,
-        height: subBox.height,
-        isHorizontal: subBox.width * safeW >= subBox.height * safeH,
-        wordBoundary: hit.wordBoundary,
-      });
-    }
-  }
-
-  if (candidates.length === 0) return null;
-  candidates.sort(compareRevDateWordMatches);
-  return candidates[0];
+  return null;
 }
 
 function universalItemToOrientedNormBox(
@@ -577,43 +485,33 @@ function universalItemToOrientedNormBox(
   };
 }
 
-function searchRevisionKeywordsInUniversalTextWordLevel(
+function collectUniversalTextMatchesForTier(
   textItems: readonly UniversalTextItem[],
+  tierIndex: number,
+  keyword: RevDateKeyword,
   region: RevDateSearchRegion,
   pageW: number,
   pageH: number
-): RevDateKeywordMatch | null {
-  if (!textItems || textItems.length === 0) return null;
+): RevDateKeywordMatch[] {
+  if (!textItems || textItems.length === 0) return [];
   const safeW = Math.max(1, pageW);
   const safeH = Math.max(1, pageH);
-
-  interface ProjectedUniversalItem {
-    item: UniversalTextItem;
-    box: ReturnType<typeof universalItemToOrientedNormBox>;
-  }
-
-  const candidates: RevDateKeywordMatch[] = [];
-  const inRegionProjected: ProjectedUniversalItem[] = [];
+  const tierMatches: RevDateKeywordMatch[] = [];
 
   for (let i = 0; i < textItems.length; i++) {
     const item = textItems[i];
     if (!item.str || !item.str.trim()) continue;
+    const spans = findTierKeywordSpans(item.str, keyword);
+    if (spans.length === 0) continue;
+
     const box = universalItemToOrientedNormBox(item, safeW, safeH);
-
-    // Track items already inside the region for split-glyph joining below
-    if (isSubBoxInSearchColumnAndAboveSheetBox(box, region)) {
-      inRegionProjected.push({ item, box });
-    }
-
-    // Slice item's bounding box proportionally by [matchStart, matchEnd] / str.length
-    const hits = findKeywordSpanHits(item.str);
-    for (let hIdx = 0; hIdx < hits.length; hIdx++) {
-      const hit = hits[hIdx];
+    for (let sIdx = 0; sIdx < spans.length; sIdx++) {
+      const span = spans[sIdx];
       const subBox = sliceBoxProportionallyToCharSpan(
         box,
         item.str.length,
-        hit.matchStart,
-        hit.matchEnd,
+        span.matchStart,
+        span.matchEnd,
         box.isHorizontalAxis,
         box.isBottomToTop
       );
@@ -622,151 +520,22 @@ function searchRevisionKeywordsInUniversalTextWordLevel(
         ? subBox.width * safeW >= subBox.height * safeH
         : false;
 
-      candidates.push({
-        keyword: hit.keyword,
-        priorityIndex: hit.priorityIndex,
-        matchedText: hit.matchedText,
+      tierMatches.push({
+        keyword,
+        priorityIndex: tierIndex,
+        matchedText: span.matchedText,
         source: 'native',
         x: subBox.x,
         y: subBox.y,
         width: subBox.width,
         height: subBox.height,
         isHorizontal,
-        wordBoundary: hit.wordBoundary,
+        wordBoundary: true,
       });
     }
   }
 
-  // Helper to join split-glyph runs on the same line/column and bound ONLY the matched word slice
-  const collectSplitRunMatches = (
-    orderedItems: ProjectedUniversalItem[],
-    isHorizontalRun: boolean
-  ) => {
-    if (orderedItems.length < 2) return;
-    let joined = '';
-    const slices: Array<{ proj: ProjectedUniversalItem; start: number; end: number }> = [];
-    for (let k = 0; k < orderedItems.length; k++) {
-      const part = orderedItems[k].item.str;
-      if (!part) continue;
-      const start = joined.length;
-      joined += part;
-      slices.push({ proj: orderedItems[k], start, end: joined.length });
-    }
-    const hits = findKeywordSpanHits(joined);
-    for (let hIdx = 0; hIdx < hits.length; hIdx++) {
-      const hit = hits[hIdx];
-      const overlapping = slices.filter((s) => s.end > hit.matchStart && s.start < hit.matchEnd);
-      if (overlapping.length < 2) continue;
-
-      let x0 = Infinity;
-      let y0 = Infinity;
-      let x1 = -Infinity;
-      let y1 = -Infinity;
-      for (let o = 0; o < overlapping.length; o++) {
-        const sl = overlapping[o];
-        const localStart = Math.max(0, hit.matchStart - sl.start);
-        const localEnd = Math.min(sl.proj.item.str.length, hit.matchEnd - sl.start);
-        const trimmed = sliceBoxProportionallyToCharSpan(
-          sl.proj.box,
-          sl.proj.item.str.length,
-          localStart,
-          localEnd,
-          sl.proj.box.isHorizontalAxis,
-          sl.proj.box.isBottomToTop
-        );
-        x0 = Math.min(x0, trimmed.x);
-        y0 = Math.min(y0, trimmed.y);
-        x1 = Math.max(x1, trimmed.x + trimmed.width);
-        y1 = Math.max(y1, trimmed.y + trimmed.height);
-      }
-      if (!Number.isFinite(x0) || !Number.isFinite(y0)) continue;
-      const subBox = {
-        x: clamp(x0, 0, 1),
-        y: clamp(y0, 0, 1),
-        width: Math.max(0.003, x1 - x0),
-        height: Math.max(0.003, y1 - y0),
-      };
-      if (!isSubBoxInSearchColumnAndAboveSheetBox(subBox, region)) continue;
-      candidates.push({
-        keyword: hit.keyword,
-        priorityIndex: hit.priorityIndex,
-        matchedText: hit.matchedText,
-        source: 'native',
-        x: subBox.x,
-        y: subBox.y,
-        width: subBox.width,
-        height: subBox.height,
-        isHorizontal: isHorizontalRun
-          ? subBox.width * safeW >= subBox.height * safeH
-          : false,
-        wordBoundary: hit.wordBoundary,
-      });
-    }
-  };
-
-  // Horizontal split-glyph lines
-  const horiz = inRegionProjected.filter((p) => p.box.isHorizontalAxis);
-  const hLines: Array<{ items: ProjectedUniversalItem[]; avgCy: number; avgH: number }> = [];
-  for (let i = 0; i < horiz.length; i++) {
-    const p = horiz[i];
-    const cy = p.box.y + p.box.height * 0.5;
-    let foundLine: (typeof hLines)[number] | null = null;
-    for (let j = 0; j < hLines.length; j++) {
-      const l = hLines[j];
-      if (Math.abs(cy - l.avgCy) <= Math.max(l.avgH, p.box.height) * 0.65) {
-        foundLine = l;
-        break;
-      }
-    }
-    if (foundLine) {
-      foundLine.items.push(p);
-      const n = foundLine.items.length;
-      foundLine.avgCy =
-        foundLine.items.reduce((s, it) => s + it.box.y + it.box.height * 0.5, 0) / n;
-      foundLine.avgH = foundLine.items.reduce((s, it) => s + it.box.height, 0) / n;
-    } else {
-      hLines.push({ items: [p], avgCy: cy, avgH: p.box.height });
-    }
-  }
-  for (let i = 0; i < hLines.length; i++) {
-    const sorted = [...hLines[i].items].sort((a, b) => a.box.x - b.box.x);
-    collectSplitRunMatches(sorted, true);
-  }
-
-  // Vertical split-glyph columns (trimmed strictly to the matched word slice, never the full column)
-  const vert = inRegionProjected.filter((p) => !p.box.isHorizontalAxis);
-  const vCols: Array<{ items: ProjectedUniversalItem[]; avgCx: number; avgW: number }> = [];
-  for (let i = 0; i < vert.length; i++) {
-    const p = vert[i];
-    const cx = p.box.x + p.box.width * 0.5;
-    let foundCol: (typeof vCols)[number] | null = null;
-    for (let j = 0; j < vCols.length; j++) {
-      const c = vCols[j];
-      if (Math.abs(cx - c.avgCx) <= Math.max(c.avgW, p.box.width) * 0.75) {
-        foundCol = c;
-        break;
-      }
-    }
-    if (foundCol) {
-      foundCol.items.push(p);
-      const n = foundCol.items.length;
-      foundCol.avgCx =
-        foundCol.items.reduce((s, it) => s + it.box.x + it.box.width * 0.5, 0) / n;
-      foundCol.avgW = foundCol.items.reduce((s, it) => s + it.box.width, 0) / n;
-    } else {
-      vCols.push({ items: [p], avgCx: cx, avgW: p.box.width });
-    }
-  }
-  for (let i = 0; i < vCols.length; i++) {
-    const descending = [...vCols[i].items].sort((a, b) => b.box.y - a.box.y);
-    const ascending = [...vCols[i].items].sort((a, b) => a.box.y - b.box.y);
-    collectSplitRunMatches(descending, false);
-    collectSplitRunMatches(ascending, false);
-  }
-
-  if (candidates.length === 0) return null;
-  candidates.sort(compareRevDateWordMatches);
-  return candidates[0];
+  return tierMatches;
 }
 
 async function runFastRevDateBackgroundSearchWordLevel(params: {
@@ -791,20 +560,6 @@ async function runFastRevDateBackgroundSearchWordLevel(params: {
     pdfDoc,
     isCancelled,
   } = params;
-
-  const matches: RevDateKeywordMatch[] = [];
-
-  if (cachedOcrBlocks.length > 0) {
-    const ocrHit = searchRevisionKeywordsInOcrBlocksWordLevel(
-      cachedOcrBlocks,
-      region,
-      pageW,
-      pageH
-    );
-    if (ocrHit) {
-      matches.push(ocrHit);
-    }
-  }
 
   let pageData: PageUniversalData | null =
     getPageUniversalData(tabId, revision, pageNumber) ?? null;
@@ -836,21 +591,69 @@ async function runFastRevDateBackgroundSearchWordLevel(params: {
 
   if (isCancelled()) return null;
 
-  if (pageData && pageData.textItems.length > 0) {
-    const nativeHit = searchRevisionKeywordsInUniversalTextWordLevel(
-      pageData.textItems,
-      region,
-      pageData.width || pageW,
-      pageData.height || pageH
-    );
-    if (nativeHit) {
-      matches.push(nativeHit);
+  const nativeItems = pageData?.textItems ?? [];
+  const nativeW = pageData?.width || pageW;
+  const nativeH = pageData?.height || pageH;
+
+  // Evaluate the 5 keyword tiers in strict priority order and stop immediately on the first winning tier.
+  for (let tierIndex = 0; tierIndex < REV_DATE_SEARCH_KEYWORDS.length; tierIndex++) {
+    const keyword = REV_DATE_SEARCH_KEYWORDS[tierIndex];
+    const tierMatches: RevDateKeywordMatch[] = [];
+
+    if (cachedOcrBlocks.length > 0) {
+      tierMatches.push(
+        ...collectOcrMatchesForTier(cachedOcrBlocks, tierIndex, keyword, region, pageW, pageH)
+      );
+    }
+
+    if (nativeItems.length > 0) {
+      tierMatches.push(
+        ...collectUniversalTextMatchesForTier(
+          nativeItems,
+          tierIndex,
+          keyword,
+          region,
+          nativeW,
+          nativeH
+        )
+      );
+    }
+
+    if (tierMatches.length > 0) {
+      return pickLowestMatchInWinningTier(tierMatches);
     }
   }
 
-  if (matches.length === 0) return null;
-  matches.sort(compareRevDateWordMatches);
-  return matches[0];
+  return null;
+}
+
+function computeModalMatchFramingCenter(params: {
+  match: RevDateKeywordMatch;
+  region: RevDateSearchRegion;
+  viewportW: number;
+  viewportH: number;
+  pageH: number;
+  zoom: number;
+}): { normCenterX: number; normCenterY: number } {
+  const { match, region, viewportH, pageH, zoom } = params;
+  const normCenterX = clamp((region.sheetBoxLeft + region.sheetBoxRight) * 0.5, 0, 1);
+
+  if (!match.isHorizontal) {
+    return {
+      normCenterX,
+      normCenterY: clamp(match.y + match.height * 0.5, 0, 1),
+    };
+  }
+
+  // Horizontal match: place the vertical center of the matched word at 22% down from the top of the viewport.
+  const renderedH = Math.max(1, pageH * Math.max(0.05, zoom));
+  const safeVpH = Math.max(80, viewportH);
+  const matchCenterYPx = (match.y + match.height * 0.5) * renderedH;
+  const desiredCenterYPx = matchCenterYPx + safeVpH * (0.5 - 0.22);
+  return {
+    normCenterX,
+    normCenterY: clamp(desiredCenterYPx / renderedH, 0, 1),
+  };
 }
 
 export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
@@ -892,9 +695,9 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
   const [showHighlightMatch, setShowHighlightMatch] = useState<boolean>(() => {
     try {
       const saved = window.localStorage.getItem(SHOW_HIGHLIGHT_STORAGE_KEY);
-      return saved === null ? true : saved !== 'false';
+      return saved === 'true';
     } catch {
-      return true;
+      return false;
     }
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -2323,7 +2126,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
             normCenterY: remembered.normCenterY,
           };
         } else if (fastMatch) {
-          initialCenter = computeMatchFramingCenter({
+          initialCenter = computeModalMatchFramingCenter({
             match: fastMatch,
             region,
             viewportW: vpW,
@@ -2415,7 +2218,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
               );
               if (ocrMatch && !isCancelled()) {
                 const curZoom = viewStateRef.current.zoom;
-                const targetCenter = computeMatchFramingCenter({
+                const targetCenter = computeModalMatchFramingCenter({
                   match: ocrMatch,
                   region,
                   viewportW: Math.max(120, hostSizeRef.current.w),
@@ -3155,9 +2958,14 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     latestPropsRef.current.rememberedView = null;
     userInteractedForRequestRef.current = false;
     setPendingOcrJump(null);
-    onUpdateStateRef.current((prev) =>
-      prev.rememberedView === null ? prev : { ...prev, rememberedView: null }
-    );
+    setZoomMenuOpen(false);
+    setModalZoomMode('custom');
+
+    // Clear any in-flight resize/drag previews and restore default panel size & right-edge position
+    latestResizeRef.current = null;
+    setResizePreview(null);
+    latestDragPosRef.current = null;
+    setDragPreviewPos(null);
 
     const region = resolveTitleBlockSearchRegion(
       cacheTabId,
@@ -3167,11 +2975,34 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       resolvedPageDim.height
     );
     const initZ = computeInitialZoom(resolvedPageDim.width);
-    const vpW = Math.max(120, hostSizeRef.current.w);
-    const vpH = Math.max(120, hostSizeRef.current.h);
+    const defBounds = computeDefaultBounds(
+      resolvedPageDim.width,
+      resolvedPageDim.height,
+      initZ,
+      targetPage
+    );
+
+    onUpdateStateRef.current((prev) => ({
+      ...prev,
+      bounds: defBounds,
+      isMaximized: false,
+      isMinimized: false,
+      rememberedView: null,
+    }));
+    commitCurrentAnchor({
+      x: defBounds.x,
+      y: defBounds.y,
+      width: defBounds.width,
+      height: defBounds.height,
+    });
+
+    const vpW = Math.max(120, defBounds.width);
+    const vpH = Math.max(120, defBounds.height - HEADER_HEIGHT_PX);
+    hostSizeRef.current = { w: vpW, h: vpH };
+    setHostSize({ w: vpW, h: vpH });
 
     const targetCenter = activeHighlightMatch
-      ? computeMatchFramingCenter({
+      ? computeModalMatchFramingCenter({
           match: activeHighlightMatch,
           region,
           viewportW: vpW,
@@ -3213,11 +3044,11 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
         if (!foundMatch || requestIdRef.current !== resetReqId) return;
         setActiveHighlightMatch(foundMatch);
         if (userInteractedForRequestRef.current) return;
-        const matchCenter = computeMatchFramingCenter({
+        const matchCenter = computeModalMatchFramingCenter({
           match: foundMatch,
           region,
-          viewportW: Math.max(120, hostSizeRef.current.w),
-          viewportH: Math.max(120, hostSizeRef.current.h),
+          viewportW: vpW,
+          viewportH: vpH,
           pageH: resolvedPageDim.height,
           zoom: viewStateRef.current.zoom,
         });
@@ -3239,6 +3070,8 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     clearWheelPersistTimer,
     stopPanAnimation,
     computeInitialZoom,
+    computeDefaultBounds,
+    commitCurrentAnchor,
   ]);
 
   // Rendered page geometry inside the modal canvas host

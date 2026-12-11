@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowDownToLine,
   ArrowUp,
@@ -30,6 +31,7 @@ import {
   DocumentViewMode,
   ExportDiagnosticReport,
   ExportSanitizationSummary,
+  FormModeOtherMarkupsMode,
   FormatPreset,
   GeneralAppSettings,
   ImportedPageGroup,
@@ -137,6 +139,9 @@ import {
   loadToolLineCapLists,
   loadToolPresets,
   loadToolSnapSettings,
+  DEFAULT_TEMP_FORM_FIELD_COLOR,
+  loadTempFormFieldColor,
+  saveTempFormFieldColor,
   loadToolStyles,
   saveBlueprintDistanceScale,
   saveBlueprintDistanceToolStyle,
@@ -671,6 +676,11 @@ export default function App() {
   const viewModeRef = useRef<DocumentViewMode>(viewMode);
   viewModeRef.current = viewMode;
   const [viewModeUserOverridden, setViewModeUserOverridden] = useState<boolean>(false);
+  const [previousViewMode, setPreviousViewMode] = useState<'default' | 'blueprint' | undefined>(
+    undefined
+  );
+  const previousViewModeRef = useRef<'default' | 'blueprint' | undefined>(previousViewMode);
+  previousViewModeRef.current = previousViewMode;
   const [tabModeMenu, setTabModeMenu] = useState<{
     tabId: string;
     left: number;
@@ -982,6 +992,58 @@ export default function App() {
       return next;
     });
   }, []);
+  const [tempFormFieldColor, setTempFormFieldColor] = useState<string>(() =>
+    loadTempFormFieldColor()
+  );
+  const handleChangeTempFormFieldColor = useCallback((color: string) => {
+    const trimmed = color.trim();
+    const normalized = /^#[0-9a-fA-F]{6}$/.test(trimmed)
+      ? trimmed.toUpperCase()
+      : DEFAULT_TEMP_FORM_FIELD_COLOR;
+    setTempFormFieldColor(normalized);
+    saveTempFormFieldColor(normalized);
+  }, []);
+  const [formModeOtherMarkupsMode, setFormModeOtherMarkupsMode] = useState<FormModeOtherMarkupsMode>(() => {
+    try {
+      const stored = sessionStorage.getItem('hezpdf_form_other_markups_mode');
+      if (stored === 'locked' || stored === 'dimmed' || stored === 'editable') {
+        return stored;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return 'locked';
+  });
+  const formModeOtherMarkupsModeRef = useRef<FormModeOtherMarkupsMode>(formModeOtherMarkupsMode);
+  formModeOtherMarkupsModeRef.current = formModeOtherMarkupsMode;
+  const handleChangeFormModeOtherMarkupsMode = useCallback(
+    (mode: FormModeOtherMarkupsMode) => {
+      formModeOtherMarkupsModeRef.current = mode;
+      setFormModeOtherMarkupsMode(mode);
+      try {
+        sessionStorage.setItem('hezpdf_form_other_markups_mode', mode);
+      } catch {
+        // Ignore storage errors
+      }
+      const currentTabId = activeDocTabIdRef.current;
+      if (currentTabId) {
+        setDocTabs((prev) =>
+          prev.map((t) =>
+            t.id === currentTabId ? { ...t, formModeOtherMarkupsMode: mode } : t
+          )
+        );
+      }
+      if (mode !== 'editable' && viewModeRef.current === 'form') {
+        setSelectedAnnotationIds((prev) =>
+          prev.filter((id) => {
+            const target = annotationsRef.current.find((a) => a.id === id);
+            return target?.type === 'form-textfield';
+          })
+        );
+      }
+    },
+    []
+  );
   const [ctrlPressed, setCtrlPressed] = useState<boolean>(false);
   const [shiftPressed, setShiftPressed] = useState<boolean>(false);
   const [altPressed, setAltPressed] = useState<boolean>(false);
@@ -1716,6 +1778,9 @@ export default function App() {
       }
       if (syncAll || key === 'hezpdf.lockStampsByDefault.v1') {
         setLockStampsByDefault(loadLockStampsByDefault());
+      }
+      if (syncAll || key === 'hezpdf.tempFormFieldColor.v1') {
+        setTempFormFieldColor(loadTempFormFieldColor());
       }
       if (syncAll || key === 'hezpdf_show_unsnapped_crosshairs') {
         try {
@@ -2811,15 +2876,42 @@ export default function App() {
       currentPageRef.current = resolvedCurrentPage;
       setCurrentPage(resolvedCurrentPage);
       const resolvedUserOverridden = Boolean(tab.viewModeUserOverridden);
-      const resolvedViewMode: DocumentViewMode = resolvedUserOverridden
-        ? tab.viewMode || 'default'
-        : tab.viewMode === 'blueprint' || hasBlueprintPageDimensions(tab.pageDimensions)
-        ? 'blueprint'
-        : 'default';
+      const resolvedViewMode: DocumentViewMode =
+        tab.viewMode === 'form'
+          ? 'form'
+          : resolvedUserOverridden
+          ? tab.viewMode || 'default'
+          : tab.viewMode === 'blueprint' || hasBlueprintPageDimensions(tab.pageDimensions)
+          ? 'blueprint'
+          : 'default';
+      const resolvedPreviousViewMode: 'default' | 'blueprint' | undefined =
+        tab.previousViewMode === 'default' || tab.previousViewMode === 'blueprint'
+          ? tab.previousViewMode
+          : undefined;
       viewModeRef.current = resolvedViewMode;
       setViewMode(resolvedViewMode);
       setViewModeUserOverridden(resolvedUserOverridden);
-      const modeMeasureBundle = loadMeasureBundleForMode(resolvedViewMode);
+      previousViewModeRef.current = resolvedPreviousViewMode;
+      setPreviousViewMode(resolvedPreviousViewMode);
+      const resolvedOtherMarkupsMode: FormModeOtherMarkupsMode =
+        tab.formModeOtherMarkupsMode ||
+        (() => {
+          try {
+            const s = sessionStorage.getItem('hezpdf_form_other_markups_mode');
+            if (s === 'locked' || s === 'dimmed' || s === 'editable') return s;
+          } catch {
+            // Ignore storage errors
+          }
+          return 'locked';
+        })();
+      formModeOtherMarkupsModeRef.current = resolvedOtherMarkupsMode;
+      setFormModeOtherMarkupsMode(resolvedOtherMarkupsMode);
+      const modeMeasureBundle = loadMeasureBundleForMode(
+        resolvedViewMode === 'form'
+          ? resolvedPreviousViewMode ??
+              (hasBlueprintPageDimensions(tab.pageDimensions) ? 'blueprint' : 'default')
+          : resolvedViewMode
+      );
       setToolStyles((prev) => ({
         ...prev,
         distance: modeMeasureBundle.distanceStyle,
@@ -2838,11 +2930,21 @@ export default function App() {
       setSearchHasUnocrdScannedPage(false);
       setActiveDebugHighlight(null);
       setContextMenu(null);
+      setFormFieldPropsAnnotId(null);
       setPendingCursorPaste(null);
       setPendingTypewriterText(null);
       setSelectedSavedChunk(null);
+      if (resolvedViewMode !== 'form') {
+        setActiveTab((prev) => (prev === 'forms' ? 'home' : prev));
+        setLockedTool((prev) => (prev === 'form-textfield' ? null : prev));
+        setActiveTool((prev) => (prev === 'form-textfield' ? 'hand' : prev));
+      }
       if (!tab.pdfBytes && !(tab.numPages && tab.numPages > 0) && lockedToolRef.current === null) {
-        setActiveTab((prev) => (prev === 'format' || prev === 'align' ? 'home' : prev));
+        setActiveTab((prev) =>
+          prev === 'format' || prev === 'align' || (prev === 'forms' && resolvedViewMode !== 'form')
+            ? 'home'
+            : prev
+        );
       }
       queueMicrotask(() => {
         isHydratingTabRef.current = false;
@@ -2903,6 +3005,8 @@ export default function App() {
               measureSettings,
               viewMode,
               viewModeUserOverridden,
+              previousViewMode,
+              formModeOtherMarkupsMode,
               updatedAt: Date.now(),
             }
           : tab
@@ -2933,6 +3037,8 @@ export default function App() {
       measureSettings,
       viewMode,
       viewModeUserOverridden,
+      previousViewMode,
+      formModeOtherMarkupsMode,
     ]
   );
 
@@ -2979,7 +3085,11 @@ export default function App() {
             if (savedSheetMeta && savedSheetMeta.length > 0) {
               hydrateBlueprintSheetMeta(t.id, pageRenderCache.getTabRevision(t.id), savedSheetMeta);
             }
-            if (!t.viewModeUserOverridden && hasBlueprintPageDimensions(t.pageDimensions)) {
+            if (
+              t.viewMode !== 'form' &&
+              !t.viewModeUserOverridden &&
+              hasBlueprintPageDimensions(t.pageDimensions)
+            ) {
               return {
                 ...t,
                 ...(restoredFilePath ? { filePath: restoredFilePath } : {}),
@@ -3139,6 +3249,7 @@ export default function App() {
             scrollTop: Number.isFinite(tab.scrollTop) ? tab.scrollTop : 0,
             viewMode: tab.viewMode,
             viewModeUserOverridden: Boolean(tab.viewModeUserOverridden),
+            previousViewMode: tab.previousViewMode,
           };
           const tabStateJson = serializeDetachedTabState(tabStatePayload);
           serializedFiles.push({
@@ -3341,6 +3452,8 @@ export default function App() {
       hasHezDistanceScale: existingTab?.hasHezDistanceScale,
       viewMode,
       viewModeUserOverridden,
+      previousViewMode,
+      formModeOtherMarkupsMode,
       createdAt: existingTab?.createdAt || Date.now(),
       updatedAt: Date.now(),
     };
@@ -3350,7 +3463,8 @@ export default function App() {
       existingTab.fileName !== fileName ||
       existingTab.pdfBytes !== pdfBytes ||
       existingTab.viewMode !== viewMode ||
-      Boolean(existingTab.viewModeUserOverridden) !== viewModeUserOverridden;
+      Boolean(existingTab.viewModeUserOverridden) !== viewModeUserOverridden ||
+      existingTab.previousViewMode !== previousViewMode;
 
     if (tabHeaderOrBytesChanged) {
       setDocTabs((prev) =>
@@ -3402,12 +3516,21 @@ export default function App() {
     measureSettings,
     viewMode,
     viewModeUserOverridden,
+    previousViewMode,
+    formModeOtherMarkupsMode,
   ]);
+
+  // Keep 'forms' ribbon tab hidden whenever the active tab is not in Form Mode
+  useEffect(() => {
+    if (viewMode !== 'form' && activeTab === 'forms') {
+      setActiveTab('home');
+    }
+  }, [viewMode, activeTab]);
 
   // Auto-detect Blueprint Mode for large-format sheets (> 9" x 14.5" / 648pt x 1044pt) unless user overrode mode
   useEffect(() => {
     if (!activeDocTabId || isHydratingTabRef.current || viewModeUserOverridden) return;
-    if (viewMode === 'blueprint') return;
+    if (viewMode === 'blueprint' || viewMode === 'form') return;
     if (hasBlueprintPageDimensions(pageDimensions)) {
       const existingTab = docTabsRef.current.find((t) => t.id === activeDocTabId);
       const bpBundle = loadMeasureBundleForMode('blueprint');
@@ -3440,18 +3563,109 @@ export default function App() {
     }
   }, [activeDocTabId, pageDimensions, viewMode, viewModeUserOverridden, loadMeasureBundleForMode]);
 
+  const resolveNonFormFallbackMode = useCallback(
+    (
+      recorded?: 'default' | 'blueprint',
+      dims: Record<number, PageDimension> = pageDimensionsRef.current
+    ): 'default' | 'blueprint' => {
+      if (recorded === 'default' || recorded === 'blueprint') return recorded;
+      return hasBlueprintPageDimensions(dims) ? 'blueprint' : 'default';
+    },
+    []
+  );
+
+  const applyFormModeExitCleanup = useCallback(() => {
+    setLockedTool((prev) => (prev === 'form-textfield' ? null : prev));
+    setActiveTool((prev) => (prev === 'form-textfield' ? 'hand' : prev));
+    setSelectedAnnotationIds((prev) => {
+      if (prev.length === 0) return prev;
+      const formFieldIds = new Set(
+        annotationsRef.current
+          .filter((a) => a.type === 'form-textfield')
+          .map((a) => a.id)
+      );
+      if (formFieldIds.size === 0) return prev;
+      const next = prev.filter((id) => !formFieldIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+    setFormFieldPropsAnnotId(null);
+    setContextMenu((prev) => (prev?.annotType === 'form-textfield' ? null : prev));
+    setActiveTab((prev) => (prev === 'forms' ? 'home' : prev));
+  }, [annotationsRef, setSelectedAnnotationIds]);
+
   const handleSelectTabViewMode = useCallback(
     (nextMode: DocumentViewMode) => {
       const targetTabId = activeDocTabIdRef.current;
       setTabModeMenu(null);
-      if (!targetTabId) return;
-      const modeChanged = nextMode !== viewModeRef.current;
+      const prevMode = viewModeRef.current;
+      const existingTab = targetTabId
+        ? docTabsRef.current.find((t) => t.id === targetTabId)
+        : undefined;
+      const tabDims = existingTab?.pageDimensions ?? pageDimensionsRef.current;
+
+      if (nextMode === 'form') {
+        const savedPrevMode: 'default' | 'blueprint' =
+          prevMode === 'default' || prevMode === 'blueprint'
+            ? prevMode
+            : resolveNonFormFallbackMode(
+                previousViewModeRef.current ?? existingTab?.previousViewMode,
+                tabDims
+              );
+        previousViewModeRef.current = savedPrevMode;
+        setPreviousViewMode(savedPrevMode);
+        viewModeRef.current = 'form';
+        setViewMode('form');
+        setViewModeUserOverridden(true);
+        if (targetTabId) {
+          setDocTabs((prev) =>
+            prev.map((t) =>
+              t.id === targetTabId
+                ? {
+                    ...t,
+                    viewMode: 'form',
+                    viewModeUserOverridden: true,
+                    previousViewMode: savedPrevMode,
+                  }
+                : t
+            )
+          );
+        }
+        if (formModeOtherMarkupsModeRef.current !== 'editable') {
+          setSelectedAnnotationIds((prev) =>
+            prev.filter((id) => {
+              const target = annotationsRef.current.find((a) => a.id === id);
+              return target?.type === 'form-textfield';
+            })
+          );
+        }
+        setActiveTab('forms');
+        if (prevMode !== 'form') {
+          showToast('Switched to Form Mode');
+        }
+        return;
+      }
+
+      // Leaving Form Mode or switching between Default & Blueprint
+      const priorNonFormMode: 'default' | 'blueprint' =
+        prevMode === 'form'
+          ? resolveNonFormFallbackMode(
+              previousViewModeRef.current ?? existingTab?.previousViewMode,
+              tabDims
+            )
+          : prevMode;
+
+      if (prevMode === 'form') {
+        applyFormModeExitCleanup();
+      }
+
+      const nonFormModeChanged = nextMode !== priorNonFormMode;
       viewModeRef.current = nextMode;
       setViewMode(nextMode);
       setViewModeUserOverridden(true);
+      previousViewModeRef.current = nextMode;
+      setPreviousViewMode(nextMode);
 
-      if (modeChanged) {
-        const existingTab = docTabsRef.current.find((t) => t.id === targetTabId);
+      if (nonFormModeChanged) {
         const modeBundle = loadMeasureBundleForMode(nextMode);
         const nextDistScale =
           nextMode === 'blueprint' && existingTab?.hasHezDistanceScale && existingTab.distanceScale
@@ -3465,6 +3679,23 @@ export default function App() {
           ...prev,
           distance: modeBundle.distanceStyle,
         }));
+        if (targetTabId) {
+          setDocTabs((prev) =>
+            prev.map((t) =>
+              t.id === targetTabId
+                ? {
+                    ...t,
+                    viewMode: nextMode,
+                    viewModeUserOverridden: true,
+                    previousViewMode: nextMode,
+                    distanceScale: nextDistScale,
+                    measureSettings: nextMeasure,
+                  }
+                : t
+            )
+          );
+        }
+      } else if (targetTabId) {
         setDocTabs((prev) =>
           prev.map((t) =>
             t.id === targetTabId
@@ -3472,29 +3703,41 @@ export default function App() {
                   ...t,
                   viewMode: nextMode,
                   viewModeUserOverridden: true,
-                  distanceScale: nextDistScale,
-                  measureSettings: nextMeasure,
+                  previousViewMode: nextMode,
                 }
               : t
           )
         );
-      } else {
-        setDocTabs((prev) =>
-          prev.map((t) =>
-            t.id === targetTabId
-              ? { ...t, viewMode: nextMode, viewModeUserOverridden: true }
-              : t
-          )
-        );
       }
+
       showToast(
         nextMode === 'blueprint'
           ? 'Switched to Blueprint Mode'
           : 'Switched to Default Mode'
       );
     },
-    [loadMeasureBundleForMode, showToast]
+    [applyFormModeExitCleanup, loadMeasureBundleForMode, resolveNonFormFallbackMode, showToast]
   );
+
+  const exitFormMode = useCallback(() => {
+    const targetTabId = activeDocTabIdRef.current;
+    const existingTab = targetTabId
+      ? docTabsRef.current.find((t) => t.id === targetTabId)
+      : undefined;
+    const returnMode = resolveNonFormFallbackMode(
+      previousViewModeRef.current ?? existingTab?.previousViewMode,
+      existingTab?.pageDimensions ?? pageDimensionsRef.current
+    );
+    handleSelectTabViewMode(returnMode);
+  }, [handleSelectTabViewMode, resolveNonFormFallbackMode]);
+
+  const handleEnterFormMode = useCallback(() => {
+    if (viewModeRef.current === 'form') {
+      setActiveTab('forms');
+      return;
+    }
+    handleSelectTabViewMode('form');
+  }, [handleSelectTabViewMode]);
 
   // Flush active tab scroll/state before browser unload or refresh
   useEffect(() => {
@@ -7155,6 +7398,7 @@ export default function App() {
           hasHezDistanceScale: Boolean(restoredTabState?.hasHezDistanceScale),
           viewMode: restoredTabState?.viewMode,
           viewModeUserOverridden: Boolean(restoredTabState?.viewModeUserOverridden),
+          previousViewMode: restoredTabState?.previousViewMode,
           isLoading: true,
           createdAt: batchNow + idx,
           updatedAt: batchNow + idx,
@@ -7446,6 +7690,7 @@ export default function App() {
                     ? 'blueprint'
                     : undefined,
                 viewModeUserOverridden: Boolean(restoredTabState?.viewModeUserOverridden),
+                previousViewMode: restoredTabState?.previousViewMode,
                 isLoading: false,
                 createdAt: nowFast,
                 updatedAt: nowFast,
@@ -7705,6 +7950,7 @@ export default function App() {
                             ? {
                                 viewMode: uModFast.viewMode,
                                 viewModeUserOverridden: Boolean(uModFast.viewModeUserOverridden),
+                                previousViewMode: uModFast.previousViewMode,
                               }
                             : {}),
                           hasEmbeddedHez: hasDetachedState
@@ -7792,6 +8038,8 @@ export default function App() {
                               viewModeRef.current = uModFast.viewMode;
                               setViewMode(uModFast.viewMode);
                               setViewModeUserOverridden(Boolean(uModFast.viewModeUserOverridden));
+                              previousViewModeRef.current = uModFast.previousViewMode;
+                              setPreviousViewMode(uModFast.previousViewMode);
                             }
                           }
                         }
@@ -8435,6 +8683,7 @@ export default function App() {
                         ? {
                             viewMode: uModBg.viewMode,
                             viewModeUserOverridden: Boolean(uModBg.viewModeUserOverridden),
+                            previousViewMode: uModBg.previousViewMode,
                           }
                         : {}),
                       hasEmbeddedHez: hasDetachedStateCaseC
@@ -8543,6 +8792,8 @@ export default function App() {
                           viewModeRef.current = uModBg.viewMode;
                           setViewMode(uModBg.viewMode);
                           setViewModeUserOverridden(Boolean(uModBg.viewModeUserOverridden));
+                          previousViewModeRef.current = uModBg.previousViewMode;
+                          setPreviousViewMode(uModBg.previousViewMode);
                         }
                       }
                     }
@@ -8858,6 +9109,9 @@ export default function App() {
           viewModeUserOverridden: hasDetachedState
             ? Boolean(restoredTabState?.viewModeUserOverridden)
             : uMod?.viewModeUserOverridden,
+          previousViewMode: hasDetachedState
+            ? restoredTabState?.previousViewMode
+            : uMod?.previousViewMode,
           isLoading: false,
           createdAt: now,
           updatedAt: now,
@@ -9288,6 +9542,7 @@ export default function App() {
     handleSaveEmailExtractedPages,
     handleSaveCompressedCopy,
     handleSavePdf,
+    handleSaveFormForOthers,
   } = useSaveExportAndEmail({
     activeDocTabId,
     activeDocTabIdRef,
@@ -9312,6 +9567,8 @@ export default function App() {
     viewMode,
     viewModeRef,
     viewModeUserOverridden,
+    previousViewMode,
+    previousViewModeRef,
     annotations,
     annotationsRef,
     undoStackRef,
@@ -9358,6 +9615,70 @@ export default function App() {
     awaitTabSanitizationIfPending,
     showToast,
   });
+
+  const [formModeEmailWarningOpen, setFormModeEmailWarningOpen] = useState(false);
+
+  const handleRequestOpenEmailModal = useCallback(() => {
+    if (viewModeRef.current === 'form') {
+      setFormModeEmailWarningOpen(true);
+      return;
+    }
+    void handleOpenEmailModal();
+  }, [handleOpenEmailModal]);
+
+  const handleExitAndFlattenForm = useCallback(() => {
+    exitFormMode();
+    void handleSavePdf({ flattenFormFields: true });
+  }, [exitFormMode, handleSavePdf]);
+
+  const handleSetFormDefaults = useCallback(() => {
+    const formFieldCount = annotationsRef.current.filter((a) => a.type === 'form-textfield').length;
+    if (formFieldCount === 0) {
+      showToast('No form text fields found in this document.');
+      return;
+    }
+    commitAnnotationsEdit((prev) =>
+      prev.map((annot) => {
+        if (annot.type !== 'form-textfield') return annot;
+        return {
+          ...annot,
+          formField: {
+            ...(annot.formField || {}),
+            defaultValue: annot.text || '',
+          },
+        };
+      })
+    );
+    showToast(
+      `Saved current text as default values for ${formFieldCount} form field${
+        formFieldCount === 1 ? '' : 's'
+      }.`
+    );
+  }, [commitAnnotationsEdit, showToast]);
+
+  const handleClearFormFields = useCallback(() => {
+    const editableFields = annotationsRef.current.filter(
+      (a) => a.type === 'form-textfield' && !a.formField?.readOnly
+    );
+    if (editableFields.length === 0) {
+      showToast('No editable form text fields to clear.');
+      return;
+    }
+    commitAnnotationsEdit((prev) =>
+      prev.map((annot) => {
+        if (annot.type !== 'form-textfield' || annot.formField?.readOnly) return annot;
+        return {
+          ...annot,
+          text: annot.formField?.defaultValue || '',
+        };
+      })
+    );
+    showToast(
+      `Reset ${editableFields.length} form field${
+        editableFields.length === 1 ? '' : 's'
+      } to default values.`
+    );
+  }, [commitAnnotationsEdit, showToast]);
 
   const quickActionsRef = useRef({
     handleSavePdf,
@@ -9420,6 +9741,7 @@ export default function App() {
     zoomMode,
     viewMode,
     viewModeUserOverridden,
+    previousViewMode,
     distanceScale,
     measureSettings,
     printHistory,
@@ -9593,7 +9915,9 @@ export default function App() {
         setPendingTypewriterText(null);
         setSelectedSavedChunk(null);
         setSelectedAnnotationIds([]);
-        setActiveTab('home');
+        if (!keepTab) {
+          setActiveTab('home');
+        }
         const isFloatingPinned = savedTextWidget.isDetached && savedTextPins.detached;
         if (!isFloatingPinned) {
           setSavedTextWidget((prev) => (prev.open ? { ...prev, open: false } : prev));
@@ -10457,6 +10781,9 @@ export default function App() {
 
   const handleCanvasAnnotationContextMenuWithClose = useCallback(
     (e: React.MouseEvent, annot: PdfAnnotation) => {
+      if (viewModeRef.current !== 'form' && annot.type === 'form-textfield') {
+        return;
+      }
       setPageContextMenu(null);
       handleCanvasAnnotationContextMenu(e, annot);
     },
@@ -10772,9 +11099,18 @@ export default function App() {
         ? PLURAL_LABELS[filterType]?.[1] || 'annotations'
         : 'annotations';
 
+      const isFormMode = viewModeRef.current === 'form';
+      if (!isFormMode && filterType === 'form-textfield') {
+        return;
+      }
+      const eligibleAnnotations = isFormMode
+        ? formModeOtherMarkupsModeRef.current === 'editable'
+          ? annotations
+          : annotations.filter((a) => a.type === 'form-textfield')
+        : annotations.filter((a) => a.type !== 'form-textfield');
       const docMatches = filterType
-        ? annotations.filter((a) => a.type === filterType)
-        : annotations;
+        ? eligibleAnnotations.filter((a) => a.type === filterType)
+        : eligibleAnnotations;
       const pageMatches = docMatches.filter((a) => a.pageNumber === currentPage);
       const hasMoreInDoc = docMatches.length > pageMatches.length;
 
@@ -10812,9 +11148,21 @@ export default function App() {
       dirY: -1 | 0 | 1,
       options?: { shiftKey?: boolean; repeat?: boolean }
     ) => {
-      if (ids.length === 0 || (dirX === 0 && dirY === 0)) return;
+      const isFormMode = viewModeRef.current === 'form';
+      const movableIds = isFormMode
+        ? formModeOtherMarkupsModeRef.current === 'editable'
+          ? ids
+          : ids.filter((id) => {
+              const target = annotationsRef.current.find((a) => a.id === id);
+              return target?.type === 'form-textfield';
+            })
+        : ids.filter((id) => {
+            const target = annotationsRef.current.find((a) => a.id === id);
+            return target && target.type !== 'form-textfield';
+          });
+      if (movableIds.length === 0 || (dirX === 0 && dirY === 0)) return;
       const stepPt = options?.shiftKey ? nudgeStepPt * 5 : nudgeStepPt;
-      const idSet = new Set(ids);
+      const idSet = new Set(movableIds);
 
       const updater = (prev: PdfAnnotation[]) =>
         prev.map((a) => {
@@ -10993,14 +11341,19 @@ export default function App() {
           setLockedTool(null);
           setActiveTool('hand');
           setSelectedAnnotationIds([]);
-          setActiveTab('home');
+          setActiveTab(viewModeRef.current === 'form' ? 'forms' : 'home');
         } else if (selectedAnnotationIds.length > 0) {
           handleSelectAnnotations([]);
+          if (viewModeRef.current === 'form' && lockedTool === null) {
+            setActiveTab('forms');
+          }
         } else if (lockedTool !== null || activeTool !== 'hand') {
           setPendingTypewriterText(null);
           setLockedTool(null);
           setActiveTool('hand');
-          setActiveTab('home');
+          setActiveTab(viewModeRef.current === 'form' ? 'forms' : 'home');
+        } else if (viewModeRef.current === 'form') {
+          setActiveTab('forms');
         }
         return;
       }
@@ -11196,7 +11549,11 @@ export default function App() {
             selectAllTextOnCurrentPage();
             return;
           }
-          const pageHasAnnotations = annotations.some((a) => a.pageNumber === currentPage);
+          const pageHasAnnotations = annotations.some(
+            (a) =>
+              a.pageNumber === currentPage &&
+              (viewModeRef.current === 'form' || a.type !== 'form-textfield')
+          );
           const resolvedTarget: 'annotation' | 'text' =
             lastHandTargetRef.current ?? (pageHasAnnotations ? 'annotation' : 'text');
           if (resolvedTarget === 'text') {
@@ -11265,10 +11622,24 @@ export default function App() {
         (e.key === 'Delete' || e.key === 'Backspace') &&
         selectedAnnotationIds.length > 0
       ) {
-        e.preventDefault();
-        handleDeleteAnnotations(selectedAnnotationIds);
-        if (lockedTool === null) setActiveTab('home');
-        setContextMenu(null);
+        const isFormMode = viewModeRef.current === 'form';
+        const deletableIds = isFormMode
+          ? formModeOtherMarkupsModeRef.current === 'editable'
+            ? selectedAnnotationIds
+            : selectedAnnotationIds.filter((id) => {
+                const target = annotationsRef.current.find((a) => a.id === id);
+                return target?.type === 'form-textfield';
+              })
+          : selectedAnnotationIds.filter((id) => {
+              const target = annotationsRef.current.find((a) => a.id === id);
+              return target && target.type !== 'form-textfield';
+            });
+        if (deletableIds.length > 0) {
+          e.preventDefault();
+          handleDeleteAnnotations(deletableIds);
+          if (lockedTool === null) setActiveTab('home');
+          setContextMenu(null);
+        }
       } else if (
         selectedAnnotationIds.length > 0 &&
         (e.key === 'ArrowUp' ||
@@ -11276,13 +11647,27 @@ export default function App() {
           e.key === 'ArrowLeft' ||
           e.key === 'ArrowRight')
       ) {
-        e.preventDefault();
-        const dirX: -1 | 0 | 1 = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
-        const dirY: -1 | 0 | 1 = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
-        nudgeAnnotationsByArrow(selectedAnnotationIds, dirX, dirY, {
-          shiftKey: e.shiftKey,
-          repeat: e.repeat,
-        });
+        const isFormMode = viewModeRef.current === 'form';
+        const movableIds = isFormMode
+          ? formModeOtherMarkupsModeRef.current === 'editable'
+            ? selectedAnnotationIds
+            : selectedAnnotationIds.filter((id) => {
+                const target = annotationsRef.current.find((a) => a.id === id);
+                return target?.type === 'form-textfield';
+              })
+          : selectedAnnotationIds.filter((id) => {
+              const target = annotationsRef.current.find((a) => a.id === id);
+              return target && target.type !== 'form-textfield';
+            });
+        if (movableIds.length > 0) {
+          e.preventDefault();
+          const dirX: -1 | 0 | 1 = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+          const dirY: -1 | 0 | 1 = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
+          nudgeAnnotationsByArrow(movableIds, dirX, dirY, {
+            shiftKey: e.shiftKey,
+            repeat: e.repeat,
+          });
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -12304,6 +12689,17 @@ export default function App() {
         openSignatureDropdownNonce={openSignatureDropdownNonce}
         openStampDropdownNonce={openStampDropdownNonce}
         isBlueprintMode={viewMode === 'blueprint'}
+        isFormMode={viewMode === 'form'}
+        onEnterFormMode={handleEnterFormMode}
+        onExitFormMode={exitFormMode}
+        onSaveFormForOthers={() => void handleSaveFormForOthers()}
+        onExitAndFlattenForm={handleExitAndFlattenForm}
+        onSetFormDefaults={handleSetFormDefaults}
+        onClearFormFields={handleClearFormFields}
+        tempFormFieldColor={tempFormFieldColor}
+        onChangeTempFormFieldColor={handleChangeTempFormFieldColor}
+        formModeOtherMarkupsMode={formModeOtherMarkupsMode}
+        onChangeFormModeOtherMarkupsMode={handleChangeFormModeOtherMarkupsMode}
         onOpenAdjustSnapModal={handleOpenAdjustSnapModal}
         insertionMode={showManualInsertionGlow}
         onOpenInsertionModeModal={() => setInsertionModalOpen(true)}
@@ -12321,7 +12717,7 @@ export default function App() {
         onCreateQuickTag={handleCreateQuickTag}
         showTagInput={generalSettings.showTagInput}
         onFutureButtonClick={() => showToast('Your future is bright')}
-        onOpenEmailModal={() => void handleOpenEmailModal()}
+        onOpenEmailModal={handleRequestOpenEmailModal}
         printMarginSettings={printMarginSettings}
         onChangePrintMarginSettings={handleChangePrintMarginSettings}
         usePrintMarginsAsDefault={usePrintMarginsAsDefault}
@@ -12812,6 +13208,9 @@ export default function App() {
                                 isInspectPeekActive={isInspectPeekActive}
                                 isPrimaryPage={pageNum === currentPage}
                                 isBlueprintMode={viewMode === 'blueprint'}
+                                isFormMode={viewMode === 'form'}
+                                formModeOtherMarkupsMode={formModeOtherMarkupsMode}
+                                tempFormFieldColor={tempFormFieldColor}
                                 onPrimaryRenderComplete={handlePrimaryPageRenderComplete}
                                 activeTool={activeTool}
                                 activeStyle={activeStyle}
@@ -12827,6 +13226,7 @@ export default function App() {
                                 pendingCursorPaste={pendingCursorPaste}
                                 onPlaceCursorPaste={handlePlaceCursorPaste}
                                 annotations={annotationsByPage[pageNum] ?? emptyAnnotationsRef.current}
+                                allAnnotationsRef={annotationsRef}
                                 selectedAnnotationIds={selectedAnnotationIds}
                                 searchMatches={searchMatchesByPage[pageNum] ?? emptySearchMatchesRef.current}
                                 activeSearchMatchId={searchMatches[activeMatchIdx]?.id ?? null}
@@ -13313,7 +13713,7 @@ export default function App() {
       </div>
 
       {/* RIGHT-CLICK ANNOTATION CONTEXT MENU */}
-      {contextMenu && (
+      {contextMenu && !(viewMode !== 'form' && contextMenu.annotType === 'form-textfield') && (
         <OverlayPortal id="annotation-context-menu">
           {({ zIndex, bringToFront }) => (
             <div
@@ -13327,7 +13727,9 @@ export default function App() {
               ? `${selectedAnnotationIds.length} annotations`
               : contextMenu.typeLabel}
           </div>
-          {selectedAnnotationIds.length <= 1 && contextMenu.annotType === 'form-textfield' && (
+          {viewMode === 'form' &&
+            selectedAnnotationIds.length <= 1 &&
+            contextMenu.annotType === 'form-textfield' && (
             <>
               <button
                 type="button"
@@ -14238,6 +14640,60 @@ export default function App() {
             />
           );
         })()}
+
+      {formModeEmailWarningOpen && (
+        <div
+          className="fixed inset-0 flex items-center justify-center bg-slate-900/50 backdrop-blur-[1px] p-4"
+          style={{ zIndex: OVERLAY_TIER_Z.TOAST - 10 }}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              setFormModeEmailWarningOpen(false);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2.5 px-5 py-3.5 bg-amber-50 border-b border-amber-200/80">
+              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-900">
+                Form Fields Will Be Flattened for Email
+              </h3>
+            </div>
+            <div className="px-5 py-4 space-y-2.5 text-xs text-slate-700 leading-relaxed">
+              <p>
+                PDFs prepared in <strong>Email &amp; Compress</strong> are always flattened so the
+                recipient sees your exact layout and text without editable form boxes.
+              </p>
+              <p className="rounded-lg bg-indigo-50/80 border border-indigo-200/80 px-3 py-2 text-indigo-950">
+                Need recipients to fill out this form themselves? Cancel and use{' '}
+                <strong>Save Form for Others</strong> on the <strong>Form Fields</strong> tab to
+                save an interactive, fillable PDF.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2 px-5 py-3 bg-slate-50 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setFormModeEmailWarningOpen(false)}
+                className="px-3.5 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFormModeEmailWarningOpen(false);
+                  void handleOpenEmailModal();
+                }}
+                className="px-3.5 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-xs font-semibold text-white shadow-xs transition-colors cursor-pointer"
+              >
+                I Understand, Continue
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {passwordPromptState && (
         <PdfPasswordModal
