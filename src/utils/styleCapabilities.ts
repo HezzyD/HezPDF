@@ -216,6 +216,50 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     strokeWidth: 0,
     fontSize: 11,
   },
+  'form-checkbox': {
+    ...DEFAULT_STYLE,
+    strokeColor: 'transparent',
+    fillColor: 'transparent',
+    borderOpacity: 0,
+    fillOpacity: 0,
+    textColor: '#0F172A',
+    textOpacity: 1,
+    strokeWidth: 0,
+    fontSize: 11,
+  },
+  'form-radio': {
+    ...DEFAULT_STYLE,
+    strokeColor: 'transparent',
+    fillColor: 'transparent',
+    borderOpacity: 0,
+    fillOpacity: 0,
+    textColor: '#0F172A',
+    textOpacity: 1,
+    strokeWidth: 0,
+    fontSize: 11,
+  },
+  'form-dropdown': {
+    ...DEFAULT_STYLE,
+    strokeColor: 'transparent',
+    fillColor: 'transparent',
+    borderOpacity: 0,
+    fillOpacity: 0,
+    textColor: '#0F172A',
+    textOpacity: 1,
+    strokeWidth: 0,
+    fontSize: 11,
+  },
+  'form-listbox': {
+    ...DEFAULT_STYLE,
+    strokeColor: 'transparent',
+    fillColor: 'transparent',
+    borderOpacity: 0,
+    fillOpacity: 0,
+    textColor: '#0F172A',
+    textOpacity: 1,
+    strokeWidth: 0,
+    fontSize: 11,
+  },
   signature: {
     ...DEFAULT_STYLE,
     strokeColor: 'transparent',
@@ -631,6 +675,10 @@ export const DEFAULT_TOOL_PRESETS: ToolPresetsMap = {
   textbox: makeTextboxPresets('textbox'),
   callout: makeTextboxPresets('callout'),
   'form-textfield': makeFormFieldPresets('field'),
+  'form-checkbox': makeFormFieldPresets('checkbox'),
+  'form-radio': makeFormFieldPresets('radio'),
+  'form-dropdown': makeFormFieldPresets('dropdown'),
+  'form-listbox': makeFormFieldPresets('listbox'),
   checkmark: makeLinePresets('check'),
   stamp: makeLinePresets('stamp'),
 };
@@ -693,6 +741,10 @@ export function formatToolOrTypeLabel(raw: string): string {
   if (raw === 'distance') return 'Measure';
   if (raw === 'area-highlight') return 'Area Highlight';
   if (raw === 'form-textfield') return 'Text Field';
+  if (raw === 'form-checkbox') return 'Checkbox';
+  if (raw === 'form-radio') return 'Radio Button';
+  if (raw === 'form-dropdown') return 'Dropdown';
+  if (raw === 'form-listbox') return 'List Box';
   if (raw === 'text-select') return 'Text Select';
   if (raw === 'annot-select') return 'Annot Select';
   if (raw === 'stamp') return 'Stamp';
@@ -700,6 +752,29 @@ export function formatToolOrTypeLabel(raw: string): string {
   if (raw === 'image-stamp') return 'Stamp / Image';
   if (raw === 'text-stamp') return 'Stamp';
   return raw.replace('-', ' ');
+}
+
+export function isFormFieldType(type?: string | null): boolean {
+  return (
+    type === 'form-textfield' ||
+    type === 'form-checkbox' ||
+    type === 'form-radio' ||
+    type === 'form-dropdown' ||
+    type === 'form-listbox'
+  );
+}
+
+export function isTextCapableFormFieldType(type?: string | null): boolean {
+  return type === 'form-textfield' || type === 'form-dropdown' || type === 'form-listbox';
+}
+
+export function toExcelSafeMappingName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\s+/g, '_')
+    .replace(/[^A-Za-z0-9_]/g, '')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
 }
 
 export const QUICK_TEXT_COLORS = [
@@ -725,7 +800,14 @@ export const QUICK_HIGHLIGHT_COLORS = [
 ];
 
 export function isTextCapableToolOrType(t: string): boolean {
-  return t === 'typewriter' || t === 'textbox' || t === 'callout' || t === 'form-textfield';
+  return (
+    t === 'typewriter' ||
+    t === 'textbox' ||
+    t === 'callout' ||
+    t === 'form-textfield' ||
+    t === 'form-dropdown' ||
+    t === 'form-listbox'
+  );
 }
 
 export function isLineCapToolOrType(t: string): boolean {
@@ -759,7 +841,7 @@ export function isStylePropertyValidForType(
       return true;
 
     case 'borderOpacity':
-      return type !== 'highlight' && type !== 'area-highlight' && type !== 'form-textfield';
+      return type !== 'highlight' && type !== 'area-highlight' && !isFormFieldType(type);
 
     case 'fillOpacity':
       return (
@@ -777,7 +859,7 @@ export function isStylePropertyValidForType(
       return type === 'highlight' || type === 'area-highlight';
 
     case 'strokeColor':
-      return type !== 'highlight' && type !== 'area-highlight' && type !== 'form-textfield';
+      return type !== 'highlight' && type !== 'area-highlight' && !isFormFieldType(type);
 
     case 'fillColor':
       return (
@@ -832,9 +914,13 @@ export function isStylePropertyValidForType(
     case 'fontFamily':
     case 'fontWeight':
     case 'fontStyle':
-    case 'textColor':
     case 'textAlign':
       return isTextCapableToolOrType(type);
+
+    case 'textColor':
+      return (
+        isTextCapableToolOrType(type) || type === 'form-checkbox' || type === 'form-radio'
+      );
 
     case 'underline':
     case 'strikethrough':
@@ -850,7 +936,7 @@ export function isStylePropertyValidForType(
     case 'spaceAfter':
     case 'textIndentLevel':
     case 'listType':
-      return isTextCapableToolOrType(type) && type !== 'form-textfield';
+      return isTextCapableToolOrType(type) && !isTextCapableFormFieldType(type);
 
     case 'autoGrowRight':
     case 'autoGrowDown':

@@ -218,6 +218,46 @@ export const INITIAL_TOOL_SNAP_SETTINGS: ToolSnapSettingsMap = {
     angleSnapEnabled: false,
     angleStep: 45,
   },
+  'form-checkbox': {
+    snapBaseline: false,
+    snapBelowText: true,
+    snapTopOfText: true,
+    lineSnapEnabled: true,
+    snapHorizontalLines: true,
+    snapCellCenter: true,
+    snapUnderscoreLines: true,
+    angleSnapEnabled: false,
+    angleStep: 45,
+  },
+  'form-radio': {
+    snapBaseline: false,
+    snapBelowText: true,
+    snapTopOfText: true,
+    lineSnapEnabled: true,
+    snapHorizontalLines: true,
+    snapCellCenter: true,
+    snapUnderscoreLines: true,
+    angleSnapEnabled: false,
+    angleStep: 45,
+  },
+  'form-dropdown': {
+    snapBaseline: false,
+    snapBelowText: true,
+    snapTopOfText: true,
+    lineSnapEnabled: true,
+    snapUnderscoreLines: true,
+    angleSnapEnabled: false,
+    angleStep: 45,
+  },
+  'form-listbox': {
+    snapBaseline: false,
+    snapBelowText: true,
+    snapTopOfText: true,
+    lineSnapEnabled: true,
+    snapUnderscoreLines: true,
+    angleSnapEnabled: false,
+    angleStep: 45,
+  },
   checkmark: {
     snapBaseline: false,
     snapBelowText: true,
@@ -6631,6 +6671,8 @@ export function augmentSnapTargetsWithAnnotations(
       (annot.type === 'textbox' && Boolean((annot.text || '').trim())) ||
       annot.type === 'callout' ||
       annot.type === 'form-textfield' ||
+      annot.type === 'form-dropdown' ||
+      annot.type === 'form-listbox' ||
       Boolean(annot.text);
 
     if (isTextAnnot) {

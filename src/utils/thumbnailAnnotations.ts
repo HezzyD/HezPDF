@@ -6,7 +6,7 @@ import {
   PdfAnnotation,
 } from '../types/pdf';
 import { computeScaledDistanceLabel } from './pdfOperations';
-import { getStrokeDashArray } from './styleCapabilities';
+import { getStrokeDashArray, isFormFieldType } from './styleCapabilities';
 import {
   computeClippedLineEndpoints,
   computeMeasureTextAngleDeg,
@@ -34,7 +34,7 @@ export function computePageAnnotationsSignature(
 ): string {
   if (pageAnnotations.length === 0) return 'empty';
   const hasDistance = pageAnnotations.some((a) => a.type === 'distance');
-  const hasFormField = pageAnnotations.some((a) => a.type === 'form-textfield');
+  const hasFormField = pageAnnotations.some((a) => isFormFieldType(a.type));
   const payload = {
     ...(hasFormField ? { fc: loadTempFormFieldColor() } : {}),
     annots: pageAnnotations.map((a) => ({
@@ -809,7 +809,7 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
       continue;
     }
 
-    if (annot.type === 'form-textfield') {
+    if (isFormFieldType(annot.type)) {
       const borderColor = stampColorToRgba(
         resolvedTempFormFieldColor,
         0.72 * opacity,
@@ -823,20 +823,80 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
       ctx.save();
       ctx.fillStyle = fillBg;
       ctx.globalAlpha = 1;
-      ctx.fillRect(x, y, w, h);
-      ctx.strokeStyle = borderColor;
-      ctx.lineWidth = 0.75;
-      ctx.strokeRect(x, y, w, h);
-      const ffFontPt = computeFormFieldFontSizePt({
-        text: annot.text || '',
-        boxWidthPt: annot.width * safeBaseW,
-        boxHeightPt: annot.height * safeBaseH,
-        maxFontSizePt: annot.style.fontSize || 12,
-        shrinkToFit: Boolean(annot.formField?.shrinkToFit),
-        multiline: Boolean(annot.formField?.multiline),
-        lineHeight: annot.style.lineHeight ?? 1,
-      });
-      drawTextLinesOnCanvas(ctx, annot, x, y, w, h, 2 * scale, scale, 1, ffFontPt);
+      if (annot.type === 'form-radio') {
+        const cx = x + w / 2;
+        const cy = y + h / 2;
+        const r = Math.max(1, Math.min(w, h) / 2);
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = borderColor;
+        ctx.lineWidth = 0.75;
+        ctx.stroke();
+        if (annot.formField?.checked) {
+          ctx.fillStyle = annot.style.textColor || '#0F172A';
+          ctx.beginPath();
+          ctx.arc(cx, cy, r * 0.45, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (annot.type === 'form-checkbox') {
+        ctx.fillRect(x, y, w, h);
+        ctx.strokeStyle = borderColor;
+        ctx.lineWidth = 0.75;
+        ctx.strokeRect(x, y, w, h);
+        if (annot.formField?.checked) {
+          ctx.strokeStyle = annot.style.textColor || '#0F172A';
+          ctx.lineWidth = Math.max(1, Math.min(w, h) * 0.14);
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          ctx.moveTo(x + w * 0.22, y + h * 0.54);
+          ctx.lineTo(x + w * 0.43, y + h * 0.74);
+          ctx.lineTo(x + w * 0.78, y + h * 0.26);
+          ctx.stroke();
+        }
+      } else {
+        ctx.fillRect(x, y, w, h);
+        ctx.strokeStyle = borderColor;
+        ctx.lineWidth = 0.75;
+        ctx.strokeRect(x, y, w, h);
+        const previewText =
+          annot.type === 'form-listbox'
+            ? (annot.formField?.options || [])
+                .slice(0, 3)
+                .map((o) => o.label)
+                .join('\n')
+            : annot.type === 'form-dropdown'
+            ? (() => {
+                const rawVal = annot.text || annot.formField?.defaultValue || '';
+                const matched = (annot.formField?.options || []).find(
+                  (o) => (o.exportValue ?? o.label) === rawVal || o.label === rawVal
+                );
+                return matched ? matched.label : rawVal;
+              })()
+            : annot.text || '';
+        const ffFontPt = computeFormFieldFontSizePt({
+          text: previewText,
+          boxWidthPt: annot.width * safeBaseW,
+          boxHeightPt: annot.height * safeBaseH,
+          maxFontSizePt: annot.style.fontSize ?? 12,
+          shrinkToFit: Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0,
+          multiline: Boolean(annot.formField?.multiline) || annot.type === 'form-listbox',
+          lineHeight: annot.style.lineHeight ?? 1,
+        });
+        drawTextLinesOnCanvas(
+          ctx,
+          { ...annot, text: previewText },
+          x,
+          y,
+          w,
+          h,
+          2 * scale,
+          scale,
+          1,
+          ffFontPt
+        );
+      }
       ctx.restore();
       continue;
     }

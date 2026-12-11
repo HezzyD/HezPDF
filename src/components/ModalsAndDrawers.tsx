@@ -62,6 +62,7 @@ import {
   Timer,
   ZoomIn,
   ZoomOut,
+  Link2,
 } from 'lucide-react';
 import {
   AnnotationStyle,
@@ -73,6 +74,8 @@ import {
   DistanceScale,
   ExportDiagnosticReport,
   ExportSanitizationSummary,
+  FormCheckMarkStyle,
+  FormChoiceOption,
   FormFieldConfig,
   GeneralAppSettings,
   ImportedPageGroup,
@@ -171,7 +174,9 @@ import {
   STANDARD_PDF_FONT_COURIER,
   STANDARD_PDF_FONT_HELVETICA,
   STANDARD_PDF_FONT_TIMES,
+  isFormFieldType,
   normalizeToStandardPdfFontFamily,
+  toExcelSafeMappingName,
 } from '../utils/styleCapabilities';
 import {
   SAVED_TEXT_DATE_FORMAT_OPTIONS,
@@ -11963,6 +11968,7 @@ export const AdjustSnapModal: React.FC<{
 // =========================================================================
 interface FormFieldPropertiesModalProps {
   annotation: PdfAnnotation;
+  allAnnotations?: PdfAnnotation[];
   pageDimensionsPt: { width: number; height: number };
   onSave: (patch: Partial<PdfAnnotation>) => void;
   onClose: () => void;
@@ -11978,16 +11984,80 @@ const FORM_FIELD_COLOR_PRESETS = [
   'transparent',
 ];
 
+const CHECK_MARK_STYLE_OPTIONS: Array<{ value: FormCheckMarkStyle; label: string }> = [
+  { value: 'check', label: 'Check (\u2713)' },
+  { value: 'cross', label: 'Cross (\u2715)' },
+  { value: 'circle', label: 'Circle (\u25CF)' },
+  { value: 'square', label: 'Square (\u25A0)' },
+  { value: 'diamond', label: 'Diamond (\u25C6)' },
+  { value: 'star', label: 'Star (\u2605)' },
+];
+
 export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> = ({
   annotation,
+  allAnnotations = [],
   pageDimensionsPt,
   onSave,
   onClose,
 }) => {
+  const isCheckbox = annotation.type === 'form-checkbox';
+  const isRadio = annotation.type === 'form-radio';
+  const isCheckOrRadio = isCheckbox || isRadio;
+  const isDropdown = annotation.type === 'form-dropdown';
+  const isListbox = annotation.type === 'form-listbox';
+  const isChoiceField = isDropdown || isListbox;
+
   const [activeTab, setActiveTab] = useState<'general' | 'appearance' | 'options' | 'position'>('general');
   const [fieldName, setFieldName] = useState(annotation.fieldName || '');
+  const [tooltip, setTooltip] = useState(annotation.formField?.tooltip || '');
+  const [mappingNameAutoSync, setMappingNameAutoSync] = useState<boolean>(
+    annotation.formField?.mappingNameAutoSync ?? false
+  );
+  const [mappingName, setMappingName] = useState<string>(() => {
+    if (typeof annotation.formField?.mappingName === 'string') {
+      return annotation.formField.mappingName;
+    }
+    if (annotation.formField?.mappingNameAutoSync) {
+      return toExcelSafeMappingName(annotation.fieldName || '');
+    }
+    return '';
+  });
+
   const [defaultValue, setDefaultValue] = useState(annotation.formField?.defaultValue || '');
   const [valueText, setValueText] = useState(annotation.text || '');
+  const [checked, setChecked] = useState(Boolean(annotation.formField?.checked));
+  const [defaultChecked, setDefaultChecked] = useState(Boolean(annotation.formField?.defaultChecked));
+  const [exportValue, setExportValue] = useState(
+    annotation.formField?.exportValue || (isRadio ? 'Option_1' : 'Yes')
+  );
+  const [markStyle, setMarkStyle] = useState<FormCheckMarkStyle>(
+    annotation.formField?.markStyle || (isRadio ? 'circle' : 'check')
+  );
+
+  const [choiceOptions, setChoiceOptions] = useState<FormChoiceOption[]>(() =>
+    (annotation.formField?.options || []).map((o) => ({ ...o }))
+  );
+  const [allowCustomText, setAllowCustomText] = useState<boolean>(
+    Boolean(annotation.formField?.allowCustomText)
+  );
+  const [multiSelect, setMultiSelect] = useState<boolean>(
+    Boolean(annotation.formField?.multiSelect)
+  );
+  const [selectedValues, setSelectedValues] = useState<string[]>(() =>
+    annotation.formField?.selectedValues
+      ? [...annotation.formField.selectedValues]
+      : annotation.text
+      ? [annotation.text]
+      : []
+  );
+  const [defaultSelectedValues, setDefaultSelectedValues] = useState<string[]>(() =>
+    annotation.formField?.defaultSelectedValues
+      ? [...annotation.formField.defaultSelectedValues]
+      : annotation.formField?.defaultValue
+      ? [annotation.formField.defaultValue]
+      : []
+  );
+
   const [readOnly, setReadOnly] = useState(Boolean(annotation.formField?.readOnly));
   const [required, setRequired] = useState(Boolean(annotation.formField?.required));
 
@@ -12002,26 +12072,19 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
   const [fontStyle, setFontStyle] = useState<'normal' | 'italic'>(
     annotation.style.fontStyle === 'italic' ? 'italic' : 'normal'
   );
-  const [underline, setUnderline] = useState(Boolean(annotation.style.underline));
-  const [strikethrough, setStrikethrough] = useState(Boolean(annotation.style.strikethrough));
   const [textColor, setTextColor] = useState(annotation.style.textColor || '#0F172A');
-  const [textOpacity, setTextOpacity] = useState<number>(annotation.style.textOpacity ?? 1);
 
-  const [strokeColor, setStrokeColor] = useState(annotation.style.strokeColor || '#64748B');
-  const [borderOpacity, setBorderOpacity] = useState<number>(annotation.style.borderOpacity ?? 1);
+  const [strokeColor, setStrokeColor] = useState(annotation.style.strokeColor || 'transparent');
+  const [borderOpacity, setBorderOpacity] = useState<number>(annotation.style.borderOpacity ?? 0);
   const [strokeWidth, setStrokeWidth] = useState<number>(annotation.style.strokeWidth ?? 1);
   const [lineStyle, setLineStyle] = useState<LineStyle>(annotation.style.lineStyle || 'solid');
 
-  const [fillColor, setFillColor] = useState(annotation.style.fillColor || '#FFFFFF');
-  const [fillOpacity, setFillOpacity] = useState<number>(annotation.style.fillOpacity ?? 1);
+  const [fillColor, setFillColor] = useState(annotation.style.fillColor || 'transparent');
+  const [fillOpacity, setFillOpacity] = useState<number>(annotation.style.fillOpacity ?? 0);
 
   const [textAlign, setTextAlign] = useState<TextAlignment>(
     annotation.style.textAlign || annotation.textAlign || 'left'
   );
-  const [verticalAlign, setVerticalAlign] = useState<TextVerticalAlign>(
-    annotation.style.verticalAlign || 'middle'
-  );
-  const [lineHeight, setLineHeight] = useState<number>(annotation.style.lineHeight ?? 1);
   const [multiline, setMultiline] = useState(Boolean(annotation.formField?.multiline));
   const [password, setPassword] = useState(Boolean(annotation.formField?.password));
   const [scrollLongText, setScrollLongText] = useState(
@@ -12039,33 +12102,105 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
   const [widthPt, setWidthPt] = useState<number>(Math.round(annotation.width * pw * 10) / 10);
   const [heightPt, setHeightPt] = useState<number>(Math.round(annotation.height * ph * 10) / 10);
 
+  const linkedOtherFieldsCount = useMemo(() => {
+    const trimmed = fieldName.trim();
+    if (!trimmed) return 0;
+    let count = 0;
+    for (const a of allAnnotations) {
+      if (a.id !== annotation.id && isFormFieldType(a.type) && (a.fieldName || '').trim() === trimmed) {
+        count++;
+      }
+    }
+    return count;
+  }, [allAnnotations, annotation.id, fieldName]);
+
+  const handleFieldNameChange = (nextName: string) => {
+    setFieldName(nextName);
+    if (mappingNameAutoSync) {
+      setMappingName(toExcelSafeMappingName(nextName));
+    }
+  };
+
+  const handleMappingNameChange = (nextMapName: string) => {
+    setMappingName(nextMapName);
+    setMappingNameAutoSync(false);
+  };
+
   const handleSave = () => {
     const parsedMax = parseInt(maxLengthStr.trim(), 10);
     const cleanMaxLen = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : undefined;
+    const defaultFallbackName = isRadio
+      ? 'RadioGroup_1'
+      : isCheckbox
+      ? 'Checkbox_1'
+      : isDropdown
+      ? 'Dropdown_1'
+      : isListbox
+      ? 'ListBox_1'
+      : 'TextField_1';
+    const cleanFieldName = fieldName.trim() || defaultFallbackName;
+    const cleanMappingName = mappingNameAutoSync
+      ? toExcelSafeMappingName(cleanFieldName)
+      : mappingName.trim() || undefined;
+
+    const cleanOptions: FormChoiceOption[] = choiceOptions.map((o, idx) => ({
+      label: o.label.trim() || `Option ${idx + 1}`,
+      exportValue: o.exportValue && o.exportValue.trim() ? o.exportValue.trim() : undefined,
+    }));
 
     const nextFormField: FormFieldConfig = {
       ...annotation.formField,
-      shrinkToFit,
-      multiline,
-      password,
+      tooltip: tooltip.trim() || undefined,
+      mappingName: cleanMappingName,
+      mappingNameAutoSync,
       readOnly,
       required,
-      scrollLongText,
-      comb: comb && Boolean(cleanMaxLen) && !multiline && !password,
-      maxLength: cleanMaxLen,
-      defaultValue,
+      ...(isCheckOrRadio
+        ? {
+            checked,
+            defaultChecked,
+            exportValue: exportValue.trim() || (isRadio ? 'Option_1' : 'Yes'),
+            markStyle,
+          }
+        : isChoiceField
+        ? {
+            shrinkToFit,
+            options: cleanOptions,
+            allowCustomText: isDropdown ? allowCustomText : false,
+            multiSelect: isListbox ? multiSelect : false,
+            selectedValues: isListbox
+              ? selectedValues
+              : valueText
+              ? [valueText]
+              : [],
+            defaultValue: isListbox ? (defaultSelectedValues[0] || '') : defaultValue,
+            defaultSelectedValues: isListbox
+              ? defaultSelectedValues
+              : defaultValue
+              ? [defaultValue]
+              : [],
+          }
+        : {
+            shrinkToFit,
+            multiline,
+            password,
+            scrollLongText,
+            comb: comb && Boolean(cleanMaxLen) && !multiline && !password,
+            maxLength: cleanMaxLen,
+            defaultValue,
+          }),
     };
 
     const nextStyle: AnnotationStyle = {
       ...annotation.style,
       fontFamily,
-      fontSize: Math.max(3, Math.min(72, fontSize)),
+      fontSize: shrinkToFit ? 0 : Math.max(3, Math.min(72, fontSize || 11)),
       fontWeight,
       fontStyle,
-      underline,
-      strikethrough,
+      underline: false,
+      strikethrough: false,
       textColor: textColor === 'transparent' ? '#0F172A' : textColor,
-      textOpacity,
+      textOpacity: 1,
       strokeColor,
       borderOpacity: strokeColor === 'transparent' ? 0 : borderOpacity,
       strokeWidth: Math.max(0, Math.min(12, strokeWidth)),
@@ -12073,19 +12208,28 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
       fillColor,
       fillOpacity: fillColor === 'transparent' ? 0 : fillOpacity,
       textAlign,
-      verticalAlign,
-      lineHeight: Math.max(0.8, Math.min(3, lineHeight)),
+      verticalAlign: isListbox || (!isChoiceField && multiline) ? 'top' : 'middle',
+      lineHeight: 1.15,
       opacity: 1,
     };
 
-    const nextW = Math.max(12 / pw, Math.min(1, Math.max(12, widthPt) / pw));
-    const nextH = Math.max(10 / ph, Math.min(1, Math.max(10, heightPt) / ph));
+    const minBoxPt = isCheckOrRadio ? 6 : 10;
+    const nextW = Math.max(minBoxPt / pw, Math.min(1, Math.max(minBoxPt, widthPt) / pw));
+    const nextH = Math.max(minBoxPt / ph, Math.min(1, Math.max(minBoxPt, heightPt) / ph));
     const nextX = Math.max(0, Math.min(1 - nextW, leftPt / pw));
     const nextY = Math.max(0, Math.min(1 - nextH, topPt / ph));
 
+    const resolvedText = isCheckOrRadio
+      ? ''
+      : isListbox
+      ? selectedValues[0] || ''
+      : cleanMaxLen && !isChoiceField
+      ? valueText.slice(0, cleanMaxLen)
+      : valueText;
+
     onSave({
-      fieldName: fieldName.trim() || 'TextField',
-      text: cleanMaxLen ? valueText.slice(0, cleanMaxLen) : valueText,
+      fieldName: cleanFieldName,
+      text: resolvedText,
       textAlign,
       x: nextX,
       y: nextY,
@@ -12097,8 +12241,18 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
     onClose();
   };
 
+  const modalTitle = isRadio
+    ? 'Radio Button Properties'
+    : isCheckbox
+    ? 'Checkbox Properties'
+    : isDropdown
+    ? 'Dropdown Properties'
+    : isListbox
+    ? 'List Box Properties'
+    : 'Text Field Properties';
+
   return (
-    <ModalShell title="Form Field Properties" onClose={onClose} maxWidth="max-w-lg">
+    <ModalShell title={modalTitle} onClose={onClose} maxWidth="max-w-lg">
       <div className="space-y-3">
         {/* Tabs */}
         <div className="flex items-center gap-1 border-b border-slate-200 -mx-4 px-4 pb-2">
@@ -12126,200 +12280,205 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
         </div>
 
         {/* Tab Body */}
-        <div className="min-h-[270px] space-y-3 pr-0.5">
+        <div className="min-h-[290px] space-y-3 pr-0.5">
           {activeTab === 'general' && (
             <div className="space-y-3">
-              <label className="block space-y-1">
-                <span className="text-[11px] font-semibold text-slate-700">Field Name</span>
+              {/* 1. Field Name (/T) */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-800">
+                    Field Name (<code className="text-[10px] font-mono text-slate-600">/T</code>) — Links Fields
+                  </span>
+                  {linkedOtherFieldsCount > 0 && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
+                      <Link2 className="w-3 h-3" />
+                      Linked with {linkedOtherFieldsCount} other field{linkedOtherFieldsCount === 1 ? '' : 's'}
+                    </span>
+                  )}
+                </div>
                 <input
                   type="text"
                   value={fieldName}
-                  onChange={(e) => setFieldName(e.target.value)}
+                  onChange={(e) => handleFieldNameChange(e.target.value)}
                   className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                  placeholder="e.g. FullName_1"
+                  placeholder={
+                    isRadio
+                      ? 'e.g. RadioGroup_1'
+                      : isCheckbox
+                      ? 'e.g. Checkbox_1'
+                      : isDropdown
+                      ? 'e.g. Dropdown_1'
+                      : isListbox
+                      ? 'e.g. ListBox_1'
+                      : 'e.g. TextField_1'
+                  }
                 />
-              </label>
+                <p className="text-[10px] text-slate-500 leading-snug">
+                  Fields with the same Field Name are linked (text/choice fields mirror values; radio buttons form a mutually exclusive group; checkboxes with the same Export Value sync together).
+                </p>
+              </div>
 
-              <label className="block space-y-1">
-                <span className="text-[11px] font-semibold text-slate-700">Current Text Value</span>
-                {multiline ? (
-                  <textarea
-                    rows={3}
-                    value={valueText}
-                    onChange={(e) => setValueText(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                  />
-                ) : (
-                  <input
-                    type="text"
-                    value={valueText}
-                    onChange={(e) => setValueText(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                  />
-                )}
-              </label>
-
-              <label className="block space-y-1">
-                <span className="text-[11px] font-semibold text-slate-700">Default Value</span>
+              {/* 2. Tooltip / Description (/TU) */}
+              <div className="space-y-1">
+                <span className="text-[11px] font-semibold text-slate-800 block">
+                  Tooltip / Description (<code className="text-[10px] font-mono text-slate-600">/TU</code>)
+                </span>
                 <input
                   type="text"
-                  value={defaultValue}
-                  onChange={(e) => setDefaultValue(e.target.value)}
-                  placeholder="Optional PDF default value"
+                  value={tooltip}
+                  onChange={(e) => setTooltip(e.target.value)}
                   className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  placeholder="Optional helper text shown on hover"
                 />
-              </label>
+                <p className="text-[10px] text-slate-500 leading-snug">
+                  Shown on hover and read by screen readers. Does not link fields.
+                </p>
+              </div>
 
+              {/* 3. Mapping / Export Name (/TM) */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-800">
+                    Mapping / Export Name (<code className="text-[10px] font-mono text-slate-600">/TM</code>)
+                  </span>
+                  {mappingNameAutoSync && (
+                    <span className="text-[10px] text-slate-400 font-medium">Auto-synced from Field Name</span>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  value={mappingName}
+                  onChange={(e) => handleMappingNameChange(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  placeholder="e.g. Full_Name_1"
+                />
+                <p className="text-[10px] text-slate-500 leading-snug">
+                  Column name used when exporting form data to Excel/spreadsheets. Does not link fields.
+                </p>
+              </div>
+
+              {/* Field Flags */}
               <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
                 <div className="text-[11px] font-semibold text-slate-700">Field Flags</div>
-                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={readOnly}
-                    onChange={(e) => setReadOnly(e.target.checked)}
-                    className="accent-blue-600"
-                  />
-                  <span>Read-only (prevent typing)</span>
-                </label>
-                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={required}
-                    onChange={(e) => setRequired(e.target.checked)}
-                    className="accent-blue-600"
-                  />
-                  <span>Required field</span>
-                </label>
+                <div className="flex items-center gap-6">
+                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={readOnly}
+                      onChange={(e) => setReadOnly(e.target.checked)}
+                      className="accent-blue-600"
+                    />
+                    <span>Read-Only</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={required}
+                      onChange={(e) => setRequired(e.target.checked)}
+                      className="accent-blue-600"
+                    />
+                    <span>Required</span>
+                  </label>
+                </div>
               </div>
             </div>
           )}
 
           {activeTab === 'appearance' && (
             <div className="space-y-3">
-              {/* Auto-Shrink highlighted control */}
-              <div className="p-2.5 rounded-md bg-blue-50/70 border border-blue-200 space-y-1">
-                <label className="flex items-center gap-2 text-xs font-semibold text-slate-900 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={shrinkToFit}
-                    onChange={(e) => setShrinkToFit(e.target.checked)}
-                    className="accent-blue-600"
-                  />
-                  <span>Shrink text size to fit the form field</span>
-                </label>
-                <p className="text-[10px] text-slate-600 pl-5 leading-snug">
-                  Automatically scales down the text inside this box so long entries fit cleanly inside the field bounds without clipping (uses font size below as upper limit).
-                </p>
-              </div>
+              {!isCheckOrRadio && (
+                <>
+                  {/* Auto-Shrink highlighted control */}
+                  <div className="p-2.5 rounded-md bg-blue-50/70 border border-blue-200 space-y-1">
+                    <label className="flex items-center gap-2 text-xs font-semibold text-slate-900 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={shrinkToFit}
+                        onChange={(e) => setShrinkToFit(e.target.checked)}
+                        className="accent-blue-600"
+                      />
+                      <span>Auto font size (Shrink text size to fit the form field)</span>
+                    </label>
+                    <p className="text-[10px] text-slate-600 pl-5 leading-snug">
+                      Automatically scales down the text inside this box so long entries fit cleanly inside the field bounds without clipping (PDF <code className="font-mono">0 Tf</code>).
+                    </p>
+                  </div>
 
-              {/* Font Controls */}
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="block space-y-1">
-                  <span className="text-[11px] font-semibold text-slate-700">Font Family</span>
-                  <select
-                    value={fontFamily}
-                    onChange={(e) => setFontFamily(e.target.value)}
-                    className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded bg-white focus:outline-none focus:border-blue-500"
-                  >
-                    <option value={STANDARD_PDF_FONT_HELVETICA}>Helvetica / Sans</option>
-                    <option value={STANDARD_PDF_FONT_TIMES}>Times New Roman / Serif</option>
-                    <option value={STANDARD_PDF_FONT_COURIER}>Courier / Monospace</option>
-                  </select>
-                </label>
+                  {/* Font Controls */}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-700">Font Family</span>
+                      <select
+                        value={fontFamily}
+                        onChange={(e) => setFontFamily(e.target.value)}
+                        className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded bg-white focus:outline-none focus:border-blue-500"
+                      >
+                        <option value={STANDARD_PDF_FONT_HELVETICA}>Helvetica / Sans</option>
+                        <option value={STANDARD_PDF_FONT_TIMES}>Times New Roman / Serif</option>
+                        <option value={STANDARD_PDF_FONT_COURIER}>Courier / Monospace</option>
+                      </select>
+                    </label>
 
-                <label className="block space-y-1">
-                  <span className="text-[11px] font-semibold text-slate-700">
-                    {shrinkToFit ? 'Max Font Size (pt)' : 'Font Size (pt)'}
-                  </span>
-                  <input
-                    type="number"
-                    min={4}
-                    max={72}
-                    step={0.5}
-                    value={fontSize}
-                    onChange={(e) => {
-                      const n = parseFloat(e.target.value);
-                      if (Number.isFinite(n)) setFontSize(n);
-                    }}
-                    className="w-full px-2 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                  />
-                </label>
-              </div>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-700">
+                        {shrinkToFit ? 'Max Font Size (pt)' : 'Font Size (pt)'}
+                      </span>
+                      <input
+                        type="number"
+                        min={4}
+                        max={72}
+                        step={0.5}
+                        value={fontSize || 11}
+                        onChange={(e) => {
+                          const n = parseFloat(e.target.value);
+                          if (Number.isFinite(n)) setFontSize(n);
+                        }}
+                        className="w-full px-2 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                      />
+                    </label>
+                  </div>
 
-              {/* Font Style Buttons */}
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11px] font-semibold text-slate-700 mr-1">Text Style:</span>
-                <button
-                  type="button"
-                  onClick={() => setFontWeight((w) => (w === 'bold' ? 'normal' : 'bold'))}
-                  className={`px-2.5 py-1 text-xs font-bold rounded border ${
-                    fontWeight === 'bold'
-                      ? 'bg-blue-50 border-blue-500 text-blue-700'
-                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  B
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setFontStyle((s) => (s === 'italic' ? 'normal' : 'italic'))}
-                  className={`px-2.5 py-1 text-xs italic font-serif rounded border ${
-                    fontStyle === 'italic'
-                      ? 'bg-blue-50 border-blue-500 text-blue-700'
-                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  I
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setUnderline((u) => !u)}
-                  className={`px-2.5 py-1 text-xs underline rounded border ${
-                    underline
-                      ? 'bg-blue-50 border-blue-500 text-blue-700'
-                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  U
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStrikethrough((s) => !s)}
-                  className={`px-2.5 py-1 text-xs line-through rounded border ${
-                    strikethrough
-                      ? 'bg-blue-50 border-blue-500 text-blue-700'
-                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  S
-                </button>
-              </div>
+                  {/* Font Style Buttons (Bold & Italic only — 1:1 AcroForm parity) */}
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-slate-700 mr-1">Text Style:</span>
+                    <button
+                      type="button"
+                      onClick={() => setFontWeight((w) => (w === 'bold' ? 'normal' : 'bold'))}
+                      className={`px-2.5 py-1 text-xs font-bold rounded border ${
+                        fontWeight === 'bold'
+                          ? 'bg-blue-50 border-blue-500 text-blue-700'
+                          : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      B
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFontStyle((s) => (s === 'italic' ? 'normal' : 'italic'))}
+                      className={`px-2.5 py-1 text-xs italic font-serif rounded border ${
+                        fontStyle === 'italic'
+                          ? 'bg-blue-50 border-blue-500 text-blue-700'
+                          : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      I
+                    </button>
+                  </div>
+                </>
+              )}
 
-              {/* Text Color & Opacity */}
+              {/* Text / Mark Color */}
               <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-slate-700">Text Color</span>
+                  <span className="text-[11px] font-semibold text-slate-700">
+                    {isCheckOrRadio ? 'Check / Mark Color' : 'Text Color'}
+                  </span>
                   <MsPaintColorPicker
-                    label="Text Color"
+                    label={isCheckOrRadio ? 'Mark Color' : 'Text Color'}
                     value={textColor}
                     presets={['#0F172A', '#1D4ED8', '#DC2626', '#16A34A', '#475569']}
                     onChange={(c) => setTextColor(c)}
                   />
-                </div>
-                <div className="flex items-center gap-3">
-                  <span className="text-[11px] text-slate-600 w-24 shrink-0">Text Opacity</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={textOpacity}
-                    onChange={(e) => setTextOpacity(parseFloat(e.target.value))}
-                    className="flex-1 accent-blue-600 h-1.5 cursor-pointer"
-                  />
-                  <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
-                    {Math.round(textOpacity * 100)}%
-                  </span>
                 </div>
               </div>
 
@@ -12422,110 +12581,404 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
 
           {activeTab === 'options' && (
             <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="block space-y-1">
-                  <span className="text-[11px] font-semibold text-slate-700">Horizontal Align</span>
-                  <select
-                    value={textAlign}
-                    onChange={(e) => setTextAlign(e.target.value as TextAlignment)}
-                    className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded bg-white focus:outline-none focus:border-blue-500"
-                  >
-                    <option value="left">Left</option>
-                    <option value="center">Center</option>
-                    <option value="right">Right</option>
-                  </select>
-                </label>
+              {isCheckOrRadio ? (
+                <>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-700">Mark Style</span>
+                      <select
+                        value={markStyle}
+                        onChange={(e) => setMarkStyle(e.target.value as FormCheckMarkStyle)}
+                        className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded bg-white focus:outline-none focus:border-blue-500"
+                      >
+                        {CHECK_MARK_STYLE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
 
-                <label className="block space-y-1">
-                  <span className="text-[11px] font-semibold text-slate-700">Vertical Align</span>
-                  <select
-                    value={verticalAlign}
-                    onChange={(e) => setVerticalAlign(e.target.value as TextVerticalAlign)}
-                    className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded bg-white focus:outline-none focus:border-blue-500"
-                  >
-                    <option value="top">Top</option>
-                    <option value="middle">Middle</option>
-                    <option value="bottom">Bottom</option>
-                  </select>
-                </label>
-              </div>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-700">Export Value</span>
+                      <input
+                        type="text"
+                        value={exportValue}
+                        onChange={(e) => setExportValue(e.target.value)}
+                        placeholder={isRadio ? 'Option_1' : 'Yes'}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                      />
+                    </label>
+                  </div>
+                  <p className="text-[10px] text-slate-500 leading-snug">
+                    {isRadio
+                      ? 'Radio buttons with the same Field Name form an exclusive group; each choice in the group should have its own Export Value (e.g. Option_1, Option_2).'
+                      : 'Checkboxes with the same Field Name and Export Value will mirror their checked state.'}
+                  </p>
 
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="block space-y-1">
-                  <span className="text-[11px] font-semibold text-slate-700">Character Limit (MaxLen)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={10000}
-                    placeholder="Unlimited"
-                    value={maxLengthStr}
-                    onChange={(e) => setMaxLengthStr(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                  />
-                </label>
+                  <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                    <div className="text-[11px] font-semibold text-slate-700">State &amp; Defaults</div>
+                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => setChecked(e.target.checked)}
+                        className="accent-blue-600"
+                      />
+                      <span>Currently checked / selected</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={defaultChecked}
+                        onChange={(e) => setDefaultChecked(e.target.checked)}
+                        className="accent-blue-600"
+                      />
+                      <span>Checked by default (used when Reset / Clear Form is clicked)</span>
+                    </label>
+                  </div>
+                </>
+              ) : isChoiceField ? (
+                <>
+                  {/* Choice Options List Editor */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-slate-700">
+                        Choice Options (<code className="text-[10px] font-mono text-slate-600">/Opt</code>)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setChoiceOptions((prev) => [
+                            ...prev,
+                            { label: `Option ${prev.length + 1}` },
+                          ])
+                        }
+                        className="px-2 py-0.5 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded"
+                      >
+                        + Add Option
+                      </button>
+                    </div>
 
-                <label className="block space-y-1">
-                  <span className="text-[11px] font-semibold text-slate-700">Line Height</span>
-                  <input
-                    type="number"
-                    min={0.9}
-                    max={2.5}
-                    step={0.05}
-                    value={lineHeight}
-                    onChange={(e) => {
-                      const n = parseFloat(e.target.value);
-                      if (Number.isFinite(n)) setLineHeight(n);
-                    }}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                  />
-                </label>
-              </div>
+                    <div className="max-h-40 overflow-y-auto border border-slate-200 rounded-md divide-y divide-slate-100 bg-white">
+                      {choiceOptions.length === 0 ? (
+                        <div className="p-3 text-center text-xs text-slate-400">
+                          No options yet. Click &ldquo;+ Add Option&rdquo; to add choices.
+                        </div>
+                      ) : (
+                        choiceOptions.map((opt, idx) => {
+                          const optVal = opt.exportValue || opt.label;
+                          const isDefaultOpt = isListbox
+                            ? defaultSelectedValues.includes(optVal) || defaultSelectedValues.includes(opt.label)
+                            : defaultValue === optVal || defaultValue === opt.label;
+                          return (
+                            <div key={idx} className="flex items-center gap-1.5 p-1.5 text-xs">
+                              <input
+                                type="text"
+                                value={opt.label}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setChoiceOptions((prev) =>
+                                    prev.map((item, i) => (i === idx ? { ...item, label: val } : item))
+                                  );
+                                }}
+                                placeholder="Item Label"
+                                className="flex-1 min-w-0 px-2 py-1 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                              />
+                              <input
+                                type="text"
+                                value={opt.exportValue || ''}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setChoiceOptions((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, exportValue: val || undefined } : item
+                                    )
+                                  );
+                                }}
+                                placeholder="Export value (optional)"
+                                className="w-36 px-2 py-1 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                              />
+                              <button
+                                type="button"
+                                title={isDefaultOpt ? 'Default choice (click to unset)' : 'Set as default choice'}
+                                onClick={() => {
+                                  if (isListbox) {
+                                    if (isDefaultOpt) {
+                                      setDefaultSelectedValues((prev) =>
+                                        prev.filter((v) => v !== optVal && v !== opt.label)
+                                      );
+                                    } else {
+                                      setDefaultSelectedValues((prev) =>
+                                        multiSelect ? [...prev, optVal] : [optVal]
+                                      );
+                                    }
+                                  } else {
+                                    setDefaultValue(isDefaultOpt ? '' : optVal);
+                                  }
+                                }}
+                                className={`px-1.5 py-1 text-[10px] font-semibold rounded border ${
+                                  isDefaultOpt
+                                    ? 'bg-blue-600 text-white border-blue-600'
+                                    : 'bg-slate-50 text-slate-600 border-slate-300 hover:bg-slate-100'
+                                }`}
+                              >
+                                Def
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                title="Move Up"
+                                onClick={() =>
+                                  setChoiceOptions((prev) => {
+                                    if (idx === 0) return prev;
+                                    const copy = [...prev];
+                                    const tmp = copy[idx - 1];
+                                    copy[idx - 1] = copy[idx];
+                                    copy[idx] = tmp;
+                                    return copy;
+                                  })
+                                }
+                                className="px-1.5 py-1 text-slate-600 hover:bg-slate-100 rounded disabled:opacity-30"
+                              >
+                                &uarr;
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === choiceOptions.length - 1}
+                                title="Move Down"
+                                onClick={() =>
+                                  setChoiceOptions((prev) => {
+                                    if (idx >= prev.length - 1) return prev;
+                                    const copy = [...prev];
+                                    const tmp = copy[idx + 1];
+                                    copy[idx + 1] = copy[idx];
+                                    copy[idx] = tmp;
+                                    return copy;
+                                  })
+                                }
+                                className="px-1.5 py-1 text-slate-600 hover:bg-slate-100 rounded disabled:opacity-30"
+                              >
+                                &darr;
+                              </button>
+                              <button
+                                type="button"
+                                title="Remove Option"
+                                onClick={() =>
+                                  setChoiceOptions((prev) => prev.filter((_, i) => i !== idx))
+                                }
+                                className="px-1.5 py-1 text-red-600 hover:bg-red-50 rounded"
+                              >
+                                &times;
+                              </button>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
 
-              <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
-                <div className="text-[11px] font-semibold text-slate-700">Text Behavior</div>
-                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={multiline}
-                    onChange={(e) => {
-                      setMultiline(e.target.checked);
-                      if (e.target.checked) setVerticalAlign('top');
-                    }}
-                    className="accent-blue-600"
-                  />
-                  <span>Multi-line text wrapping</span>
-                </label>
-                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={scrollLongText}
-                    onChange={(e) => setScrollLongText(e.target.checked)}
-                    className="accent-blue-600"
-                  />
-                  <span>Scroll long text</span>
-                </label>
-                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={password}
-                    onChange={(e) => setPassword(e.target.checked)}
-                    className="accent-blue-600"
-                  />
-                  <span>Password masking (hide entered characters)</span>
-                </label>
-                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={comb}
-                    disabled={multiline || password || !maxLengthStr.trim()}
-                    onChange={(e) => setComb(e.target.checked)}
-                    className="accent-blue-600 disabled:opacity-40"
-                  />
-                  <span className={multiline || password || !maxLengthStr.trim() ? 'text-slate-400' : ''}>
-                    Comb of characters (requires MaxLen)
-                  </span>
-                </label>
-              </div>
+                  {/* Choice Behavior & Current Value */}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-700">Horizontal Align</span>
+                      <select
+                        value={textAlign}
+                        onChange={(e) => setTextAlign(e.target.value as TextAlignment)}
+                        className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded bg-white focus:outline-none focus:border-blue-500"
+                      >
+                        <option value="left">Left</option>
+                        <option value="center">Center</option>
+                        <option value="right">Right</option>
+                      </select>
+                    </label>
+
+                    {isDropdown ? (
+                      <label className="block space-y-1">
+                        <span className="text-[11px] font-semibold text-slate-700">Current Selected Value</span>
+                        {allowCustomText ? (
+                          <input
+                            type="text"
+                            value={valueText}
+                            onChange={(e) => setValueText(e.target.value)}
+                            placeholder="Select or type custom value"
+                            className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                          />
+                        ) : (
+                          <select
+                            value={valueText}
+                            onChange={(e) => setValueText(e.target.value)}
+                            className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded bg-white focus:outline-none focus:border-blue-500"
+                          >
+                            <option value="">(None)</option>
+                            {choiceOptions.map((o, i) => {
+                              const val = o.exportValue || o.label;
+                              return (
+                                <option key={i} value={val}>
+                                  {o.label}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        )}
+                      </label>
+                    ) : (
+                      <div className="space-y-1">
+                        <span className="text-[11px] font-semibold text-slate-700 block">
+                          Selected ({selectedValues.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedValues([])}
+                          className="px-2.5 py-1.5 text-xs text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded"
+                        >
+                          Clear Current Selection
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                    <div className="text-[11px] font-semibold text-slate-700">Choice Behavior</div>
+                    {isDropdown && (
+                      <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={allowCustomText}
+                          onChange={(e) => setAllowCustomText(e.target.checked)}
+                          className="accent-blue-600"
+                        />
+                        <span>Allow user to enter custom text (<code className="font-mono">Edit</code> flag)</span>
+                      </label>
+                    )}
+                    {isListbox && (
+                      <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={multiSelect}
+                          onChange={(e) => {
+                            const nextMulti = e.target.checked;
+                            setMultiSelect(nextMulti);
+                            if (!nextMulti && selectedValues.length > 1) {
+                              setSelectedValues([selectedValues[0]]);
+                            }
+                            if (!nextMulti && defaultSelectedValues.length > 1) {
+                              setDefaultSelectedValues([defaultSelectedValues[0]]);
+                            }
+                          }}
+                          className="accent-blue-600"
+                        />
+                        <span>Allow multiple selection (<code className="font-mono">MultiSelect</code> flag)</span>
+                      </label>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-700">Current Text Value</span>
+                    {multiline ? (
+                      <textarea
+                        rows={2}
+                        value={valueText}
+                        onChange={(e) => setValueText(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                      />
+                    ) : (
+                      <input
+                        type="text"
+                        value={valueText}
+                        onChange={(e) => setValueText(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                      />
+                    )}
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-700">
+                      Default Value (<code className="text-[10px] font-mono text-slate-600">/DV</code>)
+                    </span>
+                    <input
+                      type="text"
+                      value={defaultValue}
+                      onChange={(e) => setDefaultValue(e.target.value)}
+                      placeholder="Optional PDF default value"
+                      className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-700">Horizontal Align</span>
+                      <select
+                        value={textAlign}
+                        onChange={(e) => setTextAlign(e.target.value as TextAlignment)}
+                        className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded bg-white focus:outline-none focus:border-blue-500"
+                      >
+                        <option value="left">Left</option>
+                        <option value="center">Center</option>
+                        <option value="right">Right</option>
+                      </select>
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-700">Character Limit (MaxLen)</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10000}
+                        placeholder="Unlimited"
+                        value={maxLengthStr}
+                        onChange={(e) => setMaxLengthStr(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                    <div className="text-[11px] font-semibold text-slate-700">Text Behavior</div>
+                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={multiline}
+                        onChange={(e) => setMultiline(e.target.checked)}
+                        className="accent-blue-600"
+                      />
+                      <span>Multi-line text wrapping</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={scrollLongText}
+                        onChange={(e) => setScrollLongText(e.target.checked)}
+                        className="accent-blue-600"
+                      />
+                      <span>Scroll long text</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={password}
+                        onChange={(e) => setPassword(e.target.checked)}
+                        className="accent-blue-600"
+                      />
+                      <span>Password masking (hide entered characters)</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={comb}
+                        disabled={multiline || password || !maxLengthStr.trim()}
+                        onChange={(e) => setComb(e.target.checked)}
+                        className="accent-blue-600 disabled:opacity-40"
+                      />
+                      <span className={multiline || password || !maxLengthStr.trim() ? 'text-slate-400' : ''}>
+                        Comb of characters (requires MaxLen)
+                      </span>
+                    </label>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
@@ -12565,7 +13018,7 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                   <span className="text-[11px] font-semibold text-slate-700">Width (pt)</span>
                   <input
                     type="number"
-                    min={12}
+                    min={isCheckOrRadio ? 6 : 12}
                     step={0.5}
                     value={widthPt}
                     onChange={(e) => {
@@ -12579,7 +13032,7 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                   <span className="text-[11px] font-semibold text-slate-700">Height (pt)</span>
                   <input
                     type="number"
-                    min={10}
+                    min={isCheckOrRadio ? 6 : 10}
                     step={0.5}
                     value={heightPt}
                     onChange={(e) => {

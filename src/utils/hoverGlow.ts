@@ -170,6 +170,10 @@ export function getAnnotationHoverGlowMetrics(
     annot.type === 'callout' ||
     annot.type === 'typewriter' ||
     annot.type === 'form-textfield' ||
+    annot.type === 'form-checkbox' ||
+    annot.type === 'form-radio' ||
+    annot.type === 'form-dropdown' ||
+    annot.type === 'form-listbox' ||
     annot.type === 'image-stamp';
 
   return computeHoverGlowMetrics(

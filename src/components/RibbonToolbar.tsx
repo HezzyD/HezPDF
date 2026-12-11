@@ -80,6 +80,9 @@ import {
   Save,
   BookmarkCheck,
   Eraser,
+  CheckSquare,
+  CircleDot,
+  Plus,
 } from 'lucide-react';
 import {
   AlignOperation,
@@ -107,6 +110,9 @@ import {
   TextListType,
   TextSelectCopyFormat,
   ToolCapLinkSettingsMap,
+  FormCheckMarkStyle,
+  FormChoiceOption,
+  FormFieldConfig,
   FormModeOtherMarkupsMode,
   ToolId,
   ToolLineCapListMap,
@@ -150,10 +156,13 @@ import {
   QUICK_TEXT_COLORS,
   formatToolOrTypeLabel,
   getStrokeDashArray,
+  isFormFieldType,
   isLineCapToolOrType,
   isStylePropertyValidForType,
+  isTextCapableFormFieldType,
   isTextCapableToolOrType,
   normalizeToStandardPdfFontFamily,
+  toExcelSafeMappingName,
 } from '../utils/styleCapabilities';
 import { PresetShapePreview } from './PresetShapePreview';
 import { getStampSymbolById, stampColorToRgba } from '../utils/stampSymbols';
@@ -296,6 +305,8 @@ interface RibbonToolbarProps {
   onChangeTempFormFieldColor?: (color: string) => void;
   formModeOtherMarkupsMode?: FormModeOtherMarkupsMode;
   onChangeFormModeOtherMarkupsMode?: (mode: FormModeOtherMarkupsMode) => void;
+  activeRadioGroupName?: string;
+  onStartNewRadioGroup?: () => void;
   onFutureButtonClick?: () => void;
   onOpenEmailModal?: () => void;
   viewHistory?: ViewHistoryEntry[];
@@ -315,6 +326,11 @@ interface RibbonToolbarProps {
   onToggleUsePrintMarginsAsDefault?: (useAsDefault: boolean) => void;
   activePrinterMarginInfo?: ActivePrinterMarginInfo | null;
   onOpenPrintMarginSettings?: () => void;
+  allAnnotations?: PdfAnnotation[];
+  focusedFillFormField?: PdfAnnotation | null;
+  onUpdateFormFieldAnnotation?: (id: string, patch: Partial<PdfAnnotation>) => void;
+  onOpenFormFieldPropertiesModal?: (id: string) => void;
+  onRequestApplyFormTextFormattingToAll?: (sourceAnnotId: string) => void;
 }
 
 interface LargeButtonProps {
@@ -888,7 +904,7 @@ function getContextRelevance(
       : activeTool === 'textbox';
   const showDistanceScale = has(['distance']);
   const showFieldName =
-    selectedAnnotations.length === 1 && selectedAnnotations[0].type === 'form-textfield';
+    selectedAnnotations.length === 1 && isFormFieldType(selectedAnnotations[0].type);
 
   const contextLabel =
     selectedAnnotations.length > 1
@@ -1029,6 +1045,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onChangeTempFormFieldColor,
   formModeOtherMarkupsMode = 'locked',
   onChangeFormModeOtherMarkupsMode,
+  activeRadioGroupName = 'RadioGroup_1',
+  onStartNewRadioGroup,
   onFutureButtonClick,
   onOpenEmailModal,
   viewHistory = [],
@@ -1048,6 +1066,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onToggleUsePrintMarginsAsDefault,
   activePrinterMarginInfo,
   onOpenPrintMarginSettings,
+  allAnnotations = [],
+  focusedFillFormField = null,
+  onUpdateFormFieldAnnotation,
+  onOpenFormFieldPropertiesModal,
+  onRequestApplyFormTextFormattingToAll,
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -1109,6 +1132,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [textColorPos, setTextColorPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [fieldColorOpen, setFieldColorOpen] = useState(false);
   const [fieldColorPos, setFieldColorPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [formChoicesOpen, setFormChoicesOpen] = useState(false);
+  const [formChoicesPos, setFormChoicesPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [newChoiceLabelDraft, setNewChoiceLabelDraft] = useState('');
+  const [newChoiceExportDraft, setNewChoiceExportDraft] = useState('');
   const [spacingOpen, setSpacingOpen] = useState(false);
   const [spacingPos, setSpacingPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [caseOpen, setCaseOpen] = useState(false);
@@ -1187,6 +1214,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const textColorMenuRef = useRef<HTMLDivElement | null>(null);
   const fieldColorRef = useRef<HTMLDivElement | null>(null);
   const fieldColorMenuRef = useRef<HTMLDivElement | null>(null);
+  const formChoicesRef = useRef<HTMLDivElement | null>(null);
+  const formChoicesMenuRef = useRef<HTMLDivElement | null>(null);
   const spacingRef = useRef<HTMLDivElement | null>(null);
   const spacingMenuRef = useRef<HTMLDivElement | null>(null);
   const caseRef = useRef<HTMLDivElement | null>(null);
@@ -1412,6 +1441,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     moreTextOpen ||
     textColorOpen ||
     fieldColorOpen ||
+    formChoicesOpen ||
     spacingOpen ||
     caseOpen ||
     lineWidthOpen ||
@@ -1502,6 +1532,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         !fieldColorMenuRef.current?.contains(target)
       ) {
         setFieldColorOpen(false);
+      }
+      if (
+        formChoicesOpen &&
+        !formChoicesRef.current?.contains(target) &&
+        !formChoicesMenuRef.current?.contains(target)
+      ) {
+        setFormChoicesOpen(false);
       }
       if (
         spacingOpen &&
@@ -1623,6 +1660,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setMoreTextOpen(false);
         setTextColorOpen(false);
         setFieldColorOpen(false);
+        setFormChoicesOpen(false);
         setSpacingOpen(false);
         setCaseOpen(false);
         setLineWidthOpen(false);
@@ -1657,6 +1695,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     moreTextOpen,
     textColorOpen,
     fieldColorOpen,
+    formChoicesOpen,
     spacingOpen,
     caseOpen,
     lineWidthOpen,
@@ -1684,6 +1723,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     setCapAdvOpen(false);
     setAutoGrowMarginOpen(false);
     setFieldColorOpen(false);
+    setFormChoicesOpen(false);
     if (skipNextStampDropCloseRef.current) {
       skipNextStampDropCloseRef.current = false;
     } else {
@@ -1752,7 +1792,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     };
   };
 
-  const ctx = getContextRelevance(selectedAnnotations, activeTool);
+  const activeFillFormField =
+    !isFormMode &&
+    selectedAnnotations.length === 0 &&
+    focusedFillFormField &&
+    isTextCapableFormFieldType(focusedFillFormField.type)
+      ? focusedFillFormField
+      : null;
+
+  const effectiveSelectedAnnotations = activeFillFormField
+    ? [activeFillFormField]
+    : selectedAnnotations;
+
+  const ctx = getContextRelevance(effectiveSelectedAnnotations, activeTool);
   const singleSelected = selectedAnnotations.length === 1 ? selectedAnnotations[0] : null;
   const selectedCapAnnotations = selectedAnnotations.filter((a) => isLineCapToolOrType(a.type));
   const capScopeTools: ToolId[] =
@@ -1765,12 +1817,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const firstStrokeAnnot = selectedAnnotations.find((a) =>
     isStylePropertyValidForType(a.type, 'strokeWidth')
   );
-  const firstTextAnnot = selectedAnnotations.find((a) => isTextCapableToolOrType(a.type));
+  const firstTextAnnot = effectiveSelectedAnnotations.find((a) => isTextCapableToolOrType(a.type));
   const firstCapAnnot = selectedCapAnnotations[0];
 
   const effectiveStyle: AnnotationStyle = {
     ...DEFAULT_STYLE,
-    ...(singleSelected
+    ...(activeFillFormField
+      ? activeFillFormField.style
+      : singleSelected
       ? singleSelected.style
       : selectedAnnotations.length > 1
       ? {
@@ -1812,6 +1866,44 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       : activeStyle),
     ...(selectedAnnotations.length <= 1 && richTextRangeStyle ? richTextRangeStyle : {}),
   };
+
+  const applyRibbonStylePatch = (
+    patch: Partial<AnnotationStyle>,
+    formFieldPatch?: Partial<FormFieldConfig>
+  ) => {
+    if (activeFillFormField && onUpdateFormFieldAnnotation) {
+      onUpdateFormFieldAnnotation(activeFillFormField.id, {
+        style: { ...activeFillFormField.style, ...patch },
+        ...(formFieldPatch
+          ? { formField: { ...(activeFillFormField.formField || {}), ...formFieldPatch } }
+          : {}),
+      });
+      return;
+    }
+    if (
+      singleSelected &&
+      isFormFieldType(singleSelected.type) &&
+      formFieldPatch &&
+      onUpdateFormFieldAnnotation
+    ) {
+      onUpdateFormFieldAnnotation(singleSelected.id, {
+        style: { ...singleSelected.style, ...patch },
+        formField: { ...(singleSelected.formField || {}), ...formFieldPatch },
+      });
+      return;
+    }
+    onUpdateStyle(patch);
+    if (formFieldPatch && onUpdateFormFieldAnnotation && selectedAnnotations.length > 0) {
+      for (const a of selectedAnnotations) {
+        if (isFormFieldType(a.type)) {
+          onUpdateFormFieldAnnotation(a.id, {
+            formField: { ...(a.formField || {}), ...formFieldPatch },
+          });
+        }
+      }
+    }
+  };
+
   const selectedMeasureAnnot = selectedAnnotations.find((a) => a.type === 'distance');
   const effectiveDistanceScale = selectedMeasureAnnot?.distanceScale || distanceScale;
   const effectiveMeasureSettings: MeasureSettings = {
@@ -1845,7 +1937,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     }
     return activeTool;
   })();
-  const showSnapSettingsGroup = isSnapEligibleTool(snapToolKey);
+  const showSnapSettingsGroup = !activeFillFormField && isSnapEligibleTool(snapToolKey);
   const rawSnapSettings = toolSnapSettings[snapToolKey] || DEFAULT_TOOL_SNAP;
   const effectiveSnap = resolveEffectiveSnapConfig({
     tool: snapToolKey,
@@ -1858,6 +1950,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const supportsAngleSnap = isAngleSnapTool(snapToolKey);
 
   const formatTool: ToolId | null = (() => {
+    if (activeFillFormField) {
+      return activeFillFormField.type as ToolId;
+    }
     if (selectedAnnotations.length > 0) {
       const t = selectedAnnotations[0].type;
       if (t === 'signature') return 'signature';
@@ -1951,6 +2046,30 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           label: 'Text Field',
           title: 'Form Text Field — Click to activate, double-click to lock sticky mode',
         };
+      case 'form-checkbox':
+        return {
+          icon: <CheckSquare className="w-[17px] h-[17px]" />,
+          label: 'Checkbox',
+          title: 'Form Checkbox — Click to activate, double-click to lock sticky mode',
+        };
+      case 'form-radio':
+        return {
+          icon: <CircleDot className="w-[17px] h-[17px]" />,
+          label: 'Radio Button',
+          title: 'Form Radio Button — Click to activate, double-click to lock sticky mode',
+        };
+      case 'form-dropdown':
+        return {
+          icon: <ListCollapse className="w-[17px] h-[17px]" />,
+          label: 'Dropdown',
+          title: 'Form Dropdown — Click to activate, double-click to lock sticky mode',
+        };
+      case 'form-listbox':
+        return {
+          icon: <List className="w-[17px] h-[17px]" />,
+          label: 'List Box',
+          title: 'Form List Box — Click to activate, double-click to lock sticky mode',
+        };
       case 'signature':
         return {
           icon: <PenTool className="w-[17px] h-[17px]" />,
@@ -1974,13 +2093,28 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       ? selectedAnnotations.every((a) => a.type === 'signature')
       : formatTool === 'signature';
 
-  const isOnlyFormTextField =
-    selectedAnnotations.length > 0
-      ? selectedAnnotations.every((a) => a.type === 'form-textfield')
-      : formatTool === 'form-textfield';
+  const isOnlyFormTextField = activeFillFormField
+    ? true
+    : selectedAnnotations.length > 0
+    ? selectedAnnotations.every((a) => isTextCapableFormFieldType(a.type))
+    : Boolean(formatTool && isTextCapableFormFieldType(formatTool));
 
-  const formatDisabled = !ctx.hasContext && selectedAnnotations.length === 0;
-  const colorPresetsDisabled = formatDisabled || isSignatureSelected;
+  const isFormCheckboxOrRadio =
+    selectedAnnotations.length > 0
+      ? selectedAnnotations.every((a) => a.type === 'form-checkbox' || a.type === 'form-radio')
+      : formatTool === 'form-checkbox' || formatTool === 'form-radio';
+
+  const targetFormTextAnnot =
+    activeFillFormField ||
+    (singleSelected && isTextCapableFormFieldType(singleSelected.type) ? singleSelected : null);
+
+  const isAutoFontSize =
+    isOnlyFormTextField &&
+    (Boolean(targetFormTextAnnot?.formField?.shrinkToFit) ||
+      (targetFormTextAnnot ? targetFormTextAnnot.style.fontSize === 0 : effectiveStyle.fontSize === 0));
+
+  const formatDisabled = !ctx.hasContext && effectiveSelectedAnnotations.length === 0;
+  const colorPresetsDisabled = formatDisabled || isSignatureSelected || Boolean(activeFillFormField);
   const selCount = selectedAnnotations.length;
   const canSingleArrange = selCount >= 1;
   const canMultiAlign = selCount >= 2;
@@ -5248,9 +5382,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             </div>
 
             {/* 2. BORDER & FILL SECTION — Dense 2-High Tool-Specific Presets + Color Palette Modal Trigger */}
-            {formatTool !== 'signature' && formatTool !== 'stamp' && (
+            {!activeFillFormField && formatTool !== 'signature' && formatTool !== 'stamp' && (
               <RibbonGroup
-                label={formatTool === 'form-textfield' ? 'Text Presets' : 'Border & Fill'}
+                label={
+                  formatTool && isTextCapableFormFieldType(formatTool)
+                    ? 'Text Presets'
+                    : 'Border & Fill'
+                }
                 compact
               >
                 <div
@@ -5962,7 +6100,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 type="button"
                                 style={{ fontFamily: f.value }}
                                 onClick={() => {
-                                  onUpdateStyle({ fontFamily: f.value });
+                                  applyRibbonStylePatch({ fontFamily: f.value });
                                   setFontDropOpen(false);
                                 }}
                                 className={`w-full px-2.5 py-1.5 text-left text-xs hover:bg-blue-50 hover:text-blue-700 ${
@@ -5979,19 +6117,26 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         </OverlayPortal>
                       </div>
 
-                      {/* Font Size: ALargeSmall icon + point-size dropdown */}
+                      {/* Font Size: ALargeSmall icon + point-size dropdown (includes Auto for form fields) */}
                       <div className="flex items-center gap-1 bg-white border border-slate-300 rounded px-1.5 h-[24px]">
                         <ALargeSmall className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                         <select
                           aria-label="Font Size"
                           disabled={formatDisabled}
-                          value={currentFontSizeVal}
+                          value={isAutoFontSize ? 'auto' : currentFontSizeVal}
                           onChange={(e) => {
                             const raw = e.target.value;
                             if (!raw) return;
-                            const nextSz = Number(raw);
-                            if (Number.isFinite(nextSz) && nextSz > 0) {
-                              onUpdateStyle({ fontSize: nextSz });
+                            if (raw === 'auto') {
+                              applyRibbonStylePatch({ fontSize: 0 }, { shrinkToFit: true });
+                            } else {
+                              const nextSz = Number(raw);
+                              if (Number.isFinite(nextSz) && nextSz > 0) {
+                                applyRibbonStylePatch(
+                                  { fontSize: nextSz },
+                                  isOnlyFormTextField ? { shrinkToFit: false } : undefined
+                                );
+                              }
                             }
                             e.currentTarget.blur();
                             onRestoreRichTextFocus?.();
@@ -6003,9 +6148,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               Mixed
                             </option>
                           )}
-                          {!isMixedFontSize && !hasExactFontSizeOption && (
-                            <option value={currentFontSizeVal}>{currentFontSizeVal} pt</option>
+                          {isOnlyFormTextField && (
+                            <option value="auto">Auto</option>
                           )}
+                          {!isMixedFontSize &&
+                            !isAutoFontSize &&
+                            !hasExactFontSizeOption &&
+                            Number(currentFontSizeVal) > 0 && (
+                              <option value={currentFontSizeVal}>{currentFontSizeVal} pt</option>
+                            )}
                           {FONT_SIZE_OPTIONS.map((sz) => (
                             <option key={sz} value={sz}>
                               {sz} pt
@@ -6023,7 +6174,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         disabled={formatDisabled}
                         active={effectiveStyle.fontWeight === 'bold'}
                         onClick={() =>
-                          onUpdateStyle({
+                          applyRibbonStylePatch({
                             fontWeight: effectiveStyle.fontWeight === 'bold' ? 'normal' : 'bold',
                           })
                         }
@@ -6034,7 +6185,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         disabled={formatDisabled}
                         active={effectiveStyle.fontStyle === 'italic'}
                         onClick={() =>
-                          onUpdateStyle({
+                          applyRibbonStylePatch({
                             fontStyle: effectiveStyle.fontStyle === 'italic' ? 'normal' : 'italic',
                           })
                         }
@@ -6049,61 +6200,64 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         />
                       )}
 
-                      {/* Change Case Dropdown (moved between Underline and More) */}
-                      <div ref={caseRef} className="relative">
-                        <button
-                          type="button"
-                          disabled={formatDisabled}
-                          onClick={(e) => {
-                            setCasePos(computeFixedPos(e.currentTarget, 170));
-                            setCaseOpen((v) => !v);
-                          }}
-                          title="Change Case"
-                          className={`flex items-center justify-center gap-0.5 w-[30px] h-[24px] rounded transition-colors ${
-                            caseOpen
-                              ? 'bg-blue-100 text-blue-700'
-                              : 'text-slate-700 hover:bg-slate-100'
-                          }`}
-                        >
-                          <CaseSensitive className="w-3.5 h-3.5" />
-                          <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
-                        </button>
+                      {/* Change Case Dropdown */}
+                      {(!isOnlyFormTextField ||
+                        (!activeFillFormField && singleSelected?.type === 'form-textfield')) && (
+                        <div ref={caseRef} className="relative">
+                          <button
+                            type="button"
+                            disabled={formatDisabled}
+                            onClick={(e) => {
+                              setCasePos(computeFixedPos(e.currentTarget, 170));
+                              setCaseOpen((v) => !v);
+                            }}
+                            title="Change Case"
+                            className={`flex items-center justify-center gap-0.5 w-[30px] h-[24px] rounded transition-colors ${
+                              caseOpen
+                                ? 'bg-blue-100 text-blue-700'
+                                : 'text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            <CaseSensitive className="w-3.5 h-3.5" />
+                            <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
+                          </button>
 
-                        <OverlayPortal id="ribbon-case-menu" open={caseOpen}>
-                          {({ zIndex, bringToFront }) => (
-                            <div
-                              ref={caseMenuRef}
-                              data-ribbon-popover="true"
-                              onMouseDownCapture={handleToolbarMouseDownCapture}
-                              onPointerDownCapture={bringToFront}
-                              style={{ top: casePos.top, left: casePos.left, zIndex }}
-                              className="fixed w-44 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-xs"
-                            >
-                            {(
-                              [
-                                { mode: 'sentence', label: 'Sentence case.' },
-                                { mode: 'lower', label: 'lowercase' },
-                                { mode: 'upper', label: 'UPPERCASE' },
-                                { mode: 'title', label: 'Capitalize Each Word' },
-                                { mode: 'toggle', label: 'tOGGLE cASE' },
-                              ] as Array<{ mode: TextCaseMode; label: string }>
-                            ).map((item) => (
-                              <button
-                                key={item.mode}
-                                type="button"
-                                onClick={() => {
-                                  onChangeTextCase(item.mode);
-                                  setCaseOpen(false);
-                                }}
-                                className="w-full px-3 py-1.5 text-left text-slate-700 hover:bg-blue-50 hover:text-blue-700"
+                          <OverlayPortal id="ribbon-case-menu" open={caseOpen}>
+                            {({ zIndex, bringToFront }) => (
+                              <div
+                                ref={caseMenuRef}
+                                data-ribbon-popover="true"
+                                onMouseDownCapture={handleToolbarMouseDownCapture}
+                                onPointerDownCapture={bringToFront}
+                                style={{ top: casePos.top, left: casePos.left, zIndex }}
+                                className="fixed w-44 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-xs"
                               >
-                                {item.label}
-                              </button>
-                            ))}
-                          </div>
-                          )}
-                        </OverlayPortal>
-                      </div>
+                              {(
+                                [
+                                  { mode: 'sentence', label: 'Sentence case.' },
+                                  { mode: 'lower', label: 'lowercase' },
+                                  { mode: 'upper', label: 'UPPERCASE' },
+                                  { mode: 'title', label: 'Capitalize Each Word' },
+                                  { mode: 'toggle', label: 'tOGGLE cASE' },
+                                ] as Array<{ mode: TextCaseMode; label: string }>
+                              ).map((item) => (
+                                <button
+                                  key={item.mode}
+                                  type="button"
+                                  onClick={() => {
+                                    onChangeTextCase(item.mode);
+                                    setCaseOpen(false);
+                                  }}
+                                  className="w-full px-3 py-1.5 text-left text-slate-700 hover:bg-blue-50 hover:text-blue-700"
+                                >
+                                  {item.label}
+                                </button>
+                              ))}
+                            </div>
+                            )}
+                          </OverlayPortal>
+                        </div>
+                      )}
 
                       {/* "More" Text Styles Popover (compact single-icon button) */}
                       {!isOnlyFormTextField && (
@@ -6281,7 +6435,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     <button
                                       key={hex}
                                       type="button"
-                                      onClick={() => onUpdateStyle({ textColor: hex })}
+                                      onClick={() => applyRibbonStylePatch({ textColor: hex })}
                                       style={{ backgroundColor: hex }}
                                       className={`w-5 h-5 rounded border ${
                                         (effectiveStyle.textColor || '#0F172A').toUpperCase() === hex
@@ -6296,7 +6450,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   aria-label="Custom Text Color"
                                   value={effectiveStyle.textColor || '#0F172A'}
                                   onChange={(e) =>
-                                    onUpdateStyle({ textColor: e.target.value.toUpperCase() })
+                                    applyRibbonStylePatch({ textColor: e.target.value.toUpperCase() })
                                   }
                                   className="w-full h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white"
                                 />
@@ -6510,21 +6664,21 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         title="Align Text Left"
                         disabled={formatDisabled}
                         active={(effectiveStyle.textAlign || 'left') === 'left'}
-                        onClick={() => onUpdateStyle({ textAlign: 'left' })}
+                        onClick={() => applyRibbonStylePatch({ textAlign: 'left' })}
                       />
                       <IconToggleBtn
                         icon={<AlignCenter className="w-3.5 h-3.5" />}
                         title="Center Text"
                         disabled={formatDisabled}
                         active={effectiveStyle.textAlign === 'center'}
-                        onClick={() => onUpdateStyle({ textAlign: 'center' })}
+                        onClick={() => applyRibbonStylePatch({ textAlign: 'center' })}
                       />
                       <IconToggleBtn
                         icon={<AlignRight className="w-3.5 h-3.5" />}
                         title="Align Text Right"
                         disabled={formatDisabled}
                         active={effectiveStyle.textAlign === 'right'}
-                        onClick={() => onUpdateStyle({ textAlign: 'right' })}
+                        onClick={() => applyRibbonStylePatch({ textAlign: 'right' })}
                       />
                       {!isOnlyFormTextField && (
                         <>
@@ -6582,6 +6736,23 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     </div>
                   </div>
                 </RibbonGroup>
+
+                {targetFormTextAnnot && onRequestApplyFormTextFormattingToAll && (
+                  <RibbonGroup label="Form Text" isLast={!isFormMode}>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      title="Apply this text formatting to all text, dropdown, and list box fields on this form"
+                      onClick={() => onRequestApplyFormTextFormattingToAll(targetFormTextAnnot.id)}
+                      className="flex flex-col items-center justify-center gap-1 px-2.5 h-[60px] rounded-md border border-amber-300 bg-amber-50/80 hover:bg-amber-100 hover:border-amber-400 text-amber-900 transition-colors cursor-pointer shrink-0"
+                    >
+                      <Sparkles className="w-[17px] h-[17px] text-amber-600 shrink-0" />
+                      <span className="text-[10.5px] font-semibold leading-tight whitespace-nowrap">
+                        Apply to All
+                      </span>
+                    </button>
+                  </RibbonGroup>
+                )}
 
                 {ctx.showTextboxAutoGrow && (() => {
                   const selectedTextboxes = selectedAnnotations.filter((a) => a.type === 'textbox');
@@ -6877,21 +7048,699 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </>
             )}
 
-            {/* 7. FORM FIELD NAME (when single form-textfield selected) */}
-            {ctx.showFieldName && singleSelected && (
-              <RibbonGroup label="Form Field" isLast>
-                <label className="flex flex-col gap-1 text-[10px] font-medium text-slate-500 px-1">
-                  <span>Field Name</span>
-                  <input
-                    type="text"
-                    value={singleSelected.fieldName || ''}
-                    onChange={(e) => onUpdateFieldName(e.target.value)}
-                    placeholder="Field_Name"
-                    className="w-36 px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
-                  />
-                </label>
+            {/* 6B. CHECKBOX & RADIO MARK APPEARANCE (when checkbox or radio selected/active) */}
+            {isFormCheckboxOrRadio && (
+              <RibbonGroup label="Mark Style" isLast={!singleSelected}>
+                <div
+                  className={`flex flex-col justify-center gap-1 ${
+                    formatDisabled ? 'opacity-40 pointer-events-none' : ''
+                  }`}
+                >
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] font-medium text-slate-500 w-9 shrink-0">
+                      Symbol
+                    </span>
+                    <select
+                      aria-label="Mark Style"
+                      disabled={formatDisabled || !singleSelected}
+                      value={
+                        singleSelected?.formField?.markStyle ||
+                        (formatTool === 'form-radio' ? 'circle' : 'check')
+                      }
+                      onChange={(e) => {
+                        if (!singleSelected || !onUpdateFormFieldAnnotation) return;
+                        onUpdateFormFieldAnnotation(singleSelected.id, {
+                          formField: {
+                            ...(singleSelected.formField || {}),
+                            markStyle: e.target.value as FormCheckMarkStyle,
+                          },
+                        });
+                      }}
+                      className="px-1.5 h-[22px] text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                    >
+                      <option value="check">Check (✓)</option>
+                      <option value="cross">Cross (✕)</option>
+                      <option value="circle">Circle (●)</option>
+                      <option value="square">Square (■)</option>
+                      <option value="diamond">Diamond (◆)</option>
+                      <option value="star">Star (★)</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] font-medium text-slate-500 w-9 shrink-0">
+                      Color
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {['#0F172A', '#2563EB', '#DC2626', '#16A34A'].map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => applyRibbonStylePatch({ textColor: hex })}
+                          style={{ backgroundColor: hex }}
+                          title={`Mark Color ${hex}`}
+                          className={`w-4 h-4 rounded-xs border ${
+                            (effectiveStyle.textColor || '#0F172A').toUpperCase() === hex
+                              ? 'ring-2 ring-blue-600 ring-offset-1'
+                              : 'border-slate-300'
+                          }`}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        aria-label="Mark Color"
+                        value={effectiveStyle.textColor || '#0F172A'}
+                        onChange={(e) =>
+                          applyRibbonStylePatch({ textColor: e.target.value.toUpperCase() })
+                        }
+                        className="w-5 h-5 rounded border border-slate-300 cursor-pointer p-0 bg-white"
+                      />
+                    </div>
+                  </div>
+                </div>
               </RibbonGroup>
             )}
+
+            {/* 7. DYNAMIC FORM FIELD PROPERTIES IN TOOL FORMAT RIBBON (Form Mode) */}
+            {isFormMode && singleSelected && isFormFieldType(singleSelected.type) && (() => {
+              const ff: FormFieldConfig = singleSelected.formField || {};
+              const trimmedName = (singleSelected.fieldName || '').trim();
+              const linkedCount = trimmedName
+                ? allAnnotations.filter(
+                    (a) =>
+                      a.type === singleSelected.type &&
+                      (a.fieldName || '').trim() === trimmedName
+                  ).length
+                : 0;
+              const isAutoSyncMapping = ff.mappingNameAutoSync !== false;
+              const choiceOptions: FormChoiceOption[] = ff.options || [];
+
+              const updateSelectedFormField = (
+                formPatch: Partial<FormFieldConfig>,
+                annotPatch?: Partial<PdfAnnotation>
+              ) => {
+                if (!onUpdateFormFieldAnnotation) return;
+                onUpdateFormFieldAnnotation(singleSelected.id, {
+                  ...annotPatch,
+                  formField: {
+                    ...ff,
+                    ...formPatch,
+                  },
+                });
+              };
+
+              return (
+                <>
+                  {/* 7A. FIELD IDENTITY (/T, /TM, /TU) */}
+                  <RibbonGroup label="Field Identity">
+                    <div className="flex flex-col justify-center gap-1">
+                      {/* Row 1: Field Name (/T) + Linked badge + Mapping Name (/TM) */}
+                      <div className="flex items-center gap-1.5">
+                        <label
+                          className="flex items-center gap-1 text-[10px] font-medium text-slate-600"
+                          title="PDF Field Name (/T) — Matching Field Names link fields together (shared value for text/dropdown/listbox/checkbox, or shared mutually-exclusive group for radio buttons)"
+                        >
+                          <span className="shrink-0">Name</span>
+                          <input
+                            type="text"
+                            value={singleSelected.fieldName || ''}
+                            onChange={(e) => {
+                              const nextName = e.target.value;
+                              if (onUpdateFormFieldAnnotation) {
+                                onUpdateFormFieldAnnotation(singleSelected.id, {
+                                  fieldName: nextName,
+                                  formField: {
+                                    ...ff,
+                                    ...(isAutoSyncMapping
+                                      ? { mappingName: toExcelSafeMappingName(nextName) }
+                                      : {}),
+                                  },
+                                });
+                              } else {
+                                onUpdateFieldName(nextName);
+                              }
+                            }}
+                            placeholder="Field_Name"
+                            className="w-28 h-[22px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                          />
+                        </label>
+                        {linkedCount > 1 && (
+                          <span
+                            title={
+                              singleSelected.type === 'form-radio'
+                                ? `${linkedCount} radio buttons share group "${trimmedName}" (mutually exclusive)`
+                                : `${linkedCount} fields share Field Name "${trimmedName}" (values mirror automatically)`
+                            }
+                            className="inline-flex items-center gap-0.5 px-1.5 h-[18px] rounded-full bg-indigo-100 text-indigo-800 border border-indigo-300 text-[9.5px] font-semibold whitespace-nowrap shrink-0"
+                          >
+                            <Link className="w-2.5 h-2.5 shrink-0" />
+                            <span>
+                              {singleSelected.type === 'form-radio'
+                                ? `Group ×${linkedCount}`
+                                : `Linked ×${linkedCount}`}
+                            </span>
+                          </span>
+                        )}
+
+                        <label
+                          className="flex items-center gap-1 text-[10px] font-medium text-slate-600"
+                          title="Mapping / Export Name (/TM) — Spreadsheet/Excel export column name. Does NOT link fields together."
+                        >
+                          <span className="shrink-0">Export</span>
+                          <input
+                            type="text"
+                            value={
+                              ff.mappingName ??
+                              (isAutoSyncMapping
+                                ? toExcelSafeMappingName(singleSelected.fieldName || '')
+                                : '')
+                            }
+                            onChange={(e) =>
+                              updateSelectedFormField({
+                                mappingName: e.target.value,
+                                mappingNameAutoSync: false,
+                              })
+                            }
+                            placeholder="MAPPING_NAME"
+                            className="w-24 h-[22px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                          />
+                        </label>
+                      </div>
+
+                      {/* Row 2: Tooltip (/TU) */}
+                      <div className="flex items-center gap-1.5">
+                        <label
+                          className="flex items-center gap-1 text-[10px] font-medium text-slate-600 w-full"
+                          title="Tooltip / User Description (/TU) — Hover help & screen reader description. Does NOT link fields together."
+                        >
+                          <span className="shrink-0">Tooltip</span>
+                          <input
+                            type="text"
+                            value={ff.tooltip ?? ''}
+                            onChange={(e) => updateSelectedFormField({ tooltip: e.target.value })}
+                            placeholder="Hover help / screen reader description (/TU)..."
+                            className="flex-1 min-w-[160px] h-[22px] px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  </RibbonGroup>
+
+                  {/* 7B. FIELD VALUE / CHOICES */}
+                  <RibbonGroup
+                    label={
+                      singleSelected.type === 'form-dropdown' ||
+                      singleSelected.type === 'form-listbox'
+                        ? 'Choices & Default'
+                        : 'Field Value'
+                    }
+                  >
+                    <div className="flex flex-col justify-center gap-1">
+                      {singleSelected.type === 'form-textfield' && (
+                        <>
+                          <label
+                            className="flex items-center justify-between gap-1.5 text-[10px] font-medium text-slate-600"
+                            title="Default Value (/DV) restored by Clear Form"
+                          >
+                            <span>Default</span>
+                            <input
+                              type="text"
+                              value={ff.defaultValue ?? ''}
+                              onChange={(e) =>
+                                updateSelectedFormField({ defaultValue: e.target.value })
+                              }
+                              placeholder="(Empty)"
+                              className="w-28 h-[22px] px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                            />
+                          </label>
+                          <label
+                            className="flex items-center justify-between gap-1.5 text-[10px] font-medium text-slate-600"
+                            title="Maximum character length (/MaxLen)"
+                          >
+                            <span>Max Len</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={9999}
+                              value={ff.maxLength ?? ''}
+                              onChange={(e) => {
+                                const raw = e.target.value.trim();
+                                const parsed = raw ? Math.max(1, parseInt(raw, 10) || 0) : undefined;
+                                updateSelectedFormField({
+                                  maxLength: parsed,
+                                  ...(parsed ? {} : { comb: false }),
+                                });
+                              }}
+                              placeholder="No limit"
+                              className="w-28 h-[22px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                            />
+                          </label>
+                        </>
+                      )}
+
+                      {(singleSelected.type === 'form-checkbox' ||
+                        singleSelected.type === 'form-radio') && (
+                        <>
+                          <label
+                            className="flex items-center justify-between gap-1.5 text-[10px] font-medium text-slate-600"
+                            title="PDF Appearance / Export Value when checked (e.g. Yes or Choice1)"
+                          >
+                            <span>Export Val</span>
+                            <input
+                              type="text"
+                              value={
+                                ff.exportValue ??
+                                (singleSelected.type === 'form-radio' ? 'Choice1' : 'Yes')
+                              }
+                              onChange={(e) =>
+                                updateSelectedFormField({
+                                  exportValue: e.target.value || 'Yes',
+                                })
+                              }
+                              className="w-24 h-[22px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                            />
+                          </label>
+                          <label
+                            className="flex items-center gap-1.5 text-[10.5px] font-medium text-slate-700 cursor-pointer h-[22px]"
+                            title="Default checked state (/DV) restored by Clear Form"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={Boolean(ff.defaultChecked)}
+                              onChange={(e) =>
+                                updateSelectedFormField({
+                                  defaultChecked: e.target.checked,
+                                  checked: e.target.checked,
+                                })
+                              }
+                              className="w-3.5 h-3.5 accent-blue-600 rounded"
+                            />
+                            <span>Checked by Default</span>
+                          </label>
+                        </>
+                      )}
+
+                      {(singleSelected.type === 'form-dropdown' ||
+                        singleSelected.type === 'form-listbox') && (
+                        <>
+                          <div ref={formChoicesRef} className="relative flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                setFormChoicesPos(computeFixedPos(e.currentTarget, 320));
+                                setFormChoicesOpen((v) => !v);
+                              }}
+                              title="Add, edit, reorder, or remove dropdown / list box options (/Opt)"
+                              className={`flex items-center justify-between gap-1.5 w-full h-[22px] px-2 rounded border text-[11px] font-semibold transition-colors ${
+                                formChoicesOpen
+                                  ? 'bg-blue-600 border-blue-600 text-white'
+                                  : 'bg-blue-50/70 border-blue-300 text-blue-800 hover:bg-blue-100'
+                              }`}
+                            >
+                              <span>Choices ({choiceOptions.length})</span>
+                              <ChevronDown className="w-3 h-3 shrink-0" />
+                            </button>
+
+                            <OverlayPortal
+                              id="ribbon-form-choices-popover"
+                              open={formChoicesOpen}
+                            >
+                              {({ zIndex, bringToFront }) => (
+                                <div
+                                  ref={formChoicesMenuRef}
+                                  data-ribbon-popover="true"
+                                  onMouseDownCapture={handleToolbarMouseDownCapture}
+                                  onPointerDownCapture={bringToFront}
+                                  style={{
+                                    top: formChoicesPos.top,
+                                    left: formChoicesPos.left,
+                                    zIndex,
+                                  }}
+                                  className="fixed w-80 bg-white border border-slate-200 rounded-md shadow-2xl p-2.5 space-y-2 text-xs text-slate-800"
+                                >
+                                  <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
+                                    <span className="text-[11px] font-semibold text-slate-800">
+                                      {singleSelected.type === 'form-dropdown'
+                                        ? 'Dropdown Options (/Opt)'
+                                        : 'List Box Options (/Opt)'}
+                                    </span>
+                                    <span className="text-[10px] text-slate-400">
+                                      {choiceOptions.length} items
+                                    </span>
+                                  </div>
+
+                                  {/* Add new choice row */}
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      type="text"
+                                      value={newChoiceLabelDraft}
+                                      onChange={(e) => setNewChoiceLabelDraft(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          const lbl = newChoiceLabelDraft.trim();
+                                          if (!lbl) return;
+                                          const exp = newChoiceExportDraft.trim();
+                                          const nextOpts: FormChoiceOption[] = [
+                                            ...choiceOptions,
+                                            exp ? { label: lbl, exportValue: exp } : { label: lbl },
+                                          ];
+                                          updateSelectedFormField({ options: nextOpts });
+                                          setNewChoiceLabelDraft('');
+                                          setNewChoiceExportDraft('');
+                                        }
+                                      }}
+                                      placeholder="Display Label..."
+                                      className="flex-1 min-w-0 h-[24px] px-1.5 text-[11px] bg-slate-50 border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                                    />
+                                    <input
+                                      type="text"
+                                      value={newChoiceExportDraft}
+                                      onChange={(e) => setNewChoiceExportDraft(e.target.value)}
+                                      placeholder="Export (opt)"
+                                      title="Optional PDF export value (if different from display label)"
+                                      className="w-20 h-[24px] px-1.5 text-[11px] font-mono bg-slate-50 border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const lbl = newChoiceLabelDraft.trim();
+                                        if (!lbl) return;
+                                        const exp = newChoiceExportDraft.trim();
+                                        const nextOpts: FormChoiceOption[] = [
+                                          ...choiceOptions,
+                                          exp ? { label: lbl, exportValue: exp } : { label: lbl },
+                                        ];
+                                        updateSelectedFormField({ options: nextOpts });
+                                        setNewChoiceLabelDraft('');
+                                        setNewChoiceExportDraft('');
+                                      }}
+                                      className="px-2 h-[24px] rounded bg-blue-600 text-white text-[11px] font-semibold hover:bg-blue-700 shrink-0"
+                                    >
+                                      Add
+                                    </button>
+                                  </div>
+
+                                  {/* Existing choices list */}
+                                  <div className="max-h-52 overflow-y-auto space-y-1 pr-0.5">
+                                    {choiceOptions.length === 0 ? (
+                                      <div className="py-3 text-center text-[11px] text-slate-400">
+                                        No options yet. Add an option above.
+                                      </div>
+                                    ) : (
+                                      choiceOptions.map((opt, idx) => (
+                                        <div
+                                          key={idx}
+                                          className="flex items-center gap-1 bg-slate-50/80 border border-slate-200 rounded p-1"
+                                        >
+                                          <input
+                                            type="text"
+                                            value={opt.label}
+                                            onChange={(e) => {
+                                              const nextOpts = choiceOptions.map((o, i) =>
+                                                i === idx ? { ...o, label: e.target.value } : o
+                                              );
+                                              updateSelectedFormField({ options: nextOpts });
+                                            }}
+                                            title="Display Label"
+                                            className="flex-1 min-w-0 h-[22px] px-1.5 text-[11px] bg-white border border-slate-200 rounded focus:outline-none focus:border-blue-500"
+                                          />
+                                          <input
+                                            type="text"
+                                            value={opt.exportValue ?? ''}
+                                            onChange={(e) => {
+                                              const val = e.target.value;
+                                              const nextOpts = choiceOptions.map((o, i) => {
+                                                if (i !== idx) return o;
+                                                const copy: FormChoiceOption = { label: o.label };
+                                                if (val) copy.exportValue = val;
+                                                return copy;
+                                              });
+                                              updateSelectedFormField({ options: nextOpts });
+                                            }}
+                                            placeholder="Export"
+                                            title="Optional Export Value"
+                                            className="w-16 h-[22px] px-1 text-[10.5px] font-mono bg-white border border-slate-200 rounded focus:outline-none focus:border-blue-500"
+                                          />
+                                          <button
+                                            type="button"
+                                            disabled={idx === 0}
+                                            onClick={() => {
+                                              if (idx === 0) return;
+                                              const nextOpts = [...choiceOptions];
+                                              const [moved] = nextOpts.splice(idx, 1);
+                                              nextOpts.splice(idx - 1, 0, moved);
+                                              updateSelectedFormField({ options: nextOpts });
+                                            }}
+                                            title="Move Up"
+                                            className="p-0.5 text-slate-500 hover:text-slate-900 disabled:opacity-30"
+                                          >
+                                            <ArrowUp className="w-3 h-3" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={idx === choiceOptions.length - 1}
+                                            onClick={() => {
+                                              if (idx === choiceOptions.length - 1) return;
+                                              const nextOpts = [...choiceOptions];
+                                              const [moved] = nextOpts.splice(idx, 1);
+                                              nextOpts.splice(idx + 1, 0, moved);
+                                              updateSelectedFormField({ options: nextOpts });
+                                            }}
+                                            title="Move Down"
+                                            className="p-0.5 text-slate-500 hover:text-slate-900 disabled:opacity-30"
+                                          >
+                                            <ArrowDown className="w-3 h-3" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              const removed = choiceOptions[idx];
+                                              const nextOpts = choiceOptions.filter((_, i) => i !== idx);
+                                              const nextSel = (ff.selectedValues || []).filter(
+                                                (v) => v !== removed?.label && v !== removed?.exportValue
+                                              );
+                                              const nextDefSel = (ff.defaultSelectedValues || []).filter(
+                                                (v) => v !== removed?.label && v !== removed?.exportValue
+                                              );
+                                              updateSelectedFormField(
+                                                {
+                                                  options: nextOpts,
+                                                  selectedValues: nextSel,
+                                                  defaultSelectedValues: nextDefSel,
+                                                  defaultValue: nextDefSel[0] || '',
+                                                },
+                                                {
+                                                  text:
+                                                    singleSelected.text === removed?.label
+                                                      ? nextSel[0] || ''
+                                                      : singleSelected.text,
+                                                }
+                                              );
+                                            }}
+                                            title="Delete Option"
+                                            className="p-0.5 text-red-500 hover:text-red-700"
+                                          >
+                                            <Trash2 className="w-3 h-3" />
+                                          </button>
+                                        </div>
+                                      ))
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                            </OverlayPortal>
+                          </div>
+
+                          <label
+                            className="flex items-center justify-between gap-1.5 text-[10px] font-medium text-slate-600"
+                            title="Default Option (/DV) restored by Clear Form"
+                          >
+                            <span>Default</span>
+                            <select
+                              value={ff.defaultValue ?? (ff.defaultSelectedValues?.[0] || '')}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                updateSelectedFormField(
+                                  {
+                                    defaultValue: val,
+                                    defaultSelectedValues: val ? [val] : [],
+                                    selectedValues: val ? [val] : [],
+                                  },
+                                  { text: val }
+                                );
+                              }}
+                              className="w-28 h-[22px] px-1 text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                            >
+                              <option value="">(None)</option>
+                              {choiceOptions.map((opt, idx) => (
+                                <option key={`${opt.label}_${idx}`} value={opt.label}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </>
+                      )}
+                    </div>
+                  </RibbonGroup>
+
+                  {/* 7C. FIELD FLAGS & ALL PROPERTIES MODAL */}
+                  <RibbonGroup label="Field Flags" isLast>
+                    <div className="flex items-center gap-2">
+                      <div className="grid grid-rows-2 grid-flow-col gap-x-2.5 gap-y-1 text-[10.5px] text-slate-700">
+                        <label
+                          className="flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          title="Required field (/Ff bit 2)"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(ff.required)}
+                            onChange={(e) => updateSelectedFormField({ required: e.target.checked })}
+                            className="w-3.5 h-3.5 accent-blue-600 rounded"
+                          />
+                          <span>Required</span>
+                        </label>
+                        <label
+                          className="flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          title="Read-Only field (/Ff bit 1)"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(ff.readOnly)}
+                            onChange={(e) => updateSelectedFormField({ readOnly: e.target.checked })}
+                            className="w-3.5 h-3.5 accent-blue-600 rounded"
+                          />
+                          <span>Read-Only</span>
+                        </label>
+
+                        {singleSelected.type === 'form-textfield' && (
+                          <>
+                            <label
+                              className="flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              title="Multiline text field (/Ff bit 13)"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={Boolean(ff.multiline)}
+                                onChange={(e) =>
+                                  updateSelectedFormField({
+                                    multiline: e.target.checked,
+                                    ...(e.target.checked ? { password: false, comb: false } : {}),
+                                  })
+                                }
+                                className="w-3.5 h-3.5 accent-blue-600 rounded"
+                              />
+                              <span>Multiline</span>
+                            </label>
+                            <label
+                              className="flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              title="Password masking (/Ff bit 14)"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={Boolean(ff.password)}
+                                onChange={(e) =>
+                                  updateSelectedFormField({
+                                    password: e.target.checked,
+                                    ...(e.target.checked ? { multiline: false, comb: false } : {}),
+                                  })
+                                }
+                                className="w-3.5 h-3.5 accent-blue-600 rounded"
+                              />
+                              <span>Password</span>
+                            </label>
+                            <label
+                              className={`flex items-center gap-1 whitespace-nowrap ${
+                                ff.maxLength && ff.maxLength > 0
+                                  ? 'cursor-pointer'
+                                  : 'opacity-45 cursor-not-allowed'
+                              }`}
+                              title="Comb of equally spaced character cells (/Ff bit 25 — requires Max Len > 0)"
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={!ff.maxLength || ff.maxLength <= 0}
+                                checked={Boolean(ff.comb && ff.maxLength && ff.maxLength > 0)}
+                                onChange={(e) =>
+                                  updateSelectedFormField({
+                                    comb: e.target.checked,
+                                    ...(e.target.checked
+                                      ? { multiline: false, password: false }
+                                      : {}),
+                                  })
+                                }
+                                className="w-3.5 h-3.5 accent-blue-600 rounded"
+                              />
+                              <span>Comb</span>
+                            </label>
+                            <label
+                              className="flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              title="Allow text scrolling when input exceeds box bounds (/Ff bit 24 DoNotScroll inverted)"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={ff.scrollLongText !== false}
+                                onChange={(e) =>
+                                  updateSelectedFormField({ scrollLongText: e.target.checked })
+                                }
+                                className="w-3.5 h-3.5 accent-blue-600 rounded"
+                              />
+                              <span>Scroll</span>
+                            </label>
+                          </>
+                        )}
+
+                        {singleSelected.type === 'form-dropdown' && (
+                          <label
+                            className="flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                            title="Allow user to type custom text not in the dropdown list (/Ff bit 19 Edit)"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={Boolean(ff.allowCustomText)}
+                              onChange={(e) =>
+                                updateSelectedFormField({ allowCustomText: e.target.checked })
+                              }
+                              className="w-3.5 h-3.5 accent-blue-600 rounded"
+                            />
+                            <span>Custom Text</span>
+                          </label>
+                        )}
+
+                        {singleSelected.type === 'form-listbox' && (
+                          <label
+                            className="flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                            title="Allow selecting multiple options with Ctrl/Cmd+Click (/Ff bit 22 MultiSelect)"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={Boolean(ff.multiSelect)}
+                              onChange={(e) =>
+                                updateSelectedFormField({ multiSelect: e.target.checked })
+                              }
+                              className="w-3.5 h-3.5 accent-blue-600 rounded"
+                            />
+                            <span>Multi-Select</span>
+                          </label>
+                        )}
+                      </div>
+
+                      {onOpenFormFieldPropertiesModal && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenFormFieldPropertiesModal(singleSelected.id)}
+                          title="Open full Form Field Properties dialog"
+                          className="flex flex-col items-center justify-center gap-1 px-2 h-[54px] rounded border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700 text-[10px] font-semibold leading-tight transition-colors shrink-0"
+                        >
+                          <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                          <span>Properties...</span>
+                        </button>
+                      )}
+                    </div>
+                  </RibbonGroup>
+                </>
+              );
+            })()}
           </>
         )}
 
@@ -7249,6 +8098,67 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   onSelectTool('form-textfield', e.detail >= 2, { keepCurrentTab: true })
                 }
                 onDoubleClick={() => onLockTool('form-textfield', { keepCurrentTab: true })}
+              />
+              <LargeRibbonButton
+                icon={<CheckSquare className="w-[18px] h-[18px]" />}
+                label="Checkbox"
+                title="Create Interactive Form Checkbox (double-click to lock)"
+                active={activeTool === 'form-checkbox'}
+                locked={lockedTool === 'form-checkbox'}
+                onClick={(e) =>
+                  onSelectTool('form-checkbox', e.detail >= 2, { keepCurrentTab: true })
+                }
+                onDoubleClick={() => onLockTool('form-checkbox', { keepCurrentTab: true })}
+              />
+              <div className="flex items-center gap-1 h-[64px]">
+                <LargeRibbonButton
+                  icon={<CircleDot className="w-[18px] h-[18px]" />}
+                  label="Radio Button"
+                  title={`Create Interactive Radio Button in group "${activeRadioGroupName}" (double-click to lock)`}
+                  active={activeTool === 'form-radio'}
+                  locked={lockedTool === 'form-radio'}
+                  onClick={(e) =>
+                    onSelectTool('form-radio', e.detail >= 2, { keepCurrentTab: true })
+                  }
+                  onDoubleClick={() => onLockTool('form-radio', { keepCurrentTab: true })}
+                />
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  title={`Active Radio Group: "${activeRadioGroupName}". Click to start a new Radio Group for the next question.`}
+                  onClick={() => onStartNewRadioGroup?.()}
+                  className="flex flex-col items-center justify-center gap-0.5 px-2 h-[56px] rounded border border-slate-200 bg-slate-50/80 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700 transition-colors cursor-pointer shrink-0"
+                >
+                  <span className="flex items-center gap-0.5 text-[10px] font-semibold leading-none whitespace-nowrap">
+                    <Plus className="w-3 h-3 text-blue-600" />
+                    <span>New Group</span>
+                  </span>
+                  <span className="text-[9.5px] font-mono text-slate-500 leading-none truncate max-w-[82px]">
+                    {activeRadioGroupName}
+                  </span>
+                </button>
+              </div>
+              <LargeRibbonButton
+                icon={<ListCollapse className="w-[18px] h-[18px]" />}
+                label="Dropdown"
+                title="Create Interactive Form Dropdown / Combo Box (double-click to lock)"
+                active={activeTool === 'form-dropdown'}
+                locked={lockedTool === 'form-dropdown'}
+                onClick={(e) =>
+                  onSelectTool('form-dropdown', e.detail >= 2, { keepCurrentTab: true })
+                }
+                onDoubleClick={() => onLockTool('form-dropdown', { keepCurrentTab: true })}
+              />
+              <LargeRibbonButton
+                icon={<List className="w-[18px] h-[18px]" />}
+                label="List Box"
+                title="Create Interactive Form List Box (double-click to lock)"
+                active={activeTool === 'form-listbox'}
+                locked={lockedTool === 'form-listbox'}
+                onClick={(e) =>
+                  onSelectTool('form-listbox', e.detail >= 2, { keepCurrentTab: true })
+                }
+                onDoubleClick={() => onLockTool('form-listbox', { keepCurrentTab: true })}
               />
             </RibbonGroup>
 

@@ -133,6 +133,10 @@ export type ToolId =
   | 'callout'
   | 'textbox'
   | 'form-textfield'
+  | 'form-checkbox'
+  | 'form-radio'
+  | 'form-dropdown'
+  | 'form-listbox'
   | 'signature'
   | 'stamp';
 
@@ -169,6 +173,10 @@ export type AnnotationType =
   | 'callout'
   | 'checkmark'
   | 'form-textfield'
+  | 'form-checkbox'
+  | 'form-radio'
+  | 'form-dropdown'
+  | 'form-listbox'
   | 'signature'
   | 'image-stamp'
   | 'ink';
@@ -211,6 +219,13 @@ export interface AnnotationStyle {
   autoGrowDown?: boolean;
 }
 
+export type FormCheckMarkStyle = 'check' | 'cross' | 'circle' | 'square' | 'diamond' | 'star';
+
+export interface FormChoiceOption {
+  label: string;
+  exportValue?: string;
+}
+
 export interface FormFieldConfig {
   shrinkToFit?: boolean; // PDF /DA 0 Tf auto-size
   multiline?: boolean; // PDF /Ff bit 13 (4096)
@@ -222,6 +237,17 @@ export interface FormFieldConfig {
   maxLength?: number; // PDF /MaxLen
   defaultValue?: string; // PDF /DV
   tooltip?: string; // PDF /TU
+  mappingName?: string; // PDF /TM — Mapping / Export Name
+  mappingNameAutoSync?: boolean; // true for HezPDF-created fields until manually edited; false for imported PDF fields
+  checked?: boolean; // current checked state for checkbox/radio
+  defaultChecked?: boolean; // PDF /DV state for checkbox/radio
+  exportValue?: string; // PDF on-state value, e.g. 'Yes' or 'Option_1'
+  markStyle?: FormCheckMarkStyle; // PDF /MK /CA ZapfDingbats mark style
+  options?: FormChoiceOption[]; // PDF /Opt entries, preserving [exportValue, label] pairs verbatim
+  allowCustomText?: boolean; // PDF /Ff bit 19 Edit (1 << 18) for editable dropdowns
+  multiSelect?: boolean; // PDF /Ff bit 22 MultiSelect (1 << 21) for list boxes
+  selectedValues?: string[]; // for multi-select list boxes; single-select uses annot.text
+  defaultSelectedValues?: string[]; // for multi-select list box /DV
   originalFlags?: number;
   originalDa?: string;
 }
