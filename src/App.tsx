@@ -509,6 +509,7 @@ export default function App() {
 
   const [focusedFillFormFieldId, setFocusedFillFormFieldId] = useState<string | null>(null);
   const [applyToAllFormTextSourceId, setApplyToAllFormTextSourceId] = useState<string | null>(null);
+  const [recentFormValues, setRecentFormValues] = useState<string[]>([]);
 
   const printModalOpen = activeTabUi.printModalOpen;
   const setPrintModalOpenForTab = useCallback(
@@ -9796,6 +9797,37 @@ export default function App() {
     );
   }, [applyToAllFormTextSourceId, commitAnnotationsEdit, showToast]);
 
+  const handleRecordRecentFormValue = useCallback((rawValue: string) => {
+    const trimmed = rawValue.trim();
+    if (!trimmed) return;
+    const lower = trimmed.toLowerCase();
+    setRecentFormValues((prev) => {
+      if (prev.length > 0 && prev[0].trim().toLowerCase() === lower) {
+        return prev;
+      }
+      return [trimmed, ...prev.filter((item) => item.trim().toLowerCase() !== lower)];
+    });
+  }, []);
+
+  const handleAddTextToSavedText = useCallback(
+    (rawText: string) => {
+      const trimmed = rawText.trim();
+      if (!trimmed) return;
+      setSavedTextEntries((prev) => [
+        ...prev,
+        {
+          id: `saved-text-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          kind: 'text',
+          text: trimmed,
+          visible: true,
+          allowSplitting: true,
+        },
+      ]);
+      showToast('Added to Saved Text');
+    },
+    [showToast]
+  );
+
   const quickActionsRef = useRef({
     handleSavePdf,
     handleSaveAsPdf,
@@ -13354,6 +13386,11 @@ export default function App() {
                                 activeRadioGroupName={activeRadioGroupName}
                                 focusedFillFormFieldId={focusedFillFormFieldId}
                                 onChangeFocusedFillFormFieldId={setFocusedFillFormFieldId}
+                                savedTextEntries={savedTextEntries}
+                                recentFormValues={recentFormValues}
+                                onRecordRecentFormValue={handleRecordRecentFormValue}
+                                onAddTextToSavedText={handleAddTextToSavedText}
+                                onOpenSavedTextModal={() => setSavedTextModalOpen(true)}
                                 onPrimaryRenderComplete={handlePrimaryPageRenderComplete}
                                 activeTool={activeTool}
                                 activeStyle={activeStyle}

@@ -588,3 +588,240 @@ export function resolveHoveredTokenRange(
     .join('');
   return { startIdx, endIdx, text };
 }
+
+export type AddressUnitSemanticHint = 'street' | 'city' | 'state' | 'zip';
+
+export interface RankedFormSavedTextResult {
+  suggested: SavedTextEntry[];
+  others: SavedTextEntry[];
+  matchedAddressUnitHint?: AddressUnitSemanticHint;
+}
+
+/**
+ * Finds the best matching address unit index for a semantic address unit hint ('street' | 'city' | 'state' | 'zip').
+ * Address entries in HezPDF have up to 6 `addressParts` (typically [Street1, Street2, City, State, Zip, Country]
+ * or any user-arranged non-empty parts).
+ */
+export function findMatchingAddressUnitIndex(
+  entry: SavedTextEntry,
+  hint?: AddressUnitSemanticHint
+): number | null {
+  if (!hint || entry.kind !== 'address') return null;
+  const units = getAddressUnits(entry);
+  if (units.length === 0) return null;
+
+  // Check raw 6-slot addressParts first if present
+  const rawParts = Array.isArray(entry.addressParts) ? entry.addressParts : [];
+
+  if (hint === 'zip') {
+    for (let i = 0; i < units.length; i++) {
+      if (/\b\d{5}(?:-\d{4})?\b|\b[A-Z]\d[A-Z]\s?\d[A-Z]\d\b/i.test(units[i].partial)) {
+        return i;
+      }
+    }
+    if (units.length >= 4) return units.length - 1;
+  }
+
+  if (hint === 'state') {
+    for (let i = 0; i < units.length; i++) {
+      if (/^[A-Za-z]{2}$/.test(units[i].partial.trim())) {
+        return i;
+      }
+    }
+    if (rawParts[3]?.trim()) {
+      const idx = units.findIndex((u) => u.raw === rawParts[3].trim());
+      if (idx >= 0) return idx;
+    }
+  }
+
+  if (hint === 'street') {
+    for (let i = 0; i < units.length; i++) {
+      if (
+        /^\d+\s+\S+/.test(units[i].partial) ||
+        /\b(st|street|ave|avenue|rd|road|blvd|dr|drive|ln|lane|ct|court|way|pl|place|pkwy|suite|ste|apt|unit)\b/i.test(
+          units[i].partial
+        )
+      ) {
+        return i;
+      }
+    }
+    return 0;
+  }
+
+  if (hint === 'city') {
+    if (rawParts[2]?.trim()) {
+      const idx = units.findIndex((u) => u.raw === rawParts[2].trim());
+      if (idx >= 0) return idx;
+    }
+    // Otherwise pick the unit that isn't a street number, 2-letter state, or zip code
+    for (let i = 0; i < units.length; i++) {
+      const p = units[i].partial.trim();
+      const looksLikeZip = /\b\d{5}(?:-\d{4})?\b/.test(p);
+      const looksLikeState = /^[A-Za-z]{2}$/.test(p);
+      const looksLikeStreet = /^\d+\s+\S+/.test(p);
+      if (!looksLikeZip && !looksLikeState && !looksLikeStreet) {
+        return i;
+      }
+    }
+    if (units.length >= 2) return 1;
+  }
+
+  return null;
+}
+
+/**
+ * Ranks visible, non-empty Saved Text entries against a form field's metadata
+ * (Tooltip /TU first, falling back to Field Name /T and Mapping Name /TM).
+ */
+export function rankSavedTextForFormField(
+  entries: SavedTextEntry[],
+  meta: { tooltip?: string; fieldName?: string; mappingName?: string },
+  now: Date = new Date()
+): RankedFormSavedTextResult {
+  const visibleEntries = entries.filter((e) => {
+    if (!e.visible) return false;
+    const resolved = resolveSavedTextEntryValue(e, now).trim();
+    return resolved.length > 0;
+  });
+
+  const primaryHint = (meta.tooltip || '').trim();
+  const fallbackHint = [meta.fieldName || '', meta.mappingName || ''].join(' ').trim();
+  const rawHint = primaryHint || fallbackHint;
+  const combinedHint = `${primaryHint} ${fallbackHint}`
+    .toLowerCase()
+    .replace(/[_\-./\\]+/g, ' ')
+    .trim();
+
+  if (!rawHint || !combinedHint) {
+    return { suggested: [], others: visibleEntries };
+  }
+
+  const normalizedPrimary = rawHint
+    .toLowerCase()
+    .replace(/[_\-./\\]+/g, ' ')
+    .trim();
+
+  const hasWord = (text: string, words: string[]): boolean =>
+    words.some((w) => {
+      const escaped = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?:^|\\b)${escaped}(?:\\b|$)`, 'i').test(text) || text.includes(w);
+    });
+
+  const isDateIntent = hasWord(normalizedPrimary, [
+    'date',
+    'dob',
+    'birth',
+    'signed',
+    'exp',
+    'effective',
+    'today',
+  ]);
+
+  const isAddressIntent = hasWord(normalizedPrimary, [
+    'address',
+    'street',
+    'addr',
+    'city',
+    'town',
+    'state',
+    'province',
+    'zip',
+    'postal',
+    'country',
+  ]);
+
+  let matchedAddressUnitHint: AddressUnitSemanticHint | undefined;
+  if (isAddressIntent) {
+    if (hasWord(normalizedPrimary, ['zip', 'postal'])) {
+      matchedAddressUnitHint = 'zip';
+    } else if (hasWord(normalizedPrimary, ['state', 'province'])) {
+      matchedAddressUnitHint = 'state';
+    } else if (hasWord(normalizedPrimary, ['city', 'town'])) {
+      matchedAddressUnitHint = 'city';
+    } else if (hasWord(normalizedPrimary, ['street', 'addr', 'address 1', 'address1'])) {
+      matchedAddressUnitHint = 'street';
+    }
+  }
+
+  const isEmailIntent = hasWord(normalizedPrimary, ['email', 'e mail']);
+  const isPhoneIntent = hasWord(normalizedPrimary, ['phone', 'tel', 'telephone', 'cell', 'mobile', 'fax']);
+  const isContactOrBusinessIntent =
+    isEmailIntent ||
+    isPhoneIntent ||
+    hasWord(normalizedPrimary, [
+      'name',
+      'first',
+      'last',
+      'company',
+      'business',
+      'store',
+      'project',
+      'license',
+      'account',
+      'id',
+      'title',
+    ]);
+
+  const hintWords = normalizedPrimary
+    .split(/\s+/)
+    .map((w) => w.replace(/[^a-z0-9]/g, ''))
+    .filter((w) => w.length >= 3 && !['the', 'and', 'for', 'field', 'form', 'text', 'box'].includes(w));
+
+  const suggested: SavedTextEntry[] = [];
+  const others: SavedTextEntry[] = [];
+
+  for (const entry of visibleEntries) {
+    const resolved = resolveSavedTextEntryValue(entry, now).trim();
+    const resolvedLower = resolved.toLowerCase();
+    let isMatch = false;
+
+    if (isDateIntent && entry.kind === 'date') {
+      isMatch = true;
+    }
+
+    if (isAddressIntent && entry.kind === 'address') {
+      isMatch = true;
+    }
+
+    if (!isMatch && isEmailIntent && /[^\s@]+@[^\s@]+\.[^\s@]+/.test(resolved)) {
+      isMatch = true;
+    }
+
+    if (
+      !isMatch &&
+      isPhoneIntent &&
+      entry.kind === 'text' &&
+      /(?:\+?\d[\d\s().-]{6,}\d)/.test(resolved)
+    ) {
+      isMatch = true;
+    }
+
+    if (!isMatch && (isContactOrBusinessIntent || hintWords.length > 0)) {
+      const entryTokens = splitSavedTextTokens(resolvedLower)
+        .filter((t) => t.kind === 'word')
+        .map((t) => t.value);
+      if (
+        hintWords.some(
+          (hw) =>
+            resolvedLower.includes(hw) ||
+            entryTokens.some((tok) => tok === hw || (tok.length >= 3 && hw.includes(tok)))
+        )
+      ) {
+        isMatch = true;
+      }
+    }
+
+    if (isMatch) {
+      suggested.push(entry);
+    } else {
+      others.push(entry);
+    }
+  }
+
+  return {
+    suggested,
+    others,
+    matchedAddressUnitHint,
+  };
+}
+

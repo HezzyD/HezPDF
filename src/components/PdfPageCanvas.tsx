@@ -40,6 +40,7 @@ import {
   PrintMarginSidesIn,
   RichTextRun,
   RichTextSelectionRange,
+  SavedTextEntry,
   SearchMatch,
   SnapGuideLine,
   SnapOffsetSettings,
@@ -49,6 +50,10 @@ import {
   ToolSnapSettingsMap,
   VectorLineSnapTarget,
 } from '../types/pdf';
+import {
+  FormSavedTextPopup,
+  type FormSavedTextPopupHandle,
+} from './FormSavedTextPopup';
 import {
   ActivePrinterMarginInfo,
   DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
@@ -275,6 +280,11 @@ export interface PdfPageCanvasProps {
   activeRadioGroupName?: string;
   focusedFillFormFieldId?: string | null;
   onChangeFocusedFillFormFieldId?: (id: string | null) => void;
+  savedTextEntries?: SavedTextEntry[];
+  recentFormValues?: string[];
+  onRecordRecentFormValue?: (value: string) => void;
+  onAddTextToSavedText?: (text: string) => void;
+  onOpenSavedTextModal?: () => void;
   onPrimaryRenderComplete?: (pageNumber: number, renderedScale: number) => void;
   activeTool: ToolId;
   activeStyle: AnnotationStyle;
@@ -3622,8 +3632,10 @@ interface FormTextFieldInputProps {
   textColor: string;
   textAlign: 'left' | 'center' | 'right';
   stopPointerDown: boolean;
-  onFocus?: () => void;
-  onBlur: () => void;
+  selectAllOnInitialFocus?: boolean;
+  onFocus?: (e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
+  onBlur: (e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
+  onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
   onChange: (rawValue: string) => void;
 }
 
@@ -3650,10 +3662,43 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
     textColor,
     textAlign,
     stopPointerDown,
+    selectAllOnInitialFocus = false,
     onFocus,
     onBlur,
+    onKeyDown,
     onChange,
   }) => {
+    const wasAlreadyFocusedOnPointerDownRef = useRef(false);
+
+    const handleInputPointerDown = (
+      e: React.PointerEvent<HTMLInputElement | HTMLTextAreaElement>
+    ) => {
+      if (stopPointerDown) e.stopPropagation();
+      wasAlreadyFocusedOnPointerDownRef.current = document.activeElement === e.currentTarget;
+    };
+
+    const handleInputFocus = (
+      e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>
+    ) => {
+      onFocus?.(e);
+      if (selectAllOnInitialFocus && !readOnly && !wasAlreadyFocusedOnPointerDownRef.current) {
+        const el = e.currentTarget;
+        if (el.value && el.value.length > 0) {
+          requestAnimationFrame(() => {
+            if (document.activeElement === el && el.value.length > 0) {
+              el.select();
+            }
+          });
+        }
+      }
+    };
+
+    const handleInputBlur = (
+      e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>
+    ) => {
+      wasAlreadyFocusedOnPointerDownRef.current = false;
+      onBlur(e);
+    };
     const hasRealValue = value.length > 0;
     const rawPreviewText = !hasRealValue && samplePreviewText ? samplePreviewText : '';
     const effectiveRawText = hasRealValue ? value : rawPreviewText;
@@ -3733,11 +3778,10 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
             maxLength={maxLength}
             placeholder={placeholder}
             title={tooltip || undefined}
-            onPointerDown={(e) => {
-              if (stopPointerDown) e.stopPropagation();
-            }}
-            onFocus={onFocus}
-            onBlur={onBlur}
+            onPointerDown={handleInputPointerDown}
+            onFocus={handleInputFocus}
+            onBlur={handleInputBlur}
+            onKeyDown={onKeyDown}
             onChange={(e) => {
               onChange(e.target.value);
             }}
@@ -3806,11 +3850,10 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
             maxLength={maxLength}
             placeholder={placeholder}
             title={tooltip || undefined}
-            onPointerDown={(e) => {
-              if (stopPointerDown) e.stopPropagation();
-            }}
-            onFocus={onFocus}
-            onBlur={onBlur}
+            onPointerDown={handleInputPointerDown}
+            onFocus={handleInputFocus}
+            onBlur={handleInputBlur}
+            onKeyDown={onKeyDown}
             onChange={(e) => {
               onChange(e.target.value);
             }}
@@ -3884,11 +3927,10 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
           maxLength={maxLength}
           placeholder={placeholder}
           title={tooltip || undefined}
-          onPointerDown={(e) => {
-            if (stopPointerDown) e.stopPropagation();
-          }}
-          onFocus={onFocus}
-          onBlur={onBlur}
+          onPointerDown={handleInputPointerDown}
+          onFocus={handleInputFocus}
+          onBlur={handleInputBlur}
+          onKeyDown={onKeyDown}
           onChange={(e) => {
             onChange(e.target.value);
           }}
@@ -3933,6 +3975,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   activeRadioGroupName = 'RadioGroup_1',
   focusedFillFormFieldId = null,
   onChangeFocusedFillFormFieldId,
+  savedTextEntries = [],
+  recentFormValues = [],
+  onRecordRecentFormValue,
+  onAddTextToSavedText,
+  onOpenSavedTextModal,
   onPrimaryRenderComplete,
   activeTool,
   activeStyle,
@@ -4711,6 +4758,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const [hoveredFormFieldId, setHoveredFormFieldId] = useState<string | null>(null);
   const [focusedFormFieldId, setFocusedFormFieldId] = useState<string | null>(null);
   const [openEditableDropdownId, setOpenEditableDropdownId] = useState<string | null>(null);
+  const [formPopupManualFilterQuery, setFormPopupManualFilterQuery] = useState<string>('');
+  const [formPopupDismissedForFocus, setFormPopupDismissedForFocus] = useState<boolean>(false);
+  const formSavedTextPopupRef = useRef<FormSavedTextPopupHandle | null>(null);
+  const editableDropdownAlreadyFocusedOnPointerDownRef = useRef<string | null>(null);
 
   const shouldBypassAnnotationHit = useCallback(
     (annot: PdfAnnotation): boolean => {
@@ -15861,12 +15912,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 }
               };
 
+              const fillModeHoverTitle = !isFormMode
+                ? annot.formField?.tooltip || annot.fieldName || annot.formField?.mappingName || undefined
+                : annot.formField?.tooltip || undefined;
+
               return (
                 <div
                   role={isRadioField ? 'radio' : 'checkbox'}
                   aria-checked={isCheckedNow}
                   aria-readonly={isReadOnly || undefined}
-                  title={annot.formField?.tooltip || undefined}
+                  title={fillModeHoverTitle}
                   tabIndex={!isFormMode ? (isReadOnly ? -1 : 0) : -1}
                   onFocus={() => {
                     setFocusedFormFieldId(annot.id);
@@ -15963,7 +16018,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       : undefined
                   }
                   samplePreviewOpacity={annot.formField?.defaultValue ? 1 : 0.35}
-                  tooltip={annot.formField?.tooltip}
+                  tooltip={
+                    !isFormMode
+                      ? annot.formField?.tooltip ||
+                        annot.fieldName ||
+                        annot.formField?.mappingName ||
+                        undefined
+                      : annot.formField?.tooltip
+                  }
                   readOnly={Boolean(annot.formField?.readOnly)}
                   tabIndex={!isFormMode && annot.formField?.readOnly ? -1 : undefined}
                   maxLength={annot.formField?.maxLength}
@@ -15987,8 +16049,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       : 'left'
                   }
                   stopPointerDown={!isFormMode || isSelected}
+                  selectAllOnInitialFocus={!isFormMode && !annot.formField?.readOnly}
                   onFocus={() => {
                     setFocusedFormFieldId(annot.id);
+                    setFormPopupManualFilterQuery('');
+                    setFormPopupDismissedForFocus(false);
                     if (!isFormMode && !annot.formField?.readOnly) {
                       onChangeFocusedFillFormFieldId?.(annot.id);
                     }
@@ -15997,8 +16062,37 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     if (!wasRecentRibbonInteraction()) {
                       setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
                     }
+                    if (
+                      !isFormMode &&
+                      !annot.formField?.readOnly &&
+                      !annot.formField?.password &&
+                      (annot.text || '').trim()
+                    ) {
+                      onRecordRecentFormValue?.((annot.text || '').trim());
+                    }
                     if (textEditHistoryRecordedRef.current === annot.id) {
                       textEditHistoryRecordedRef.current = null;
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (isFormMode || annot.formField?.readOnly || annot.formField?.password) {
+                      return;
+                    }
+                    if (!formPopupDismissedForFocus && formSavedTextPopupRef.current) {
+                      const handled = formSavedTextPopupRef.current.handleKeyDown(e);
+                      if (handled) return;
+                    }
+                    if (e.key === 'ArrowDown' && formPopupDismissedForFocus && !annot.formField?.multiline) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setFormPopupDismissedForFocus(false);
+                      return;
+                    }
+                    if (e.key === 'Enter' && !annot.formField?.multiline) {
+                      if ((annot.text || '').trim()) {
+                        onRecordRecentFormValue?.((annot.text || '').trim());
+                      }
+                      setFormPopupDismissedForFocus(true);
                     }
                   }}
                   onChange={(rawValue) => {
@@ -16040,6 +16134,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       onBeginAnnotationEdit?.();
                       textEditHistoryRecordedRef.current = annot.id;
                     }
+                    setFormPopupManualFilterQuery(san.text);
+                    setFormPopupDismissedForFocus(false);
                     onUpdateAnnotation(annot.id, { text: san.text }, { skipHistory: true });
                   }}
                 />
@@ -16078,11 +16174,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
                   ? annot.style.textAlign
                   : 'left';
+              const fillHoverTitle = !isFormMode
+                ? annot.formField?.tooltip ||
+                  annot.fieldName ||
+                  annot.formField?.mappingName ||
+                  undefined
+                : annot.formField?.tooltip || undefined;
 
               if (isFormMode || isReadOnly) {
                 return (
                   <div
-                    title={annot.formField?.tooltip || undefined}
+                    title={fillHoverTitle}
                     className={`relative w-full h-full flex items-center justify-between overflow-hidden select-none ${
                       isFormMode ? 'pointer-events-none' : 'cursor-default'
                     }`}
@@ -16117,7 +16219,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               }
 
               if (allowCustomText) {
-                const flipPopoverAbove = divTop + divMinOrFixedH + 135 > heightPx && divTop > 135;
                 return (
                   <div
                     className="relative w-full h-full flex items-center"
@@ -16128,33 +16229,65 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       data-form-free-text="true"
                       data-form-field-id={annot.id}
                       value={displayLabel}
-                      title={annot.formField?.tooltip || undefined}
+                      title={fillHoverTitle}
                       onPointerDown={(e) => {
                         e.stopPropagation();
+                        editableDropdownAlreadyFocusedOnPointerDownRef.current =
+                          document.activeElement === e.currentTarget ? annot.id : null;
                       }}
                       onClick={() => {
                         setOpenEditableDropdownId(annot.id);
+                        setFormPopupDismissedForFocus(false);
                       }}
-                      onFocus={() => {
+                      onFocus={(e) => {
                         setFocusedFormFieldId(annot.id);
+                        setFormPopupManualFilterQuery('');
+                        setFormPopupDismissedForFocus(false);
                         onChangeFocusedFillFormFieldId?.(annot.id);
                         setOpenEditableDropdownId(annot.id);
+                        const el = e.currentTarget;
+                        if (
+                          editableDropdownAlreadyFocusedOnPointerDownRef.current !== annot.id &&
+                          el.value &&
+                          el.value.length > 0
+                        ) {
+                          requestAnimationFrame(() => {
+                            if (document.activeElement === el && el.value.length > 0) {
+                              el.select();
+                            }
+                          });
+                        }
                       }}
                       onBlur={() => {
+                        editableDropdownAlreadyFocusedOnPointerDownRef.current = null;
                         if (!wasRecentRibbonInteraction()) {
                           setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
                         }
                         setOpenEditableDropdownId((prev) => (prev === annot.id ? null : prev));
+                        if ((annot.text || '').trim()) {
+                          onRecordRecentFormValue?.((annot.text || '').trim());
+                        }
                         if (textEditHistoryRecordedRef.current === annot.id) {
                           textEditHistoryRecordedRef.current = null;
                         }
                       }}
                       onKeyDown={(e) => {
+                        if (!formPopupDismissedForFocus && formSavedTextPopupRef.current) {
+                          const handled = formSavedTextPopupRef.current.handleKeyDown(e);
+                          if (handled) return;
+                        }
                         if (e.key === 'Escape') {
                           e.stopPropagation();
                           setOpenEditableDropdownId(null);
+                          setFormPopupDismissedForFocus(true);
                         } else if (e.key === 'ArrowDown') {
                           setOpenEditableDropdownId(annot.id);
+                          setFormPopupDismissedForFocus(false);
+                        } else if (e.key === 'Enter') {
+                          if ((annot.text || '').trim()) {
+                            onRecordRecentFormValue?.((annot.text || '').trim());
+                          }
+                          setFormPopupDismissedForFocus(true);
                         }
                       }}
                       onChange={(e) => {
@@ -16169,6 +16302,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                           onBeginAnnotationEdit?.();
                           textEditHistoryRecordedRef.current = annot.id;
                         }
+                        setFormPopupManualFilterQuery(san.text);
+                        setFormPopupDismissedForFocus(false);
                         onUpdateAnnotation(annot.id, { text: san.text }, { skipHistory: true });
                       }}
                       className="flex-1 min-w-0 h-full bg-transparent outline-none"
@@ -16196,8 +16331,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       onClick={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
+                        const inputEl = containerRef.current?.querySelector<HTMLInputElement>(
+                          `[data-form-field-id="${annot.id}"]`
+                        );
+                        if (inputEl && document.activeElement !== inputEl) {
+                          inputEl.focus();
+                        }
                         setFocusedFormFieldId(annot.id);
                         onChangeFocusedFillFormFieldId?.(annot.id);
+                        setFormPopupDismissedForFocus((prev) =>
+                          focusedFormFieldId === annot.id ? !prev : false
+                        );
                         setOpenEditableDropdownId((prev) =>
                           prev === annot.id ? null : annot.id
                         );
@@ -16209,52 +16353,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         style={{ width: `${chevronSizePx}px`, height: `${chevronSizePx}px` }}
                       />
                     </button>
-
-                    {isEditableDropdownPopoverOpen && options.length > 0 && (
-                      <div
-                        onPointerDown={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                        }}
-                        className="absolute left-0 right-0 z-30 max-h-40 overflow-y-auto rounded-md border border-slate-300 bg-white shadow-lg py-0.5 select-none"
-                        style={
-                          flipPopoverAbove
-                            ? { bottom: 'calc(100% + 2px)' }
-                            : { top: 'calc(100% + 2px)' }
-                        }
-                      >
-                        {options.map((opt, idx) => {
-                          const optVal = opt.exportValue ?? opt.label;
-                          const isSelectedOpt =
-                            rawVal === optVal || rawVal === opt.label;
-                          return (
-                            <button
-                              key={idx}
-                              type="button"
-                              onMouseDown={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                textEditHistoryRecordedRef.current = null;
-                                onUpdateAnnotation(annot.id, { text: optVal });
-                                setOpenEditableDropdownId(null);
-                              }}
-                              className={`w-full px-2 py-1 text-left truncate transition-colors ${
-                                isSelectedOpt
-                                  ? 'bg-blue-50 text-blue-700 font-semibold'
-                                  : 'text-slate-800 hover:bg-slate-100'
-                              }`}
-                              style={{
-                                fontFamily: resolvedFontFamily,
-                                fontSize: `${Math.max(11, Math.min(14, resolvedFontSizePx))}px`,
-                                lineHeight: 1.25,
-                              }}
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
                   </div>
                 );
               }
@@ -16267,7 +16365,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 <div className="relative w-full h-full flex items-center overflow-hidden">
                   <select
                     value={matchedOpt ? matchedOpt.exportValue ?? matchedOpt.label : rawVal}
-                    title={annot.formField?.tooltip || undefined}
+                    title={fillHoverTitle}
                     onPointerDown={(e) => {
                       e.stopPropagation();
                     }}
@@ -16349,13 +16447,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
                   ? annot.style.textAlign
                   : 'left';
+              const fillListboxTitle = !isFormMode
+                ? annot.formField?.tooltip ||
+                  annot.fieldName ||
+                  annot.formField?.mappingName ||
+                  undefined
+                : annot.formField?.tooltip || undefined;
 
               return (
                 <div
                   role="listbox"
                   aria-multiselectable={isMulti || undefined}
                   aria-readonly={isReadOnly || undefined}
-                  title={annot.formField?.tooltip || undefined}
+                  title={fillListboxTitle}
                   tabIndex={!isFormMode && !isReadOnly ? 0 : -1}
                   onPointerDown={(e) => {
                     if (!isFormMode) e.stopPropagation();
@@ -16515,6 +16619,179 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 )}
               </div>
             )}
+
+            {/* Fill-Mode Saved Text & Recent Popup (mounted inside PDF page container) */}
+            {!isFormMode &&
+              !formPopupDismissedForFocus &&
+              focusedFormFieldId &&
+              (() => {
+                const activeAnnot = pageAnnotations.find((a) => a.id === focusedFormFieldId);
+                if (!activeAnnot) return null;
+                const isEligibleTextField =
+                  activeAnnot.type === 'form-textfield' &&
+                  !activeAnnot.formField?.readOnly &&
+                  !activeAnnot.formField?.password;
+                const isEligibleEditableDropdown =
+                  activeAnnot.type === 'form-dropdown' &&
+                  !activeAnnot.formField?.readOnly &&
+                  Boolean(activeAnnot.formField?.allowCustomText);
+                if (!isEligibleTextField && !isEligibleEditableDropdown) return null;
+
+                const fieldRectPx = {
+                  left: activeAnnot.x * widthPx,
+                  top: activeAnnot.y * heightPx,
+                  width: Math.max(12, activeAnnot.width * widthPx),
+                  height: Math.max(12, activeAnnot.height * heightPx),
+                };
+
+                const handlePopupInsertText = (rawInsert: string, isTokenChunk?: boolean) => {
+                  const isMultiLine =
+                    activeAnnot.type === 'form-textfield' &&
+                    Boolean(activeAnnot.formField?.multiline);
+                  const normalizedChunk = isMultiLine
+                    ? rawInsert
+                    : rawInsert.replace(/[\r\n]+/g, ' ');
+                  const inputEl = containerRef.current?.querySelector<
+                    HTMLInputElement | HTMLTextAreaElement
+                  >(`[data-form-field-id="${activeAnnot.id}"]`);
+
+                  const currentVal = inputEl ? inputEl.value : activeAnnot.text || '';
+                  const selStart =
+                    inputEl && typeof inputEl.selectionStart === 'number'
+                      ? inputEl.selectionStart
+                      : currentVal.length;
+                  const selEnd =
+                    inputEl && typeof inputEl.selectionEnd === 'number'
+                      ? inputEl.selectionEnd
+                      : currentVal.length;
+
+                  const before = currentVal.slice(0, selStart);
+                  const after = currentVal.slice(selEnd);
+
+                  let sepBefore = '';
+                  if (
+                    isTokenChunk &&
+                    before.length > 0 &&
+                    !/[\s(\[{/\\-]$/.test(before) &&
+                    !/^[\s.,;:!?)\]}\/\\-]/.test(normalizedChunk)
+                  ) {
+                    sepBefore = ' ';
+                  }
+
+                  let candidateText = `${before}${sepBefore}${normalizedChunk}${after}`;
+                  let nextCursorPos = before.length + sepBefore.length + normalizedChunk.length;
+
+                  const san = sanitizeTextForWinAnsiDetailed(candidateText, {
+                    preserveTabs: false,
+                  });
+                  candidateText = san.text;
+                  if (san.changed) {
+                    const toast = formatSanitizationToast(san);
+                    if (toast) onSanitizationNotice(toast);
+                  }
+
+                  const maxLen = activeAnnot.formField?.maxLength;
+                  if (typeof maxLen === 'number' && maxLen > 0 && candidateText.length > maxLen) {
+                    candidateText = candidateText.slice(0, maxLen);
+                    nextCursorPos = Math.min(nextCursorPos, candidateText.length);
+                  }
+
+                  // Enforce DoNotScroll if enabled and not shrinkToFit
+                  if (
+                    activeAnnot.type === 'form-textfield' &&
+                    activeAnnot.formField?.scrollLongText === false &&
+                    !activeAnnot.formField?.shrinkToFit &&
+                    !(
+                      Boolean(activeAnnot.formField?.comb) &&
+                      (activeAnnot.formField?.maxLength ?? 0) > 0 &&
+                      !isMultiLine
+                    )
+                  ) {
+                    const activeFormFontSizePt = activeAnnot.style.fontSize || 12;
+
+                    while (
+                      candidateText.length > (activeAnnot.text || '').length &&
+                      !doesFormFieldTextFitPt({
+                        text: candidateText,
+                        boxWidthPt: activeAnnot.width * baseSize.width,
+                        boxHeightPt: activeAnnot.height * baseSize.height,
+                        fontSizePt: activeFormFontSizePt,
+                        multiline: isMultiLine,
+                        lineHeight: 1.15,
+                        fontFamily: activeAnnot.style.fontFamily,
+                        fontWeight:
+                          activeAnnot.style.fontWeight === 'bold' ? 'bold' : 'normal',
+                        fontStyle:
+                          activeAnnot.style.fontStyle === 'italic' ? 'italic' : 'normal',
+                      })
+                    ) {
+                      candidateText = candidateText.slice(0, -1);
+                    }
+                    nextCursorPos = Math.min(nextCursorPos, candidateText.length);
+                  }
+
+                  // Record one undo step via onUpdateAnnotation (skipHistory: false) and trigger live linked-field mirroring
+                  textEditHistoryRecordedRef.current = null;
+                  onUpdateAnnotation(activeAnnot.id, { text: candidateText });
+
+                  requestAnimationFrame(() => {
+                    const targetEl = containerRef.current?.querySelector<
+                      HTMLInputElement | HTMLTextAreaElement
+                    >(`[data-form-field-id="${activeAnnot.id}"]`);
+                    if (targetEl) {
+                      if (document.activeElement !== targetEl) {
+                        targetEl.focus();
+                      }
+                      const clampedPos = Math.min(nextCursorPos, targetEl.value.length);
+                      targetEl.setSelectionRange(clampedPos, clampedPos);
+                    }
+                  });
+                };
+
+                return (
+                  <FormSavedTextPopup
+                    ref={formSavedTextPopupRef}
+                    fieldId={activeAnnot.id}
+                    fieldRectPx={fieldRectPx}
+                    pageWidthPx={widthPx}
+                    pageHeightPx={heightPx}
+                    fieldMeta={{
+                      tooltip: activeAnnot.formField?.tooltip,
+                      fieldName: activeAnnot.fieldName,
+                      mappingName: activeAnnot.formField?.mappingName,
+                    }}
+                    manualFilterQuery={formPopupManualFilterQuery}
+                    savedTextEntries={savedTextEntries}
+                    recentFormValues={recentFormValues}
+                    dropdownOptions={
+                      isEligibleEditableDropdown
+                        ? activeAnnot.formField?.options || []
+                        : undefined
+                    }
+                    currentDropdownValue={activeAnnot.text || ''}
+                    onSelectDropdownOption={(optVal) => {
+                      textEditHistoryRecordedRef.current = null;
+                      onUpdateAnnotation(activeAnnot.id, { text: optVal });
+                      setOpenEditableDropdownId(null);
+                      setFormPopupDismissedForFocus(true);
+                      requestAnimationFrame(() => {
+                        const targetEl = containerRef.current?.querySelector<HTMLInputElement>(
+                          `[data-form-field-id="${activeAnnot.id}"]`
+                        );
+                        if (targetEl) {
+                          if (document.activeElement !== targetEl) targetEl.focus();
+                          const endPos = targetEl.value.length;
+                          targetEl.setSelectionRange(endPos, endPos);
+                        }
+                      });
+                    }}
+                    onInsertText={handlePopupInsertText}
+                    onAddTextToSavedText={(txt) => onAddTextToSavedText?.(txt)}
+                    onOpenSavedTextModal={() => onOpenSavedTextModal?.()}
+                    onDismiss={() => setFormPopupDismissedForFocus(true)}
+                  />
+                );
+              })()}
           </>
         );
       })()}
