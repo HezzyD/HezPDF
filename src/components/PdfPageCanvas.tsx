@@ -54,6 +54,7 @@ import {
   FormSavedTextPopup,
   type FormSavedTextPopupHandle,
 } from './FormSavedTextPopup';
+import { getFormFieldDisplayLabel } from '../utils/savedText';
 import {
   ActivePrinterMarginInfo,
   DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
@@ -15901,6 +15902,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         checked: true,
                       },
                     });
+                  } else if (!annot.formField?.noToggleToOff) {
+                    onUpdateAnnotation(annot.id, {
+                      formField: {
+                        ...(annot.formField || {}),
+                        checked: false,
+                      },
+                    });
                   }
                 } else {
                   onUpdateAnnotation(annot.id, {
@@ -15913,7 +15921,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               };
 
               const fillModeHoverTitle = !isFormMode
-                ? annot.formField?.tooltip || annot.fieldName || annot.formField?.mappingName || undefined
+                ? getFormFieldDisplayLabel({
+                    tooltip: annot.formField?.tooltip,
+                    fieldName: annot.fieldName,
+                    mappingName: annot.formField?.mappingName,
+                  }) || undefined
                 : annot.formField?.tooltip || undefined;
 
               return (
@@ -16020,10 +16032,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   samplePreviewOpacity={annot.formField?.defaultValue ? 1 : 0.35}
                   tooltip={
                     !isFormMode
-                      ? annot.formField?.tooltip ||
-                        annot.fieldName ||
-                        annot.formField?.mappingName ||
-                        undefined
+                      ? getFormFieldDisplayLabel({
+                          tooltip: annot.formField?.tooltip,
+                          fieldName: annot.fieldName,
+                          mappingName: annot.formField?.mappingName,
+                        }) || undefined
                       : annot.formField?.tooltip
                   }
                   readOnly={Boolean(annot.formField?.readOnly)}
@@ -16143,7 +16156,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             )}
 
             {isDropdownField && (() => {
-              const options = annot.formField?.options || [];
+              const rawOptions = annot.formField?.options || [];
+              const options = annot.formField?.sortOptions
+                ? [...rawOptions].sort((a, b) =>
+                    (a.label || '').localeCompare(b.label || '', undefined, {
+                      sensitivity: 'base',
+                    })
+                  )
+                : rawOptions;
               const isReadOnly = Boolean(annot.formField?.readOnly);
               const allowCustomText = Boolean(annot.formField?.allowCustomText);
               const rawVal = annot.text || '';
@@ -16175,10 +16195,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   ? annot.style.textAlign
                   : 'left';
               const fillHoverTitle = !isFormMode
-                ? annot.formField?.tooltip ||
-                  annot.fieldName ||
-                  annot.formField?.mappingName ||
-                  undefined
+                ? getFormFieldDisplayLabel({
+                    tooltip: annot.formField?.tooltip,
+                    fieldName: annot.fieldName,
+                    mappingName: annot.formField?.mappingName,
+                  }) || undefined
                 : annot.formField?.tooltip || undefined;
 
               if (isFormMode || isReadOnly) {
@@ -16230,6 +16251,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       data-form-field-id={annot.id}
                       value={displayLabel}
                       title={fillHoverTitle}
+                      spellCheck={annot.formField?.doNotSpellCheck ? false : undefined}
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         editableDropdownAlreadyFocusedOnPointerDownRef.current =
@@ -16417,7 +16439,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             })()}
 
             {isListboxField && (() => {
-              const options = annot.formField?.options || [];
+              const rawOptions = annot.formField?.options || [];
+              const options = annot.formField?.sortOptions
+                ? [...rawOptions].sort((a, b) =>
+                    (a.label || '').localeCompare(b.label || '', undefined, {
+                      sensitivity: 'base',
+                    })
+                  )
+                : rawOptions;
               const isReadOnly = Boolean(annot.formField?.readOnly);
               const isMulti = Boolean(annot.formField?.multiSelect);
               const selectedList =
@@ -16448,10 +16477,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   ? annot.style.textAlign
                   : 'left';
               const fillListboxTitle = !isFormMode
-                ? annot.formField?.tooltip ||
-                  annot.fieldName ||
-                  annot.formField?.mappingName ||
-                  undefined
+                ? getFormFieldDisplayLabel({
+                    tooltip: annot.formField?.tooltip,
+                    fieldName: annot.fieldName,
+                    mappingName: annot.formField?.mappingName,
+                  }) || undefined
                 : annot.formField?.tooltip || undefined;
 
               return (
@@ -16765,7 +16795,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     recentFormValues={recentFormValues}
                     dropdownOptions={
                       isEligibleEditableDropdown
-                        ? activeAnnot.formField?.options || []
+                        ? activeAnnot.formField?.sortOptions
+                          ? [...(activeAnnot.formField?.options || [])].sort((a, b) =>
+                              (a.label || '').localeCompare(b.label || '', undefined, {
+                                sensitivity: 'base',
+                              })
+                            )
+                          : activeAnnot.formField?.options || []
                         : undefined
                     }
                     currentDropdownValue={activeAnnot.text || ''}

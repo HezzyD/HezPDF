@@ -1168,6 +1168,12 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           mergedPatch.formField?.checked !== undefined &&
           targetFieldName.length > 0;
 
+        const shouldSyncRadioGroupFlags =
+          updatedTarget.type === 'form-radio' &&
+          (mergedPatch.formField?.noToggleToOff !== undefined ||
+            mergedPatch.formField?.radiosInUnison !== undefined) &&
+          targetFieldName.length > 0;
+
         const targetExportVal =
           (updatedTarget.formField?.exportValue || '').trim() ||
           (updatedTarget.type === 'form-radio' ? 'Option_1' : 'Yes');
@@ -1209,23 +1215,62 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
             };
           }
           if (
-            shouldMirrorRadio &&
+            (shouldMirrorRadio || shouldSyncRadioGroupFlags) &&
             a.type === 'form-radio' &&
             (a.fieldName || '').trim() === targetFieldName
           ) {
-            const peerExportVal = (a.formField?.exportValue || '').trim() || 'Option_1';
-            const nextChecked = mergedPatch.formField?.checked
-              ? peerExportVal === targetExportVal
-              : peerExportVal === targetExportVal
-              ? false
-              : Boolean(a.formField?.checked);
-            if (Boolean(a.formField?.checked) === nextChecked) return a;
+            let nextFormField = a.formField || {};
+            let changed = false;
+
+            if (shouldSyncRadioGroupFlags) {
+              const syncedNoToggle =
+                mergedPatch.formField?.noToggleToOff !== undefined
+                  ? mergedPatch.formField.noToggleToOff
+                  : nextFormField.noToggleToOff;
+              const syncedUnison =
+                mergedPatch.formField?.radiosInUnison !== undefined
+                  ? mergedPatch.formField.radiosInUnison
+                  : nextFormField.radiosInUnison;
+              if (
+                syncedNoToggle !== nextFormField.noToggleToOff ||
+                syncedUnison !== nextFormField.radiosInUnison
+              ) {
+                nextFormField = {
+                  ...nextFormField,
+                  ...(mergedPatch.formField?.noToggleToOff !== undefined
+                    ? { noToggleToOff: syncedNoToggle }
+                    : {}),
+                  ...(mergedPatch.formField?.radiosInUnison !== undefined
+                    ? { radiosInUnison: syncedUnison }
+                    : {}),
+                };
+                changed = true;
+              }
+            }
+
+            if (shouldMirrorRadio) {
+              const peerExportVal = (a.formField?.exportValue || '').trim() || 'Option_1';
+              const inUnison = Boolean(updatedTarget.formField?.radiosInUnison);
+              const nextChecked = mergedPatch.formField?.checked
+                ? inUnison
+                  ? peerExportVal === targetExportVal
+                  : false
+                : inUnison && peerExportVal === targetExportVal
+                ? false
+                : Boolean(a.formField?.checked);
+              if (Boolean(a.formField?.checked) !== nextChecked) {
+                nextFormField = {
+                  ...nextFormField,
+                  checked: nextChecked,
+                };
+                changed = true;
+              }
+            }
+
+            if (!changed) return a;
             return {
               ...a,
-              formField: {
-                ...(a.formField || {}),
-                checked: nextChecked,
-              },
+              formField: nextFormField,
             };
           }
           return a;

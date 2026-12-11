@@ -670,8 +670,57 @@ export function findMatchingAddressUnitIndex(
 }
 
 /**
+ * 4-step display label fallback for PDF form fields:
+ * 1. Trimmed tooltip (/TU) verbatim
+ * 2. Trimmed fieldName (/T) verbatim if plain text (no . [ ] { } \)
+ * 3. Trimmed mappingName (/TM)
+ * 4. Cleaned leaf of fieldName (strip trailing [index]; if numeric, prepend previous segment)
+ */
+export function getFormFieldDisplayLabel(meta: {
+  tooltip?: string;
+  fieldName?: string;
+  mappingName?: string;
+}): string {
+  const tooltip = (meta.tooltip || '').trim();
+  if (tooltip) return tooltip;
+
+  const fieldName = (meta.fieldName || '').trim();
+  if (fieldName && !/[.[\]{}\\]/.test(fieldName)) {
+    return fieldName;
+  }
+
+  const mappingName = (meta.mappingName || '').trim();
+  if (mappingName) return mappingName;
+
+  if (fieldName) {
+    const cleanSegment = (seg: string): string =>
+      seg
+        .trim()
+        .replace(/\[[^\]]*\]$/g, '')
+        .trim();
+    const rawSegments = fieldName
+      .split('.')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (rawSegments.length > 0) {
+      const leaf = cleanSegment(rawSegments[rawSegments.length - 1]);
+      if (leaf) {
+        if (/^\d+$/.test(leaf) && rawSegments.length >= 2) {
+          const prev = cleanSegment(rawSegments[rawSegments.length - 2]);
+          if (prev) return `${prev} ${leaf}`;
+        }
+        return leaf;
+      }
+    }
+    return fieldName;
+  }
+
+  return '';
+}
+
+/**
  * Ranks visible, non-empty Saved Text entries against a form field's metadata
- * (Tooltip /TU first, falling back to Field Name /T and Mapping Name /TM).
+ * (using the 4-step display label fallback first, then fieldName/mappingName).
  */
 export function rankSavedTextForFormField(
   entries: SavedTextEntry[],
@@ -684,8 +733,10 @@ export function rankSavedTextForFormField(
     return resolved.length > 0;
   });
 
-  const primaryHint = (meta.tooltip || '').trim();
-  const fallbackHint = [meta.fieldName || '', meta.mappingName || ''].join(' ').trim();
+  const primaryHint = getFormFieldDisplayLabel(meta);
+  const fallbackHint = [meta.tooltip || '', meta.mappingName || '', meta.fieldName || '']
+    .join(' ')
+    .trim();
   const rawHint = primaryHint || fallbackHint;
   const combinedHint = `${primaryHint} ${fallbackHint}`
     .toLowerCase()

@@ -34,11 +34,13 @@ import {
 import { sanitizeAndNormalizePdf } from './pdfSanitizer';
 import {
   AnnotationStyle,
+  AnnotationType,
   DistanceScale,
   DistanceUnit,
   ExportLayoutWarning,
   ExportSanitizationSummary,
   FormCheckMarkStyle,
+  FormFieldConfig,
   FractionPrecision,
   LayerDirection,
   LineCapAlign,
@@ -52,6 +54,7 @@ import {
   getTypewriterBorderPt,
 } from './typewriterLayout';
 import { getPdfDashArray } from './styleCapabilities';
+import { mergeFieldFlags } from './formFieldFlags';
 import {
   DEFAULT_MEASURE_SETTINGS,
   computeClippedLineEndpoints,
@@ -3446,9 +3449,107 @@ export async function writeAcroFormFieldsToPdf(
   const pages = pdfDoc.getPages();
   const form = pdfDoc.getForm();
 
-  // Clear any stale fields in /AcroForm /Fields and any lingering /Subtype /Widget page annotations
-  // so re-saving never collides with previously ingested field dictionaries.
-  form.acroForm.dict.set(PDFName.of('Fields'), pdfDoc.context.obj([]));
+  // Helper to resolve inheritable /FT and /Ff walking /Parent with cycle guard
+  const resolveInheritableFieldProp = (
+    dict: PDFDict,
+    key: 'FT' | 'Ff'
+  ): unknown => {
+    let curr: PDFDict | undefined = dict;
+    const visited = new Set<PDFDict>();
+    while (curr && !visited.has(curr)) {
+      visited.add(curr);
+      const raw = curr.get(PDFName.of(key));
+      if (raw !== undefined) {
+        return pdfDoc.context.lookup(raw);
+      }
+      const parentRaw = curr.get(PDFName.of('Parent'));
+      const parent: unknown = parentRaw ? pdfDoc.context.lookup(parentRaw) : undefined;
+      curr = parent instanceof PDFDict ? parent : undefined;
+    }
+    return undefined;
+  };
+
+  // Returns true ONLY for HezPDF-managed AcroForm field types:
+  // Tx, Ch, and non-Pushbutton Btn. Returns false for Sig, Pushbutton Btn, or unknown types.
+  const isManagedAcroFormField = (
+    fieldOrWidgetDict: PDFDict,
+    inheritedFt?: string,
+    inheritedFf?: number
+  ): boolean => {
+    const ftObj = resolveInheritableFieldProp(fieldOrWidgetDict, 'FT');
+    const ft = ftObj instanceof PDFName ? ftObj.decodeText() : inheritedFt;
+    if (ft === 'Tx' || ft === 'Ch') return true;
+    if (ft === 'Btn') {
+      const ffObj = resolveInheritableFieldProp(fieldOrWidgetDict, 'Ff');
+      const ff = ffObj instanceof PDFNumber ? ffObj.asNumber() : inheritedFf ?? 0;
+      // Exclude Pushbutton (bit 17 -> 1 << 16)
+      return !Boolean(ff & (1 << 16));
+    }
+    return false;
+  };
+
+  // Recursively prune ONLY managed leaf fields from /AcroForm /Fields; keep Sig, Pushbutton,
+  // unknown fields, and any shared parent container that still holds untouched kids intact.
+  const pruneManagedFieldsArray = (
+    arr: PDFArray,
+    visited: Set<PDFDict>,
+    inheritedFt?: string,
+    inheritedFf?: number
+  ): boolean => {
+    let keptAny = false;
+    for (let i = arr.size() - 1; i >= 0; i--) {
+      const ref = arr.get(i);
+      const obj = pdfDoc.context.lookup(ref);
+      if (!(obj instanceof PDFDict)) {
+        keptAny = true;
+        continue;
+      }
+      if (visited.has(obj)) {
+        keptAny = true;
+        continue;
+      }
+      visited.add(obj);
+
+      const directFtObj = pdfDoc.context.lookup(obj.get(PDFName.of('FT')));
+      const effectiveFt =
+        directFtObj instanceof PDFName ? directFtObj.decodeText() : inheritedFt;
+      const directFfObj = pdfDoc.context.lookup(obj.get(PDFName.of('Ff')));
+      const effectiveFf =
+        directFfObj instanceof PDFNumber ? directFfObj.asNumber() : inheritedFf;
+
+      const kidsObj = pdfDoc.context.lookup(obj.get(PDFName.of('Kids')));
+      if (kidsObj instanceof PDFArray && kidsObj.size() > 0) {
+        const anyKidKept = pruneManagedFieldsArray(
+          kidsObj,
+          visited,
+          effectiveFt,
+          effectiveFf
+        );
+        if (!anyKidKept) {
+          arr.remove(i);
+        } else {
+          keptAny = true;
+        }
+      } else {
+        if (isManagedAcroFormField(obj, effectiveFt, effectiveFf)) {
+          arr.remove(i);
+        } else {
+          keptAny = true;
+        }
+      }
+    }
+    return keptAny;
+  };
+
+  // Selectively prune managed fields in /AcroForm /Fields and managed /Subtype /Widget page annotations
+  // so re-saving never collides with previously ingested fields while leaving /Sig & Pushbutton widgets untouched.
+  const existingFieldsArr = pdfDoc.context.lookup(form.acroForm.dict.get(PDFName.of('Fields')));
+  if (existingFieldsArr instanceof PDFArray) {
+    pruneManagedFieldsArray(existingFieldsArr, new Set<PDFDict>());
+  } else {
+    form.acroForm.dict.set(PDFName.of('Fields'), pdfDoc.context.obj([]));
+  }
+
   for (const page of pages) {
     const annotsArr = page.node.Annots();
     if (annotsArr instanceof PDFArray) {
@@ -3457,7 +3558,11 @@ export async function writeAcroFormFieldsToPdf(
         const obj = pdfDoc.context.lookup(ref);
         if (obj instanceof PDFDict) {
           const subtype = obj.get(PDFName.of('Subtype'));
-          if (subtype instanceof PDFName && subtype.decodeText() === 'Widget') {
+          if (
+            subtype instanceof PDFName &&
+            subtype.decodeText() === 'Widget' &&
+            isManagedAcroFormField(obj)
+          ) {
             annotsArr.remove(i);
           }
         }
@@ -3540,6 +3645,7 @@ export async function writeAcroFormFieldsToPdf(
       textField: PDFTextField;
       daString: string;
       font: PDFFont;
+      primaryConfig?: FormFieldConfig;
     }
   >();
 
@@ -3596,7 +3702,7 @@ export async function writeAcroFormFieldsToPdf(
         usedNames.add(uniqueSafeName);
         textField = form.createTextField(uniqueSafeName);
       }
-      entry = { textField, daString, font: activePdfFont };
+      entry = { textField, daString, font: activePdfFont, primaryConfig: annot.formField };
       fieldByName.set(resolvedName, entry);
     }
 
@@ -3956,11 +4062,16 @@ export async function writeAcroFormFieldsToPdf(
     if (!baseOptName || baseOptName === 'Off') {
       baseOptName = `Option_${rgEntry.widgetsMeta.length + 1}`;
     }
+    const radiosInUnison = Boolean(
+      rgEntry.widgetsMeta[0]?.annot.formField?.radiosInUnison ?? annot.formField?.radiosInUnison
+    );
     let optionName = baseOptName;
-    let optSuffix = 2;
-    while (rgEntry.usedOptions.has(optionName)) {
-      optionName = `${baseOptName}_${optSuffix}`;
-      optSuffix++;
+    if (!radiosInUnison) {
+      let optSuffix = 2;
+      while (rgEntry.usedOptions.has(optionName)) {
+        optionName = `${baseOptName}_${optSuffix}`;
+        optSuffix++;
+      }
     }
     rgEntry.usedOptions.add(optionName);
 
@@ -4125,8 +4236,10 @@ export async function writeAcroFormFieldsToPdf(
     string,
     {
       field: PDFDropdown | PDFOptionList;
+      fieldType: AnnotationType;
       daString: string;
       font: PDFFont;
+      primaryConfig?: FormFieldConfig;
     }
   >();
 
@@ -4189,7 +4302,13 @@ export async function writeAcroFormFieldsToPdf(
           ? form.createDropdown(uniqueSafeName)
           : form.createOptionList(uniqueSafeName);
       }
-      entry = { field, daString, font: activePdfFont };
+      entry = {
+        field,
+        fieldType: isDropdown ? 'form-dropdown' : 'form-listbox',
+        daString,
+        font: activePdfFont,
+        primaryConfig: annot.formField,
+      };
       choiceByName.set(mapKey, entry);
     }
 
@@ -4354,13 +4473,48 @@ export async function writeAcroFormFieldsToPdf(
   fontDict.set(PDFName.of(helvetica.name), helvetica.ref);
   fontDict.set(PDFName.of('Helv'), helvetica.ref);
 
-  for (const { textField, daString, font } of fieldByName.values()) {
+  const readCurrentFf = (dict: PDFDict): number => {
+    const raw = pdfDoc.context.lookup(dict.get(PDFName.of('Ff')));
+    return raw instanceof PDFNumber ? raw.asNumber() : 0;
+  };
+
+  for (const { textField, daString, font, primaryConfig } of fieldByName.values()) {
     fontDict.set(PDFName.of(font.name), font.ref);
     textField.acroField.dict.set(PDFName.of('DA'), PDFString.of(daString));
+    const mergedFf = mergeFieldFlags(
+      readCurrentFf(textField.acroField.dict),
+      'form-textfield',
+      primaryConfig
+    );
+    textField.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
   }
-  for (const { field, daString, font } of choiceByName.values()) {
+  for (const { checkBox, widgetsMeta } of checkBoxByName.values()) {
+    const primaryConfig = widgetsMeta[0]?.annot.formField;
+    const mergedFf = mergeFieldFlags(
+      readCurrentFf(checkBox.acroField.dict),
+      'form-checkbox',
+      primaryConfig
+    );
+    checkBox.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
+  }
+  for (const { radioGroup, widgetsMeta } of radioGroupByName.values()) {
+    const primaryConfig = widgetsMeta[0]?.annot.formField;
+    const mergedFf = mergeFieldFlags(
+      readCurrentFf(radioGroup.acroField.dict),
+      'form-radio',
+      primaryConfig
+    );
+    radioGroup.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
+  }
+  for (const { field, fieldType, daString, font, primaryConfig } of choiceByName.values()) {
     fontDict.set(PDFName.of(font.name), font.ref);
     field.acroField.dict.set(PDFName.of('DA'), PDFString.of(daString));
+    const mergedFf = mergeFieldFlags(
+      readCurrentFf(field.acroField.dict),
+      fieldType,
+      primaryConfig
+    );
+    field.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
   }
 
   form.acroForm.dict.set(PDFName.of('NeedAppearances'), PDFBool.True);

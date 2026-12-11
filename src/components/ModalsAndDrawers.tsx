@@ -163,6 +163,11 @@ import {
   subscribeAppUpdateState,
 } from '../utils/appUpdater';
 import {
+  buildFormFieldFlagPatch,
+  getCategorizedFlagsForTypes,
+  getFormFieldFlagChecked,
+} from '../utils/formFieldFlags';
+import {
   BLUEPRINT_CACHE_OTHER_KEY,
   DEFAULT_BLUEPRINT_CACHE_SORT_ORDER,
   getCachedBlueprintSheetMeta,
@@ -12060,6 +12065,7 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
 
   const [readOnly, setReadOnly] = useState(Boolean(annotation.formField?.readOnly));
   const [required, setRequired] = useState(Boolean(annotation.formField?.required));
+  const [noExport, setNoExport] = useState(Boolean(annotation.formField?.noExport));
 
   const [shrinkToFit, setShrinkToFit] = useState(Boolean(annotation.formField?.shrinkToFit));
   const [fontFamily, setFontFamily] = useState(
@@ -12091,6 +12097,21 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
     annotation.formField?.scrollLongText !== false
   );
   const [comb, setComb] = useState(Boolean(annotation.formField?.comb));
+  const [fileSelect, setFileSelect] = useState(Boolean(annotation.formField?.fileSelect));
+  const [doNotSpellCheck, setDoNotSpellCheck] = useState(
+    Boolean(annotation.formField?.doNotSpellCheck)
+  );
+  const [richText, setRichText] = useState(Boolean(annotation.formField?.richText));
+  const [noToggleToOff, setNoToggleToOff] = useState(
+    Boolean(annotation.formField?.noToggleToOff)
+  );
+  const [radiosInUnison, setRadiosInUnison] = useState(
+    Boolean(annotation.formField?.radiosInUnison)
+  );
+  const [sortOptions, setSortOptions] = useState(Boolean(annotation.formField?.sortOptions));
+  const [commitOnSelChange, setCommitOnSelChange] = useState(
+    Boolean(annotation.formField?.commitOnSelChange)
+  );
   const [maxLengthStr, setMaxLengthStr] = useState<string>(
     annotation.formField?.maxLength ? String(annotation.formField.maxLength) : ''
   );
@@ -12155,18 +12176,23 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
       mappingNameAutoSync,
       readOnly,
       required,
+      noExport,
       ...(isCheckOrRadio
         ? {
             checked,
             defaultChecked,
             exportValue: exportValue.trim() || (isRadio ? 'Option_1' : 'Yes'),
             markStyle,
+            ...(isRadio ? { noToggleToOff, radiosInUnison } : {}),
           }
         : isChoiceField
         ? {
             shrinkToFit,
             options: cleanOptions,
             allowCustomText: isDropdown ? allowCustomText : false,
+            sortOptions,
+            commitOnSelChange,
+            ...(isDropdown ? { doNotSpellCheck } : {}),
             multiSelect: isListbox ? multiSelect : false,
             selectedValues: isListbox
               ? selectedValues
@@ -12186,6 +12212,9 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
             password,
             scrollLongText,
             comb: comb && Boolean(cleanMaxLen) && !multiline && !password,
+            fileSelect,
+            doNotSpellCheck,
+            richText,
             maxLength: cleanMaxLen,
             defaultValue,
           }),
@@ -12357,30 +12386,71 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                 </p>
               </div>
 
-              {/* Field Flags */}
-              <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
-                <div className="text-[11px] font-semibold text-slate-700">Field Flags</div>
-                <div className="flex items-center gap-6">
-                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={readOnly}
-                      onChange={(e) => setReadOnly(e.target.checked)}
-                      className="accent-blue-600"
-                    />
-                    <span>Read-Only</span>
-                  </label>
-                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={required}
-                      onChange={(e) => setRequired(e.target.checked)}
-                      className="accent-blue-600"
-                    />
-                    <span>Required</span>
-                  </label>
-                </div>
-              </div>
+              {/* Categorized General Flags from shared catalog */}
+              {(() => {
+                const parsedMaxForFlag = parseInt(maxLengthStr.trim(), 10);
+                const draftFlagConfig: FormFieldConfig = {
+                  ...annotation.formField,
+                  readOnly,
+                  required,
+                  noExport,
+                  multiline,
+                  password,
+                  scrollLongText,
+                  comb,
+                  fileSelect,
+                  doNotSpellCheck,
+                  richText,
+                  noToggleToOff,
+                  radiosInUnison,
+                  allowCustomText,
+                  sortOptions,
+                  multiSelect,
+                  commitOnSelChange,
+                  maxLength:
+                    Number.isFinite(parsedMaxForFlag) && parsedMaxForFlag > 0
+                      ? parsedMaxForFlag
+                      : undefined,
+                };
+                const generalGroup = getCategorizedFlagsForTypes([annotation.type], {
+                  isEditableDropdown: isDropdown ? allowCustomText : undefined,
+                }).find((g) => g.category === 'general');
+                if (!generalGroup) return null;
+                return (
+                  <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                    <div className="text-[11px] font-semibold text-slate-700">
+                      {generalGroup.label} Flags
+                    </div>
+                    <div className="space-y-1.5">
+                      {generalGroup.flags.map((def) => {
+                        const checkedNow = getFormFieldFlagChecked(def.key, draftFlagConfig);
+                        return (
+                          <label
+                            key={def.key}
+                            className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checkedNow}
+                              onChange={(e) => {
+                                const patch = buildFormFieldFlagPatch(def.key, e.target.checked);
+                                if (patch.readOnly !== undefined) setReadOnly(patch.readOnly);
+                                if (patch.required !== undefined) setRequired(patch.required);
+                                if (patch.noExport !== undefined) setNoExport(patch.noExport);
+                              }}
+                              className="mt-0.5 accent-blue-600 shrink-0"
+                            />
+                            <div className="leading-tight">
+                              <div className="font-medium text-slate-800">{def.label}</div>
+                              <div className="text-[10px] text-slate-500">{def.description}</div>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
 
@@ -12637,6 +12707,61 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                       <span>Checked by default (used when Reset / Clear Form is clicked)</span>
                     </label>
                   </div>
+
+                  {isRadio &&
+                    (() => {
+                      const radioGroup = getCategorizedFlagsForTypes(['form-radio']).find(
+                        (g) => g.category === 'radio'
+                      );
+                      if (!radioGroup) return null;
+                      const draftRadioConfig: FormFieldConfig = {
+                        ...annotation.formField,
+                        noToggleToOff,
+                        radiosInUnison,
+                      };
+                      return (
+                        <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                          <div className="text-[11px] font-semibold text-slate-700">
+                            {radioGroup.label} Flags
+                          </div>
+                          <div className="space-y-1.5">
+                            {radioGroup.flags.map((def) => {
+                              const checkedNow = getFormFieldFlagChecked(def.key, draftRadioConfig);
+                              return (
+                                <label
+                                  key={def.key}
+                                  className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checkedNow}
+                                    onChange={(e) => {
+                                      const patch = buildFormFieldFlagPatch(
+                                        def.key,
+                                        e.target.checked
+                                      );
+                                      if (patch.noToggleToOff !== undefined) {
+                                        setNoToggleToOff(patch.noToggleToOff);
+                                      }
+                                      if (patch.radiosInUnison !== undefined) {
+                                        setRadiosInUnison(patch.radiosInUnison);
+                                      }
+                                    }}
+                                    className="mt-0.5 accent-blue-600 shrink-0"
+                                  />
+                                  <div className="leading-tight">
+                                    <div className="font-medium text-slate-800">{def.label}</div>
+                                    <div className="text-[10px] text-slate-500">
+                                      {def.description}
+                                    </div>
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
                 </>
               ) : isChoiceField ? (
                 <>
@@ -12838,40 +12963,78 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                     )}
                   </div>
 
-                  <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
-                    <div className="text-[11px] font-semibold text-slate-700">Choice Behavior</div>
-                    {isDropdown && (
-                      <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={allowCustomText}
-                          onChange={(e) => setAllowCustomText(e.target.checked)}
-                          className="accent-blue-600"
-                        />
-                        <span>Allow user to enter custom text (<code className="font-mono">Edit</code> flag)</span>
-                      </label>
-                    )}
-                    {isListbox && (
-                      <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={multiSelect}
-                          onChange={(e) => {
-                            const nextMulti = e.target.checked;
-                            setMultiSelect(nextMulti);
-                            if (!nextMulti && selectedValues.length > 1) {
-                              setSelectedValues([selectedValues[0]]);
-                            }
-                            if (!nextMulti && defaultSelectedValues.length > 1) {
-                              setDefaultSelectedValues([defaultSelectedValues[0]]);
-                            }
-                          }}
-                          className="accent-blue-600"
-                        />
-                        <span>Allow multiple selection (<code className="font-mono">MultiSelect</code> flag)</span>
-                      </label>
-                    )}
-                  </div>
+                  {(() => {
+                    const choiceGroup = getCategorizedFlagsForTypes([annotation.type], {
+                      isEditableDropdown: isDropdown ? allowCustomText : undefined,
+                    }).find((g) => g.category === 'choice');
+                    if (!choiceGroup) return null;
+                    const draftChoiceConfig: FormFieldConfig = {
+                      ...annotation.formField,
+                      allowCustomText,
+                      sortOptions,
+                      multiSelect,
+                      doNotSpellCheck,
+                      commitOnSelChange,
+                    };
+                    return (
+                      <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                        <div className="text-[11px] font-semibold text-slate-700">
+                          {choiceGroup.label} Flags
+                        </div>
+                        <div className="space-y-1.5">
+                          {choiceGroup.flags.map((def) => {
+                            const checkedNow = getFormFieldFlagChecked(def.key, draftChoiceConfig);
+                            return (
+                              <label
+                                key={def.key}
+                                className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checkedNow}
+                                  onChange={(e) => {
+                                    const nextVal = e.target.checked;
+                                    const patch = buildFormFieldFlagPatch(def.key, nextVal);
+                                    if (patch.allowCustomText !== undefined) {
+                                      setAllowCustomText(patch.allowCustomText);
+                                    }
+                                    if (patch.sortOptions !== undefined) {
+                                      setSortOptions(patch.sortOptions);
+                                    }
+                                    if (patch.multiSelect !== undefined) {
+                                      setMultiSelect(patch.multiSelect);
+                                      if (!patch.multiSelect && selectedValues.length > 1) {
+                                        setSelectedValues([selectedValues[0]]);
+                                      }
+                                      if (
+                                        !patch.multiSelect &&
+                                        defaultSelectedValues.length > 1
+                                      ) {
+                                        setDefaultSelectedValues([defaultSelectedValues[0]]);
+                                      }
+                                    }
+                                    if (patch.doNotSpellCheck !== undefined) {
+                                      setDoNotSpellCheck(patch.doNotSpellCheck);
+                                    }
+                                    if (patch.commitOnSelChange !== undefined) {
+                                      setCommitOnSelChange(patch.commitOnSelChange);
+                                    }
+                                  }}
+                                  className="mt-0.5 accent-blue-600 shrink-0"
+                                />
+                                <div className="leading-tight">
+                                  <div className="font-medium text-slate-800">{def.label}</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    {def.description}
+                                  </div>
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </>
               ) : (
                 <>
@@ -12935,48 +13098,90 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                     </label>
                   </div>
 
-                  <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
-                    <div className="text-[11px] font-semibold text-slate-700">Text Behavior</div>
-                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={multiline}
-                        onChange={(e) => setMultiline(e.target.checked)}
-                        className="accent-blue-600"
-                      />
-                      <span>Multi-line text wrapping</span>
-                    </label>
-                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={scrollLongText}
-                        onChange={(e) => setScrollLongText(e.target.checked)}
-                        className="accent-blue-600"
-                      />
-                      <span>Scroll long text</span>
-                    </label>
-                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={password}
-                        onChange={(e) => setPassword(e.target.checked)}
-                        className="accent-blue-600"
-                      />
-                      <span>Password masking (hide entered characters)</span>
-                    </label>
-                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={comb}
-                        disabled={multiline || password || !maxLengthStr.trim()}
-                        onChange={(e) => setComb(e.target.checked)}
-                        className="accent-blue-600 disabled:opacity-40"
-                      />
-                      <span className={multiline || password || !maxLengthStr.trim() ? 'text-slate-400' : ''}>
-                        Comb of characters (requires MaxLen)
-                      </span>
-                    </label>
-                  </div>
+                  {(() => {
+                    const textGroup = getCategorizedFlagsForTypes(['form-textfield']).find(
+                      (g) => g.category === 'text'
+                    );
+                    if (!textGroup) return null;
+                    const parsedMaxForText = parseInt(maxLengthStr.trim(), 10);
+                    const hasValidMaxLen =
+                      Number.isFinite(parsedMaxForText) && parsedMaxForText > 0;
+                    const draftTextConfig: FormFieldConfig = {
+                      ...annotation.formField,
+                      multiline,
+                      password,
+                      comb,
+                      scrollLongText,
+                      doNotSpellCheck,
+                      richText,
+                      fileSelect,
+                      maxLength: hasValidMaxLen ? parsedMaxForText : undefined,
+                    };
+                    return (
+                      <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                        <div className="text-[11px] font-semibold text-slate-700">
+                          {textGroup.label} Flags
+                        </div>
+                        <div className="space-y-1.5">
+                          {textGroup.flags.map((def) => {
+                            const checkedNow = getFormFieldFlagChecked(def.key, draftTextConfig);
+                            const isCombDisabled =
+                              def.key === 'comb' && (multiline || password || !hasValidMaxLen);
+                            return (
+                              <label
+                                key={def.key}
+                                className={`flex items-start gap-2 text-xs text-slate-700 ${
+                                  isCombDisabled
+                                    ? 'opacity-50 cursor-not-allowed'
+                                    : 'cursor-pointer'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  disabled={isCombDisabled}
+                                  checked={checkedNow}
+                                  onChange={(e) => {
+                                    const patch = buildFormFieldFlagPatch(
+                                      def.key,
+                                      e.target.checked
+                                    );
+                                    if (patch.multiline !== undefined) {
+                                      setMultiline(patch.multiline);
+                                    }
+                                    if (patch.password !== undefined) {
+                                      setPassword(patch.password);
+                                    }
+                                    if (patch.comb !== undefined) {
+                                      setComb(patch.comb);
+                                    }
+                                    if (patch.scrollLongText !== undefined) {
+                                      setScrollLongText(patch.scrollLongText);
+                                    }
+                                    if (patch.doNotSpellCheck !== undefined) {
+                                      setDoNotSpellCheck(patch.doNotSpellCheck);
+                                    }
+                                    if (patch.richText !== undefined) {
+                                      setRichText(patch.richText);
+                                    }
+                                    if (patch.fileSelect !== undefined) {
+                                      setFileSelect(patch.fileSelect);
+                                    }
+                                  }}
+                                  className="mt-0.5 accent-blue-600 shrink-0"
+                                />
+                                <div className="leading-tight">
+                                  <div className="font-medium text-slate-800">{def.label}</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    {def.description}
+                                  </div>
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </>
               )}
             </div>
