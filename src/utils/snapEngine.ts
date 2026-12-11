@@ -258,6 +258,15 @@ export const INITIAL_TOOL_SNAP_SETTINGS: ToolSnapSettingsMap = {
     angleSnapEnabled: false,
     angleStep: 45,
   },
+  'form-button': {
+    snapBaseline: false,
+    snapBelowText: true,
+    snapTopOfText: true,
+    lineSnapEnabled: true,
+    snapUnderscoreLines: true,
+    angleSnapEnabled: false,
+    angleStep: 45,
+  },
   checkmark: {
     snapBaseline: false,
     snapBelowText: true,
@@ -6673,6 +6682,7 @@ export function augmentSnapTargetsWithAnnotations(
       annot.type === 'form-textfield' ||
       annot.type === 'form-dropdown' ||
       annot.type === 'form-listbox' ||
+      annot.type === 'form-button' ||
       Boolean(annot.text);
 
     if (isTextAnnot) {

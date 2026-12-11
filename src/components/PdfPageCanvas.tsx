@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  EyeOff,
   GripHorizontal,
   Layers,
   Link2,
@@ -25,6 +26,7 @@ import {
   DebugHighlightSelection,
   DistanceScale,
   DocumentPrintMarginSettings,
+  FormBorderStyle,
   FormCheckMarkStyle,
   FormModeOtherMarkupsMode,
   LineCapAlign,
@@ -32,6 +34,7 @@ import {
   MeasureSettings,
   OcrResultBlock,
   PageSnapTargets,
+  PageTabOrderMode,
   PageTriageInfo,
   PdfAnnotation,
   PendingCursorPaste,
@@ -54,7 +57,12 @@ import {
   FormSavedTextPopup,
   type FormSavedTextPopupHandle,
 } from './FormSavedTextPopup';
+import { FormTabOrderOverlay } from './FormTabOrderOverlay';
 import { getFormFieldDisplayLabel } from '../utils/savedText';
+import {
+  formatFormFieldValue,
+  validateFormFieldValue,
+} from '../utils/formFieldFormatters';
 import {
   ActivePrinterMarginInfo,
   DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
@@ -279,6 +287,18 @@ export interface PdfPageCanvasProps {
   tempFormFieldColor?: string;
   formModeOtherMarkupsMode?: FormModeOtherMarkupsMode;
   activeRadioGroupName?: string;
+  pageTabOrderMode?: PageTabOrderMode;
+  tabOrderToolActive?: boolean;
+  showTabNumbers?: boolean;
+  lastAssignedTabNumber?: number | null;
+  onChangeLastAssignedTabNumber?: (val: number | null) => void;
+  onEnsureManualModeAndApplyTabOrder?: (
+    pageNumber: number,
+    updates: Map<string, number | undefined>,
+    options?: { skipHistory?: boolean; snapshotBeforeManual?: Map<string, number> }
+  ) => void;
+  onExecuteFormButtonAction?: (annot: PdfAnnotation) => void;
+  onFillFormTabNavigate?: (currentAnnotId: string, shiftKey: boolean) => boolean;
   focusedFillFormFieldId?: string | null;
   onChangeFocusedFillFormFieldId?: (id: string | null) => void;
   savedTextEntries?: SavedTextEntry[];
@@ -422,6 +442,7 @@ const BOX_CREATION_TOOLS = new Set<ToolId>([
   'form-radio',
   'form-dropdown',
   'form-listbox',
+  'form-button',
   'snapshot',
 ]);
 
@@ -439,6 +460,7 @@ const FIRST_POINT_SNAP_HOVER_TOOLS = new Set<ToolId>([
   'form-radio',
   'form-dropdown',
   'form-listbox',
+  'form-button',
   'line',
   'arrow',
   'distance',
@@ -751,6 +773,15 @@ interface RichTextInlineEditorProps {
   onShortcut: (kind: 'bold' | 'italic' | 'underline', sel: { start: number; end: number }) => void;
   onSanitizationNotice: (msg: string) => void;
   onNudge?: (dirX: -1 | 0 | 1, dirY: -1 | 0 | 1, repeat: boolean) => void;
+  isFormRichText?: boolean;
+  formFontSizePt?: number;
+  multiline?: boolean;
+  maxLength?: number;
+  selectAllOnInitialFocus?: boolean;
+  tooltip?: string;
+  onFormBlur?: () => void;
+  onFormKeyDown?: (e: React.KeyboardEvent<HTMLDivElement>) => boolean;
+  onAfterCommitText?: (cleanText: string) => void;
 }
 
 function isCaretOnBoundaryVisualLine(
@@ -820,36 +851,68 @@ const RichTextInlineDisplay: React.FC<{
   fitScale?: number;
   selectableText?: boolean;
   onTextSelectPointerDown?: () => void;
-}> = ({ annot, scale, fitScale = 1, selectableText = false, onTextSelectPointerDown }) => {
+  isFormRichText?: boolean;
+  formFontSizePt?: number;
+  multiline?: boolean;
+}> = ({
+  annot,
+  scale,
+  fitScale = 1,
+  selectableText = false,
+  onTextSelectPointerDown,
+  isFormRichText = false,
+  formFontSizePt,
+  multiline = false,
+}) => {
   const runs = getAnnotationRuns(annot);
   const isEmptyTypewriter =
     annot.type === 'typewriter' && isTypewriterEmptyOrPhantomNewline(annot.text);
   const runLines = isEmptyTypewriter ? [[]] : splitRunsIntoLines(runs);
-  const noWrapLine = resolveTextboxNoWrap(annot);
+  const noWrapLine = isFormRichText ? !multiline : resolveTextboxNoWrap(annot);
   const baseAlign = annot.style.textAlign || annot.textAlign || 'left';
-  const vAlign = annot.style.verticalAlign || 'top';
+  const vAlign = isFormRichText
+    ? multiline
+      ? 'top'
+      : 'middle'
+    : annot.style.verticalAlign || 'top';
   const isUnifiedBox = annot.type === 'textbox' || annot.type === 'callout';
-  const lh = isUnifiedBox
+  const lh = isFormRichText
+    ? 1.15
+    : isUnifiedBox
     ? resolveTextboxLineHeight(annot.style)
     : annot.style.lineHeight ?? 1;
   const effScale = annot.type === 'typewriter' ? fitScale : 1;
   const isBaseSup = annot.style.textScript === 'superscript';
   const isBaseSub = annot.style.textScript === 'subscript';
-  const baseFontPx = (annot.style.fontSize || 12) * effScale * scale;
+  const resolvedBasePt =
+    isFormRichText && formFontSizePt && formFontSizePt > 0
+      ? formFontSizePt
+      : annot.style.fontSize || 12;
+  const configuredBasePt = annot.style.fontSize && annot.style.fontSize > 0
+    ? annot.style.fontSize
+    : resolvedBasePt;
+  const formShrinkRatio =
+    isFormRichText && annot.formField?.shrinkToFit && configuredBasePt > 0
+      ? resolvedBasePt / configuredBasePt
+      : 1;
+  const baseFontPx = resolvedBasePt * effScale * scale;
   const effFontPx = isUnifiedBox
     ? resolveTextboxEffectiveFontSizePt(annot.style.fontSize, annot.style.textScript) * scale
     : isBaseSup || isBaseSub
     ? Math.max(2, baseFontPx * 0.72)
     : baseFontPx;
-  const indentPx =
-    (annot.style.textIndentLevel ?? 0) *
-    (isUnifiedBox ? TEXTBOX_INDENT_STEP_PT : 14) *
-    effScale *
-    scale;
-  const spaceBeforePx = (annot.style.spaceBefore ?? 0) * effScale * scale;
-  const spaceAfterPx = (annot.style.spaceAfter ?? 0) * effScale * scale;
+  const indentPx = isFormRichText
+    ? 0
+    : (annot.style.textIndentLevel ?? 0) *
+      (isUnifiedBox ? TEXTBOX_INDENT_STEP_PT : 14) *
+      effScale *
+      scale;
+  const spaceBeforePx = isFormRichText ? 0 : (annot.style.spaceBefore ?? 0) * effScale * scale;
+  const spaceAfterPx = isFormRichText ? 0 : (annot.style.spaceAfter ?? 0) * effScale * scale;
 
-  const useFlexVerticalAlign = isUnifiedBox;
+  const useFlexVerticalAlign = isUnifiedBox || isFormRichText;
+  const formPadX = isFormRichText ? Math.max(1, 4 * scale) : 0;
+  const formPadY = isFormRichText && multiline ? Math.max(1, 3 * scale) : 0;
 
   const blockContent = (
     <div
@@ -857,8 +920,8 @@ const RichTextInlineDisplay: React.FC<{
       style={{
         display: 'block',
         width: '100%',
-        minWidth: isUnifiedBox ? 0 : undefined,
-        maxWidth: isUnifiedBox ? '100%' : undefined,
+        minWidth: isUnifiedBox || isFormRichText ? 0 : undefined,
+        maxWidth: isUnifiedBox || isFormRichText ? '100%' : undefined,
         boxSizing: 'border-box',
         margin: 0,
         marginTop:
@@ -870,10 +933,10 @@ const RichTextInlineDisplay: React.FC<{
         fontWeight: annot.style.fontWeight || 'normal',
         fontStyle: annot.style.fontStyle || 'normal',
         lineHeight: lh,
-        paddingLeft: `${indentPx}px`,
-        paddingRight: 0,
-        paddingTop: 0,
-        paddingBottom: 0,
+        paddingLeft: isFormRichText ? `${formPadX}px` : `${indentPx}px`,
+        paddingRight: isFormRichText ? `${formPadX}px` : 0,
+        paddingTop: isFormRichText ? `${formPadY}px` : 0,
+        paddingBottom: isFormRichText ? `${formPadY}px` : 0,
         whiteSpace: noWrapLine ? 'pre' : 'pre-wrap',
         overflowWrap: noWrapLine ? 'normal' : 'break-word',
         wordBreak: noWrapLine ? 'normal' : 'break-word',
@@ -904,7 +967,12 @@ const RichTextInlineDisplay: React.FC<{
           ) : (
             line.map((seg, sIdx) => {
               const eff = { ...annot.style, ...(seg.style || {}) };
-              const baseSz = (eff.fontSize || 12) * effScale * scale;
+              const segPt = isFormRichText
+                ? seg.style?.fontSize && seg.style.fontSize > 0
+                  ? seg.style.fontSize * formShrinkRatio
+                  : resolvedBasePt
+                : eff.fontSize || 12;
+              const baseSz = segPt * effScale * scale;
               const isSup = eff.textScript === 'superscript';
               const isSub = eff.textScript === 'subscript';
               const effSz = isUnifiedBox
@@ -965,6 +1033,7 @@ const RichTextInlineDisplay: React.FC<{
           width: '100%',
           minWidth: 0,
           height: '100%',
+          overflow: isFormRichText ? 'hidden' : undefined,
         }}
       >
         {blockContent}
@@ -992,6 +1061,15 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
   onShortcut,
   onSanitizationNotice,
   onNudge,
+  isFormRichText = false,
+  formFontSizePt,
+  multiline = false,
+  maxLength,
+  selectAllOnInitialFocus = false,
+  tooltip,
+  onFormBlur,
+  onFormKeyDown,
+  onAfterCommitText,
 }) => {
   const editorRef = useRef<HTMLDivElement | null>(null);
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
@@ -1009,9 +1087,11 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     x: false,
     y: false,
   });
-  const noWrapLineForEffect = resolveTextboxNoWrap(annot, forceWrap);
+  const noWrapLineForEffect = isFormRichText
+    ? !multiline
+    : resolveTextboxNoWrap(annot, forceWrap);
 
-  // Sync focus & caret to end when entering edit mode or receiving an explicit focus request
+  // Sync focus & caret to end (or select-all for form fields) when entering edit mode
   useEffect(() => {
     if (!isEditing) {
       wasEditingRef.current = false;
@@ -1026,7 +1106,10 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         handledFocusNonceRef.current = focusNonce;
       }
       const endLen = latestTextLenRef.current;
-      const initSel = { start: endLen, end: endLen };
+      const initSel =
+        selectAllOnInitialFocus && endLen > 0
+          ? { start: 0, end: endLen }
+          : { start: endLen, end: endLen };
       lastSelectionRef.current = initSel;
       pendingRestoreSelRef.current = initSel;
       requestAnimationFrame(() => {
@@ -1041,7 +1124,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         });
       });
     }
-  }, [isEditing, focusNonce, annot.id, onSelectionChange]);
+  }, [isEditing, focusNonce, annot.id, onSelectionChange, selectAllOnInitialFocus]);
 
   // Restore focus & preserved selection after native toolbar controls (e.g. Font Size <select>)
   useEffect(() => {
@@ -1095,15 +1178,28 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
 
     suppressSelectionReportRef.current = true;
     const isUnifiedBox = annot.type === 'textbox' || annot.type === 'callout';
-    const lh = isUnifiedBox
+    const lh = isFormRichText
+      ? 1.15
+      : isUnifiedBox
       ? resolveTextboxLineHeight(annot.style)
       : annot.style.lineHeight ?? 1;
     const effScale = annot.type === 'typewriter' ? fitScale : 1;
-    const spaceBeforePx = (annot.style.spaceBefore ?? 0) * effScale * scale;
-    const spaceAfterPx = (annot.style.spaceAfter ?? 0) * effScale * scale;
+    const spaceBeforePx = isFormRichText ? 0 : (annot.style.spaceBefore ?? 0) * effScale * scale;
+    const spaceAfterPx = isFormRichText ? 0 : (annot.style.spaceAfter ?? 0) * effScale * scale;
     const isBaseSup = annot.style.textScript === 'superscript';
     const isBaseSub = annot.style.textScript === 'subscript';
-    const baseFontPx = (annot.style.fontSize || 12) * effScale * scale;
+    const resolvedBasePt =
+      isFormRichText && formFontSizePt && formFontSizePt > 0
+        ? formFontSizePt
+        : annot.style.fontSize || 12;
+    const configuredBasePt = annot.style.fontSize && annot.style.fontSize > 0
+      ? annot.style.fontSize
+      : resolvedBasePt;
+    const formShrinkRatio =
+      isFormRichText && annot.formField?.shrinkToFit && configuredBasePt > 0
+        ? resolvedBasePt / configuredBasePt
+        : 1;
+    const baseFontPx = resolvedBasePt * effScale * scale;
     const effFontPx = isUnifiedBox
       ? resolveTextboxEffectiveFontSizePt(annot.style.fontSize, annot.style.textScript) * scale
       : isBaseSup || isBaseSub
@@ -1135,7 +1231,12 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
       } else {
         line.forEach((seg) => {
           const eff = { ...annot.style, ...(seg.style || {}) };
-          const baseSz = (eff.fontSize || 12) * effScale * scale;
+          const segPt = isFormRichText
+            ? seg.style?.fontSize && seg.style.fontSize > 0
+              ? seg.style.fontSize * formShrinkRatio
+              : resolvedBasePt
+            : eff.fontSize || 12;
+          const baseSz = segPt * effScale * scale;
           const isSup = eff.textScript === 'superscript';
           const isSub = eff.textScript === 'subscript';
           const effSz = isUnifiedBox
@@ -1225,6 +1326,8 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     scale,
     fitScale,
     noWrapLineForEffect,
+    isFormRichText,
+    formFontSizePt,
   ]);
 
   const reportSelection = useCallback(() => {
@@ -1272,23 +1375,40 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
       });
       onManualEdit();
       onCommit('', undefined);
+      onAfterCommitText?.('');
       return;
     }
 
-    const rawVal = normalizedEmpty.text;
+    let rawVal = normalizedEmpty.text;
+    if (isFormRichText && !multiline) {
+      rawVal = rawVal.replace(/[\r\n]+/g, ' ');
+    }
     const rawSel = getEditableSelectionOffsets(el) || lastSelectionRef.current;
-    const san = sanitizeTextForWinAnsiDetailed(rawVal, { preserveTabs: true });
+    const san = sanitizeTextForWinAnsiDetailed(rawVal, { preserveTabs: !isFormRichText });
     if (san.changed) {
       const toastMsg = formatSanitizationToast(san);
       if (toastMsg) onSanitizationNotice(toastMsg);
     }
-    const cleanText = san.text;
-    const nextStart = san.changed
-      ? sanitizeTextForWinAnsiDetailed(rawVal.slice(0, rawSel.start), { preserveTabs: true }).text.length
-      : Math.min(rawSel.start, cleanText.length);
-    const nextEnd = san.changed
-      ? sanitizeTextForWinAnsiDetailed(rawVal.slice(0, rawSel.end), { preserveTabs: true }).text.length
-      : Math.min(rawSel.end, cleanText.length);
+    let cleanText = san.text;
+    if (isFormRichText && typeof maxLength === 'number' && maxLength > 0 && cleanText.length > maxLength) {
+      cleanText = cleanText.slice(0, maxLength);
+    }
+    const nextStart = Math.min(
+      cleanText.length,
+      san.changed
+        ? sanitizeTextForWinAnsiDetailed(rawVal.slice(0, rawSel.start), {
+            preserveTabs: !isFormRichText,
+          }).text.length
+        : rawSel.start
+    );
+    const nextEnd = Math.min(
+      cleanText.length,
+      san.changed
+        ? sanitizeTextForWinAnsiDetailed(rawVal.slice(0, rawSel.end), {
+            preserveTabs: !isFormRichText,
+          }).text.length
+        : rawSel.end
+    );
     const nextSel = {
       start: Math.min(nextStart, nextEnd),
       end: Math.max(nextStart, nextEnd),
@@ -1307,7 +1427,18 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     } else {
       onCommit(cleanText, undefined);
     }
-  }, [annot, onCommit, onManualEdit, onSanitizationNotice, onSelectionChange]);
+    onAfterCommitText?.(cleanText);
+  }, [
+    annot,
+    isFormRichText,
+    multiline,
+    maxLength,
+    onCommit,
+    onManualEdit,
+    onSanitizationNotice,
+    onSelectionChange,
+    onAfterCommitText,
+  ]);
 
   const applySpliceEdit = useCallback(
     (inserted: string) => {
@@ -1316,8 +1447,15 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
       const prevLen = (annot.text || '').length;
       const lo = Math.max(0, Math.min(prevLen, Math.min(curSel.start, curSel.end)));
       const hi = Math.max(0, Math.min(prevLen, Math.max(curSel.start, curSel.end)));
-      const next = spliceTextIntoRuns(annot, lo, hi, inserted);
-      const caret = lo + inserted.length;
+      let cleanInserted = isFormRichText && !multiline ? inserted.replace(/[\r\n]+/g, ' ') : inserted;
+      if (isFormRichText && typeof maxLength === 'number' && maxLength > 0) {
+        const avail = Math.max(0, maxLength - (prevLen - (hi - lo)));
+        if (cleanInserted.length > avail) {
+          cleanInserted = cleanInserted.slice(0, avail);
+        }
+      }
+      const next = spliceTextIntoRuns(annot, lo, hi, cleanInserted);
+      const caret = lo + cleanInserted.length;
       const nextSel = { start: caret, end: caret };
       lastSelectionRef.current = nextSel;
       pendingRestoreSelRef.current = nextSel;
@@ -1328,8 +1466,9 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
       });
       onManualEdit();
       onCommit(next.text, next.runs);
+      onAfterCommitText?.(next.text);
     },
-    [annot, onCommit, onManualEdit, onSelectionChange]
+    [annot, isFormRichText, multiline, maxLength, onCommit, onManualEdit, onSelectionChange, onAfterCommitText]
   );
 
   if (!isEditing) {
@@ -1340,51 +1479,70 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         fitScale={fitScale}
         selectableText={selectableText}
         onTextSelectPointerDown={onTextSelectPointerDown}
+        isFormRichText={isFormRichText}
+        formFontSizePt={formFontSizePt}
+        multiline={multiline}
       />
     );
   }
 
   const isUnifiedBox = annot.type === 'textbox' || annot.type === 'callout';
   const align = annot.style.textAlign || annot.textAlign || 'left';
-  const vAlign = annot.style.verticalAlign || 'top';
-  const lh = isUnifiedBox
+  const vAlign = isFormRichText
+    ? multiline
+      ? 'top'
+      : 'middle'
+    : annot.style.verticalAlign || 'top';
+  const lh = isFormRichText
+    ? 1.15
+    : isUnifiedBox
     ? resolveTextboxLineHeight(annot.style)
     : annot.style.lineHeight ?? 1;
   const effScale = annot.type === 'typewriter' ? fitScale : 1;
   const isSup = annot.style.textScript === 'superscript';
   const isSub = annot.style.textScript === 'subscript';
-  const baseFontPx = (annot.style.fontSize || 12) * effScale * scale;
+  const resolvedBasePt =
+    isFormRichText && formFontSizePt && formFontSizePt > 0
+      ? formFontSizePt
+      : annot.style.fontSize || 12;
+  const baseFontPx = resolvedBasePt * effScale * scale;
   const effFontPx = isUnifiedBox
     ? resolveTextboxEffectiveFontSizePt(annot.style.fontSize, annot.style.textScript) * scale
     : isSup || isSub
     ? Math.max(2, baseFontPx * 0.72)
     : baseFontPx;
-  const indentPx =
-    (annot.style.textIndentLevel ?? 0) *
-    (isUnifiedBox ? TEXTBOX_INDENT_STEP_PT : 14) *
-    effScale *
-    scale;
-  const spaceBeforePx = (annot.style.spaceBefore ?? 0) * effScale * scale;
-  const spaceAfterPx = (annot.style.spaceAfter ?? 0) * effScale * scale;
+  const indentPx = isFormRichText
+    ? 0
+    : (annot.style.textIndentLevel ?? 0) *
+      (isUnifiedBox ? TEXTBOX_INDENT_STEP_PT : 14) *
+      effScale *
+      scale;
+  const spaceBeforePx = isFormRichText ? 0 : (annot.style.spaceBefore ?? 0) * effScale * scale;
+  const spaceAfterPx = isFormRichText ? 0 : (annot.style.spaceAfter ?? 0) * effScale * scale;
   const isTypewriter = annot.type === 'typewriter';
   const twDescenderPadPx = isTypewriter
     ? getTypewriterDescenderBufferPt((annot.style.fontSize || 12) * effScale, lh) * scale
     : 0;
-  const noWrapLine = resolveTextboxNoWrap(annot, forceWrap);
+  const noWrapLine = isFormRichText ? !multiline : resolveTextboxNoWrap(annot, forceWrap);
   const showPlaceholder =
-    !(annot.text || '').length ||
-    (isTypewriter && isTypewriterEmptyOrPhantomNewline(annot.text));
+    !isFormRichText &&
+    (!(annot.text || '').length ||
+      (isTypewriter && isTypewriterEmptyOrPhantomNewline(annot.text)));
   const placeholderText = isTypewriter ? 'Type' : 'Enter text...';
+  const formPadX = isFormRichText ? Math.max(1, 4 * scale) : 0;
+  const formPadY = isFormRichText && multiline ? Math.max(1, 3 * scale) : 0;
 
   const editableEl = (
     <div
       ref={editorRef}
       contentEditable
       suppressContentEditableWarning
-      spellCheck={false}
+      spellCheck={isFormRichText ? (annot.formField?.doNotSpellCheck ? false : undefined) : false}
       role="textbox"
-      aria-multiline="true"
+      aria-multiline={isFormRichText ? (multiline ? 'true' : 'false') : 'true'}
+      title={isFormRichText ? tooltip : undefined}
       data-rich-text-editor="true"
+      data-form-field-id={isFormRichText ? annot.id : undefined}
       className="[&_div]:m-0 [&_p]:m-0"
       onInput={() => {
         if (isComposingRef.current) return;
@@ -1401,7 +1559,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         e.preventDefault();
         e.stopPropagation();
         const pastedRaw = e.clipboardData?.getData('text/plain') || '';
-        const san = sanitizeTextForWinAnsiDetailed(pastedRaw, { preserveTabs: true });
+        const san = sanitizeTextForWinAnsiDetailed(pastedRaw, { preserveTabs: !isFormRichText });
         if (san.changed) {
           const toastMsg = formatSanitizationToast(san);
           if (toastMsg) onSanitizationNotice(toastMsg);
@@ -1416,7 +1574,9 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         const related = e.relatedTarget as HTMLElement | null;
         const stayedInRibbon =
           Boolean(
-            related?.closest('[data-ribbon-toolbar="true"], [data-ribbon-popover="true"]')
+            related?.closest(
+              '[data-ribbon-toolbar="true"], [data-ribbon-popover="true"], [data-form-saved-text-popup="true"]'
+            )
           ) || wasRecentRibbonInteraction(600);
         if (stayedInRibbon) {
           return;
@@ -1427,12 +1587,16 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
             onCommit('', undefined);
           }
         }
+        onFormBlur?.();
         onSelectionChange(null);
         onExit();
       }}
       onKeyDown={(e) => {
         e.stopPropagation();
         if (isComposingRef.current) return;
+        if (isFormRichText && onFormKeyDown?.(e)) {
+          return;
+        }
         const el = editorRef.current;
         if ((e.ctrlKey || e.metaKey) && !e.altKey) {
           const key = e.key.toLowerCase();
@@ -1462,6 +1626,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
               onSelectionChange({ annotId: annot.id, start: 0, end: 0 });
               onManualEdit();
               onCommit('', undefined);
+              onAfterCommitText?.('');
             }
             return;
           }
@@ -1482,16 +1647,23 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
             onSelectionChange({ annotId: annot.id, start: 0, end: 0 });
             onManualEdit();
             onCommit('', undefined);
+            onAfterCommitText?.('');
             return;
           }
         }
         if (e.key === 'Enter') {
           e.preventDefault();
+          if (isFormRichText && !multiline) {
+            return;
+          }
           applySpliceEdit('\n');
           return;
         }
         if (e.key === 'Tab') {
           e.preventDefault();
+          if (isFormRichText) {
+            return;
+          }
           applySpliceEdit('\t');
           return;
         }
@@ -1582,12 +1754,18 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
       style={{
         display: 'block',
         width: '100%',
-        minWidth: isUnifiedBox ? 0 : undefined,
-        maxWidth: isUnifiedBox ? '100%' : undefined,
-        height: isUnifiedBox ? undefined : '100%',
-        minHeight: isUnifiedBox && vAlign === 'top' ? '100%' : `${effFontPx * lh + twDescenderPadPx}px`,
-        marginTop: isUnifiedBox && (vAlign === 'middle' || vAlign === 'bottom') ? 'auto' : 0,
-        marginBottom: isUnifiedBox && vAlign === 'middle' ? 'auto' : 0,
+        minWidth: isUnifiedBox || isFormRichText ? 0 : undefined,
+        maxWidth: isUnifiedBox || isFormRichText ? '100%' : undefined,
+        height: isUnifiedBox || isFormRichText ? undefined : '100%',
+        minHeight:
+          (isUnifiedBox || isFormRichText) && vAlign === 'top'
+            ? '100%'
+            : `${effFontPx * lh + twDescenderPadPx}px`,
+        marginTop:
+          (isUnifiedBox || isFormRichText) && (vAlign === 'middle' || vAlign === 'bottom')
+            ? 'auto'
+            : 0,
+        marginBottom: (isUnifiedBox || isFormRichText) && vAlign === 'middle' ? 'auto' : 0,
         boxSizing: 'border-box',
         border: 'none',
         outline: 'none',
@@ -1595,10 +1773,14 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         marginLeft: 0,
         marginRight: 0,
         padding: 0,
-        paddingLeft: `${indentPx}px`,
-        paddingRight: 0,
-        paddingTop: 0,
-        paddingBottom: isTypewriter ? `${twDescenderPadPx}px` : 0,
+        paddingLeft: isFormRichText ? `${formPadX}px` : `${indentPx}px`,
+        paddingRight: isFormRichText ? `${formPadX}px` : 0,
+        paddingTop: isFormRichText ? `${formPadY}px` : 0,
+        paddingBottom: isFormRichText
+          ? `${formPadY}px`
+          : isTypewriter
+          ? `${twDescenderPadPx}px`
+          : 0,
         fontFamily: resolveCanvasFontFamily(annot.style.fontFamily),
         fontSize: `${effFontPx}px`,
         fontWeight: annot.style.fontWeight || 'normal',
@@ -1611,8 +1793,22 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         overflowWrap: noWrapLine ? 'normal' : 'break-word',
         wordBreak: noWrapLine ? 'normal' : 'break-word',
         overflow: isTypewriter ? 'hidden' : undefined,
-        overflowX: isTypewriter ? 'hidden' : !isUnifiedBox ? (scrollOverflow.x ? 'auto' : 'hidden') : undefined,
-        overflowY: isTypewriter ? 'hidden' : !isUnifiedBox ? (scrollOverflow.y ? 'auto' : 'hidden') : undefined,
+        overflowX:
+          isTypewriter
+            ? 'hidden'
+            : !isUnifiedBox && !isFormRichText
+            ? scrollOverflow.x
+              ? 'auto'
+              : 'hidden'
+            : undefined,
+        overflowY:
+          isTypewriter
+            ? 'hidden'
+            : !isUnifiedBox && !isFormRichText
+            ? scrollOverflow.y
+              ? 'auto'
+              : 'hidden'
+            : undefined,
         resize: 'none',
         tabSize: 4,
         caretColor: annot.style.textColor || '#0F172A',
@@ -1657,7 +1853,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     </div>
   ) : null;
 
-  if (isUnifiedBox) {
+  if (isUnifiedBox || isFormRichText) {
     return (
       <div
         ref={scrollWrapRef}
@@ -1674,8 +1870,18 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
           flexDirection: 'column',
           width: '100%',
           height: '100%',
-          overflowX: scrollOverflow.x ? 'auto' : 'hidden',
-          overflowY: scrollOverflow.y ? 'auto' : 'hidden',
+          overflowX:
+            isFormRichText && annot.formField?.scrollLongText === false
+              ? 'hidden'
+              : scrollOverflow.x
+              ? 'auto'
+              : 'hidden',
+          overflowY:
+            isFormRichText && annot.formField?.scrollLongText === false
+              ? 'hidden'
+              : scrollOverflow.y
+              ? 'auto'
+              : 'hidden',
           cursor: 'text',
         }}
       >
@@ -3974,6 +4180,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   tempFormFieldColor = '#3B82F6',
   formModeOtherMarkupsMode = 'locked',
   activeRadioGroupName = 'RadioGroup_1',
+  pageTabOrderMode = 'manual',
+  tabOrderToolActive = false,
+  showTabNumbers = false,
+  lastAssignedTabNumber = null,
+  onChangeLastAssignedTabNumber,
+  onEnsureManualModeAndApplyTabOrder,
+  onExecuteFormButtonAction,
+  onFillFormTabNavigate,
   focusedFillFormFieldId = null,
   onChangeFocusedFillFormFieldId,
   savedTextEntries = [],
@@ -4758,6 +4972,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
   const [hoveredFormFieldId, setHoveredFormFieldId] = useState<string | null>(null);
   const [focusedFormFieldId, setFocusedFormFieldId] = useState<string | null>(null);
+  const [richFormFocusNonce, setRichFormFocusNonce] = useState<number>(0);
+  const [formFieldValidationErrors, setFormFieldValidationErrors] = useState<
+    Record<string, string>
+  >({});
+  const restoredListboxTopRef = useRef<Set<string>>(new Set());
   const [openEditableDropdownId, setOpenEditableDropdownId] = useState<string | null>(null);
   const [formPopupManualFilterQuery, setFormPopupManualFilterQuery] = useState<string>('');
   const [formPopupDismissedForFocus, setFormPopupDismissedForFocus] = useState<boolean>(false);
@@ -12084,8 +12303,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           drawDraft.tool === 'form-listbox';
         const isCheckboxOrRadioTool =
           drawDraft.tool === 'form-checkbox' || drawDraft.tool === 'form-radio';
+        const isButtonTool = drawDraft.tool === 'form-button';
 
-        if (!isClick || isTextual || isCheckboxOrRadioTool) {
+        if (!isClick || isTextual || isCheckboxOrRadioTool || isButtonTool) {
           const upCfg = resolveEffectiveSnapConfig({
             tool: drawDraft.tool,
             settingsMap: toolSnapSettings,
@@ -12097,6 +12317,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           const wPt = isClick
             ? isCheckboxOrRadioTool
               ? 14
+              : isButtonTool
+              ? 96
               : isSquareTextboxDrop
               ? 80
               : 160
@@ -12104,6 +12326,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           const hPt = isClick
             ? isCheckboxOrRadioTool
               ? 14
+              : isButtonTool
+              ? 26
               : drawDraft.tool === 'form-textfield' || drawDraft.tool === 'form-dropdown'
               ? 24
               : drawDraft.tool === 'form-listbox'
@@ -12272,11 +12496,52 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     },
                   };
                 })()
+              : drawDraft.tool === 'form-button'
+              ? (() => {
+                  const docAnnots = allAnnotationsRef?.current ?? annotations;
+                  const existingNames = new Set<string>();
+                  for (const a of docAnnots) {
+                    if (isFormFieldType(a.type) && a.fieldName) {
+                      existingNames.add(a.fieldName.trim());
+                    }
+                  }
+                  let nextIdx = 1;
+                  while (existingNames.has(`Button_${nextIdx}`)) {
+                    nextIdx++;
+                  }
+                  const fn = `Button_${nextIdx}`;
+                  return {
+                    fieldName: fn,
+                    formField: {
+                      buttonCaption: 'Button',
+                      buttonActionType: 'none' as const,
+                      mappingName: toExcelSafeMappingName(fn),
+                      mappingNameAutoSync: true,
+                    },
+                  };
+                })()
               : {}),
             style: {
               ...activeStyle,
               ...(snappedToRightPrintMargin ? { textAlign: 'right' } : {}),
-              ...(isFormFieldType(drawDraft.tool)
+              ...(drawDraft.tool === 'form-button'
+                ? {
+                    strokeColor:
+                      activeStyle.strokeColor && activeStyle.strokeColor !== 'transparent'
+                        ? activeStyle.strokeColor
+                        : '#94A3B8',
+                    strokeWidth: activeStyle.strokeWidth > 0 ? activeStyle.strokeWidth : 1,
+                    borderOpacity:
+                      (activeStyle.borderOpacity ?? 1) > 0 ? (activeStyle.borderOpacity ?? 1) : 1,
+                    fillColor:
+                      activeStyle.fillColor && activeStyle.fillColor !== 'transparent'
+                        ? activeStyle.fillColor
+                        : '#F1F5F9',
+                    fillOpacity:
+                      (activeStyle.fillOpacity ?? 1) > 0 ? (activeStyle.fillOpacity ?? 1) : 1,
+                    textAlign: activeStyle.textAlign || 'center',
+                  }
+                : isFormFieldType(drawDraft.tool)
                 ? {
                     strokeColor: 'transparent',
                     strokeWidth: 0,
@@ -14034,6 +14299,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
 
         const renderPlacedAnnotation = (annot: PdfAnnotation, isGhostPreview = false) => {
+        if (
+          !isFormMode &&
+          isFormFieldType(annot.type) &&
+          (annot.formField?.hidden || annot.formField?.noView)
+        ) {
+          return null;
+        }
         const isLockedFormField = !isFormMode && isFormFieldType(annot.type);
         const isNonFormLockedOrDimmedInFormMode =
           isFormMode && formModeOtherMarkupsMode !== 'editable' && !isFormFieldType(annot.type);
@@ -15247,18 +15519,35 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           );
         }
 
-        // --- Typewriter, Form Fields (Text, Checkbox, Radio, Dropdown, ListBox), Signature & Stamp ---
+        // --- Typewriter, Form Fields (Text, Checkbox, Radio, Dropdown, ListBox, Button), Signature & Stamp ---
         const isTypewriter = annot.type === 'typewriter';
         const isFormField = isFormFieldType(annot.type);
         const isCheckboxOrRadio = annot.type === 'form-checkbox' || annot.type === 'form-radio';
         const isRadioField = annot.type === 'form-radio';
         const isDropdownField = annot.type === 'form-dropdown';
         const isListboxField = annot.type === 'form-listbox';
+        const isButtonField = annot.type === 'form-button';
         const symbolDef = annot.stampSymbolId ? getStampSymbolById(annot.stampSymbolId) : undefined;
         const fillOp = (annot.style.fillOpacity ?? 0) * opacity;
+        const isTextFieldCurrentlyFocused =
+          focusedFormFieldId === annot.id || (!isFormMode && focusedFillFormFieldId === annot.id);
+        const hasActiveFormatRule =
+          !isFormMode &&
+          annot.type === 'form-textfield' &&
+          !annot.formField?.password &&
+          Boolean(annot.formField?.formatRule && annot.formField.formatRule.kind !== 'none');
         const formMeasureText =
           annot.type === 'form-textfield'
-            ? annot.text || annot.formField?.defaultValue || (isFormMode ? 'Sample' : '')
+            ? (() => {
+                const rawMeasure =
+                  annot.text || annot.formField?.defaultValue || (isFormMode ? 'Sample' : '');
+                if (hasActiveFormatRule && !isTextFieldCurrentlyFocused && rawMeasure) {
+                  return formatFormFieldValue(rawMeasure, annot.formField?.formatRule);
+                }
+                return rawMeasure;
+              })()
+            : isButtonField
+            ? annot.formField?.buttonCaption ?? 'Button'
             : isDropdownField
             ? (() => {
                 const rawVal = annot.text || annot.formField?.defaultValue || '';
@@ -15273,12 +15562,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               })()
             : '';
         const formFontSizePt =
-          annot.type === 'form-textfield' || isDropdownField
+          annot.type === 'form-textfield' || isDropdownField || isButtonField
             ? computeFormFieldFontSizePt({
                 text: formMeasureText,
                 boxWidthPt: Math.max(
                   12,
-                  annot.width * baseSize.width - (isDropdownField ? 14 : 0)
+                  annot.width * baseSize.width - (isDropdownField ? 14 : isButtonField ? 8 : 0)
                 ),
                 boxHeightPt: annot.height * baseSize.height,
                 maxFontSizePt:
@@ -15350,7 +15639,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             ? 'flex-start'
             : 'center'
           : undefined;
-        const formJustifyContent = isCheckboxOrRadio ? 'center' : undefined;
+        const formJustifyContent = isCheckboxOrRadio || isButtonField ? 'center' : undefined;
 
         const trimmedFieldName = isFormField ? (annot.fieldName || '').trim() : '';
         const fieldLinkCount =
@@ -15370,11 +15659,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           !isFormFieldHovered &&
           activeLinkedFieldNames.has(trimmedFieldName);
 
+        const effectiveFormBorderWidthPt =
+          annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0;
         const hasAuthorFormBorder =
           isFormField &&
           Boolean(annot.style.strokeColor) &&
           annot.style.strokeColor !== 'transparent' &&
-          (annot.style.strokeWidth ?? 0) > 0 &&
+          effectiveFormBorderWidthPt > 0 &&
           (annot.style.borderOpacity ?? 1) > 0;
         const hasAuthorFormFill =
           isFormField &&
@@ -15382,20 +15673,45 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           annot.style.fillColor !== 'transparent' &&
           (annot.style.fillOpacity ?? 0) > 0;
         const authorFormBorderPx = hasAuthorFormBorder
-          ? Math.max(1, (annot.style.strokeWidth ?? 1) * scale)
+          ? Math.max(1, effectiveFormBorderWidthPt * scale)
           : 0;
-        const authorFormBorderStyle =
-          annot.style.lineStyle === 'dashed'
+        const resolvedFormBorderStyle: FormBorderStyle =
+          annot.formField?.borderStyle ??
+          (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
+        const cssAuthorBorderStyle =
+          resolvedFormBorderStyle === 'dashed'
             ? 'dashed'
-            : annot.style.lineStyle === 'dotted'
-            ? 'dotted'
-            : 'solid';
+            : resolvedFormBorderStyle === 'beveled'
+              ? 'outset'
+              : resolvedFormBorderStyle === 'inset'
+                ? 'inset'
+                : 'solid';
         const authorFormBorderColor = hasAuthorFormBorder
           ? toRgba(annot.style.strokeColor, borderOp) || annot.style.strokeColor
           : undefined;
         const authorFormFillColor = hasAuthorFormFill
           ? toRgba(annot.style.fillColor, fillOp) || annot.style.fillColor
           : undefined;
+        const buildAuthorBorderCssProps = (): React.CSSProperties => {
+          if (!hasAuthorFormBorder || !authorFormBorderColor) return {};
+          if (resolvedFormBorderStyle === 'underline') {
+            return {
+              borderTop: 'none',
+              borderLeft: 'none',
+              borderRight: 'none',
+              borderBottom: `${authorFormBorderPx}px solid ${authorFormBorderColor}`,
+            };
+          }
+          return {
+            borderWidth: `${authorFormBorderPx}px`,
+            borderStyle: cssAuthorBorderStyle,
+            borderColor: authorFormBorderColor,
+          };
+        };
+        const isHiddenOrNoViewInFormMode =
+          isFormField &&
+          isFormMode &&
+          Boolean(annot.formField?.hidden || annot.formField?.noView);
 
         let formFieldStyleOverrides: React.CSSProperties = {};
         if (isFormField) {
@@ -15413,10 +15729,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           const isRadioGroupSatisfied =
             isRadioField && trimmedFieldName ? checkedRadioGroupNames.has(trimmedFieldName) : hasTextVal;
           const isRequiredEmpty =
-            Boolean(annot.formField?.required) && (isRadioField ? !isRadioGroupSatisfied : !hasTextVal);
+            !isButtonField &&
+            Boolean(annot.formField?.required) &&
+            (isRadioField ? !isRadioGroupSatisfied : !hasTextVal);
           const formCornerRadiusPx = isRadioField
             ? '9999px'
-            : `${Math.max(1.5, Math.min(3.5, 3 * scale))}px`;
+            : hasAuthorFormBorder &&
+                (resolvedFormBorderStyle === 'underline' ||
+                  resolvedFormBorderStyle === 'beveled' ||
+                  resolvedFormBorderStyle === 'inset')
+              ? '0px'
+              : `${Math.max(1.5, Math.min(3.5, 3 * scale))}px`;
 
           if (isFormMode) {
             // 2. Form Creation Mode Visuals ("WYSIWYG Layout Blueprint")
@@ -15424,6 +15747,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             const ringColor = isSelected
               ? tempFormFieldColor
               : toRgba(tempFormFieldColor, 0.9 * opacity) || tempFormFieldColor;
+            const formModeOutlineStyle = isHiddenOrNoViewInFormMode ? 'dashed' : 'solid';
             formFieldStyleOverrides = {
               display: 'flex',
               alignItems: formAlignItems,
@@ -15432,13 +15756,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               lineHeight: 0,
               borderRadius: isRadioField ? '9999px' : undefined,
               backgroundColor: hasAuthorFormFill ? authorFormFillColor : 'transparent',
-              border: hasAuthorFormBorder
-                ? `${authorFormBorderPx}px ${authorFormBorderStyle} ${authorFormBorderColor}`
-                : `${ringWidthPx}px solid ${ringColor}`,
+              ...(hasAuthorFormBorder
+                ? buildAuthorBorderCssProps()
+                : { border: `${ringWidthPx}px ${formModeOutlineStyle} ${ringColor}` }),
               outline: isLinkedTwinHighlighted
                 ? `2px dashed ${tempFormFieldColor}`
                 : hasAuthorFormBorder
-                ? `${ringWidthPx}px solid ${ringColor}`
+                ? `${ringWidthPx}px ${formModeOutlineStyle} ${ringColor}`
                 : boxOutlineStyle,
               outlineOffset: isLinkedTwinHighlighted
                 ? '1px'
@@ -15451,6 +15775,49 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 ? `0 0 0 2px ${toRgba(tempFormFieldColor, 0.25) || 'rgba(59, 130, 246, 0.25)'}`
                 : boxShadowStyle,
             };
+          } else if (isButtonField) {
+            // 1D. Clickable Pushbuttons in Fill Mode: crisp tactile button appearance
+            const useNeutralFallback = !hasAuthorFormFill && !hasAuthorFormBorder;
+            formFieldStyleOverrides = {
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              overflow: 'hidden',
+              lineHeight: 0,
+              borderRadius: formCornerRadiusPx,
+              backgroundColor: hasAuthorFormFill
+                ? authorFormFillColor
+                : useNeutralFallback
+                ? isFormFieldHovered && !isReadOnly
+                  ? '#E2E8F0'
+                  : '#F1F5F9'
+                : 'transparent',
+              ...(hasAuthorFormBorder
+                ? buildAuthorBorderCssProps()
+                : useNeutralFallback
+                ? {
+                    border: `1px solid ${
+                      isFormFieldFocused
+                        ? tempFormFieldColor
+                        : isFormFieldHovered && !isReadOnly
+                        ? '#94A3B8'
+                        : '#CBD5E1'
+                    }`,
+                  }
+                : { border: 'none' }),
+              boxShadow: isReadOnly
+                ? 'none'
+                : isFormFieldFocused
+                ? `0 0 0 2px ${
+                    toRgba(tempFormFieldColor, 0.32 * opacity) || 'rgba(59, 130, 246, 0.32)'
+                  }, 0 1px 2px rgba(15, 23, 42, 0.08)`
+                : useNeutralFallback
+                ? '0 1px 2px rgba(15, 23, 42, 0.08)'
+                : isFormFieldHovered
+                ? '0 0 0 1px rgba(15, 23, 42, 0.22)'
+                : 'none',
+              outline: 'none',
+            };
           } else if (isReadOnly) {
             // 1A. Read-Only fields in Fill Mode: completely flat, no temporary tint/border/hover
             formFieldStyleOverrides = {
@@ -15461,9 +15828,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               lineHeight: 0,
               borderRadius: isRadioField ? '9999px' : undefined,
               backgroundColor: hasAuthorFormFill ? authorFormFillColor : 'transparent',
-              border: hasAuthorFormBorder
-                ? `${authorFormBorderPx}px ${authorFormBorderStyle} ${authorFormBorderColor}`
-                : 'none',
+              ...(hasAuthorFormBorder ? buildAuthorBorderCssProps() : { border: 'none' }),
               boxShadow: 'none',
               outline: 'none',
             };
@@ -15485,7 +15850,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               ? `linear-gradient(180deg, ${filledTopTint} 0%, ${filledBottomTint} 100%)`
               : `linear-gradient(180deg, ${emptyTopTint} 0%, ${emptyBottomTint} 100%)`;
 
-            const authorBorderCss = `${authorFormBorderPx}px ${authorFormBorderStyle} ${authorFormBorderColor}`;
             const focusOrHoverRing = isFormFieldFocused
               ? `0 0 0 2px ${toRgba(tempFormFieldColor, 0.26 * opacity) || 'rgba(59, 130, 246, 0.26)'}`
               : isFormFieldHovered
@@ -15503,7 +15867,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             const shadowParts = [focusOrHoverRing, innerRecessedShadow].filter(Boolean);
 
             const borderProps: React.CSSProperties = hasAuthorFormBorder
-              ? { border: authorBorderCss }
+              ? buildAuthorBorderCssProps()
               : isFormFieldFocused
               ? { border: `1px solid ${tempFormFieldColor}` }
               : isFormFieldHovered
@@ -15657,6 +16021,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               };
             }
           }
+          const validationWarn =
+            !isFormMode && annot.type === 'form-textfield'
+              ? formFieldValidationErrors[annot.id]
+              : undefined;
+          if (validationWarn) {
+            formFieldStyleOverrides = {
+              ...formFieldStyleOverrides,
+              outline: '1.5px solid rgba(239, 68, 68, 0.85)',
+              outlineOffset: '-1px',
+            };
+          }
         }
 
         const showFormModeNamePill =
@@ -15683,7 +16058,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   : isFormField && (isSelected || isFormFieldHovered || isFormFieldFocused)
                   ? BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS + 2
                   : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
-              opacity: htmlWrapperDimOpacity,
+              opacity: isHiddenOrNoViewInFormMode ? 0.45 : htmlWrapperDimOpacity,
               boxShadow: boxShadowStyle,
               outline: boxOutlineStyle,
               outlineOffset: boxOutlineOffset,
@@ -15830,6 +16205,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
             {isFormField && (
               <>
+                {isHiddenOrNoViewInFormMode && (
+                  <div
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute z-10 flex items-center justify-center rounded-[3px] bg-slate-700/85 text-white shadow-2xs ${
+                      isCheckboxOrRadio ? '-top-2 -left-2 px-0.5 py-0.5' : 'top-0.5 left-0.5 px-1 py-0.5'
+                    }`}
+                    title={annot.formField?.hidden ? 'Hidden' : 'Print Only (No View)'}
+                  >
+                    <EyeOff className="w-2.5 h-2.5 shrink-0" />
+                  </div>
+                )}
+
                 {isFormMode && isLinkedFormField && (
                   <div
                     aria-hidden="true"
@@ -15859,9 +16246,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     {annot.formField?.readOnly && (
                       <Lock className="w-2.5 h-2.5 shrink-0 opacity-90" />
                     )}
+                    {(annot.formField?.hidden || annot.formField?.noView) && (
+                      <EyeOff className="w-2.5 h-2.5 shrink-0 opacity-90" />
+                    )}
                     <span className="max-w-[180px] truncate">
                       {trimmedFieldName || 'Unnamed'}
                     </span>
+                    {annot.formField?.noPrint && (
+                      <span className="rounded bg-black/25 px-1 py-[1px] text-[9px] font-medium">
+                        No Print
+                      </span>
+                    )}
                     {isRadioField && (
                       <span className="rounded bg-black/20 px-1 py-[1px] font-mono text-[9px] font-medium">
                         {annot.formField?.exportValue || 'Option_1'}
@@ -15931,6 +16326,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               return (
                 <div
                   role={isRadioField ? 'radio' : 'checkbox'}
+                  data-form-field-id={annot.id}
                   aria-checked={isCheckedNow}
                   aria-readonly={isReadOnly || undefined}
                   title={fillModeHoverTitle}
@@ -15956,6 +16352,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     }
                   }}
                   onKeyDown={(e) => {
+                    if (!isFormMode && e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      return;
+                    }
                     if (!isFormMode && !isReadOnly && (e.key === ' ' || e.key === 'Enter')) {
                       e.preventDefault();
                       e.stopPropagation();
@@ -16014,31 +16415,251 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               );
             })()}
 
-            {annot.type === 'form-textfield' && (
+            {annot.type === 'form-textfield' && (() => {
+              const validationWarn = !isFormMode
+                ? formFieldValidationErrors[annot.id]
+                : undefined;
+              const baseTooltip = !isFormMode
+                ? getFormFieldDisplayLabel({
+                    tooltip: annot.formField?.tooltip,
+                    fieldName: annot.fieldName,
+                    mappingName: annot.formField?.mappingName,
+                  }) || undefined
+                : annot.formField?.tooltip;
+              const combinedTooltip = validationWarn
+                ? baseTooltip
+                  ? `${validationWarn} — ${baseTooltip}`
+                  : validationWarn
+                : baseTooltip;
+              const displayValue =
+                hasActiveFormatRule && !isFormFieldFocused
+                  ? formatFormFieldValue(annot.text || '', annot.formField?.formatRule)
+                  : annot.text || '';
+              const resolvedSamplePreview = !annot.text
+                ? annot.formField?.defaultValue
+                  ? hasActiveFormatRule && !isFormFieldFocused
+                    ? formatFormFieldValue(
+                        annot.formField.defaultValue,
+                        annot.formField?.formatRule
+                      )
+                    : annot.formField.defaultValue
+                  : isFormMode
+                  ? 'Sample'
+                  : undefined
+                : undefined;
+
+              const isRichTextEligible =
+                Boolean(annot.formField?.richText) &&
+                !annot.formField?.password &&
+                !annot.formField?.comb;
+
+              if (isFormMode && isRichTextEligible && annot.runs && annot.runs.length > 0) {
+                return (
+                  <div
+                    title={combinedTooltip}
+                    className="w-full h-full overflow-hidden pointer-events-none select-none"
+                  >
+                    <RichTextInlineDisplay
+                      annot={annot}
+                      scale={scale}
+                      isFormRichText
+                      formFontSizePt={formFontSizePt}
+                      multiline={Boolean(annot.formField?.multiline)}
+                    />
+                  </div>
+                );
+              }
+
+              if (!isFormMode && isRichTextEligible) {
+                const isReadOnlyField = Boolean(annot.formField?.readOnly);
+                const isRichEditingNow = isFormFieldFocused && !isReadOnlyField;
+
+                const handleFocusRichField = () => {
+                  if (isReadOnlyField) return;
+                  setFocusedFormFieldId(annot.id);
+                  setRichFormFocusNonce((n) => n + 1);
+                  setFormPopupManualFilterQuery('');
+                  setFormPopupDismissedForFocus(false);
+                  onChangeFocusedFillFormFieldId?.(annot.id);
+                };
+
+                if (isRichEditingNow) {
+                  return (
+                    <RichTextInlineEditor
+                      annot={annot}
+                      scale={scale}
+                      isEditing={true}
+                      isFormRichText={true}
+                      formFontSizePt={formFontSizePt}
+                      multiline={Boolean(annot.formField?.multiline)}
+                      maxLength={annot.formField?.maxLength}
+                      selectAllOnInitialFocus={true}
+                      tooltip={combinedTooltip}
+                      focusNonce={richFormFocusNonce}
+                      restoreFocusNonce={restoreRichTextFocusNonce}
+                      onManualEdit={() => {
+                        if (textEditHistoryRecordedRef.current !== annot.id) {
+                          onBeginAnnotationEdit?.();
+                          textEditHistoryRecordedRef.current = annot.id;
+                        }
+                      }}
+                      onCommit={(nextText, nextRuns) => {
+                        const hasStyledRuns = Boolean(
+                          nextRuns &&
+                            nextRuns.some((r) => Boolean(r.style && Object.keys(r.style).length > 0))
+                        );
+                        const markRichTextDirty =
+                          Boolean(annot.formField?.richTextValue) && !annot.formField?.richTextDirty;
+                        onUpdateAnnotation(
+                          annot.id,
+                          {
+                            text: nextText,
+                            runs: hasStyledRuns ? nextRuns : undefined,
+                            ...(markRichTextDirty
+                              ? {
+                                  formField: {
+                                    ...(annot.formField || {}),
+                                    richTextDirty: true,
+                                  },
+                                }
+                              : {}),
+                          },
+                          { skipHistory: true }
+                        );
+                      }}
+                      onAfterCommitText={(cleanText) => {
+                        setFormPopupManualFilterQuery(cleanText);
+                        setFormPopupDismissedForFocus(false);
+                        if (
+                          formFieldValidationErrors[annot.id] &&
+                          validateFormFieldValue(cleanText, annot.formField?.validationRule).valid
+                        ) {
+                          setFormFieldValidationErrors((prev) => {
+                            if (!prev[annot.id]) return prev;
+                            const next = { ...prev };
+                            delete next[annot.id];
+                            return next;
+                          });
+                        }
+                      }}
+                      onFormBlur={() => {
+                        if (!wasRecentRibbonInteraction()) {
+                          setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
+                        }
+                        if (annot.formField?.validationRule) {
+                          const check = validateFormFieldValue(
+                            annot.text || '',
+                            annot.formField.validationRule
+                          );
+                          setFormFieldValidationErrors((prev) => {
+                            if (check.valid) {
+                              if (!prev[annot.id]) return prev;
+                              const next = { ...prev };
+                              delete next[annot.id];
+                              return next;
+                            }
+                            const msg = check.message || 'Invalid value.';
+                            if (prev[annot.id] === msg) return prev;
+                            return { ...prev, [annot.id]: msg };
+                          });
+                        }
+                        if ((annot.text || '').trim()) {
+                          onRecordRecentFormValue?.((annot.text || '').trim());
+                        }
+                        if (textEditHistoryRecordedRef.current === annot.id) {
+                          textEditHistoryRecordedRef.current = null;
+                        }
+                      }}
+                      onExit={() => {
+                        if (!wasRecentRibbonInteraction()) {
+                          setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
+                        }
+                      }}
+                      onFormKeyDown={(e) => {
+                        if (e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          return true;
+                        }
+                        if (!formPopupDismissedForFocus && formSavedTextPopupRef.current) {
+                          const handled = formSavedTextPopupRef.current.handleKeyDown(e);
+                          if (handled) return true;
+                        }
+                        if (
+                          e.key === 'ArrowDown' &&
+                          formPopupDismissedForFocus &&
+                          !annot.formField?.multiline
+                        ) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setFormPopupDismissedForFocus(false);
+                          return true;
+                        }
+                        if (e.key === 'Enter' && !annot.formField?.multiline) {
+                          e.preventDefault();
+                          if ((annot.text || '').trim()) {
+                            onRecordRecentFormValue?.((annot.text || '').trim());
+                          }
+                          setFormPopupDismissedForFocus(true);
+                          return true;
+                        }
+                        return false;
+                      }}
+                      onSelectionChange={onRichTextSelectionChange}
+                      onShortcut={(kind, sel) => onRichTextShortcut(annot.id, kind, sel)}
+                      onSanitizationNotice={onSanitizationNotice}
+                    />
+                  );
+                }
+
+                const displayAnnotForRest: PdfAnnotation =
+                  !annot.text && resolvedSamplePreview
+                    ? { ...annot, text: resolvedSamplePreview, runs: undefined }
+                    : annot.runs && annot.runs.length > 0
+                    ? annot
+                    : displayValue !== (annot.text || '')
+                    ? { ...annot, text: displayValue, runs: undefined }
+                    : annot;
+
+                return (
+                  <div
+                    tabIndex={isReadOnlyField ? -1 : 0}
+                    role="textbox"
+                    aria-readonly={isReadOnlyField ? 'true' : undefined}
+                    data-form-field-id={annot.id}
+                    title={combinedTooltip}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      if (!isReadOnlyField) {
+                        e.preventDefault();
+                        handleFocusRichField();
+                      }
+                    }}
+                    onFocus={handleFocusRichField}
+                    className={`w-full h-full overflow-hidden outline-none ${
+                      isReadOnlyField ? 'cursor-default' : 'cursor-text'
+                    }`}
+                  >
+                    <RichTextInlineDisplay
+                      annot={displayAnnotForRest}
+                      scale={scale}
+                      isFormRichText
+                      formFontSizePt={formFontSizePt}
+                      multiline={Boolean(annot.formField?.multiline)}
+                    />
+                  </div>
+                );
+              }
+
+              return (
               <>
                 <FormTextFieldInput
                   fieldId={annot.id}
-                  value={annot.text || ''}
+                  value={displayValue}
                   placeholder=""
-                  samplePreviewText={
-                    !annot.text
-                      ? annot.formField?.defaultValue
-                        ? annot.formField.defaultValue
-                        : isFormMode
-                        ? 'Sample'
-                        : undefined
-                      : undefined
-                  }
+                  samplePreviewText={resolvedSamplePreview}
                   samplePreviewOpacity={annot.formField?.defaultValue ? 1 : 0.35}
-                  tooltip={
-                    !isFormMode
-                      ? getFormFieldDisplayLabel({
-                          tooltip: annot.formField?.tooltip,
-                          fieldName: annot.fieldName,
-                          mappingName: annot.formField?.mappingName,
-                        }) || undefined
-                      : annot.formField?.tooltip
-                  }
+                  tooltip={combinedTooltip}
                   readOnly={Boolean(annot.formField?.readOnly)}
                   tabIndex={!isFormMode && annot.formField?.readOnly ? -1 : undefined}
                   maxLength={annot.formField?.maxLength}
@@ -16075,6 +16696,23 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     if (!wasRecentRibbonInteraction()) {
                       setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
                     }
+                    if (!isFormMode && annot.formField?.validationRule) {
+                      const check = validateFormFieldValue(
+                        annot.text || '',
+                        annot.formField.validationRule
+                      );
+                      setFormFieldValidationErrors((prev) => {
+                        if (check.valid) {
+                          if (!prev[annot.id]) return prev;
+                          const next = { ...prev };
+                          delete next[annot.id];
+                          return next;
+                        }
+                        const msg = check.message || 'Invalid value.';
+                        if (prev[annot.id] === msg) return prev;
+                        return { ...prev, [annot.id]: msg };
+                      });
+                    }
                     if (
                       !isFormMode &&
                       !annot.formField?.readOnly &&
@@ -16088,6 +16726,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     }
                   }}
                   onKeyDown={(e) => {
+                    if (!isFormMode && e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      return;
+                    }
                     if (isFormMode || annot.formField?.readOnly || annot.formField?.password) {
                       return;
                     }
@@ -16149,11 +16792,37 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     }
                     setFormPopupManualFilterQuery(san.text);
                     setFormPopupDismissedForFocus(false);
-                    onUpdateAnnotation(annot.id, { text: san.text }, { skipHistory: true });
+                    if (
+                      formFieldValidationErrors[annot.id] &&
+                      validateFormFieldValue(san.text, annot.formField?.validationRule).valid
+                    ) {
+                      setFormFieldValidationErrors((prev) => {
+                        if (!prev[annot.id]) return prev;
+                        const next = { ...prev };
+                        delete next[annot.id];
+                        return next;
+                      });
+                    }
+                    const markRichTextDirty =
+                      Boolean(annot.formField?.richTextValue) && !annot.formField?.richTextDirty;
+                    onUpdateAnnotation(
+                      annot.id,
+                      markRichTextDirty
+                        ? {
+                            text: san.text,
+                            formField: {
+                              ...(annot.formField || {}),
+                              richTextDirty: true,
+                            },
+                          }
+                        : { text: san.text },
+                      { skipHistory: true }
+                    );
                   }}
                 />
               </>
-            )}
+              );
+            })()}
 
             {isDropdownField && (() => {
               const rawOptions = annot.formField?.options || [];
@@ -16294,6 +16963,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         }
                       }}
                       onKeyDown={(e) => {
+                        if (e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setOpenEditableDropdownId(null);
+                          return;
+                        }
                         if (!formPopupDismissedForFocus && formSavedTextPopupRef.current) {
                           const handled = formSavedTextPopupRef.current.handleKeyDown(e);
                           if (handled) return;
@@ -16386,6 +17061,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               return (
                 <div className="relative w-full h-full flex items-center overflow-hidden">
                   <select
+                    data-form-field-id={annot.id}
                     value={matchedOpt ? matchedOpt.exportValue ?? matchedOpt.label : rawVal}
                     title={fillHoverTitle}
                     onPointerDown={(e) => {
@@ -16398,6 +17074,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     onBlur={() => {
                       if (!wasRecentRibbonInteraction()) {
                         setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                        e.preventDefault();
+                        e.stopPropagation();
                       }
                     }}
                     onChange={(e) => {
@@ -16486,7 +17168,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
               return (
                 <div
+                  ref={(el) => {
+                    const topIdx = annot.formField?.listTopIndex;
+                    if (
+                      el &&
+                      !isFormMode &&
+                      typeof topIdx === 'number' &&
+                      topIdx > 0 &&
+                      !restoredListboxTopRef.current.has(annot.id)
+                    ) {
+                      restoredListboxTopRef.current.add(annot.id);
+                      requestAnimationFrame(() => {
+                        const targetChild = el.children[topIdx] as HTMLElement | undefined;
+                        if (targetChild) {
+                          el.scrollTop = targetChild.offsetTop;
+                        }
+                      });
+                    }
+                  }}
                   role="listbox"
+                  data-form-field-id={annot.id}
                   aria-multiselectable={isMulti || undefined}
                   aria-readonly={isReadOnly || undefined}
                   title={fillListboxTitle}
@@ -16503,6 +17204,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   onBlur={() => {
                     if (!wasRecentRibbonInteraction()) {
                       setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (!isFormMode && e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                      e.preventDefault();
+                      e.stopPropagation();
                     }
                   }}
                   className={`w-full h-full overflow-y-auto outline-none select-none ${
@@ -16573,6 +17280,135 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     );
                   })}
                 </div>
+              );
+            })()}
+
+            {isButtonField && (() => {
+              const isReadOnly = Boolean(annot.formField?.readOnly);
+              const caption = annot.formField?.buttonCaption ?? 'Button';
+              const actionType = annot.formField?.buttonActionType || 'none';
+              const resolvedFontFamily = resolveCanvasFontFamily(annot.style.fontFamily);
+              const resolvedFontSizePx = formFontSizePt * scale;
+              const resolvedFontWeight = annot.style.fontWeight === 'bold' ? 'bold' : 'normal';
+              const resolvedFontStyle = annot.style.fontStyle === 'italic' ? 'italic' : 'normal';
+              const resolvedTextColor =
+                toRgba(annot.style.textColor || '#0F172A', opacity) ||
+                annot.style.textColor ||
+                '#0F172A';
+              const resolvedTextAlign: 'left' | 'center' | 'right' =
+                annot.style.textAlign === 'left' || annot.style.textAlign === 'right'
+                  ? annot.style.textAlign
+                  : 'center';
+              const justifyClass =
+                resolvedTextAlign === 'left'
+                  ? 'justify-start'
+                  : resolvedTextAlign === 'right'
+                  ? 'justify-end'
+                  : 'justify-center';
+              const padX = Math.max(4, Math.round(5 * scale));
+
+              const actionBadgeLabel =
+                actionType === 'reset'
+                  ? 'Reset'
+                  : actionType === 'print'
+                  ? 'Print'
+                  : actionType === 'uri'
+                  ? 'URL'
+                  : actionType === 'goto'
+                  ? `Page ${annot.formField?.buttonActionPage || 1}`
+                  : null;
+
+              const hoverTitle =
+                annot.formField?.tooltip ||
+                (actionType === 'uri' && annot.formField?.buttonActionUrl
+                  ? annot.formField.buttonActionUrl
+                  : actionType === 'goto' && annot.formField?.buttonActionPage
+                  ? `Go to Page ${annot.formField.buttonActionPage}`
+                  : actionType === 'reset'
+                  ? 'Reset Form'
+                  : actionType === 'print'
+                  ? 'Print Document'
+                  : caption || annot.fieldName || undefined);
+
+              if (isFormMode) {
+                return (
+                  <div
+                    className={`relative w-full h-full flex items-center ${justifyClass} overflow-hidden pointer-events-none select-none`}
+                    style={{
+                      paddingLeft: `${padX}px`,
+                      paddingRight: `${padX}px`,
+                      fontFamily: resolvedFontFamily,
+                      fontSize: `${resolvedFontSizePx}px`,
+                      fontWeight: resolvedFontWeight,
+                      fontStyle: resolvedFontStyle,
+                      color: resolvedTextColor,
+                      lineHeight: 1.15,
+                    }}
+                  >
+                    <span className="truncate">{caption}</span>
+                    {actionBadgeLabel && (
+                      <span
+                        className="absolute right-0.5 bottom-0.5 px-1 py-px rounded text-[8px] font-semibold leading-none tracking-tight bg-slate-800/80 text-white shadow-sm"
+                        style={{ pointerEvents: 'none' }}
+                      >
+                        {actionBadgeLabel}
+                      </span>
+                    )}
+                  </div>
+                );
+              }
+
+              return (
+                <button
+                  type="button"
+                  data-form-field-id={annot.id}
+                  disabled={isReadOnly}
+                  tabIndex={isReadOnly ? -1 : 0}
+                  title={hoverTitle}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                  }}
+                  onFocus={() => {
+                    setFocusedFormFieldId(annot.id);
+                    if (!isReadOnly) {
+                      onChangeFocusedFillFormFieldId?.(annot.id);
+                    }
+                  }}
+                  onBlur={() => {
+                    setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!isReadOnly) {
+                      onExecuteFormButtonAction?.(annot);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      return;
+                    }
+                  }}
+                  className={`w-full h-full flex items-center ${justifyClass} overflow-hidden outline-none select-none transition-transform ${
+                    isReadOnly
+                      ? 'cursor-default opacity-75'
+                      : 'cursor-pointer active:translate-y-[0.5px]'
+                  }`}
+                  style={{
+                    paddingLeft: `${padX}px`,
+                    paddingRight: `${padX}px`,
+                    backgroundColor: 'transparent',
+                    fontFamily: resolvedFontFamily,
+                    fontSize: `${resolvedFontSizePx}px`,
+                    fontWeight: resolvedFontWeight,
+                    fontStyle: resolvedFontStyle,
+                    color: resolvedTextColor,
+                    lineHeight: 1.15,
+                  }}
+                >
+                  <span className="truncate">{caption}</span>
+                </button>
               );
             })()}
 
@@ -16681,6 +17517,94 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   const normalizedChunk = isMultiLine
                     ? rawInsert
                     : rawInsert.replace(/[\r\n]+/g, ' ');
+                  const isRichTextTarget =
+                    activeAnnot.type === 'form-textfield' &&
+                    Boolean(activeAnnot.formField?.richText) &&
+                    !activeAnnot.formField?.password &&
+                    !activeAnnot.formField?.comb;
+
+                  if (isRichTextTarget) {
+                    const editableEl = containerRef.current?.querySelector<HTMLElement>(
+                      `[data-form-field-id="${activeAnnot.id}"][data-rich-text-editor="true"]`
+                    );
+                    const currentVal = activeAnnot.text || '';
+                    const domSel = editableEl ? getEditableSelectionOffsets(editableEl) : null;
+                    const selStart = domSel
+                      ? Math.max(0, Math.min(currentVal.length, Math.min(domSel.start, domSel.end)))
+                      : currentVal.length;
+                    const selEnd = domSel
+                      ? Math.max(0, Math.min(currentVal.length, Math.max(domSel.start, domSel.end)))
+                      : currentVal.length;
+                    const before = currentVal.slice(0, selStart);
+
+                    let sepBefore = '';
+                    if (
+                      isTokenChunk &&
+                      before.length > 0 &&
+                      !/[\s(\[{/\\-]$/.test(before) &&
+                      !/^[\s.,;:!?)\]}\/\\-]/.test(normalizedChunk)
+                    ) {
+                      sepBefore = ' ';
+                    }
+
+                    const sanChunk = sanitizeTextForWinAnsiDetailed(`${sepBefore}${normalizedChunk}`, {
+                      preserveTabs: false,
+                    });
+                    let insertPiece = sanChunk.text;
+                    if (sanChunk.changed) {
+                      const toast = formatSanitizationToast(sanChunk);
+                      if (toast) onSanitizationNotice(toast);
+                    }
+                    const maxLen = activeAnnot.formField?.maxLength;
+                    if (typeof maxLen === 'number' && maxLen > 0) {
+                      const avail = Math.max(0, maxLen - (currentVal.length - (selEnd - selStart)));
+                      if (insertPiece.length > avail) {
+                        insertPiece = insertPiece.slice(0, avail);
+                      }
+                    }
+
+                    const spliced = spliceTextIntoRuns(activeAnnot, selStart, selEnd, insertPiece);
+                    const nextCursorPos = selStart + insertPiece.length;
+                    const hasStyledRuns = (spliced.runs || []).some((r) =>
+                      Boolean(r.style && Object.keys(r.style).length > 0)
+                    );
+                    const markDirty =
+                      Boolean(activeAnnot.formField?.richTextValue) &&
+                      !activeAnnot.formField?.richTextDirty;
+
+                    textEditHistoryRecordedRef.current = null;
+                    onUpdateAnnotation(activeAnnot.id, {
+                      text: spliced.text,
+                      runs: hasStyledRuns ? spliced.runs : undefined,
+                      ...(markDirty
+                        ? {
+                            formField: {
+                              ...(activeAnnot.formField || {}),
+                              richTextDirty: true,
+                            },
+                          }
+                        : {}),
+                    });
+
+                    requestAnimationFrame(() => {
+                      const targetEl = containerRef.current?.querySelector<HTMLElement>(
+                        `[data-form-field-id="${activeAnnot.id}"][data-rich-text-editor="true"]`
+                      );
+                      if (targetEl) {
+                        if (document.activeElement !== targetEl) {
+                          targetEl.focus();
+                        }
+                        setEditableSelectionOffsets(targetEl, nextCursorPos, nextCursorPos);
+                        onRichTextSelectionChange({
+                          annotId: activeAnnot.id,
+                          start: nextCursorPos,
+                          end: nextCursorPos,
+                        });
+                      }
+                    });
+                    return;
+                  }
+
                   const inputEl = containerRef.current?.querySelector<
                     HTMLInputElement | HTMLTextAreaElement
                   >(`[data-form-field-id="${activeAnnot.id}"]`);
@@ -18295,6 +19219,21 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           </div>
         );
       })()}
+      {isFormMode && (showTabNumbers || tabOrderToolActive) && onEnsureManualModeAndApplyTabOrder && (
+        <FormTabOrderOverlay
+          pageNumber={pageNumber}
+          pageFields={annotations.filter((a) => isFormFieldType(a.type))}
+          pageTabOrderMode={pageTabOrderMode}
+          tabOrderToolActive={tabOrderToolActive}
+          showTabNumbers={showTabNumbers}
+          widthPx={widthPx}
+          heightPx={heightPx}
+          lastAssignedTabNumber={lastAssignedTabNumber}
+          onChangeLastAssignedTabNumber={(val) => onChangeLastAssignedTabNumber?.(val)}
+          onEnsureManualModeAndApply={onEnsureManualModeAndApplyTabOrder}
+          onBeginTabOrderEdit={onBeginAnnotationEdit}
+        />
+      )}
     </div>
   );
 };

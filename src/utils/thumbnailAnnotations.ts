@@ -861,7 +861,9 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         ctx.lineWidth = 0.75;
         ctx.strokeRect(x, y, w, h);
         const previewText =
-          annot.type === 'form-listbox'
+          annot.type === 'form-button'
+            ? annot.formField?.buttonCaption || 'Button'
+            : annot.type === 'form-listbox'
             ? (annot.formField?.options || [])
                 .slice(0, 3)
                 .map((o) => o.label)

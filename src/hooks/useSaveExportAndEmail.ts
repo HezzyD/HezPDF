@@ -332,6 +332,9 @@ export function useSaveExportAndEmail({
       liveNumPages,
       liveFileName || 'document.pdf'
     );
+    const activeTabForExport = activeDocTabIdRef.current
+      ? docTabsRef.current.find((t) => t.id === activeDocTabIdRef.current)
+      : undefined;
     const outBytes = await exportPdfWithHezProject({
       originalRawPdfBytes: originalRawPdfBytesRef.current || workingBytes,
       workingPdfBytes: workingBytes,
@@ -345,6 +348,9 @@ export function useSaveExportAndEmail({
       activePageQueueId: liveActiveQueueId,
       printHistory: livePrintHistory,
       printMarginSettings: livePrintMarginSettings,
+      pageTabOrders: activeTabForExport?.pageTabOrders,
+      calculationOrder: activeTabForExport?.calculationOrder,
+      hasCustomFormJs: activeTabForExport?.hasCustomFormJs,
       userModifications: {
         currentPage: liveCurrentPage,
         scale,
@@ -442,6 +448,9 @@ export function useSaveExportAndEmail({
       activePageQueueId: tabActiveQueueId,
       printHistory: tabPrintHistory,
       printMarginSettings: tabPrintMarginSettings,
+      pageTabOrders: tab.pageTabOrders,
+      calculationOrder: tab.calculationOrder,
+      hasCustomFormJs: tab.hasCustomFormJs,
       userModifications: {
         currentPage: tab.currentPage || 1,
         scale: tab.scale || 1.15,

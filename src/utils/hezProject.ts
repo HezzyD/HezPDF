@@ -23,6 +23,7 @@ import {
   OcrResultBlock,
   PageDimension,
   PageQueue,
+  PageTabOrderMode,
   PdfAnnotation,
   PrintHistoryEntry,
   VectorLineSnapTarget,
@@ -112,6 +113,9 @@ export interface HezProjectPayload {
   activePageQueueId?: string | null;
   printHistory?: PrintHistoryEntry[];
   printMarginSettings?: DocumentPrintMarginSettings;
+  pageTabOrders?: Record<number, PageTabOrderMode>;
+  calculationOrder?: string[];
+  hasCustomFormJs?: boolean;
   userModifications: HezUserModifications;
 }
 
@@ -141,6 +145,10 @@ export interface ExtractedHezProject {
   userModifications?: Partial<HezUserModifications>;
   sanitization?: SanitizedPdfResult;
   needsBackgroundSanitization?: boolean;
+  hasXfaForm?: boolean;
+  pageTabOrders?: Record<number, PageTabOrderMode>;
+  calculationOrder?: string[];
+  hasCustomFormJs?: boolean;
   timings?: {
     hezInspectMs: number;
     probePdfJsMs: number;
@@ -581,13 +589,29 @@ async function mergeExternalAnnotations(
   pdfBytes: Uint8Array;
   annotations: PdfAnnotation[];
   ingestedCount: number;
+  hasXfaForm?: boolean;
+  pageTabOrders?: Record<number, PageTabOrderMode>;
+  calculationOrder?: string[];
+  hasCustomFormJs?: boolean;
 }> {
-  let ingested: { cleanedBytes: Uint8Array; ingestedAnnotations: PdfAnnotation[] };
+  let ingested: {
+    cleanedBytes: Uint8Array;
+    ingestedAnnotations: PdfAnnotation[];
+    hasXfaForm?: boolean;
+    pageTabOrders?: Record<number, PageTabOrderMode>;
+    calculationOrder?: string[];
+    hasCustomFormJs?: boolean;
+  };
   try {
     ingested = await ingestPdfAnnotations(basePdfBytes);
   } catch (err) {
     console.warn('[HezPDF] Failed ingesting external PDF annotations on .hez restore:', err);
-    ingested = { cleanedBytes: basePdfBytes, ingestedAnnotations: [] };
+    ingested = {
+      cleanedBytes: basePdfBytes,
+      ingestedAnnotations: [],
+      hasXfaForm: false,
+      pageTabOrders: {},
+    };
   }
 
   if (ingested.ingestedAnnotations.length === 0) {
@@ -595,6 +619,10 @@ async function mergeExternalAnnotations(
       pdfBytes: basePdfBytes,
       annotations: restoredAnnotations,
       ingestedCount: 0,
+      hasXfaForm: Boolean(ingested.hasXfaForm),
+      pageTabOrders: ingested.pageTabOrders,
+      calculationOrder: ingested.calculationOrder,
+      hasCustomFormJs: Boolean(ingested.hasCustomFormJs),
     };
   }
 
@@ -608,6 +636,10 @@ async function mergeExternalAnnotations(
     pdfBytes: ingested.cleanedBytes,
     annotations: merged,
     ingestedCount: ingested.ingestedAnnotations.length,
+    hasXfaForm: Boolean(ingested.hasXfaForm),
+    pageTabOrders: ingested.pageTabOrders,
+    calculationOrder: ingested.calculationOrder,
+    hasCustomFormJs: Boolean(ingested.hasCustomFormJs),
   };
 }
 
@@ -747,6 +779,18 @@ async function inspectAndRestoreHezProject(
           pageCount: resolvedPageCount,
           ...hydrated,
           annotations: externalMerged.annotations,
+          hasXfaForm: Boolean(externalMerged.hasXfaForm),
+          pageTabOrders: {
+            ...(externalMerged.pageTabOrders || {}),
+            ...((parsed as HezProjectPayload).pageTabOrders || {}),
+          },
+          calculationOrder:
+            (parsed as HezProjectPayload).calculationOrder?.length
+              ? (parsed as HezProjectPayload).calculationOrder
+              : externalMerged.calculationOrder,
+          hasCustomFormJs: Boolean(
+            (parsed as HezProjectPayload).hasCustomFormJs || externalMerged.hasCustomFormJs
+          ),
           needsBackgroundSanitization: false,
         };
       }
@@ -956,6 +1000,18 @@ async function inspectAndRestoreHezProject(
       pageCount: resolvedPageCount,
       ...hydrated,
       annotations: externalMerged.annotations,
+      hasXfaForm: Boolean(externalMerged.hasXfaForm),
+      pageTabOrders: {
+        ...(externalMerged.pageTabOrders || {}),
+        ...((parsed as HezProjectPayload).pageTabOrders || {}),
+      },
+      calculationOrder:
+        (parsed as HezProjectPayload).calculationOrder?.length
+          ? (parsed as HezProjectPayload).calculationOrder
+          : externalMerged.calculationOrder,
+      hasCustomFormJs: Boolean(
+        (parsed as HezProjectPayload).hasCustomFormJs || externalMerged.hasCustomFormJs
+      ),
       sanitization,
       needsBackgroundSanitization: false,
     };
@@ -977,6 +1033,9 @@ export async function exportPdfWithHezProject(params: {
   activePageQueueId?: string | null;
   printHistory?: PrintHistoryEntry[];
   printMarginSettings?: DocumentPrintMarginSettings;
+  pageTabOrders?: Record<number, PageTabOrderMode>;
+  calculationOrder?: string[];
+  hasCustomFormJs?: boolean;
   userModifications: HezUserModifications;
   stepLogs?: string[];
   exportSanitizationOut?: ExportSanitizationSummary;
@@ -995,6 +1054,9 @@ export async function exportPdfWithHezProject(params: {
     activePageQueueId,
     printHistory,
     printMarginSettings,
+    pageTabOrders,
+    calculationOrder,
+    hasCustomFormJs,
     userModifications,
     stepLogs,
     exportSanitizationOut,
@@ -1067,10 +1129,16 @@ export async function exportPdfWithHezProject(params: {
 
   if (!flattenFormFields) {
     const formFieldAnnotations = sanitizedAnnotations.filter((a) => isFormFieldType(a.type));
-    await writeAcroFormFieldsToPdf(outDoc, formFieldAnnotations, stepLogs);
+    await writeAcroFormFieldsToPdf(
+      outDoc,
+      formFieldAnnotations,
+      stepLogs,
+      pageTabOrders,
+      calculationOrder
+    );
   } else {
     // Ensure any stale /AcroForm /Fields or widgets are cleared when saving flattened
-    await writeAcroFormFieldsToPdf(outDoc, [], stepLogs);
+    await writeAcroFormFieldsToPdf(outDoc, [], stepLogs, pageTabOrders, calculationOrder);
   }
 
   const payloadAnnotations = flattenFormFields
@@ -1131,6 +1199,9 @@ export async function exportPdfWithHezProject(params: {
     ...(resolvedPrintMarginSettings
       ? { printMarginSettings: resolvedPrintMarginSettings }
       : {}),
+    ...(pageTabOrders && Object.keys(pageTabOrders).length > 0 ? { pageTabOrders } : {}),
+    ...(calculationOrder && calculationOrder.length > 0 ? { calculationOrder } : {}),
+    ...(hasCustomFormJs ? { hasCustomFormJs: true } : {}),
     userModifications: {
       ...userModifications,
       pageQueues: resolvedPageQueues,
@@ -1345,7 +1416,14 @@ export async function loadPdfOrHezProject(
 
   // Standard flat PDF (synchronous path): run 3-Tier Sanitization & Normalization Funnel first, then extract native /Annots
   const sanitized = await sanitizeAndNormalizePdf(incomingBytes, effectivePasswordPrompt);
-  const { cleanedBytes, ingestedAnnotations } = await ingestPdfAnnotations(sanitized.cleanPdfBytes);
+  const {
+    cleanedBytes,
+    ingestedAnnotations,
+    hasXfaForm,
+    pageTabOrders,
+    calculationOrder,
+    hasCustomFormJs,
+  } = await ingestPdfAnnotations(sanitized.cleanPdfBytes);
   let pageCount = 1;
   try {
     const cleanDoc = await PDFDocument.load(cleanedBytes, {
@@ -1372,6 +1450,10 @@ export async function loadPdfOrHezProject(
     pageQueues: [],
     activePageQueueId: null,
     printHistory: [],
+    hasXfaForm: Boolean(hasXfaForm),
+    pageTabOrders,
+    calculationOrder,
+    hasCustomFormJs: Boolean(hasCustomFormJs),
     sanitization: sanitized,
     needsBackgroundSanitization: false,
     timings: {

@@ -1,11 +1,15 @@
 import { AnnotationType, FormFieldConfig } from '../types/pdf';
 
-export type FormFieldFlagCategory = 'general' | 'text' | 'radio' | 'choice';
+export type FormFieldFlagCategory = 'general' | 'visibility' | 'text' | 'radio' | 'choice';
 
 export type FormFieldFlagKey =
   | 'readOnly'
   | 'required'
   | 'noExport'
+  | 'hidden'
+  | 'noPrint'
+  | 'noView'
+  | 'annotLocked'
   | 'multiline'
   | 'password'
   | 'comb'
@@ -37,10 +41,12 @@ export const ALL_FORM_FIELD_TYPES: AnnotationType[] = [
   'form-radio',
   'form-dropdown',
   'form-listbox',
+  'form-button',
 ];
 
 export const FORM_FIELD_FLAG_CATEGORY_LABELS: Record<FormFieldFlagCategory, string> = {
   general: 'General',
+  visibility: 'Visibility & Print',
   text: 'Text Input',
   radio: 'Radio Group',
   choice: 'Choices',
@@ -48,6 +54,7 @@ export const FORM_FIELD_FLAG_CATEGORY_LABELS: Record<FormFieldFlagCategory, stri
 
 export const FORM_FIELD_FLAG_CATEGORY_ORDER: FormFieldFlagCategory[] = [
   'general',
+  'visibility',
   'text',
   'radio',
   'choice',
@@ -78,6 +85,40 @@ export const FORM_FIELD_FLAG_CATALOG: FormFieldFlagDefinition[] = [
     applicableTypes: ALL_FORM_FIELD_TYPES,
     bitMask: 1 << 2,
     description: 'Exclude this field when exporting form data.',
+  },
+
+  // Visibility & Print (PDF Widget /F annotation flags)
+  {
+    key: 'hidden',
+    label: 'Hidden',
+    category: 'visibility',
+    applicableTypes: ALL_FORM_FIELD_TYPES,
+    bitMask: 1 << 1,
+    description: 'Hide this field on screen and in printed or flattened output.',
+  },
+  {
+    key: 'noPrint',
+    label: 'Screen Only (No Print)',
+    category: 'visibility',
+    applicableTypes: ALL_FORM_FIELD_TYPES,
+    bitMask: 1 << 2,
+    description: 'Show this field on screen in Fill Mode, but omit it when printing or flattening.',
+  },
+  {
+    key: 'noView',
+    label: 'Print Only (No View)',
+    category: 'visibility',
+    applicableTypes: ALL_FORM_FIELD_TYPES,
+    bitMask: 1 << 5,
+    description: 'Hide this field on screen in Fill Mode, while keeping it visible when printed or flattened.',
+  },
+  {
+    key: 'annotLocked',
+    label: 'Locked',
+    category: 'visibility',
+    applicableTypes: ALL_FORM_FIELD_TYPES,
+    bitMask: 1 << 7,
+    description: 'Mark widget annotation position and appearance as locked in compliant PDF viewers.',
   },
 
   // Text Input (form-textfield)
@@ -215,6 +256,14 @@ export function getFormFieldFlagChecked(
       return Boolean(config.required);
     case 'noExport':
       return Boolean(config.noExport);
+    case 'hidden':
+      return Boolean(config.hidden);
+    case 'noPrint':
+      return Boolean(config.noPrint);
+    case 'noView':
+      return Boolean(config.noView);
+    case 'annotLocked':
+      return Boolean(config.annotLocked);
     case 'multiline':
       return Boolean(config.multiline);
     case 'password':
@@ -280,6 +329,14 @@ export function buildFormFieldFlagPatch(
       return { required: checked };
     case 'noExport':
       return { noExport: checked };
+    case 'hidden':
+      return { hidden: checked };
+    case 'noPrint':
+      return { noPrint: checked };
+    case 'noView':
+      return { noView: checked };
+    case 'annotLocked':
+      return { annotLocked: checked };
     case 'doNotSpellCheck':
       return { doNotSpellCheck: checked };
     case 'richText':
@@ -392,6 +449,9 @@ export function mergeFieldFlags(
   } else if (fieldType === 'form-radio') {
     flags |= 1 << 15; // Radio
     flags &= ~(1 << 16); // Not Pushbutton
+  } else if (fieldType === 'form-button') {
+    flags |= 1 << 16; // Pushbutton (bit 17)
+    flags &= ~(1 << 15); // Not Radio
   } else if (fieldType === 'form-dropdown') {
     flags |= 1 << 17; // Combo
   } else if (fieldType === 'form-listbox') {
@@ -399,6 +459,8 @@ export function mergeFieldFlags(
   }
 
   for (const def of FORM_FIELD_FLAG_CATALOG) {
+    // Visibility & Print flags live on annotation /F (handled by mergeAnnotFlags), never on /Ff
+    if (def.category === 'visibility') continue;
     if (!def.applicableTypes.includes(fieldType)) continue;
     const isSet = getFormFieldFlagChecked(def.key, config);
     if (isSet) {
@@ -409,5 +471,53 @@ export function mergeFieldFlags(
   }
 
   // Ensure unsigned 32-bit safe integer for PDF /Ff
+  return flags >>> 0;
+}
+
+/**
+ * Bit-preserving `/F` annotation-flag merge helper for PDF Widget annotations.
+ * Starts from `config?.originalAnnotFlags ?? baseFlags ?? 4` (default Print bit set),
+ * updates Hidden (bit 2), Print (bit 3, inverse of noPrint), NoView (bit 6), and
+ * Locked (bit 8), while preserving all other unknown PDF `/F` bits intact.
+ */
+export function mergeAnnotFlags(
+  baseFlags: number | undefined,
+  config?: FormFieldConfig
+): number {
+  let flags =
+    typeof config?.originalAnnotFlags === 'number' && Number.isFinite(config.originalAnnotFlags)
+      ? config.originalAnnotFlags
+      : typeof baseFlags === 'number' && Number.isFinite(baseFlags)
+        ? baseFlags
+        : 4;
+
+  // Bit 2 (1 << 1 = 2): Hidden
+  if (config?.hidden) {
+    flags |= 1 << 1;
+  } else {
+    flags &= ~(1 << 1);
+  }
+
+  // Bit 3 (1 << 2 = 4): Print (clear when noPrint is true)
+  if (config?.noPrint) {
+    flags &= ~(1 << 2);
+  } else {
+    flags |= 1 << 2;
+  }
+
+  // Bit 6 (1 << 5 = 32): NoView (print only)
+  if (config?.noView) {
+    flags |= 1 << 5;
+  } else {
+    flags &= ~(1 << 5);
+  }
+
+  // Bit 8 (1 << 7 = 128): Locked
+  if (config?.annotLocked) {
+    flags |= 1 << 7;
+  } else {
+    flags &= ~(1 << 7);
+  }
+
   return flags >>> 0;
 }

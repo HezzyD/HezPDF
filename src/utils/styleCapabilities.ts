@@ -260,6 +260,18 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     strokeWidth: 0,
     fontSize: 11,
   },
+  'form-button': {
+    ...DEFAULT_STYLE,
+    strokeColor: '#94A3B8',
+    fillColor: '#F1F5F9',
+    borderOpacity: 1,
+    fillOpacity: 1,
+    textColor: '#0F172A',
+    textOpacity: 1,
+    strokeWidth: 1,
+    fontSize: 11,
+    textAlign: 'center',
+  },
   signature: {
     ...DEFAULT_STYLE,
     strokeColor: 'transparent',
@@ -556,41 +568,67 @@ function makeFormFieldPresets(prefix: string): FormatPreset[] {
   const defs: Array<{
     suffix: string;
     name: string;
+    borderColor: string;
+    borderOpacity: number;
+    fillColor: string;
+    fillOpacity: number;
     textColor: string;
     overrideKeys?: StyleOverrideKey[];
     overrideValues?: Partial<AnnotationStyle>;
   }> = [
     {
-      suffix: 'black-text',
-      name: 'Black Text',
+      suffix: 'black-text-clear',
+      name: 'Black Text / Clear',
+      borderColor: 'transparent',
+      borderOpacity: 0,
+      fillColor: 'transparent',
+      fillOpacity: 0,
       textColor: '#0F172A',
+      overrideKeys: ['strokeWidth', 'lineStyle'],
+      overrideValues: { strokeWidth: 0, lineStyle: 'solid' },
     },
     {
-      suffix: 'blue-text',
-      name: 'Blue Text',
-      textColor: '#2563EB',
+      suffix: 'black-border-white',
+      name: 'Black Border / White Fill',
+      borderColor: '#0F172A',
+      borderOpacity: 1,
+      fillColor: '#FFFFFF',
+      fillOpacity: 1,
+      textColor: '#0F172A',
+      overrideKeys: ['strokeWidth', 'lineStyle'],
+      overrideValues: { strokeWidth: 1, lineStyle: 'solid' },
     },
     {
-      suffix: 'red-text',
-      name: 'Red Text',
+      suffix: 'blue-border-tint',
+      name: 'Blue Border / Light Tint',
+      borderColor: '#2563EB',
+      borderOpacity: 1,
+      fillColor: '#EFF6FF',
+      fillOpacity: 1,
+      textColor: '#0F172A',
+      overrideKeys: ['strokeWidth', 'lineStyle'],
+      overrideValues: { strokeWidth: 1, lineStyle: 'solid' },
+    },
+    {
+      suffix: 'red-border-white',
+      name: 'Red Border / White Fill',
+      borderColor: '#DC2626',
+      borderOpacity: 1,
+      fillColor: '#FFFFFF',
+      fillOpacity: 1,
       textColor: '#DC2626',
-    },
-    {
-      suffix: 'highlight-yellow',
-      name: 'Black Text (Highlighted)',
-      textColor: '#0F172A',
-      overrideKeys: ['textHighlightColor'],
-      overrideValues: { textHighlightColor: '#FFF300' },
+      overrideKeys: ['strokeWidth', 'lineStyle'],
+      overrideValues: { strokeWidth: 1, lineStyle: 'solid' },
     },
   ];
   return defs.map((d) => ({
     id: `preset-${prefix}-${d.suffix}`,
     name: d.name,
     isCustomName: true,
-    borderColor: 'transparent',
-    fillColor: 'transparent',
-    borderOpacity: 0,
-    fillOpacity: 0,
+    borderColor: d.borderColor,
+    fillColor: d.fillColor,
+    borderOpacity: d.borderOpacity,
+    fillOpacity: d.fillOpacity,
     textColor: d.textColor,
     textOpacity: 1,
     isDefault: true,
@@ -679,6 +717,7 @@ export const DEFAULT_TOOL_PRESETS: ToolPresetsMap = {
   'form-radio': makeFormFieldPresets('radio'),
   'form-dropdown': makeFormFieldPresets('dropdown'),
   'form-listbox': makeFormFieldPresets('listbox'),
+  'form-button': makeFormFieldPresets('button'),
   checkmark: makeLinePresets('check'),
   stamp: makeLinePresets('stamp'),
 };
@@ -745,6 +784,7 @@ export function formatToolOrTypeLabel(raw: string): string {
   if (raw === 'form-radio') return 'Radio Button';
   if (raw === 'form-dropdown') return 'Dropdown';
   if (raw === 'form-listbox') return 'List Box';
+  if (raw === 'form-button') return 'Button';
   if (raw === 'text-select') return 'Text Select';
   if (raw === 'annot-select') return 'Annot Select';
   if (raw === 'stamp') return 'Stamp';
@@ -760,12 +800,18 @@ export function isFormFieldType(type?: string | null): boolean {
     type === 'form-checkbox' ||
     type === 'form-radio' ||
     type === 'form-dropdown' ||
-    type === 'form-listbox'
+    type === 'form-listbox' ||
+    type === 'form-button'
   );
 }
 
 export function isTextCapableFormFieldType(type?: string | null): boolean {
-  return type === 'form-textfield' || type === 'form-dropdown' || type === 'form-listbox';
+  return (
+    type === 'form-textfield' ||
+    type === 'form-dropdown' ||
+    type === 'form-listbox' ||
+    type === 'form-button'
+  );
 }
 
 export function toExcelSafeMappingName(raw: string): string {
@@ -806,7 +852,8 @@ export function isTextCapableToolOrType(t: string): boolean {
     t === 'callout' ||
     t === 'form-textfield' ||
     t === 'form-dropdown' ||
-    t === 'form-listbox'
+    t === 'form-listbox' ||
+    t === 'form-button'
   );
 }
 
@@ -841,7 +888,7 @@ export function isStylePropertyValidForType(
       return true;
 
     case 'borderOpacity':
-      return type !== 'highlight' && type !== 'area-highlight' && !isFormFieldType(type);
+      return type !== 'highlight' && type !== 'area-highlight';
 
     case 'fillOpacity':
       return (
@@ -852,14 +899,15 @@ export function isStylePropertyValidForType(
         type === 'area-highlight' ||
         type === 'textbox' ||
         type === 'callout' ||
-        type === 'typewriter'
+        type === 'typewriter' ||
+        isFormFieldType(type)
       );
 
     case 'highlightTextOpacity':
       return type === 'highlight' || type === 'area-highlight';
 
     case 'strokeColor':
-      return type !== 'highlight' && type !== 'area-highlight' && !isFormFieldType(type);
+      return type !== 'highlight' && type !== 'area-highlight';
 
     case 'fillColor':
       return (
@@ -870,7 +918,8 @@ export function isStylePropertyValidForType(
         type === 'area-highlight' ||
         type === 'textbox' ||
         type === 'callout' ||
-        type === 'typewriter'
+        type === 'typewriter' ||
+        isFormFieldType(type)
       );
 
     case 'strokeWidth':
@@ -885,7 +934,8 @@ export function isStylePropertyValidForType(
         type === 'checkmark' ||
         type === 'typewriter' ||
         type === 'textbox' ||
-        type === 'callout'
+        type === 'callout' ||
+        isFormFieldType(type)
       );
 
     case 'lineStyle':
@@ -899,7 +949,8 @@ export function isStylePropertyValidForType(
         type === 'ink' ||
         type === 'typewriter' ||
         type === 'textbox' ||
-        type === 'callout'
+        type === 'callout' ||
+        isFormFieldType(type)
       );
 
     case 'lineStartCap':

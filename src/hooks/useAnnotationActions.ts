@@ -7,6 +7,7 @@ import {
   ClipboardPayload,
   DetachedSourceRestoreInfo,
   DocumentViewMode,
+  FormFieldConfig,
   ImportedPageGroup,
   LayerDirection,
   OcrPageState,
@@ -17,6 +18,7 @@ import {
   PdfDocumentTab,
   PendingCursorPaste,
   RibbonTab,
+  RichTextRun,
   RichTextSelectionRange,
   SearchMatch,
   StructuralCacheOp,
@@ -42,6 +44,7 @@ import {
 import { expandCapPatchWithLink, getCapLinkSettingsForTool } from '../utils/lineCaps';
 import { saveNudgeStepPt } from '../utils/settingsPersistence';
 import { buildStyledSelectionHtml } from '../utils/columnSelect';
+import { recomputeFormCalculations } from '../utils/formFieldFormatters';
 import {
   DEFAULT_STYLE,
   LOCKED_TYPEWRITER_PRESET,
@@ -158,6 +161,8 @@ export interface UseAnnotationActionsParams {
   setCurrentPage: React.Dispatch<React.SetStateAction<number>>;
   fileNameRef: React.MutableRefObject<string>;
   viewModeRef: React.MutableRefObject<DocumentViewMode>;
+  focusedFillFormFieldId?: string | null;
+  getActiveCalculationOrder?: () => string[] | undefined;
   pageDimensions: Record<number, PageDimension>;
   pageDimensionsRef: React.MutableRefObject<Record<number, PageDimension>>;
   setPageDimensions: React.Dispatch<React.SetStateAction<Record<number, PageDimension>>>;
@@ -222,6 +227,8 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     setCurrentPage,
     fileNameRef,
     viewModeRef,
+    focusedFillFormFieldId = null,
+    getActiveCalculationOrder,
     pageDimensions,
     pageDimensionsRef,
     setPageDimensions,
@@ -1147,6 +1154,22 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           };
         }
 
+        if (
+          target.type === 'form-textfield' &&
+          mergedPatch.text !== undefined &&
+          mergedPatch.text !== target.text &&
+          target.formField?.richTextValue &&
+          !target.formField?.richTextDirty
+        ) {
+          mergedPatch = {
+            ...mergedPatch,
+            formField: {
+              ...(mergedPatch.formField || target.formField),
+              richTextDirty: true,
+            },
+          };
+        }
+
         const updatedTarget: PdfAnnotation = { ...target, ...mergedPatch };
         const targetFieldName = (updatedTarget.fieldName || '').trim();
 
@@ -1155,6 +1178,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
             updatedTarget.type === 'form-dropdown' ||
             updatedTarget.type === 'form-listbox') &&
           (mergedPatch.text !== undefined ||
+            'runs' in mergedPatch ||
             mergedPatch.formField?.selectedValues !== undefined) &&
           targetFieldName.length > 0;
 
@@ -1178,7 +1202,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           (updatedTarget.formField?.exportValue || '').trim() ||
           (updatedTarget.type === 'form-radio' ? 'Option_1' : 'Yes');
 
-        return prev.map((a) => {
+        const mapped = prev.map((a) => {
           if (a.id === id) {
             return updatedTarget;
           }
@@ -1187,14 +1211,32 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
             a.type === updatedTarget.type &&
             (a.fieldName || '').trim() === targetFieldName
           ) {
+            const shouldMarkTwinRichTextDirty =
+              a.type === 'form-textfield' &&
+              ((mergedPatch.text !== undefined && mergedPatch.text !== a.text) ||
+                'runs' in mergedPatch) &&
+              Boolean(a.formField?.richTextValue) &&
+              !a.formField?.richTextDirty;
+            const clonedRuns =
+              'runs' in mergedPatch
+                ? mergedPatch.runs
+                  ? mergedPatch.runs.map((r) =>
+                      r.style ? { text: r.text, style: { ...r.style } } : { text: r.text }
+                    )
+                  : undefined
+                : undefined;
             return {
               ...a,
               ...(mergedPatch.text !== undefined ? { text: mergedPatch.text } : {}),
-              ...(mergedPatch.formField?.selectedValues !== undefined
+              ...('runs' in mergedPatch && a.type === 'form-textfield' ? { runs: clonedRuns } : {}),
+              ...(mergedPatch.formField?.selectedValues !== undefined || shouldMarkTwinRichTextDirty
                 ? {
                     formField: {
                       ...(a.formField || {}),
-                      selectedValues: mergedPatch.formField.selectedValues,
+                      ...(mergedPatch.formField?.selectedValues !== undefined
+                        ? { selectedValues: mergedPatch.formField.selectedValues }
+                        : {}),
+                      ...(shouldMarkTwinRichTextDirty ? { richTextDirty: true } : {}),
                     },
                   }
                 : {}),
@@ -1275,6 +1317,45 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           }
           return a;
         });
+
+        const shouldRecomputeCalculations =
+          isFormFieldType(updatedTarget.type) &&
+          (mergedPatch.text !== undefined ||
+            mergedPatch.fieldName !== undefined ||
+            mergedPatch.formField?.checked !== undefined ||
+            mergedPatch.formField?.selectedValues !== undefined ||
+            mergedPatch.formField?.defaultValue !== undefined ||
+            mergedPatch.formField?.defaultChecked !== undefined ||
+            (mergedPatch.formField !== undefined &&
+              'calculationRule' in mergedPatch.formField));
+
+        if (shouldRecomputeCalculations) {
+          const calcUpdates = recomputeFormCalculations(mapped, getActiveCalculationOrder?.());
+          if (calcUpdates.size > 0) {
+            return mapped.map((a) => {
+              const nextVal = calcUpdates.get(a.id);
+              if (nextVal === undefined) return a;
+              const markDirty =
+                a.type === 'form-textfield' &&
+                Boolean(a.formField?.richTextValue) &&
+                !a.formField?.richTextDirty;
+              return {
+                ...a,
+                text: nextVal,
+                ...(markDirty
+                  ? {
+                      formField: {
+                        ...(a.formField || {}),
+                        richTextDirty: true,
+                      },
+                    }
+                  : {}),
+              };
+            });
+          }
+        }
+
+        return mapped;
       };
       if (options?.skipHistory) {
         setAnnotations(updater);
@@ -1282,7 +1363,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         commitAnnotationsEdit(updater);
       }
     },
-    [commitAnnotationsEdit, setAnnotations]
+    [commitAnnotationsEdit, getActiveCalculationOrder, setAnnotations, viewModeRef]
   );
 
   const handleBatchUpdateAnnotations = useCallback(
@@ -1519,6 +1600,31 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
               );
             }
 
+            const enrichFormFieldBorder = (
+              baseAnnot: PdfAnnotation,
+              filtered: Partial<AnnotationStyle>
+            ): Partial<AnnotationStyle> => {
+              if (!isFormFieldType(baseAnnot.type)) return filtered;
+              if (
+                filtered.strokeColor !== undefined &&
+                filtered.strokeColor !== 'transparent' &&
+                filtered.strokeWidth === undefined
+              ) {
+                const curW = baseAnnot.formField?.borderWidth ?? baseAnnot.style.strokeWidth ?? 0;
+                if (curW <= 0) {
+                  return {
+                    ...filtered,
+                    strokeWidth: 1,
+                    borderOpacity: filtered.borderOpacity ?? (baseAnnot.style.borderOpacity || 1),
+                    lineStyle: filtered.lineStyle ?? baseAnnot.style.lineStyle ?? 'solid',
+                  };
+                }
+              }
+              return filtered;
+            };
+            if (isFormFieldType(a.type)) {
+              validPatch = enrichFormFieldBorder(a, validPatch);
+            }
             const nextStyle = { ...a.style, ...validPatch };
             const { inlinePatch } = splitStylePatchByScope(validPatch);
             let nextRuns = a.runs;
@@ -1536,9 +1642,37 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
             const hasStyledRuns = Boolean(
               nextRuns && nextRuns.some((r) => Boolean(r.style && Object.keys(r.style).length > 0))
             );
+            let nextFormField = a.formField;
+            if (isFormFieldType(a.type)) {
+              const ffPatch: Partial<NonNullable<PdfAnnotation['formField']>> = {};
+              if (validPatch.strokeWidth !== undefined) {
+                ffPatch.borderWidth = validPatch.strokeWidth;
+              }
+              if (validPatch.lineStyle !== undefined) {
+                ffPatch.borderStyle = validPatch.lineStyle === 'dashed' ? 'dashed' : 'solid';
+              }
+              if (
+                validPatch.strokeColor === 'transparent' &&
+                validPatch.strokeWidth === undefined
+              ) {
+                ffPatch.borderWidth = 0;
+                nextStyle.strokeWidth = 0;
+              } else if (
+                validPatch.strokeColor !== undefined &&
+                validPatch.strokeColor !== 'transparent' &&
+                validPatch.strokeWidth !== undefined &&
+                !a.formField?.borderStyle
+              ) {
+                ffPatch.borderStyle = nextStyle.lineStyle === 'dashed' ? 'dashed' : 'solid';
+              }
+              if (Object.keys(ffPatch).length > 0) {
+                nextFormField = { ...(a.formField || {}), ...ffPatch };
+              }
+            }
             const nextAnnot: PdfAnnotation = {
               ...a,
               style: nextStyle,
+              ...(nextFormField !== a.formField ? { formField: nextFormField } : {}),
               runs: hasStyledRuns ? nextRuns : undefined,
             };
             if (a.type === 'typewriter' && validPatch.textAlign !== undefined) {
@@ -1697,19 +1831,30 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
   );
 
   useEffect(() => {
-    if (
-      richTextSelection &&
-      (selectedAnnotationIds.length !== 1 || selectedAnnotationIds[0] !== richTextSelection.annotId)
-    ) {
+    if (!richTextSelection) return;
+    const matchesSelected =
+      selectedAnnotationIds.length === 1 && selectedAnnotationIds[0] === richTextSelection.annotId;
+    const matchesFocusedFill =
+      selectedAnnotationIds.length === 0 &&
+      focusedFillFormFieldId !== null &&
+      focusedFillFormFieldId === richTextSelection.annotId;
+    if (!matchesSelected && !matchesFocusedFill) {
       setRichTextSelection(null);
     }
-  }, [selectedAnnotationIds, richTextSelection]);
+  }, [selectedAnnotationIds, focusedFillFormFieldId, richTextSelection]);
 
   const richTextRangeMeta = useMemo<{
     style: AnnotationStyle;
     mixedKeys: Array<keyof AnnotationStyle>;
   } | null>(() => {
-    if (!richTextSelection || selectedAnnotationIds.length !== 1) return null;
+    if (!richTextSelection) return null;
+    const validForSelected =
+      selectedAnnotationIds.length === 1 && selectedAnnotationIds[0] === richTextSelection.annotId;
+    const validForFocusedFill =
+      selectedAnnotationIds.length === 0 &&
+      focusedFillFormFieldId !== null &&
+      focusedFillFormFieldId === richTextSelection.annotId;
+    if (!validForSelected && !validForFocusedFill) return null;
     const annot = annotations.find((a) => a.id === richTextSelection.annotId);
     if (!annot || !isTextCapableToolOrType(annot.type)) return null;
     return extractRangeStyleWithMeta(
@@ -1718,10 +1863,113 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       richTextSelection.start,
       richTextSelection.end
     );
-  }, [richTextSelection, selectedAnnotationIds, annotations]);
+  }, [richTextSelection, selectedAnnotationIds, focusedFillFormFieldId, annotations]);
 
   const richTextRangeStyle = richTextRangeMeta?.style ?? null;
   const richTextMixedKeys = richTextRangeMeta?.mixedKeys ?? [];
+
+  const handleApplyFillFormFieldStyle = useCallback(
+    (
+      annotId: string,
+      stylePatch: Partial<AnnotationStyle>,
+      formFieldPatch?: Partial<FormFieldConfig>
+    ) => {
+      const target = annotationsRef.current.find((a) => a.id === annotId);
+      if (!target) return;
+
+      const hasSubRangeSel =
+        target.type === 'form-textfield' &&
+        Boolean(target.formField?.richText) &&
+        Boolean(richTextSelection) &&
+        richTextSelection!.annotId === annotId &&
+        Math.abs(richTextSelection!.end - richTextSelection!.start) > 0 &&
+        formFieldPatch?.shrinkToFit !== true;
+
+      if (hasSubRangeSel && richTextSelection) {
+        const { inlinePatch, boxPatch } = splitStylePatchByScope(stylePatch);
+        const hasInline = Object.keys(inlinePatch).length > 0;
+        const hasBox = Object.keys(boxPatch).length > 0;
+        if (!hasInline && !hasBox) return;
+
+        commitAnnotationsEdit((prev) => {
+          const curTarget = prev.find((a) => a.id === annotId);
+          if (!curTarget) return prev;
+          let nextTarget: PdfAnnotation = curTarget;
+          if (hasBox) {
+            nextTarget = {
+              ...nextTarget,
+              style: { ...nextTarget.style, ...boxPatch },
+              ...(boxPatch.textAlign !== undefined ? { textAlign: boxPatch.textAlign } : {}),
+            };
+          }
+          let mirroredText: string | undefined;
+          let mirroredRuns: RichTextRun[] | undefined;
+          let didUpdateRuns = false;
+          if (hasInline) {
+            const updated = applyStylePatchToRuns(
+              getAnnotationRuns(nextTarget),
+              nextTarget.style,
+              richTextSelection.start,
+              richTextSelection.end,
+              inlinePatch
+            );
+            const hasStyledRuns = updated.runs.some((r) =>
+              Boolean(r.style && Object.keys(r.style).length > 0)
+            );
+            mirroredText = updated.text;
+            mirroredRuns = hasStyledRuns ? updated.runs : undefined;
+            didUpdateRuns = true;
+            const markDirty =
+              Boolean(nextTarget.formField?.richTextValue) && !nextTarget.formField?.richTextDirty;
+            nextTarget = {
+              ...nextTarget,
+              text: mirroredText,
+              runs: mirroredRuns,
+              ...(markDirty
+                ? { formField: { ...(nextTarget.formField || {}), richTextDirty: true } }
+                : {}),
+            };
+          }
+          const targetFieldName = (nextTarget.fieldName || '').trim();
+          return prev.map((a) => {
+            if (a.id === annotId) return nextTarget;
+            if (
+              didUpdateRuns &&
+              targetFieldName.length > 0 &&
+              a.type === 'form-textfield' &&
+              (a.fieldName || '').trim() === targetFieldName
+            ) {
+              const markTwinDirty =
+                Boolean(a.formField?.richTextValue) && !a.formField?.richTextDirty;
+              return {
+                ...a,
+                text: mirroredText ?? a.text,
+                runs: mirroredRuns
+                  ? mirroredRuns.map((r) =>
+                      r.style ? { text: r.text, style: { ...r.style } } : { text: r.text }
+                    )
+                  : undefined,
+                ...(markTwinDirty
+                  ? { formField: { ...(a.formField || {}), richTextDirty: true } }
+                  : {}),
+              };
+            }
+            return a;
+          });
+        });
+        return;
+      }
+
+      handleUpdateAnnotation(annotId, {
+        style: { ...target.style, ...stylePatch },
+        ...(stylePatch.textAlign !== undefined ? { textAlign: stylePatch.textAlign } : {}),
+        ...(formFieldPatch
+          ? { formField: { ...(target.formField || {}), ...formFieldPatch } }
+          : {}),
+      });
+    },
+    [richTextSelection, commitAnnotationsEdit, handleUpdateAnnotation]
+  );
 
   const handleRichTextShortcut = useCallback(
     (
@@ -1729,19 +1977,76 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       kind: 'bold' | 'italic' | 'underline',
       sel: { start: number; end: number }
     ) => {
-      commitAnnotationsEdit((prev) =>
-        prev.map((a) => {
+      commitAnnotationsEdit((prev) => {
+        const target = prev.find((a) => a.id === annotId);
+        if (!target || !isTextCapableToolOrType(target.type)) return prev;
+
+        const runs = getAnnotationRuns(target);
+        const lo = Math.min(sel.start, sel.end);
+        const hi = Math.max(sel.start, sel.end);
+        const cur = extractRangeStyle(runs, target.style, lo, hi);
+        const patch: Partial<AnnotationStyle> =
+          kind === 'bold'
+            ? { fontWeight: cur.fontWeight === 'bold' ? 'normal' : 'bold' }
+            : kind === 'italic'
+            ? { fontStyle: cur.fontStyle === 'italic' ? 'normal' : 'italic' }
+            : { underline: !cur.underline };
+
+        if (target.type === 'form-textfield') {
+          let nextTarget: PdfAnnotation;
+          let mirrorRuns = false;
+          if (hi > lo) {
+            const updated = applyStylePatchToRuns(runs, target.style, lo, hi, patch);
+            const hasStyledRuns = updated.runs.some((r) =>
+              Boolean(r.style && Object.keys(r.style).length > 0)
+            );
+            const markDirty =
+              Boolean(target.formField?.richTextValue) && !target.formField?.richTextDirty;
+            nextTarget = {
+              ...target,
+              text: updated.text,
+              runs: hasStyledRuns ? updated.runs : undefined,
+              ...(markDirty
+                ? { formField: { ...(target.formField || {}), richTextDirty: true } }
+                : {}),
+            };
+            mirrorRuns = true;
+          } else {
+            nextTarget = {
+              ...target,
+              style: { ...target.style, ...patch },
+            };
+          }
+          const targetFieldName = (nextTarget.fieldName || '').trim();
+          return prev.map((a) => {
+            if (a.id === annotId) return nextTarget;
+            if (
+              mirrorRuns &&
+              targetFieldName.length > 0 &&
+              a.type === 'form-textfield' &&
+              (a.fieldName || '').trim() === targetFieldName
+            ) {
+              const markTwinDirty =
+                Boolean(a.formField?.richTextValue) && !a.formField?.richTextDirty;
+              return {
+                ...a,
+                text: nextTarget.text,
+                runs: nextTarget.runs
+                  ? nextTarget.runs.map((r) =>
+                      r.style ? { text: r.text, style: { ...r.style } } : { text: r.text }
+                    )
+                  : undefined,
+                ...(markTwinDirty
+                  ? { formField: { ...(a.formField || {}), richTextDirty: true } }
+                  : {}),
+              };
+            }
+            return a;
+          });
+        }
+
+        return prev.map((a) => {
           if (a.id !== annotId || !isTextCapableToolOrType(a.type)) return a;
-          const runs = getAnnotationRuns(a);
-          const lo = Math.min(sel.start, sel.end);
-          const hi = Math.max(sel.start, sel.end);
-          const cur = extractRangeStyle(runs, a.style, lo, hi);
-          const patch: Partial<AnnotationStyle> =
-            kind === 'bold'
-              ? { fontWeight: cur.fontWeight === 'bold' ? 'normal' : 'bold' }
-              : kind === 'italic'
-              ? { fontStyle: cur.fontStyle === 'italic' ? 'normal' : 'italic' }
-              : { underline: !cur.underline };
           if (hi > lo) {
             const updated = applyStylePatchToRuns(runs, a.style, lo, hi, patch);
             const hasStyledRuns = updated.runs.some((r) =>
@@ -1780,8 +2085,8 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
             pageDimensions[a.pageNumber],
             Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
           );
-        })
-      );
+        });
+      });
     },
     [pageDimensions, toolSnapSettings, commitAnnotationsEdit]
   );
@@ -2858,6 +3163,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     handleCanvasSnapshotCaptured,
     handleCanvasTextCopied,
     handleUpdateStyle,
+    handleApplyFillFormFieldStyle,
     handleRichTextShortcut,
     handleChangeTextCase,
     handleToggleTextList,

@@ -19,6 +19,7 @@ import {
   PDFString,
   PDFTextField,
   PDFCheckBox,
+  PDFButton,
   PDFDropdown,
   PDFOptionList,
   StandardFonts,
@@ -39,6 +40,8 @@ import {
   DistanceUnit,
   ExportLayoutWarning,
   ExportSanitizationSummary,
+  FormBorderStyle,
+  FormButtonActionType,
   FormCheckMarkStyle,
   FormFieldConfig,
   FractionPrecision,
@@ -46,15 +49,22 @@ import {
   LineCapAlign,
   LineCapStyle,
   MeasureSettings,
+  PageTabOrderMode,
   PdfAnnotation,
+  RichTextRun,
 } from '../types/pdf';
+import {
+  formatFormFieldValue,
+  generateAcrobatAaScripts,
+} from './formFieldFormatters';
 import {
   computeTypewriterFitScale,
   getTypewriterBaselineOffsetPt,
   getTypewriterBorderPt,
 } from './typewriterLayout';
 import { getPdfDashArray } from './styleCapabilities';
-import { mergeFieldFlags } from './formFieldFlags';
+import { mergeAnnotFlags, mergeFieldFlags } from './formFieldFlags';
+import { sortFormFieldsByMode } from './formTabOrder';
 import {
   DEFAULT_MEASURE_SETTINGS,
   computeClippedLineEndpoints,
@@ -65,13 +75,16 @@ import {
 import { computeFormFieldFontSizePt, wrapTextToWidthPt } from './formFieldFit';
 import { getStampSymbolById, rasterizeStampSymbolToPngBytes } from './stampSymbols';
 import {
+  buildPdfDefaultStyleString,
   computeNextTabX,
   findWinAnsiUnsupportedChars,
   getAnnotationRuns,
   measureSingleLineWithTabs,
+  runsToPlainText,
   sanitizeAnnotationContent,
   sanitizePdfWinAnsiText,
   sanitizeTextForWinAnsiDetailed,
+  serializeRunsToPdfRichTextXhtml,
   splitRunsIntoLines,
 } from './richText';
 import {
@@ -2712,13 +2725,512 @@ export async function flattenAnnotationsToPdf(
       }
 
       case 'form-textfield': {
-        // Form fields have their border and fill completely removed for flat export.
+        if (annot.formField?.hidden || annot.formField?.noPrint) {
+          break;
+        }
+        const formBorderWidth = Math.max(
+          0,
+          annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0
+        );
+        const formBorderStyle: FormBorderStyle =
+          annot.formField?.borderStyle ??
+          (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
+        const hasAuthorBorder =
+          hasStroke && formBorderWidth > 0 && borderOp > 0;
+        const formFillOp = (annot.style.fillOpacity ?? 1) * opacity;
+        const hasAuthorFill = hasFill && formFillOp > 0;
+
+        if (hasAuthorFill) {
+          page.drawRectangle({
+            x,
+            y: bottomY,
+            width: w,
+            height: h,
+            color: fillColor,
+            opacity: formFillOp,
+          });
+        }
+        if (hasAuthorBorder) {
+          const bw = Math.max(0.5, formBorderWidth);
+          if (formBorderStyle === 'underline') {
+            page.drawLine({
+              start: { x, y: bottomY + bw / 2 },
+              end: { x: x + w, y: bottomY + bw / 2 },
+              thickness: bw,
+              color: strokeColor,
+              opacity: borderOp,
+            });
+          } else if (formBorderStyle === 'dashed') {
+            page.drawRectangle({
+              x,
+              y: bottomY,
+              width: w,
+              height: h,
+              borderColor: strokeColor,
+              borderWidth: bw,
+              borderDashArray: [Math.max(2, bw * 2.5), Math.max(1.5, bw * 1.5)],
+              borderOpacity: borderOp,
+            });
+          } else {
+            page.drawRectangle({
+              x,
+              y: bottomY,
+              width: w,
+              height: h,
+              borderColor: strokeColor,
+              borderWidth: bw,
+              borderOpacity: borderOp,
+            });
+            if (formBorderStyle === 'beveled' || formBorderStyle === 'inset') {
+              const lightRgb = rgb(1, 1, 1);
+              const darkRgb = rgb(0.06, 0.09, 0.16);
+              const tlColor = formBorderStyle === 'beveled' ? lightRgb : darkRgb;
+              const brColor = formBorderStyle === 'beveled' ? darkRgb : lightRgb;
+              const shadeThick = Math.max(0.75, Math.min(2, bw));
+              const inset = bw + shadeThick / 2;
+              if (w > inset * 2 && h > inset * 2) {
+                page.drawLine({
+                  start: { x: x + bw, y: topY - inset },
+                  end: { x: x + w - bw, y: topY - inset },
+                  thickness: shadeThick,
+                  color: tlColor,
+                  opacity: 0.45 * borderOp,
+                });
+                page.drawLine({
+                  start: { x: x + inset, y: bottomY + bw },
+                  end: { x: x + inset, y: topY - bw },
+                  thickness: shadeThick,
+                  color: tlColor,
+                  opacity: 0.45 * borderOp,
+                });
+                page.drawLine({
+                  start: { x: x + bw, y: bottomY + inset },
+                  end: { x: x + w - bw, y: bottomY + inset },
+                  thickness: shadeThick,
+                  color: brColor,
+                  opacity: 0.3 * borderOp,
+                });
+                page.drawLine({
+                  start: { x: x + w - inset, y: bottomY + bw },
+                  end: { x: x + w - inset, y: topY - bw },
+                  thickness: shadeThick,
+                  color: brColor,
+                  opacity: 0.3 * borderOp,
+                });
+              }
+            }
+          }
+        }
+
+        const hasRichTextRunsToFlatten =
+          Boolean(annot.formField?.richText) &&
+          Array.isArray(annot.runs) &&
+          annot.runs.some((r) => r.text.length > 0) &&
+          !annot.formField?.password &&
+          !(
+            Boolean(annot.formField?.comb) &&
+            (annot.formField?.maxLength ?? 0) > 0 &&
+            !annot.formField?.multiline
+          ) &&
+          !(annot.formField?.formatRule && annot.formField.formatRule.kind !== 'none');
+
+        if (hasRichTextRunsToFlatten && annot.runs) {
+          const maxLenLimit =
+            annot.formField?.maxLength && annot.formField.maxLength > 0
+              ? Math.floor(annot.formField.maxLength)
+              : 0;
+          const isMultilineRich = Boolean(annot.formField?.multiline);
+          const trimmedRuns: RichTextRun[] = [];
+          let remChars = maxLenLimit > 0 ? maxLenLimit : Number.POSITIVE_INFINITY;
+          for (const run of annot.runs) {
+            if (remChars <= 0) break;
+            let rawRunText = run.text || '';
+            if (!isMultilineRich) {
+              rawRunText = rawRunText.replace(/\r?\n/g, ' ');
+            }
+            if (rawRunText.length === 0) continue;
+            if (rawRunText.length > remChars) {
+              rawRunText = rawRunText.slice(0, remChars);
+            }
+            remChars -= rawRunText.length;
+            const segFont = pickPdfFont(
+              run.style?.fontFamily ?? annot.style.fontFamily,
+              run.style?.fontWeight ?? annot.style.fontWeight,
+              run.style?.fontStyle ?? annot.style.fontStyle
+            );
+            const cleanText = sanitizePdfWinAnsiText(rawRunText, segFont, true);
+            if (cleanText.length > 0) {
+              trimmedRuns.push({ ...run, text: cleanText });
+            }
+          }
+
+          if (trimmedRuns.length > 0) {
+            const lhRatio = 1.15;
+            const baseFormFontSize = Math.max(4, annot.style.fontSize ?? 12);
+            const measureBaseFormStr = (s: string, sz: number): number => {
+              const tWidth = Math.max(1, activePdfFont.widthOfTextAtSize(' ', sz) * 4);
+              return measureSingleLineWithTabs(s, tWidth, (chunk) =>
+                activePdfFont.widthOfTextAtSize(chunk, sz)
+              );
+            };
+            const plainRichContent = runsToPlainText(trimmedRuns);
+            const effectiveBaseFontSize = computeFormFieldFontSizePt({
+              text: plainRichContent,
+              boxWidthPt: w,
+              boxHeightPt: h,
+              maxFontSizePt: baseFormFontSize,
+              shrinkToFit: Boolean(annot.formField?.shrinkToFit),
+              multiline: isMultilineRich,
+              lineHeight: lhRatio,
+              customMeasureWidth: measureBaseFormStr,
+            });
+            const fontScale = baseFormFontSize > 0 ? effectiveBaseFontSize / baseFormFontSize : 1;
+            const formTabStopWidth = Math.max(
+              1,
+              activePdfFont.widthOfTextAtSize(' ', effectiveBaseFontSize) * 4
+            );
+            const align =
+              annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
+                ? annot.style.textAlign
+                : 'left';
+            const padXPt = 4;
+            const padYPt = 3;
+            const maxLineW =
+              ccwDeg === 0
+                ? Math.max(8, w - padXPt * 2)
+                : ccwDeg === 90 || ccwDeg === 270
+                ? Math.max(24, h - 8)
+                : Math.max(24, w - 8);
+
+            interface FormRichSeg {
+              isTab: boolean;
+              text: string;
+              font: PDFFont;
+              size: number;
+              color: ReturnType<typeof hexToRgb>;
+              underline: boolean;
+              strikethrough: boolean;
+              width: number;
+            }
+            interface FormRichVisualLine {
+              segs: FormRichSeg[];
+              lineW: number;
+              lineMaxSize: number;
+              lineH: number;
+            }
+
+            const measureVisualSegsWidth = (segs: FormRichSeg[], trimTrailingSpace: boolean): number => {
+              let endIdx = segs.length;
+              if (trimTrailingSpace) {
+                while (endIdx > 0 && !segs[endIdx - 1].isTab && /^ +$/.test(segs[endIdx - 1].text)) {
+                  endIdx -= 1;
+                }
+              }
+              let acc = 0;
+              for (let i = 0; i < endIdx; i++) {
+                const seg = segs[i];
+                if (seg.isTab) {
+                  acc = computeNextTabX(0, acc, formTabStopWidth);
+                } else {
+                  acc += seg.width;
+                }
+              }
+              return acc;
+            };
+
+            const hardRunLines = isMultilineRich
+              ? splitRunsIntoLines(trimmedRuns)
+              : [trimmedRuns];
+            const richVisualLines: FormRichVisualLine[] = [];
+
+            const pushRichVisualLine = (segs: FormRichSeg[], trimTrailingSpace: boolean) => {
+              let endIdx = segs.length;
+              if (trimTrailingSpace) {
+                while (endIdx > 0 && !segs[endIdx - 1].isTab && /^ +$/.test(segs[endIdx - 1].text)) {
+                  endIdx -= 1;
+                }
+              }
+              const finalSegs = endIdx === segs.length ? segs : segs.slice(0, endIdx);
+              let lineMaxSize = effectiveBaseFontSize;
+              for (const seg of finalSegs) {
+                if (!seg.isTab && seg.size > lineMaxSize) {
+                  lineMaxSize = seg.size;
+                }
+              }
+              richVisualLines.push({
+                segs: finalSegs,
+                lineW: measureVisualSegsWidth(finalSegs, false),
+                lineMaxSize,
+                lineH: lineMaxSize * lhRatio,
+              });
+            };
+
+            for (const lineRuns of hardRunLines) {
+              if (lineRuns.length === 0) {
+                pushRichVisualLine([], false);
+                continue;
+              }
+              let currentSegs: FormRichSeg[] = [];
+              let currentW = 0;
+              let pendingWord: FormRichSeg[] = [];
+
+              const flushPendingWord = () => {
+                if (pendingWord.length === 0) return;
+                const wordW = pendingWord.reduce((sum, s) => sum + s.width, 0);
+                if (isMultilineRich && currentW > 0 && currentW + wordW > maxLineW + 0.01) {
+                  pushRichVisualLine(currentSegs, true);
+                  currentSegs = [];
+                  currentW = 0;
+                }
+                if (isMultilineRich && currentW + wordW > maxLineW + 0.01 && wordW > maxLineW + 0.01) {
+                  for (const piece of pendingWord) {
+                    let chunk = '';
+                    for (const ch of Array.from(piece.text)) {
+                      const nextChunk = chunk + ch;
+                      const nextW = piece.font.widthOfTextAtSize(nextChunk, piece.size);
+                      if (chunk.length > 0 && currentW + nextW > maxLineW + 0.01) {
+                        const cW = piece.font.widthOfTextAtSize(chunk, piece.size);
+                        currentSegs.push({ ...piece, text: chunk, width: cW });
+                        pushRichVisualLine(currentSegs, false);
+                        currentSegs = [];
+                        currentW = 0;
+                        chunk = ch;
+                      } else {
+                        chunk = nextChunk;
+                      }
+                    }
+                    if (chunk.length > 0) {
+                      const cW = piece.font.widthOfTextAtSize(chunk, piece.size);
+                      currentSegs.push({ ...piece, text: chunk, width: cW });
+                      currentW += cW;
+                    }
+                  }
+                } else {
+                  for (const piece of pendingWord) {
+                    currentSegs.push(piece);
+                    currentW += piece.width;
+                  }
+                }
+                pendingWord = [];
+              };
+
+              for (const run of lineRuns) {
+                const segFont = pickPdfFont(
+                  run.style?.fontFamily ?? annot.style.fontFamily,
+                  run.style?.fontWeight ?? annot.style.fontWeight,
+                  run.style?.fontStyle ?? annot.style.fontStyle
+                );
+                const segSize = Math.max(4, (run.style?.fontSize ?? baseFormFontSize) * fontScale);
+                const segColor = hexToRgb(run.style?.textColor ?? annot.style.textColor ?? '#000000');
+                const segUnderline = Boolean(run.style?.underline ?? annot.style.underline);
+                const segStrike = Boolean(run.style?.strikethrough ?? annot.style.strikethrough);
+                const tokens = run.text.split(/(\t| +)/g);
+                for (const tok of tokens) {
+                  if (!tok) continue;
+                  if (tok === '\t') {
+                    flushPendingWord();
+                    const nextW = computeNextTabX(0, currentW, formTabStopWidth);
+                    currentSegs.push({
+                      isTab: true,
+                      text: '\t',
+                      font: segFont,
+                      size: segSize,
+                      color: segColor,
+                      underline: segUnderline,
+                      strikethrough: segStrike,
+                      width: Math.max(0, nextW - currentW),
+                    });
+                    currentW = nextW;
+                  } else if (/^ +$/.test(tok)) {
+                    flushPendingWord();
+                    const spW = segFont.widthOfTextAtSize(tok, segSize);
+                    if (isMultilineRich && currentW > 0 && currentW + spW > maxLineW + 0.01) {
+                      pushRichVisualLine(currentSegs, true);
+                      currentSegs = [];
+                      currentW = 0;
+                    } else {
+                      currentSegs.push({
+                        isTab: false,
+                        text: tok,
+                        font: segFont,
+                        size: segSize,
+                        color: segColor,
+                        underline: segUnderline,
+                        strikethrough: segStrike,
+                        width: spW,
+                      });
+                      currentW += spW;
+                    }
+                  } else {
+                    const tokW = segFont.widthOfTextAtSize(tok, segSize);
+                    pendingWord.push({
+                      isTab: false,
+                      text: tok,
+                      font: segFont,
+                      size: segSize,
+                      color: segColor,
+                      underline: segUnderline,
+                      strikethrough: segStrike,
+                      width: tokW,
+                    });
+                  }
+                }
+              }
+              flushPendingWord();
+              pushRichVisualLine(currentSegs, false);
+            }
+
+            if (ccwDeg === 0) {
+              let cursorFromTop = padYPt;
+              richVisualLines.forEach((vLine) => {
+                const baselineY = !isMultilineRich
+                  ? bottomY + Math.max(1, (h - vLine.lineMaxSize * 0.72) / 2)
+                  : topY - (cursorFromTop + vLine.lineMaxSize * 0.85);
+                cursorFromTop += vLine.lineH;
+                if (baselineY < bottomY + 1) return;
+
+                let offsetX = padXPt;
+                if (align === 'center') offsetX = Math.max(padXPt, (w - vLine.lineW) / 2);
+                else if (align === 'right') offsetX = Math.max(padXPt, w - vLine.lineW - padXPt);
+                const tx = x + offsetX;
+                let curX = tx;
+                for (const seg of vLine.segs) {
+                  if (seg.isTab) {
+                    curX = computeNextTabX(tx, curX, formTabStopWidth);
+                    continue;
+                  }
+                  page.drawText(seg.text, {
+                    x: curX,
+                    y: baselineY,
+                    size: seg.size,
+                    font: seg.font,
+                    color: seg.color,
+                    opacity,
+                  });
+                  if (seg.underline && seg.width > 0) {
+                    const uY = baselineY - Math.max(1, seg.size * 0.12);
+                    page.drawLine({
+                      start: { x: curX, y: uY },
+                      end: { x: curX + seg.width, y: uY },
+                      thickness: Math.max(0.6, seg.size * 0.06),
+                      color: seg.color,
+                      opacity,
+                    });
+                  }
+                  if (seg.strikethrough && seg.width > 0) {
+                    const sY = baselineY + seg.size * 0.3;
+                    page.drawLine({
+                      start: { x: curX, y: sY },
+                      end: { x: curX + seg.width, y: sY },
+                      thickness: Math.max(0.6, seg.size * 0.06),
+                      color: seg.color,
+                      opacity,
+                    });
+                  }
+                  curX += seg.width;
+                }
+              });
+            } else {
+              const ux =
+                ccwDeg === 90
+                  ? 0
+                  : ccwDeg === 180
+                  ? -1
+                  : ccwDeg === 270
+                  ? 0
+                  : Math.cos((ccwDeg * Math.PI) / 180);
+              const uy =
+                ccwDeg === 90
+                  ? 1
+                  : ccwDeg === 180
+                  ? 0
+                  : ccwDeg === 270
+                  ? -1
+                  : Math.sin((ccwDeg * Math.PI) / 180);
+              const upX = -uy;
+              const upY = ux;
+              let lineOffsetAcc = 0;
+              richVisualLines.forEach((vLine) => {
+                let tx0 = x + 4;
+                let ty0 = topY - vLine.lineMaxSize - 3 - lineOffsetAcc;
+                if (ccwDeg === 90) {
+                  tx0 = x + vLine.lineMaxSize + 3 + lineOffsetAcc;
+                  ty0 = bottomY + 4;
+                } else if (ccwDeg === 180) {
+                  tx0 = x + w - 4;
+                  ty0 = bottomY + vLine.lineMaxSize + 3 + lineOffsetAcc;
+                } else if (ccwDeg === 270) {
+                  tx0 = x + w - vLine.lineMaxSize - 3 - lineOffsetAcc;
+                  ty0 = topY - 4;
+                }
+                lineOffsetAcc += vLine.lineH;
+                let relAlong = 0;
+                for (const seg of vLine.segs) {
+                  if (seg.isTab) {
+                    relAlong = computeNextTabX(0, relAlong, formTabStopWidth);
+                    continue;
+                  }
+                  page.drawText(seg.text, {
+                    x: tx0 + ux * relAlong,
+                    y: ty0 + uy * relAlong,
+                    size: seg.size,
+                    font: seg.font,
+                    color: seg.color,
+                    rotate: degrees(ccwDeg),
+                    opacity,
+                  });
+                  if (seg.underline && seg.width > 0) {
+                    const uOff = -Math.max(1, seg.size * 0.12);
+                    page.drawLine({
+                      start: {
+                        x: tx0 + ux * relAlong + upX * uOff,
+                        y: ty0 + uy * relAlong + upY * uOff,
+                      },
+                      end: {
+                        x: tx0 + ux * (relAlong + seg.width) + upX * uOff,
+                        y: ty0 + uy * (relAlong + seg.width) + upY * uOff,
+                      },
+                      thickness: Math.max(0.6, seg.size * 0.06),
+                      color: seg.color,
+                      opacity,
+                    });
+                  }
+                  if (seg.strikethrough && seg.width > 0) {
+                    const sOff = seg.size * 0.3;
+                    page.drawLine({
+                      start: {
+                        x: tx0 + ux * relAlong + upX * sOff,
+                        y: ty0 + uy * relAlong + upY * sOff,
+                      },
+                      end: {
+                        x: tx0 + ux * (relAlong + seg.width) + upX * sOff,
+                        y: ty0 + uy * (relAlong + seg.width) + upY * sOff,
+                      },
+                      thickness: Math.max(0.6, seg.size * 0.06),
+                      color: seg.color,
+                      opacity,
+                    });
+                  }
+                  relAlong += seg.width;
+                }
+              });
+            }
+          }
+          break;
+        }
+
         let content = annot.text || annot.formField?.defaultValue || '';
         if (annot.formField?.maxLength && annot.formField.maxLength > 0) {
           content = content.slice(0, annot.formField.maxLength);
         }
         if (annot.formField?.password) {
           content = content.replace(/[^\n]/g, '*');
+        } else if (
+          content &&
+          annot.formField?.formatRule &&
+          annot.formField.formatRule.kind !== 'none'
+        ) {
+          content = formatFormFieldValue(content, annot.formField.formatRule);
         }
         content = sanitizePdfWinAnsiText(content, activePdfFont, false);
         if (content) {
@@ -2884,18 +3396,24 @@ export async function flattenAnnotationsToPdf(
 
       case 'form-checkbox':
       case 'form-radio': {
+        if (annot.formField?.hidden || annot.formField?.noPrint) {
+          break;
+        }
         const isRadio = annot.type === 'form-radio';
+        const formBorderWidth = Math.max(
+          0,
+          annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0
+        );
+        const formBorderStyle: FormBorderStyle =
+          annot.formField?.borderStyle ??
+          (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
         const hasAuthorBorder =
-          Boolean(annot.style.strokeColor) &&
-          annot.style.strokeColor !== 'transparent' &&
-          (annot.style.strokeWidth ?? 0) > 0 &&
-          (annot.style.borderOpacity ?? 1) > 0;
-        const hasAuthorFill =
-          Boolean(annot.style.fillColor) &&
-          annot.style.fillColor !== 'transparent' &&
-          (annot.style.fillOpacity ?? 0) > 0;
+          hasStroke && formBorderWidth > 0 && borderOp > 0;
+        const formFillOp = (annot.style.fillOpacity ?? 1) * opacity;
+        const hasAuthorFill = hasFill && formFillOp > 0;
 
-        if (hasAuthorBorder || hasAuthorFill) {
+        if (hasAuthorFill || hasAuthorBorder) {
+          const bw = Math.max(0.5, formBorderWidth);
           if (isRadio) {
             const cx = x + w / 2;
             const cy = bottomY + h / 2;
@@ -2905,23 +3423,92 @@ export async function flattenAnnotationsToPdf(
               y: cy,
               size: r,
               color: hasAuthorFill ? fillColor : undefined,
-              opacity: hasAuthorFill ? fillOp : undefined,
+              opacity: hasAuthorFill ? formFillOp : undefined,
               borderColor: hasAuthorBorder ? strokeColor : undefined,
-              borderWidth: hasAuthorBorder ? Math.max(0.5, strokeWidth) : 0,
+              borderWidth: hasAuthorBorder ? bw : 0,
               borderOpacity: hasAuthorBorder ? borderOp : 0,
             });
           } else {
-            page.drawRectangle({
-              x,
-              y: bottomY,
-              width: w,
-              height: h,
-              color: hasAuthorFill ? fillColor : undefined,
-              opacity: hasAuthorFill ? fillOp : undefined,
-              borderColor: hasAuthorBorder ? strokeColor : undefined,
-              borderWidth: hasAuthorBorder ? Math.max(0.5, strokeWidth) : 0,
-              borderOpacity: hasAuthorBorder ? borderOp : 0,
-            });
+            if (hasAuthorFill) {
+              page.drawRectangle({
+                x,
+                y: bottomY,
+                width: w,
+                height: h,
+                color: fillColor,
+                opacity: formFillOp,
+              });
+            }
+            if (hasAuthorBorder) {
+              if (formBorderStyle === 'underline') {
+                page.drawLine({
+                  start: { x, y: bottomY + bw / 2 },
+                  end: { x: x + w, y: bottomY + bw / 2 },
+                  thickness: bw,
+                  color: strokeColor,
+                  opacity: borderOp,
+                });
+              } else if (formBorderStyle === 'dashed') {
+                page.drawRectangle({
+                  x,
+                  y: bottomY,
+                  width: w,
+                  height: h,
+                  borderColor: strokeColor,
+                  borderWidth: bw,
+                  borderDashArray: [Math.max(2, bw * 2.5), Math.max(1.5, bw * 1.5)],
+                  borderOpacity: borderOp,
+                });
+              } else {
+                page.drawRectangle({
+                  x,
+                  y: bottomY,
+                  width: w,
+                  height: h,
+                  borderColor: strokeColor,
+                  borderWidth: bw,
+                  borderOpacity: borderOp,
+                });
+                if (formBorderStyle === 'beveled' || formBorderStyle === 'inset') {
+                  const lightRgb = rgb(1, 1, 1);
+                  const darkRgb = rgb(0.06, 0.09, 0.16);
+                  const tlColor = formBorderStyle === 'beveled' ? lightRgb : darkRgb;
+                  const brColor = formBorderStyle === 'beveled' ? darkRgb : lightRgb;
+                  const shadeThick = Math.max(0.75, Math.min(2, bw));
+                  const inset = bw + shadeThick / 2;
+                  if (w > inset * 2 && h > inset * 2) {
+                    page.drawLine({
+                      start: { x: x + bw, y: topY - inset },
+                      end: { x: x + w - bw, y: topY - inset },
+                      thickness: shadeThick,
+                      color: tlColor,
+                      opacity: 0.45 * borderOp,
+                    });
+                    page.drawLine({
+                      start: { x: x + inset, y: bottomY + bw },
+                      end: { x: x + inset, y: topY - bw },
+                      thickness: shadeThick,
+                      color: tlColor,
+                      opacity: 0.45 * borderOp,
+                    });
+                    page.drawLine({
+                      start: { x: x + bw, y: bottomY + inset },
+                      end: { x: x + w - bw, y: bottomY + inset },
+                      thickness: shadeThick,
+                      color: brColor,
+                      opacity: 0.3 * borderOp,
+                    });
+                    page.drawLine({
+                      start: { x: x + w - inset, y: bottomY + bw },
+                      end: { x: x + w - inset, y: topY - bw },
+                      thickness: shadeThick,
+                      color: brColor,
+                      opacity: 0.3 * borderOp,
+                    });
+                  }
+                }
+              }
+            }
           }
         }
 
@@ -3026,27 +3613,101 @@ export async function flattenAnnotationsToPdf(
       }
 
       case 'form-dropdown': {
+        if (annot.formField?.hidden || annot.formField?.noPrint) {
+          break;
+        }
+        const formBorderWidth = Math.max(
+          0,
+          annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0
+        );
+        const formBorderStyle: FormBorderStyle =
+          annot.formField?.borderStyle ??
+          (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
         const hasAuthorBorder =
-          Boolean(annot.style.strokeColor) &&
-          annot.style.strokeColor !== 'transparent' &&
-          (annot.style.strokeWidth ?? 0) > 0 &&
-          (annot.style.borderOpacity ?? 1) > 0;
-        const hasAuthorFill =
-          Boolean(annot.style.fillColor) &&
-          annot.style.fillColor !== 'transparent' &&
-          (annot.style.fillOpacity ?? 0) > 0;
-        if (hasAuthorBorder || hasAuthorFill) {
+          hasStroke && formBorderWidth > 0 && borderOp > 0;
+        const formFillOp = (annot.style.fillOpacity ?? 1) * opacity;
+        const hasAuthorFill = hasFill && formFillOp > 0;
+
+        if (hasAuthorFill) {
           page.drawRectangle({
             x,
             y: bottomY,
             width: w,
             height: h,
-            color: hasAuthorFill ? fillColor : undefined,
-            opacity: hasAuthorFill ? fillOp : undefined,
-            borderColor: hasAuthorBorder ? strokeColor : undefined,
-            borderWidth: hasAuthorBorder ? Math.max(0.5, strokeWidth) : 0,
-            borderOpacity: hasAuthorBorder ? borderOp : 0,
+            color: fillColor,
+            opacity: formFillOp,
           });
+        }
+        if (hasAuthorBorder) {
+          const bw = Math.max(0.5, formBorderWidth);
+          if (formBorderStyle === 'underline') {
+            page.drawLine({
+              start: { x, y: bottomY + bw / 2 },
+              end: { x: x + w, y: bottomY + bw / 2 },
+              thickness: bw,
+              color: strokeColor,
+              opacity: borderOp,
+            });
+          } else if (formBorderStyle === 'dashed') {
+            page.drawRectangle({
+              x,
+              y: bottomY,
+              width: w,
+              height: h,
+              borderColor: strokeColor,
+              borderWidth: bw,
+              borderDashArray: [Math.max(2, bw * 2.5), Math.max(1.5, bw * 1.5)],
+              borderOpacity: borderOp,
+            });
+          } else {
+            page.drawRectangle({
+              x,
+              y: bottomY,
+              width: w,
+              height: h,
+              borderColor: strokeColor,
+              borderWidth: bw,
+              borderOpacity: borderOp,
+            });
+            if (formBorderStyle === 'beveled' || formBorderStyle === 'inset') {
+              const lightRgb = rgb(1, 1, 1);
+              const darkRgb = rgb(0.06, 0.09, 0.16);
+              const tlColor = formBorderStyle === 'beveled' ? lightRgb : darkRgb;
+              const brColor = formBorderStyle === 'beveled' ? darkRgb : lightRgb;
+              const shadeThick = Math.max(0.75, Math.min(2, bw));
+              const inset = bw + shadeThick / 2;
+              if (w > inset * 2 && h > inset * 2) {
+                page.drawLine({
+                  start: { x: x + bw, y: topY - inset },
+                  end: { x: x + w - bw, y: topY - inset },
+                  thickness: shadeThick,
+                  color: tlColor,
+                  opacity: 0.45 * borderOp,
+                });
+                page.drawLine({
+                  start: { x: x + inset, y: bottomY + bw },
+                  end: { x: x + inset, y: topY - bw },
+                  thickness: shadeThick,
+                  color: tlColor,
+                  opacity: 0.45 * borderOp,
+                });
+                page.drawLine({
+                  start: { x: x + bw, y: bottomY + inset },
+                  end: { x: x + w - bw, y: bottomY + inset },
+                  thickness: shadeThick,
+                  color: brColor,
+                  opacity: 0.3 * borderOp,
+                });
+                page.drawLine({
+                  start: { x: x + w - inset, y: bottomY + bw },
+                  end: { x: x + w - inset, y: topY - bw },
+                  thickness: shadeThick,
+                  color: brColor,
+                  opacity: 0.3 * borderOp,
+                });
+              }
+            }
+          }
         }
 
         const rawVal = annot.text || annot.formField?.defaultValue || '';
@@ -3091,27 +3752,101 @@ export async function flattenAnnotationsToPdf(
       }
 
       case 'form-listbox': {
+        if (annot.formField?.hidden || annot.formField?.noPrint) {
+          break;
+        }
+        const formBorderWidth = Math.max(
+          0,
+          annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0
+        );
+        const formBorderStyle: FormBorderStyle =
+          annot.formField?.borderStyle ??
+          (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
         const hasAuthorBorder =
-          Boolean(annot.style.strokeColor) &&
-          annot.style.strokeColor !== 'transparent' &&
-          (annot.style.strokeWidth ?? 0) > 0 &&
-          (annot.style.borderOpacity ?? 1) > 0;
-        const hasAuthorFill =
-          Boolean(annot.style.fillColor) &&
-          annot.style.fillColor !== 'transparent' &&
-          (annot.style.fillOpacity ?? 0) > 0;
-        if (hasAuthorBorder || hasAuthorFill) {
+          hasStroke && formBorderWidth > 0 && borderOp > 0;
+        const formFillOp = (annot.style.fillOpacity ?? 1) * opacity;
+        const hasAuthorFill = hasFill && formFillOp > 0;
+
+        if (hasAuthorFill) {
           page.drawRectangle({
             x,
             y: bottomY,
             width: w,
             height: h,
-            color: hasAuthorFill ? fillColor : undefined,
-            opacity: hasAuthorFill ? fillOp : undefined,
-            borderColor: hasAuthorBorder ? strokeColor : undefined,
-            borderWidth: hasAuthorBorder ? Math.max(0.5, strokeWidth) : 0,
-            borderOpacity: hasAuthorBorder ? borderOp : 0,
+            color: fillColor,
+            opacity: formFillOp,
           });
+        }
+        if (hasAuthorBorder) {
+          const bw = Math.max(0.5, formBorderWidth);
+          if (formBorderStyle === 'underline') {
+            page.drawLine({
+              start: { x, y: bottomY + bw / 2 },
+              end: { x: x + w, y: bottomY + bw / 2 },
+              thickness: bw,
+              color: strokeColor,
+              opacity: borderOp,
+            });
+          } else if (formBorderStyle === 'dashed') {
+            page.drawRectangle({
+              x,
+              y: bottomY,
+              width: w,
+              height: h,
+              borderColor: strokeColor,
+              borderWidth: bw,
+              borderDashArray: [Math.max(2, bw * 2.5), Math.max(1.5, bw * 1.5)],
+              borderOpacity: borderOp,
+            });
+          } else {
+            page.drawRectangle({
+              x,
+              y: bottomY,
+              width: w,
+              height: h,
+              borderColor: strokeColor,
+              borderWidth: bw,
+              borderOpacity: borderOp,
+            });
+            if (formBorderStyle === 'beveled' || formBorderStyle === 'inset') {
+              const lightRgb = rgb(1, 1, 1);
+              const darkRgb = rgb(0.06, 0.09, 0.16);
+              const tlColor = formBorderStyle === 'beveled' ? lightRgb : darkRgb;
+              const brColor = formBorderStyle === 'beveled' ? darkRgb : lightRgb;
+              const shadeThick = Math.max(0.75, Math.min(2, bw));
+              const inset = bw + shadeThick / 2;
+              if (w > inset * 2 && h > inset * 2) {
+                page.drawLine({
+                  start: { x: x + bw, y: topY - inset },
+                  end: { x: x + w - bw, y: topY - inset },
+                  thickness: shadeThick,
+                  color: tlColor,
+                  opacity: 0.45 * borderOp,
+                });
+                page.drawLine({
+                  start: { x: x + inset, y: bottomY + bw },
+                  end: { x: x + inset, y: topY - bw },
+                  thickness: shadeThick,
+                  color: tlColor,
+                  opacity: 0.45 * borderOp,
+                });
+                page.drawLine({
+                  start: { x: x + bw, y: bottomY + inset },
+                  end: { x: x + w - bw, y: bottomY + inset },
+                  thickness: shadeThick,
+                  color: brColor,
+                  opacity: 0.3 * borderOp,
+                });
+                page.drawLine({
+                  start: { x: x + w - inset, y: bottomY + bw },
+                  end: { x: x + w - inset, y: topY - bw },
+                  thickness: shadeThick,
+                  color: brColor,
+                  opacity: 0.3 * borderOp,
+                });
+              }
+            }
+          }
         }
 
         const options = annot.formField?.options || [];
@@ -3182,6 +3917,141 @@ export async function flattenAnnotationsToPdf(
               opacity,
             });
           }
+        }
+        break;
+      }
+
+      case 'form-button': {
+        if (annot.formField?.hidden || annot.formField?.noPrint) {
+          break;
+        }
+        const formBorderWidth = Math.max(
+          0,
+          annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0
+        );
+        const formBorderStyle: FormBorderStyle =
+          annot.formField?.borderStyle ??
+          (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
+        const hasAuthorBorder = hasStroke && formBorderWidth > 0 && borderOp > 0;
+        const formFillOp = (annot.style.fillOpacity ?? 1) * opacity;
+        const hasAuthorFill = hasFill && formFillOp > 0;
+
+        if (hasAuthorFill) {
+          page.drawRectangle({
+            x,
+            y: bottomY,
+            width: w,
+            height: h,
+            color: fillColor,
+            opacity: formFillOp,
+          });
+        }
+        if (hasAuthorBorder) {
+          const bw = Math.max(0.5, formBorderWidth);
+          if (formBorderStyle === 'underline') {
+            page.drawLine({
+              start: { x, y: bottomY + bw / 2 },
+              end: { x: x + w, y: bottomY + bw / 2 },
+              thickness: bw,
+              color: strokeColor,
+              opacity: borderOp,
+            });
+          } else if (formBorderStyle === 'dashed') {
+            page.drawRectangle({
+              x,
+              y: bottomY,
+              width: w,
+              height: h,
+              borderColor: strokeColor,
+              borderWidth: bw,
+              borderDashArray: [Math.max(2, bw * 2.5), Math.max(1.5, bw * 1.5)],
+              borderOpacity: borderOp,
+            });
+          } else {
+            page.drawRectangle({
+              x,
+              y: bottomY,
+              width: w,
+              height: h,
+              borderColor: strokeColor,
+              borderWidth: bw,
+              borderOpacity: borderOp,
+            });
+            if (formBorderStyle === 'beveled' || formBorderStyle === 'inset') {
+              const lightRgb = rgb(1, 1, 1);
+              const darkRgb = rgb(0.06, 0.09, 0.16);
+              const tlColor = formBorderStyle === 'beveled' ? lightRgb : darkRgb;
+              const brColor = formBorderStyle === 'beveled' ? darkRgb : lightRgb;
+              const shadeThick = Math.max(0.75, Math.min(2, bw));
+              const inset = bw + shadeThick / 2;
+              if (w > inset * 2 && h > inset * 2) {
+                page.drawLine({
+                  start: { x: x + bw, y: topY - inset },
+                  end: { x: x + w - bw, y: topY - inset },
+                  thickness: shadeThick,
+                  color: tlColor,
+                  opacity: 0.45 * borderOp,
+                });
+                page.drawLine({
+                  start: { x: x + inset, y: bottomY + bw },
+                  end: { x: x + inset, y: topY - bw },
+                  thickness: shadeThick,
+                  color: tlColor,
+                  opacity: 0.45 * borderOp,
+                });
+                page.drawLine({
+                  start: { x: x + bw, y: bottomY + inset },
+                  end: { x: x + w - bw, y: bottomY + inset },
+                  thickness: shadeThick,
+                  color: brColor,
+                  opacity: 0.3 * borderOp,
+                });
+                page.drawLine({
+                  start: { x: x + w - inset, y: bottomY + bw },
+                  end: { x: x + w - inset, y: topY - bw },
+                  thickness: shadeThick,
+                  color: brColor,
+                  opacity: 0.3 * borderOp,
+                });
+              }
+            }
+          }
+        }
+
+        const rawCaption = (annot.formField?.buttonCaption ?? '').replace(/\r?\n/g, ' ').trim();
+        const caption = sanitizePdfWinAnsiText(rawCaption, activePdfFont, false);
+        if (caption.length > 0) {
+          const padXPt = 4;
+          const availW = Math.max(4, w - padXPt * 2);
+          const availH = Math.max(4, h - 4);
+          const requestedSize =
+            annot.style.fontSize && annot.style.fontSize > 0 ? annot.style.fontSize : 11;
+          const isAutoSize = Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0;
+          let effectiveFontSize = requestedSize;
+          if (isAutoSize) {
+            effectiveFontSize = Math.min(requestedSize, Math.max(6, availH * 0.65));
+            const measured = activePdfFont.widthOfTextAtSize(caption, effectiveFontSize);
+            if (measured > availW && measured > 0) {
+              effectiveFontSize = Math.max(6, effectiveFontSize * (availW / measured));
+            }
+          }
+          const lineW = activePdfFont.widthOfTextAtSize(caption, effectiveFontSize);
+          const align =
+            annot.style.textAlign === 'left' || annot.style.textAlign === 'right'
+              ? annot.style.textAlign
+              : 'center';
+          let offsetX = (w - lineW) / 2;
+          if (align === 'left') offsetX = padXPt;
+          else if (align === 'right') offsetX = Math.max(padXPt, w - lineW - padXPt);
+          const baselineY = bottomY + Math.max(1, (h - effectiveFontSize * 0.72) / 2);
+          page.drawText(caption, {
+            x: x + Math.max(2, offsetX),
+            y: baselineY,
+            size: effectiveFontSize,
+            font: activePdfFont,
+            color: textColor,
+            opacity,
+          });
         }
         break;
       }
@@ -3432,15 +4302,220 @@ export async function flattenAnnotationsToPdf(
   return pdfDoc.save({ useObjectStreams: false });
 }
 
+export interface InspectedPdfPushbutton {
+  managed: boolean;
+  actionType: FormButtonActionType;
+  url?: string;
+  page?: number;
+  resetFields?: string[];
+  resetExclude?: boolean;
+}
+
 /**
- * Writes `form-textfield` annotations as native interactive PDF AcroForm widget fields.
- * Preserves shared/linked field names by reusing the same `PDFTextField` instance and attaching
- * each annotation as an additional widget on its page (`textField.addToPage(page, ...)`).
+ * Inspects a PDF Pushbutton widget/field dictionary (`/FT /Btn`, bit 17) to determine whether
+ * HezPDF can safely ingest and round-trip it without losing custom icons or complex JS.
+ * Returns `{ managed: true, ... }` ONLY when there is no custom icon (`/MK /I`, `/RI`, `/IX`)
+ * and the action (`/A` or `/AA /U`) is empty or a supported standard action
+ * (`ResetForm`, `Named /Print`, simple `this.print(...)` JS, `URI`, or `GoTo` to a valid page).
+ */
+export function inspectManagedPdfPushbutton(
+  dict: PDFDict,
+  pdfDoc: PDFDocument,
+  pages: PDFPage[]
+): InspectedPdfPushbutton {
+  const resolve = (val: unknown): unknown => {
+    let curr = val;
+    for (let depth = 0; depth < 6; depth++) {
+      if (curr instanceof PDFRef) {
+        curr = pdfDoc.context.lookup(curr);
+      } else {
+        break;
+      }
+    }
+    return curr;
+  };
+
+  const decodeText = (val: unknown): string => {
+    const resolved = resolve(val);
+    if (resolved instanceof PDFString || resolved instanceof PDFHexString) {
+      return resolved.decodeText();
+    }
+    if (resolved instanceof PDFStream) {
+      try {
+        const bytes = resolved.getContents();
+        return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  };
+
+  const decodeName = (val: unknown): string => {
+    const resolved = resolve(val);
+    if (resolved instanceof PDFName) {
+      return resolved.decodeText();
+    }
+    return '';
+  };
+
+  const getFullFieldName = (fieldDict: PDFDict): string => {
+    const parts: string[] = [];
+    let curr: PDFDict | undefined = fieldDict;
+    const visited = new Set<PDFDict>();
+    while (curr && !visited.has(curr)) {
+      visited.add(curr);
+      const t = decodeText(curr.get(PDFName.of('T'))).trim();
+      if (t) parts.unshift(t);
+      const p = resolve(curr.get(PDFName.of('Parent')));
+      curr = p instanceof PDFDict ? p : undefined;
+    }
+    return parts.join('.');
+  };
+
+  // Reject custom icon pushbuttons (/MK /I, /RI, /IX)
+  const mkObj = resolve(dict.get(PDFName.of('MK')));
+  if (mkObj instanceof PDFDict) {
+    if (
+      mkObj.get(PDFName.of('I')) !== undefined ||
+      mkObj.get(PDFName.of('RI')) !== undefined ||
+      mkObj.get(PDFName.of('IX')) !== undefined
+    ) {
+      return { managed: false, actionType: 'none' };
+    }
+  }
+
+  // Inspect /A and /AA (only allow empty or single supported /A or /AA /U Mouse Up action)
+  const mainActionRaw = dict.get(PDFName.of('A'));
+  const mainAction = resolve(mainActionRaw);
+  const aaObj = resolve(dict.get(PDFName.of('AA')));
+  let aaUpAction: unknown;
+  if (aaObj instanceof PDFDict) {
+    const entries = aaObj.entries();
+    for (const [k, v] of entries) {
+      const kName = decodeName(k);
+      if (kName !== 'U') {
+        return { managed: false, actionType: 'none' };
+      }
+      aaUpAction = resolve(v);
+    }
+  } else if (dict.get(PDFName.of('AA')) !== undefined) {
+    return { managed: false, actionType: 'none' };
+  }
+
+  if (mainActionRaw !== undefined && aaUpAction !== undefined) {
+    return { managed: false, actionType: 'none' };
+  }
+
+  const actionObj = mainActionRaw !== undefined ? mainAction : aaUpAction;
+  if (actionObj === undefined) {
+    return { managed: true, actionType: 'none' };
+  }
+  if (!(actionObj instanceof PDFDict)) {
+    return { managed: false, actionType: 'none' };
+  }
+  if (actionObj.get(PDFName.of('Next')) !== undefined) {
+    return { managed: false, actionType: 'none' };
+  }
+
+  const sName = decodeName(actionObj.get(PDFName.of('S')));
+  if (sName === 'ResetForm') {
+    const fieldsArr = resolve(actionObj.get(PDFName.of('Fields')));
+    let resetFields: string[] | undefined;
+    if (fieldsArr instanceof PDFArray && fieldsArr.size() > 0) {
+      const names: string[] = [];
+      for (let i = 0; i < fieldsArr.size(); i++) {
+        const item = resolve(fieldsArr.get(i));
+        if (item instanceof PDFString || item instanceof PDFHexString) {
+          const s = item.decodeText().trim();
+          if (s) names.push(s);
+        } else if (item instanceof PDFDict) {
+          const fn = getFullFieldName(item);
+          if (fn) names.push(fn);
+        }
+      }
+      if (names.length > 0) resetFields = names;
+    }
+    const flagsObj = resolve(actionObj.get(PDFName.of('Flags')));
+    const flagsNum = flagsObj instanceof PDFNumber ? flagsObj.asNumber() : 0;
+    const resetExclude = Boolean(flagsNum & 1);
+    return {
+      managed: true,
+      actionType: 'reset',
+      ...(resetFields ? { resetFields } : {}),
+      ...(resetExclude ? { resetExclude: true } : {}),
+    };
+  }
+
+  if (sName === 'Named') {
+    const nName = decodeName(actionObj.get(PDFName.of('N')));
+    if (nName === 'Print') {
+      return { managed: true, actionType: 'print' };
+    }
+    return { managed: false, actionType: 'none' };
+  }
+
+  if (sName === 'JavaScript') {
+    const jsText = decodeText(actionObj.get(PDFName.of('JS'))).trim();
+    if (/^this\.print\s*\([^;{}]*\)\s*;?$/i.test(jsText)) {
+      return { managed: true, actionType: 'print' };
+    }
+    return { managed: false, actionType: 'none' };
+  }
+
+  if (sName === 'URI') {
+    const uri = decodeText(actionObj.get(PDFName.of('URI'))).trim();
+    return {
+      managed: true,
+      actionType: 'uri',
+      url: uri,
+    };
+  }
+
+  if (sName === 'GoTo') {
+    const dest = resolve(actionObj.get(PDFName.of('D')));
+    if (dest instanceof PDFArray && dest.size() > 0) {
+      const firstRaw = dest.get(0);
+      let resolvedPageIdx = -1;
+      if (firstRaw instanceof PDFRef) {
+        resolvedPageIdx = pages.findIndex((p) => p.ref === firstRaw);
+      }
+      if (resolvedPageIdx < 0) {
+        const firstResolved = resolve(firstRaw);
+        if (firstResolved instanceof PDFDict) {
+          resolvedPageIdx = pages.findIndex((p) => p.node === firstResolved);
+        } else if (firstResolved instanceof PDFNumber) {
+          const idx = Math.floor(firstResolved.asNumber());
+          if (idx >= 0 && idx < pages.length) {
+            resolvedPageIdx = idx;
+          }
+        }
+      }
+      if (resolvedPageIdx >= 0 && resolvedPageIdx < pages.length) {
+        return {
+          managed: true,
+          actionType: 'goto',
+          page: resolvedPageIdx + 1,
+        };
+      }
+    }
+    return { managed: false, actionType: 'none' };
+  }
+
+  return { managed: false, actionType: 'none' };
+}
+
+/**
+ * Writes interactive form field annotations (`form-textfield`, `form-checkbox`, `form-radio`,
+ * `form-dropdown`, `form-listbox`, `form-button`) as native interactive PDF AcroForm widget fields,
+ * preserving widget `/Annots` order and per-page `/Tabs` order.
  */
 export async function writeAcroFormFieldsToPdf(
   pdfDoc: PDFDocument,
   formAnnotations: PdfAnnotation[],
-  stepLogs?: string[]
+  stepLogs?: string[],
+  pageTabOrders?: Record<number, PageTabOrderMode>,
+  calculationOrder?: string[]
 ): Promise<void> {
   const log = (msg: string) => {
     if (stepLogs) stepLogs.push(msg);
@@ -3470,7 +4545,8 @@ export async function writeAcroFormFieldsToPdf(
   };
 
   // Returns true ONLY for HezPDF-managed AcroForm field types:
-  // Tx, Ch, and non-Pushbutton Btn. Returns false for Sig, Pushbutton Btn, or unknown types.
+  // Tx, Ch, non-Pushbutton Btn, and managed Pushbuttons (no custom icon /MK /I & empty/supported action).
+  // Returns false for Sig, icon/complex-JS Pushbutton Btn, or unknown types.
   const isManagedAcroFormField = (
     fieldOrWidgetDict: PDFDict,
     inheritedFt?: string,
@@ -3482,8 +4558,10 @@ export async function writeAcroFormFieldsToPdf(
     if (ft === 'Btn') {
       const ffObj = resolveInheritableFieldProp(fieldOrWidgetDict, 'Ff');
       const ff = ffObj instanceof PDFNumber ? ffObj.asNumber() : inheritedFf ?? 0;
-      // Exclude Pushbutton (bit 17 -> 1 << 16)
-      return !Boolean(ff & (1 << 16));
+      if (Boolean(ff & (1 << 16))) {
+        return inspectManagedPdfPushbutton(fieldOrWidgetDict, pdfDoc, pages).managed;
+      }
+      return true;
     }
     return false;
   };
@@ -3575,16 +4653,31 @@ export async function writeAcroFormFieldsToPdf(
   const radioFields = formAnnotations.filter((a) => a.type === 'form-radio');
   const dropdownFields = formAnnotations.filter((a) => a.type === 'form-dropdown');
   const listboxFields = formAnnotations.filter((a) => a.type === 'form-listbox');
+  const buttonFields = formAnnotations.filter((a) => a.type === 'form-button');
   const totalFormFields =
     textFields.length +
     checkboxFields.length +
     radioFields.length +
     dropdownFields.length +
-    listboxFields.length;
+    listboxFields.length +
+    buttonFields.length;
   if (totalFormFields === 0) {
     log('No form field annotations to write to AcroForm');
     return;
   }
+
+  const newWidgetRefByAnnotId = new Map<string, PDFRef>();
+  const newWidgetRefSet = new Set<PDFRef>();
+  const recordLatestPageWidgetRef = (page: PDFPage, annotId: string) => {
+    const annotsArr = page.node.Annots();
+    if (annotsArr instanceof PDFArray && annotsArr.size() > 0) {
+      const lastRef = annotsArr.get(annotsArr.size() - 1);
+      if (lastRef instanceof PDFRef) {
+        newWidgetRefByAnnotId.set(annotId, lastRef);
+        newWidgetRefSet.add(lastRef);
+      }
+    }
+  };
 
   log(`Embedding standard fonts for ${totalFormFields} AcroForm field widget(s)`);
   const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica);
@@ -3637,6 +4730,50 @@ export async function writeAcroFormFieldsToPdf(
     usedNames.add(generated);
     fallbackCounter++;
     return generated;
+  };
+
+  const applyWidgetFlagsAndBorderStyle = (
+    widgetDict: PDFDict,
+    annot: PdfAnnotation,
+    hasExplicitBorder: boolean,
+    hasExplicitFill: boolean
+  ) => {
+    const mergedF = mergeAnnotFlags(annot.formField?.originalAnnotFlags, annot.formField);
+    widgetDict.set(PDFName.of('F'), PDFNumber.of(mergedF));
+
+    const resolvedBw = annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0;
+    const effectiveBorderWidth = hasExplicitBorder ? Math.max(0.5, resolvedBw || 1) : 0;
+    const rawStyle: FormBorderStyle =
+      annot.formField?.borderStyle ??
+      (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
+    const styleCode =
+      rawStyle === 'dashed'
+        ? 'D'
+        : rawStyle === 'beveled'
+          ? 'B'
+          : rawStyle === 'inset'
+            ? 'I'
+            : rawStyle === 'underline'
+              ? 'U'
+              : 'S';
+    const bsDict = pdfDoc.context.obj({
+      W: PDFNumber.of(effectiveBorderWidth),
+      S: PDFName.of(styleCode),
+      ...(styleCode === 'D' && effectiveBorderWidth > 0
+        ? { D: pdfDoc.context.obj([3]) }
+        : {}),
+    });
+    widgetDict.set(PDFName.of('BS'), bsDict);
+
+    const mkObj = pdfDoc.context.lookup(widgetDict.get(PDFName.of('MK')));
+    if (mkObj instanceof PDFDict) {
+      if (!hasExplicitBorder) {
+        mkObj.delete(PDFName.of('BC'));
+      }
+      if (!hasExplicitFill) {
+        mkObj.delete(PDFName.of('BG'));
+      }
+    }
   };
 
   const fieldByName = new Map<
@@ -3755,7 +4892,7 @@ export async function writeAcroFormFieldsToPdf(
           : TextAlignment.Left
       );
 
-      let rawVal = annot.text ?? '';
+      let rawVal = annot.text ?? (annot.runs ? runsToPlainText(annot.runs) : '');
       if (!multiline) {
         rawVal = rawVal.replace(/\r?\n/g, ' ');
       }
@@ -3801,12 +4938,76 @@ export async function writeAcroFormFieldsToPdf(
       } else {
         textField.acroField.dict.delete(PDFName.of('TM'));
       }
+
+      const isRichTextField = Boolean(annot.formField?.richText);
+      const resolvedDs =
+        annot.formField?.defaultStyle && annot.formField.defaultStyle.trim().length > 0
+          ? annot.formField.defaultStyle
+          : isRichTextField
+          ? buildPdfDefaultStyleString(annot.style)
+          : '';
+      if (resolvedDs.length > 0) {
+        textField.acroField.dict.set(PDFName.of('DS'), PDFHexString.fromText(resolvedDs));
+      } else {
+        textField.acroField.dict.delete(PDFName.of('DS'));
+      }
+
+      if (isRichTextField) {
+        if (
+          annot.formField?.richTextValue &&
+          annot.formField.richTextValue.length > 0 &&
+          !annot.formField.richTextDirty
+        ) {
+          textField.acroField.dict.set(
+            PDFName.of('RV'),
+            PDFHexString.fromText(annot.formField.richTextValue)
+          );
+        } else if (sanitizedVal.length > 0) {
+          let runsForRv: RichTextRun[];
+          if (Array.isArray(annot.runs) && annot.runs.length > 0) {
+            const preparedRuns: RichTextRun[] = [];
+            let rem = maxLen > 0 ? maxLen : Number.POSITIVE_INFINITY;
+            for (const run of annot.runs) {
+              if (rem <= 0) break;
+              let txt = run.text || '';
+              if (!multiline) {
+                txt = txt.replace(/\r?\n/g, ' ');
+              }
+              if (txt.length === 0) continue;
+              if (txt.length > rem) {
+                txt = txt.slice(0, rem);
+              }
+              rem -= txt.length;
+              preparedRuns.push({ ...run, text: txt });
+            }
+            runsForRv = preparedRuns.length > 0 ? preparedRuns : [{ text: sanitizedVal }];
+          } else {
+            runsForRv = [{ text: sanitizedVal }];
+          }
+          const rvXhtml = serializeRunsToPdfRichTextXhtml(runsForRv, annot.style, align);
+          textField.acroField.dict.set(PDFName.of('RV'), PDFHexString.fromText(rvXhtml));
+        } else {
+          textField.acroField.dict.delete(PDFName.of('RV'));
+        }
+      } else if (
+        annot.formField?.richTextValue &&
+        annot.formField.richTextValue.length > 0 &&
+        !annot.formField.richTextDirty
+      ) {
+        textField.acroField.dict.set(
+          PDFName.of('RV'),
+          PDFHexString.fromText(annot.formField.richTextValue)
+        );
+      } else {
+        textField.acroField.dict.delete(PDFName.of('RV'));
+      }
     }
 
+    const resolvedBorderW = annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0;
     const hasExplicitBorder =
       Boolean(annot.style.strokeColor) &&
       annot.style.strokeColor !== 'transparent' &&
-      (annot.style.strokeWidth ?? 0) > 0 &&
+      resolvedBorderW > 0 &&
       (annot.style.borderOpacity ?? 1) > 0;
     const hasExplicitFill =
       Boolean(annot.style.fillColor) &&
@@ -3821,24 +5022,17 @@ export async function writeAcroFormFieldsToPdf(
       textColor: textColorRgb,
       backgroundColor: hasExplicitFill ? hexToRgb(annot.style.fillColor) : undefined,
       borderColor: hasExplicitBorder ? hexToRgb(annot.style.strokeColor) : undefined,
-      borderWidth: hasExplicitBorder ? Math.max(0.5, annot.style.strokeWidth || 1) : 0,
+      borderWidth: hasExplicitBorder ? Math.max(0.5, resolvedBorderW || 1) : 0,
       rotate: degrees(ccwDeg),
       font: activePdfFont,
     });
+    recordLatestPageWidgetRef(page, rawAnnot.id);
 
-    // Ensure transparent fields omit /BC and /BG in /MK so external viewers apply their own highlight
+    // Write /F visibility/print flags, /BS border width/style, and strip /BC /BG when transparent
     const widgets = textField.acroField.getWidgets();
     const latestWidget = widgets[widgets.length - 1];
     if (latestWidget) {
-      const mkObj = pdfDoc.context.lookup(latestWidget.dict.get(PDFName.of('MK')));
-      if (mkObj instanceof PDFDict) {
-        if (!hasExplicitBorder) {
-          mkObj.delete(PDFName.of('BC'));
-        }
-        if (!hasExplicitFill) {
-          mkObj.delete(PDFName.of('BG'));
-        }
-      }
+      applyWidgetFlagsAndBorderStyle(latestWidget.dict, annot, hasExplicitBorder, hasExplicitFill);
     }
   }
 
@@ -3936,10 +5130,11 @@ export async function writeAcroFormFieldsToPdf(
       }
     }
 
+    const resolvedBorderW = annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0;
     const hasExplicitBorder =
       Boolean(annot.style.strokeColor) &&
       annot.style.strokeColor !== 'transparent' &&
-      (annot.style.strokeWidth ?? 0) > 0 &&
+      resolvedBorderW > 0 &&
       (annot.style.borderOpacity ?? 1) > 0;
     const hasExplicitFill =
       Boolean(annot.style.fillColor) &&
@@ -3955,9 +5150,10 @@ export async function writeAcroFormFieldsToPdf(
       textColor: textColorRgb,
       backgroundColor: hasExplicitFill ? hexToRgb(annot.style.fillColor) : undefined,
       borderColor: hasExplicitBorder ? hexToRgb(annot.style.strokeColor) : undefined,
-      borderWidth: hasExplicitBorder ? Math.max(0.5, annot.style.strokeWidth || 1) : 0,
+      borderWidth: hasExplicitBorder ? Math.max(0.5, resolvedBorderW || 1) : 0,
       rotate: degrees(ccwDeg),
     });
+    recordLatestPageWidgetRef(page, rawAnnot.id);
 
     if (annot.formField?.checked) {
       checkBox.check();
@@ -4075,10 +5271,11 @@ export async function writeAcroFormFieldsToPdf(
     }
     rgEntry.usedOptions.add(optionName);
 
+    const resolvedBorderW = annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0;
     const hasExplicitBorder =
       Boolean(annot.style.strokeColor) &&
       annot.style.strokeColor !== 'transparent' &&
-      (annot.style.strokeWidth ?? 0) > 0 &&
+      resolvedBorderW > 0 &&
       (annot.style.borderOpacity ?? 1) > 0;
     const hasExplicitFill =
       Boolean(annot.style.fillColor) &&
@@ -4094,9 +5291,10 @@ export async function writeAcroFormFieldsToPdf(
       textColor: textColorRgb,
       backgroundColor: hasExplicitFill ? hexToRgb(annot.style.fillColor) : undefined,
       borderColor: hasExplicitBorder ? hexToRgb(annot.style.strokeColor) : undefined,
-      borderWidth: hasExplicitBorder ? Math.max(0.5, annot.style.strokeWidth || 1) : 0,
+      borderWidth: hasExplicitBorder ? Math.max(0.5, resolvedBorderW || 1) : 0,
       rotate: degrees(ccwDeg),
     });
+    recordLatestPageWidgetRef(page, rawAnnot.id);
 
     if (annot.formField?.checked) {
       rgEntry.selectedOption = optionName;
@@ -4172,12 +5370,12 @@ export async function writeAcroFormFieldsToPdf(
         PDFName.of('CA'),
         PDFString.of(markStyleToCaChar(meta.annot.formField?.markStyle, false))
       );
-      if (!meta.hasExplicitBorder) {
-        mkDict.delete(PDFName.of('BC'));
-      }
-      if (!meta.hasExplicitFill) {
-        mkDict.delete(PDFName.of('BG'));
-      }
+      applyWidgetFlagsAndBorderStyle(
+        wWidget.dict,
+        meta.annot,
+        meta.hasExplicitBorder,
+        meta.hasExplicitFill
+      );
     }
 
     checkBox.acroField.dict.set(
@@ -4210,12 +5408,12 @@ export async function writeAcroFormFieldsToPdf(
         PDFName.of('CA'),
         PDFString.of(markStyleToCaChar(meta.annot.formField?.markStyle, true))
       );
-      if (!meta.hasExplicitBorder) {
-        mkDict.delete(PDFName.of('BC'));
-      }
-      if (!meta.hasExplicitFill) {
-        mkDict.delete(PDFName.of('BG'));
-      }
+      applyWidgetFlagsAndBorderStyle(
+        wWidget.dict,
+        meta.annot,
+        meta.hasExplicitBorder,
+        meta.hasExplicitFill
+      );
     }
 
     if (selectedOption) {
@@ -4413,12 +5611,55 @@ export async function writeAcroFormFieldsToPdf(
       } else {
         field.acroField.dict.delete(PDFName.of('TM'));
       }
+
+      if (!isDropdown) {
+        const matchedIndices: number[] = [];
+        if (vValues.length > 0 && rawOptions.length > 0) {
+          const valSet = new Set(vValues);
+          rawOptions.forEach((opt, idx) => {
+            const optVal = opt.exportValue ?? opt.label;
+            if (valSet.has(optVal) || valSet.has(opt.label)) {
+              matchedIndices.push(idx);
+            }
+          });
+        }
+        const finalIndices =
+          matchedIndices.length > 0
+            ? matchedIndices
+            : vValues.length > 0 && Array.isArray(annot.formField?.selectedIndices)
+            ? annot.formField.selectedIndices.filter(
+                (n) => Number.isInteger(n) && n >= 0 && n < rawOptions.length
+              )
+            : [];
+        if (finalIndices.length > 0) {
+          field.acroField.dict.set(
+            PDFName.of('I'),
+            pdfDoc.context.obj(finalIndices.map((idx) => PDFNumber.of(idx)))
+          );
+        } else {
+          field.acroField.dict.delete(PDFName.of('I'));
+        }
+
+        if (
+          typeof annot.formField?.listTopIndex === 'number' &&
+          Number.isFinite(annot.formField.listTopIndex) &&
+          annot.formField.listTopIndex >= 0
+        ) {
+          field.acroField.dict.set(
+            PDFName.of('TI'),
+            PDFNumber.of(Math.floor(annot.formField.listTopIndex))
+          );
+        } else {
+          field.acroField.dict.delete(PDFName.of('TI'));
+        }
+      }
     }
 
+    const resolvedBorderW = annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0;
     const hasExplicitBorder =
       Boolean(annot.style.strokeColor) &&
       annot.style.strokeColor !== 'transparent' &&
-      (annot.style.strokeWidth ?? 0) > 0 &&
+      resolvedBorderW > 0 &&
       (annot.style.borderOpacity ?? 1) > 0;
     const hasExplicitFill =
       Boolean(annot.style.fillColor) &&
@@ -4433,22 +5674,217 @@ export async function writeAcroFormFieldsToPdf(
       textColor: textColorRgb,
       backgroundColor: hasExplicitFill ? hexToRgb(annot.style.fillColor) : undefined,
       borderColor: hasExplicitBorder ? hexToRgb(annot.style.strokeColor) : undefined,
-      borderWidth: hasExplicitBorder ? Math.max(0.5, annot.style.strokeWidth || 1) : 0,
+      borderWidth: hasExplicitBorder ? Math.max(0.5, resolvedBorderW || 1) : 0,
       rotate: degrees(ccwDeg),
       font: activePdfFont,
     });
+    recordLatestPageWidgetRef(page, rawAnnot.id);
 
     const widgets = field.acroField.getWidgets();
     const latestWidget = widgets[widgets.length - 1];
     if (latestWidget) {
+      applyWidgetFlagsAndBorderStyle(latestWidget.dict, annot, hasExplicitBorder, hasExplicitFill);
+    }
+  }
+
+  // Write Clickable Pushbuttons (/FT /Btn, bit 17)
+  const buttonByName = new Map<
+    string,
+    {
+      button: PDFButton;
+      daString: string;
+      font: PDFFont;
+      primaryConfig?: FormFieldConfig;
+    }
+  >();
+
+  for (const rawAnnot of buttonFields) {
+    const pageIndex = rawAnnot.pageNumber - 1;
+    if (pageIndex < 0 || pageIndex >= pages.length) continue;
+    const page = pages[pageIndex];
+
+    const pageRot = normalizeDeg(page.getRotation().angle);
+    const rawCwRot = normalizeAngleDeg(rawAnnot.rotation || 0);
+    const relCw = normalizeAngleDeg(rawCwRot - pageRot);
+    const ccwDeg = normalizeAngleDeg(-relCw);
+
+    const annot =
+      pageRot !== 0
+        ? rotateAnnotationsForPages([rawAnnot], [rawAnnot.pageNumber], -pageRot)[0]
+        : rawAnnot;
+
+    const { width: pw, height: ph } = page.getSize();
+    const x = annot.x * pw;
+    const w = Math.max(4, annot.width * pw);
+    const h = Math.max(4, annot.height * ph);
+    const topY = ph - annot.y * ph;
+    const bottomY = topY - h;
+    const y = bottomY;
+
+    const rawName = (annot.fieldName || '').trim();
+    const resolvedName = rawName || nextFallbackFieldName();
+
+    const activePdfFont = pickPdfFont(
+      annot.style.fontFamily,
+      annot.style.fontWeight,
+      annot.style.fontStyle
+    );
+    const textColorRgb = hexToRgb(annot.style.textColor || '#0F172A');
+    const isAutoFontSize =
+      Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0;
+    const daFontSize = isAutoFontSize
+      ? 0
+      : Math.max(4, Math.min(144, Number(annot.style.fontSize ?? 11)));
+    const fmtNum = (n: number) => Number(n.toFixed(4)).toString();
+    const daString = `${fmtNum(textColorRgb.red)} ${fmtNum(textColorRgb.green)} ${fmtNum(textColorRgb.blue)} rg /${activePdfFont.name} ${fmtNum(daFontSize)} Tf`;
+
+    let entry = buttonByName.get(resolvedName);
+    const isFirstWidgetForField = !entry;
+    if (!entry) {
+      let button: PDFButton;
+      try {
+        button = form.createButton(resolvedName);
+      } catch {
+        const safeName = resolvedName.replace(/\./g, '_');
+        const uniqueSafeName = usedNames.has(safeName) ? nextFallbackFieldName() : safeName;
+        usedNames.add(uniqueSafeName);
+        button = form.createButton(uniqueSafeName);
+      }
+      entry = {
+        button,
+        daString,
+        font: activePdfFont,
+        primaryConfig: annot.formField,
+      };
+      buttonByName.set(resolvedName, entry);
+    }
+
+    const { button } = entry;
+
+    if (isFirstWidgetForField) {
+      if (annot.formField?.readOnly) button.enableReadOnly();
+      else button.disableReadOnly();
+      if (annot.formField?.required) button.enableRequired();
+      else button.disableRequired();
+
+      const align =
+        annot.style.textAlign === 'left'
+          ? 0
+          : annot.style.textAlign === 'right'
+          ? 2
+          : 1;
+      button.acroField.dict.set(PDFName.of('Q'), PDFNumber.of(align));
+
+      const rawTooltip = (annot.formField?.tooltip || '').trim();
+      if (rawTooltip.length > 0) {
+        button.acroField.dict.set(PDFName.of('TU'), PDFHexString.fromText(rawTooltip));
+      } else {
+        button.acroField.dict.delete(PDFName.of('TU'));
+      }
+
+      const rawMappingName = (annot.formField?.mappingName || '').trim();
+      if (rawMappingName.length > 0) {
+        button.acroField.dict.set(PDFName.of('TM'), PDFHexString.fromText(rawMappingName));
+      } else {
+        button.acroField.dict.delete(PDFName.of('TM'));
+      }
+    }
+
+    const resolvedBorderW = annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0;
+    const hasExplicitBorder =
+      Boolean(annot.style.strokeColor) &&
+      annot.style.strokeColor !== 'transparent' &&
+      resolvedBorderW > 0 &&
+      (annot.style.borderOpacity ?? 1) > 0;
+    const hasExplicitFill =
+      Boolean(annot.style.fillColor) &&
+      annot.style.fillColor !== 'transparent' &&
+      (annot.style.fillOpacity ?? 0) > 0;
+
+    const rawCaption = (annot.formField?.buttonCaption ?? '').replace(/\r?\n/g, ' ');
+    const safeCaption = sanitizePdfWinAnsiText(rawCaption, activePdfFont, false);
+
+    button.addToPage(safeCaption, page, {
+      x,
+      y,
+      width: w,
+      height: h,
+      textColor: textColorRgb,
+      backgroundColor: hasExplicitFill ? hexToRgb(annot.style.fillColor) : undefined,
+      borderColor: hasExplicitBorder ? hexToRgb(annot.style.strokeColor) : undefined,
+      borderWidth: hasExplicitBorder ? Math.max(0.5, resolvedBorderW || 1) : 0,
+      rotate: degrees(ccwDeg),
+      font: activePdfFont,
+    });
+    recordLatestPageWidgetRef(page, rawAnnot.id);
+
+    const widgets = button.acroField.getWidgets();
+    const latestWidget = widgets[widgets.length - 1];
+    if (latestWidget) {
+      applyWidgetFlagsAndBorderStyle(latestWidget.dict, annot, hasExplicitBorder, hasExplicitFill);
       const mkObj = pdfDoc.context.lookup(latestWidget.dict.get(PDFName.of('MK')));
-      if (mkObj instanceof PDFDict) {
-        if (!hasExplicitBorder) {
-          mkObj.delete(PDFName.of('BC'));
+      const mkDict = mkObj instanceof PDFDict ? mkObj : pdfDoc.context.obj({});
+      mkDict.set(PDFName.of('CA'), PDFHexString.fromText(safeCaption));
+      latestWidget.dict.set(PDFName.of('MK'), mkDict);
+
+      // Write /A action dictionary on the widget
+      const actionType = annot.formField?.buttonActionType ?? 'none';
+      if (actionType === 'reset') {
+        const resetDict = pdfDoc.context.obj({
+          S: PDFName.of('ResetForm'),
+        });
+        if (
+          Array.isArray(annot.formField?.buttonResetFields) &&
+          annot.formField.buttonResetFields.length > 0
+        ) {
+          resetDict.set(
+            PDFName.of('Fields'),
+            pdfDoc.context.obj(
+              annot.formField.buttonResetFields.map((fn) => PDFHexString.fromText(fn))
+            )
+          );
         }
-        if (!hasExplicitFill) {
-          mkObj.delete(PDFName.of('BG'));
+        if (annot.formField?.buttonResetExclude) {
+          resetDict.set(PDFName.of('Flags'), PDFNumber.of(1));
         }
+        latestWidget.dict.set(PDFName.of('A'), resetDict);
+      } else if (actionType === 'print') {
+        latestWidget.dict.set(
+          PDFName.of('A'),
+          pdfDoc.context.obj({
+            S: PDFName.of('Named'),
+            N: PDFName.of('Print'),
+          })
+        );
+      } else if (actionType === 'uri') {
+        const uri = (annot.formField?.buttonActionUrl || '').trim();
+        if (uri.length > 0) {
+          latestWidget.dict.set(
+            PDFName.of('A'),
+            pdfDoc.context.obj({
+              S: PDFName.of('URI'),
+              URI: PDFString.of(uri),
+            })
+          );
+        } else {
+          latestWidget.dict.delete(PDFName.of('A'));
+        }
+      } else if (actionType === 'goto') {
+        const targetPageNum = Math.floor(Number(annot.formField?.buttonActionPage || 0));
+        if (targetPageNum >= 1 && targetPageNum <= pages.length) {
+          const targetPage = pages[targetPageNum - 1];
+          latestWidget.dict.set(
+            PDFName.of('A'),
+            pdfDoc.context.obj({
+              S: PDFName.of('GoTo'),
+              D: pdfDoc.context.obj([targetPage.ref, PDFName.of('Fit')]),
+            })
+          );
+        } else {
+          latestWidget.dict.delete(PDFName.of('A'));
+        }
+      } else {
+        latestWidget.dict.delete(PDFName.of('A'));
       }
     }
   }
@@ -4478,7 +5914,48 @@ export async function writeAcroFormFieldsToPdf(
     return raw instanceof PDFNumber ? raw.asNumber() : 0;
   };
 
-  for (const { textField, daString, font, primaryConfig } of fieldByName.values()) {
+  const exportedFieldRefByName = new Map<string, PDFRef>();
+  const calculatedFieldNames: string[] = [];
+  const calculatedFieldNameSet = new Set<string>();
+
+  const applyFieldAaScripts = (
+    fieldNameKey: string,
+    fieldRef: PDFRef,
+    fieldDict: PDFDict,
+    config?: FormFieldConfig
+  ) => {
+    exportedFieldRefByName.set(fieldNameKey, fieldRef);
+    const scripts = generateAcrobatAaScripts(config);
+    const keys: Array<'F' | 'K' | 'V' | 'C'> = ['F', 'K', 'V', 'C'];
+    const entries: Array<['F' | 'K' | 'V' | 'C', string]> = [];
+    for (const k of keys) {
+      const s = scripts[k];
+      if (s && s.trim().length > 0) {
+        entries.push([k, s]);
+      }
+    }
+    if (entries.length > 0) {
+      const aaDict = pdfDoc.context.obj({});
+      for (const [k, jsStr] of entries) {
+        aaDict.set(
+          PDFName.of(k),
+          pdfDoc.context.obj({
+            S: PDFName.of('JavaScript'),
+            JS: PDFHexString.fromText(jsStr),
+          })
+        );
+      }
+      fieldDict.set(PDFName.of('AA'), aaDict);
+      if (scripts.C && scripts.C.trim().length > 0 && !calculatedFieldNameSet.has(fieldNameKey)) {
+        calculatedFieldNameSet.add(fieldNameKey);
+        calculatedFieldNames.push(fieldNameKey);
+      }
+    } else {
+      fieldDict.delete(PDFName.of('AA'));
+    }
+  };
+
+  for (const [fName, { textField, daString, font, primaryConfig }] of fieldByName.entries()) {
     fontDict.set(PDFName.of(font.name), font.ref);
     textField.acroField.dict.set(PDFName.of('DA'), PDFString.of(daString));
     const mergedFf = mergeFieldFlags(
@@ -4487,8 +5964,9 @@ export async function writeAcroFormFieldsToPdf(
       primaryConfig
     );
     textField.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
+    applyFieldAaScripts(fName, textField.ref, textField.acroField.dict, primaryConfig);
   }
-  for (const { checkBox, widgetsMeta } of checkBoxByName.values()) {
+  for (const [fName, { checkBox, widgetsMeta }] of checkBoxByName.entries()) {
     const primaryConfig = widgetsMeta[0]?.annot.formField;
     const mergedFf = mergeFieldFlags(
       readCurrentFf(checkBox.acroField.dict),
@@ -4496,8 +5974,9 @@ export async function writeAcroFormFieldsToPdf(
       primaryConfig
     );
     checkBox.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
+    applyFieldAaScripts(fName, checkBox.ref, checkBox.acroField.dict, primaryConfig);
   }
-  for (const { radioGroup, widgetsMeta } of radioGroupByName.values()) {
+  for (const [fName, { radioGroup, widgetsMeta }] of radioGroupByName.entries()) {
     const primaryConfig = widgetsMeta[0]?.annot.formField;
     const mergedFf = mergeFieldFlags(
       readCurrentFf(radioGroup.acroField.dict),
@@ -4505,8 +5984,9 @@ export async function writeAcroFormFieldsToPdf(
       primaryConfig
     );
     radioGroup.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
+    applyFieldAaScripts(fName, radioGroup.ref, radioGroup.acroField.dict, primaryConfig);
   }
-  for (const { field, fieldType, daString, font, primaryConfig } of choiceByName.values()) {
+  for (const [fName, { field, fieldType, daString, font, primaryConfig }] of choiceByName.entries()) {
     fontDict.set(PDFName.of(font.name), font.ref);
     field.acroField.dict.set(PDFName.of('DA'), PDFString.of(daString));
     const mergedFf = mergeFieldFlags(
@@ -4515,11 +5995,100 @@ export async function writeAcroFormFieldsToPdf(
       primaryConfig
     );
     field.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
+    applyFieldAaScripts(fName, field.ref, field.acroField.dict, primaryConfig);
   }
+  for (const [fName, { button, daString, font, primaryConfig }] of buttonByName.entries()) {
+    fontDict.set(PDFName.of(font.name), font.ref);
+    button.acroField.dict.set(PDFName.of('DA'), PDFString.of(daString));
+    const mergedFf = mergeFieldFlags(
+      readCurrentFf(button.acroField.dict),
+      'form-button',
+      primaryConfig
+    );
+    button.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
+    applyFieldAaScripts(fName, button.ref, button.acroField.dict, primaryConfig);
+  }
+
+  // Rebuild /AcroForm /CO calculation order array
+  const coRefs: PDFRef[] = [];
+  const seenCoNames = new Set<string>();
+  if (Array.isArray(calculationOrder)) {
+    for (const rawCoName of calculationOrder) {
+      const coName = rawCoName.trim();
+      if (!coName || seenCoNames.has(coName)) continue;
+      const ref = exportedFieldRefByName.get(coName);
+      if (ref) {
+        seenCoNames.add(coName);
+        coRefs.push(ref);
+      }
+    }
+  }
+  for (const calcName of calculatedFieldNames) {
+    if (seenCoNames.has(calcName)) continue;
+    const ref = exportedFieldRefByName.get(calcName);
+    if (ref) {
+      seenCoNames.add(calcName);
+      coRefs.push(ref);
+    }
+  }
+  if (coRefs.length > 0) {
+    form.acroForm.dict.set(PDFName.of('CO'), pdfDoc.context.obj(coRefs));
+  } else {
+    form.acroForm.dict.delete(PDFName.of('CO'));
+  }
+
+  // Order each page's newly written form widget references strictly by sortFormFieldsByMode
+  // and write each page's /Tabs entry (/R, /C, or deleted for 'manual' so viewers follow /Annots order)
+  const formAnnotsByPage = new Map<number, PdfAnnotation[]>();
+  for (const annot of formAnnotations) {
+    if (!newWidgetRefByAnnotId.has(annot.id)) continue;
+    const arr = formAnnotsByPage.get(annot.pageNumber) || [];
+    arr.push(annot);
+    formAnnotsByPage.set(annot.pageNumber, arr);
+  }
+
+  pages.forEach((page, pIdx) => {
+    const pageNumber = pIdx + 1;
+    const pageFields = formAnnotsByPage.get(pageNumber) || [];
+    const tabMode: PageTabOrderMode = pageTabOrders?.[pageNumber] ?? 'R';
+
+    if (pageFields.length > 0) {
+      const annotsArr = page.node.Annots();
+      const nextAnnotsArr = PDFArray.withContext(pdfDoc.context);
+      if (annotsArr instanceof PDFArray) {
+        for (let i = 0; i < annotsArr.size(); i++) {
+          const entry = annotsArr.get(i);
+          if (!(entry instanceof PDFRef && newWidgetRefSet.has(entry))) {
+            nextAnnotsArr.push(entry);
+          }
+        }
+      }
+      const orderedPageFields = sortFormFieldsByMode(pageFields, tabMode);
+      for (const field of orderedPageFields) {
+        const ref = newWidgetRefByAnnotId.get(field.id);
+        if (ref) nextAnnotsArr.push(ref);
+      }
+      page.node.set(PDFName.of('Annots'), nextAnnotsArr);
+    }
+
+    if (pageFields.length > 0 || pageTabOrders?.[pageNumber] !== undefined) {
+      if (tabMode === 'R') {
+        page.node.set(PDFName.of('Tabs'), PDFName.of('R'));
+      } else if (tabMode === 'C') {
+        page.node.set(PDFName.of('Tabs'), PDFName.of('C'));
+      } else {
+        page.node.delete(PDFName.of('Tabs'));
+      }
+    }
+  });
 
   form.acroForm.dict.set(PDFName.of('NeedAppearances'), PDFBool.True);
   const totalDistinctFields =
-    fieldByName.size + checkBoxByName.size + radioGroupByName.size + choiceByName.size;
+    fieldByName.size +
+    checkBoxByName.size +
+    radioGroupByName.size +
+    choiceByName.size +
+    buttonByName.size;
   log(`Wrote ${totalDistinctFields} AcroForm field(s) across ${totalFormFields} widget(s)`);
 }
 
