@@ -207,17 +207,29 @@ function reconcileCopiedAcroForm(srcDoc: PDFDocument, cleanDoc: PDFDocument): vo
     if (!(annotsArr instanceof PDFArray)) continue;
     for (let i = 0; i < annotsArr.size(); i++) {
       const entry = annotsArr.get(i);
-      const widgetDict = resolvePdfObj(cleanDoc, entry);
-      if (!(widgetDict instanceof PDFDict)) continue;
-      const subtype = resolvePdfObj(cleanDoc, widgetDict.get(PDFName.of('Subtype')));
+      const annotDict = resolvePdfObj(cleanDoc, entry);
+      if (!(annotDict instanceof PDFDict)) continue;
+
+      const existingP = annotDict.get(PDFName.of('P'));
+      if (
+        existingP !== undefined &&
+        (!(existingP instanceof PDFRef) || existingP.toString() !== page.ref.toString())
+      ) {
+        annotDict.set(PDFName.of('P'), page.ref);
+      }
+
+      const subtype = resolvePdfObj(cleanDoc, annotDict.get(PDFName.of('Subtype')));
       if (!(subtype instanceof PDFName) || subtype.decodeText().replace(/^\//, '') !== 'Widget') {
         continue;
       }
+
+      annotDict.set(PDFName.of('P'), page.ref);
+
       let rootRef: PDFRef | undefined;
       if (entry instanceof PDFRef) {
-        rootRef = findRootFieldRef(entry, widgetDict);
+        rootRef = findRootFieldRef(entry, annotDict);
       } else {
-        const parentRaw = widgetDict.get(PDFName.of('Parent'));
+        const parentRaw = annotDict.get(PDFName.of('Parent'));
         if (parentRaw instanceof PDFRef) {
           const parentObj = resolvePdfObj(cleanDoc, parentRaw);
           if (parentObj instanceof PDFDict) {
