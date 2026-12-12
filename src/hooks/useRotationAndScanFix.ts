@@ -834,7 +834,10 @@ export function useRotationAndScanFix({
       const onePageDoc = await PDFDocument.create();
       const [copied] = await onePageDoc.copyPages(doc, [pageNum - 1]);
       onePageDoc.addPage(copied);
-      const onePageBytes = await onePageDoc.save({ useObjectStreams: false });
+      const onePageBytes = await onePageDoc.save({
+        useObjectStreams: false,
+        updateFieldAppearances: false,
+      });
       const task = createPdfJsLoadingTask(onePageBytes, undefined, { skipSlice: true });
       const pdfJsDoc = await task.promise;
       const page = await pdfJsDoc.getPage(1);
@@ -1124,7 +1127,7 @@ export function useRotationAndScanFix({
                   const doc = await ensureWorkingPdfDoc();
                   const commitBytes = pageColorCleaned
                     ? workingBytes
-                    : await doc.save({ useObjectStreams: false });
+                    : await doc.save({ useObjectStreams: false, updateFieldAppearances: false });
                   workingBytes = commitBytes;
                   pendingBinaryPersistBytes = commitBytes;
                   const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();

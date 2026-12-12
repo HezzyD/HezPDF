@@ -1447,7 +1447,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           const outDoc = await PDFDocument.create();
           const copied = await outDoc.copyPages(srcDoc, validZeroIdx);
           for (const p of copied) outDoc.addPage(p);
-          return outDoc.save();
+          return outDoc.save({ updateFieldAppearances: false });
         };
 
         const filesToWrite: Array<{ name: string; bytes: Uint8Array }> = [];

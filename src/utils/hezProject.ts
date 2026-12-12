@@ -476,7 +476,7 @@ async function reconstructCleanPdfFromDelta(
     }
   }
 
-  return outerDoc.save({ useObjectStreams: false });
+  return outerDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
 }
 
 function isValidParsedHezPayload(parsed: unknown): parsed is Partial<HezProjectPayload> {
@@ -751,7 +751,10 @@ async function inspectAndRestoreHezProject(
         const { count: strippedOverlayCount } = stripHezOverlayStreamsWithCount(pdfDoc);
         pdfDoc.catalog.delete(PDFName.of(HEZ_CATALOG_KEY));
         stripExistingHezAttachments(pdfDoc);
-        const cleanBaseBytes = await pdfDoc.save({ useObjectStreams: false });
+        const cleanBaseBytes = await pdfDoc.save({
+          useObjectStreams: false,
+          updateFieldAppearances: false,
+        });
         const resolvedPageCount = Math.max(1, pdfDoc.getPageCount());
         const hydrated = hydrateExtractedFieldsFromPayload(parsed, resolvedPageCount);
         const externalMerged = await mergeExternalAnnotations(cleanBaseBytes, hydrated.annotations);
@@ -910,7 +913,10 @@ async function inspectAndRestoreHezProject(
         strippedOverlayCount = res.count;
         pdfDoc.catalog.delete(PDFName.of(HEZ_CATALOG_KEY));
         stripExistingHezAttachments(pdfDoc);
-        const cleanBytes = await pdfDoc.save({ useObjectStreams: false });
+        const cleanBytes = await pdfDoc.save({
+          useObjectStreams: false,
+          updateFieldAppearances: false,
+        });
         originalRawPdfBytes = cleanBytes;
         workingPdfBytes = cleanBytes;
       } else {
@@ -951,7 +957,10 @@ async function inspectAndRestoreHezProject(
       strippedOverlayCount = res.count;
       pdfDoc.catalog.delete(PDFName.of(HEZ_CATALOG_KEY));
       stripExistingHezAttachments(pdfDoc);
-      const cleanBytes = await pdfDoc.save({ useObjectStreams: false });
+      const cleanBytes = await pdfDoc.save({
+        useObjectStreams: false,
+        updateFieldAppearances: false,
+      });
       originalRawPdfBytes = cleanBytes;
       workingPdfBytes = cleanBytes;
     }
@@ -1241,7 +1250,10 @@ export async function exportPdfWithHezProject(params: {
   deduplicateIccProfiles(outDoc);
   pruneUnreferencedObjects(outDoc);
 
-  const finalBytes = await outDoc.save({ useObjectStreams: true });
+  const finalBytes = await outDoc.save({
+    useObjectStreams: true,
+    updateFieldAppearances: false,
+  });
   console.debug(`[HezPDF] Saved .hez project (${sanitizedAnnotations.length} annotations)`);
   return finalBytes;
 }

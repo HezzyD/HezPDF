@@ -398,7 +398,10 @@ async function runTier1Job(id: number, rawBytes: Uint8Array): Promise<void> {
 
   const specialFilterPages = findSpecialFilterImagePages(cleanDoc);
   const hasIngestableAnnotations = detectIngestableAnnotations(cleanDoc);
-  const cleanPdfBytes = await cleanDoc.save({ useObjectStreams: false });
+  const cleanPdfBytes = await cleanDoc.save({
+    useObjectStreams: false,
+    updateFieldAppearances: false,
+  });
 
   const cleanBuffer: ArrayBuffer =
     cleanPdfBytes.buffer instanceof ArrayBuffer &&

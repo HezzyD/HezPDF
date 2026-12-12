@@ -528,7 +528,10 @@ async function rebuildCleanPdfWithPdfLib(
   });
   await yieldToMain();
 
-  const cleanPdfBytes = await cleanDoc.save({ useObjectStreams: false });
+  const cleanPdfBytes = await cleanDoc.save({
+    useObjectStreams: false,
+    updateFieldAppearances: false,
+  });
   return { cleanPdfBytes, cleanDoc };
 }
 
@@ -1038,7 +1041,10 @@ async function runTier3VisualSanitization(
       }
     }
 
-    const cleanPdfBytes = await rebuiltDoc.save({ useObjectStreams: false });
+    const cleanPdfBytes = await rebuiltDoc.save({
+      useObjectStreams: false,
+      updateFieldAppearances: false,
+    });
     return {
       cleanPdfBytes,
       tierUsed: 3,
