@@ -1,5 +1,16 @@
 import * as pdfjsLib from 'pdfjs-dist';
-import { PDFArray, PDFBool, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRef } from 'pdf-lib';
+import {
+  PDFArray,
+  PDFBool,
+  PDFDict,
+  PDFDocument,
+  PDFHexString,
+  PDFName,
+  PDFNumber,
+  PDFObjectCopier,
+  PDFRef,
+  PDFString,
+} from 'pdf-lib';
 import type { BackgroundSanitizeProgress } from '../types/pdf';
 import {
   createPdfJsLoadingTask,
@@ -122,33 +133,19 @@ function getInheritableFieldType(doc: PDFDocument, dict: PDFDict): string | null
   return null;
 }
 
-function isSignatureWidgetDict(doc: PDFDocument, dict: PDFDict): boolean {
-  const subtype = resolvePdfObj(doc, dict.get(PDFName.of('Subtype')));
-  if (!(subtype instanceof PDFName) || subtype.decodeText().replace(/^\//, '') !== 'Widget') {
-    return false;
-  }
-  return getInheritableFieldType(doc, dict) === 'Sig';
-}
-
 function stripPageDangerousActions(doc: PDFDocument, page: ReturnType<PDFDocument['getPages']>[number]): void {
   // Strip page-level Additional Actions (/AA) that can carry JavaScript triggers
   page.node.delete(PDFName.of('AA'));
 
-  // Strip digital signature widgets (/Subtype /Widget with /FT /Sig), plus /AA and /A /JavaScript actions on non-widget /Annots.
-  // Form widgets (/Subtype /Widget) keep /AA and /A intact because HezPDF never executes untrusted JS and needs them for AF* format/calc ingestion and lossless save.
+  // Strip /AA and /A /JavaScript actions on non-widget /Annots while preserving all /Subtype /Widget
+  // annotations (including /FT /Sig digital signatures, icon pushbuttons, and AF* format/calc scripts).
+  // HezPDF never executes untrusted JS and needs widget metadata intact for ingestion and lossless save.
   const annotsArr = resolvePdfObj(doc, page.node.get(PDFName.of('Annots')));
   if (annotsArr instanceof PDFArray) {
-    const keptAnnots: Array<ReturnType<PDFArray['get']>> = [];
-    let removedAny = false;
-
     for (let i = 0; i < annotsArr.size(); i++) {
       const entry = annotsArr.get(i);
       const annotDict = resolvePdfObj(doc, entry);
       if (annotDict instanceof PDFDict) {
-        if (isSignatureWidgetDict(doc, annotDict)) {
-          removedAny = true;
-          continue;
-        }
         const subtype = resolvePdfObj(doc, annotDict.get(PDFName.of('Subtype')));
         const isWidget =
           subtype instanceof PDFName && subtype.decodeText().replace(/^\//, '') === 'Widget';
@@ -160,16 +157,232 @@ function stripPageDangerousActions(doc: PDFDocument, page: ReturnType<PDFDocumen
           }
         }
       }
-      keptAnnots.push(entry);
     }
+  }
+}
 
-    if (removedAny) {
-      if (keptAnnots.length === 0) {
-        page.node.delete(PDFName.of('Annots'));
+function getFieldFullNameForSanitizer(doc: PDFDocument, dict: PDFDict): string {
+  const parts: string[] = [];
+  let curr: PDFDict | null = dict;
+  const visited = new Set<PDFDict>();
+  let depth = 0;
+  while (curr && !visited.has(curr) && depth < 16) {
+    visited.add(curr);
+    const tObj = resolvePdfObj(doc, curr.get(PDFName.of('T')));
+    if (tObj instanceof PDFString || tObj instanceof PDFHexString) {
+      const name = tObj.decodeText().trim();
+      if (name.length > 0) parts.push(name);
+    }
+    const parentObj = resolvePdfObj(doc, curr.get(PDFName.of('Parent')));
+    curr = parentObj instanceof PDFDict ? parentObj : null;
+    depth += 1;
+  }
+  return parts.reverse().join('.');
+}
+
+function reconcileCopiedAcroForm(srcDoc: PDFDocument, cleanDoc: PDFDocument): void {
+  const rootRefs: PDFRef[] = [];
+  const seenRootKeys = new Set<string>();
+
+  const findRootFieldRef = (startRef: PDFRef, startDict: PDFDict): PDFRef => {
+    let rootRef: PDFRef = startRef;
+    let currDict: PDFDict = startDict;
+    const visited = new Set<string>([startRef.toString()]);
+    for (let depth = 0; depth < 16; depth++) {
+      const parentRaw = currDict.get(PDFName.of('Parent'));
+      if (!(parentRaw instanceof PDFRef)) break;
+      const parentKey = parentRaw.toString();
+      if (visited.has(parentKey)) break;
+      const parentObj = resolvePdfObj(cleanDoc, parentRaw);
+      if (!(parentObj instanceof PDFDict)) break;
+      visited.add(parentKey);
+      rootRef = parentRaw;
+      currDict = parentObj;
+    }
+    return rootRef;
+  };
+
+  for (const page of cleanDoc.getPages()) {
+    const annotsArr = resolvePdfObj(cleanDoc, page.node.get(PDFName.of('Annots')));
+    if (!(annotsArr instanceof PDFArray)) continue;
+    for (let i = 0; i < annotsArr.size(); i++) {
+      const entry = annotsArr.get(i);
+      const widgetDict = resolvePdfObj(cleanDoc, entry);
+      if (!(widgetDict instanceof PDFDict)) continue;
+      const subtype = resolvePdfObj(cleanDoc, widgetDict.get(PDFName.of('Subtype')));
+      if (!(subtype instanceof PDFName) || subtype.decodeText().replace(/^\//, '') !== 'Widget') {
+        continue;
+      }
+      let rootRef: PDFRef | undefined;
+      if (entry instanceof PDFRef) {
+        rootRef = findRootFieldRef(entry, widgetDict);
       } else {
-        page.node.set(PDFName.of('Annots'), doc.context.obj(keptAnnots));
+        const parentRaw = widgetDict.get(PDFName.of('Parent'));
+        if (parentRaw instanceof PDFRef) {
+          const parentObj = resolvePdfObj(cleanDoc, parentRaw);
+          if (parentObj instanceof PDFDict) {
+            rootRef = findRootFieldRef(parentRaw, parentObj);
+          }
+        }
+      }
+      if (!rootRef) continue;
+      const key = rootRef.toString();
+      if (!seenRootKeys.has(key)) {
+        seenRootKeys.add(key);
+        rootRefs.push(rootRef);
       }
     }
+  }
+
+  const existingCleanAcroForm = resolvePdfObj(cleanDoc, cleanDoc.catalog.get(PDFName.of('AcroForm')));
+  if (rootRefs.length === 0 && !(existingCleanAcroForm instanceof PDFDict)) {
+    return;
+  }
+
+  let acroForm: PDFDict;
+  if (existingCleanAcroForm instanceof PDFDict) {
+    acroForm = existingCleanAcroForm;
+  } else {
+    acroForm = cleanDoc.context.obj({});
+    cleanDoc.catalog.set(PDFName.of('AcroForm'), acroForm);
+  }
+
+  const existingFields = resolvePdfObj(cleanDoc, acroForm.get(PDFName.of('Fields')));
+  let fieldsArr: PDFArray;
+  if (existingFields instanceof PDFArray) {
+    fieldsArr = existingFields;
+  } else {
+    fieldsArr = cleanDoc.context.obj([]);
+    acroForm.set(PDFName.of('Fields'), fieldsArr);
+  }
+
+  const existingKeys = new Set<string>();
+  for (let i = 0; i < fieldsArr.size(); i++) {
+    const item = fieldsArr.get(i);
+    if (item instanceof PDFRef) {
+      existingKeys.add(item.toString());
+    }
+  }
+  for (const ref of rootRefs) {
+    const key = ref.toString();
+    if (!existingKeys.has(key)) {
+      fieldsArr.push(ref);
+      existingKeys.add(key);
+    }
+  }
+
+  // Preserve /AcroForm /DA, /DR, /CO, /NeedAppearances, and /SigFlags from srcDoc when missing on cleanDoc
+  const srcAcroForm = resolvePdfObj(srcDoc, srcDoc.catalog.get(PDFName.of('AcroForm')));
+  if (srcAcroForm instanceof PDFDict) {
+    if (!acroForm.get(PDFName.of('DA'))) {
+      const srcDa = resolvePdfObj(srcDoc, srcAcroForm.get(PDFName.of('DA')));
+      if (srcDa instanceof PDFString || srcDa instanceof PDFHexString) {
+        acroForm.set(PDFName.of('DA'), srcDa.clone());
+      }
+    }
+    if (!acroForm.get(PDFName.of('DR'))) {
+      const srcDrRaw = srcAcroForm.get(PDFName.of('DR'));
+      if (srcDrRaw !== undefined) {
+        try {
+          const copiedDr = PDFObjectCopier.for(srcDoc.context, cleanDoc.context).copy(srcDrRaw);
+          acroForm.set(PDFName.of('DR'), copiedDr);
+        } catch {
+          // Ignore malformed source /DR
+        }
+      }
+    }
+    if (!acroForm.get(PDFName.of('NeedAppearances'))) {
+      const srcNa = resolvePdfObj(srcDoc, srcAcroForm.get(PDFName.of('NeedAppearances')));
+      if (srcNa instanceof PDFBool) {
+        acroForm.set(PDFName.of('NeedAppearances'), srcNa);
+      }
+    }
+    if (!acroForm.get(PDFName.of('CO'))) {
+      const srcCo = resolvePdfObj(srcDoc, srcAcroForm.get(PDFName.of('CO')));
+      if (srcCo instanceof PDFArray && srcCo.size() > 0) {
+        const srcCoNames: string[] = [];
+        for (let i = 0; i < srcCo.size(); i++) {
+          const coField = resolvePdfObj(srcDoc, srcCo.get(i));
+          if (coField instanceof PDFDict) {
+            const fullName = getFieldFullNameForSanitizer(srcDoc, coField);
+            if (fullName) srcCoNames.push(fullName);
+          }
+        }
+        if (srcCoNames.length > 0) {
+          const cleanRefByName = new Map<string, PDFRef>();
+          const indexCleanTree = (arr: PDFArray, visited: Set<PDFDict>, depth: number) => {
+            if (depth > 16) return;
+            for (let i = 0; i < arr.size(); i++) {
+              const entry = arr.get(i);
+              const dict = resolvePdfObj(cleanDoc, entry);
+              if (!(dict instanceof PDFDict) || visited.has(dict)) continue;
+              visited.add(dict);
+              if (entry instanceof PDFRef) {
+                const fullName = getFieldFullNameForSanitizer(cleanDoc, dict);
+                if (fullName && !cleanRefByName.has(fullName)) {
+                  cleanRefByName.set(fullName, entry);
+                }
+              }
+              const kids = resolvePdfObj(cleanDoc, dict.get(PDFName.of('Kids')));
+              if (kids instanceof PDFArray) {
+                indexCleanTree(kids, visited, depth + 1);
+              }
+            }
+          };
+          indexCleanTree(fieldsArr, new Set<PDFDict>(), 0);
+
+          const mappedCoRefs: PDFRef[] = [];
+          const seenCoRefs = new Set<string>();
+          for (const name of srcCoNames) {
+            const matchedRef = cleanRefByName.get(name);
+            if (matchedRef && !seenCoRefs.has(matchedRef.toString())) {
+              seenCoRefs.add(matchedRef.toString());
+              mappedCoRefs.push(matchedRef);
+            }
+          }
+          if (mappedCoRefs.length > 0) {
+            acroForm.set(PDFName.of('CO'), cleanDoc.context.obj(mappedCoRefs));
+          }
+        }
+      }
+    }
+  }
+
+  const hasSigFieldInTree = (dict: PDFDict, visited: Set<PDFDict>, depth: number): boolean => {
+    if (depth > 16 || visited.has(dict)) return false;
+    visited.add(dict);
+    if (getInheritableFieldType(cleanDoc, dict) === 'Sig') return true;
+    const kids = resolvePdfObj(cleanDoc, dict.get(PDFName.of('Kids')));
+    if (kids instanceof PDFArray) {
+      for (let i = 0; i < kids.size(); i++) {
+        const kidDict = resolvePdfObj(cleanDoc, kids.get(i));
+        if (kidDict instanceof PDFDict && hasSigFieldInTree(kidDict, visited, depth + 1)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  let hasSigField = false;
+  const sigVisited = new Set<PDFDict>();
+  for (let i = 0; i < fieldsArr.size(); i++) {
+    const fieldDict = resolvePdfObj(cleanDoc, fieldsArr.get(i));
+    if (fieldDict instanceof PDFDict && hasSigFieldInTree(fieldDict, sigVisited, 0)) {
+      hasSigField = true;
+      break;
+    }
+  }
+
+  if (hasSigField) {
+    if (!acroForm.get(PDFName.of('SigFlags')) && srcAcroForm instanceof PDFDict) {
+      const srcSigFlags = resolvePdfObj(srcDoc, srcAcroForm.get(PDFName.of('SigFlags')));
+      if (srcSigFlags instanceof PDFNumber) {
+        acroForm.set(PDFName.of('SigFlags'), PDFNumber.of(srcSigFlags.asNumber()));
+      }
+    }
+  } else {
+    acroForm.delete(PDFName.of('SigFlags'));
   }
 }
 
@@ -496,27 +709,7 @@ async function rebuildCleanPdfWithPdfLib(
     }
   }
 
-  const acroForm = resolvePdfObj(cleanDoc, cleanDoc.catalog.get(PDFName.of('AcroForm')));
-  if (acroForm instanceof PDFDict) {
-    acroForm.delete(PDFName.of('SigFlags'));
-    const fieldsArr = resolvePdfObj(cleanDoc, acroForm.get(PDFName.of('Fields')));
-    if (fieldsArr instanceof PDFArray) {
-      const keptFields: Array<ReturnType<PDFArray['get']>> = [];
-      let strippedSigField = false;
-      for (let i = 0; i < fieldsArr.size(); i++) {
-        const fieldEntry = fieldsArr.get(i);
-        const fieldDict = resolvePdfObj(cleanDoc, fieldEntry);
-        if (fieldDict instanceof PDFDict && getInheritableFieldType(cleanDoc, fieldDict) === 'Sig') {
-          strippedSigField = true;
-          continue;
-        }
-        keptFields.push(fieldEntry);
-      }
-      if (strippedSigField) {
-        acroForm.set(PDFName.of('Fields'), cleanDoc.context.obj(keptFields));
-      }
-    }
-  }
+  reconcileCopiedAcroForm(srcDoc, cleanDoc);
 
   onProgress?.({
     status: 'running',
