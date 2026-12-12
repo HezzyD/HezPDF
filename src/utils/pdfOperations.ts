@@ -4521,9 +4521,11 @@ export function inspectManagedPdfPushbutton(
 }
 
 /**
- * Scans every page's `/Annots` array for `/Subtype /Widget` annotations, walks up `/Parent`
- * (with a max-depth 16 cycle guard) to find each widget's root field `PDFRef`, and ensures
- * every unique root field ref is registered in `/Catalog /AcroForm /Fields`.
+ * Scans every page's `/Annots` array, repairs stale `/P` page back-pointers on annotations
+ * (and always sets `/P` to `page.ref` on `/Subtype /Widget` dicts), walks up `/Parent`
+ * (with a max-depth 16 cycle guard) to find each widget's root field `PDFRef` while keeping
+ * `/Parent` ↔ `/Kids` links consistent, and ensures every unique root field ref is
+ * registered in `/Catalog /AcroForm /Fields`.
  * Leaves `/SigFlags` intact (and sets `SignaturesExist` if absent) whenever any field or kid
  * in `/AcroForm /Fields` has `/FT /Sig`.
  */
@@ -4532,7 +4534,7 @@ export function reconcileUntouchedWidgetsIntoAcroForm(pdfDoc: PDFDocument): void
   const seenRootKeys = new Set<string>();
 
   const findRootFieldRef = (startRef: PDFRef, startDict: PDFDict): PDFRef => {
-    let rootRef: PDFRef = startRef;
+    let currRef: PDFRef = startRef;
     let currDict: PDFDict = startDict;
     const visited = new Set<string>([startRef.toString()]);
     for (let depth = 0; depth < 16; depth++) {
@@ -4542,11 +4544,28 @@ export function reconcileUntouchedWidgetsIntoAcroForm(pdfDoc: PDFDocument): void
       if (visited.has(parentKey)) break;
       const parentObj = pdfDoc.context.lookup(parentRaw);
       if (!(parentObj instanceof PDFDict)) break;
+
+      const kidsObj = pdfDoc.context.lookup(parentObj.get(PDFName.of('Kids')));
+      if (kidsObj instanceof PDFArray) {
+        const currKey = currRef.toString();
+        let hasChild = false;
+        for (let k = 0; k < kidsObj.size(); k++) {
+          const kid = kidsObj.get(k);
+          if (kid instanceof PDFRef && kid.toString() === currKey) {
+            hasChild = true;
+            break;
+          }
+        }
+        if (!hasChild) {
+          kidsObj.push(currRef);
+        }
+      }
+
       visited.add(parentKey);
-      rootRef = parentRaw;
+      currRef = parentRaw;
       currDict = parentObj;
     }
-    return rootRef;
+    return currRef;
   };
 
   const pages = pdfDoc.getPages();
@@ -4555,24 +4574,35 @@ export function reconcileUntouchedWidgetsIntoAcroForm(pdfDoc: PDFDocument): void
     if (!(annotsArr instanceof PDFArray)) continue;
     for (let i = 0; i < annotsArr.size(); i++) {
       const entry = annotsArr.get(i);
-      let widgetDict: PDFDict | undefined;
+      let annotDict: PDFDict | undefined;
       let rootRef: PDFRef | undefined;
       if (entry instanceof PDFRef) {
         const looked = pdfDoc.context.lookup(entry);
         if (looked instanceof PDFDict) {
-          widgetDict = looked;
+          annotDict = looked;
         }
       } else if (entry instanceof PDFDict) {
-        widgetDict = entry;
+        annotDict = entry;
       }
-      if (!widgetDict) continue;
-      const subtype = pdfDoc.context.lookup(widgetDict.get(PDFName.of('Subtype')));
+      if (!annotDict) continue;
+
+      const existingP = annotDict.get(PDFName.of('P'));
+      if (
+        existingP !== undefined &&
+        (!(existingP instanceof PDFRef) || existingP.toString() !== page.ref.toString())
+      ) {
+        annotDict.set(PDFName.of('P'), page.ref);
+      }
+
+      const subtype = pdfDoc.context.lookup(annotDict.get(PDFName.of('Subtype')));
       if (!(subtype instanceof PDFName) || subtype.decodeText() !== 'Widget') continue;
 
+      annotDict.set(PDFName.of('P'), page.ref);
+
       if (entry instanceof PDFRef) {
-        rootRef = findRootFieldRef(entry, widgetDict);
+        rootRef = findRootFieldRef(entry, annotDict);
       } else {
-        const parentRaw = widgetDict.get(PDFName.of('Parent'));
+        const parentRaw = annotDict.get(PDFName.of('Parent'));
         if (parentRaw instanceof PDFRef) {
           const parentObj = pdfDoc.context.lookup(parentRaw);
           if (parentObj instanceof PDFDict) {
