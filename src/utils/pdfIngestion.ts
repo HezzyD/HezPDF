@@ -170,6 +170,76 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
       return undefined;
     };
 
+    const STRUCTURAL_FF_MASK = (1 << 16) | (1 << 15) | (1 << 17);
+    const getResolvedFieldFlags = (dict: PDFDict): number => {
+      let baseFlags: number | undefined;
+      let structuralBits = 0;
+      let curr: PDFDict | undefined = dict;
+      const visited = new Set<PDFDict>();
+      let depth = 0;
+      while (curr && !visited.has(curr) && depth < 16) {
+        visited.add(curr);
+        const directFf = resolve(curr.get(PDFName.of('Ff')));
+        const numFf = directFf instanceof PDFNumber ? directFf.asNumber() : undefined;
+        if (numFf !== undefined) {
+          if (baseFlags === undefined) {
+            baseFlags = numFf;
+          }
+          structuralBits |= numFf & STRUCTURAL_FF_MASK;
+        }
+        const parent = resolve(curr.get(PDFName.of('Parent')));
+        curr = parent instanceof PDFDict ? parent : undefined;
+        depth++;
+      }
+      return (baseFlags ?? 0) | structuralBits;
+    };
+
+    const actionObjHasJavaScript = (actionVal: unknown, depth = 0): boolean => {
+      if (depth > 6) return false;
+      const resolvedAction = resolve(actionVal);
+      if (resolvedAction instanceof PDFArray) {
+        for (let i = 0; i < resolvedAction.size(); i++) {
+          if (actionObjHasJavaScript(resolvedAction.get(i), depth + 1)) return true;
+        }
+        return false;
+      }
+      if (!(resolvedAction instanceof PDFDict)) return false;
+      const actionType = readNameStr(resolvedAction.get(PDFName.of('S')));
+      if (actionType === 'JavaScript' || resolvedAction.get(PDFName.of('JS')) !== undefined) {
+        return true;
+      }
+      const nextVal = resolvedAction.get(PDFName.of('Next'));
+      if (nextVal !== undefined && actionObjHasJavaScript(nextVal, depth + 1)) {
+        return true;
+      }
+      return false;
+    };
+
+    const widgetHasJavaScriptAction = (widgetDict: PDFDict): boolean => {
+      let curr: PDFDict | undefined = widgetDict;
+      const visited = new Set<PDFDict>();
+      let depth = 0;
+      while (curr && !visited.has(curr) && depth < 16) {
+        visited.add(curr);
+        const mainAction = curr.get(PDFName.of('A'));
+        if (mainAction !== undefined && actionObjHasJavaScript(mainAction)) {
+          return true;
+        }
+        const aaObj = resolve(curr.get(PDFName.of('AA')));
+        if (aaObj instanceof PDFDict) {
+          for (const [, val] of aaObj.entries()) {
+            if (actionObjHasJavaScript(val)) {
+              return true;
+            }
+          }
+        }
+        const parent = resolve(curr.get(PDFName.of('Parent')));
+        curr = parent instanceof PDFDict ? parent : undefined;
+        depth++;
+      }
+      return false;
+    };
+
     const getFullQualifiedFieldName = (dict: PDFDict): string => {
       const parts: string[] = [];
       const visited = new Set<PDFDict>();
@@ -1331,7 +1401,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
           const defaultVal = decodePdfTextNormalized(getInheritable(dict, 'DV'));
           const tooltipVal = decodePdfTextNormalized(getInheritable(dict, 'TU'));
           const mappingNameVal = decodePdfTextNormalized(getInheritable(dict, 'TM'));
-          const ffFlags = readOptionalNumber(getInheritable(dict, 'Ff')) ?? 0;
+          const ffFlags = getResolvedFieldFlags(dict);
 
           const mkDict = resolve(dict.get(PDFName.of('MK')));
           let mkBorderHex: string | null = null;
@@ -1566,6 +1636,8 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
                   }),
                   createdAt: baseTime + seq,
                 };
+              } else if (widgetHasJavaScriptAction(dict)) {
+                hasCustomFormJs = true;
               }
             } else {
               const isRadio = Boolean(ffFlags & (1 << 15));

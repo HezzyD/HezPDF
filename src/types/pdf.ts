@@ -257,10 +257,16 @@ export interface FormValidationRule {
   includeMax?: boolean;
 }
 
-export interface FormCalculationRule {
-  op: 'SUM' | 'AVG' | 'PRD' | 'MIN' | 'MAX';
-  sourceFieldNames: string[];
-}
+export type FormCalculationRule =
+  | {
+      op: 'SUM' | 'AVG' | 'PRD' | 'MIN' | 'MAX';
+      sourceFieldNames: string[];
+    }
+  | {
+      op: 'EXPR';
+      expression: string;
+      sourceFieldNames: string[];
+    };
 
 export interface FormRawAaScripts {
   F?: string;

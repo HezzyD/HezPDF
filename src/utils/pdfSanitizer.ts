@@ -134,7 +134,8 @@ function stripPageDangerousActions(doc: PDFDocument, page: ReturnType<PDFDocumen
   // Strip page-level Additional Actions (/AA) that can carry JavaScript triggers
   page.node.delete(PDFName.of('AA'));
 
-  // Strip digital signature widgets (/Subtype /Widget with /FT /Sig) plus /AA and /A /JavaScript actions on /Annots
+  // Strip digital signature widgets (/Subtype /Widget with /FT /Sig), plus /AA and /A /JavaScript actions on non-widget /Annots.
+  // Form widgets (/Subtype /Widget) keep /AA and /A intact because HezPDF never executes untrusted JS and needs them for AF* format/calc ingestion and lossless save.
   const annotsArr = resolvePdfObj(doc, page.node.get(PDFName.of('Annots')));
   if (annotsArr instanceof PDFArray) {
     const keptAnnots: Array<ReturnType<PDFArray['get']>> = [];
@@ -148,10 +149,15 @@ function stripPageDangerousActions(doc: PDFDocument, page: ReturnType<PDFDocumen
           removedAny = true;
           continue;
         }
-        annotDict.delete(PDFName.of('AA'));
-        const primaryAction = annotDict.get(PDFName.of('A'));
-        if (primaryAction && isJavaScriptActionDict(doc, primaryAction)) {
-          annotDict.delete(PDFName.of('A'));
+        const subtype = resolvePdfObj(doc, annotDict.get(PDFName.of('Subtype')));
+        const isWidget =
+          subtype instanceof PDFName && subtype.decodeText().replace(/^\//, '') === 'Widget';
+        if (!isWidget) {
+          annotDict.delete(PDFName.of('AA'));
+          const primaryAction = annotDict.get(PDFName.of('A'));
+          if (primaryAction && isJavaScriptActionDict(doc, primaryAction)) {
+            annotDict.delete(PDFName.of('A'));
+          }
         }
       }
       keptAnnots.push(entry);
