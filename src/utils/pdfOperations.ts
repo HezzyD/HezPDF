@@ -6380,7 +6380,10 @@ export async function writeAcroFormFieldsToPdf(
   });
 
   reconcileUntouchedWidgetsIntoAcroForm(pdfDoc);
-  form.acroForm.dict.set(PDFName.of('NeedAppearances'), PDFBool.True);
+  // Managed fields already have fresh /AP streams generated above; setting /NeedAppearances true
+  // causes Foxit and PDFium to regenerate (and blank out) untouched /AP-only widgets such as
+  // icon/artwork pushbuttons that have no /MK dictionary.
+  form.acroForm.dict.delete(PDFName.of('NeedAppearances'));
   const totalDistinctFields =
     fieldByName.size +
     checkBoxByName.size +
