@@ -597,6 +597,7 @@ export async function mergeExternalPdf(
     targetDoc.insertPage(insertIndex, page);
     insertIndex += 1;
   });
+  reconcileUntouchedWidgetsIntoAcroForm(targetDoc);
 
   return {
     bytes: await targetDoc.save({ useObjectStreams: false, updateFieldAppearances: false }),
@@ -644,6 +645,7 @@ export async function mergeExternalPdfsAtPosition(
     insertedCounts.push(copiedPages.length);
     totalInserted += copiedPages.length;
   }
+  reconcileUntouchedWidgetsIntoAcroForm(targetDoc);
 
   return {
     bytes: await targetDoc.save({ useObjectStreams: false, updateFieldAppearances: false }),
@@ -692,6 +694,7 @@ export async function extractPdfPages(pdfBytes: Uint8Array, pageNumbers: number[
   const outDoc = await PDFDocument.create({ updateMetadata: false });
   const copied = await outDoc.copyPages(sourceDoc, validIndices);
   copied.forEach((p) => outDoc.addPage(p));
+  reconcileUntouchedWidgetsIntoAcroForm(outDoc);
   return outDoc.save({ useObjectStreams: true, updateFieldAppearances: false });
 }
 
@@ -722,6 +725,7 @@ export async function reorderPdfPages(
   const outDoc = await PDFDocument.create({ updateMetadata: false });
   const copied = await outDoc.copyPages(sourceDoc, zeroIndices);
   copied.forEach((p) => outDoc.addPage(p));
+  reconcileUntouchedWidgetsIntoAcroForm(outDoc);
   return outDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
 }
 
@@ -4517,6 +4521,142 @@ export function inspectManagedPdfPushbutton(
 }
 
 /**
+ * Scans every page's `/Annots` array for `/Subtype /Widget` annotations, walks up `/Parent`
+ * (with a max-depth 16 cycle guard) to find each widget's root field `PDFRef`, and ensures
+ * every unique root field ref is registered in `/Catalog /AcroForm /Fields`.
+ * Leaves `/SigFlags` intact (and sets `SignaturesExist` if absent) whenever any field or kid
+ * in `/AcroForm /Fields` has `/FT /Sig`.
+ */
+export function reconcileUntouchedWidgetsIntoAcroForm(pdfDoc: PDFDocument): void {
+  const rootRefs: PDFRef[] = [];
+  const seenRootKeys = new Set<string>();
+
+  const findRootFieldRef = (startRef: PDFRef, startDict: PDFDict): PDFRef => {
+    let rootRef: PDFRef = startRef;
+    let currDict: PDFDict = startDict;
+    const visited = new Set<string>([startRef.toString()]);
+    for (let depth = 0; depth < 16; depth++) {
+      const parentRaw = currDict.get(PDFName.of('Parent'));
+      if (!(parentRaw instanceof PDFRef)) break;
+      const parentKey = parentRaw.toString();
+      if (visited.has(parentKey)) break;
+      const parentObj = pdfDoc.context.lookup(parentRaw);
+      if (!(parentObj instanceof PDFDict)) break;
+      visited.add(parentKey);
+      rootRef = parentRaw;
+      currDict = parentObj;
+    }
+    return rootRef;
+  };
+
+  const pages = pdfDoc.getPages();
+  for (const page of pages) {
+    const annotsArr = page.node.Annots();
+    if (!(annotsArr instanceof PDFArray)) continue;
+    for (let i = 0; i < annotsArr.size(); i++) {
+      const entry = annotsArr.get(i);
+      let widgetDict: PDFDict | undefined;
+      let rootRef: PDFRef | undefined;
+      if (entry instanceof PDFRef) {
+        const looked = pdfDoc.context.lookup(entry);
+        if (looked instanceof PDFDict) {
+          widgetDict = looked;
+        }
+      } else if (entry instanceof PDFDict) {
+        widgetDict = entry;
+      }
+      if (!widgetDict) continue;
+      const subtype = pdfDoc.context.lookup(widgetDict.get(PDFName.of('Subtype')));
+      if (!(subtype instanceof PDFName) || subtype.decodeText() !== 'Widget') continue;
+
+      if (entry instanceof PDFRef) {
+        rootRef = findRootFieldRef(entry, widgetDict);
+      } else {
+        const parentRaw = widgetDict.get(PDFName.of('Parent'));
+        if (parentRaw instanceof PDFRef) {
+          const parentObj = pdfDoc.context.lookup(parentRaw);
+          if (parentObj instanceof PDFDict) {
+            rootRef = findRootFieldRef(parentRaw, parentObj);
+          }
+        }
+      }
+      if (!rootRef) continue;
+      const key = rootRef.toString();
+      if (!seenRootKeys.has(key)) {
+        seenRootKeys.add(key);
+        rootRefs.push(rootRef);
+      }
+    }
+  }
+
+  if (rootRefs.length === 0) return;
+
+  const existingAcroForm = pdfDoc.context.lookup(pdfDoc.catalog.get(PDFName.of('AcroForm')));
+  let acroFormDict: PDFDict;
+  if (existingAcroForm instanceof PDFDict) {
+    acroFormDict = existingAcroForm;
+  } else {
+    acroFormDict = pdfDoc.context.obj({});
+    pdfDoc.catalog.set(PDFName.of('AcroForm'), acroFormDict);
+  }
+
+  const existingFields = pdfDoc.context.lookup(acroFormDict.get(PDFName.of('Fields')));
+  let fieldsArr: PDFArray;
+  if (existingFields instanceof PDFArray) {
+    fieldsArr = existingFields;
+  } else {
+    fieldsArr = pdfDoc.context.obj([]);
+    acroFormDict.set(PDFName.of('Fields'), fieldsArr);
+  }
+
+  const existingFieldKeys = new Set<string>();
+  for (let i = 0; i < fieldsArr.size(); i++) {
+    const item = fieldsArr.get(i);
+    if (item instanceof PDFRef) {
+      existingFieldKeys.add(item.toString());
+    }
+  }
+
+  for (const ref of rootRefs) {
+    const key = ref.toString();
+    if (!existingFieldKeys.has(key)) {
+      fieldsArr.push(ref);
+      existingFieldKeys.add(key);
+    }
+  }
+
+  const hasSigInFieldTree = (dict: PDFDict, visited: Set<PDFDict>, depth: number): boolean => {
+    if (depth > 16 || visited.has(dict)) return false;
+    visited.add(dict);
+    const ftObj = pdfDoc.context.lookup(dict.get(PDFName.of('FT')));
+    if (ftObj instanceof PDFName && ftObj.decodeText() === 'Sig') return true;
+    const kidsObj = pdfDoc.context.lookup(dict.get(PDFName.of('Kids')));
+    if (kidsObj instanceof PDFArray) {
+      for (let i = 0; i < kidsObj.size(); i++) {
+        const kidObj = pdfDoc.context.lookup(kidsObj.get(i));
+        if (kidObj instanceof PDFDict && hasSigInFieldTree(kidObj, visited, depth + 1)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  let hasSigField = false;
+  const sigVisited = new Set<PDFDict>();
+  for (let i = 0; i < fieldsArr.size(); i++) {
+    const fieldObj = pdfDoc.context.lookup(fieldsArr.get(i));
+    if (fieldObj instanceof PDFDict && hasSigInFieldTree(fieldObj, sigVisited, 0)) {
+      hasSigField = true;
+      break;
+    }
+  }
+  if (hasSigField && !acroFormDict.get(PDFName.of('SigFlags'))) {
+    acroFormDict.set(PDFName.of('SigFlags'), PDFNumber.of(1));
+  }
+}
+
+/**
  * Writes interactive form field annotations (`form-textfield`, `form-checkbox`, `form-radio`,
  * `form-dropdown`, `form-listbox`, `form-button`) as native interactive PDF AcroForm widget fields,
  * preserving widget `/Annots` order and per-page `/Tabs` order.
@@ -4705,6 +4845,7 @@ export async function writeAcroFormFieldsToPdf(
     listboxFields.length +
     buttonFields.length;
   if (totalFormFields === 0) {
+    reconcileUntouchedWidgetsIntoAcroForm(pdfDoc);
     log('No form field annotations to write to AcroForm');
     return;
   }
@@ -6208,6 +6349,7 @@ export async function writeAcroFormFieldsToPdf(
     }
   });
 
+  reconcileUntouchedWidgetsIntoAcroForm(pdfDoc);
   form.acroForm.dict.set(PDFName.of('NeedAppearances'), PDFBool.True);
   const totalDistinctFields =
     fieldByName.size +
