@@ -15547,7 +15547,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 return rawMeasure;
               })()
             : isButtonField
-            ? annot.formField?.buttonCaption ?? 'Button'
+            ? annot.formField?.buttonCaption ?? ''
             : isDropdownField
             ? (() => {
                 const rawVal = annot.text || annot.formField?.defaultValue || '';
@@ -15776,8 +15776,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 : boxShadowStyle,
             };
           } else if (isButtonField) {
-            // 1D. Clickable Pushbuttons in Fill Mode: crisp tactile button appearance
-            const useNeutralFallback = !hasAuthorFormFill && !hasAuthorFormBorder;
+            // 1D. Clickable Pushbuttons in Fill Mode: transparent hotspot when unstyled & uncaptioned, crisp tactile button otherwise
+            const buttonCaptionTrimmed = (annot.formField?.buttonCaption ?? '').trim();
+            const isTransparentHotspotButton =
+              !hasAuthorFormFill && !hasAuthorFormBorder && !buttonCaptionTrimmed;
+            const useNeutralFallback =
+              !hasAuthorFormFill && !hasAuthorFormBorder && !isTransparentHotspotButton;
             formFieldStyleOverrides = {
               display: 'flex',
               alignItems: 'center',
@@ -15810,11 +15814,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 : isFormFieldFocused
                 ? `0 0 0 2px ${
                     toRgba(tempFormFieldColor, 0.32 * opacity) || 'rgba(59, 130, 246, 0.32)'
-                  }, 0 1px 2px rgba(15, 23, 42, 0.08)`
+                  }${isTransparentHotspotButton ? '' : ', 0 1px 2px rgba(15, 23, 42, 0.08)'}`
                 : useNeutralFallback
                 ? '0 1px 2px rgba(15, 23, 42, 0.08)'
                 : isFormFieldHovered
-                ? '0 0 0 1px rgba(15, 23, 42, 0.22)'
+                ? isTransparentHotspotButton
+                  ? `0 0 0 1px ${
+                      toRgba(tempFormFieldColor, 0.45 * opacity) || 'rgba(59, 130, 246, 0.45)'
+                    }`
+                  : '0 0 0 1px rgba(15, 23, 42, 0.22)'
                 : 'none',
               outline: 'none',
             };
@@ -17285,7 +17293,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
             {isButtonField && (() => {
               const isReadOnly = Boolean(annot.formField?.readOnly);
-              const caption = annot.formField?.buttonCaption ?? 'Button';
+              const caption = annot.formField?.buttonCaption ?? '';
               const actionType = annot.formField?.buttonActionType || 'none';
               const resolvedFontFamily = resolveCanvasFontFamily(annot.style.fontFamily);
               const resolvedFontSizePx = formFontSizePt * scale;
