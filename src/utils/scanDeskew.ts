@@ -1057,7 +1057,7 @@ export async function straightenPdfPage(
 
   const nextPdfBytes = options?.skipPdfSave
     ? new Uint8Array(0)
-    : await pdfDoc.save({ useObjectStreams: false });
+    : await pdfDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
   const pdfSaveMs = Math.round(performance.now() - tPdfStart);
 
   if (!options?.returnCanvas) {
@@ -1118,7 +1118,7 @@ export async function restorePdfPagesFromSnapshot(
     curDoc.removePage(targetIndex + 1);
   });
 
-  return curDoc.save({ useObjectStreams: false });
+  return curDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
 }
 
 /**

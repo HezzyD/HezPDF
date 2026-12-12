@@ -2016,7 +2016,10 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
       }
     }
 
-    const cleanedBytes = await pdfDoc.save({ useObjectStreams: false });
+    const cleanedBytes = await pdfDoc.save({
+      useObjectStreams: false,
+      updateFieldAppearances: false,
+    });
     return {
       cleanedBytes,
       ingestedAnnotations: ingested,

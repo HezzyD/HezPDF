@@ -1319,7 +1319,7 @@ export async function exportIndividualPdfs(
         for (let i = 0; i < copiedPages.length; i++) {
           outDoc.addPage(copiedPages[i]);
         }
-        return outDoc.save({ useObjectStreams: false });
+        return outDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
       }
       return extractPdfPages(fallbackBytes, pages);
     };

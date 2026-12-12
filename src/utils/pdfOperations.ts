@@ -575,7 +575,7 @@ export async function insertBlankPdfPage(
   const pdfDoc = await loadNormalizedPdfDocument(pdfBytes);
   const insertIndex = position === 'before' ? Math.max(0, targetPageNumber - 1) : targetPageNumber;
   pdfDoc.insertPage(insertIndex, [width, height]);
-  return pdfDoc.save({ useObjectStreams: false });
+  return pdfDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
 }
 
 /**
@@ -599,7 +599,7 @@ export async function mergeExternalPdf(
   });
 
   return {
-    bytes: await targetDoc.save({ useObjectStreams: false }),
+    bytes: await targetDoc.save({ useObjectStreams: false, updateFieldAppearances: false }),
     insertedCount: copiedPages.length,
   };
 }
@@ -646,7 +646,7 @@ export async function mergeExternalPdfsAtPosition(
   }
 
   return {
-    bytes: await targetDoc.save({ useObjectStreams: false }),
+    bytes: await targetDoc.save({ useObjectStreams: false, updateFieldAppearances: false }),
     insertedCounts,
     totalInserted,
     targetTotalBefore,
@@ -671,7 +671,7 @@ export async function deletePdfPages(pdfBytes: Uint8Array, pageNumbers: number[]
     pdfDoc.removePage(pNum - 1);
   });
 
-  return pdfDoc.save({ useObjectStreams: false });
+  return pdfDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
 }
 
 /**
@@ -692,7 +692,7 @@ export async function extractPdfPages(pdfBytes: Uint8Array, pageNumbers: number[
   const outDoc = await PDFDocument.create({ updateMetadata: false });
   const copied = await outDoc.copyPages(sourceDoc, validIndices);
   copied.forEach((p) => outDoc.addPage(p));
-  return outDoc.save({ useObjectStreams: true });
+  return outDoc.save({ useObjectStreams: true, updateFieldAppearances: false });
 }
 
 /**
@@ -722,7 +722,7 @@ export async function reorderPdfPages(
   const outDoc = await PDFDocument.create({ updateMetadata: false });
   const copied = await outDoc.copyPages(sourceDoc, zeroIndices);
   copied.forEach((p) => outDoc.addPage(p));
-  return outDoc.save({ useObjectStreams: false });
+  return outDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
 }
 
 function drawPdfLineCap(
@@ -4299,7 +4299,7 @@ export async function flattenAnnotationsToPdf(
   }
 
   log('All annotations flattened; serializing output PDF bytes');
-  return pdfDoc.save({ useObjectStreams: false });
+  return pdfDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
 }
 
 export interface InspectedPdfPushbutton {
@@ -4826,6 +4826,8 @@ export async function writeAcroFormFieldsToPdf(
       daString: string;
       font: PDFFont;
       primaryConfig?: FormFieldConfig;
+      primaryRawText: string;
+      sanitizedRawText: string;
     }
   >();
 
@@ -4882,7 +4884,14 @@ export async function writeAcroFormFieldsToPdf(
         usedNames.add(uniqueSafeName);
         textField = form.createTextField(uniqueSafeName);
       }
-      entry = { textField, daString, font: activePdfFont, primaryConfig: annot.formField };
+      entry = {
+        textField,
+        daString,
+        font: activePdfFont,
+        primaryConfig: annot.formField,
+        primaryRawText: '',
+        sanitizedRawText: '',
+      };
       fieldByName.set(resolvedName, entry);
     }
 
@@ -4943,6 +4952,8 @@ export async function writeAcroFormFieldsToPdf(
       if (maxLen > 0 && sanitizedVal.length > maxLen) {
         sanitizedVal = sanitizedVal.slice(0, maxLen);
       }
+      entry.primaryRawText = rawVal;
+      entry.sanitizedRawText = sanitizedVal;
       if (sanitizedVal.length > 0) {
         try {
           textField.setText(sanitizedVal);
@@ -5364,10 +5375,22 @@ export async function writeAcroFormFieldsToPdf(
     }
   }
 
-  try {
-    form.updateFieldAppearances(helvetica);
-  } catch (err) {
-    log(`Warning: form.updateFieldAppearances fallback (${String(err)})`);
+  // Generate appearances strictly for managed checkboxes and radio groups BEFORE post-processing
+  // custom exportValue, /MK /CA markStyle, transparent /BC /BG, and /BS borders — never touch
+  // unmanaged fields remaining in form.getFields() (such as /FT /Sig or /AP-only buttons).
+  for (const [fName, { checkBox }] of checkBoxByName.entries()) {
+    try {
+      checkBox.defaultUpdateAppearances();
+    } catch (err) {
+      log(`Warning: checkbox appearance fallback for "${fName}" (${String(err)})`);
+    }
+  }
+  for (const [fName, { radioGroup }] of radioGroupByName.entries()) {
+    try {
+      radioGroup.defaultUpdateAppearances();
+    } catch (err) {
+      log(`Warning: radio group appearance fallback for "${fName}" (${String(err)})`);
+    }
   }
 
   // Post-process checkbox and radio widgets to apply custom exportValue, /DV, /MK /CA markStyle, and strip default /BC /BG when transparent
@@ -5998,7 +6021,10 @@ export async function writeAcroFormFieldsToPdf(
     }
   };
 
-  for (const [fName, { textField, daString, font, primaryConfig }] of fieldByName.entries()) {
+  for (const [
+    fName,
+    { textField, daString, font, primaryConfig, primaryRawText, sanitizedRawText },
+  ] of fieldByName.entries()) {
     fontDict.set(PDFName.of(font.name), font.ref);
     textField.acroField.dict.set(PDFName.of('DA'), PDFString.of(daString));
     const mergedFf = mergeFieldFlags(
@@ -6008,6 +6034,53 @@ export async function writeAcroFormFieldsToPdf(
     );
     textField.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
     applyFieldAaScripts(fName, textField.ref, textField.acroField.dict, primaryConfig);
+
+    // Generate /AP strictly for this managed text field. When a formatRule is active, temporarily
+    // bake the formatted display string into /AP while restoring the clean raw /V value afterwards.
+    try {
+      const formatRule = primaryConfig?.formatRule;
+      const canFormat =
+        Boolean(formatRule && formatRule.kind !== 'none') &&
+        !primaryConfig?.password &&
+        primaryRawText.trim().length > 0;
+      const formattedDisplay = canFormat
+        ? formatFormFieldValue(primaryRawText, formatRule)
+        : '';
+      const sanitizedFormatted =
+        formattedDisplay.length > 0
+          ? sanitizePdfWinAnsiText(
+              primaryConfig?.multiline
+                ? formattedDisplay
+                : formattedDisplay.replace(/\r?\n/g, ' '),
+              font,
+              false
+            )
+          : '';
+      const shouldTempFormat =
+        sanitizedFormatted.length > 0 && sanitizedFormatted !== sanitizedRawText;
+      const prevV = shouldTempFormat
+        ? textField.acroField.dict.get(PDFName.of('V'))
+        : undefined;
+      if (shouldTempFormat) {
+        textField.acroField.dict.set(
+          PDFName.of('V'),
+          PDFHexString.fromText(sanitizedFormatted)
+        );
+      }
+      try {
+        textField.defaultUpdateAppearances(font);
+      } finally {
+        if (shouldTempFormat) {
+          if (prevV !== undefined) {
+            textField.acroField.dict.set(PDFName.of('V'), prevV);
+          } else {
+            textField.acroField.dict.delete(PDFName.of('V'));
+          }
+        }
+      }
+    } catch (err) {
+      log(`Warning: text field appearance fallback for "${fName}" (${String(err)})`);
+    }
   }
   for (const [fName, { checkBox, widgetsMeta }] of checkBoxByName.entries()) {
     const primaryConfig = widgetsMeta[0]?.annot.formField;
@@ -6039,6 +6112,11 @@ export async function writeAcroFormFieldsToPdf(
     );
     field.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
     applyFieldAaScripts(fName, field.ref, field.acroField.dict, primaryConfig);
+    try {
+      field.defaultUpdateAppearances(font);
+    } catch (err) {
+      log(`Warning: choice field appearance fallback for "${fName}" (${String(err)})`);
+    }
   }
   for (const [fName, { button, daString, font, primaryConfig }] of buttonByName.entries()) {
     fontDict.set(PDFName.of(font.name), font.ref);
@@ -6050,6 +6128,11 @@ export async function writeAcroFormFieldsToPdf(
     );
     button.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
     applyFieldAaScripts(fName, button.ref, button.acroField.dict, primaryConfig);
+    try {
+      button.defaultUpdateAppearances(font);
+    } catch (err) {
+      log(`Warning: button appearance fallback for "${fName}" (${String(err)})`);
+    }
   }
 
   // Rebuild /AcroForm /CO calculation order array

@@ -287,7 +287,7 @@ export async function buildNativePrintPdfBytes(
 
     if (signal.aborted) return null;
 
-    let vectorSourceBytes = await subsetPdf.save();
+    let vectorSourceBytes = await subsetPdf.save({ updateFieldAppearances: false });
     if (remappedAnnots.length > 0) {
       vectorSourceBytes = await flattenAnnotationsToPdf(
         vectorSourceBytes,
@@ -526,7 +526,7 @@ export async function buildNativePrintPdfBytes(
             rotate: degrees(90),
           });
         }
-        const normBytes = await normDoc.save();
+        const normBytes = await normDoc.save({ updateFieldAppearances: false });
         const reloadedNorm = await PDFDocument.load(normBytes, { ignoreEncryption: true });
         uprightSourcePage = reloadedNorm.getPage(0);
       }
@@ -672,7 +672,7 @@ export async function buildNativePrintPdfBytes(
     }
 
     if (signal.aborted) return null;
-    const pdfBytes = await outPdf.save();
+    const pdfBytes = await outPdf.save({ updateFieldAppearances: false });
     return {
       pdfBytes,
       firstPaperWIn,
@@ -1085,7 +1085,7 @@ export async function buildNativePrintPdfBytes(
   }
 
   if (signal.aborted) return null;
-  const pdfBytes = await outPdf.save();
+  const pdfBytes = await outPdf.save({ updateFieldAppearances: false });
   return {
     pdfBytes,
     firstPaperWIn,
