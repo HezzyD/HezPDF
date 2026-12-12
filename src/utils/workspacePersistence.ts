@@ -9,6 +9,7 @@ import {
   OcrResultBlock,
   PageDimension,
   PageQueue,
+  PageTabOrderMode,
   PdfAnnotation,
   PdfDocumentTab,
   PrintHistoryEntry,
@@ -58,6 +59,12 @@ export interface StoredTabState {
   distanceScale: DistanceScale;
   measureSettings: MeasureSettings;
   hasEmbeddedHez?: boolean;
+  pageTabOrders?: Record<number, PageTabOrderMode>;
+  calculationOrder?: string[];
+  hasCustomFormJs?: boolean;
+  customJsBannerDismissed?: boolean;
+  hasXfaForm?: boolean;
+  xfaBannerDismissed?: boolean;
   viewMode?: DocumentViewMode;
   viewModeUserOverridden?: boolean;
   previousViewMode?: 'default' | 'blueprint';
@@ -166,6 +173,16 @@ export function extractTabStateForStorage(
     distanceScale: tab.distanceScale,
     measureSettings: tab.measureSettings,
     hasEmbeddedHez: tab.hasEmbeddedHez,
+    ...(tab.pageTabOrders && Object.keys(tab.pageTabOrders).length > 0
+      ? { pageTabOrders: tab.pageTabOrders }
+      : {}),
+    ...(tab.calculationOrder && tab.calculationOrder.length > 0
+      ? { calculationOrder: tab.calculationOrder }
+      : {}),
+    ...(tab.hasCustomFormJs ? { hasCustomFormJs: true } : {}),
+    ...(tab.customJsBannerDismissed ? { customJsBannerDismissed: true } : {}),
+    ...(tab.hasXfaForm ? { hasXfaForm: true } : {}),
+    ...(tab.xfaBannerDismissed ? { xfaBannerDismissed: true } : {}),
     viewMode: tab.viewMode,
     viewModeUserOverridden: tab.viewModeUserOverridden,
     previousViewMode: tab.previousViewMode,
@@ -373,6 +390,16 @@ export async function loadPersistedWorkspace(): Promise<PersistedWorkspaceSnapsh
             distanceScale: st.distanceScale,
             measureSettings: st.measureSettings,
             hasEmbeddedHez: st.hasEmbeddedHez,
+            ...(st.pageTabOrders && typeof st.pageTabOrders === 'object'
+              ? { pageTabOrders: st.pageTabOrders }
+              : {}),
+            ...(Array.isArray(st.calculationOrder) && st.calculationOrder.length > 0
+              ? { calculationOrder: st.calculationOrder }
+              : {}),
+            ...(st.hasCustomFormJs ? { hasCustomFormJs: true } : {}),
+            ...(st.customJsBannerDismissed ? { customJsBannerDismissed: true } : {}),
+            ...(st.hasXfaForm ? { hasXfaForm: true } : {}),
+            ...(st.xfaBannerDismissed ? { xfaBannerDismissed: true } : {}),
             viewMode:
               st.viewMode === 'default' || st.viewMode === 'blueprint' || st.viewMode === 'form'
                 ? st.viewMode

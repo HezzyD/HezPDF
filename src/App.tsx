@@ -3459,8 +3459,7 @@ export default function App() {
     }
     const existingTab = docTabsRef.current.find((t) => t.id === activeDocTabId);
     const scrollEntry = tabScrollMapRef.current[activeDocTabId] || { left: 0, top: 0 };
-    const updatedTab: PdfDocumentTab = {
-      id: activeDocTabId,
+    const syncPatch: Partial<PdfDocumentTab> = {
       fileName,
       filePath: existingTab?.filePath ?? null,
       originalRawPdfBytes: originalRawPdfBytes || pdfBytes,
@@ -3485,15 +3484,48 @@ export default function App() {
       scrollTop: scrollEntry.top,
       distanceScale,
       measureSettings,
-      hasEmbeddedHez: existingTab?.hasEmbeddedHez,
-      hasHezDistanceScale: existingTab?.hasHezDistanceScale,
       viewMode,
       viewModeUserOverridden,
       previousViewMode,
       formModeOtherMarkupsMode,
-      createdAt: existingTab?.createdAt || Date.now(),
-      updatedAt: Date.now(),
     };
+
+    const mergeIntoTab = (baseTab: PdfDocumentTab | undefined, scrollOverride?: { left: number; top: number }): PdfDocumentTab => ({
+      ...(baseTab || {}),
+      id: activeDocTabId,
+      fileName,
+      filePath: baseTab?.filePath ?? null,
+      originalRawPdfBytes: originalRawPdfBytes || pdfBytes,
+      pdfBytes,
+      annotations,
+      undoStack,
+      redoStack,
+      ocrBlocks,
+      ocrPageMeta,
+      detectedLinesByPage,
+      pageDimensions,
+      importedPageGroups,
+      pageQueues,
+      activePageQueueId,
+      printHistory,
+      printMarginSettings,
+      currentPage,
+      scale,
+      fitMode,
+      zoomMode,
+      scrollLeft: scrollOverride ? scrollOverride.left : scrollEntry.left,
+      scrollTop: scrollOverride ? scrollOverride.top : scrollEntry.top,
+      distanceScale,
+      measureSettings,
+      hasEmbeddedHez: baseTab?.hasEmbeddedHez,
+      hasHezDistanceScale: baseTab?.hasHezDistanceScale,
+      viewMode,
+      viewModeUserOverridden,
+      previousViewMode,
+      formModeOtherMarkupsMode,
+      createdAt: baseTab?.createdAt || Date.now(),
+      updatedAt: Date.now(),
+    });
 
     const tabHeaderOrBytesChanged =
       !existingTab ||
@@ -3505,25 +3537,41 @@ export default function App() {
 
     if (tabHeaderOrBytesChanged) {
       setDocTabs((prev) =>
-        prev.map((t) => (t.id === activeDocTabId ? updatedTab : t))
+        prev.map((t) =>
+          t.id === activeDocTabId
+            ? {
+                ...t,
+                ...syncPatch,
+                filePath: t.filePath ?? null,
+                updatedAt: Date.now(),
+              }
+            : t
+        )
       );
     }
 
     const timer = window.setTimeout(() => {
+      const latestExisting = docTabsRef.current.find((t) => t.id === activeDocTabId);
       if (!tabHeaderOrBytesChanged) {
         const latestScroll = tabScrollMapRef.current[activeDocTabId] || scrollEntry;
-        const finalTab: PdfDocumentTab = {
-          ...updatedTab,
-          scrollLeft: latestScroll.left,
-          scrollTop: latestScroll.top,
-          updatedAt: Date.now(),
-        };
+        const finalTab = mergeIntoTab(latestExisting, latestScroll);
         setDocTabs((prev) =>
-          prev.map((t) => (t.id === activeDocTabId ? finalTab : t))
+          prev.map((t) =>
+            t.id === activeDocTabId
+              ? {
+                  ...t,
+                  ...syncPatch,
+                  filePath: t.filePath ?? null,
+                  scrollLeft: latestScroll.left,
+                  scrollTop: latestScroll.top,
+                  updatedAt: Date.now(),
+                }
+              : t
+          )
         );
         savePersistedTabState(extractTabStateForStorage(finalTab));
       } else {
-        savePersistedTabState(extractTabStateForStorage(updatedTab));
+        savePersistedTabState(extractTabStateForStorage(mergeIntoTab(latestExisting)));
       }
     }, 220);
     return () => window.clearTimeout(timer);
@@ -8006,6 +8054,25 @@ export default function App() {
                           activePageQueueId: stage1ActiveQueueId,
                           printHistory: stage1PrintHistory,
                           printMarginSettings: stage1PrintMargins,
+                          ...(!hasDetachedState &&
+                          hydratedFastHez.project.pageTabOrders &&
+                          Object.keys(hydratedFastHez.project.pageTabOrders).length > 0
+                            ? {
+                                pageTabOrders: {
+                                  ...hydratedFastHez.project.pageTabOrders,
+                                  ...(existingTabStage1.pageTabOrders || {}),
+                                },
+                              }
+                            : {}),
+                          ...(!hasDetachedState &&
+                          hydratedFastHez.project.calculationOrder &&
+                          hydratedFastHez.project.calculationOrder.length > 0 &&
+                          !existingTabStage1.calculationOrder?.length
+                            ? { calculationOrder: hydratedFastHez.project.calculationOrder }
+                            : {}),
+                          ...(!hasDetachedState && hydratedFastHez.project.hasCustomFormJs
+                            ? { hasCustomFormJs: true }
+                            : {}),
                           ...(!hasDetachedState && uModFast?.distanceScale
                             ? { distanceScale: uModFast.distanceScale }
                             : {}),
@@ -8785,6 +8852,9 @@ export default function App() {
                         : {}),
                       ...(!hasDetachedStateCaseC && loadedBg.hasCustomFormJs
                         ? { hasCustomFormJs: true }
+                        : {}),
+                      ...(!hasDetachedStateCaseC && loadedBg.hasXfaForm
+                        ? { hasXfaForm: true }
                         : {}),
                       ...(!hasDetachedStateCaseC && uModBg?.distanceScale
                         ? { distanceScale: uModBg.distanceScale }

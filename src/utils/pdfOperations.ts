@@ -4373,8 +4373,9 @@ export function inspectManagedPdfPushbutton(
     return parts.join('.');
   };
 
-  // Reject custom icon pushbuttons (/MK /I, /RI, /IX)
+  // Reject custom icon pushbuttons (/MK /I, /RI, /IX) and capture /MK /CA caption text
   const mkObj = resolve(dict.get(PDFName.of('MK')));
+  let mkCaption = '';
   if (mkObj instanceof PDFDict) {
     if (
       mkObj.get(PDFName.of('I')) !== undefined ||
@@ -4383,6 +4384,16 @@ export function inspectManagedPdfPushbutton(
     ) {
       return { managed: false, actionType: 'none' };
     }
+    mkCaption = decodeText(mkObj.get(PDFName.of('CA'))).trim();
+  }
+
+  // Reject /AP-only decorative/icon/vector pushbuttons (has /AP appearance with NO /MK /CA caption)
+  // so their baked appearance streams remain 100% untouched in the base PDF.
+  const apObj = resolve(dict.get(PDFName.of('AP')));
+  const hasAppearanceStream =
+    apObj instanceof PDFStream || (apObj instanceof PDFDict && apObj.entries().length > 0);
+  if (hasAppearanceStream && !mkCaption) {
+    return { managed: false, actionType: 'none' };
   }
 
   // Inspect /A and /AA (only allow empty or single supported /A or /AA /U Mouse Up action)

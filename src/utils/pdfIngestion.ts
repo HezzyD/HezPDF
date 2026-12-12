@@ -1592,7 +1592,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
                   ...annotVisibilityFlags,
                   ...widgetBorderMeta,
                   ...widgetAaMeta,
-                  buttonCaption: mkCaStr || fieldVal || 'Button',
+                  buttonCaption: mkCaStr || fieldVal || '',
                   buttonActionType: inspectedBtn.actionType,
                   ...(inspectedBtn.url !== undefined ? { buttonActionUrl: inspectedBtn.url } : {}),
                   ...(inspectedBtn.page !== undefined ? { buttonActionPage: inspectedBtn.page } : {}),
