@@ -4544,6 +4544,37 @@ export async function writeAcroFormFieldsToPdf(
     return undefined;
   };
 
+  const STRUCTURAL_FF_MASK = (1 << 16) | (1 << 15) | (1 << 17);
+  const resolveResolvedFieldFlags = (
+    dict: PDFDict,
+    inheritedFf?: number
+  ): number => {
+    let baseFlags: number | undefined;
+    let structuralBits = inheritedFf !== undefined ? inheritedFf & STRUCTURAL_FF_MASK : 0;
+    let curr: PDFDict | undefined = dict;
+    const visited = new Set<PDFDict>();
+    let depth = 0;
+    while (curr && !visited.has(curr) && depth < 16) {
+      visited.add(curr);
+      const raw = curr.get(PDFName.of('Ff'));
+      if (raw !== undefined) {
+        const lookedUp = pdfDoc.context.lookup(raw);
+        if (lookedUp instanceof PDFNumber) {
+          const numVal = lookedUp.asNumber();
+          if (baseFlags === undefined) {
+            baseFlags = numVal;
+          }
+          structuralBits |= numVal & STRUCTURAL_FF_MASK;
+        }
+      }
+      const parentRaw = curr.get(PDFName.of('Parent'));
+      const parent: unknown = parentRaw ? pdfDoc.context.lookup(parentRaw) : undefined;
+      curr = parent instanceof PDFDict ? parent : undefined;
+      depth++;
+    }
+    return (baseFlags ?? inheritedFf ?? 0) | structuralBits;
+  };
+
   // Returns true ONLY for HezPDF-managed AcroForm field types:
   // Tx, Ch, non-Pushbutton Btn, and managed Pushbuttons (no custom icon /MK /I & empty/supported action).
   // Returns false for Sig, icon/complex-JS Pushbutton Btn, or unknown types.
@@ -4556,8 +4587,7 @@ export async function writeAcroFormFieldsToPdf(
     const ft = ftObj instanceof PDFName ? ftObj.decodeText() : inheritedFt;
     if (ft === 'Tx' || ft === 'Ch') return true;
     if (ft === 'Btn') {
-      const ffObj = resolveInheritableFieldProp(fieldOrWidgetDict, 'Ff');
-      const ff = ffObj instanceof PDFNumber ? ffObj.asNumber() : inheritedFf ?? 0;
+      const ff = resolveResolvedFieldFlags(fieldOrWidgetDict, inheritedFf);
       if (Boolean(ff & (1 << 16))) {
         return inspectManagedPdfPushbutton(fieldOrWidgetDict, pdfDoc, pages).managed;
       }
@@ -4593,7 +4623,9 @@ export async function writeAcroFormFieldsToPdf(
         directFtObj instanceof PDFName ? directFtObj.decodeText() : inheritedFt;
       const directFfObj = pdfDoc.context.lookup(obj.get(PDFName.of('Ff')));
       const effectiveFf =
-        directFfObj instanceof PDFNumber ? directFfObj.asNumber() : inheritedFf;
+        directFfObj instanceof PDFNumber
+          ? directFfObj.asNumber() | ((inheritedFf ?? 0) & STRUCTURAL_FF_MASK)
+          : inheritedFf;
 
       const kidsObj = pdfDoc.context.lookup(obj.get(PDFName.of('Kids')));
       if (kidsObj instanceof PDFArray && kidsObj.size() > 0) {

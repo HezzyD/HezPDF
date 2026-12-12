@@ -142,10 +142,15 @@ function stripPageDangerousActions(
           removedAny = true;
           continue;
         }
-        annotDict.delete(PDFName.of('AA'));
-        const primaryAction = annotDict.get(PDFName.of('A'));
-        if (primaryAction && isJavaScriptActionDict(doc, primaryAction)) {
-          annotDict.delete(PDFName.of('A'));
+        const subtype = resolvePdfObj(doc, annotDict.get(PDFName.of('Subtype')));
+        const isWidget =
+          subtype instanceof PDFName && subtype.decodeText().replace(/^\//, '') === 'Widget';
+        if (!isWidget) {
+          annotDict.delete(PDFName.of('AA'));
+          const primaryAction = annotDict.get(PDFName.of('A'));
+          if (primaryAction && isJavaScriptActionDict(doc, primaryAction)) {
+            annotDict.delete(PDFName.of('A'));
+          }
         }
       }
       keptAnnots.push(entry);

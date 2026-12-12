@@ -1,14 +1,16 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
   Calculator,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Lock,
   Search,
   SlidersHorizontal,
+  XCircle,
 } from 'lucide-react';
 import type {
   FormCalculationRule,
@@ -20,8 +22,10 @@ import type {
 } from '../types/pdf';
 import {
   formatFormFieldValue,
+  formatSimplifiedFieldNameToken,
   generateAcrobatAaScripts,
   isStandardAcrobatScript,
+  validateSimplifiedFieldExpression,
 } from '../utils/formFieldFormatters';
 import { getFormFieldDisplayLabel } from '../utils/savedText';
 import { isFormFieldType } from '../utils/styleCapabilities';
@@ -81,6 +85,7 @@ const CALC_OP_OPTIONS: Array<{ value: '' | FormCalculationRule['op']; label: str
   { value: 'PRD', label: 'Product (PRD)' },
   { value: 'MIN', label: 'Minimum (MIN)' },
   { value: 'MAX', label: 'Maximum (MAX)' },
+  { value: 'EXPR', label: 'Simplified Formula (e.g. (A + B) / C)' },
 ];
 
 /**
@@ -113,6 +118,11 @@ export function getFormatBadgeLabel(rule?: FormFormatRule): string | null {
  */
 export function getCalcBadgeLabel(rule?: FormCalculationRule): string | null {
   if (!rule) return null;
+  if (rule.op === 'EXPR') {
+    return rule.sourceFieldNames.length > 0
+      ? `Formula (${rule.sourceFieldNames.length})`
+      : 'Formula';
+  }
   return `${rule.op} (${rule.sourceFieldNames.length})`;
 }
 
@@ -228,9 +238,23 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
     setMaxDraft((prev) => (parseOptionalNumber(prev) === validationRule?.max ? prev : extMax));
   }, [validationRule?.min, validationRule?.max]);
 
-  // Source field search & /CO disclosure state
+  // Source field search, simplified formula draft, & /CO disclosure state
   const [fieldSearch, setFieldSearch] = useState('');
   const [calcOrderExpanded, setCalcOrderExpanded] = useState(false);
+  const exprInputRef = useRef<HTMLInputElement | null>(null);
+  const externalExpr = calculationRule?.op === 'EXPR' ? calculationRule.expression : '';
+  const [exprDraft, setExprDraft] = useState<string>(externalExpr);
+
+  useEffect(() => {
+    setExprDraft(externalExpr);
+  }, [externalExpr, trimmedSelfName]);
+
+  const exprValidation = useMemo(() => {
+    if (!exprDraft.trim()) {
+      return { valid: false, sourceFieldNames: [] as string[], error: undefined as string | undefined };
+    }
+    return validateSimplifiedFieldExpression(exprDraft);
+  }, [exprDraft]);
 
   const commitFormatRule = (nextRule: FormFormatRule) => {
     const isNumericKind = nextRule.kind === 'number' || nextRule.kind === 'percent';
@@ -365,7 +389,12 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
       // Reflect live draft calculationRule for the currently edited field
       const effectiveRule =
         name === trimmedSelfName ? calculationRule : annot.formField?.calculationRule;
-      if (effectiveRule && effectiveRule.sourceFieldNames.length > 0) {
+      const hasActiveCalc =
+        effectiveRule &&
+        (effectiveRule.op === 'EXPR'
+          ? effectiveRule.expression.trim().length > 0
+          : effectiveRule.sourceFieldNames.length > 0);
+      if (hasActiveCalc && effectiveRule) {
         if (!calcFieldMeta.has(name)) {
           const displayLabel = getFormFieldDisplayLabel({
             tooltip: annot.formField?.tooltip,
@@ -381,10 +410,15 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
       }
     }
     // Also ensure the current field is included if it has a draft calculationRule
+    const currentHasActiveCalc =
+      calculationRule &&
+      (calculationRule.op === 'EXPR'
+        ? calculationRule.expression.trim().length > 0
+        : calculationRule.sourceFieldNames.length > 0);
     if (
       trimmedSelfName &&
+      currentHasActiveCalc &&
       calculationRule &&
-      calculationRule.sourceFieldNames.length > 0 &&
       !calcFieldMeta.has(trimmedSelfName)
     ) {
       const displayLabel = getFormFieldDisplayLabel({
@@ -439,7 +473,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
   };
 
   const handleToggleSourceField = (srcName: string) => {
-    if (!calculationRule) return;
+    if (!calculationRule || calculationRule.op === 'EXPR') return;
     const exists = calculationRule.sourceFieldNames.includes(srcName);
     const nextSources = exists
       ? calculationRule.sourceFieldNames.filter((n) => n !== srcName)
@@ -447,6 +481,45 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
     commitCalculationRule({
       ...calculationRule,
       sourceFieldNames: nextSources,
+    });
+  };
+
+  const handleExprChange = (nextExpr: string) => {
+    setExprDraft(nextExpr);
+    const res = validateSimplifiedFieldExpression(nextExpr);
+    if (res.valid) {
+      commitCalculationRule({
+        op: 'EXPR',
+        expression: nextExpr.trim(),
+        sourceFieldNames: res.sourceFieldNames,
+      });
+    } else if (!nextExpr.trim()) {
+      commitCalculationRule({
+        op: 'EXPR',
+        expression: '',
+        sourceFieldNames: [],
+      });
+    }
+  };
+
+  const handleInsertFormulaToken = (tokenText: string) => {
+    const input = exprInputRef.current;
+    const current = exprDraft;
+    const start = input?.selectionStart ?? current.length;
+    const end = input?.selectionEnd ?? current.length;
+    const before = current.slice(0, start);
+    const after = current.slice(end);
+    const needLeadingSpace = before.length > 0 && !/[\s(+\-*/]$/.test(before);
+    const needTrailingSpace = after.length > 0 && !/^[\s)+\-*/]/.test(after);
+    const inserted = `${needLeadingSpace ? ' ' : ''}${tokenText}${needTrailingSpace ? ' ' : ''}`;
+    const nextVal = `${before}${inserted}${after}`;
+    handleExprChange(nextVal);
+    const nextCaret = before.length + inserted.length;
+    requestAnimationFrame(() => {
+      if (exprInputRef.current) {
+        exprInputRef.current.focus();
+        exprInputRef.current.setSelectionRange(nextCaret, nextCaret);
+      }
     });
   };
 
@@ -889,7 +962,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
               </div>
               {calculationRule && (
                 <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-mono font-semibold text-emerald-800">
-                  {calculationRule.op} ({calculationRule.sourceFieldNames.length})
+                  {getCalcBadgeLabel(calculationRule)}
                 </span>
               )}
             </div>
@@ -905,7 +978,24 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
               onChange={(e) => {
                 const op = e.target.value as '' | FormCalculationRule['op'];
                 if (!op) {
+                  setExprDraft('');
                   commitCalculationRule(undefined);
+                } else if (op === 'EXPR') {
+                  const seedExpr =
+                    calculationRule?.op === 'EXPR'
+                      ? calculationRule.expression
+                      : calculationRule && calculationRule.sourceFieldNames.length > 0
+                      ? calculationRule.sourceFieldNames
+                          .map((n) => formatSimplifiedFieldNameToken(n))
+                          .join(' + ')
+                      : '';
+                  setExprDraft(seedExpr);
+                  const res = seedExpr ? validateSimplifiedFieldExpression(seedExpr) : null;
+                  commitCalculationRule({
+                    op: 'EXPR',
+                    expression: seedExpr,
+                    sourceFieldNames: res?.valid ? res.sourceFieldNames : [],
+                  });
                 } else {
                   commitCalculationRule({
                     op,
@@ -923,81 +1013,208 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
             </select>
           </label>
 
-          {/* Source Field Picker & Read-Only opt-in hint */}
+          {/* Simplified Formula Builder OR Source Field Picker + Read-Only opt-in hint */}
           {calculationRule && (
             <>
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                    Source Fields ({calculationRule.sourceFieldNames.length} selected)
-                  </span>
-                  {calculationRule.sourceFieldNames.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        commitCalculationRule({ ...calculationRule, sourceFieldNames: [] })
-                      }
-                      className="text-[10px] font-medium text-blue-600 hover:underline"
-                    >
-                      Clear selection
-                    </button>
-                  )}
-                </div>
-
-                {/* Search input */}
-                <div className="relative">
-                  <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={fieldSearch}
-                    onChange={(e) => setFieldSearch(e.target.value)}
-                    placeholder="Filter fields by label or name..."
-                    className="w-full h-[26px] pl-6 pr-2 text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                  />
-                </div>
-
-                {/* Checklist */}
-                <div className="max-h-[150px] overflow-y-auto rounded border border-slate-200 bg-white divide-y divide-slate-100">
-                  {filteredSourceFields.length === 0 ? (
-                    <div className="px-2.5 py-3 text-[11px] text-slate-400 text-center">
-                      {availableSourceFields.length === 0
-                        ? 'No other named form fields in this document.'
-                        : 'No fields match your filter.'}
+              {calculationRule.op === 'EXPR' ? (
+                <div className="space-y-2">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                        Simplified Formula
+                      </span>
+                      <div className="flex items-center gap-0.5">
+                        {(['+', '-', '*', '/', '(', ')'] as const).map((opSym) => (
+                          <button
+                            key={opSym}
+                            type="button"
+                            onClick={() => handleInsertFormulaToken(opSym)}
+                            title={`Insert "${opSym}"`}
+                            className="w-5 h-5 rounded border border-slate-200 bg-white hover:bg-blue-50 hover:border-blue-300 text-[11px] font-mono font-semibold text-slate-700 flex items-center justify-center"
+                          >
+                            {opSym}
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                  ) : (
-                    filteredSourceFields.map((item) => {
-                      const isChecked = selectedSourceSet.has(item.fieldName);
-                      const showQualifiedSub =
-                        item.displayLabel.trim() !== item.fieldName.trim();
-                      return (
-                        <label
-                          key={item.fieldName}
-                          className={`flex items-start gap-2 px-2 py-1.5 cursor-pointer transition-colors ${
-                            isChecked ? 'bg-blue-50/60' : 'hover:bg-slate-50'
-                          }`}
+                    <input
+                      ref={exprInputRef}
+                      type="text"
+                      value={exprDraft}
+                      onChange={(e) => handleExprChange(e.target.value)}
+                      placeholder="e.g. (Subtotal + Tax) / Quantity"
+                      className={`w-full h-[28px] px-2 text-xs font-mono bg-white border rounded focus:outline-none ${
+                        exprDraft.trim() && !exprValidation.valid
+                          ? 'border-rose-400 focus:border-rose-500'
+                          : exprDraft.trim() && exprValidation.valid
+                          ? 'border-emerald-400 focus:border-emerald-500'
+                          : 'border-slate-300 focus:border-blue-500'
+                      }`}
+                    />
+                    {!exprDraft.trim() ? (
+                      <p className="text-[10px] text-slate-500 leading-snug">
+                        Supports <code className="font-mono">+ - * / ( )</code>, numbers, and field
+                        names. Click a field chip below to insert (spaces escaped with{' '}
+                        <code className="font-mono">\ </code>).
+                      </p>
+                    ) : exprValidation.valid ? (
+                      <div className="flex items-center gap-1 text-[10px] font-medium text-emerald-700">
+                        <CheckCircle2 className="w-3 h-3 shrink-0" />
+                        <span>
+                          Valid formula
+                          {exprValidation.sourceFieldNames.length > 0
+                            ? ` · References ${exprValidation.sourceFieldNames.length} field${
+                                exprValidation.sourceFieldNames.length === 1 ? '' : 's'
+                              }`
+                            : ' · Constant expression'}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="flex items-start gap-1 text-[10px] font-medium text-rose-700 leading-snug">
+                        <XCircle className="w-3 h-3 shrink-0 mt-0.5" />
+                        <span>{exprValidation.error || 'Invalid formula syntax'}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Clickable field-name chips */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                        Insert Field Name
+                      </span>
+                      {exprDraft.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => handleExprChange('')}
+                          className="text-[10px] font-medium text-blue-600 hover:underline"
                         >
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => handleToggleSourceField(item.fieldName)}
-                            className="w-3.5 h-3.5 mt-0.5 accent-blue-600 rounded shrink-0"
-                          />
-                          <div className="min-w-0 flex-1 leading-tight">
-                            <div className="text-[11px] font-medium text-slate-800 truncate">
-                              {item.displayLabel}
-                            </div>
-                            {showQualifiedSub && (
-                              <div className="text-[10px] font-mono text-slate-500 truncate">
-                                {item.fieldName}
-                              </div>
-                            )}
-                          </div>
-                        </label>
-                      );
-                    })
-                  )}
+                          Clear formula
+                        </button>
+                      )}
+                    </div>
+
+                    {availableSourceFields.length > 6 && (
+                      <div className="relative">
+                        <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={fieldSearch}
+                          onChange={(e) => setFieldSearch(e.target.value)}
+                          placeholder="Filter fields..."
+                          className="w-full h-[24px] pl-6 pr-2 text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                        />
+                      </div>
+                    )}
+
+                    <div className="max-h-[116px] overflow-y-auto p-1.5 rounded border border-slate-200 bg-white flex flex-wrap gap-1">
+                      {filteredSourceFields.length === 0 ? (
+                        <div className="w-full py-2 text-[11px] text-slate-400 text-center">
+                          {availableSourceFields.length === 0
+                            ? 'No other named form fields in this document.'
+                            : 'No fields match your filter.'}
+                        </div>
+                      ) : (
+                        filteredSourceFields.map((item) => {
+                          const isReferenced = selectedSourceSet.has(item.fieldName);
+                          return (
+                            <button
+                              key={item.fieldName}
+                              type="button"
+                              title={`Insert ${item.fieldName}`}
+                              onClick={() =>
+                                handleInsertFormulaToken(
+                                  formatSimplifiedFieldNameToken(item.fieldName)
+                                )
+                              }
+                              className={`px-1.5 py-0.5 rounded border text-[10px] font-mono truncate max-w-full transition-colors ${
+                                isReferenced
+                                  ? 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+                                  : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-800'
+                              }`}
+                            >
+                              {item.fieldName}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      Source Fields ({calculationRule.sourceFieldNames.length} selected)
+                    </span>
+                    {calculationRule.sourceFieldNames.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          commitCalculationRule({ ...calculationRule, sourceFieldNames: [] })
+                        }
+                        className="text-[10px] font-medium text-blue-600 hover:underline"
+                      >
+                        Clear selection
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Search input */}
+                  <div className="relative">
+                    <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={fieldSearch}
+                      onChange={(e) => setFieldSearch(e.target.value)}
+                      placeholder="Filter fields by label or name..."
+                      className="w-full h-[26px] pl-6 pr-2 text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+
+                  {/* Checklist */}
+                  <div className="max-h-[150px] overflow-y-auto rounded border border-slate-200 bg-white divide-y divide-slate-100">
+                    {filteredSourceFields.length === 0 ? (
+                      <div className="px-2.5 py-3 text-[11px] text-slate-400 text-center">
+                        {availableSourceFields.length === 0
+                          ? 'No other named form fields in this document.'
+                          : 'No fields match your filter.'}
+                      </div>
+                    ) : (
+                      filteredSourceFields.map((item) => {
+                        const isChecked = selectedSourceSet.has(item.fieldName);
+                        const showQualifiedSub =
+                          item.displayLabel.trim() !== item.fieldName.trim();
+                        return (
+                          <label
+                            key={item.fieldName}
+                            className={`flex items-start gap-2 px-2 py-1.5 cursor-pointer transition-colors ${
+                              isChecked ? 'bg-blue-50/60' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => handleToggleSourceField(item.fieldName)}
+                              className="w-3.5 h-3.5 mt-0.5 accent-blue-600 rounded shrink-0"
+                            />
+                            <div className="min-w-0 flex-1 leading-tight">
+                              <div className="text-[11px] font-medium text-slate-800 truncate">
+                                {item.displayLabel}
+                              </div>
+                              {showQualifiedSub && (
+                                <div className="text-[10px] font-mono text-slate-500 truncate">
+                                  {item.fieldName}
+                                </div>
+                              )}
+                            </div>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Opt-in Read-Only recommendation */}
               <label className="flex items-start gap-2 px-2 py-1.5 rounded bg-blue-50/70 border border-blue-200/80 cursor-pointer">

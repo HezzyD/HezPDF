@@ -403,48 +403,518 @@ export function parseAcrobatValidateScript(script?: string): FormValidationRule 
   return rule;
 }
 
-/**
- * Parses standard Acrobat /AA /C calculation scripts (`AFSimple_Calculate`).
- * Supports both `new Array("Field1", "Field2")` and `["Field1", "Field2"]`.
- */
-export function parseAcrobatCalculateScript(script?: string): FormCalculationRule | null {
-  const call = matchSingleFunctionCall(script, ['AFSimple_Calculate']);
-  if (!call || call.args.length < 2) return null;
+type CalcToken =
+  | { kind: 'number'; value: number; raw: string }
+  | { kind: 'field'; name: string }
+  | { kind: 'op'; op: '+' | '-' | '*' | '/' }
+  | { kind: 'lparen' }
+  | { kind: 'rparen' };
 
-  const rawOp = unquoteJsString(call.args[0]);
-  if (!rawOp) return null;
-  const op = rawOp.trim().toUpperCase();
-  if (op !== 'SUM' && op !== 'AVG' && op !== 'PRD' && op !== 'MIN' && op !== 'MAX') {
+type CalcAstNode =
+  | { type: 'number'; value: number }
+  | { type: 'field'; name: string }
+  | { type: 'unary'; op: '+' | '-'; operand: CalcAstNode }
+  | { type: 'binary'; op: '+' | '-' | '*' | '/'; left: CalcAstNode; right: CalcAstNode };
+
+const MAX_CALC_EXPR_DEPTH = 64;
+const FIELD_IDENT_CHAR_RE = /^[A-Za-z0-9_.$#%@:]$/;
+
+/**
+ * Escapes a PDF field name for use as a token inside Acrobat Simplified Field Notation
+ * (escaping spaces, backslashes, and arithmetic operators/parentheses).
+ */
+export function formatSimplifiedFieldNameToken(fieldName: string): string {
+  return fieldName.replace(/([\\\s+\-*/()])/g, '\\$1');
+}
+
+function tokenizeSimplifiedFieldExpression(
+  expr: string
+): { ok: true; tokens: CalcToken[] } | { ok: false; error: string } {
+  const tokens: CalcToken[] = [];
+  let i = 0;
+  const len = expr.length;
+
+  while (i < len) {
+    const ch = expr[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+
+    if (ch === '+' || ch === '-' || ch === '*' || ch === '/') {
+      tokens.push({ kind: 'op', op: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      tokens.push({ kind: 'lparen' });
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      tokens.push({ kind: 'rparen' });
+      i += 1;
+      continue;
+    }
+
+    // Numeric literal (only if not immediately followed by field-identifier characters like `2025_Total`)
+    if ((ch >= '0' && ch <= '9') || (ch === '.' && i + 1 < len && expr[i + 1] >= '0' && expr[i + 1] <= '9')) {
+      const rest = expr.slice(i);
+      const numMatch = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(rest);
+      if (numMatch) {
+        const nextChar = rest[numMatch[0].length];
+        const isPureNumber =
+          nextChar === undefined ||
+          /\s/.test(nextChar) ||
+          nextChar === '+' ||
+          nextChar === '-' ||
+          nextChar === '*' ||
+          nextChar === '/' ||
+          nextChar === '(' ||
+          nextChar === ')';
+        if (isPureNumber) {
+          const val = Number(numMatch[0]);
+          if (!Number.isFinite(val)) {
+            return { ok: false, error: `Invalid numeric literal "${numMatch[0]}"` };
+          }
+          tokens.push({ kind: 'number', value: val, raw: numMatch[0] });
+          i += numMatch[0].length;
+          continue;
+        }
+      }
+    }
+
+    // PDF field identifier (supports letters, digits, _, ., and backslash-escaped chars such as `\ `)
+    if (ch === '\\' || FIELD_IDENT_CHAR_RE.test(ch)) {
+      let name = '';
+      while (i < len) {
+        const cur = expr[i];
+        if (cur === '\\') {
+          if (i + 1 >= len) {
+            return { ok: false, error: 'Trailing backslash escape in field name' };
+          }
+          name += expr[i + 1];
+          i += 2;
+          continue;
+        }
+        if (FIELD_IDENT_CHAR_RE.test(cur)) {
+          name += cur;
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      if (!name.trim()) {
+        return { ok: false, error: 'Empty field name in expression' };
+      }
+      tokens.push({ kind: 'field', name });
+      continue;
+    }
+
+    return { ok: false, error: `Unexpected character "${ch}"` };
+  }
+
+  return { ok: true, tokens };
+}
+
+function parseCalcTokens(
+  tokens: CalcToken[]
+): { ok: true; ast: CalcAstNode; sourceFieldNames: string[] } | { ok: false; error: string } {
+  if (tokens.length === 0) {
+    return { ok: false, error: 'Formula cannot be empty' };
+  }
+
+  let pos = 0;
+  const fieldNames: string[] = [];
+  const seenFields = new Set<string>();
+
+  const peek = (): CalcToken | undefined => tokens[pos];
+  const consume = (): CalcToken => tokens[pos++];
+
+  const parseExpression = (depth: number): CalcAstNode => {
+    if (depth > MAX_CALC_EXPR_DEPTH) {
+      throw new Error('Formula nesting is too deep');
+    }
+    let left = parseTerm(depth + 1);
+    while (pos < tokens.length) {
+      const tok = peek();
+      if (tok && tok.kind === 'op' && (tok.op === '+' || tok.op === '-')) {
+        consume();
+        const right = parseTerm(depth + 1);
+        left = { type: 'binary', op: tok.op, left, right };
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parseTerm = (depth: number): CalcAstNode => {
+    if (depth > MAX_CALC_EXPR_DEPTH) {
+      throw new Error('Formula nesting is too deep');
+    }
+    let left = parseUnary(depth + 1);
+    while (pos < tokens.length) {
+      const tok = peek();
+      if (tok && tok.kind === 'op' && (tok.op === '*' || tok.op === '/')) {
+        consume();
+        const right = parseUnary(depth + 1);
+        left = { type: 'binary', op: tok.op, left, right };
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parseUnary = (depth: number): CalcAstNode => {
+    if (depth > MAX_CALC_EXPR_DEPTH) {
+      throw new Error('Formula nesting is too deep');
+    }
+    const tok = peek();
+    if (tok && tok.kind === 'op' && (tok.op === '+' || tok.op === '-')) {
+      consume();
+      const operand = parseUnary(depth + 1);
+      return { type: 'unary', op: tok.op, operand };
+    }
+    return parsePrimary(depth + 1);
+  };
+
+  const parsePrimary = (depth: number): CalcAstNode => {
+    if (depth > MAX_CALC_EXPR_DEPTH) {
+      throw new Error('Formula nesting is too deep');
+    }
+    const tok = peek();
+    if (!tok) {
+      throw new Error('Unexpected end of formula');
+    }
+    if (tok.kind === 'number') {
+      consume();
+      return { type: 'number', value: tok.value };
+    }
+    if (tok.kind === 'field') {
+      consume();
+      if (!seenFields.has(tok.name)) {
+        seenFields.add(tok.name);
+        fieldNames.push(tok.name);
+      }
+      return { type: 'field', name: tok.name };
+    }
+    if (tok.kind === 'lparen') {
+      consume();
+      const inner = parseExpression(depth + 1);
+      const closeTok = peek();
+      if (!closeTok || closeTok.kind !== 'rparen') {
+        throw new Error('Missing closing parenthesis ")"');
+      }
+      consume();
+      return inner;
+    }
+    if (tok.kind === 'rparen') {
+      throw new Error('Unexpected closing parenthesis ")"');
+    }
+    throw new Error(`Unexpected operator "${tok.op}"`);
+  };
+
+  try {
+    const ast = parseExpression(0);
+    if (pos < tokens.length) {
+      const extra = tokens[pos];
+      if (extra.kind === 'lparen') {
+        return { ok: false, error: 'Unexpected "(" — function calls are not supported' };
+      }
+      if (extra.kind === 'rparen') {
+        return { ok: false, error: 'Unmatched closing parenthesis ")"' };
+      }
+      if (extra.kind === 'field') {
+        return {
+          ok: false,
+          error: `Unexpected field "${extra.name}" (missing operator or escape spaces with "\\ ")`,
+        };
+      }
+      if (extra.kind === 'number') {
+        return { ok: false, error: `Unexpected number "${extra.raw}" (missing operator)` };
+      }
+      return { ok: false, error: `Unexpected token "${extra.op}"` };
+    }
+    return { ok: true, ast, sourceFieldNames: fieldNames };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Invalid formula syntax',
+    };
+  }
+}
+
+function parseSimplifiedFieldExpressionInternal(
+  expression: string
+): { ok: true; ast: CalcAstNode; sourceFieldNames: string[] } | { ok: false; error: string } {
+  const trimmed = expression.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Formula cannot be empty' };
+  }
+  const tokRes = tokenizeSimplifiedFieldExpression(trimmed);
+  if (!tokRes.ok) return tokRes;
+  return parseCalcTokens(tokRes.tokens);
+}
+
+/**
+ * Validates an Acrobat Simplified Field Notation formula without ever using eval() or Function().
+ */
+export function validateSimplifiedFieldExpression(expression: string): {
+  valid: boolean;
+  sourceFieldNames: string[];
+  error?: string;
+} {
+  const res = parseSimplifiedFieldExpressionInternal(expression);
+  if (res.ok) {
+    return { valid: true, sourceFieldNames: res.sourceFieldNames };
+  }
+  return { valid: false, sourceFieldNames: [], error: res.error };
+}
+
+function evaluateCalcAst(node: CalcAstNode, resolveField: (fieldName: string) => number): number {
+  switch (node.type) {
+    case 'number':
+      return node.value;
+    case 'field':
+      return resolveField(node.name);
+    case 'unary': {
+      const v = evaluateCalcAst(node.operand, resolveField);
+      return node.op === '-' ? -v : v;
+    }
+    case 'binary': {
+      const l = evaluateCalcAst(node.left, resolveField);
+      const r = evaluateCalcAst(node.right, resolveField);
+      switch (node.op) {
+        case '+':
+          return l + r;
+        case '-':
+          return l - r;
+        case '*':
+          return l * r;
+        case '/':
+          if (r === 0) return Number.NaN;
+          return l / r;
+      }
+    }
+  }
+}
+
+function astPrecedence(node: CalcAstNode): number {
+  if (node.type === 'binary') {
+    return node.op === '+' || node.op === '-' ? 1 : 2;
+  }
+  if (node.type === 'unary') return 3;
+  return 4;
+}
+
+function compileCalcAstToAcrobatJs(node: CalcAstNode): string {
+  switch (node.type) {
+    case 'number':
+      return String(node.value);
+    case 'field':
+      return `AFMakeNumber(getField(${quoteJsString(node.name)}).value)`;
+    case 'unary': {
+      const inner = compileCalcAstToAcrobatJs(node.operand);
+      const needsParens = node.operand.type === 'binary' || node.operand.type === 'unary';
+      return `${node.op}${needsParens ? `(${inner})` : inner}`;
+    }
+    case 'binary': {
+      const myPrec = astPrecedence(node);
+      const leftStr = compileCalcAstToAcrobatJs(node.left);
+      const rightStr = compileCalcAstToAcrobatJs(node.right);
+      const leftParens = astPrecedence(node.left) < myPrec;
+      const rightPrec = astPrecedence(node.right);
+      const rightParens =
+        rightPrec < myPrec ||
+        (rightPrec === myPrec && (node.op === '-' || node.op === '/'));
+      return `${leftParens ? `(${leftStr})` : leftStr}${node.op}${
+        rightParens ? `(${rightStr})` : rightStr
+      }`;
+    }
+  }
+}
+
+function formatCalcTokensToExpression(tokens: CalcToken[]): string {
+  let out = '';
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const prev = i > 0 ? tokens[i - 1] : undefined;
+    if (tok.kind === 'lparen') {
+      if (prev && prev.kind === 'op') out += ' ';
+      out += '(';
+    } else if (tok.kind === 'rparen') {
+      out += ')';
+    } else if (tok.kind === 'op') {
+      const isUnary = !prev || prev.kind === 'lparen' || prev.kind === 'op';
+      if (isUnary) {
+        if (prev && prev.kind === 'op') out += ' ';
+        out += tok.op;
+      } else {
+        out += ` ${tok.op} `;
+      }
+    } else if (tok.kind === 'number') {
+      out += tok.raw;
+    } else if (tok.kind === 'field') {
+      out += formatSimplifiedFieldNameToken(tok.name);
+    }
+  }
+  return out.trim();
+}
+
+const DIRECT_GETFIELD_PATTERNS: RegExp[] = [
+  /^AFMakeNumber\s*\(\s*(?:this\s*\.\s*)?getField\s*\(\s*("[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*')\s*\)\s*\.\s*(?:value|valueAsString)\s*\)/,
+  /^Number\s*\(\s*(?:this\s*\.\s*)?getField\s*\(\s*("[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*')\s*\)\s*\.\s*(?:value|valueAsString)\s*\)/,
+  /^(?:this\s*\.\s*)?getField\s*\(\s*("[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*')\s*\)\s*\.\s*(?:value|valueAsString)/,
+];
+
+function parseDirectEventValueCalculateScript(script: string): FormCalculationRule | null {
+  const cleaned = stripJsCommentsAndTrim(script);
+  if (!cleaned) return null;
+  const assignMatch = /^event\s*\.\s*value\s*=\s*([\s\S]+)$/.exec(cleaned);
+  if (!assignMatch) return null;
+
+  const rhs = assignMatch[1].trim();
+  if (!rhs) return null;
+
+  const tokens: CalcToken[] = [];
+  let i = 0;
+  const len = rhs.length;
+
+  while (i < len) {
+    const ch = rhs[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '+' || ch === '-' || ch === '*' || ch === '/') {
+      tokens.push({ kind: 'op', op: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      tokens.push({ kind: 'lparen' });
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      tokens.push({ kind: 'rparen' });
+      i += 1;
+      continue;
+    }
+
+    const rest = rhs.slice(i);
+    let matchedGetter = false;
+    for (const pat of DIRECT_GETFIELD_PATTERNS) {
+      const m = pat.exec(rest);
+      if (m) {
+        const fieldName = unquoteJsString(m[1]);
+        if (!fieldName || !fieldName.trim()) return null;
+        tokens.push({ kind: 'field', name: fieldName.trim() });
+        i += m[0].length;
+        matchedGetter = true;
+        break;
+      }
+    }
+    if (matchedGetter) continue;
+
+    if ((ch >= '0' && ch <= '9') || (ch === '.' && i + 1 < len && rhs[i + 1] >= '0' && rhs[i + 1] <= '9')) {
+      const numMatch = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(rest);
+      if (numMatch) {
+        const nextChar = rest[numMatch[0].length];
+        if (nextChar !== undefined && /[A-Za-z_$]/.test(nextChar)) {
+          return null;
+        }
+        const val = Number(numMatch[0]);
+        if (!Number.isFinite(val)) return null;
+        tokens.push({ kind: 'number', value: val, raw: numMatch[0] });
+        i += numMatch[0].length;
+        continue;
+      }
+    }
+
+    // Any other identifier, function call, semicolon, ternary, etc. is custom JS
     return null;
   }
 
-  const listExpr = call.args[1].trim();
-  let innerArgsText: string | null = null;
-  const newArrayMatch = /^new\s+Array\s*\(([\s\S]*)\)$/.exec(listExpr);
-  if (newArrayMatch) {
-    innerArgsText = newArrayMatch[1].trim();
-  } else if (listExpr.startsWith('[') && listExpr.endsWith(']')) {
-    innerArgsText = listExpr.slice(1, -1).trim();
-  }
-  if (innerArgsText === null) return null;
+  const parsed = parseCalcTokens(tokens);
+  if (!parsed.ok) return null;
 
-  const sourceFieldNames: string[] = [];
-  if (innerArgsText.length > 0) {
-    const items = splitJsArgs(innerArgsText);
-    for (const item of items) {
-      if (!item) continue;
-      const name = unquoteJsString(item);
-      if (name === null) return null;
-      if (name.trim()) sourceFieldNames.push(name.trim());
+  const expression = formatCalcTokensToExpression(tokens);
+  if (!expression) return null;
+
+  return {
+    op: 'EXPR',
+    expression,
+    sourceFieldNames: parsed.sourceFieldNames,
+  };
+}
+
+/**
+ * Parses standard Acrobat /AA /C calculation scripts:
+ * 1. `AFSimple_Calculate(...)` (both `new Array(...)` and `[...]`, single or double quotes)
+ * 2. Acrobat Simplified Field Notation (`/** BVCALC ... EVCALC **\/` or direct `event.value = <expr>`)
+ */
+export function parseAcrobatCalculateScript(script?: string): FormCalculationRule | null {
+  if (!script || !script.trim()) return null;
+
+  // 1. Standard AFSimple_Calculate
+  const call = matchSingleFunctionCall(script, ['AFSimple_Calculate']);
+  if (call && call.args.length >= 2) {
+    const rawOp = unquoteJsString(call.args[0]);
+    if (!rawOp) return null;
+    const op = rawOp.trim().toUpperCase();
+    if (op !== 'SUM' && op !== 'AVG' && op !== 'PRD' && op !== 'MIN' && op !== 'MAX') {
+      return null;
+    }
+
+    const listExpr = call.args[1].trim();
+    let innerArgsText: string | null = null;
+    const newArrayMatch = /^new\s+Array\s*\(([\s\S]*)\)$/.exec(listExpr);
+    if (newArrayMatch) {
+      innerArgsText = newArrayMatch[1].trim();
+    } else if (listExpr.startsWith('[') && listExpr.endsWith(']')) {
+      innerArgsText = listExpr.slice(1, -1).trim();
+    }
+    if (innerArgsText === null) return null;
+
+    const sourceFieldNames: string[] = [];
+    if (innerArgsText.length > 0) {
+      const items = splitJsArgs(innerArgsText);
+      for (const item of items) {
+        if (!item) continue;
+        const name = unquoteJsString(item);
+        if (name === null) return null;
+        if (name.trim()) sourceFieldNames.push(name.trim());
+      }
+    }
+
+    return { op, sourceFieldNames };
+  }
+
+  // 2. Acrobat Simplified Field Notation header (`/** BVCALC ... EVCALC **/`)
+  const bvCalcMatch = /\/\*\*?\s*BVCALC\s+([\s\S]*?)\s+EVCALC\s*\*?\*\//i.exec(script);
+  if (bvCalcMatch) {
+    const exprCandidate = bvCalcMatch[1].trim();
+    const parsed = parseSimplifiedFieldExpressionInternal(exprCandidate);
+    if (parsed.ok) {
+      return {
+        op: 'EXPR',
+        expression: exprCandidate,
+        sourceFieldNames: parsed.sourceFieldNames,
+      };
     }
   }
 
-  return { op, sourceFieldNames };
+  // 3. Direct `event.value = <expr>` using numbers and getField("...").value / AFMakeNumber(...)
+  return parseDirectEventValueCalculateScript(script);
 }
 
 /**
  * Returns `true` if a PDF `/AA` script is empty or strictly matches one of the
- * supported built-in Acrobat `AF*` format, keystroke, validate, or calculate helpers.
+ * supported built-in Acrobat `AF*` format, keystroke, validate, or calculate helpers
+ * (including safe Acrobat Simplified Field Notation).
  * Returns `false` for any custom user JavaScript.
  */
 export function isStandardAcrobatScript(script?: string): boolean {
@@ -452,7 +922,7 @@ export function isStandardAcrobatScript(script?: string): boolean {
   if (!cleaned) return true;
   if (parseAcrobatFormatScript(cleaned)) return true;
   if (parseAcrobatValidateScript(cleaned)) return true;
-  if (parseAcrobatCalculateScript(cleaned)) return true;
+  if (parseAcrobatCalculateScript(script)) return true;
 
   const keystrokeCall = matchSingleFunctionCall(cleaned, [
     'AFNumber_Keystroke',
@@ -547,9 +1017,18 @@ export function generateAcrobatAaScripts(config?: FormFieldConfig): FormRawAaScr
   }
 
   const calc = config?.calculationRule;
-  if (calc && calc.sourceFieldNames.length > 0) {
-    const arrArgs = calc.sourceFieldNames.map((n) => quoteJsString(n)).join(', ');
-    out.C = `AFSimple_Calculate(${quoteJsString(calc.op)}, new Array(${arrArgs}));`;
+  if (calc) {
+    if (calc.op === 'EXPR') {
+      const exprText = calc.expression.trim();
+      const parsed = parseSimplifiedFieldExpressionInternal(exprText);
+      if (parsed.ok) {
+        const compiledGetFieldExpr = compileCalcAstToAcrobatJs(parsed.ast);
+        out.C = `/** BVCALC ${exprText} EVCALC **/event.value=${compiledGetFieldExpr};`;
+      }
+    } else if (calc.sourceFieldNames.length > 0) {
+      const arrArgs = calc.sourceFieldNames.map((n) => quoteJsString(n)).join(', ');
+      out.C = `AFSimple_Calculate(${quoteJsString(calc.op)}, new Array(${arrArgs}));`;
+    }
   }
 
   return out;
@@ -943,6 +1422,7 @@ export function recomputeFormCalculations(
     }
   }
 
+  const allFieldNames = Array.from(byName.keys());
   const updates = new Map<string, string>();
   // Bounded pass (max 2 iterations with early exit if stabilized) prevents cycles while resolving dependencies
   const maxPasses = 2;
@@ -951,41 +1431,72 @@ export function recomputeFormCalculations(
 
     for (const targetName of orderedCalcNames) {
       const rule = calcRuleByName.get(targetName);
-      if (!rule || rule.sourceFieldNames.length === 0) continue;
-
-      const numericValues: number[] = [];
-      for (const rawSrc of rule.sourceFieldNames) {
-        const srcName = rawSrc.trim();
-        if (!srcName || srcName === targetName) continue;
-        const rawVal = currentValueByName.get(srcName);
-        if (rawVal === undefined || rawVal.trim() === '') continue;
-        const parsed = parseNumericFormValue(rawVal);
-        if (parsed !== null) {
-          numericValues.push(parsed);
-        }
-      }
+      if (!rule) continue;
 
       let computedStr = '';
-      if (numericValues.length > 0) {
-        let res = 0;
-        switch (rule.op) {
-          case 'SUM':
-            res = numericValues.reduce((acc, v) => acc + v, 0);
-            break;
-          case 'AVG':
-            res = numericValues.reduce((acc, v) => acc + v, 0) / numericValues.length;
-            break;
-          case 'PRD':
-            res = numericValues.reduce((acc, v) => acc * v, 1);
-            break;
-          case 'MIN':
-            res = Math.min(...numericValues);
-            break;
-          case 'MAX':
-            res = Math.max(...numericValues);
-            break;
+      if (rule.op === 'EXPR') {
+        const parsed = parseSimplifiedFieldExpressionInternal(rule.expression);
+        if (!parsed.ok) continue;
+        const val = evaluateCalcAst(parsed.ast, (refName) => {
+          const cleanRef = refName.trim();
+          if (!cleanRef || cleanRef === targetName) return 0;
+          const rawVal = currentValueByName.get(cleanRef);
+          if (rawVal === undefined || rawVal.trim() === '') return 0;
+          return parseNumericFormValue(rawVal) ?? 0;
+        });
+        computedStr = Number.isFinite(val) ? cleanCalcNumberString(val) : '';
+      } else {
+        if (rule.sourceFieldNames.length === 0) continue;
+
+        const numericValues: number[] = [];
+        const resolvedSources = new Set<string>();
+        for (const rawSrc of rule.sourceFieldNames) {
+          const srcName = rawSrc.trim();
+          if (!srcName || srcName === targetName) continue;
+
+          if (byName.has(srcName)) {
+            resolvedSources.add(srcName);
+          } else {
+            // Acrobat parent-prefix matching: e.g. "Item" matches "Item.1", "Item.2", ...
+            const prefix = `${srcName}.`;
+            for (const candidate of allFieldNames) {
+              if (candidate !== targetName && candidate.startsWith(prefix)) {
+                resolvedSources.add(candidate);
+              }
+            }
+          }
         }
-        computedStr = cleanCalcNumberString(res);
+
+        for (const matchedSrc of resolvedSources) {
+          const rawVal = currentValueByName.get(matchedSrc);
+          if (rawVal === undefined || rawVal.trim() === '') continue;
+          const parsed = parseNumericFormValue(rawVal);
+          if (parsed !== null) {
+            numericValues.push(parsed);
+          }
+        }
+
+        if (numericValues.length > 0) {
+          let res = 0;
+          switch (rule.op) {
+            case 'SUM':
+              res = numericValues.reduce((acc, v) => acc + v, 0);
+              break;
+            case 'AVG':
+              res = numericValues.reduce((acc, v) => acc + v, 0) / numericValues.length;
+              break;
+            case 'PRD':
+              res = numericValues.reduce((acc, v) => acc * v, 1);
+              break;
+            case 'MIN':
+              res = Math.min(...numericValues);
+              break;
+            case 'MAX':
+              res = Math.max(...numericValues);
+              break;
+          }
+          computedStr = cleanCalcNumberString(res);
+        }
       }
 
       if ((currentValueByName.get(targetName) ?? '') !== computedStr) {
