@@ -660,18 +660,20 @@ async function extractPrintedTokensAndInlineMarks(
       scanInlinePattern(INLINE_PAREN_RADIO_RE, 'radio', 'circle');
 
       // Segment mixed runs (e.g. "Date: _________") using snapEngine's segmentPdfTextItem
-      const pieces = segmentPdfTextItem(fullStr, x, rawW);
+      const pieces = segmentPdfTextItem(fullStr, x, x + rawW);
       for (const piece of pieces) {
         const trimmed = piece.text.trim();
         if (!trimmed) continue;
+        const txMin = Math.min(piece.xMin, piece.xMax);
+        const txMax = Math.max(piece.xMin, piece.xMax);
         const isUnderscore =
           piece.classification === 'line-equivalent' || isLineEquivalentTextItem(trimmed);
-        if (isUnderscore && piece.xMax - piece.xMin >= 18) {
+        if (isUnderscore && txMax - txMin >= 18) {
           inlineUnderlineSegments.push({
             orientation: 'h',
             posPt: baselineY + fontSize * 0.12,
-            startPt: piece.xMin,
-            endPt: piece.xMax,
+            startPt: txMin,
+            endPt: txMax,
             source: 'text-grid',
             origin: 'line-equiv-text',
             baselineYPt: baselineY,
@@ -681,8 +683,8 @@ async function extractPrintedTokensAndInlineMarks(
         }
         tokens.push({
           text: trimmed,
-          xMin: piece.xMin,
-          xMax: piece.xMax,
+          xMin: txMin,
+          xMax: txMax,
           yMin,
           yMax,
           baselineY,
@@ -972,17 +974,16 @@ function findNearestMarkLabel(
 }
 
 /**
- * Re-center deduplicated inline glyph checkbox/radio marks against actual rendered
- * canvas ink pixels so proportional-font text runs align tightly on the printed glyph.
- * Skips rendering completely if no mark has sourceOrigin === 'inline' or if canvas is unavailable.
+ * Re-center deduplicated checkbox/radio marks (both inline glyph and vector) against actual
+ * rendered canvas ink pixels so slightly offset marks align tightly on the printed symbol.
+ * Skips rendering if there are no marks or if canvas is unavailable.
  */
-async function recenterInlineMarksWithCanvasInk(
+async function recenterMarksWithCanvasInk(
   page: PDFPageProxy,
   vp: { width: number; height: number },
   marks: MarkCandidate[]
 ): Promise<void> {
-  const inlineTargets = marks.filter((m) => m.sourceOrigin === 'inline');
-  if (inlineTargets.length === 0) return;
+  if (marks.length === 0) return;
   if (typeof document === 'undefined' || vp.width <= 0 || vp.height <= 0) return;
 
   const scale = 2;
@@ -1009,7 +1010,7 @@ async function recenterInlineMarksWithCanvasInk(
     const padXPt = 6;
     const padYPt = 4;
 
-    for (const mark of inlineTargets) {
+    for (const mark of marks) {
       const winX1 = Math.max(0, Math.floor((mark.x1 - padXPt) * scale));
       const winY1 = Math.max(0, Math.floor((mark.y1 - padYPt) * scale));
       const winX2 = Math.min(canvasW, Math.ceil((mark.x2 + padXPt) * scale));
@@ -1056,8 +1057,33 @@ async function recenterInlineMarksWithCanvasInk(
 
       const estCxLocal = mark.cx * scale - winX1;
       const estCyLocal = mark.cy * scale - winY1;
-      const maxCenterDxPx = (mark.w * 0.85 + padXPt) * scale;
-      const maxCenterDyPx = (mark.h * 0.75 + padYPt) * scale;
+      const minW = Math.max(6, mark.w * 0.55);
+      const maxW = Math.min(24, mark.w * 1.45);
+      const minH = Math.max(6, mark.h * 0.55);
+      const maxH = Math.min(24, mark.h * 1.45);
+      const maxCenterDxPx = 5 * scale;
+      const maxCenterDyPx = 4 * scale;
+
+      const matchesMarkInkGuard = (
+        minX: number,
+        minY: number,
+        maxX: number,
+        maxY: number
+      ): boolean => {
+        const inkX1 = (winX1 + minX) / scale;
+        const inkY1 = (winY1 + minY) / scale;
+        const inkX2 = (winX1 + maxX + 1) / scale;
+        const inkY2 = (winY1 + maxY + 1) / scale;
+        const inkW = inkX2 - inkX1;
+        const inkH = inkY2 - inkY1;
+        if (inkW < minW || inkW > maxW || inkH < minH || inkH > maxH) return false;
+        const aspect = inkW / inkH;
+        if (aspect < 0.7 || aspect > 1.42) return false;
+        const inkCx = (inkX1 + inkX2) * 0.5;
+        const inkCy = (inkY1 + inkY2) * 0.5;
+        if (Math.abs(inkCx - mark.cx) > 5 || Math.abs(inkCy - mark.cy) > 4) return false;
+        return true;
+      };
 
       // Connected-component labeling (8-connected BFS) to isolate the printed glyph cleanly
       const visited = new Uint8Array(winW * winH);
@@ -1139,9 +1165,7 @@ async function recenterInlineMarksWithCanvasInk(
         null;
 
       for (const comp of components) {
-        if (comp.wPt < 6 || comp.wPt > 24 || comp.hPt < 6 || comp.hPt > 24) continue;
-        const aspect = comp.wPt / comp.hPt;
-        if (aspect < 0.65 || aspect > 1.5) continue;
+        if (!matchesMarkInkGuard(comp.minX, comp.minY, comp.maxX, comp.maxY)) continue;
         const dx = Math.abs(comp.cx - estCxLocal);
         const dy = Math.abs(comp.cy - estCyLocal);
         if (dx > maxCenterDxPx || dy > maxCenterDyPx) continue;
@@ -1160,13 +1184,15 @@ async function recenterInlineMarksWithCanvasInk(
 
       // Secondary fallback for split glyphs like "[ ]" or "( )" whose left/right brackets are two nearby components
       if (!bestBox && components.length >= 2) {
+        const bracketSearchDxPx = (mark.w * 0.65 + 5) * scale;
+        const bracketSearchDyPx = 4.5 * scale;
         const bracketCands = components.filter(
           (c) =>
             c.hPt >= 5.5 &&
             c.hPt <= 24 &&
             c.wPt <= 10 &&
-            Math.abs(c.cy - estCyLocal) <= maxCenterDyPx &&
-            Math.abs(c.cx - estCxLocal) <= maxCenterDxPx
+            Math.abs(c.cy - estCyLocal) <= bracketSearchDyPx &&
+            Math.abs(c.cx - estCxLocal) <= bracketSearchDxPx
         );
         for (let i = 0; i < bracketCands.length; i++) {
           for (let j = i + 1; j < bracketCands.length; j++) {
@@ -1177,12 +1203,11 @@ async function recenterInlineMarksWithCanvasInk(
             const maxX = Math.max(a.maxX, b.maxX);
             const minY = Math.min(a.minY, b.minY);
             const maxY = Math.max(a.maxY, b.maxY);
-            const wPt = (maxX - minX + 1) / scale;
-            const hPt = (maxY - minY + 1) / scale;
-            if (wPt < 6 || wPt > 24 || hPt < 6 || hPt > 24) continue;
-            const aspect = wPt / hPt;
-            if (aspect < 0.65 || aspect > 1.5) continue;
-            const dist = Math.hypot((minX + maxX + 1) * 0.5 - estCxLocal, (minY + maxY + 1) * 0.5 - estCyLocal);
+            if (!matchesMarkInkGuard(minX, minY, maxX, maxY)) continue;
+            const dist = Math.hypot(
+              (minX + maxX + 1) * 0.5 - estCxLocal,
+              (minY + maxY + 1) * 0.5 - estCyLocal
+            );
             if (!bestBox || dist < bestBox.score) {
               bestBox = { minX, minY, maxX, maxY, score: dist };
             }
@@ -1190,27 +1215,25 @@ async function recenterInlineMarksWithCanvasInk(
         }
       }
 
-      if (bestBox) {
+      if (bestBox && matchesMarkInkGuard(bestBox.minX, bestBox.minY, bestBox.maxX, bestBox.maxY)) {
         const inkX1 = (winX1 + bestBox.minX) / scale;
         const inkY1 = (winY1 + bestBox.minY) / scale;
         const inkX2 = (winX1 + bestBox.maxX + 1) / scale;
         const inkY2 = (winY1 + bestBox.maxY + 1) / scale;
         const inkW = inkX2 - inkX1;
         const inkH = inkY2 - inkY1;
-        if (inkW >= 6 && inkW <= 24 && inkH >= 6 && inkH <= 24) {
-          mark.x1 = inkX1;
-          mark.y1 = inkY1;
-          mark.x2 = inkX2;
-          mark.y2 = inkY2;
-          mark.cx = (inkX1 + inkX2) * 0.5;
-          mark.cy = (inkY1 + inkY2) * 0.5;
-          mark.w = inkW;
-          mark.h = inkH;
-        }
+        mark.x1 = inkX1;
+        mark.y1 = inkY1;
+        mark.x2 = inkX2;
+        mark.y2 = inkY2;
+        mark.cx = (inkX1 + inkX2) * 0.5;
+        mark.cy = (inkY1 + inkY2) * 0.5;
+        mark.w = inkW;
+        mark.h = inkH;
       }
     }
-  } catch {
-    // Graceful fallback if offscreen canvas rendering is unavailable
+  } catch (err) {
+    console.warn('Form recognition ink recenter skipped:', err);
   } finally {
     if (canvas) {
       canvas.width = 0;
@@ -1517,8 +1540,8 @@ export async function recognizeFormFieldsOnPage(
       }
     }
 
-    // Refine inline glyph marks against rendered canvas ink pixels (skips if all marks are vectors)
-    await recenterInlineMarksWithCanvasInk(page, vp, marks);
+    // Refine deduplicated checkbox/radio marks against rendered canvas ink pixels
+    await recenterMarksWithCanvasInk(page, vp, marks);
 
     // Pair each mark with its nearest label
     for (const m of marks) {
