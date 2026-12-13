@@ -169,16 +169,18 @@ export const FormTabOrderOverlay: React.FC<FormTabOrderOverlayProps> = ({
     [activeBox, applyLiveBoxUpdate]
   );
 
-  const handleToggleBoxDirection = useCallback(() => {
-    if (!activeBox) return;
-    const nextDir: 'R' | 'C' = activeBox.boxSortMode === 'R' ? 'C' : 'R';
-    const nextSession: ActiveBoxSession = {
-      ...activeBox,
-      boxSortMode: nextDir,
-    };
-    setActiveBox(nextSession);
-    applyLiveBoxUpdate(nextSession, nextSession.startIndex, nextDir, { skipHistory: true });
-  }, [activeBox, applyLiveBoxUpdate]);
+  const handleSelectBoxDirection = useCallback(
+    (nextDir: 'R' | 'C') => {
+      if (!activeBox || activeBox.boxSortMode === nextDir) return;
+      const nextSession: ActiveBoxSession = {
+        ...activeBox,
+        boxSortMode: nextDir,
+      };
+      setActiveBox(nextSession);
+      applyLiveBoxUpdate(nextSession, nextSession.startIndex, nextDir, { skipHistory: true });
+    },
+    [activeBox, applyLiveBoxUpdate]
+  );
 
   // Keyboard shortcuts while live box is open: Delete/Backspace -> Clear (End), Escape -> Done/Close
   useEffect(() => {
@@ -511,27 +513,41 @@ export const FormTabOrderOverlay: React.FC<FormTabOrderOverlayProps> = ({
               />
             </label>
 
-            {activeBox.isMultiRow && activeBox.isMultiCol && (
-              <button
-                type="button"
-                onClick={handleToggleBoxDirection}
-                title={`Sort selected fields by ${
-                  activeBox.boxSortMode === 'R' ? 'Column (top-to-bottom)' : 'Row (left-to-right)'
-                }`}
-                className="inline-flex items-center gap-1 h-[20px] px-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[10px] font-semibold text-slate-100 cursor-pointer transition-colors"
+            {activeBox.selectedIds.length > 1 && (
+              <div
+                role="group"
+                aria-label="Selection sort direction"
+                className="inline-flex items-center rounded bg-slate-800 border border-slate-600 p-0.5 gap-0.5"
               >
-                {activeBox.boxSortMode === 'R' ? (
-                  <>
-                    <Rows className="w-3 h-3 text-emerald-400" />
-                    <span>Row</span>
-                  </>
-                ) : (
-                  <>
-                    <Columns className="w-3 h-3 text-sky-400" />
-                    <span>Col</span>
-                  </>
-                )}
-              </button>
+                <button
+                  type="button"
+                  aria-pressed={activeBox.boxSortMode === 'R'}
+                  onClick={() => handleSelectBoxDirection('R')}
+                  title="Order selected fields by Row (left-to-right, top-to-bottom)"
+                  className={`inline-flex items-center gap-1 h-[18px] px-1.5 rounded text-[10px] font-semibold cursor-pointer transition-colors ${
+                    activeBox.boxSortMode === 'R'
+                      ? 'bg-blue-600 text-white shadow-2xs'
+                      : 'text-slate-300 hover:bg-slate-700 hover:text-white'
+                  }`}
+                >
+                  <Rows className="w-3 h-3 shrink-0" />
+                  <span>Row</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={activeBox.boxSortMode === 'C'}
+                  onClick={() => handleSelectBoxDirection('C')}
+                  title="Order selected fields by Column (top-to-bottom, left-to-right)"
+                  className={`inline-flex items-center gap-1 h-[18px] px-1.5 rounded text-[10px] font-semibold cursor-pointer transition-colors ${
+                    activeBox.boxSortMode === 'C'
+                      ? 'bg-blue-600 text-white shadow-2xs'
+                      : 'text-slate-300 hover:bg-slate-700 hover:text-white'
+                  }`}
+                >
+                  <Columns className="w-3 h-3 shrink-0" />
+                  <span>Column</span>
+                </button>
+              </div>
             )}
 
             <button

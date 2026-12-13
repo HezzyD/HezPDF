@@ -33,6 +33,7 @@ import {
   DocumentViewMode,
   ExportDiagnosticReport,
   ExportSanitizationSummary,
+  FormModeEditTrigger,
   FormModeOtherMarkupsMode,
   FormatPreset,
   GeneralAppSettings,
@@ -85,7 +86,9 @@ import { getOcrGeometryEngine } from './utils/ocrEngine';
 import { classifyExtractedTextPagesAsScan } from './utils/scanDeskew';
 import {
   getOrderedFocusableFormFields,
+  matchManualTabOrderByPosition,
   snapshotGeometricTabOrder,
+  sortFormFieldsByMode,
 } from './utils/formTabOrder';
 import { recomputeFormCalculations } from './utils/formFieldFormatters';
 import {
@@ -148,7 +151,9 @@ import {
   loadToolPresets,
   loadToolSnapSettings,
   DEFAULT_TEMP_FORM_FIELD_COLOR,
+  loadFormModeEditTrigger,
   loadTempFormFieldColor,
+  saveFormModeEditTrigger,
   saveTempFormFieldColor,
   loadToolStyles,
   saveBlueprintDistanceScale,
@@ -187,7 +192,7 @@ import {
   DEFAULT_STYLE,
   DEFAULT_TOOL_PRESETS,
   INITIAL_TOOL_STYLES,
-  LOCKED_TYPEWRITER_PRESET,
+  getLockedPresetForTool,
   getPresetTargetBucketTool,
   getPresetsForTool,
   isFormFieldType,
@@ -546,6 +551,9 @@ export default function App() {
       ),
     [setTabUiFieldForTab]
   );
+  const [presetModalInitialSection, setPresetModalInitialSection] = useState<
+    'border' | 'fill' | 'text' | undefined
+  >(undefined);
 
   const capListModalTool = activeTabUi.capListModalTool;
   const setCapListModalTool: React.Dispatch<React.SetStateAction<ToolId | null>> = useCallback(
@@ -1024,6 +1032,13 @@ export default function App() {
     setTempFormFieldColor(normalized);
     saveTempFormFieldColor(normalized);
   }, []);
+  const [formModeEditTrigger, setFormModeEditTrigger] = useState<FormModeEditTrigger>(() =>
+    loadFormModeEditTrigger()
+  );
+  const handleChangeFormModeEditTrigger = useCallback((trigger: FormModeEditTrigger) => {
+    setFormModeEditTrigger(trigger);
+    saveFormModeEditTrigger(trigger);
+  }, []);
   const [formModeOtherMarkupsMode, setFormModeOtherMarkupsMode] = useState<FormModeOtherMarkupsMode>(() => {
     try {
       const stored = sessionStorage.getItem('hezpdf_form_other_markups_mode');
@@ -1054,7 +1069,7 @@ export default function App() {
           )
         );
       }
-      if (mode !== 'editable' && viewModeRef.current === 'form') {
+      if (mode === 'locked' && viewModeRef.current === 'form') {
         setSelectedAnnotationIds((prev) =>
           prev.filter((id) => {
             const target = annotationsRef.current.find((a) => a.id === id);
@@ -3723,7 +3738,7 @@ export default function App() {
             )
           );
         }
-        if (formModeOtherMarkupsModeRef.current !== 'editable') {
+        if (formModeOtherMarkupsModeRef.current === 'locked') {
           setSelectedAnnotationIds((prev) =>
             prev.filter((id) => {
               const target = annotationsRef.current.find((a) => a.id === id);
@@ -10040,6 +10055,19 @@ export default function App() {
     setDocTabs(nextTabs);
   }, [viewMode]);
 
+  useEffect(() => {
+    if (activeTool === 'annot-select') return;
+    const tid = activeDocTabIdRef.current;
+    if (!tid) return;
+    const tab = docTabsRef.current.find((t) => t.id === tid);
+    if (!tab?.tabOrderToolActive) return;
+    const nextTabs = docTabsRef.current.map((t) =>
+      t.id === tid ? { ...t, tabOrderToolActive: false } : t
+    );
+    docTabsRef.current = nextTabs;
+    setDocTabs(nextTabs);
+  }, [activeTool]);
+
   const updateActiveTabTabOrderMeta = useCallback(
     (updater: (tab: PdfDocumentTab) => PdfDocumentTab) => {
       const tid = activeDocTabIdRef.current;
@@ -10163,6 +10191,9 @@ export default function App() {
     if (nextActive) {
       setActiveTool('annot-select');
       setSelectedAnnotationIds([]);
+      setActiveTab('format');
+    } else {
+      setActiveTab((prev) => (prev === 'format' ? 'forms' : prev));
     }
   }, [setActiveTool, setSelectedAnnotationIds, updateActiveTabTabOrderMeta]);
 
@@ -10172,6 +10203,16 @@ export default function App() {
       showTabNumbers: !t.showTabNumbers,
     }));
   }, [updateActiveTabTabOrderMeta]);
+
+  const handleSetShowTabNumbersAlways = useCallback(
+    (always: boolean) => {
+      updateActiveTabTabOrderMeta((t) => ({
+        ...t,
+        showTabNumbers: always,
+      }));
+    },
+    [updateActiveTabTabOrderMeta]
+  );
 
   const handleChangeCurrentPageTabOrderMode = useCallback(
     (mode: PageTabOrderMode) => {
@@ -10208,30 +10249,75 @@ export default function App() {
     [commitAnnotationsEdit, updateActiveTabTabOrderMeta]
   );
 
-  const handleApplyTabOrderModeToAllPages = useCallback(
-    (mode: PageTabOrderMode) => {
+  const handleApplyTabOrderToPages = useCallback(
+    (
+      mode: PageTabOrderMode,
+      scope: 'all' | 'following' | 'specific',
+      specificPages?: number[]
+    ) => {
       const total = Math.max(1, numPagesRef.current || 1);
+      const sourcePage = Math.max(1, Math.min(total, currentPageRef.current || 1));
       const tid = activeDocTabIdRef.current;
       const tab = tid ? docTabsRef.current.find((t) => t.id === tid) : undefined;
       const prevMap = tab?.pageTabOrders || {};
+
+      let targetPages: number[] = [];
+      if (scope === 'all') {
+        for (let p = 1; p <= total; p++) targetPages.push(p);
+      } else if (scope === 'following') {
+        for (let p = sourcePage; p <= total; p++) targetPages.push(p);
+      } else {
+        const unique = Array.from(
+          new Set((specificPages || []).filter((p) => Number.isInteger(p) && p >= 1 && p <= total))
+        ).sort((a, b) => a - b);
+        targetPages = unique;
+      }
+
+      if (targetPages.length === 0) {
+        showToast('Enter at least one valid page number.');
+        return;
+      }
+
       if (mode === 'manual') {
-        const combinedSnapshot = new Map<string, number>();
-        for (let p = 1; p <= total; p++) {
-          const prevMode: PageTabOrderMode = prevMap[p] ?? 'R';
-          if (prevMode !== 'manual') {
-            const pageFields = annotationsRef.current.filter(
-              (a) => a.pageNumber === p && isFormFieldType(a.type)
-            );
-            if (pageFields.length > 0) {
-              const snap = snapshotGeometricTabOrder(pageFields, prevMode);
-              snap.forEach((v, k) => combinedSnapshot.set(k, v));
-            }
-          }
+        const sourceMode: PageTabOrderMode = prevMap[sourcePage] ?? 'R';
+        const sourceFields = annotationsRef.current.filter(
+          (a) => a.pageNumber === sourcePage && isFormFieldType(a.type)
+        );
+        const sourceOrderedFields = sortFormFieldsByMode(sourceFields, sourceMode);
+        if (sourceOrderedFields.length === 0) {
+          showToast(`No form fields on Page ${sourcePage} to match from.`);
+          return;
         }
-        if (combinedSnapshot.size > 0) {
+
+        const combinedUpdates = new Map<string, number>();
+        if (sourceMode !== 'manual') {
+          sourceOrderedFields.forEach((f, idx) => {
+            combinedUpdates.set(f.id, idx + 1);
+          });
+        }
+
+        let matchedPagesCount = 0;
+        const targetPagesToMatch = targetPages.filter((p) => p !== sourcePage);
+        for (const p of targetPagesToMatch) {
+          const targetFields = annotationsRef.current.filter(
+            (a) => a.pageNumber === p && isFormFieldType(a.type)
+          );
+          if (targetFields.length === 0) continue;
+          const pageUpdates = matchManualTabOrderByPosition(
+            sourceOrderedFields,
+            targetFields,
+            0.06
+          );
+          pageUpdates.forEach((orderIdx, id) => {
+            combinedUpdates.set(id, orderIdx);
+          });
+          matchedPagesCount += 1;
+        }
+
+        if (combinedUpdates.size > 0) {
           commitAnnotationsEdit((prev) =>
             prev.map((a) => {
-              const idx = combinedSnapshot.get(a.id);
+              const idx = combinedUpdates.get(a.id);
               if (idx === undefined) return a;
               return {
                 ...a,
@@ -10240,19 +10326,55 @@ export default function App() {
             })
           );
         }
+
+        const nextOrders: Record<number, PageTabOrderMode> = { ...prevMap };
+        nextOrders[sourcePage] = 'manual';
+        for (const p of targetPages) {
+          nextOrders[p] = 'manual';
+        }
+        updateActiveTabTabOrderMeta((t) => ({
+          ...t,
+          pageTabOrders: nextOrders,
+        }));
+
+        if (matchedPagesCount > 0) {
+          showToast(
+            `Matched manual tab order to ${matchedPagesCount} page${matchedPagesCount === 1 ? '' : 's'} by field position — review pages with different layouts.`
+          );
+        } else {
+          showToast('No other target pages had form fields to match.');
+        }
+        return;
       }
-      const nextOrders: Record<number, PageTabOrderMode> = {};
-      for (let p = 1; p <= total; p++) {
+
+      const nextOrders: Record<number, PageTabOrderMode> = { ...prevMap };
+      for (const p of targetPages) {
         nextOrders[p] = mode;
       }
       updateActiveTabTabOrderMeta((t) => ({
         ...t,
         pageTabOrders: nextOrders,
       }));
-      const modeLabel = mode === 'R' ? 'Row' : mode === 'C' ? 'Column' : 'Manual';
-      showToast(`Applied ${modeLabel} tab order to all ${total} page${total === 1 ? '' : 's'}.`);
+
+      const modeLabel = mode === 'R' ? 'Row' : 'Column';
+      if (scope === 'all') {
+        showToast(`Applied ${modeLabel} tab order to all ${total} page${total === 1 ? '' : 's'}.`);
+      } else if (scope === 'following') {
+        showToast(`Applied ${modeLabel} tab order to Pages ${sourcePage}–${total}.`);
+      } else {
+        showToast(
+          `Applied ${modeLabel} tab order to ${targetPages.length} page${targetPages.length === 1 ? '' : 's'}.`
+        );
+      }
     },
     [commitAnnotationsEdit, showToast, updateActiveTabTabOrderMeta]
+  );
+
+  const handleApplyTabOrderModeToAllPages = useCallback(
+    (mode: PageTabOrderMode) => {
+      handleApplyTabOrderToPages(mode, 'all');
+    },
+    [handleApplyTabOrderToPages]
   );
 
   const handleClearCurrentPageTabOrder = useCallback(() => {
@@ -10673,8 +10795,9 @@ export default function App() {
     if (savedId && activePresets.some((p) => p.id === savedId)) {
       return savedId;
     }
-    if (presetScopeTool === 'typewriter') {
-      return LOCKED_TYPEWRITER_PRESET.id;
+    const lockedPreset = getLockedPresetForTool(presetScopeTool);
+    if (lockedPreset) {
+      return lockedPreset.id;
     }
     return null;
   }, [presetScopeTool, toolActivePresets, activePresets]);
@@ -11314,7 +11437,7 @@ export default function App() {
 
   const handleUpdatePreset = useCallback(
     (presetId: string, patch: Partial<FormatPreset>) => {
-      if (presetId === LOCKED_TYPEWRITER_PRESET.id) return;
+      if (getLockedPresetForTool(presetScopeTool)?.id === presetId) return;
       const bucket = getPresetTargetBucketTool(presetScopeTool);
       setToolPresets((prevMap) => {
         const list = prevMap[bucket] || DEFAULT_TOOL_PRESETS[bucket] || [];
@@ -11343,7 +11466,7 @@ export default function App() {
 
   const handleDeletePreset = useCallback(
     (presetId: string) => {
-      if (presetId === LOCKED_TYPEWRITER_PRESET.id) return;
+      if (getLockedPresetForTool(presetScopeTool)?.id === presetId) return;
       const bucket = getPresetTargetBucketTool(presetScopeTool);
       setToolPresets((prevMap) => {
         const list = prevMap[bucket] || DEFAULT_TOOL_PRESETS[bucket] || [];
@@ -11939,7 +12062,7 @@ export default function App() {
         return;
       }
       const eligibleAnnotations = isFormMode
-        ? formModeOtherMarkupsModeRef.current === 'editable'
+        ? formModeOtherMarkupsModeRef.current !== 'locked'
           ? annotations
           : annotations.filter((a) => isFormFieldType(a.type))
         : annotations.filter((a) => !isFormFieldType(a.type));
@@ -11985,7 +12108,7 @@ export default function App() {
     ) => {
       const isFormMode = viewModeRef.current === 'form';
       const movableIds = isFormMode
-        ? formModeOtherMarkupsModeRef.current === 'editable'
+        ? formModeOtherMarkupsModeRef.current !== 'locked'
           ? ids
           : ids.filter((id) => {
               const target = annotationsRef.current.find((a) => a.id === id);
@@ -12482,7 +12605,7 @@ export default function App() {
       ) {
         const isFormMode = viewModeRef.current === 'form';
         const deletableIds = isFormMode
-          ? formModeOtherMarkupsModeRef.current === 'editable'
+          ? formModeOtherMarkupsModeRef.current !== 'locked'
             ? selectedAnnotationIds
             : selectedAnnotationIds.filter((id) => {
                 const target = annotationsRef.current.find((a) => a.id === id);
@@ -12507,7 +12630,7 @@ export default function App() {
       ) {
         const isFormMode = viewModeRef.current === 'form';
         const movableIds = isFormMode
-          ? formModeOtherMarkupsModeRef.current === 'editable'
+          ? formModeOtherMarkupsModeRef.current !== 'locked'
             ? selectedAnnotationIds
             : selectedAnnotationIds.filter((id) => {
                 const target = annotationsRef.current.find((a) => a.id === id);
@@ -13465,7 +13588,6 @@ export default function App() {
         clipboard={clipboard}
         annotationCount={annotations.length}
         allAnnotations={annotations}
-        pageDimensions={pageDimensions}
         selectedAnnotations={selectedAnnotations}
         focusedFillFormField={
           focusedFillFormFieldId
@@ -13492,8 +13614,9 @@ export default function App() {
         presets={activePresets}
         activePresetId={activePresetId}
         onSelectPreset={handleSelectPreset}
-        onOpenPresetModal={() => {
+        onOpenPresetModal={(initialSection) => {
           if (isSignatureFormatContext) return;
+          setPresetModalInitialSection(initialSection);
           setPresetModalOpen(true);
         }}
         onAlignSelected={handleAlignSelected}
@@ -13572,15 +13695,20 @@ export default function App() {
         onChangeTempFormFieldColor={handleChangeTempFormFieldColor}
         formModeOtherMarkupsMode={formModeOtherMarkupsMode}
         onChangeFormModeOtherMarkupsMode={handleChangeFormModeOtherMarkupsMode}
+        formModeEditTrigger={formModeEditTrigger}
+        onChangeFormModeEditTrigger={handleChangeFormModeEditTrigger}
         activeRadioGroupName={activeRadioGroupName}
         onStartNewRadioGroup={handleStartNewRadioGroup}
         currentPageTabOrderMode={currentPageTabOrderMode}
         onChangeCurrentPageTabOrderMode={handleChangeCurrentPageTabOrderMode}
         onApplyTabOrderModeToAllPages={handleApplyTabOrderModeToAllPages}
+        onApplyTabOrderToPages={handleApplyTabOrderToPages}
         tabOrderToolActive={tabOrderToolActive}
         onToggleTabOrderTool={handleToggleTabOrderTool}
         showTabNumbers={showTabNumbers}
+        showTabNumbersAlways={Boolean(activeTabForTabOrder?.showTabNumbers)}
         onToggleShowTabNumbers={handleToggleShowTabNumbers}
+        onSetShowTabNumbersAlways={handleSetShowTabNumbersAlways}
         onClearCurrentPageTabOrder={handleClearCurrentPageTabOrder}
         calculationOrder={activeTabForTabOrder?.calculationOrder}
         onChangeCalculationOrder={handleChangeCalculationOrder}
@@ -14161,6 +14289,8 @@ export default function App() {
                                 isBlueprintMode={viewMode === 'blueprint'}
                                 isFormMode={viewMode === 'form'}
                                 formModeOtherMarkupsMode={formModeOtherMarkupsMode}
+                                formModeEditTrigger={formModeEditTrigger}
+                                onOpenFormFieldPropertiesModal={(annotId) => setFormFieldPropsAnnotId(annotId)}
                                 tempFormFieldColor={tempFormFieldColor}
                                 activeRadioGroupName={activeRadioGroupName}
                                 pageTabOrderMode={activeTabPageTabOrders?.[pageNum] ?? 'R'}
@@ -15319,6 +15449,7 @@ export default function App() {
           presets={activePresets}
           activePresetId={activePresetId}
           activeTool={presetScopeTool}
+          initialSection={presetModalInitialSection}
           allowBorder={presetScopeTool !== 'area-highlight' && presetScopeTool !== 'highlight'}
           allowFill={
             presetScopeTool !== 'line' &&
@@ -15334,7 +15465,10 @@ export default function App() {
           onAddPreset={handleAddPreset}
           onDeletePreset={handleDeletePreset}
           onApplyColorsToCurrent={(patch) => handleUpdateStyle(patch, { fromPreset: true })}
-          onClose={() => setPresetModalOpen(false)}
+          onClose={() => {
+            setPresetModalOpen(false);
+            setPresetModalInitialSection(undefined);
+          }}
         />
       )}
 

@@ -52,12 +52,12 @@ import {
 } from '../utils/formFieldLayout';
 import {
   DEFAULT_STYLE,
-  LOCKED_TYPEWRITER_PRESET,
   alignAnnotations,
   applyTextCase,
   filterStylePatchForType,
   formatToolOrTypeLabel,
   generatePresetAutoName,
+  getLockedPresetForTool,
   getPresetTargetBucketTool,
   isFormFieldType,
   isTextCapableToolOrType,
@@ -1536,27 +1536,13 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       };
 
       const enrichFormToolStyleBorder = (
-        base: AnnotationStyle,
+        _base: AnnotationStyle,
         filtered: Partial<AnnotationStyle>
       ): Partial<AnnotationStyle> => {
-        if (filtered.strokeColor === 'transparent' && filtered.strokeWidth === undefined) {
+        if (filtered.strokeColor === 'transparent' && filtered.borderOpacity === undefined) {
           return {
             ...filtered,
-            strokeWidth: 0,
-            borderOpacity: filtered.borderOpacity ?? 0,
-          };
-        }
-        if (
-          filtered.strokeColor !== undefined &&
-          filtered.strokeColor !== 'transparent' &&
-          filtered.strokeWidth === undefined &&
-          (base.strokeWidth ?? 0) <= 0
-        ) {
-          return {
-            ...filtered,
-            strokeWidth: 1,
-            borderOpacity: filtered.borderOpacity ?? (base.borderOpacity || 1),
-            lineStyle: filtered.lineStyle ?? base.lineStyle ?? 'solid',
+            borderOpacity: 0,
           };
         }
         return filtered;
@@ -1646,27 +1632,11 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
               filtered: Partial<AnnotationStyle>
             ): Partial<AnnotationStyle> => {
               if (!isFormFieldType(baseAnnot.type)) return filtered;
-              if (filtered.strokeColor === 'transparent' && filtered.strokeWidth === undefined) {
+              if (filtered.strokeColor === 'transparent' && filtered.borderOpacity === undefined) {
                 return {
                   ...filtered,
-                  strokeWidth: 0,
-                  borderOpacity: filtered.borderOpacity ?? 0,
+                  borderOpacity: 0,
                 };
-              }
-              if (
-                filtered.strokeColor !== undefined &&
-                filtered.strokeColor !== 'transparent' &&
-                filtered.strokeWidth === undefined
-              ) {
-                const curW = baseAnnot.formField?.borderWidth ?? baseAnnot.style.strokeWidth ?? 0;
-                if (curW <= 0) {
-                  return {
-                    ...filtered,
-                    strokeWidth: 1,
-                    borderOpacity: filtered.borderOpacity ?? (baseAnnot.style.borderOpacity || 1),
-                    lineStyle: filtered.lineStyle ?? baseAnnot.style.lineStyle ?? 'solid',
-                  };
-                }
               }
               return filtered;
             };
@@ -1700,23 +1670,6 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
                 ffPatch.borderStyle = validPatch.formBorderStyle;
               } else if (validPatch.lineStyle !== undefined) {
                 ffPatch.borderStyle = validPatch.lineStyle === 'dashed' ? 'dashed' : 'solid';
-              }
-              if (
-                validPatch.strokeColor === 'transparent' &&
-                validPatch.strokeWidth === undefined
-              ) {
-                ffPatch.borderWidth = 0;
-                nextStyle.strokeWidth = 0;
-              } else if (
-                validPatch.strokeColor !== undefined &&
-                validPatch.strokeColor !== 'transparent' &&
-                validPatch.strokeWidth !== undefined &&
-                !a.formField?.borderStyle &&
-                !validPatch.formBorderStyle
-              ) {
-                ffPatch.borderStyle =
-                  nextStyle.formBorderStyle ??
-                  (nextStyle.lineStyle === 'dashed' ? 'dashed' : 'solid');
               }
               if (Object.keys(ffPatch).length > 0) {
                 nextFormField = { ...(a.formField || {}), ...ffPatch };
@@ -1811,7 +1764,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         !options?.fromPreset &&
         activePresetId &&
         presetScopeTool &&
-        activePresetId !== LOCKED_TYPEWRITER_PRESET.id
+        activePresetId !== getLockedPresetForTool(presetScopeTool)?.id
       ) {
         const bucket = getPresetTargetBucketTool(presetScopeTool);
         setToolPresets((prevMap) => {

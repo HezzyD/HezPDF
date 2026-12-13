@@ -2,6 +2,7 @@ import {
   AnnotationStyle,
   DistanceScale,
   DocumentViewMode,
+  FormModeEditTrigger,
   FormatPreset,
   GeneralAppSettings,
   InspectZoomSettings,
@@ -52,8 +53,8 @@ import {
   DEFAULT_TOOL_PRESETS,
   INITIAL_TOOL_STYLES,
   LEGACY_STOCK_PRESET_NAMES,
-  LOCKED_TYPEWRITER_PRESET,
   generatePresetAutoName,
+  getLockedPresetForTool,
   isTextOrMarkColorCapable,
   normalizeToStandardPdfFontFamily,
 } from './styleCapabilities';
@@ -87,6 +88,7 @@ const KEYS = {
   generalSettings: 'hezpdf.generalSettings.v1',
   inspectZoomSettings: 'hezpdf.inspectZoomSettings.v1',
   tempFormFieldColor: 'hezpdf.tempFormFieldColor.v1',
+  formModeEditTrigger: 'hezpdf.formModeEditTrigger.v1',
   pageQueueHotkeys: 'hezpdf.pageQueueHotkeys.v1',
   stamps: 'hezpdf.stamps.v1',
   lockStampsByDefault: 'hezpdf.lockStampsByDefault.v1',
@@ -94,7 +96,18 @@ const KEYS = {
   defaultsV3Applied: 'hezpdf.defaultsMigration.v3',
   defaultsV4Applied: 'hezpdf.defaultsMigration.v4',
   measureCapsV1Applied: 'hezpdf.measureCapsMigration.v1',
+  formToolDefaultsV1Applied: 'hezpdf.formToolDefaultsMigrated.v1',
+  formToolDefaultsV2Applied: 'hezpdf.formToolDefaultsMigrated.v2',
 } as const;
+
+const FORM_TOOL_KEYS: ToolId[] = [
+  'form-textfield',
+  'form-checkbox',
+  'form-radio',
+  'form-dropdown',
+  'form-listbox',
+  'form-button',
+];
 
 const V4_STYLE_MIGRATION_TOOLS: ToolId[] = [
   'typewriter',
@@ -284,7 +297,74 @@ function safeWriteJson(key: string, value: unknown): void {
   }
 }
 
+export function ensureFormToolDefaultsV1Migration(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const v1Done = window.localStorage.getItem(KEYS.formToolDefaultsV1Applied) === '1';
+    const v2Done = window.localStorage.getItem(KEYS.formToolDefaultsV2Applied) === '1';
+    if (v1Done && v2Done) return;
+
+    // 1. Refresh ONLY the 6 form-* keys inside persisted toolPresets (leave all non-form tools untouched)
+    const savedPresets = safeReadJson<ToolPresetsMap>(KEYS.toolPresets);
+    if (savedPresets && typeof savedPresets === 'object') {
+      const nextPresets: ToolPresetsMap = { ...savedPresets };
+      FORM_TOOL_KEYS.forEach((k) => {
+        const defList = DEFAULT_TOOL_PRESETS[k];
+        if (Array.isArray(defList)) {
+          nextPresets[k] = defList.map((p) => ({
+            ...p,
+            overrideKeys: [...p.overrideKeys],
+            overrideValues: { ...p.overrideValues },
+          }));
+        }
+      });
+      safeWriteJson(KEYS.toolPresets, nextPresets);
+    }
+
+    // 2. Refresh ONLY the 6 form-* keys inside persisted toolSnapSettings if v1 has not run yet
+    if (!v1Done) {
+      const savedSnap = safeReadJson<ToolSnapSettingsMap>(KEYS.toolSnap);
+      if (savedSnap && typeof savedSnap === 'object') {
+        const nextSnap: ToolSnapSettingsMap = { ...savedSnap };
+        FORM_TOOL_KEYS.forEach((k) => {
+          nextSnap[k] = { ...(INITIAL_TOOL_SNAP_SETTINGS[k] || DEFAULT_TOOL_SNAP) };
+        });
+        safeWriteJson(KEYS.toolSnap, nextSnap);
+      }
+    }
+
+    // 3. Ensure borderless form-* toolStyles keep a 1 pt default border width so switching to a bordered preset works immediately
+    const savedStyles = safeReadJson<ToolStyleMap>(KEYS.toolStyles);
+    if (savedStyles && typeof savedStyles === 'object') {
+      let stylesChanged = false;
+      const nextStyles: ToolStyleMap = { ...savedStyles };
+      FORM_TOOL_KEYS.forEach((k) => {
+        const st = nextStyles[k];
+        if (
+          st &&
+          typeof st === 'object' &&
+          st.strokeColor === 'transparent' &&
+          (st.strokeWidth === 0 || st.strokeWidth === undefined)
+        ) {
+          nextStyles[k] = { ...st, strokeWidth: 1 };
+          stylesChanged = true;
+        }
+      });
+      if (stylesChanged) {
+        safeWriteJson(KEYS.toolStyles, nextStyles);
+      }
+    }
+
+    // 4. Mark one-time migration complete so future user customizations persist normally
+    window.localStorage.setItem(KEYS.formToolDefaultsV1Applied, '1');
+    window.localStorage.setItem(KEYS.formToolDefaultsV2Applied, '1');
+  } catch {
+    // ignore storage quota or private-mode errors
+  }
+}
+
 export function loadToolSnapSettings(): ToolSnapSettingsMap {
+  ensureFormToolDefaultsV1Migration();
   const saved = safeReadJson<ToolSnapSettingsMap>(KEYS.toolSnap);
   if (!saved || typeof saved !== 'object') {
     return { ...INITIAL_TOOL_SNAP_SETTINGS };
@@ -452,6 +532,7 @@ export function saveSnapOffsetSettings(settings: SnapOffsetSettings): void {
 export function loadToolStyles(defaults: ToolStyleMap): ToolStyleMap {
   ensureV4DefaultsMigration();
   ensureMeasureCapsV1Migration();
+  ensureFormToolDefaultsV1Migration();
   const saved = safeReadJson<ToolStyleMap>(KEYS.toolStyles);
   if (!saved || typeof saved !== 'object') {
     return { ...defaults };
@@ -736,6 +817,7 @@ export function saveActivePresetId(id: string | null): void {
 
 export function loadToolPresets(defaults: ToolPresetsMap): ToolPresetsMap {
   ensureV4DefaultsMigration();
+  ensureFormToolDefaultsV1Migration();
   const saved = safeReadJson<ToolPresetsMap>(KEYS.toolPresets);
   const migrateV2 = needsV2DefaultsMigration();
   const result: ToolPresetsMap = {};
@@ -821,13 +903,14 @@ export function loadToolPresets(defaults: ToolPresetsMap): ToolPresetsMap {
           overrideValues,
         };
       });
-      if (k === 'typewriter') {
-        const secondaryPresets = result[k]!.filter((p) => p.id !== LOCKED_TYPEWRITER_PRESET.id);
+      const lockedPreset = getLockedPresetForTool(k);
+      if (lockedPreset) {
+        const secondaryPresets = result[k]!.filter((p) => p.id !== lockedPreset.id);
         result[k] = [
           {
-            ...LOCKED_TYPEWRITER_PRESET,
-            overrideKeys: [...LOCKED_TYPEWRITER_PRESET.overrideKeys],
-            overrideValues: { ...LOCKED_TYPEWRITER_PRESET.overrideValues },
+            ...lockedPreset,
+            overrideKeys: [...lockedPreset.overrideKeys],
+            overrideValues: { ...lockedPreset.overrideValues },
           },
           ...secondaryPresets,
         ];
@@ -2073,6 +2156,27 @@ export function updatePrintAsImagePreference(
   savePrintAsImagePreferences(next);
   return next;
 }
+
+export function loadFormModeEditTrigger(): FormModeEditTrigger {
+  try {
+    const raw = localStorage.getItem(KEYS.formModeEditTrigger);
+    if (raw === 'alt-click' || raw === 'double-click') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'double-click';
+}
+
+export function saveFormModeEditTrigger(trigger: FormModeEditTrigger): void {
+  try {
+    localStorage.setItem(KEYS.formModeEditTrigger, trigger);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 
 
 

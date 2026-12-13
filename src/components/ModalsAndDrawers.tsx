@@ -12175,10 +12175,34 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
 
   const pw = Math.max(72, pageDimensionsPt.width || 612);
   const ph = Math.max(72, pageDimensionsPt.height || 792);
-  const [leftPt, setLeftPt] = useState<number>(Math.round(annotation.x * pw * 10) / 10);
-  const [topPt, setTopPt] = useState<number>(Math.round(annotation.y * ph * 10) / 10);
-  const [widthPt, setWidthPt] = useState<number>(Math.round(annotation.width * pw * 10) / 10);
-  const [heightPt, setHeightPt] = useState<number>(Math.round(annotation.height * ph * 10) / 10);
+  const roundPosition3 = (val: number) => Math.round(val * 1000) / 1000;
+  const formatPositionDim = (ptVal: number, unit: 'pt' | 'in') =>
+    Number((unit === 'in' ? ptVal / 72 : ptVal).toFixed(3)).toString();
+  const [positionUnit, setPositionUnit] = useState<'pt' | 'in'>('pt');
+  const [leftPt, setLeftPt] = useState<number>(() => roundPosition3(annotation.x * pw));
+  const [topPt, setTopPt] = useState<number>(() => roundPosition3(annotation.y * ph));
+  const [widthPt, setWidthPt] = useState<number>(() => roundPosition3(annotation.width * pw));
+  const [heightPt, setHeightPt] = useState<number>(() => roundPosition3(annotation.height * ph));
+  const [leftDraft, setLeftDraft] = useState<string>(() =>
+    formatPositionDim(roundPosition3(annotation.x * pw), 'pt')
+  );
+  const [topDraft, setTopDraft] = useState<string>(() =>
+    formatPositionDim(roundPosition3(annotation.y * ph), 'pt')
+  );
+  const [widthDraft, setWidthDraft] = useState<string>(() =>
+    formatPositionDim(roundPosition3(annotation.width * pw), 'pt')
+  );
+  const [heightDraft, setHeightDraft] = useState<string>(() =>
+    formatPositionDim(roundPosition3(annotation.height * ph), 'pt')
+  );
+  const handleSwitchPositionUnit = (nextUnit: 'pt' | 'in') => {
+    if (nextUnit === positionUnit) return;
+    setPositionUnit(nextUnit);
+    setLeftDraft(formatPositionDim(leftPt, nextUnit));
+    setTopDraft(formatPositionDim(topPt, nextUnit));
+    setWidthDraft(formatPositionDim(widthPt, nextUnit));
+    setHeightDraft(formatPositionDim(heightPt, nextUnit));
+  };
 
   const linkedOtherFieldsCount = useMemo(() => {
     const trimmed = fieldName.trim();
@@ -12323,9 +12347,10 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
       opacity: 1,
     };
 
-    const minBoxPt = isCheckOrRadio ? 6 : 10;
-    const nextW = Math.max(minBoxPt / pw, Math.min(1, Math.max(minBoxPt, widthPt) / pw));
-    const nextH = Math.max(minBoxPt / ph, Math.min(1, Math.max(minBoxPt, heightPt) / ph));
+    const minWidthPt = isCheckOrRadio ? 6 : 12;
+    const minHeightPt = isCheckOrRadio ? 6 : 10;
+    const nextW = Math.max(minWidthPt / pw, Math.min(1, Math.max(minWidthPt, widthPt) / pw));
+    const nextH = Math.max(minHeightPt / ph, Math.min(1, Math.max(minHeightPt, heightPt) / ph));
     const nextX = Math.max(0, Math.min(1 - nextW, leftPt / pw));
     const nextY = Math.max(0, Math.min(1 - nextH, topPt / ph));
 
@@ -12970,7 +12995,7 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                         onChange={(e) => setDefaultChecked(e.target.checked)}
                         className="accent-blue-600"
                       />
-                      <span>Checked by default (used when Reset / Clear Form is clicked)</span>
+                      <span>Checked by default (used when Reset Form is clicked)</span>
                     </label>
                   </div>
 
@@ -13489,69 +13514,131 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
             />
           )}
 
-          {activeTab === 'position' && (
-            <div className="space-y-3">
-              <div className="text-[11px] text-slate-600">
-                Coordinates &amp; dimensions are in PDF points (1 in = 72 pt) measured from top-left of page {annotation.pageNumber}.
+          {activeTab === 'position' && (() => {
+            const minWidthPt = isCheckOrRadio ? 6 : 12;
+            const minHeightPt = isCheckOrRadio ? 6 : 10;
+            const stepVal = positionUnit === 'in' ? 0.001 : 0.5;
+            const minWidthDisplay =
+              positionUnit === 'in' ? Number((minWidthPt / 72).toFixed(3)) : minWidthPt;
+            const minHeightDisplay =
+              positionUnit === 'in' ? Number((minHeightPt / 72).toFixed(3)) : minHeightPt;
+            return (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11px] text-slate-600">
+                    Coordinates &amp; dimensions in{' '}
+                    {positionUnit === 'in' ? 'inches (1 in = 72 pt)' : 'PDF points (1 in = 72 pt)'}{' '}
+                    measured from top-left of page {annotation.pageNumber}.
+                  </div>
+                  <div
+                    role="group"
+                    aria-label="Position units"
+                    className="inline-flex items-center rounded border border-slate-300 bg-slate-100 p-0.5 shrink-0"
+                  >
+                    {(['pt', 'in'] as const).map((unit) => (
+                      <button
+                        key={unit}
+                        type="button"
+                        aria-pressed={positionUnit === unit}
+                        onClick={() => handleSwitchPositionUnit(unit)}
+                        className={`px-2 py-0.5 text-[10.5px] font-mono font-semibold rounded transition-colors ${
+                          positionUnit === unit
+                            ? 'bg-white text-blue-700 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {unit}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-700">
+                      Left X ({positionUnit})
+                    </span>
+                    <input
+                      type="number"
+                      step={stepVal}
+                      value={leftDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setLeftDraft(raw);
+                        const n = parseFloat(raw);
+                        if (Number.isFinite(n)) {
+                          setLeftPt(positionUnit === 'in' ? n * 72 : n);
+                        }
+                      }}
+                      onBlur={() => setLeftDraft(formatPositionDim(leftPt, positionUnit))}
+                      className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-700">
+                      Top Y ({positionUnit})
+                    </span>
+                    <input
+                      type="number"
+                      step={stepVal}
+                      value={topDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setTopDraft(raw);
+                        const n = parseFloat(raw);
+                        if (Number.isFinite(n)) {
+                          setTopPt(positionUnit === 'in' ? n * 72 : n);
+                        }
+                      }}
+                      onBlur={() => setTopDraft(formatPositionDim(topPt, positionUnit))}
+                      className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-700">
+                      Width ({positionUnit})
+                    </span>
+                    <input
+                      type="number"
+                      min={minWidthDisplay}
+                      step={stepVal}
+                      value={widthDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setWidthDraft(raw);
+                        const n = parseFloat(raw);
+                        if (Number.isFinite(n)) {
+                          setWidthPt(positionUnit === 'in' ? n * 72 : n);
+                        }
+                      }}
+                      onBlur={() => setWidthDraft(formatPositionDim(widthPt, positionUnit))}
+                      className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-700">
+                      Height ({positionUnit})
+                    </span>
+                    <input
+                      type="number"
+                      min={minHeightDisplay}
+                      step={stepVal}
+                      value={heightDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setHeightDraft(raw);
+                        const n = parseFloat(raw);
+                        if (Number.isFinite(n)) {
+                          setHeightPt(positionUnit === 'in' ? n * 72 : n);
+                        }
+                      }}
+                      onBlur={() => setHeightDraft(formatPositionDim(heightPt, positionUnit))}
+                      className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                    />
+                  </label>
+                </div>
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <label className="block space-y-1">
-                  <span className="text-[11px] font-semibold text-slate-700">Left X (pt)</span>
-                  <input
-                    type="number"
-                    step={0.5}
-                    value={leftPt}
-                    onChange={(e) => {
-                      const n = parseFloat(e.target.value);
-                      if (Number.isFinite(n)) setLeftPt(n);
-                    }}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[11px] font-semibold text-slate-700">Top Y (pt)</span>
-                  <input
-                    type="number"
-                    step={0.5}
-                    value={topPt}
-                    onChange={(e) => {
-                      const n = parseFloat(e.target.value);
-                      if (Number.isFinite(n)) setTopPt(n);
-                    }}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[11px] font-semibold text-slate-700">Width (pt)</span>
-                  <input
-                    type="number"
-                    min={isCheckOrRadio ? 6 : 12}
-                    step={0.5}
-                    value={widthPt}
-                    onChange={(e) => {
-                      const n = parseFloat(e.target.value);
-                      if (Number.isFinite(n)) setWidthPt(n);
-                    }}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[11px] font-semibold text-slate-700">Height (pt)</span>
-                  <input
-                    type="number"
-                    min={isCheckOrRadio ? 6 : 10}
-                    step={0.5}
-                    value={heightPt}
-                    onChange={(e) => {
-                      const n = parseFloat(e.target.value);
-                      if (Number.isFinite(n)) setHeightPt(n);
-                    }}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                  />
-                </label>
-              </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
 
         {/* Footer */}

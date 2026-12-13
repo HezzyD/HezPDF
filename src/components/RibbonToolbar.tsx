@@ -107,7 +107,6 @@ import {
   LineStyle,
   MeasureSettings,
   PaperUnit,
-  PageDimension,
   PdfAnnotation,
   PredefinedStamp,
   QuickTagSettings,
@@ -121,6 +120,7 @@ import {
   FormCheckMarkStyle,
   FormChoiceOption,
   FormFieldConfig,
+  FormModeEditTrigger,
   FormModeOtherMarkupsMode,
   PageTabOrderMode,
   ToolId,
@@ -182,6 +182,7 @@ import {
   DEFAULT_INSPECT_ZOOM_SETTINGS,
   DEFAULT_QUICK_TAG_SETTINGS,
 } from '../utils/settingsPersistence';
+import { parseTabOrderPageRange } from '../utils/formTabOrder';
 import {
   buildFormFieldFlagPatch,
   countActiveFormFieldFlags,
@@ -231,7 +232,6 @@ interface RibbonToolbarProps {
   onOpenClipboardPopover: () => void;
   clipboard: ClipboardPayload | null;
   annotationCount: number;
-  pageDimensions?: Record<number, PageDimension>;
   selectedAnnotations: PdfAnnotation[];
   activeStyle: AnnotationStyle;
   onUpdateStyle: (patch: Partial<AnnotationStyle>) => void;
@@ -241,7 +241,7 @@ interface RibbonToolbarProps {
   presets: FormatPreset[];
   activePresetId: string | null;
   onSelectPreset: (presetId: string) => void;
-  onOpenPresetModal: () => void;
+  onOpenPresetModal: (initialSection?: 'border' | 'fill' | 'text') => void;
   onAlignSelected: (op: AlignOperation) => void;
   treatAlignAsIndividuals: boolean;
   onToggleTreatAsIndividuals: () => void;
@@ -327,6 +327,8 @@ interface RibbonToolbarProps {
   onChangeTempFormFieldColor?: (color: string) => void;
   formModeOtherMarkupsMode?: FormModeOtherMarkupsMode;
   onChangeFormModeOtherMarkupsMode?: (mode: FormModeOtherMarkupsMode) => void;
+  formModeEditTrigger?: FormModeEditTrigger;
+  onChangeFormModeEditTrigger?: (trigger: FormModeEditTrigger) => void;
   activeRadioGroupName?: string;
   onStartNewRadioGroup?: () => void;
   onFutureButtonClick?: () => void;
@@ -361,10 +363,17 @@ interface RibbonToolbarProps {
   currentPageTabOrderMode?: PageTabOrderMode;
   onChangeCurrentPageTabOrderMode?: (mode: PageTabOrderMode) => void;
   onApplyTabOrderModeToAllPages?: (mode: PageTabOrderMode) => void;
+  onApplyTabOrderToPages?: (
+    mode: PageTabOrderMode,
+    scope: 'all' | 'following' | 'specific',
+    specificPages?: number[]
+  ) => void;
   tabOrderToolActive?: boolean;
   onToggleTabOrderTool?: () => void;
   showTabNumbers?: boolean;
+  showTabNumbersAlways?: boolean;
   onToggleShowTabNumbers?: () => void;
+  onSetShowTabNumbersAlways?: (always: boolean) => void;
   onClearCurrentPageTabOrder?: () => void;
   calculationOrder?: string[];
   onChangeCalculationOrder?: (nextOrder: string[]) => void;
@@ -515,12 +524,14 @@ const IconToggleBtn: React.FC<{
 
 const RibbonGroup: React.FC<{
   label: string;
+  title?: string;
   children: React.ReactNode;
   isLast?: boolean;
   compact?: boolean;
-}> = ({ label, children, isLast, compact }) => (
+}> = ({ label, title, children, isLast, compact }) => (
   <div
     aria-label={label}
+    title={title}
     className={`flex items-center gap-1 h-[66px] ${compact ? 'px-1' : 'px-2'} shrink-0 ${
       isLast ? '' : 'border-r border-slate-200'
     }`}
@@ -1019,7 +1030,6 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onOpenClipboardPopover,
   clipboard,
   annotationCount,
-  pageDimensions,
   selectedAnnotations,
   activeStyle,
   onUpdateStyle,
@@ -1108,6 +1118,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onChangeTempFormFieldColor,
   formModeOtherMarkupsMode = 'locked',
   onChangeFormModeOtherMarkupsMode,
+  formModeEditTrigger = 'double-click',
+  onChangeFormModeEditTrigger,
   activeRadioGroupName = 'RadioGroup_1',
   onStartNewRadioGroup,
   onFutureButtonClick,
@@ -1138,10 +1150,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   currentPageTabOrderMode = 'R',
   onChangeCurrentPageTabOrderMode,
   onApplyTabOrderModeToAllPages,
+  onApplyTabOrderToPages,
   tabOrderToolActive = false,
   onToggleTabOrderTool,
   showTabNumbers = false,
+  showTabNumbersAlways = false,
   onToggleShowTabNumbers,
+  onSetShowTabNumbersAlways,
   onClearCurrentPageTabOrder,
   calculationOrder,
   onChangeCalculationOrder,
@@ -1206,6 +1221,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [textColorPos, setTextColorPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [fieldColorOpen, setFieldColorOpen] = useState(false);
   const [fieldColorPos, setFieldColorPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [formBorderOpen, setFormBorderOpen] = useState(false);
+  const [formBorderPos, setFormBorderPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [formChoicesOpen, setFormChoicesOpen] = useState(false);
   const [formChoicesPos, setFormChoicesPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [formFlagsOpen, setFormFlagsOpen] = useState(false);
@@ -1257,6 +1274,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
   const [pageDraft, setPageDraft] = useState(String(currentPage));
   const [customZoomDraft, setCustomZoomDraft] = useState<string>('');
+  const [tabOrderScopeOpen, setTabOrderScopeOpen] = useState(false);
+  const [tabOrderScopePos, setTabOrderScopePos] = useState<{ top: number; left: number }>({
+    top: 0,
+    left: 0,
+  });
+  const [tabOrderRangeDraft, setTabOrderRangeDraft] = useState('');
+  const tabOrderScopeRef = useRef<HTMLDivElement | null>(null);
+  const tabOrderScopeMenuRef = useRef<HTMLDivElement | null>(null);
 
   const pageCounterRef = useRef<HTMLDivElement | null>(null);
   const nudgeWrapRef = useRef<HTMLDivElement | null>(null);
@@ -1294,6 +1319,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const textColorMenuRef = useRef<HTMLDivElement | null>(null);
   const fieldColorRef = useRef<HTMLDivElement | null>(null);
   const fieldColorMenuRef = useRef<HTMLDivElement | null>(null);
+  const formBorderRef = useRef<HTMLDivElement | null>(null);
+  const formBorderMenuRef = useRef<HTMLDivElement | null>(null);
   const formChoicesRef = useRef<HTMLDivElement | null>(null);
   const formChoicesMenuRef = useRef<HTMLDivElement | null>(null);
   const formFlagsRef = useRef<HTMLDivElement | null>(null);
@@ -1527,6 +1554,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     moreTextOpen ||
     textColorOpen ||
     fieldColorOpen ||
+    formBorderOpen ||
     formChoicesOpen ||
     formFlagsOpen ||
     formFormatOpen ||
@@ -1543,7 +1571,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     autoGrowMarginOpen ||
     sigDropOpen ||
     stampDropOpen ||
-    quickTagOpen;
+    quickTagOpen ||
+    tabOrderScopeOpen;
 
   useEffect(() => {
     if (!anyStandardMenuOpen && !snapDropOpen) return;
@@ -1621,6 +1650,20 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         !fieldColorMenuRef.current?.contains(target)
       ) {
         setFieldColorOpen(false);
+      }
+      if (
+        tabOrderScopeOpen &&
+        !tabOrderScopeRef.current?.contains(target) &&
+        !tabOrderScopeMenuRef.current?.contains(target)
+      ) {
+        setTabOrderScopeOpen(false);
+      }
+      if (
+        formBorderOpen &&
+        !formBorderRef.current?.contains(target) &&
+        !formBorderMenuRef.current?.contains(target)
+      ) {
+        setFormBorderOpen(false);
       }
       if (
         formChoicesOpen &&
@@ -1770,6 +1813,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setMoreTextOpen(false);
         setTextColorOpen(false);
         setFieldColorOpen(false);
+        setFormBorderOpen(false);
         setFormChoicesOpen(false);
         setFormFlagsOpen(false);
         setFormFormatOpen(false);
@@ -1786,6 +1830,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setAutoGrowMarginOpen(false);
         setSigDropOpen(false);
         setStampDropOpen(false);
+        setTabOrderScopeOpen(false);
       }
     };
 
@@ -1808,6 +1853,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     moreTextOpen,
     textColorOpen,
     fieldColorOpen,
+    tabOrderScopeOpen,
+    formBorderOpen,
     formChoicesOpen,
     formFlagsOpen,
     formFormatOpen,
@@ -1839,6 +1886,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     setCapAdvOpen(false);
     setAutoGrowMarginOpen(false);
     setFieldColorOpen(false);
+    setTabOrderScopeOpen(false);
+    setFormBorderOpen(false);
     setFormChoicesOpen(false);
     if (skipNextStampDropCloseRef.current) {
       skipNextStampDropCloseRef.current = false;
@@ -4908,7 +4957,300 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         {/* =================================================================== */}
         {/* TAB 2: TOOL FORMAT                                                  */}
         {/* =================================================================== */}
-        {activeTab === 'format' && (
+        {activeTab === 'format' && isFormMode && tabOrderToolActive && (
+          <>
+            <RibbonGroup label="Tab Order">
+              <LargeRibbonButton
+                icon={<ListOrdered className="w-[18px] h-[18px]" />}
+                label="Tab Order"
+                title="Tab Order tool is active — click fields or drag a box to number them. Click to exit."
+                active
+                disabled={isBusy}
+                onClick={() => onToggleTabOrderTool?.()}
+              />
+              <button
+                type="button"
+                disabled={isBusy}
+                title="Finish Tab Order editing and return to Create Form"
+                onClick={() => onToggleTabOrderTool?.()}
+                className="flex flex-col items-center justify-center gap-1 px-2.5 h-[56px] rounded-md border border-indigo-300 bg-indigo-600 text-white hover:bg-indigo-700 active:bg-indigo-800 shadow-xs transition-colors cursor-pointer shrink-0"
+              >
+                <Check className="w-4 h-4 shrink-0" />
+                <span className="text-[10.5px] font-semibold leading-none whitespace-nowrap">
+                  Done
+                </span>
+              </button>
+            </RibbonGroup>
+
+            <RibbonGroup label="Page Order">
+              <div className="flex flex-col justify-center gap-1.5 h-[62px]">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[10px] font-semibold text-slate-500 whitespace-nowrap">
+                    This Page:
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Current page tab order mode"
+                    className="inline-flex rounded border border-slate-300 bg-slate-50 overflow-hidden"
+                    title="Page Tab Order mode (/Tabs): Row (left-to-right), Column (top-to-bottom), or Manual custom sequence"
+                  >
+                    {(
+                      [
+                        { id: 'R', label: 'Row' },
+                        { id: 'C', label: 'Column' },
+                        { id: 'manual', label: 'Manual' },
+                      ] as Array<{ id: PageTabOrderMode; label: string }>
+                    ).map((opt) => {
+                      const active = currentPageTabOrderMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => onChangeCurrentPageTabOrderMode?.(opt.id)}
+                          className={`px-2.5 h-[24px] text-[11px] font-semibold transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-700 hover:bg-slate-200/70'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    title="Switch current page to Manual mode and clear all fields on this page to End so you can number cleanly from 1"
+                    onClick={() => onClearCurrentPageTabOrder?.()}
+                    className="inline-flex items-center gap-1 px-2 h-[24px] rounded border border-slate-300 bg-white hover:bg-rose-50 hover:border-rose-300 hover:text-rose-700 text-[10.5px] font-medium text-slate-700 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Eraser className="w-3 h-3" />
+                    <span>Clear Page</span>
+                  </button>
+                </div>
+                <span className="text-[9.5px] text-slate-500 leading-none">
+                  Editing any field auto-switches this page to Manual
+                </span>
+              </div>
+            </RibbonGroup>
+
+            <RibbonGroup label="Multi-Page Tab Order">
+              {(() => {
+                const isManualMode = currentPageTabOrderMode === 'manual';
+                const totalPagesSafe = Math.max(1, numPages || 1);
+                const mainActionLabel = isManualMode
+                  ? 'Match to All Pages'
+                  : 'Apply to All Pages';
+                const modeLabel =
+                  currentPageTabOrderMode === 'R'
+                    ? 'Row'
+                    : currentPageTabOrderMode === 'C'
+                    ? 'Column'
+                    : 'Manual';
+                const mainTooltip = isManualMode
+                  ? `Match Page ${currentPage}'s manual tab order onto all other pages by nearest field position`
+                  : `Apply ${modeLabel} tab order mode to all ${totalPagesSafe} pages`;
+
+                const submitSpecificRange = () => {
+                  const parsed = parseTabOrderPageRange(tabOrderRangeDraft, totalPagesSafe);
+                  if (onApplyTabOrderToPages) {
+                    onApplyTabOrderToPages(currentPageTabOrderMode, 'specific', parsed);
+                  }
+                  if (parsed.length > 0) {
+                    setTabOrderScopeOpen(false);
+                  }
+                };
+
+                return (
+                  <div ref={tabOrderScopeRef} className="relative flex flex-col justify-center gap-1 h-[62px]">
+                    <div className="inline-flex items-stretch rounded-md border border-slate-300 bg-white shadow-2xs overflow-hidden">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        title={mainTooltip}
+                        onClick={() => {
+                          if (onApplyTabOrderToPages) {
+                            onApplyTabOrderToPages(currentPageTabOrderMode, 'all');
+                          } else {
+                            onApplyTabOrderModeToAllPages?.(currentPageTabOrderMode);
+                          }
+                        }}
+                        className="px-2.5 h-[28px] text-[11px] font-semibold text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-40"
+                      >
+                        {mainActionLabel}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        aria-label="Choose pages to apply tab order"
+                        title="Choose page scope (All Pages, Following Pages, or Specific Pages)"
+                        onClick={(e) => {
+                          setTabOrderScopePos(computeFixedPos(e.currentTarget, 240));
+                          setTabOrderScopeOpen((v) => !v);
+                        }}
+                        className={`px-1.5 h-[28px] border-l border-slate-200 flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
+                          tabOrderScopeOpen
+                            ? 'bg-indigo-50 text-indigo-700'
+                            : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+                        }`}
+                      >
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <span className="text-[9.5px] text-slate-500 leading-none">
+                      {isManualMode
+                        ? 'Matches fields by position (1-to-1)'
+                        : `Copies ${modeLabel} mode to chosen pages`}
+                    </span>
+
+                    <OverlayPortal id="ribbon-tab-order-scope-popover" open={tabOrderScopeOpen}>
+                      {({ zIndex, bringToFront }) => (
+                        <div
+                          ref={tabOrderScopeMenuRef}
+                          data-ribbon-popover="true"
+                          onMouseDownCapture={handleToolbarMouseDownCapture}
+                          onPointerDownCapture={bringToFront}
+                          style={{
+                            top: tabOrderScopePos.top,
+                            left: tabOrderScopePos.left,
+                            zIndex,
+                          }}
+                          className="fixed w-60 bg-white border border-slate-200 rounded-md shadow-2xl p-2 space-y-1.5"
+                        >
+                          <div className="px-1.5 pt-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                            {isManualMode
+                              ? `Match Page ${currentPage} Order To`
+                              : `Apply ${modeLabel} Order To`}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (onApplyTabOrderToPages) {
+                                onApplyTabOrderToPages(currentPageTabOrderMode, 'all');
+                              } else {
+                                onApplyTabOrderModeToAllPages?.(currentPageTabOrderMode);
+                              }
+                              setTabOrderScopeOpen(false);
+                            }}
+                            className="w-full flex items-center justify-between px-2 py-1.5 rounded text-[11px] font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 transition-colors cursor-pointer"
+                          >
+                            <span>All Pages</span>
+                            <span className="text-[10px] text-slate-400">
+                              1–{totalPagesSafe}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onApplyTabOrderToPages?.(currentPageTabOrderMode, 'following');
+                              setTabOrderScopeOpen(false);
+                            }}
+                            className="w-full flex items-center justify-between px-2 py-1.5 rounded text-[11px] font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 transition-colors cursor-pointer"
+                          >
+                            <span>Following Pages</span>
+                            <span className="text-[10px] text-slate-400">
+                              Pages {currentPage}–{totalPagesSafe}
+                            </span>
+                          </button>
+                          <div className="pt-1.5 border-t border-slate-100 space-y-1.5 px-1">
+                            <div className="text-[10.5px] font-medium text-slate-600">
+                              Specific Pages...
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="text"
+                                value={tabOrderRangeDraft}
+                                onChange={(e) => setTabOrderRangeDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    submitSpecificRange();
+                                  }
+                                }}
+                                placeholder="e.g. 2-5, 8"
+                                className="flex-1 min-w-0 h-[24px] px-2 text-[11px] bg-slate-50 border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-indigo-500 focus:bg-white"
+                              />
+                              <button
+                                type="button"
+                                onClick={submitSpecificRange}
+                                className="px-2.5 h-[24px] rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10.5px] font-semibold transition-colors cursor-pointer shrink-0"
+                              >
+                                Apply
+                              </button>
+                            </div>
+                          </div>
+                          {isManualMode && (
+                            <p className="px-1 pt-1 text-[10px] leading-snug text-slate-500 border-t border-slate-100">
+                              Matches fields 1-to-1 by nearest position (6% tolerance); unmatched fields append in Row order.
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </OverlayPortal>
+                  </div>
+                );
+              })()}
+            </RibbonGroup>
+
+            <RibbonGroup label="Tab Number Badges" isLast>
+              <div className="flex flex-col justify-center gap-1 h-[62px]">
+                <span className="text-[9.5px] font-semibold uppercase tracking-wide text-slate-400 leading-none">
+                  Tab Number Badges
+                </span>
+                <div className="flex flex-col gap-0.5">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    aria-pressed={!showTabNumbersAlways}
+                    onClick={() => onSetShowTabNumbersAlways?.(false)}
+                    className={`flex items-center gap-1.5 px-2 h-[20px] rounded text-[10.5px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      !showTabNumbersAlways
+                        ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-300'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full border flex items-center justify-center shrink-0 ${
+                        !showTabNumbersAlways ? 'border-indigo-600' : 'border-slate-400'
+                      }`}
+                    >
+                      {!showTabNumbersAlways && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-indigo-600" />
+                      )}
+                    </span>
+                    <span>Show only in Tab Order tool</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    aria-pressed={showTabNumbersAlways}
+                    onClick={() => onSetShowTabNumbersAlways?.(true)}
+                    className={`flex items-center gap-1.5 px-2 h-[20px] rounded text-[10.5px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      showTabNumbersAlways
+                        ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-300'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full border flex items-center justify-center shrink-0 ${
+                        showTabNumbersAlways ? 'border-indigo-600' : 'border-slate-400'
+                      }`}
+                    >
+                      {showTabNumbersAlways && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-indigo-600" />
+                      )}
+                    </span>
+                    <span>Always show in Form mode</span>
+                  </button>
+                </div>
+              </div>
+            </RibbonGroup>
+          </>
+        )}
+
+        {activeTab === 'format' && !(isFormMode && tabOrderToolActive) && (
           <>
             {/* 1. ACTIVE TOOL SECTION — Typewriter stack, Signatures/Stamps + Split Typewriter + Snap, Shape + 1:1 button, or Active Tool + Snap */}
             <div
@@ -5693,7 +6035,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           onClick={() => onSelectPreset(preset.id)}
                           title={`${preset.name}${
                             preset.isLocked
-                              ? ' (Locked Default Typewriter)'
+                              ? ' (Locked Default)'
                               : preset.saveMoreOptions
                               ? ' (Includes saved tool options)'
                               : ''
@@ -5730,7 +6072,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   <button
                     type="button"
                     disabled={colorPresetsDisabled}
-                    onClick={onOpenPresetModal}
+                    onClick={() => onOpenPresetModal()}
                     title="Border & Fill Color Studio / Opacity / Manage Presets"
                     className="flex flex-col items-center justify-center gap-0.5 w-[32px] h-[62px] rounded border border-slate-300 bg-slate-50 hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700 text-slate-700 transition-colors shrink-0"
                   >
@@ -5741,7 +6083,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </RibbonGroup>
             )}
 
-            {/* 3B. FORM FIELD BORDER WIDTH & STYLE (Colors unified in Section 2 Presets + Color Studio) */}
+            {/* 3B. COMPACT FORM FIELD BORDER DROPDOWN (Width + Style + Preset Border Color Link) */}
             {!activeFillFormField &&
               isFormMode &&
               isOnlyFormFieldTarget &&
@@ -5749,110 +6091,236 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 const primaryFfAnnot =
                   selectedAnnotations.find((a) => isFormFieldType(a.type)) || null;
                 const curBorderColor = effectiveStyle.strokeColor || 'transparent';
+                const curBorderOpacity =
+                  effectiveStyle.borderOpacity ?? (curBorderColor === 'transparent' ? 0 : 1);
+                const hasVisibleBorder = Boolean(
+                  curBorderColor && curBorderColor !== 'transparent' && curBorderOpacity > 0
+                );
                 const curBorderWidth =
-                  primaryFfAnnot?.formField?.borderWidth ?? effectiveStyle.strokeWidth ?? 0;
+                  primaryFfAnnot?.formField?.borderWidth ?? effectiveStyle.strokeWidth ?? 1;
                 const curBorderStyle: FormBorderStyle =
                   primaryFfAnnot?.formField?.borderStyle ??
                   effectiveStyle.formBorderStyle ??
                   (effectiveStyle.lineStyle === 'dashed' ? 'dashed' : 'solid');
-                const isStandardWidth = [0, 1, 2, 3].includes(curBorderWidth);
                 const isRadioOnlyTarget =
                   selectedAnnotations.length > 0
                     ? selectedAnnotations.every((a) => a.type === 'form-radio')
                     : formatTool === 'form-radio';
+                const styleOptions: Array<{ value: FormBorderStyle; label: string }> = [
+                  { value: 'solid', label: 'Solid' },
+                  { value: 'dashed', label: 'Dashed' },
+                  { value: 'beveled', label: 'Beveled' },
+                  { value: 'inset', label: 'Inset' },
+                  ...(!isRadioOnlyTarget
+                    ? [{ value: 'underline' as FormBorderStyle, label: 'Underline' }]
+                    : []),
+                ];
+                const curStyleLabel =
+                  styleOptions.find((o) => o.value === curBorderStyle)?.label || 'Solid';
+                const applyFormBorderWidth = (rawW: number) => {
+                  if (!Number.isFinite(rawW)) return;
+                  const clampedW = Math.max(0, Math.min(20, Math.round(rawW * 100) / 100));
+                  applyRibbonStylePatch({ strokeWidth: clampedW }, { borderWidth: clampedW });
+                };
+                const applyFormBorderStyle = (nextStyle: FormBorderStyle) => {
+                  applyRibbonStylePatch(
+                    {
+                      formBorderStyle: nextStyle,
+                      lineStyle: nextStyle === 'dashed' ? 'dashed' : 'solid',
+                    },
+                    { borderStyle: nextStyle }
+                  );
+                };
 
                 return (
-                  <RibbonGroup label="Border Style">
+                  <RibbonGroup label="Border" compact>
                     <div
-                      className={`flex flex-col justify-center gap-1 ${
+                      ref={formBorderRef}
+                      className={`relative flex items-center ${
                         formatDisabled ? 'opacity-40 pointer-events-none' : ''
                       }`}
                     >
-                      <label
-                        className="flex items-center justify-between gap-1.5 text-[10px] font-medium text-slate-500"
-                        title="AcroForm Border Width (/BS /W)"
+                      <button
+                        type="button"
+                        aria-expanded={formBorderOpen}
+                        onClick={(e) => {
+                          setFormBorderPos(computeFixedPos(e.currentTarget, 248));
+                          setFormBorderOpen((v) => !v);
+                        }}
+                        title={
+                          hasVisibleBorder
+                            ? `Border Width & Style (${Number(curBorderWidth.toFixed(2))} pt, ${curStyleLabel})`
+                            : 'Current preset has no border — click to pre-configure width & style or edit border color'
+                        }
+                        className={`flex flex-col items-center justify-center gap-0.5 h-[62px] min-w-[66px] px-2 rounded border transition-colors ${
+                          formBorderOpen
+                            ? 'bg-blue-600 border-blue-600 text-white'
+                            : hasVisibleBorder
+                            ? 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700'
+                            : 'bg-slate-100/80 border-slate-200 text-slate-400 hover:bg-slate-100 hover:border-slate-300 hover:text-slate-600'
+                        }`}
                       >
-                        <span className="shrink-0">Width</span>
-                        <select
-                          aria-label="Border Width"
-                          title="AcroForm Border Width (/BS /W)"
-                          value={curBorderWidth}
-                          onChange={(e) => {
-                            const w = Number(e.target.value);
-                            if (!Number.isFinite(w)) return;
-                            if (w <= 0) {
-                              applyRibbonStylePatch(
-                                { strokeColor: 'transparent', strokeWidth: 0, borderOpacity: 0 },
-                                { borderWidth: 0 }
-                              );
-                            } else {
-                              const nextStroke =
-                                curBorderColor === 'transparent' ? '#0F172A' : curBorderColor;
-                              const nextStyle: FormBorderStyle = curBorderStyle || 'solid';
-                              applyRibbonStylePatch(
-                                {
-                                  strokeColor: nextStroke,
-                                  borderOpacity:
-                                    effectiveStyle.borderOpacity && effectiveStyle.borderOpacity > 0
-                                      ? effectiveStyle.borderOpacity
-                                      : 1,
-                                  strokeWidth: w,
-                                  lineStyle: nextStyle === 'dashed' ? 'dashed' : 'solid',
-                                  formBorderStyle: nextStyle,
-                                },
-                                { borderWidth: w, borderStyle: nextStyle }
-                              );
-                            }
-                          }}
-                          className="w-[82px] h-[22px] px-1 text-[10.5px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                        <svg
+                          viewBox="0 0 24 16"
+                          className="w-6 h-4 shrink-0"
+                          aria-hidden="true"
                         >
-                          {!isStandardWidth && (
-                            <option value={curBorderWidth}>{curBorderWidth} pt</option>
+                          {curBorderStyle === 'underline' ? (
+                            <line
+                              x1="2"
+                              y1="13"
+                              x2="22"
+                              y2="13"
+                              stroke={
+                                formBorderOpen
+                                  ? '#FFFFFF'
+                                  : hasVisibleBorder
+                                  ? curBorderColor
+                                  : '#94A3B8'
+                              }
+                              strokeWidth={Math.max(1.2, Math.min(3, curBorderWidth || 1.2))}
+                            />
+                          ) : (
+                            <rect
+                              x="2.5"
+                              y="2"
+                              width="19"
+                              height="12"
+                              rx={isRadioOnlyTarget ? 6 : 1.5}
+                              fill="none"
+                              stroke={
+                                formBorderOpen
+                                  ? '#FFFFFF'
+                                  : hasVisibleBorder
+                                  ? curBorderColor
+                                  : '#94A3B8'
+                              }
+                              strokeWidth={Math.max(1.1, Math.min(2.6, curBorderWidth || 1.1))}
+                              strokeDasharray={curBorderStyle === 'dashed' ? '3 2' : undefined}
+                            />
                           )}
-                          <option value={0}>0 pt (None)</option>
-                          <option value={1}>1 pt</option>
-                          <option value={2}>2 pt</option>
-                          <option value={3}>3 pt</option>
-                        </select>
-                      </label>
-
-                      <label
-                        className="flex items-center justify-between gap-1.5 text-[10px] font-medium text-slate-500"
-                        title="AcroForm Border Style (/BS /S)"
-                      >
-                        <span className="shrink-0">Style</span>
-                        <select
-                          aria-label="Border Style"
-                          title="AcroForm Border Style (/BS /S)"
-                          value={curBorderStyle}
-                          onChange={(e) => {
-                            const nextStyle = e.target.value as FormBorderStyle;
-                            const nextWidth = curBorderWidth > 0 ? curBorderWidth : 1;
-                            const nextStroke =
-                              curBorderColor === 'transparent' ? '#0F172A' : curBorderColor;
-                            applyRibbonStylePatch(
-                              {
-                                strokeColor: nextStroke,
-                                borderOpacity:
-                                  effectiveStyle.borderOpacity && effectiveStyle.borderOpacity > 0
-                                    ? effectiveStyle.borderOpacity
-                                    : 1,
-                                strokeWidth: nextWidth,
-                                lineStyle: nextStyle === 'dashed' ? 'dashed' : 'solid',
-                                formBorderStyle: nextStyle,
-                              },
-                              { borderWidth: nextWidth, borderStyle: nextStyle }
-                            );
-                          }}
-                          className="w-[82px] h-[22px] px-1 text-[10.5px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                        </svg>
+                        <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold leading-none">
+                          <span>Border</span>
+                          <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                        </span>
+                        <span
+                          className={`text-[9px] font-mono leading-none tabular-nums ${
+                            formBorderOpen
+                              ? 'text-blue-100'
+                              : hasVisibleBorder
+                              ? 'text-slate-500'
+                              : 'text-slate-400'
+                          }`}
                         >
-                          <option value="solid">Solid</option>
-                          <option value="dashed">Dashed</option>
-                          <option value="beveled">Beveled</option>
-                          <option value="inset">Inset</option>
-                          {!isRadioOnlyTarget && <option value="underline">Underline</option>}
-                        </select>
-                      </label>
+                          {Number(curBorderWidth.toFixed(2))}pt · {curStyleLabel}
+                        </span>
+                      </button>
+
+                      <OverlayPortal id="ribbon-form-border-popover" open={formBorderOpen}>
+                        {({ zIndex, bringToFront }) => (
+                          <div
+                            ref={formBorderMenuRef}
+                            onMouseDown={bringToFront}
+                            style={{
+                              position: 'fixed',
+                              top: formBorderPos.top,
+                              left: formBorderPos.left,
+                              zIndex,
+                              width: 248,
+                            }}
+                            className="bg-white border border-slate-200 rounded-lg shadow-xl p-2.5 space-y-2.5"
+                          >
+                            {/* Border Width */}
+                            <div className="space-y-1.5">
+                              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                Border Width (pt)
+                              </div>
+                              <div className="flex items-center gap-1">
+                                {[0, 1, 2, 3].map((w) => {
+                                  const active = Math.abs(curBorderWidth - w) < 0.001;
+                                  return (
+                                    <button
+                                      key={w}
+                                      type="button"
+                                      onClick={() => applyFormBorderWidth(w)}
+                                      className={`flex-1 h-[24px] rounded border text-[11px] font-mono font-medium transition-colors ${
+                                        active
+                                          ? 'bg-blue-600 border-blue-600 text-white'
+                                          : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                                      }`}
+                                    >
+                                      {w}
+                                    </button>
+                                  );
+                                })}
+                                <div className="flex items-center gap-0.5 pl-1">
+                                  <input
+                                    type="number"
+                                    aria-label="Custom Border Width"
+                                    min={0}
+                                    max={20}
+                                    step={0.5}
+                                    value={Number(curBorderWidth.toFixed(2))}
+                                    onChange={(e) => {
+                                      const v = parseFloat(e.target.value);
+                                      if (Number.isFinite(v)) applyFormBorderWidth(v);
+                                    }}
+                                    className="w-[54px] h-[24px] px-1.5 text-[11px] font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                                  />
+                                  <span className="text-[10px] text-slate-500">pt</span>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Border Style */}
+                            <div className="space-y-1.5">
+                              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                Border Style
+                              </div>
+                              <div className="grid grid-cols-3 gap-1">
+                                {styleOptions.map((opt) => {
+                                  const active = curBorderStyle === opt.value;
+                                  return (
+                                    <button
+                                      key={opt.value}
+                                      type="button"
+                                      onClick={() => applyFormBorderStyle(opt.value)}
+                                      className={`h-[24px] px-1.5 rounded border text-[10.5px] font-medium transition-colors ${
+                                        active
+                                          ? 'bg-blue-600 border-blue-600 text-white'
+                                          : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            {!hasVisibleBorder && (
+                              <div className="text-[10.5px] leading-snug text-slate-500 bg-slate-50 border border-slate-200/80 rounded px-2 py-1.5">
+                                Current preset has no border — width &amp; style will take effect once a border color is set.
+                              </div>
+                            )}
+
+                            <div className="pt-1 border-t border-slate-100">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFormBorderOpen(false);
+                                  onOpenPresetModal('border');
+                                }}
+                                className="w-full flex items-center justify-between gap-1 px-2 py-1.5 rounded text-[11px] font-medium text-blue-600 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+                              >
+                                <span>Edit Border Color in Preset</span>
+                                <span aria-hidden="true">→</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </OverlayPortal>
                     </div>
                   </RibbonGroup>
                 );
@@ -7495,7 +7963,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
             {/* 6B. CHECKBOX & RADIO MARK APPEARANCE (when checkbox or radio selected/active) */}
             {isFormCheckboxOrRadio && (
-              <RibbonGroup label="Mark Style" isLast={!singleSelected}>
+              <RibbonGroup
+                label="Mark Style"
+                isLast={
+                  !singleSelected &&
+                  !(
+                    isFormMode &&
+                    (formatTool === 'form-radio' ||
+                      selectedAnnotations.some((a) => a.type === 'form-radio'))
+                  )
+                }
+              >
                 <div
                   className={`flex flex-col justify-center gap-1 ${
                     formatDisabled ? 'opacity-40 pointer-events-none' : ''
@@ -7543,39 +8021,32 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       <option value="star">Star (★)</option>
                     </select>
                   </div>
-                  <div className="flex items-center gap-1">
-                    <span className="text-[10px] font-medium text-slate-500 w-9 shrink-0">
-                      Color
-                    </span>
-                    <div className="flex items-center gap-1">
-                      {['#0F172A', '#2563EB', '#DC2626', '#16A34A'].map((hex) => (
-                        <button
-                          key={hex}
-                          type="button"
-                          onClick={() => applyRibbonStylePatch({ textColor: hex })}
-                          style={{ backgroundColor: hex }}
-                          title={`Mark Color ${hex}`}
-                          className={`w-4 h-4 rounded-xs border ${
-                            (effectiveStyle.textColor || '#0F172A').toUpperCase() === hex
-                              ? 'ring-2 ring-blue-600 ring-offset-1'
-                              : 'border-slate-300'
-                          }`}
-                        />
-                      ))}
-                      <input
-                        type="color"
-                        aria-label="Mark Color"
-                        value={effectiveStyle.textColor || '#0F172A'}
-                        onChange={(e) =>
-                          applyRibbonStylePatch({ textColor: e.target.value.toUpperCase() })
-                        }
-                        className="w-5 h-5 rounded border border-slate-300 cursor-pointer p-0 bg-white"
-                      />
-                    </div>
-                  </div>
                 </div>
               </RibbonGroup>
             )}
+
+            {/* 6C. RADIO GROUP CONTROLS (moved from Create Form tab into Radio Tool Format) */}
+            {isFormMode &&
+              (formatTool === 'form-radio' ||
+                selectedAnnotations.some((a) => a.type === 'form-radio')) && (
+                <RibbonGroup label="Radio Group" isLast={!singleSelected}>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    title={`Active Radio Group: "${activeRadioGroupName}". Click to start a new Radio Group for the next question.`}
+                    onClick={() => onStartNewRadioGroup?.()}
+                    className="flex flex-col items-center justify-center gap-0.5 px-2.5 h-[54px] rounded border border-slate-200 bg-slate-50/80 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700 transition-colors cursor-pointer shrink-0"
+                  >
+                    <span className="flex items-center gap-0.5 text-[10.5px] font-semibold leading-none whitespace-nowrap">
+                      <Plus className="w-3 h-3 text-blue-600" />
+                      <span>New Radio Group</span>
+                    </span>
+                    <span className="text-[9.5px] font-mono text-slate-500 leading-none truncate max-w-[104px]">
+                      {activeRadioGroupName}
+                    </span>
+                  </button>
+                </RibbonGroup>
+              )}
 
             {/* 7. DYNAMIC FORM FIELD PROPERTIES IN TOOL FORMAT RIBBON (Form Mode) */}
             {isFormMode && singleSelected && isFormFieldType(singleSelected.type) && (() => {
@@ -7657,59 +8128,6 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             </span>
                           </span>
                         )}
-
-                        <label
-                          className="flex items-center gap-1 text-[10px] font-medium text-slate-600"
-                          title="Mapping / Export Name (/TM) — Spreadsheet/Excel export column name. Does NOT link fields together."
-                        >
-                          <span className="shrink-0">Export</span>
-                          <input
-                            type="text"
-                            value={
-                              ff.mappingName ??
-                              (isAutoSyncMapping
-                                ? toExcelSafeMappingName(singleSelected.fieldName || '')
-                                : '')
-                            }
-                            onChange={(e) =>
-                              updateSelectedFormField({
-                                mappingName: e.target.value,
-                                mappingNameAutoSync: false,
-                              })
-                            }
-                            placeholder="MAPPING_NAME"
-                            className="w-24 h-[22px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
-                          />
-                        </label>
-                        <button
-                          type="button"
-                          aria-pressed={isAutoSyncMapping}
-                          onClick={() => {
-                            const nextAuto = !isAutoSyncMapping;
-                            updateSelectedFormField({
-                              mappingNameAutoSync: nextAuto,
-                              ...(nextAuto
-                                ? {
-                                    mappingName: toExcelSafeMappingName(
-                                      singleSelected.fieldName || ''
-                                    ),
-                                  }
-                                : {}),
-                            });
-                          }}
-                          title={
-                            isAutoSyncMapping
-                              ? 'Auto-Sync ON: Export Name (/TM) automatically tracks Field Name (/T). Click to unlock for custom editing.'
-                              : 'Auto-Sync OFF: Click to re-sync Export Name (/TM) from Field Name (/T).'
-                          }
-                          className={`h-[22px] px-1.5 rounded border text-[9.5px] font-semibold transition-colors shrink-0 ${
-                            isAutoSyncMapping
-                              ? 'bg-blue-50 border-blue-300 text-blue-700 hover:bg-blue-100'
-                              : 'bg-slate-50 border-slate-300 text-slate-500 hover:bg-slate-100 hover:text-slate-700'
-                          }`}
-                        >
-                          Sync
-                        </button>
                       </div>
 
                       {/* Row 2: Tooltip (/TU) */}
@@ -7731,7 +8149,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     </div>
                   </RibbonGroup>
 
-                  {/* 7B. FIELD VALUE / CHOICES / BUTTON ACTION */}
+                  {/* 7B. FIELD VALUE / CHOICES / BUTTON ACTION (Checkbox/Radio Export Val, Checked, Default live in Properties modal) */}
+                  {singleSelected.type !== 'form-checkbox' &&
+                    singleSelected.type !== 'form-radio' && (
                   <RibbonGroup
                     label={
                       singleSelected.type === 'form-button'
@@ -7798,7 +8218,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           </div>
                           <label
                             className="flex items-center justify-between gap-1.5 text-[10px] font-medium text-slate-600"
-                            title="Default Value (/DV) restored by Clear Form"
+                            title="Default Value (/DV) restored by Reset Form"
                           >
                             <span>Default</span>
                             <input
@@ -7811,65 +8231,6 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               className="flex-1 min-w-[120px] h-[22px] px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
                             />
                           </label>
-                        </>
-                      )}
-
-                      {(singleSelected.type === 'form-checkbox' ||
-                        singleSelected.type === 'form-radio') && (
-                        <>
-                          <label
-                            className="flex items-center justify-between gap-1.5 text-[10px] font-medium text-slate-600"
-                            title="PDF Appearance / Export Value when checked (e.g. Yes or Choice1)"
-                          >
-                            <span>Export Val</span>
-                            <input
-                              type="text"
-                              value={
-                                ff.exportValue ??
-                                (singleSelected.type === 'form-radio' ? 'Choice1' : 'Yes')
-                              }
-                              onChange={(e) =>
-                                updateSelectedFormField({
-                                  exportValue: e.target.value || 'Yes',
-                                })
-                              }
-                              className="w-24 h-[22px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
-                            />
-                          </label>
-                          <div className="flex items-center gap-2.5 h-[22px]">
-                            <label
-                              className="flex items-center gap-1 text-[10.5px] font-medium text-slate-700 cursor-pointer"
-                              title="Current checked state (/V)"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={Boolean(ff.checked)}
-                                onChange={(e) =>
-                                  updateSelectedFormField({
-                                    checked: e.target.checked,
-                                  })
-                                }
-                                className="w-3.5 h-3.5 accent-blue-600 rounded"
-                              />
-                              <span>Checked</span>
-                            </label>
-                            <label
-                              className="flex items-center gap-1 text-[10.5px] font-medium text-slate-700 cursor-pointer"
-                              title="Default checked state (/DV) restored by Clear Form"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={Boolean(ff.defaultChecked)}
-                                onChange={(e) =>
-                                  updateSelectedFormField({
-                                    defaultChecked: e.target.checked,
-                                  })
-                                }
-                                className="w-3.5 h-3.5 accent-blue-600 rounded"
-                              />
-                              <span>Default</span>
-                            </label>
-                          </div>
                         </>
                       )}
 
@@ -8207,7 +8568,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
                           <label
                             className="flex items-center justify-between gap-1.5 text-[10px] font-medium text-slate-600"
-                            title="Default Option (/DV) restored by Clear Form"
+                            title="Default Option (/DV) restored by Reset Form"
                           >
                             <span>Default</span>
                             <select
@@ -8336,147 +8697,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       })()}
                     </div>
                   </RibbonGroup>
-
-                  {/* 7D. POSITION & SIZE (X, Y, W, H in pt) */}
-                  {(() => {
-                    const pageDim = pageDimensions?.[singleSelected.pageNumber] || {
-                      width: 612,
-                      height: 792,
-                    };
-                    const minBoxPt =
-                      singleSelected.type === 'form-checkbox' ||
-                      singleSelected.type === 'form-radio'
-                        ? 6
-                        : 10;
-                    const commitBoxGeometry = (next: {
-                      x?: number;
-                      y?: number;
-                      width?: number;
-                      height?: number;
-                    }) => {
-                      if (!onUpdateFormFieldAnnotation) return;
-                      const rawW = next.width ?? singleSelected.width;
-                      const rawH = next.height ?? singleSelected.height;
-                      const clampedW = Math.max(
-                        minBoxPt,
-                        Math.min(pageDim.width, Number.isFinite(rawW) ? rawW : singleSelected.width)
-                      );
-                      const clampedH = Math.max(
-                        minBoxPt,
-                        Math.min(
-                          pageDim.height,
-                          Number.isFinite(rawH) ? rawH : singleSelected.height
-                        )
-                      );
-                      const rawX = next.x ?? singleSelected.x;
-                      const rawY = next.y ?? singleSelected.y;
-                      const clampedX = Math.max(
-                        0,
-                        Math.min(
-                          pageDim.width - clampedW,
-                          Number.isFinite(rawX) ? rawX : singleSelected.x
-                        )
-                      );
-                      const clampedY = Math.max(
-                        0,
-                        Math.min(
-                          pageDim.height - clampedH,
-                          Number.isFinite(rawY) ? rawY : singleSelected.y
-                        )
-                      );
-                      const annotPatch: Partial<PdfAnnotation> = {
-                        x: Number(clampedX.toFixed(1)),
-                        y: Number(clampedY.toFixed(1)),
-                        width: Number(clampedW.toFixed(1)),
-                        height: Number(clampedH.toFixed(1)),
-                      };
-                      if (
-                        next.width !== undefined &&
-                        singleSelected.type === 'form-dropdown' &&
-                        ff.autoWidth
-                      ) {
-                        annotPatch.formField = { ...ff, autoWidth: false };
-                      }
-                      onUpdateFormFieldAnnotation(singleSelected.id, annotPatch);
-                    };
-
-                    return (
-                      <RibbonGroup label="Position (pt)">
-                        <div className="flex flex-col justify-center gap-1">
-                          <div className="flex items-center gap-1.5">
-                            <label
-                              className="flex items-center gap-1 text-[10px] font-medium text-slate-600"
-                              title={`Left X position in PDF points (0 – ${Math.round(pageDim.width)} pt)`}
-                            >
-                              <span className="w-3 text-right shrink-0">X</span>
-                              <input
-                                type="number"
-                                step={0.5}
-                                value={Number(singleSelected.x.toFixed(1))}
-                                onChange={(e) => {
-                                  const v = parseFloat(e.target.value);
-                                  if (Number.isFinite(v)) commitBoxGeometry({ x: v });
-                                }}
-                                className="w-[52px] h-[22px] px-1 text-[10.5px] font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
-                              />
-                            </label>
-                            <label
-                              className="flex items-center gap-1 text-[10px] font-medium text-slate-600"
-                              title={`Top Y position in PDF points (0 – ${Math.round(pageDim.height)} pt)`}
-                            >
-                              <span className="w-3 text-right shrink-0">Y</span>
-                              <input
-                                type="number"
-                                step={0.5}
-                                value={Number(singleSelected.y.toFixed(1))}
-                                onChange={(e) => {
-                                  const v = parseFloat(e.target.value);
-                                  if (Number.isFinite(v)) commitBoxGeometry({ y: v });
-                                }}
-                                className="w-[52px] h-[22px] px-1 text-[10.5px] font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
-                              />
-                            </label>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            <label
-                              className="flex items-center gap-1 text-[10px] font-medium text-slate-600"
-                              title={`Field Width in PDF points (min ${minBoxPt} pt)`}
-                            >
-                              <span className="w-3 text-right shrink-0">W</span>
-                              <input
-                                type="number"
-                                step={0.5}
-                                min={minBoxPt}
-                                value={Number(singleSelected.width.toFixed(1))}
-                                onChange={(e) => {
-                                  const v = parseFloat(e.target.value);
-                                  if (Number.isFinite(v)) commitBoxGeometry({ width: v });
-                                }}
-                                className="w-[52px] h-[22px] px-1 text-[10.5px] font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
-                              />
-                            </label>
-                            <label
-                              className="flex items-center gap-1 text-[10px] font-medium text-slate-600"
-                              title={`Field Height in PDF points (min ${minBoxPt} pt)`}
-                            >
-                              <span className="w-3 text-right shrink-0">H</span>
-                              <input
-                                type="number"
-                                step={0.5}
-                                min={minBoxPt}
-                                value={Number(singleSelected.height.toFixed(1))}
-                                onChange={(e) => {
-                                  const v = parseFloat(e.target.value);
-                                  if (Number.isFinite(v)) commitBoxGeometry({ height: v });
-                                }}
-                                className="w-[52px] h-[22px] px-1 text-[10.5px] font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
-                              />
-                            </label>
-                          </div>
-                        </div>
-                      </RibbonGroup>
-                    );
-                  })()}
+                  )}
                 </>
               );
             })()}
@@ -9151,46 +9372,62 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         {/* =================================================================== */}
         {activeTab === 'forms' && isFormMode && (
           <>
+            {/* 1. Action Stack (leftmost) */}
             <RibbonGroup label="Form Mode">
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-col justify-center gap-0.5 h-[62px]">
                 <button
                   type="button"
                   title="Exit Form Mode and return to filling form fields (no forced save)"
                   onClick={() => onExitFormMode?.()}
-                  className="flex flex-col items-center justify-center gap-1 px-2.5 h-[60px] rounded-md border border-indigo-300 bg-indigo-600 text-white hover:bg-indigo-700 active:bg-indigo-800 shadow-sm transition-colors cursor-pointer shrink-0"
+                  className="flex items-center gap-1.5 px-2 h-[19px] rounded bg-indigo-600 text-white hover:bg-indigo-700 active:bg-indigo-800 text-[10.5px] font-semibold leading-none whitespace-nowrap transition-colors cursor-pointer"
                 >
-                  <ArrowLeft className="w-[18px] h-[18px] shrink-0" />
-                  <span className="text-[11px] font-semibold leading-tight whitespace-nowrap">
-                    Return to Fill Form
-                  </span>
+                  <ArrowLeft className="w-3 h-3 shrink-0" />
+                  <span>Return to Fill Form</span>
                 </button>
                 <button
                   type="button"
                   disabled={isBusy}
                   title="Save PDF with interactive AcroForm fields preserved so others can fill out the form"
                   onClick={() => onSaveFormForOthers?.()}
-                  className="flex flex-col items-center justify-center gap-1 px-2.5 h-[60px] rounded-md border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 hover:border-indigo-300 active:bg-indigo-200/80 disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+                  className="flex items-center gap-1.5 px-2 h-[19px] rounded border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 hover:border-indigo-300 active:bg-indigo-200/80 disabled:opacity-40 text-[10.5px] font-semibold leading-none whitespace-nowrap transition-colors cursor-pointer"
                 >
-                  <Save className="w-[18px] h-[18px] shrink-0" />
-                  <span className="text-[11px] font-semibold leading-tight whitespace-nowrap">
-                    Save Form for Others
-                  </span>
+                  <Save className="w-3 h-3 shrink-0" />
+                  <span>Save Form for Others</span>
                 </button>
                 <button
                   type="button"
                   disabled={isBusy}
                   title="Exit Form Mode and save a flattened PDF (form fields burned into page graphics)"
                   onClick={() => onExitAndFlattenForm?.()}
-                  className="flex flex-col items-center justify-center gap-1 px-2.5 h-[60px] rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 hover:border-slate-300 active:bg-slate-200/70 disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+                  className="flex items-center gap-1.5 px-2 h-[19px] rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 hover:border-slate-300 active:bg-slate-200/70 disabled:opacity-40 text-[10.5px] font-medium leading-none whitespace-nowrap transition-colors cursor-pointer"
                 >
-                  <Layers className="w-[18px] h-[18px] shrink-0" />
-                  <span className="text-[11px] font-semibold leading-tight whitespace-nowrap">
-                    Exit &amp; Flatten
-                  </span>
+                  <Layers className="w-3 h-3 shrink-0" />
+                  <span>Exit &amp; Flatten</span>
                 </button>
               </div>
             </RibbonGroup>
 
+            {/* 2. Form Data Stack (immediately right of Action Stack) */}
+            <RibbonGroup label="Form Data">
+              <div className="flex flex-col justify-center gap-0.5 h-[62px]">
+                <SmallRibbonButton
+                  icon={<Eraser className="w-3.5 h-3.5" />}
+                  label="Reset Form"
+                  title="Reset all form fields back to their default values"
+                  disabled={isBusy}
+                  onClick={() => onClearFormFields?.()}
+                />
+                <SmallRibbonButton
+                  icon={<BookmarkCheck className="w-3.5 h-3.5" />}
+                  label="Set Defaults"
+                  title="Save current typed values as the default values for all form fields"
+                  disabled={isBusy}
+                  onClick={() => onSetFormDefaults?.()}
+                />
+              </div>
+            </RibbonGroup>
+
+            {/* 3. Form Fields: Form Recognition + two 3-button stacks */}
             <RibbonGroup label="Form Fields">
               <LargeRibbonButton
                 icon={<Wand2 className="w-[18px] h-[18px]" />}
@@ -9199,33 +9436,33 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 disabled={isBusy}
                 onClick={onRunFormRecognition}
               />
-              <LargeRibbonButton
-                icon={<FormInput className="w-[18px] h-[18px]" />}
-                label="Text Field"
-                title="Create Interactive Form Text Field (double-click to lock)"
-                active={activeTool === 'form-textfield'}
-                locked={lockedTool === 'form-textfield'}
-                onClick={(e) =>
-                  onSelectTool('form-textfield', e.detail >= 2, { keepCurrentTab: true })
-                }
-                onDoubleClick={() => onLockTool('form-textfield', { keepCurrentTab: true })}
-              />
-              <LargeRibbonButton
-                icon={<CheckSquare className="w-[18px] h-[18px]" />}
-                label="Checkbox"
-                title="Create Interactive Form Checkbox (double-click to lock)"
-                active={activeTool === 'form-checkbox'}
-                locked={lockedTool === 'form-checkbox'}
-                onClick={(e) =>
-                  onSelectTool('form-checkbox', e.detail >= 2, { keepCurrentTab: true })
-                }
-                onDoubleClick={() => onLockTool('form-checkbox', { keepCurrentTab: true })}
-              />
-              <div className="flex items-center gap-1 h-[64px]">
-                <LargeRibbonButton
-                  icon={<CircleDot className="w-[18px] h-[18px]" />}
+              <div className="flex flex-col justify-center gap-0.5 h-[62px]">
+                <SmallRibbonButton
+                  icon={<FormInput className="w-3.5 h-3.5" />}
+                  label="Text Field"
+                  title="Create Interactive Form Text Field (double-click to lock)"
+                  active={activeTool === 'form-textfield'}
+                  locked={lockedTool === 'form-textfield'}
+                  onClick={(e) =>
+                    onSelectTool('form-textfield', e.detail >= 2, { keepCurrentTab: true })
+                  }
+                  onDoubleClick={() => onLockTool('form-textfield', { keepCurrentTab: true })}
+                />
+                <SmallRibbonButton
+                  icon={<CheckSquare className="w-3.5 h-3.5" />}
+                  label="Checkbox"
+                  title="Create Interactive Form Checkbox (double-click to lock)"
+                  active={activeTool === 'form-checkbox'}
+                  locked={lockedTool === 'form-checkbox'}
+                  onClick={(e) =>
+                    onSelectTool('form-checkbox', e.detail >= 2, { keepCurrentTab: true })
+                  }
+                  onDoubleClick={() => onLockTool('form-checkbox', { keepCurrentTab: true })}
+                />
+                <SmallRibbonButton
+                  icon={<CircleDot className="w-3.5 h-3.5" />}
                   label="Radio Button"
-                  title={`Create Interactive Radio Button in group "${activeRadioGroupName}" (double-click to lock)`}
+                  title={`Create Interactive Radio Button in group "${activeRadioGroupName}" (double-click to lock; start a new group in Tool Format)`}
                   active={activeTool === 'form-radio'}
                   locked={lockedTool === 'form-radio'}
                   onClick={(e) =>
@@ -9233,160 +9470,57 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   }
                   onDoubleClick={() => onLockTool('form-radio', { keepCurrentTab: true })}
                 />
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  title={`Active Radio Group: "${activeRadioGroupName}". Click to start a new Radio Group for the next question.`}
-                  onClick={() => onStartNewRadioGroup?.()}
-                  className="flex flex-col items-center justify-center gap-0.5 px-2 h-[56px] rounded border border-slate-200 bg-slate-50/80 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700 transition-colors cursor-pointer shrink-0"
-                >
-                  <span className="flex items-center gap-0.5 text-[10px] font-semibold leading-none whitespace-nowrap">
-                    <Plus className="w-3 h-3 text-blue-600" />
-                    <span>New Group</span>
-                  </span>
-                  <span className="text-[9.5px] font-mono text-slate-500 leading-none truncate max-w-[82px]">
-                    {activeRadioGroupName}
-                  </span>
-                </button>
               </div>
-              <LargeRibbonButton
-                icon={<ListCollapse className="w-[18px] h-[18px]" />}
-                label="Dropdown"
-                title="Create Interactive Form Dropdown / Combo Box (double-click to lock)"
-                active={activeTool === 'form-dropdown'}
-                locked={lockedTool === 'form-dropdown'}
-                onClick={(e) =>
-                  onSelectTool('form-dropdown', e.detail >= 2, { keepCurrentTab: true })
-                }
-                onDoubleClick={() => onLockTool('form-dropdown', { keepCurrentTab: true })}
-              />
-              <LargeRibbonButton
-                icon={<List className="w-[18px] h-[18px]" />}
-                label="List Box"
-                title="Create Interactive Form List Box (double-click to lock)"
-                active={activeTool === 'form-listbox'}
-                locked={lockedTool === 'form-listbox'}
-                onClick={(e) =>
-                  onSelectTool('form-listbox', e.detail >= 2, { keepCurrentTab: true })
-                }
-                onDoubleClick={() => onLockTool('form-listbox', { keepCurrentTab: true })}
-              />
-              <LargeRibbonButton
-                icon={<MousePointerClick className="w-[18px] h-[18px]" />}
-                label="Button"
-                title="Create Interactive Pushbutton (Reset, Print, Open URL, or Go to Page; double-click to lock)"
-                active={activeTool === 'form-button'}
-                locked={lockedTool === 'form-button'}
-                onClick={(e) =>
-                  onSelectTool('form-button', e.detail >= 2, { keepCurrentTab: true })
-                }
-                onDoubleClick={() => onLockTool('form-button', { keepCurrentTab: true })}
-              />
+              <div className="flex flex-col justify-center gap-0.5 h-[62px]">
+                <SmallRibbonButton
+                  icon={<ListCollapse className="w-3.5 h-3.5" />}
+                  label="Dropdown"
+                  title="Create Interactive Form Dropdown / Combo Box (double-click to lock)"
+                  active={activeTool === 'form-dropdown'}
+                  locked={lockedTool === 'form-dropdown'}
+                  onClick={(e) =>
+                    onSelectTool('form-dropdown', e.detail >= 2, { keepCurrentTab: true })
+                  }
+                  onDoubleClick={() => onLockTool('form-dropdown', { keepCurrentTab: true })}
+                />
+                <SmallRibbonButton
+                  icon={<List className="w-3.5 h-3.5" />}
+                  label="List Box"
+                  title="Create Interactive Form List Box (double-click to lock)"
+                  active={activeTool === 'form-listbox'}
+                  locked={lockedTool === 'form-listbox'}
+                  onClick={(e) =>
+                    onSelectTool('form-listbox', e.detail >= 2, { keepCurrentTab: true })
+                  }
+                  onDoubleClick={() => onLockTool('form-listbox', { keepCurrentTab: true })}
+                />
+                <SmallRibbonButton
+                  icon={<MousePointerClick className="w-3.5 h-3.5" />}
+                  label="Button"
+                  title="Create Interactive Pushbutton (Reset, Print, Open URL, or Go to Page; double-click to lock)"
+                  active={activeTool === 'form-button'}
+                  locked={lockedTool === 'form-button'}
+                  onClick={(e) =>
+                    onSelectTool('form-button', e.detail >= 2, { keepCurrentTab: true })
+                  }
+                  onDoubleClick={() => onLockTool('form-button', { keepCurrentTab: true })}
+                />
+              </div>
             </RibbonGroup>
 
+            {/* 4. Tab Order (auto-switches to Tool Format for full Tab Order controls) */}
             <RibbonGroup label="Tab Order">
               <LargeRibbonButton
                 icon={<ListOrdered className="w-[18px] h-[18px]" />}
                 label="Tab Order"
-                title="Interactive Tab Order tool — Click a field or drag a box over fields to assign sequential tab numbers"
+                title="Open Tab Order tool and controls in Tool Format — click a field or drag a box to number fields"
                 active={tabOrderToolActive}
                 disabled={isBusy}
                 onClick={() => onToggleTabOrderTool?.()}
               />
-              <div className="flex flex-col justify-center gap-1 h-[60px]">
-                <div className="flex items-center gap-1">
-                  <div
-                    className="inline-flex rounded border border-slate-300 bg-slate-50 overflow-hidden"
-                    title="Page Tab Order mode (/Tabs): Row (left-to-right), Column (top-to-bottom), or Manual custom sequence"
-                  >
-                    {(
-                      [
-                        { id: 'R', label: 'Row' },
-                        { id: 'C', label: 'Column' },
-                        { id: 'manual', label: 'Manual' },
-                      ] as Array<{ id: PageTabOrderMode; label: string }>
-                    ).map((opt) => {
-                      const active = currentPageTabOrderMode === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => onChangeCurrentPageTabOrderMode?.(opt.id)}
-                          className={`px-2 h-[22px] text-[10.5px] font-medium transition-colors cursor-pointer ${
-                            active
-                              ? 'bg-indigo-600 text-white'
-                              : 'text-slate-700 hover:bg-slate-200/70'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    title={`Apply "${
-                      currentPageTabOrderMode === 'R'
-                        ? 'Row'
-                        : currentPageTabOrderMode === 'C'
-                        ? 'Column'
-                        : 'Manual'
-                    }" tab order mode to all pages in this document`}
-                    onClick={() => onApplyTabOrderModeToAllPages?.(currentPageTabOrderMode)}
-                    className="px-1.5 h-[22px] rounded border border-slate-300 bg-white hover:bg-slate-100 text-[10px] font-medium text-slate-700 whitespace-nowrap transition-colors cursor-pointer"
-                  >
-                    Apply to All
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    title="Switch current page to Manual mode and clear all fields on this page to End so you can box-number cleanly from 1"
-                    onClick={() => onClearCurrentPageTabOrder?.()}
-                    className="inline-flex items-center gap-1 px-2 h-[22px] rounded border border-slate-300 bg-white hover:bg-rose-50 hover:border-rose-300 hover:text-rose-700 text-[10.5px] font-medium text-slate-700 transition-colors cursor-pointer"
-                  >
-                    <Eraser className="w-3 h-3" />
-                    <span>Clear Page</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    title="Preview tab order badges on all form fields"
-                    onClick={() => onToggleShowTabNumbers?.()}
-                    className={`inline-flex items-center gap-1 px-2 h-[22px] rounded border text-[10.5px] font-medium transition-colors cursor-pointer ${
-                      showTabNumbers || tabOrderToolActive
-                        ? 'bg-indigo-50 border-indigo-400 text-indigo-700'
-                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <Eye className="w-3 h-3" />
-                    <span>Show Numbers</span>
-                  </button>
-                </div>
-              </div>
             </RibbonGroup>
 
-            <RibbonGroup label="Default Values">
-              <LargeRibbonButton
-                icon={<BookmarkCheck className="w-[18px] h-[18px]" />}
-                label="Set Defaults"
-                title="Save current typed values as the default values for all form fields"
-                disabled={isBusy}
-                onClick={() => onSetFormDefaults?.()}
-              />
-              <LargeRibbonButton
-                icon={<Eraser className="w-[18px] h-[18px]" />}
-                label="Clear Form"
-                title="Reset all form fields back to their default values"
-                disabled={isBusy}
-                onClick={() => onClearFormFields?.()}
-              />
-            </RibbonGroup>
-
+            {/* 5. Field Appearance */}
             <RibbonGroup label="Field Appearance">
               <div ref={fieldColorRef} className="relative">
                 <button
@@ -9501,32 +9635,91 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </div>
             </RibbonGroup>
 
-            <RibbonGroup label="Other Markups" isLast>
-              <div className="flex flex-col justify-center gap-1 px-1">
+            {/* 6. In-Form-Mode Quick-Fill Trigger */}
+            <RibbonGroup
+              label="Fill Trigger"
+              title="Choose how to quick-fill/test form fields while staying in Create Form mode"
+            >
+              <div className="flex flex-col justify-center gap-1 px-0.5">
                 <div
                   role="group"
-                  aria-label="Other Markups visibility and interaction mode in Form Mode"
+                  aria-label="Quick-Fill trigger in Create Form mode"
+                  className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100/80 p-0.5"
+                >
+                  {(
+                    [
+                      {
+                        id: 'double-click' as const,
+                        label: 'Double-Click',
+                        title:
+                          'Double-click a form field in Create Form mode to type text, toggle check/radio, pick dropdown/list items, or edit button caption. Open Field Properties via the Properties button or right-click menu.',
+                      },
+                      {
+                        id: 'alt-click' as const,
+                        label: 'Alt+Click',
+                        title:
+                          'Alt+Click a form field to quick-fill/toggle without leaving Create Form mode; double-click opens Field Properties.',
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const isActiveTrigger = formModeEditTrigger === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        title={item.title}
+                        aria-pressed={isActiveTrigger}
+                        onClick={() => onChangeFormModeEditTrigger?.(item.id)}
+                        className={`px-2 py-1 rounded-[5px] text-[10.5px] font-semibold transition-all cursor-pointer select-none whitespace-nowrap ${
+                          isActiveTrigger
+                            ? 'bg-indigo-600 text-white shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900 hover:bg-white/70'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <span className="text-[9.5px] text-slate-500 text-center leading-none whitespace-nowrap">
+                  {formModeEditTrigger === 'double-click'
+                    ? 'Fill Trigger: Dbl-click to fill'
+                    : 'Fill Trigger: Alt+Click · Dbl-click = Props'}
+                </span>
+              </div>
+            </RibbonGroup>
+
+            {/* 7. Non-Form Markups */}
+            <RibbonGroup
+              label="Non-Form Markups"
+              title="How non-form markups like text, shapes, and highlights behave while editing form fields"
+              isLast
+            >
+              <div className="flex flex-col justify-center gap-1 px-0.5">
+                <div
+                  role="group"
+                  aria-label="How non-form markups like text, shapes, and highlights behave while editing form fields"
                   className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100/80 p-0.5"
                 >
                   {(
                     [
                       {
                         mode: 'locked' as const,
-                        label: 'Locked',
+                        label: 'Locked (Dimmed)',
                         title:
-                          'Non-form annotations stay at full opacity but are non-interactive (excluded from click and marquee selection)',
+                          'Non-form markups render at 30% opacity and cannot be clicked, selected, or moved while editing form fields',
                       },
                       {
                         mode: 'dimmed' as const,
-                        label: 'Dimmed',
+                        label: 'Dimmed (Editable)',
                         title:
-                          'Non-form annotations render at 30% opacity and are locked to declutter busy pages while laying out forms',
+                          'Non-form markups render at 30% opacity to stay out of the way, but remain selectable and editable',
                       },
                       {
                         mode: 'editable' as const,
-                        label: 'Editable',
+                        label: 'Normal (Editable)',
                         title:
-                          'Non-form annotations remain fully visible and interactive right inside Form Mode',
+                          'Non-form markups render at 100% opacity and remain fully selectable and editable',
                       },
                     ] as const
                   ).map((item) => {
@@ -9538,7 +9731,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         title={item.title}
                         aria-pressed={isActiveMode}
                         onClick={() => onChangeFormModeOtherMarkupsMode?.(item.mode)}
-                        className={`px-2.5 py-1 rounded-[5px] text-[11px] font-semibold transition-all cursor-pointer select-none whitespace-nowrap ${
+                        className={`px-2 py-1 rounded-[5px] text-[10.5px] font-semibold transition-all cursor-pointer select-none whitespace-nowrap ${
                           isActiveMode
                             ? 'bg-indigo-600 text-white shadow-xs'
                             : 'text-slate-600 hover:text-slate-900 hover:bg-white/70'
@@ -9549,12 +9742,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     );
                   })}
                 </div>
-                <span className="text-[10px] text-slate-500 text-center leading-none">
+                <span className="text-[9.5px] text-slate-500 text-center leading-none whitespace-nowrap">
+                  Non-Form Markups:{' '}
                   {formModeOtherMarkupsMode === 'locked'
-                    ? 'Visible, click-through'
-                    : formModeOtherMarkupsMode === 'dimmed'
                     ? '30% opacity, click-through'
-                    : 'Selectable & editable'}
+                    : formModeOtherMarkupsMode === 'dimmed'
+                    ? '30% opacity, editable'
+                    : '100% opacity, editable'}
                 </span>
               </div>
             </RibbonGroup>

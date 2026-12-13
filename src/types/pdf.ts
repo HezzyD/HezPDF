@@ -1177,6 +1177,8 @@ export interface RevDateModalState {
 
 export type FormModeOtherMarkupsMode = 'locked' | 'dimmed' | 'editable';
 
+export type FormModeEditTrigger = 'double-click' | 'alt-click';
+
 export interface PdfDocumentTab {
   id: string;
   fileName: string;
