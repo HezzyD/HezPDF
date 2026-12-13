@@ -2492,7 +2492,6 @@ export default function App() {
     activeStyle,
     toolStyles,
     toolSnapSettings,
-    setActiveTool,
     setIsBusy,
     recordHistory,
     showToast,

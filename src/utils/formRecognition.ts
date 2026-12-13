@@ -88,6 +88,7 @@ interface MarkCandidate {
   kind: 'checkbox' | 'radio';
   sourceShape: 'square' | 'circle';
   sourceOrigin: 'vector' | 'inline';
+  isImageMark?: boolean;
   x1: number;
   y1: number;
   x2: number;
@@ -168,6 +169,13 @@ const RADIO_GLYPH_RE = /[○◯⚪]/;
 const INLINE_BRACKET_CHECK_RE = /\[\s{0,3}\]/g;
 const INLINE_PAREN_RADIO_RE = /\(\s{1,3}\)/g;
 
+const UNIT_WORD_RE =
+  /^(?:psi|psid|%|percent|\$|usd|ft|in|mm|cm|lbs?|oz|kg|hrs?|mins?|sec|days?|wks?|mos?|yrs?)(?:\s*\([A-Za-z0-9]+\))?$/i;
+const OPTION_ONLY_WORD_RE =
+  /^(?:yes|no|y|n|true|false|pass|fail|passed|failed|n\/a|na|ok|agree|disagree)$/i;
+const BANNER_EXCLUDE_WORD_RE =
+  /^(?:yes|no|n\/a|na|pass|fail|ok|psi|psid|date|name|size|type|make|model|serial|phone|email|notes|total|none)$/i;
+
 const RADIO_PAIR_SETS: Array<[RegExp, RegExp]> = [
   [/^yes$/i, /^no$/i],
   [/^true$/i, /^false$/i],
@@ -213,7 +221,7 @@ function rectsCollide(a: RectPt, b: RectPt, minOverlapRatio = 0.25): boolean {
   return aCenterInB || bCenterInA;
 }
 
-function cleanLabelToBaseName(raw: string | undefined): string {
+function cleanLabelToBaseName(raw: string | undefined, maxLen = 42): string {
   if (!raw) return '';
   let s = raw
     .replace(/[☐□▢◻⬜○◯⚪]/g, ' ')
@@ -224,14 +232,55 @@ function cleanLabelToBaseName(raw: string | undefined): string {
     .replace(/[:;,\-–—]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-  if (s.length > 42) {
-    s = s.slice(0, 42).trim();
+  if (s.length > maxLen) {
+    s = s.slice(0, maxLen).trim();
   }
   return s;
 }
 
-function toFriendlyFieldName(rawLabel: string | undefined, fallback: string): string {
-  const cleaned = cleanLabelToBaseName(rawLabel);
+function isUnitOnlyLabel(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const cleaned = cleanLabelToBaseName(raw, 48);
+  return cleaned.length > 0 && UNIT_WORD_RE.test(cleaned);
+}
+
+function composeFieldLabelParts(parts: Array<string | undefined>): string {
+  const accepted: string[] = [];
+  const acceptedNorms: string[] = [];
+
+  for (const raw of parts) {
+    const cleaned = cleanLabelToBaseName(raw, 42);
+    if (!cleaned) continue;
+    const norm = cleaned.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    if (!norm) continue;
+
+    // Skip if already represented in an earlier segment
+    const duplicate = acceptedNorms.some(
+      (prev) => prev === norm || prev.includes(norm) || (norm.length >= 6 && norm.includes(prev))
+    );
+    if (duplicate) {
+      // If the newer segment is a richer superset of the previous segment (e.g. "Check Valve 1" vs "Valve"), replace
+      const subIdx = acceptedNorms.findIndex((prev) => norm.length > prev.length && norm.includes(prev));
+      if (subIdx !== -1 && !acceptedNorms.some((prev, idx) => idx !== subIdx && prev.includes(norm))) {
+        accepted[subIdx] = cleaned;
+        acceptedNorms[subIdx] = norm;
+      }
+      continue;
+    }
+
+    accepted.push(cleaned);
+    acceptedNorms.push(norm);
+  }
+
+  return accepted.join(' ').trim();
+}
+
+function toFriendlyFieldName(
+  rawLabel: string | undefined,
+  fallback: string,
+  maxLen = 64
+): string {
+  const cleaned = cleanLabelToBaseName(rawLabel, maxLen);
   if (!cleaned) return fallback;
   const compact = cleaned
     .replace(/[^A-Za-z0-9\s_-]/g, '')
@@ -240,14 +289,542 @@ function toFriendlyFieldName(rawLabel: string | undefined, fallback: string): st
   return compact || fallback;
 }
 
+const GENERIC_CONTACT_BASE_RE =
+  /^(?:address|street|city|state|zip(?:_?code)?|postal(?:_?code)?|phone(?:_?number)?|telephone|fax|email|e_?mail|contact|website)$/i;
+
+const ENTITY_ANCHOR_PATTERNS: Array<{ re: RegExp; prefix: string }> = [
+  { re: /\btesting\s+company\b/i, prefix: 'Testing_Company' },
+  { re: /\bbusiness\b/i, prefix: 'Business' },
+  { re: /\bcompany\b/i, prefix: 'Company' },
+  { re: /\bcustomer\b/i, prefix: 'Customer' },
+  { re: /\bclient\b/i, prefix: 'Client' },
+  { re: /\bowner\b/i, prefix: 'Owner' },
+  { re: /\bpremises\b/i, prefix: 'Premises' },
+  { re: /\bservice\b/i, prefix: 'Service' },
+  { re: /\bcontractor\b/i, prefix: 'Contractor' },
+  { re: /\bapplicant\b/i, prefix: 'Applicant' },
+  { re: /\bemployer\b/i, prefix: 'Employer' },
+  { re: /\bbilling\b/i, prefix: 'Billing' },
+  { re: /\bshipping\b/i, prefix: 'Shipping' },
+  { re: /\btester\b/i, prefix: 'Tester' },
+  { re: /\binspector\b/i, prefix: 'Inspector' },
+];
+
+const SIGNATURE_LABEL_RE = /\b(?:signature|signed)\b/i;
+const ATTESTATION_PROSE_RE = /\b(?:certify|undersigned|declare|warrant|perjury|acknowledge)\b/i;
+const DOC_TITLE_WORD_RE = /\b(?:report|form|sheet|certificate|application|record)\b/i;
+
+function isSectionBannerLabel(
+  lbl: PrintedLabel,
+  medianFontPt: number,
+  pageH: number
+): string | null {
+  const cleaned = cleanLabelToBaseName(lbl.text, 52);
+  if (cleaned.length < 4 || cleaned.length > 48) return null;
+
+  let letterCount = 0;
+  let upperCount = 0;
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch >= 'A' && ch <= 'Z') {
+      letterCount++;
+      upperCount++;
+    } else if (ch >= 'a' && ch <= 'z') {
+      letterCount++;
+    }
+  }
+  if (letterCount < 4) return null;
+  if (upperCount / letterCount < 0.8) return null;
+
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length === 1) {
+    if (BANNER_EXCLUDE_WORD_RE.test(cleaned)) return null;
+    if (cleaned.length < 6 && lbl.fontSize < medianFontPt * 1.1) return null;
+  }
+
+  // Exclude page-top document titles (e.g. "BACKFLOW TEST REPORT") from acting as local section banners
+  if (pageH > 0 && lbl.yMin < pageH * 0.08 && DOC_TITLE_WORD_RE.test(cleaned)) {
+    return null;
+  }
+
+  return cleaned;
+}
+
+function hasSectionBannerBetween(
+  topY: number,
+  bottomY: number,
+  labels: PrintedLabel[],
+  medianFontPt: number,
+  pageH: number
+): boolean {
+  for (const lbl of labels) {
+    if (lbl.yMin < topY - 1 || lbl.yMax > bottomY + 1) continue;
+    if (isSectionBannerLabel(lbl, medianFontPt, pageH)) return true;
+  }
+  return false;
+}
+
+function findNearestSectionBannerAbove(
+  fieldX: number,
+  fieldY: number,
+  labels: PrintedLabel[],
+  enclosedRects: RectPt[],
+  structuralHLines: VectorLineSnapTarget[],
+  pageW: number,
+  medianFontPt = 10,
+  pageH = 0
+): string | null {
+  // Meaningful table/container rects (exclude tiny checkboxes and giant full-page outer frames)
+  const containerRects = enclosedRects.filter((r) => {
+    const w = r.x2 - r.x1;
+    const h = r.y2 - r.y1;
+    if (w < 26 || h < 12) return false;
+    if (pageW > 0 && pageH > 0 && w > pageW * 0.92 && h > pageH * 0.5) return false;
+    return true;
+  });
+
+  /**
+   * Expand downward from a starting table/container rect through contiguously stacked
+   * table rows sharing a horizontal edge and overlapping horizontally in the same column stack.
+   */
+  const computeContiguousTableBounds = (seed: RectPt): RectPt => {
+    let x1 = seed.x1;
+    let y1 = seed.y1;
+    let x2 = seed.x2;
+    let y2 = seed.y2;
+    const used = new Set<RectPt>([seed]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      const curW = x2 - x1;
+      for (const r of containerRects) {
+        if (used.has(r)) continue;
+        // Must start at or right below the current bottom border (touching row)
+        if (r.y1 < y1 - 2 || r.y1 > y2 + 4 || r.y2 <= y2 + 1) continue;
+        const rW = r.x2 - r.x1;
+        const ovX = Math.min(x2, r.x2) - Math.max(x1, r.x1);
+        if (ovX < Math.min(curW, rW) * 0.25) continue;
+        used.add(r);
+        if (r.y2 > y2) y2 = r.y2;
+        grew = true;
+      }
+    }
+    return { x1, y1, x2, y2 };
+  };
+
+  interface BannerCandidate {
+    lbl: PrintedLabel;
+    text: string;
+    dist: number;
+    spanX1: number;
+    spanX2: number;
+    tableBounds: RectPt | null;
+  }
+
+  const validCandidates: BannerCandidate[] = [];
+
+  for (const lbl of labels) {
+    const dist = fieldY - lbl.yMax;
+    if (dist < -2) continue;
+
+    const cleaned = isSectionBannerLabel(lbl, medianFontPt, pageH);
+    if (!cleaned) continue;
+
+    const bannerCx = (lbl.xMin + lbl.xMax) * 0.5;
+    const bannerCy = (lbl.yMin + lbl.yMax) * 0.5;
+
+    // Find enclosed table/container box containing this banner OR starting right below it
+    let associatedTable: RectPt | null = null;
+    for (const r of containerRects) {
+      const containsBanner =
+        bannerCx >= r.x1 - 2 &&
+        bannerCx <= r.x2 + 2 &&
+        bannerCy >= r.y1 - 2 &&
+        bannerCy <= r.y2 + 2;
+      const startsRightBelow =
+        r.y1 - lbl.yMax >= -2 &&
+        r.y1 - lbl.yMax <= 22 &&
+        Math.min(r.x2, lbl.xMax) - Math.max(r.x1, lbl.xMin) >=
+          Math.min(r.x2 - r.x1, lbl.xMax - lbl.xMin) * 0.35;
+
+      if (!containsBanner && !startsRightBelow) continue;
+
+      const stackBounds = computeContiguousTableBounds(r);
+      if (
+        !associatedTable ||
+        stackBounds.y2 - stackBounds.y1 > associatedTable.y2 - associatedTable.y1
+      ) {
+        associatedTable = stackBounds;
+      }
+    }
+
+    // Rule 1c: If the banner belongs to an enclosed table/container box that ends above fieldY, reject
+    if (associatedTable && fieldY > associatedTable.y2 + 6) {
+      continue;
+    }
+
+    // Check if both banner and field belong to the same contiguous table/column stack
+    const inSameTableStack = Boolean(
+      associatedTable &&
+        fieldY <= associatedTable.y2 + 6 &&
+        fieldX >= associatedTable.x1 - 6 &&
+        fieldX <= associatedTable.x2 + 6
+    );
+
+    // If the banner is inside a narrow side-by-side table stack that excludes fieldX horizontally, reject
+    if (
+      associatedTable &&
+      associatedTable.x2 - associatedTable.x1 < pageW * 0.65 &&
+      (fieldX < associatedTable.x1 - 16 || fieldX > associatedTable.x2 + 16)
+    ) {
+      continue;
+    }
+
+    // Rule 2: Vertical reach cap of 200 pt unless both belong to the same contiguous table/column stack
+    if (dist > 200 && !inSameTableStack) {
+      continue;
+    }
+
+    // Rule 1a: Reject if a multi-word prose paragraph (>= 8 words or >= 45 chars, not ending in ':')
+    // sits vertically between banner.yMax and fieldY
+    let blockedByProse = false;
+    for (const other of labels) {
+      if (other === lbl) continue;
+      const otherMidY = (other.yMin + other.yMax) * 0.5;
+      if (otherMidY <= lbl.yMax + 1 || otherMidY >= fieldY - 1) continue;
+      const trimmed = other.text.trim();
+      if (!trimmed || trimmed.endsWith(':')) continue;
+      const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+      if (wordCount < 8 && trimmed.length < 45) continue;
+      if (isSectionBannerLabel(other, medianFontPt, pageH)) continue;
+
+      const proseW = other.xMax - other.xMin;
+      const overlapsFieldBand =
+        proseW >= pageW * 0.35 ||
+        (other.xMax >= Math.min(fieldX, lbl.xMin) - 20 &&
+          other.xMin <= Math.max(fieldX, lbl.xMax) + 40);
+      if (overlapsFieldBand) {
+        blockedByProse = true;
+        break;
+      }
+    }
+    if (blockedByProse) continue;
+
+    // Rule 1b: Reject if a thick horizontal divider bar (thicknessPt >= 1.5 and width >= pageW * 0.45)
+    // sits vertically between banner.yMax and fieldY
+    let blockedByDivider = false;
+    for (const h of structuralHLines) {
+      if (h.posPt <= lbl.yMax + 1 || h.posPt >= fieldY - 1) continue;
+      const len = h.endPt - h.startPt;
+      if ((h.thicknessPt ?? 0) < 1.5 || len < pageW * 0.45) continue;
+      if (
+        h.startPt <= Math.max(fieldX, lbl.xMax) + 20 &&
+        h.endPt >= Math.min(fieldX, lbl.xMin) - 20
+      ) {
+        blockedByDivider = true;
+        break;
+      }
+    }
+    if (blockedByDivider) continue;
+
+    const spanX1 = associatedTable ? Math.min(lbl.xMin, associatedTable.x1) : lbl.xMin;
+    const spanX2 = associatedTable ? Math.max(lbl.xMax, associatedTable.x2) : lbl.xMax;
+    validCandidates.push({
+      lbl,
+      text: cleaned,
+      dist,
+      spanX1,
+      spanX2,
+      tableBounds: associatedTable,
+    });
+  }
+
+  if (validCandidates.length === 0) return null;
+
+  // Rule 3: Horizontal / side-by-side tie-breaking
+  // Sort by vertical proximity first, then group candidates sitting on the same row (within 14 pt)
+  validCandidates.sort((a, b) => a.dist - b.dist);
+
+  const horizDistToSpan = (c: BannerCandidate): number => {
+    if (fieldX < c.spanX1) return c.spanX1 - fieldX;
+    if (fieldX > c.spanX2) return fieldX - c.spanX2;
+    return 0;
+  };
+  const coversFieldX = (c: BannerCandidate): boolean =>
+    fieldX >= c.spanX1 - 16 && fieldX <= c.spanX2 + 16;
+
+  // Group into vertical rows (banners whose yMax is within 14 pt of each other)
+  const rows: BannerCandidate[][] = [];
+  for (const cand of validCandidates) {
+    const existingRow = rows.find((row) => Math.abs(row[0].lbl.yMax - cand.lbl.yMax) <= 14);
+    if (existingRow) {
+      existingRow.push(cand);
+    } else {
+      rows.push([cand]);
+    }
+  }
+
+  // Pick the best banner on the closest row; if a row has multiple side-by-side banners,
+  // prefer the one whose horizontal span covers fieldX (or closest xMin), rejecting a banner
+  // whose xMax is far to the left when another banner sits above fieldX.
+  for (const row of rows) {
+    if (row.length === 1) {
+      return row[0].text;
+    }
+
+    const covering = row.filter(coversFieldX);
+    if (covering.length > 0) {
+      covering.sort((a, b) => {
+        const aSpanW = a.spanX2 - a.spanX1;
+        const bSpanW = b.spanX2 - b.spanX1;
+        if (Math.abs(aSpanW - bSpanW) > 12) return aSpanW - bSpanW;
+        return Math.abs(a.lbl.xMin - fieldX) - Math.abs(b.lbl.xMin - fieldX);
+      });
+      return covering[0].text;
+    }
+
+    // Neither strictly covers fieldX: prefer smallest horizontal distance to span, then closest xMin
+    const ranked = row.slice().sort((a, b) => {
+      const hd = horizDistToSpan(a) - horizDistToSpan(b);
+      if (Math.abs(hd) > 8) return hd;
+      return Math.abs(a.lbl.xMin - fieldX) - Math.abs(b.lbl.xMin - fieldX);
+    });
+    return ranked[0].text;
+  }
+
+  return validCandidates[0].text;
+}
+
+/**
+ * Walk upward in the same left-aligned column (within 80 pt, stopping at horizontal borders/dividers
+ * or prose paragraphs) to find an entity-anchor prefix (e.g. Testing_Company, Business, Owner)
+ * for generic contact/detail fields like Address, Phone, City, State, Zip, Email.
+ */
+function findVerticalEntityAnchor(
+  baseName: string,
+  fieldRect: RectPt,
+  labels: PrintedLabel[],
+  structuralHLines: VectorLineSnapTarget[],
+  enclosedRects: RectPt[],
+  fieldLabelXMin?: number
+): string | null {
+  const normBase = baseName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  if (!normBase || !GENERIC_CONTACT_BASE_RE.test(normBase)) return null;
+
+  const fieldCx = (fieldRect.x1 + fieldRect.x2) * 0.5;
+  const fieldCy = (fieldRect.y1 + fieldRect.y2) * 0.5;
+  const anchorColX = fieldLabelXMin !== undefined ? fieldLabelXMin : fieldRect.x1;
+
+  // Enclosing box (if any) containing this field — don't cross out of a closed container box
+  const fieldBoxes = enclosedRects.filter(
+    (r) =>
+      r.x2 - r.x1 >= 26 &&
+      r.y2 - r.y1 >= 12 &&
+      fieldCx >= r.x1 + 1 &&
+      fieldCx <= r.x2 - 1 &&
+      fieldCy >= r.y1 + 1 &&
+      fieldCy <= r.y2 - 1
+  );
+
+  // Gather candidate labels in the same left-aligned column within 80 pt above, closest first
+  const candidates = labels
+    .filter((lbl) => {
+      const dist = fieldRect.y1 - lbl.yMax;
+      if (dist < -2 || dist > 80) return false;
+      const sameLabelCol =
+        fieldLabelXMin !== undefined && Math.abs(lbl.xMin - fieldLabelXMin) <= 18;
+      const nearFieldLeft =
+        Math.abs(lbl.xMin - fieldRect.x1) <= 130 && lbl.xMin <= fieldRect.x1 + 24;
+      return sameLabelCol || nearFieldLeft;
+    })
+    .sort((a, b) => b.yMax - a.yMax);
+
+  const hasHorizontalDividerBetween = (lblYMax: number, lblXMin: number): boolean => {
+    const colLeft = Math.min(anchorColX, lblXMin);
+    for (const h of structuralHLines) {
+      if (h.posPt <= lblYMax + 2 || h.posPt >= fieldRect.y1 - 1) continue;
+      const len = h.endPt - h.startPt;
+      if (len < 24) continue;
+      // Only stop on borders/dividers that cross the label column (not writing lines to the right of a label)
+      const crossesLabelCol = h.startPt <= colLeft + 12 && h.endPt >= colLeft + 24;
+      const wideDivider =
+        len >= 160 && h.startPt <= colLeft + 24 && h.endPt >= Math.min(fieldRect.x2, colLeft + 120);
+      if (crossesLabelCol || wideDivider) return true;
+    }
+    return false;
+  };
+
+  for (const lbl of candidates) {
+    // Stop if we crossed a horizontal border/divider between this label and the field
+    if (hasHorizontalDividerBetween(lbl.yMax, lbl.xMin)) {
+      break;
+    }
+
+    // Stop if this label sits outside a closed box that strictly encloses the field (or inside a separate box)
+    const lblCx = (lbl.xMin + lbl.xMax) * 0.5;
+    const lblCy = (lbl.yMin + lbl.yMax) * 0.5;
+    const crossedBoxBoundary = fieldBoxes.some(
+      (b) => !(lblCx >= b.x1 - 1 && lblCx <= b.x2 + 1 && lblCy >= b.y1 - 1 && lblCy <= b.y2 + 1)
+    );
+    if (crossedBoxBoundary) break;
+
+    const inDifferentBox = enclosedRects.some(
+      (r) =>
+        r.x2 - r.x1 >= 26 &&
+        r.y2 - r.y1 >= 12 &&
+        lblCx >= r.x1 + 1 &&
+        lblCx <= r.x2 - 1 &&
+        lblCy >= r.y1 + 1 &&
+        lblCy <= r.y2 - 1 &&
+        !(fieldCx >= r.x1 - 1 && fieldCx <= r.x2 + 1 && fieldCy >= r.y1 - 1 && fieldCy <= r.y2 + 1)
+    );
+    if (inDifferentBox) break;
+
+    const trimmed = lbl.text.trim();
+    // Stop at prose paragraphs (long multi-word sentences without a trailing colon)
+    const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+    if ((trimmed.length >= 75 || wordCount >= 12) && !trimmed.endsWith(':')) {
+      break;
+    }
+
+    for (const pattern of ENTITY_ANCHOR_PATTERNS) {
+      if (pattern.re.test(trimmed)) {
+        return pattern.prefix;
+      }
+    }
+  }
+
+  return null;
+}
+
+interface SignatureZoneRoleResult {
+  roleName: string;
+  isSameRowSignatureDate: boolean;
+}
+
+/**
+ * Detect whether a field sits in a Signature / Certification zone (same-row Signature/Signed,
+ * Signature/Signed within 90 pt above, or attestation prose within 140 pt above with no
+ * intervening section banner) and map bare Date / Name / Title / Address / Phone accordingly.
+ */
+function inferSignatureZoneRole(
+  baseName: string,
+  fieldRect: RectPt,
+  labels: PrintedLabel[],
+  createdFields: Array<{ rawBaseName: string; rect: RectPt }>,
+  medianFontPt: number,
+  pageH: number,
+  hasEntityAnchor: boolean
+): SignatureZoneRoleResult | null {
+  const normBase = baseName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  let mappedRole: string | null = null;
+  if (normBase === 'date') {
+    mappedRole = 'Signature_Date';
+  } else if (normBase === 'name' || normBase === 'print_name' || normBase === 'printed_name') {
+    mappedRole = 'Signer_Name';
+  } else if (normBase === 'title') {
+    mappedRole = 'Signer_Title';
+  } else if (normBase === 'address' && !hasEntityAnchor) {
+    mappedRole = 'Signer_Address';
+  } else if (
+    (normBase === 'phone' || normBase === 'telephone' || normBase === 'phone_number') &&
+    !hasEntityAnchor
+  ) {
+    mappedRole = 'Signer_Phone';
+  }
+  if (!mappedRole) return null;
+
+  const fieldMidY = (fieldRect.y1 + fieldRect.y2) * 0.5;
+  let hasSameRowSignature = false;
+  let inSignatureZone = false;
+
+  // 1. Check same-row or within 90 pt above for Signature / Signed labels
+  for (const lbl of labels) {
+    if (!SIGNATURE_LABEL_RE.test(lbl.text)) continue;
+    const lblMidY = (lbl.yMin + lbl.yMax) * 0.5;
+    const sameRowCenter = Math.abs(lblMidY - fieldMidY) <= 16;
+    const captionUnderSameRowLine =
+      lbl.yMin >= fieldRect.y1 - 8 && lbl.yMin <= fieldRect.y2 + 18 && lbl.xMax <= fieldRect.x1 + 12;
+    if (sameRowCenter || captionUnderSameRowLine) {
+      hasSameRowSignature = true;
+      inSignatureZone = true;
+      break;
+    }
+    const distAbove = fieldRect.y1 - lbl.yMax;
+    if (
+      distAbove >= -4 &&
+      distAbove <= 90 &&
+      !hasSectionBannerBetween(lbl.yMax, fieldRect.y1, labels, medianFontPt, pageH)
+    ) {
+      inSignatureZone = true;
+    }
+  }
+
+  // 2. Check same-row or within 90 pt above for created Signature / Signed fields
+  if (!hasSameRowSignature) {
+    for (const f of createdFields) {
+      if (f.rect === fieldRect) continue;
+      if (!SIGNATURE_LABEL_RE.test(f.rawBaseName)) continue;
+      const fMidY = (f.rect.y1 + f.rect.y2) * 0.5;
+      if (Math.abs(fMidY - fieldMidY) <= 16) {
+        hasSameRowSignature = true;
+        inSignatureZone = true;
+        break;
+      }
+      const distAbove = fieldRect.y1 - f.rect.y2;
+      if (
+        distAbove >= -4 &&
+        distAbove <= 90 &&
+        !hasSectionBannerBetween(f.rect.y2, fieldRect.y1, labels, medianFontPt, pageH)
+      ) {
+        inSignatureZone = true;
+      }
+    }
+  }
+
+  // 3. Check attestation prose within 140 pt above with no intervening section banner
+  if (!inSignatureZone) {
+    for (const lbl of labels) {
+      if (!ATTESTATION_PROSE_RE.test(lbl.text)) continue;
+      const distAbove = fieldRect.y1 - lbl.yMax;
+      if (
+        distAbove >= -2 &&
+        distAbove <= 140 &&
+        !hasSectionBannerBetween(lbl.yMax, fieldRect.y1, labels, medianFontPt, pageH)
+      ) {
+        inSignatureZone = true;
+        break;
+      }
+    }
+  }
+
+  if (!inSignatureZone) return null;
+  return {
+    roleName: mappedRole,
+    isSameRowSignatureDate: normBase === 'date' && hasSameRowSignature,
+  };
+}
+
 function allocateUniqueName(
   rawLabel: string | undefined,
   fallbackPrefix: string,
   usedFieldNames: Set<string>,
-  usedMappingNames: Set<string>
+  usedMappingNames: Set<string>,
+  sectionBanner?: string | null
 ): { fieldName: string; mappingName: string } {
-  const base = toFriendlyFieldName(rawLabel, fallbackPrefix);
+  const base = toFriendlyFieldName(rawLabel, fallbackPrefix, 64);
   let candidate = base;
+
+  if (usedFieldNames.has(candidate.toLowerCase()) && sectionBanner) {
+    const compactBanner = toFriendlyFieldName(sectionBanner, '', 28).replace(/_+$/, '');
+    if (compactBanner && !base.toLowerCase().startsWith(compactBanner.toLowerCase())) {
+      const bannerCandidate = `${compactBanner}_${base}`;
+      if (!usedFieldNames.has(bannerCandidate.toLowerCase())) {
+        candidate = bannerCandidate;
+      }
+    }
+  }
+
   let suffix = 2;
   while (usedFieldNames.has(candidate.toLowerCase())) {
     candidate = `${base}_${suffix}`;
@@ -528,6 +1105,80 @@ async function extractSmallVectorCircles(
         deduped[existingIdx] = c;
       }
     }
+  }
+  return deduped;
+}
+
+/**
+ * Extract small checkbox-sized raster/inline image widgets (e.g. Excel form-control checkboxes
+ * exported as ~26x17 pt images with side padding) by walking the page operator list with CTM tracking.
+ */
+async function extractSmallImageMarks(
+  page: PDFPageProxy,
+  vpTransform: number[],
+  pageW: number,
+  pageH: number
+): Promise<RectPt[]> {
+  const rawImages: RectPt[] = [];
+  try {
+    const opList = await page.getOperatorList();
+    const { OPS } = pdfjsLib;
+    const ctmStack: number[][] = [];
+    let ctm: number[] = [1, 0, 0, 1, 0, 0];
+
+    for (let i = 0; i < opList.fnArray.length; i++) {
+      const fn = opList.fnArray[i];
+      const args = opList.argsArray[i];
+
+      if (fn === OPS.save) {
+        ctmStack.push([...ctm]);
+      } else if (fn === OPS.restore) {
+        ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
+      } else if (fn === OPS.paintFormXObjectBegin) {
+        ctmStack.push([...ctm]);
+        if (Array.isArray(args) && Array.isArray(args[0]) && args[0].length >= 6) {
+          ctm = pdfjsLib.Util.transform(ctm, args[0] as number[]);
+        }
+      } else if (fn === OPS.paintFormXObjectEnd) {
+        ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
+      } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
+        ctm = pdfjsLib.Util.transform(ctm, args as number[]);
+      } else if (fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject) {
+        const combined = pdfjsLib.Util.transform(vpTransform, ctm);
+        const p0 = applyMatrix(combined, 0, 0);
+        const p1 = applyMatrix(combined, 1, 0);
+        const p2 = applyMatrix(combined, 1, 1);
+        const p3 = applyMatrix(combined, 0, 1);
+
+        const x1 = Math.min(p0.x, p1.x, p2.x, p3.x);
+        const y1 = Math.min(p0.y, p1.y, p2.y, p3.y);
+        const x2 = Math.max(p0.x, p1.x, p2.x, p3.x);
+        const y2 = Math.max(p0.y, p1.y, p2.y, p3.y);
+        const w = x2 - x1;
+        const h = y2 - y1;
+
+        if (w < 7 || w > 32 || h < 7 || h > 26) continue;
+        const ratio = w / h;
+        if (ratio < 0.55 || ratio > 1.85) continue;
+        if (x1 < 2 || x2 > pageW - 2 || y1 < 2 || y2 > pageH - 2) continue;
+
+        rawImages.push({ x1, y1, x2, y2 });
+      }
+    }
+  } catch {
+    // Graceful fallback if operator stream cannot be inspected
+  }
+
+  const deduped: RectPt[] = [];
+  for (const img of rawImages) {
+    const cx = (img.x1 + img.x2) * 0.5;
+    const cy = (img.y1 + img.y2) * 0.5;
+    const exists = deduped.some((d) => {
+      const dcx = (d.x1 + d.x2) * 0.5;
+      const dcy = (d.y1 + d.y2) * 0.5;
+      return Math.hypot(cx - dcx, cy - dcy) <= 4;
+    });
+    if (!exists) deduped.push(img);
   }
   return deduped;
 }
@@ -1057,12 +1708,13 @@ async function recenterMarksWithCanvasInk(
 
       const estCxLocal = mark.cx * scale - winX1;
       const estCyLocal = mark.cy * scale - winY1;
-      const minW = Math.max(6, mark.w * 0.55);
-      const maxW = Math.min(24, mark.w * 1.45);
-      const minH = Math.max(6, mark.h * 0.55);
-      const maxH = Math.min(24, mark.h * 1.45);
-      const maxCenterDxPx = 5 * scale;
-      const maxCenterDyPx = 4 * scale;
+      const isPaddedImageMark = Boolean(mark.isImageMark);
+      const minW = isPaddedImageMark ? 6 : Math.max(6, mark.w * 0.55);
+      const maxW = isPaddedImageMark ? Math.min(24, mark.w + 2) : Math.min(24, mark.w * 1.45);
+      const minH = isPaddedImageMark ? 6 : Math.max(6, mark.h * 0.55);
+      const maxH = isPaddedImageMark ? Math.min(24, mark.h + 2) : Math.min(24, mark.h * 1.45);
+      const maxCenterDxPx = (isPaddedImageMark ? mark.w * 0.5 + 2 : 5) * scale;
+      const maxCenterDyPx = (isPaddedImageMark ? mark.h * 0.5 + 2 : 4) * scale;
 
       const matchesMarkInkGuard = (
         minX: number,
@@ -1081,7 +1733,18 @@ async function recenterMarksWithCanvasInk(
         if (aspect < 0.7 || aspect > 1.42) return false;
         const inkCx = (inkX1 + inkX2) * 0.5;
         const inkCy = (inkY1 + inkY2) * 0.5;
-        if (Math.abs(inkCx - mark.cx) > 5 || Math.abs(inkCy - mark.cy) > 4) return false;
+        if (isPaddedImageMark) {
+          if (
+            inkCx < mark.x1 - 2 ||
+            inkCx > mark.x2 + 2 ||
+            inkCy < mark.y1 - 2 ||
+            inkCy > mark.y2 + 2
+          ) {
+            return false;
+          }
+        } else if (Math.abs(inkCx - mark.cx) > 5 || Math.abs(inkCy - mark.cy) > 4) {
+          return false;
+        }
         return true;
       };
 
@@ -1242,30 +1905,115 @@ async function recenterMarksWithCanvasInk(
   }
 }
 
+interface LabelSearchObstructions {
+  vLines: VectorLineSnapTarget[];
+  hBlanks: Array<{ startPt: number; endPt: number; posPt: number }>;
+  marks: MarkCandidate[];
+}
+
+interface WritingLineLabelResult {
+  label: PrintedLabel | null;
+  unitSuffix?: string;
+  side?: 'left' | 'below' | 'above' | 'right';
+}
+
 /**
  * Find the nearest printed label for a horizontal writing line or underscore run.
- * Checks: (1) immediately to the left on same baseline, (2) directly below (signature/date captions),
- * (3) directly above left-aligned or horizontally overlapping, (4) immediately to the right (unit/suffix labels).
+ * Checks: (1) unobstructed left on same baseline (up to 130 pt for aligned columns, preferring closer / colon labels),
+ * (2) directly below (signature/date captions), (3) directly above, (4) immediately to the right (unit/suffix labels).
+ * Unit-only labels (e.g. "psi", "psid (B)") are demoted to unitSuffix while continuing to search for the actual prompt.
  */
 function findLabelForWritingLine(
   lineStartX: number,
   lineEndX: number,
   lineY: number,
-  labels: PrintedLabel[]
-): PrintedLabel | null {
-  // 1. Immediately left on same baseline (highest priority)
-  let bestLeft: { label: PrintedLabel; dist: number } | null = null;
+  labels: PrintedLabel[],
+  obstructions?: LabelSearchObstructions
+): WritingLineLabelResult {
+  let unitSuffix: string | undefined;
+  let unitFallbackLabel: PrintedLabel | null = null;
+
+  const recordUnitIfNeeded = (lbl: PrintedLabel) => {
+    const cleaned = cleanLabelToBaseName(lbl.text, 48);
+    if (!cleaned) return;
+    if (!unitSuffix) {
+      unitSuffix = cleaned;
+      unitFallbackLabel = lbl;
+    }
+  };
+
+  // Pre-scan right-side unit/suffix label so even when a left/above prompt exists we keep the unit suffix
+  let bestRightPrompt: { label: PrintedLabel; dist: number } | null = null;
+  let bestRightUnit: { label: PrintedLabel; dist: number } | null = null;
+  for (const lbl of labels) {
+    const lblMidY = (lbl.yMin + lbl.yMax) * 0.5;
+    if (Math.abs(lblMidY - (lineY - 4)) > 10) continue;
+    if (lbl.xMin < lineEndX - 2) continue;
+    const gap = lbl.xMin - lineEndX;
+    if (gap > 32) continue;
+    const dist = Math.max(0, gap);
+    if (isUnitOnlyLabel(lbl.text)) {
+      if (!bestRightUnit || dist < bestRightUnit.dist) {
+        bestRightUnit = { label: lbl, dist };
+      }
+    } else if (!bestRightPrompt || dist < bestRightPrompt.dist) {
+      bestRightPrompt = { label: lbl, dist };
+    }
+  }
+  if (bestRightUnit) {
+    recordUnitIfNeeded(bestRightUnit.label);
+  }
+
+  const isLeftSpanUnobstructed = (fromX: number, toX: number): boolean => {
+    if (!obstructions) return true;
+    const spanLeft = fromX + 2;
+    const spanRight = toX - 2;
+    if (spanRight <= spanLeft) return true;
+
+    for (const v of obstructions.vLines) {
+      if (v.posPt <= spanLeft || v.posPt >= spanRight) continue;
+      if (v.startPt <= lineY + 3 && v.endPt >= lineY - 9) {
+        return false;
+      }
+    }
+    for (const b of obstructions.hBlanks) {
+      if (Math.abs(b.posPt - lineY) > 8) continue;
+      if (
+        Math.abs(b.startPt - lineStartX) < 2 &&
+        Math.abs(b.endPt - lineEndX) < 2 &&
+        Math.abs(b.posPt - lineY) < 2
+      ) {
+        continue;
+      }
+      const ov = Math.min(spanRight, b.endPt) - Math.max(spanLeft, b.startPt);
+      if (ov > 3) return false;
+    }
+    for (const m of obstructions.marks) {
+      if (Math.abs(m.cy - (lineY - 4)) > 10) continue;
+      if (m.cx > spanLeft && m.cx < spanRight) return false;
+    }
+    return true;
+  };
+
+  // 1. Left on same baseline (up to 130 pt if unobstructed; prefer closer labels and colon-ending labels)
+  let bestLeft: { label: PrintedLabel; score: number } | null = null;
   for (const lbl of labels) {
     if (Math.abs(lbl.baselineY - lineY) > Math.max(9, lbl.fontSize * 0.9)) continue;
     const gap = lineStartX - lbl.xMax;
-    if (gap >= -6 && gap <= 42) {
-      const dist = Math.max(0, gap);
-      if (!bestLeft || dist < bestLeft.dist) {
-        bestLeft = { label: lbl, dist };
-      }
+    if (gap < -6 || gap > 130) continue;
+    if (gap > 6 && !isLeftSpanUnobstructed(lbl.xMax, lineStartX)) continue;
+
+    if (isUnitOnlyLabel(lbl.text)) {
+      recordUnitIfNeeded(lbl);
+      continue;
+    }
+    const colonBonus = /:\s*$/.test(lbl.text.trim()) ? -10 : 0;
+    const score = Math.max(0, gap) + colonBonus;
+    if (!bestLeft || score < bestLeft.score) {
+      bestLeft = { label: lbl, score };
     }
   }
-  if (bestLeft) return bestLeft.label;
+  if (bestLeft) return { label: bestLeft.label, unitSuffix, side: 'left' };
 
   // 2. Directly below the line (e.g. "Signature" / "Date" printed under a blank line)
   let bestBelow: { label: PrintedLabel; dist: number } | null = null;
@@ -1274,12 +2022,16 @@ function findLabelForWritingLine(
     if (vertGap < -1 || vertGap > 14) continue;
     const overlapX = Math.min(lineEndX, lbl.xMax) - Math.max(lineStartX, lbl.xMin);
     if (overlapX <= 4) continue;
+    if (isUnitOnlyLabel(lbl.text)) {
+      recordUnitIfNeeded(lbl);
+      continue;
+    }
     const alignDist = Math.abs(lbl.xMin - lineStartX) * 0.05 + vertGap;
     if (!bestBelow || alignDist < bestBelow.dist) {
       bestBelow = { label: lbl, dist: alignDist };
     }
   }
-  if (bestBelow) return bestBelow.label;
+  if (bestBelow) return { label: bestBelow.label, unitSuffix, side: 'below' };
 
   // 3. Directly above the line
   let bestAbove: { label: PrintedLabel; dist: number } | null = null;
@@ -1288,27 +2040,150 @@ function findLabelForWritingLine(
     if (vertGap < 2 || vertGap > 24) continue;
     const overlapX = Math.min(lineEndX, lbl.xMax) - Math.max(lineStartX, lbl.xMin);
     if (overlapX <= 4 && Math.abs(lbl.xMin - lineStartX) > 12) continue;
+    if (isUnitOnlyLabel(lbl.text)) {
+      recordUnitIfNeeded(lbl);
+      continue;
+    }
     const score = vertGap + Math.abs(lbl.xMin - lineStartX) * 0.1;
     if (!bestAbove || score < bestAbove.dist) {
       bestAbove = { label: lbl, dist: score };
     }
   }
-  if (bestAbove) return bestAbove.label;
+  if (bestAbove) return { label: bestAbove.label, unitSuffix, side: 'above' };
 
-  // 4. Right-side suffix / unit label on same row (e.g. "_____ psid (A)" or "_____ psi")
-  let bestRight: { label: PrintedLabel; dist: number } | null = null;
-  for (const lbl of labels) {
-    const lblMidY = (lbl.yMin + lbl.yMax) * 0.5;
-    if (Math.abs(lblMidY - (lineY - 4)) > 10) continue;
-    if (lbl.xMin < lineEndX - 2) continue;
-    const gap = lbl.xMin - lineEndX;
-    if (gap > 32) continue;
-    const dist = Math.max(0, gap);
-    if (!bestRight || dist < bestRight.dist) {
-      bestRight = { label: lbl, dist };
+  // 4. Right-side non-unit suffix label (or fall back to unit label if nothing else was found)
+  if (bestRightPrompt) return { label: bestRightPrompt.label, unitSuffix, side: 'right' };
+  return { label: unitFallbackLabel, unitSuffix, side: unitFallbackLabel ? 'right' : undefined };
+}
+
+interface TablePointContext {
+  cell: TableCellCandidate | null;
+  cellPrompt?: string;
+  rowLabel?: string;
+  colHeader?: string;
+}
+
+/**
+ * Inspect same-cell text (left/above point, excluding Yes/No option words & unit words),
+ * column header cell above, and row label cell to the left for fields sitting inside a table cell.
+ */
+function getTableContextForPoint(
+  cx: number,
+  cy: number,
+  cellCandidates: TableCellCandidate[],
+  filledLabelCells: Array<TableCellCandidate & { text: string }>,
+  pageW: number,
+  excludeTexts?: Set<string>,
+  opts?: {
+    ignoredCells?: Set<TableCellCandidate>;
+    skipCellPrompt?: boolean;
+  }
+): TablePointContext {
+  let containingCell: TableCellCandidate | null = null;
+  let smallestArea = Infinity;
+  for (const c of cellCandidates) {
+    if (opts?.ignoredCells?.has(c)) continue;
+    if (cx >= c.x1 - 1 && cx <= c.x2 + 1 && cy >= c.y1 - 1 && cy <= c.y2 + 1) {
+      const area = c.w * c.h;
+      if (area < smallestArea) {
+        smallestArea = area;
+        containingCell = c;
+      }
     }
   }
-  return bestRight ? bestRight.label : null;
+  if (!containingCell) {
+    return { cell: null };
+  }
+
+  // 1. Same-cell prompt (tokens inside this cell to the left of or above the field, excluding option/unit words)
+  let cellPrompt: string | undefined;
+  if (!opts?.skipCellPrompt) {
+    const promptTokens = containingCell.tokensInside
+      .filter((t) => {
+        const rawText = cleanLabelToBaseName(t.text, 42);
+        if (!rawText) return false;
+        if (OPTION_ONLY_WORD_RE.test(rawText)) return false;
+        if (isUnitOnlyLabel(rawText)) return false;
+        if (excludeTexts && excludeTexts.has(rawText.toLowerCase())) return false;
+
+        const isAbove = t.yMax <= cy - 2 && cy - t.yMax <= 34;
+        const isLeftSameRow = Math.abs((t.yMin + t.yMax) * 0.5 - cy) <= 9 && t.xMax <= cx + 2;
+        return isAbove || isLeftSameRow;
+      })
+      .sort((a, b) => {
+        if (Math.abs(a.baselineY - b.baselineY) <= 5) return a.xMin - b.xMin;
+        return a.baselineY - b.baselineY;
+      });
+
+    if (promptTokens.length > 0) {
+      // Group into lines and keep only the closest 1-2 lines right above/left of (cx, cy)
+      const lines: Array<{ yMax: number; text: string }> = [];
+      for (const tok of promptTokens) {
+        const last = lines[lines.length - 1];
+        if (last && Math.abs(tok.yMax - last.yMax) <= 6) {
+          last.text = `${last.text} ${tok.text}`;
+          last.yMax = Math.max(last.yMax, tok.yMax);
+        } else {
+          lines.push({ yMax: tok.yMax, text: tok.text });
+        }
+      }
+      const recentLines = lines.slice(-2).map((l) => l.text).join(' ');
+      const cleanedPrompt = cleanLabelToBaseName(recentLines, 42);
+      if (cleanedPrompt && !OPTION_ONLY_WORD_RE.test(cleanedPrompt) && !isUnitOnlyLabel(cleanedPrompt)) {
+        cellPrompt = cleanedPrompt;
+      }
+    }
+  }
+
+  // 2. Column header cell above in the same column (prefer exact column alignment over spanning headers)
+  const colHeaders = filledLabelCells
+    .filter((hdr) => {
+      if (!hdr.text || isUnitOnlyLabel(hdr.text) || OPTION_ONLY_WORD_RE.test(hdr.text)) return false;
+      if (hdr.y2 > containingCell!.y1 + 4) return false;
+      if (containingCell!.y1 - hdr.y2 > 260) return false;
+      const exactCol =
+        Math.abs(hdr.x1 - containingCell!.x1) <= 6 && Math.abs(hdr.x2 - containingCell!.x2) <= 6;
+      const spansCol =
+        hdr.x1 <= containingCell!.x1 + 6 &&
+        hdr.x2 >= containingCell!.x2 - 6 &&
+        Math.min(hdr.x2, containingCell!.x2) - Math.max(hdr.x1, containingCell!.x1) >=
+          containingCell!.w * 0.7;
+      return exactCol || spansCol;
+    })
+    .sort((a, b) => {
+      const aExact =
+        Math.abs(a.x1 - containingCell!.x1) <= 6 && Math.abs(a.x2 - containingCell!.x2) <= 6 ? 0 : 1;
+      const bExact =
+        Math.abs(b.x1 - containingCell!.x1) <= 6 && Math.abs(b.x2 - containingCell!.x2) <= 6 ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+      return b.y2 - a.y2;
+    });
+  const colHeader = colHeaders[0]?.text || undefined;
+
+  // 3. Row label cell to the left on the same row (supports merged multi-row left headers too)
+  const rowLabels = filledLabelCells
+    .filter((lc) => {
+      if (!lc.text || isUnitOnlyLabel(lc.text) || OPTION_ONLY_WORD_RE.test(lc.text)) return false;
+      if (lc.x2 > containingCell!.x1 + 6) return false;
+      if (containingCell!.x1 - lc.x2 > pageW * 0.75) return false;
+      const sameRow =
+        Math.abs(lc.y1 - containingCell!.y1) <= 6 && Math.abs(lc.y2 - containingCell!.y2) <= 6;
+      const spansRow =
+        lc.y1 <= containingCell!.y1 + 6 &&
+        lc.y2 >= containingCell!.y2 - 6 &&
+        Math.min(lc.y2, containingCell!.y2) - Math.max(lc.y1, containingCell!.y1) >=
+          containingCell!.h * 0.6;
+      return sameRow || spansRow;
+    })
+    .sort((a, b) => containingCell!.x1 - a.x2 - (containingCell!.x1 - b.x2));
+  const rowLabel = rowLabels[0]?.text || undefined;
+
+  return {
+    cell: containingCell,
+    cellPrompt,
+    rowLabel,
+    colHeader,
+  };
 }
 
 /**
@@ -1384,14 +2259,14 @@ export async function recognizeFormFieldsOnPage(
   const nonUnderscoreTokens = tokens.filter((t) => !t.isUnderscoreRun);
   const medianFontPt = computeMedianFontSize(labels, toolStyles.textFieldStyle.fontSize || 11);
 
-  const combinedLines = deduplicateVectorLineSnapTargets([
+  const structuralLines = deduplicateVectorLineSnapTargets([
     ...snapTargets.vectorLines,
-    ...inlineUnderlineSegments,
     ...(rasterLines || []),
   ]);
+  const dedupedUnderscoreLines = deduplicateVectorLineSnapTargets(inlineUnderlineSegments);
 
   // Axis-aligned structural lines (vector + raster) for rectangles/boxes/cells/writing lines
-  const structuralHLines = combinedLines.filter(
+  const structuralHLines = structuralLines.filter(
     (l) =>
       l.orientation === 'h' &&
       (l.origin === 'vector' || l.origin === 'raster-line' || l.source === 'vector') &&
@@ -1400,7 +2275,7 @@ export async function recognizeFormFieldsOnPage(
       l.origin !== 'print-margin' &&
       l.origin !== 'annotation'
   );
-  const structuralVLines = combinedLines.filter(
+  const structuralVLines = structuralLines.filter(
     (l) =>
       l.orientation === 'v' &&
       (l.origin === 'vector' || l.origin === 'raster-line' || l.source === 'vector') &&
@@ -1409,7 +2284,7 @@ export async function recognizeFormFieldsOnPage(
       l.origin !== 'print-margin' &&
       l.origin !== 'annotation'
   );
-  const underscoreLines = combinedLines.filter(
+  const underscoreLines = dedupedUnderscoreLines.filter(
     (l) => l.orientation === 'h' && l.origin === 'line-equiv-text'
   );
 
@@ -1417,8 +2292,28 @@ export async function recognizeFormFieldsOnPage(
   const vectorCircles = options.detectCheckboxesAndRadios
     ? await extractSmallVectorCircles(page, vp.transform, pageW, pageH)
     : [];
+  const imageMarks = options.detectCheckboxesAndRadios
+    ? await extractSmallImageMarks(page, vp.transform, pageW, pageH)
+    : [];
+
+  interface PendingFieldNamingEntry {
+    annotations: PdfAnnotation[];
+    fallbackPrefix: string;
+    rawBaseName: string;
+    baseName: string;
+    rect: RectPt;
+    labelXMin?: number;
+    sectionBanner?: string | null;
+    tablePrefix?: string;
+    tier1Name?: string;
+    tier2Name?: string;
+    tier3Name?: string;
+    forceSignatureDate?: boolean;
+    currentName?: string;
+  }
 
   const created: PdfAnnotation[] = [];
+  const pendingNamingEntries: PendingFieldNamingEntry[] = [];
   const createdAtBase = Date.now();
   let seqId = 1;
 
@@ -1436,6 +2331,160 @@ export async function recognizeFormFieldsOnPage(
 
   // Track rects claimed by checkboxes/radios and table cells so later stages don't double-detect their edges
   const claimedStructuralRects: RectPt[] = [];
+
+  // Pre-inventory atomic table cells & static header/row label cells so Stage 4 (checkboxes/radios),
+  // Stage 3 (table cells), and Stage 2 (writing lines) can all query same-cell & Row×Col context.
+  const cellCandidates: TableCellCandidate[] = [];
+  for (const r of enclosedRects) {
+    const w = r.x2 - r.x1;
+    const h = r.y2 - r.y1;
+    if (w < 26 || h < 12) continue;
+    if (w <= 24.5 && h <= 24.5) continue;
+    if (w > pageW * 0.92 && h > pageH * 0.5) continue;
+
+    const enclosesSmallerRect = enclosedRects.some(
+      (inner) =>
+        inner !== r &&
+        inner.x1 >= r.x1 - 2 &&
+        inner.x2 <= r.x2 + 2 &&
+        inner.y1 >= r.y1 - 2 &&
+        inner.y2 <= r.y2 + 2 &&
+        rectArea(inner) < rectArea(r) * 0.85 &&
+        inner.x2 - inner.x1 >= 18 &&
+        inner.y2 - inner.y1 >= 10
+    );
+    if (enclosesSmallerRect) continue;
+
+    const innerX1 = r.x1 + 1;
+    const innerX2 = r.x2 - 1;
+    const innerY1 = r.y1 + 1;
+    const innerY2 = r.y2 - 1;
+    const tokensInside = nonUnderscoreTokens.filter((t) => {
+      const tokenW = Math.max(0.5, t.xMax - t.xMin);
+      const tokenH = Math.max(0.5, t.yMax - t.yMin);
+      const overlapX = Math.min(innerX2, t.xMax) - Math.max(innerX1, t.xMin);
+      const overlapY = Math.min(innerY2, t.yMax) - Math.max(innerY1, t.yMin);
+      if (overlapX <= 0 || overlapY <= 0) return false;
+      return (overlapX >= 3 || overlapX >= tokenW * 0.35) && overlapY >= tokenH * 0.35;
+    });
+
+    cellCandidates.push({ x1: r.x1, y1: r.y1, x2: r.x2, y2: r.y2, w, h, tokensInside });
+  }
+
+  const cellHasInternalBlank = (cell: TableCellCandidate): boolean => {
+    const yTop = cell.y1 + 4;
+    const yBot = cell.y2 - 2;
+    if (yBot <= yTop) return false;
+    const cLeft = cell.x1 + 1;
+    const cRight = cell.x2 - 1;
+    for (const h of structuralHLines) {
+      if (h.posPt <= yTop || h.posPt >= yBot) continue;
+      const spanInside = Math.min(cRight, h.endPt) - Math.max(cLeft, h.startPt);
+      if (spanInside >= 18) return true;
+    }
+    for (const u of underscoreLines) {
+      const uY =
+        u.baselineYPt !== undefined ? u.baselineYPt + (u.fontSizePt || 10) * 0.12 : u.posPt;
+      if (uY <= cell.y1 + 3 || uY > cell.y2 + 0.5) continue;
+      const spanInside = Math.min(cRight, u.endPt) - Math.max(cLeft, u.startPt);
+      if (spanInside >= 18) return true;
+    }
+    return false;
+  };
+
+  const rectOverlapsPrintedTokens = (rect: RectPt, list: PrintedToken[]): boolean =>
+    list.some((t) => {
+      const tokenW = Math.max(0.5, t.xMax - t.xMin);
+      const tokenH = Math.max(0.5, t.yMax - t.yMin);
+      const ovX = Math.min(rect.x2, t.xMax) - Math.max(rect.x1, t.xMin);
+      const ovY = Math.min(rect.y2, t.yMax) - Math.max(rect.y1, t.yMin);
+      return ovX > 0 && ovY > 0 && (ovX >= 2 || ovX >= tokenW * 0.25) && ovY >= tokenH * 0.25;
+    });
+
+  const filledLabelCells: Array<TableCellCandidate & { text: string }> = [];
+  const fillableCells: Array<{
+    cell: TableCellCandidate;
+    cornerLabel?: string;
+    openRect: RectPt;
+    fontSizePt: number;
+  }> = [];
+
+  for (const cell of cellCandidates) {
+    if (cell.tokensInside.length === 0) {
+      const padX = Math.min(2.5, cell.w * 0.06);
+      const padY = Math.min(2, cell.h * 0.08);
+      const openRect: RectPt = {
+        x1: cell.x1 + padX,
+        y1: cell.y1 + padY,
+        x2: cell.x2 - padX,
+        y2: cell.y2 - padY,
+      };
+      if (rectOverlapsPrintedTokens(openRect, nonUnderscoreTokens)) continue;
+      fillableCells.push({
+        cell,
+        openRect,
+        fontSizePt: Math.max(8, Math.min(12, medianFontPt)),
+      });
+      continue;
+    }
+
+    // If a cell contains both printed text AND an internal writing line/underscore
+    // (e.g. "Opened at / _____ psid (B)"), leave it unclaimed so Stage 2 places a tight
+    // baseline-snapped field directly on the internal blank.
+    if (cellHasInternalBlank(cell)) {
+      continue;
+    }
+
+    const labelText = cell.tokensInside
+      .slice()
+      .sort((a, b) => a.yMin - b.yMin || a.xMin - b.xMin)
+      .map((t) => t.text)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const maxTokenY = Math.max(...cell.tokensInside.map((t) => t.yMax));
+    const minTokenX = Math.min(...cell.tokensInside.map((t) => t.xMin));
+    const avgTokenFont =
+      cell.tokensInside.reduce((acc, t) => acc + t.fontSize, 0) / cell.tokensInside.length;
+    const topBandLimit = cell.y1 + Math.min(20, cell.h * 0.48);
+    const remainingH = cell.y2 - maxTokenY;
+
+    const isTopLeftCornerLabeled =
+      cell.h >= 22 &&
+      maxTokenY <= topBandLimit &&
+      remainingH >= 12 &&
+      minTokenX <= cell.x1 + Math.max(24, cell.w * 0.35) &&
+      labelText.length <= 64;
+
+    if (isTopLeftCornerLabeled) {
+      const padX = Math.min(2.5, cell.w * 0.06);
+      const padBottom = Math.min(2, remainingH * 0.08);
+      const openRect: RectPt = {
+        x1: cell.x1 + padX,
+        y1: maxTokenY + 1.2,
+        x2: cell.x2 - padX,
+        y2: cell.y2 - padBottom,
+      };
+      if (
+        !rectOverlapsPrintedTokens(openRect, cell.tokensInside) &&
+        !rectOverlapsPrintedTokens(openRect, nonUnderscoreTokens)
+      ) {
+        fillableCells.push({
+          cell,
+          cornerLabel: cleanLabelToBaseName(labelText),
+          openRect,
+          fontSizePt: Math.max(8, Math.min(12, Math.max(avgTokenFont + 1, medianFontPt))),
+        });
+      } else {
+        filledLabelCells.push({ ...cell, text: cleanLabelToBaseName(labelText) });
+      }
+    } else {
+      filledLabelCells.push({ ...cell, text: cleanLabelToBaseName(labelText) });
+    }
+  }
+
+  // Keep deduplicated marks visible to Stage 2 for unobstructed left-label search
+  const detectedMarks: MarkCandidate[] = [];
 
   // =========================================================================
   // STAGE 4 (run early so small box borders aren't misread as table cells/lines):
@@ -1508,17 +2557,42 @@ export async function recognizeFormFieldsOnPage(
       rawMarks.push(im);
     }
 
+    // 4. Small Excel / form-control image checkboxes (routed through dedup + canvas ink recentering)
+    for (const img of imageMarks) {
+      const w = img.x2 - img.x1;
+      const h = img.y2 - img.y1;
+      rawMarks.push({
+        kind: 'checkbox',
+        sourceShape: 'square',
+        sourceOrigin: 'inline',
+        isImageMark: true,
+        x1: img.x1,
+        y1: img.y1,
+        x2: img.x2,
+        y2: img.y2,
+        cx: (img.x1 + img.x2) * 0.5,
+        cy: (img.y1 + img.y2) * 0.5,
+        w,
+        h,
+      });
+    }
+
     // Deduplicate overlapping mark candidates:
     // Always prefer exact vector square/circle coordinates over inline text-run estimates;
     // between same-origin overlapping candidates, prefer radio circle if concentric.
+    // Use per-axis center distance (<= 0.45 * minW / minH) + 0.45 area overlap so vertically
+    // stacked padded Excel checkboxes (~26x17 pt spaced ~16.6 pt apart) are never merged.
     const marksOverlap = (a: MarkCandidate, b: MarkCandidate): boolean => {
-      if (Math.hypot(a.cx - b.cx, a.cy - b.cy) <= Math.max(6, Math.min(a.w, b.w) * 0.75)) {
+      if (
+        Math.abs(a.cx - b.cx) <= Math.min(a.w, b.w) * 0.45 &&
+        Math.abs(a.cy - b.cy) <= Math.min(a.h, b.h) * 0.45
+      ) {
         return true;
       }
       return rectsCollide(
         { x1: a.x1, y1: a.y1, x2: a.x2, y2: a.y2 },
         { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 },
-        0.25
+        0.45
       );
     };
     const marks: MarkCandidate[] = [];
@@ -1542,6 +2616,7 @@ export async function recognizeFormFieldsOnPage(
 
     // Refine deduplicated checkbox/radio marks against rendered canvas ink pixels
     await recenterMarksWithCanvasInk(page, vp, marks);
+    detectedMarks.push(...marks);
 
     // Pair each mark with its nearest label
     for (const m of marks) {
@@ -1554,11 +2629,69 @@ export async function recognizeFormFieldsOnPage(
     }
 
     // Cluster radio groups:
-    // (a) Aligned nearby radio circles
-    // (b) Aligned Yes/No (or True/False, etc.) checkbox pairs
+    // (a) Compact enclosed option boxes (2..5 single-col or single-row marks inside a box <= 220x110 pt with no writing lines)
+    // (b) Aligned nearby radio circles
+    // (c) Aligned Yes/No (or True/False, etc.) checkbox pairs
     const visited = new Set<number>();
     const radioGroups: MarkCandidate[][] = [];
     const standaloneMarks: MarkCandidate[] = [];
+
+    const compactOptionRects = enclosedRects
+      .filter((r) => {
+        const w = r.x2 - r.x1;
+        const h = r.y2 - r.y1;
+        return w >= 20 && w <= 220 && h >= 12 && h <= 110;
+      })
+      .sort((a, b) => rectArea(a) - rectArea(b));
+
+    const rectHasInternalWritingLine = (r: RectPt): boolean => {
+      const cLeft = r.x1 + 1;
+      const cRight = r.x2 - 1;
+      for (const hl of structuralHLines) {
+        if (hl.posPt <= r.y1 + 3.5 || hl.posPt >= r.y2 - 3.5) continue;
+        const span = Math.min(cRight, hl.endPt) - Math.max(cLeft, hl.startPt);
+        if (span >= 18) return true;
+      }
+      for (const u of underscoreLines) {
+        const uY =
+          u.baselineYPt !== undefined ? u.baselineYPt + (u.fontSizePt || 10) * 0.12 : u.posPt;
+        if (uY <= r.y1 + 2 || uY > r.y2 + 0.5) continue;
+        const span = Math.min(cRight, u.endPt) - Math.max(cLeft, u.startPt);
+        if (span >= 18) return true;
+      }
+      return false;
+    };
+
+    for (const box of compactOptionRects) {
+      if (rectHasInternalWritingLine(box)) continue;
+      const enclosedIndices: number[] = [];
+      for (let i = 0; i < marks.length; i++) {
+        const m = marks[i];
+        if (
+          m.cx >= box.x1 + 1 &&
+          m.cx <= box.x2 - 1 &&
+          m.cy >= box.y1 + 1 &&
+          m.cy <= box.y2 - 1
+        ) {
+          enclosedIndices.push(i);
+        }
+      }
+      if (enclosedIndices.length < 2 || enclosedIndices.length > 5) continue;
+      if (enclosedIndices.some((idx) => visited.has(idx))) continue;
+
+      const boxMarks = enclosedIndices.map((idx) => marks[idx]);
+      const minCx = Math.min(...boxMarks.map((m) => m.cx));
+      const maxCx = Math.max(...boxMarks.map((m) => m.cx));
+      const minCy = Math.min(...boxMarks.map((m) => m.cy));
+      const maxCy = Math.max(...boxMarks.map((m) => m.cy));
+      const isSingleCol = maxCx - minCx <= 12;
+      const isSingleRow = maxCy - minCy <= 10;
+      if (!isSingleCol && !isSingleRow) continue;
+
+      for (const idx of enclosedIndices) visited.add(idx);
+      const group = boxMarks.slice().sort((a, b) => a.cy - b.cy || a.cx - b.cx);
+      radioGroups.push(group);
+    }
 
     const areRadioClusterNeighbors = (a: MarkCandidate, b: MarkCandidate): boolean => {
       const sameRow = Math.abs(a.cy - b.cy) <= 10 && Math.abs(a.cx - b.cx) <= 175;
@@ -1634,17 +2767,50 @@ export async function recognizeFormFieldsOnPage(
         }
       }
 
+      const optionLabelSet = new Set(
+        group
+          .map((g) => (g.label ? g.label.toLowerCase() : ''))
+          .filter(Boolean)
+      );
+      const tableCtx = getTableContextForPoint(
+        first.cx,
+        first.cy,
+        cellCandidates,
+        filledLabelCells,
+        pageW,
+        optionLabelSet
+      );
+      const composedGroupLabel = tableCtx.cell
+        ? composeFieldLabelParts([
+            tableCtx.rowLabel,
+            tableCtx.colHeader,
+            tableCtx.cellPrompt || groupPromptLabel,
+          ])
+        : cleanLabelToBaseName(groupPromptLabel);
+
       const validMembers = group
         .map((m) => ({ mark: m, rect: buildMarkRect(m) }))
         .filter(({ rect }) => canPlaceRect(rect, 0.25));
       if (validMembers.length === 0) continue;
 
-      const { fieldName, mappingName } = allocateUniqueName(
-        groupPromptLabel,
-        'RadioGroup',
-        usedFieldNames,
-        usedMappingNames
+      const rawGroupLabel = composedGroupLabel || groupPromptLabel;
+      const sectionBanner = findNearestSectionBannerAbove(
+        first.cx,
+        first.y1,
+        labels,
+        enclosedRects,
+        structuralHLines,
+        pageW,
+        medianFontPt,
+        pageH
       );
+      const groupAnnotations: PdfAnnotation[] = [];
+      const groupRect: RectPt = {
+        x1: Math.min(...validMembers.map((v) => v.rect.x1)),
+        y1: Math.min(...validMembers.map((v) => v.rect.y1)),
+        x2: Math.max(...validMembers.map((v) => v.rect.x2)),
+        y2: Math.max(...validMembers.map((v) => v.rect.y2)),
+      };
 
       const usedExportValues = new Set<string>();
       validMembers.forEach(({ mark, rect }, idx) => {
@@ -1658,7 +2824,7 @@ export async function recognizeFormFieldsOnPage(
         usedExportValues.add(exportVal.toLowerCase());
 
         reserveRect(rect);
-        created.push({
+        const annot: PdfAnnotation = {
           id: `form-rec-${createdAtBase}-${pageNumber}-rad-${seqId++}`,
           type: 'form-radio',
           pageNumber,
@@ -1666,22 +2832,38 @@ export async function recognizeFormFieldsOnPage(
           y: rect.y1 / pageH,
           width: (rect.x2 - rect.x1) / pageW,
           height: (rect.y2 - rect.y1) / pageH,
-          fieldName,
+          fieldName: '',
           text: '',
           style: { ...toolStyles.radioStyle },
           formField: {
-            mappingName,
+            mappingName: '',
             mappingNameAutoSync: true,
             exportValue: exportVal,
             checked: false,
             defaultChecked: false,
             markStyle: mark.sourceShape === 'square' ? 'check' : 'circle',
-            tooltip: groupPromptLabel
-              ? `${cleanLabelToBaseName(groupPromptLabel)}: ${mark.label || exportVal}`
+            tooltip: composedGroupLabel
+              ? `${composedGroupLabel}: ${mark.label || exportVal}`
               : mark.label || undefined,
           },
           createdAt: createdAtBase + seqId,
-        });
+        };
+        created.push(annot);
+        groupAnnotations.push(annot);
+      });
+
+      pendingNamingEntries.push({
+        annotations: groupAnnotations,
+        fallbackPrefix: 'RadioGroup',
+        rawBaseName: rawGroupLabel || '',
+        baseName: toFriendlyFieldName(rawGroupLabel, 'RadioGroup', 64),
+        rect: groupRect,
+        labelXMin: first.x1,
+        sectionBanner,
+        tablePrefix:
+          tableCtx.cell && (tableCtx.rowLabel || tableCtx.colHeader)
+            ? composeFieldLabelParts([tableCtx.rowLabel, tableCtx.colHeader])
+            : undefined,
       });
     }
 
@@ -1691,15 +2873,37 @@ export async function recognizeFormFieldsOnPage(
       if (!canPlaceRect(rect, 0.25)) continue;
       reserveRect(rect);
 
+      const tableCtx = getTableContextForPoint(
+        m.cx,
+        m.cy,
+        cellCandidates,
+        filledLabelCells,
+        pageW
+      );
+      const composedMarkLabel = tableCtx.cell
+        ? composeFieldLabelParts([
+            tableCtx.rowLabel,
+            tableCtx.colHeader,
+            tableCtx.cellPrompt,
+            m.label,
+          ])
+        : m.label;
+
       const isRadio = m.kind === 'radio';
-      const { fieldName, mappingName } = allocateUniqueName(
-        m.label,
-        isRadio ? 'Radio' : 'CheckBox',
-        usedFieldNames,
-        usedMappingNames
+      const fallbackPrefix = isRadio ? 'Radio' : 'CheckBox';
+      const rawMarkLabel = composedMarkLabel || m.label;
+      const sectionBanner = findNearestSectionBannerAbove(
+        m.cx,
+        m.y1,
+        labels,
+        enclosedRects,
+        structuralHLines,
+        pageW,
+        medianFontPt,
+        pageH
       );
 
-      created.push({
+      const annot: PdfAnnotation = {
         id: `form-rec-${createdAtBase}-${pageNumber}-${isRadio ? 'rad' : 'chk'}-${seqId++}`,
         type: isRadio ? 'form-radio' : 'form-checkbox',
         pageNumber,
@@ -1707,19 +2911,33 @@ export async function recognizeFormFieldsOnPage(
         y: rect.y1 / pageH,
         width: (rect.x2 - rect.x1) / pageW,
         height: (rect.y2 - rect.y1) / pageH,
-        fieldName,
+        fieldName: '',
         text: '',
         style: isRadio ? { ...toolStyles.radioStyle } : { ...toolStyles.checkboxStyle },
         formField: {
-          mappingName,
+          mappingName: '',
           mappingNameAutoSync: true,
           exportValue: isRadio ? toFriendlyFieldName(m.label, 'Option_1') : 'Yes',
           checked: false,
           defaultChecked: false,
           markStyle: isRadio && m.sourceShape === 'circle' ? 'circle' : 'check',
-          tooltip: m.label || undefined,
+          tooltip: composedMarkLabel || m.label || undefined,
         },
         createdAt: createdAtBase + seqId,
+      };
+      created.push(annot);
+      pendingNamingEntries.push({
+        annotations: [annot],
+        fallbackPrefix,
+        rawBaseName: rawMarkLabel || '',
+        baseName: toFriendlyFieldName(rawMarkLabel, fallbackPrefix, 64),
+        rect,
+        labelXMin: m.labelBox?.xMin ?? rect.x1,
+        sectionBanner,
+        tablePrefix:
+          tableCtx.cell && (tableCtx.rowLabel || tableCtx.colHeader)
+            ? composeFieldLabelParts([tableCtx.rowLabel, tableCtx.colHeader])
+            : undefined,
       });
     }
   }
@@ -1728,162 +2946,10 @@ export async function recognizeFormFieldsOnPage(
   // STAGE 3: Table Cells & Boxed Regions → Inset form-textfield (with Multiline)
   // =========================================================================
   if (options.detectTableCells) {
-    const cellCandidates: TableCellCandidate[] = [];
-
-    for (const r of enclosedRects) {
-      const w = r.x2 - r.x1;
-      const h = r.y2 - r.y1;
-      // Skip tiny squares (checkboxes) or overly skinny decorative boxes
-      if (w < 26 || h < 12) continue;
-      if (w <= 24.5 && h <= 24.5) continue;
-      // Skip huge page borders/frames that contain lots of other cells
-      if (w > pageW * 0.92 && h > pageH * 0.5) continue;
-      if (claimedStructuralRects.some((cr) => rectsCollide(r, cr, 0.5))) continue;
-
-      // Skip outer container rects that strictly enclose smaller enclosed rects
-      const enclosesSmallerRect = enclosedRects.some(
-        (inner) =>
-          inner !== r &&
-          inner.x1 >= r.x1 - 2 &&
-          inner.x2 <= r.x2 + 2 &&
-          inner.y1 >= r.y1 - 2 &&
-          inner.y2 <= r.y2 + 2 &&
-          rectArea(inner) < rectArea(r) * 0.85 &&
-          inner.x2 - inner.x1 >= 18 &&
-          inner.y2 - inner.y1 >= 10
-      );
-      if (enclosesSmallerRect) continue;
-
-      // Bounding-box overlap test (catches spanning or edge-aligned printed tokens missed by midpoint checks)
-      const innerX1 = r.x1 + 1;
-      const innerX2 = r.x2 - 1;
-      const innerY1 = r.y1 + 1;
-      const innerY2 = r.y2 - 1;
-      const tokensInside = nonUnderscoreTokens.filter((t) => {
-        const tokenW = Math.max(0.5, t.xMax - t.xMin);
-        const tokenH = Math.max(0.5, t.yMax - t.yMin);
-        const overlapX = Math.min(innerX2, t.xMax) - Math.max(innerX1, t.xMin);
-        const overlapY = Math.min(innerY2, t.yMax) - Math.max(innerY1, t.yMin);
-        if (overlapX <= 0 || overlapY <= 0) return false;
-        return (overlapX >= 3 || overlapX >= tokenW * 0.35) && overlapY >= tokenH * 0.35;
-      });
-
-      cellCandidates.push({ x1: r.x1, y1: r.y1, x2: r.x2, y2: r.y2, w, h, tokensInside });
-    }
-
-    const cellHasInternalBlank = (cell: TableCellCandidate): boolean => {
-      const yTop = cell.y1 + 4;
-      const yBot = cell.y2 - 2;
-      if (yBot <= yTop) return false;
-      const cLeft = cell.x1 + 1;
-      const cRight = cell.x2 - 1;
-      for (const h of structuralHLines) {
-        if (h.posPt <= yTop || h.posPt >= yBot) continue;
-        const spanInside = Math.min(cRight, h.endPt) - Math.max(cLeft, h.startPt);
-        if (spanInside >= 18) return true;
-      }
-      for (const u of underscoreLines) {
-        const uY =
-          u.baselineYPt !== undefined ? u.baselineYPt + (u.fontSizePt || 10) * 0.12 : u.posPt;
-        if (uY <= yTop || uY >= yBot) continue;
-        const spanInside = Math.min(cRight, u.endPt) - Math.max(cLeft, u.startPt);
-        if (spanInside >= 18) return true;
-      }
-      return false;
-    };
-
-    const rectOverlapsPrintedTokens = (rect: RectPt, list: PrintedToken[]): boolean =>
-      list.some((t) => {
-        const tokenW = Math.max(0.5, t.xMax - t.xMin);
-        const tokenH = Math.max(0.5, t.yMax - t.yMin);
-        const ovX = Math.min(rect.x2, t.xMax) - Math.max(rect.x1, t.xMin);
-        const ovY = Math.min(rect.y2, t.yMax) - Math.max(rect.y1, t.yMin);
-        return ovX > 0 && ovY > 0 && (ovX >= 2 || ovX >= tokenW * 0.25) && ovY >= tokenH * 0.25;
-      });
-
-    // Classify filled header/label cells vs fillable cells (empty or top-left corner-labeled)
-    const filledLabelCells: Array<TableCellCandidate & { text: string }> = [];
-    const fillableCells: Array<{
-      cell: TableCellCandidate;
-      cornerLabel?: string;
-      openRect: RectPt;
-      fontSizePt: number;
-    }> = [];
-
+    // Record ALL detected atomic table cells (including filled label cells and cells with internal blanks)
+    // so Stage 2's isCellEdge skips every table grid border and never spawns phantom writing-line fields.
     for (const cell of cellCandidates) {
-      if (cell.tokensInside.length === 0) {
-        const padX = Math.min(2.5, cell.w * 0.06);
-        const padY = Math.min(2, cell.h * 0.08);
-        const openRect: RectPt = {
-          x1: cell.x1 + padX,
-          y1: cell.y1 + padY,
-          x2: cell.x2 - padX,
-          y2: cell.y2 - padY,
-        };
-        if (rectOverlapsPrintedTokens(openRect, nonUnderscoreTokens)) continue;
-        fillableCells.push({
-          cell,
-          openRect,
-          fontSizePt: Math.max(8, Math.min(12, medianFontPt)),
-        });
-        continue;
-      }
-
-      // If a cell contains both printed text AND an internal writing line/underscore
-      // (e.g. "Opened at / _____ psid (B)"), leave it unclaimed so Stage 2 places a tight
-      // baseline-snapped field directly on the internal blank.
-      if (cellHasInternalBlank(cell)) {
-        continue;
-      }
-
-      // Check for top-left corner-labeled box (small printed label in top strip with open space below)
-      const labelText = cell.tokensInside
-        .slice()
-        .sort((a, b) => a.yMin - b.yMin || a.xMin - b.xMin)
-        .map((t) => t.text)
-        .join(' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      const maxTokenY = Math.max(...cell.tokensInside.map((t) => t.yMax));
-      const minTokenX = Math.min(...cell.tokensInside.map((t) => t.xMin));
-      const avgTokenFont =
-        cell.tokensInside.reduce((acc, t) => acc + t.fontSize, 0) / cell.tokensInside.length;
-      const topBandLimit = cell.y1 + Math.min(20, cell.h * 0.48);
-      const remainingH = cell.y2 - maxTokenY;
-
-      const isTopLeftCornerLabeled =
-        cell.h >= 22 &&
-        maxTokenY <= topBandLimit &&
-        remainingH >= 12 &&
-        minTokenX <= cell.x1 + Math.max(24, cell.w * 0.35) &&
-        labelText.length <= 64;
-
-      if (isTopLeftCornerLabeled) {
-        const padX = Math.min(2.5, cell.w * 0.06);
-        const padBottom = Math.min(2, remainingH * 0.08);
-        const openRect: RectPt = {
-          x1: cell.x1 + padX,
-          y1: maxTokenY + 1.2,
-          x2: cell.x2 - padX,
-          y2: cell.y2 - padBottom,
-        };
-        if (
-          !rectOverlapsPrintedTokens(openRect, cell.tokensInside) &&
-          !rectOverlapsPrintedTokens(openRect, nonUnderscoreTokens)
-        ) {
-          fillableCells.push({
-            cell,
-            cornerLabel: cleanLabelToBaseName(labelText),
-            openRect,
-            fontSizePt: Math.max(8, Math.min(12, Math.max(avgTokenFont + 1, medianFontPt))),
-          });
-        } else {
-          filledLabelCells.push({ ...cell, text: cleanLabelToBaseName(labelText) });
-        }
-      } else {
-        // Header or static label cell
-        filledLabelCells.push({ ...cell, text: cleanLabelToBaseName(labelText) });
-      }
+      claimedStructuralRects.push({ x1: cell.x1, y1: cell.y1, x2: cell.x2, y2: cell.y2 });
     }
 
     // Track row numbering per column header for multi-row tables (Row1_Date, Row2_Date, ...)
@@ -1900,62 +2966,62 @@ export async function recognizeFormFieldsOnPage(
 
     for (const item of fillableCells) {
       const { cell, cornerLabel, openRect, fontSizePt } = item;
-      claimedStructuralRects.push({ x1: cell.x1, y1: cell.y1, x2: cell.x2, y2: cell.y2 });
 
       if (!canPlaceRect(openRect, 0.25)) continue;
 
       let inferredLabel = cornerLabel;
+      let cellLabelXMin: number | undefined;
+      let cellTablePrefix: string | undefined;
+      const cellTableCtx = getTableContextForPoint(
+        (cell.x1 + cell.x2) * 0.5,
+        (cell.y1 + cell.y2) * 0.5,
+        cellCandidates,
+        filledLabelCells,
+        pageW
+      );
+      if (cellTableCtx.rowLabel || cellTableCtx.colHeader) {
+        cellTablePrefix = composeFieldLabelParts([cellTableCtx.rowLabel, cellTableCtx.colHeader]);
+      }
       if (!inferredLabel) {
-        // 1. Column header cell above in the same column
-        const colHeader = filledLabelCells
-          .filter(
-            (hdr) =>
-              hdr.text.length > 0 &&
-              hdr.y2 <= cell.y1 + 4 &&
-              Math.abs(hdr.x1 - cell.x1) <= 5 &&
-              Math.abs(hdr.x2 - cell.x2) <= 5
-          )
-          .sort((a, b) => b.y2 - a.y2)[0];
-
-        if (colHeader) {
+        if (cellTableCtx.rowLabel && cellTableCtx.colHeader) {
+          inferredLabel = composeFieldLabelParts([cellTableCtx.rowLabel, cellTableCtx.colHeader]);
+        } else if (cellTableCtx.colHeader) {
           const colList = fillableByColumn.get(columnKey(cell)) || [];
           const rowIdx = colList.indexOf(item) + 1;
-          inferredLabel = colList.length > 1 ? `Row${rowIdx}_${colHeader.text}` : colHeader.text;
+          inferredLabel =
+            colList.length > 1 ? `Row${rowIdx}_${cellTableCtx.colHeader}` : cellTableCtx.colHeader;
+        } else if (cellTableCtx.rowLabel) {
+          inferredLabel = cellTableCtx.rowLabel;
         }
       }
       if (!inferredLabel) {
-        // 2. Row label cell directly to the left
-        const leftLabelCell = filledLabelCells
-          .filter(
-            (lc) =>
-              lc.text.length > 0 &&
-              Math.abs(lc.x2 - cell.x1) <= 6 &&
-              Math.abs(lc.y1 - cell.y1) <= 5 &&
-              Math.abs(lc.y2 - cell.y2) <= 5
-          )[0];
-        if (leftLabelCell) {
-          inferredLabel = leftLabelCell.text;
-        }
-      }
-      if (!inferredLabel) {
-        // 3. Nearest printed label outside the box (left or just above)
-        const outsideLbl = findLabelForWritingLine(cell.x1, cell.x2, cell.y2, labels);
-        if (outsideLbl) {
-          inferredLabel = cleanLabelToBaseName(outsideLbl.text);
+        // Nearest printed label outside the box (left, below, above, or right)
+        const outsideRes = findLabelForWritingLine(cell.x1, cell.x2, cell.y2, labels, {
+          vLines: structuralVLines,
+          hBlanks: underscoreLines,
+          marks: detectedMarks,
+        });
+        if (outsideRes.label) {
+          inferredLabel = composeFieldLabelParts([outsideRes.label.text, outsideRes.unitSuffix]);
+          cellLabelXMin = outsideRes.label.xMin;
         }
       }
 
       const openH = openRect.y2 - openRect.y1;
       const isMultiline = openH >= 32;
-      const { fieldName, mappingName } = allocateUniqueName(
-        inferredLabel,
-        'Cell',
-        usedFieldNames,
-        usedMappingNames
+      const sectionBanner = findNearestSectionBannerAbove(
+        (cell.x1 + cell.x2) * 0.5,
+        cell.y1,
+        labels,
+        enclosedRects,
+        structuralHLines,
+        pageW,
+        medianFontPt,
+        pageH
       );
 
       reserveRect(openRect);
-      created.push({
+      const annot: PdfAnnotation = {
         id: `form-rec-${createdAtBase}-${pageNumber}-cell-${seqId++}`,
         type: 'form-textfield',
         pageNumber,
@@ -1963,20 +3029,31 @@ export async function recognizeFormFieldsOnPage(
         y: openRect.y1 / pageH,
         width: (openRect.x2 - openRect.x1) / pageW,
         height: openH / pageH,
-        fieldName,
+        fieldName: '',
         text: '',
         style: {
           ...toolStyles.textFieldStyle,
           fontSize: Math.round(fontSizePt),
         },
         formField: {
-          mappingName,
+          mappingName: '',
           mappingNameAutoSync: true,
           multiline: isMultiline,
           scrollLongText: true,
           tooltip: inferredLabel || undefined,
         },
         createdAt: createdAtBase + seqId,
+      };
+      created.push(annot);
+      pendingNamingEntries.push({
+        annotations: [annot],
+        fallbackPrefix: 'Cell',
+        rawBaseName: inferredLabel || '',
+        baseName: toFriendlyFieldName(inferredLabel, 'Cell', 64),
+        rect: openRect,
+        labelXMin: cellLabelXMin ?? cell.x1,
+        sectionBanner,
+        tablePrefix: cellTablePrefix,
       });
     }
   }
@@ -1993,14 +3070,23 @@ export async function recognizeFormFieldsOnPage(
       sourceFontPt?: number;
     }
 
+    // Check structural line borders against ALL atomic enclosedRects (w >= 26 && h >= 12)
+    // in addition to claimedStructuralRects so container/mixed-content box edges never spawn text fields.
+    const cellEdgeRects: RectPt[] = [
+      ...claimedStructuralRects,
+      ...enclosedRects.filter((r) => r.x2 - r.x1 >= 26 && r.y2 - r.y1 >= 12),
+    ];
+
     const lineCandidates: LineCandidate[] = [];
 
     for (const h of structuralHLines) {
       const len = h.endPt - h.startPt;
       if (len < 18) continue;
-      // Skip lines that are top/bottom borders of an already-claimed table cell or checkbox
+      // Skip thick horizontal divider bars
+      if ((h.thicknessPt ?? 0) >= 1.6 && len >= pageW * 0.45) continue;
+      // Skip lines that are top/bottom borders of any atomic table cell, container box, or checkbox
       // (Internal writing lines sitting inside a cell, not within 3.5 pt of r.y1/r.y2, are kept)
-      const isCellEdge = claimedStructuralRects.some((r) => {
+      const isCellEdge = cellEdgeRects.some((r) => {
         const onTopOrBottomBorder =
           Math.abs(h.posPt - r.y1) <= 3.5 || Math.abs(h.posPt - r.y2) <= 3.5;
         if (!onTopOrBottomBorder) return false;
@@ -2031,13 +3117,83 @@ export async function recognizeFormFieldsOnPage(
     // Sort top-to-bottom, left-to-right
     lineCandidates.sort((a, b) => a.posPt - b.posPt || a.startPt - b.startPt);
 
+    const labelSearchObstructions: LabelSearchObstructions = {
+      vLines: structuralVLines,
+      hBlanks: lineCandidates,
+      marks: detectedMarks,
+    };
+
+    // Identify multi-field container boxes (2+ internal writing lines each having a distinct non-unit same-row label,
+    // e.g. Location / Use / Serial # / Manufacturer / Model / Size) so above-row labels aren't prepended across fields,
+    // while shared-prompt multi-line boxes (e.g. Remarks: + unlabeled follow-up lines) still inherit their prompt.
+    const multiFieldContainerCells = new Set<TableCellCandidate>();
+    for (const cell of cellCandidates) {
+      const distinctSameRowLabels = new Set<string>();
+      for (const lc of lineCandidates) {
+        if (lc.posPt <= cell.y1 + 2 || lc.posPt > cell.y2 + 1) continue;
+        if (!lc.isUnderscore && (Math.abs(lc.posPt - cell.y1) <= 3.5 || Math.abs(lc.posPt - cell.y2) <= 3.5)) {
+          continue;
+        }
+        const spanInside = Math.min(cell.x2 - 1, lc.endPt) - Math.max(cell.x1 + 1, lc.startPt);
+        if (spanInside < 18) continue;
+
+        let sameRowLabel: string | undefined;
+        const inlineToks = nonUnderscoreTokens.filter((t) => {
+          const d = lc.posPt - t.baselineY;
+          if (d < -4 || d > 6) return false;
+          const ov = Math.min(lc.endPt, t.xMax) - Math.max(lc.startPt, t.xMin);
+          return ov > 2;
+        });
+        if (inlineToks.length > 0) {
+          const inlineText = cleanLabelToBaseName(
+            inlineToks
+              .slice()
+              .sort((a, b) => a.xMin - b.xMin)
+              .map((t) => t.text)
+              .join(' ')
+          );
+          if (inlineText && !isUnitOnlyLabel(inlineText)) {
+            sameRowLabel = inlineText.toLowerCase();
+          }
+        }
+        if (!sameRowLabel) {
+          const res = findLabelForWritingLine(
+            lc.startPt,
+            lc.endPt,
+            lc.posPt,
+            labels,
+            labelSearchObstructions
+          );
+          if (res.side === 'left' && res.label && !isUnitOnlyLabel(res.label.text)) {
+            const cleaned = cleanLabelToBaseName(res.label.text);
+            if (cleaned) sameRowLabel = cleaned.toLowerCase();
+          }
+        }
+        if (sameRowLabel) {
+          distinctSameRowLabels.add(sameRowLabel);
+          if (distinctSameRowLabels.size >= 2) {
+            multiFieldContainerCells.add(cell);
+            break;
+          }
+        }
+      }
+    }
+
+    const findOverlappingPrintedTokens = (rect: RectPt): PrintedToken[] =>
+      nonUnderscoreTokens.filter((t) => {
+        const tokenH = Math.max(0.5, t.yMax - t.yMin);
+        const ovX = Math.min(rect.x2, t.xMax) - Math.max(rect.x1, t.xMin);
+        const ovY = Math.min(rect.y2, t.yMax) - Math.max(rect.y1, t.yMin);
+        return ovX >= 3 && ovY >= tokenH * 0.3;
+      });
+
     for (const cand of lineCandidates) {
       const normY = cand.posPt / pageH;
       // Filter decorative header/footer divider bars
       if (normY < 0.06 || normY > 0.94) continue;
 
       let lineStart = cand.startPt;
-      const lineEnd = cand.endPt;
+      let lineEnd = cand.endPt;
 
       // Check for printed text sitting directly ON TOP of this horizontal line (underlined heading / inline label)
       const tokensOnLine = nonUnderscoreTokens.filter((t) => {
@@ -2049,38 +3205,108 @@ export async function recognizeFormFieldsOnPage(
       });
 
       let inlinePrefixLabel: string | undefined;
+      let inlineUnitSuffix: string | undefined;
       if (tokensOnLine.length > 0) {
         let coveredSpan = 0;
-        let maxTokenXOnLeft = lineStart;
+        let minTokenX = lineEnd;
+        let maxTokenX = lineStart;
         for (const t of tokensOnLine) {
           const ovStart = Math.max(lineStart, t.xMin);
           const ovEnd = Math.min(lineEnd, t.xMax);
           if (ovEnd > ovStart) {
             coveredSpan += ovEnd - ovStart;
-            if (ovEnd > maxTokenXOnLeft) maxTokenXOnLeft = ovEnd;
           }
+          if (t.xMin < minTokenX) minTokenX = t.xMin;
+          if (t.xMax > maxTokenX) maxTokenX = t.xMax;
         }
         const totalLen = lineEnd - lineStart;
-        const remainingRightSpan = lineEnd - (maxTokenXOnLeft + 4);
-        // If text covers >= 45% of line OR leaves < 18pt blank tail, it's an underlined heading -> skip!
-        if (coveredSpan / totalLen >= 0.45 || remainingRightSpan < 18) {
+        const leftEnd = minTokenX - 4;
+        const rightStart = maxTokenX + 4;
+        const leftSpan = leftEnd - lineStart;
+        const rightSpan = lineEnd - rightStart;
+
+        const spanOverlapsText = (sx: number, ex: number): boolean =>
+          nonUnderscoreTokens.some((t) => {
+            const baselineDelta = cand.posPt - t.baselineY;
+            if (baselineDelta < -4 || baselineDelta > 6) return false;
+            const ov = Math.min(ex, t.xMax) - Math.max(sx, t.xMin);
+            return ov > 2;
+          });
+
+        const leftValid = leftSpan >= 18 && !spanOverlapsText(lineStart, leftEnd);
+        const rightValid = rightSpan >= 18 && !spanOverlapsText(rightStart, lineEnd);
+
+        // If a structural line is >= 45% covered by text (underlined heading) or neither side has >= 18pt blank -> skip
+        if ((!cand.isUnderscore && coveredSpan / totalLen >= 0.45) || (!leftValid && !rightValid)) {
           continue;
         }
-        // Otherwise, printed label sits on the left of a continuous line -> trim field to blank right portion!
-        inlinePrefixLabel = tokensOnLine
+
+        const sortedTokensText = tokensOnLine
           .slice()
           .sort((a, b) => a.xMin - b.xMin)
           .map((t) => t.text)
           .join(' ');
-        lineStart = maxTokenXOnLeft + 4;
+
+        if (leftValid && (!rightValid || leftSpan > rightSpan)) {
+          // Blank sits to the left of the inline text (e.g. "_____ psid")
+          lineEnd = leftEnd;
+        } else {
+          // Blank sits to the right of the inline label (e.g. "Date: _____")
+          lineStart = rightStart;
+        }
+
+        if (isUnitOnlyLabel(sortedTokensText)) {
+          inlineUnitSuffix = cleanLabelToBaseName(sortedTokensText, 48);
+        } else {
+          inlinePrefixLabel = sortedTokensText;
+        }
       }
 
       const finalWidthPt = lineEnd - lineStart;
       if (finalWidthPt < 18) continue;
 
-      // Pair with nearest label (left, below, above, or right-side unit/suffix)
-      const pairedLabel = findLabelForWritingLine(lineStart, lineEnd, cand.posPt, labels);
-      const resolvedLabelText = cleanLabelToBaseName(inlinePrefixLabel || pairedLabel?.text);
+      // Pair with nearest label (unobstructed left up to 130 pt, below, above, or right-side unit/suffix)
+      const labelResult = findLabelForWritingLine(
+        lineStart,
+        lineEnd,
+        cand.posPt,
+        labels,
+        labelSearchObstructions
+      );
+      const pairedLabel = labelResult.label;
+      const unitSuffix = inlineUnitSuffix || labelResult.unitSuffix;
+      const localPrompt =
+        inlinePrefixLabel || (pairedLabel && !isUnitOnlyLabel(pairedLabel.text) ? pairedLabel.text : undefined);
+      const hasSameRowLeftOrInlineLabel = Boolean(
+        inlinePrefixLabel ||
+          (pairedLabel && labelResult.side === 'left' && !isUnitOnlyLabel(pairedLabel.text))
+      );
+
+      // Query same-cell & Row×Col context if this writing line sits inside a non-container table cell.
+      // Skip cellPrompt whenever the line already has its own non-unit same-row left/inline label.
+      const tableCtx = getTableContextForPoint(
+        (lineStart + lineEnd) * 0.5,
+        cand.posPt - 3,
+        cellCandidates,
+        filledLabelCells,
+        pageW,
+        undefined,
+        {
+          ignoredCells: multiFieldContainerCells,
+          skipCellPrompt: hasSameRowLeftOrInlineLabel,
+        }
+      );
+
+      const resolvedLabelText = tableCtx.cell
+        ? composeFieldLabelParts([
+            tableCtx.rowLabel,
+            tableCtx.colHeader,
+            hasSameRowLeftOrInlineLabel ? undefined : tableCtx.cellPrompt,
+            localPrompt,
+            unitSuffix,
+          ])
+        : composeFieldLabelParts([localPrompt, unitSuffix]) ||
+          cleanLabelToBaseName(pairedLabel?.text);
 
       // Skip decorative full-width horizontal divider bars (>85% page width with no adjacent label)
       if (!cand.isUnderscore && finalWidthPt / pageW > 0.85 && !resolvedLabelText) {
@@ -2101,24 +3327,59 @@ export async function recognizeFormFieldsOnPage(
       const fieldY2 = Math.min(pageH - 2, cand.posPt + descentPadPt);
       const fieldY1 = Math.max(2, fieldY2 - fieldHeightPt);
 
-      const fieldRect: RectPt = {
+      let fieldRect: RectPt = {
         x1: Math.max(2, lineStart),
         y1: fieldY1,
         x2: Math.min(pageW - 2, lineEnd),
         y2: fieldY2,
       };
 
+      // Guard against cutting through printed words: trim horizontally or skip if overlapping text
+      const overlappingText = findOverlappingPrintedTokens(fieldRect);
+      if (overlappingText.length > 0) {
+        let minOvX = fieldRect.x2;
+        let maxOvX = fieldRect.x1;
+        for (const t of overlappingText) {
+          if (t.xMin < minOvX) minOvX = t.xMin;
+          if (t.xMax > maxOvX) maxOvX = t.xMax;
+        }
+        const leftTrim: RectPt = { ...fieldRect, x2: Math.min(fieldRect.x2, minOvX - 2) };
+        const rightTrim: RectPt = { ...fieldRect, x1: Math.max(fieldRect.x1, maxOvX + 2) };
+        const leftW = leftTrim.x2 - leftTrim.x1;
+        const rightW = rightTrim.x2 - rightTrim.x1;
+        const minReqW = resolvedLabelText ? 18 : 36;
+        const leftOk = leftW >= minReqW && findOverlappingPrintedTokens(leftTrim).length === 0;
+        const rightOk = rightW >= minReqW && findOverlappingPrintedTokens(rightTrim).length === 0;
+        if (leftOk && (!rightOk || leftW >= rightW)) {
+          fieldRect = leftTrim;
+        } else if (rightOk) {
+          fieldRect = rightTrim;
+        } else {
+          continue;
+        }
+      }
+
       if (!canPlaceRect(fieldRect, 0.25)) continue;
 
-      const { fieldName, mappingName } = allocateUniqueName(
-        resolvedLabelText,
-        'TextField',
-        usedFieldNames,
-        usedMappingNames
+      const sectionBanner = findNearestSectionBannerAbove(
+        (fieldRect.x1 + fieldRect.x2) * 0.5,
+        fieldRect.y1,
+        labels,
+        enclosedRects,
+        structuralHLines,
+        pageW,
+        medianFontPt,
+        pageH
       );
+      const labelXMin =
+        tokensOnLine.length > 0 && inlinePrefixLabel
+          ? Math.min(...tokensOnLine.map((t) => t.xMin))
+          : pairedLabel && labelResult.side === 'left'
+          ? pairedLabel.xMin
+          : undefined;
 
       reserveRect(fieldRect);
-      created.push({
+      const annot: PdfAnnotation = {
         id: `form-rec-${createdAtBase}-${pageNumber}-txt-${seqId++}`,
         type: 'form-textfield',
         pageNumber,
@@ -2126,21 +3387,217 @@ export async function recognizeFormFieldsOnPage(
         y: fieldRect.y1 / pageH,
         width: (fieldRect.x2 - fieldRect.x1) / pageW,
         height: (fieldRect.y2 - fieldRect.y1) / pageH,
-        fieldName,
+        fieldName: '',
         text: '',
         style: {
           ...toolStyles.textFieldStyle,
           fontSize: Math.round(nearbyFontPt),
         },
         formField: {
-          mappingName,
+          mappingName: '',
           mappingNameAutoSync: true,
           multiline: false,
           scrollLongText: true,
           tooltip: resolvedLabelText || undefined,
         },
         createdAt: createdAtBase + seqId,
+      };
+      created.push(annot);
+      pendingNamingEntries.push({
+        annotations: [annot],
+        fallbackPrefix: 'TextField',
+        rawBaseName: resolvedLabelText || '',
+        baseName: toFriendlyFieldName(resolvedLabelText, 'TextField', 64),
+        rect: fieldRect,
+        labelXMin,
+        sectionBanner,
+        tablePrefix:
+          tableCtx.cell && (tableCtx.rowLabel || tableCtx.colHeader)
+            ? composeFieldLabelParts([tableCtx.rowLabel, tableCtx.colHeader])
+            : undefined,
       });
+    }
+  }
+
+  // =========================================================================
+  // POST-PASS BATCH COLLISION RESOLUTION & FINAL UNIQUE NAME ALLOCATION
+  // =========================================================================
+  // Sort pending entries in reading order so deterministic allocation applies top-to-bottom, left-to-right.
+  pendingNamingEntries.sort((a, b) => {
+    const dy = a.rect.y1 - b.rect.y1;
+    if (Math.abs(dy) > 8) return dy;
+    return a.rect.x1 - b.rect.x1;
+  });
+
+  // 1. Compute Tier 1 (table / section banner), Tier 2 (vertical entity anchor), and Tier 3 (signature zone role)
+  for (const entry of pendingNamingEntries) {
+    const baseLower = entry.baseName.toLowerCase();
+
+    // Tier 1: table row/col context (if not already embedded) or valid in-scope section banner
+    if (entry.tablePrefix) {
+      const compactTable = toFriendlyFieldName(entry.tablePrefix, '', 36).replace(/_+$/, '');
+      if (compactTable && !baseLower.includes(compactTable.toLowerCase())) {
+        entry.tier1Name = `${compactTable}_${entry.baseName}`;
+      }
+    }
+    if (!entry.tier1Name) {
+      const resolvedBanner =
+        entry.sectionBanner !== undefined
+          ? entry.sectionBanner
+          : findNearestSectionBannerAbove(
+              (entry.rect.x1 + entry.rect.x2) * 0.5,
+              entry.rect.y1,
+              labels,
+              enclosedRects,
+              structuralHLines,
+              pageW,
+              medianFontPt,
+              pageH
+            );
+      if (resolvedBanner) {
+        const compactBanner = toFriendlyFieldName(resolvedBanner, '', 28).replace(/_+$/, '');
+        if (compactBanner && !baseLower.startsWith(compactBanner.toLowerCase())) {
+          entry.tier1Name = `${compactBanner}_${entry.baseName}`;
+        }
+      }
+    }
+
+    // Tier 2: vertical entity anchor for generic contact/detail fields (e.g. Business_Address, Testing_Company_Address)
+    const entityAnchor = findVerticalEntityAnchor(
+      entry.baseName,
+      entry.rect,
+      labels,
+      structuralHLines,
+      enclosedRects,
+      entry.labelXMin
+    );
+    if (entityAnchor && !baseLower.startsWith(entityAnchor.toLowerCase())) {
+      entry.tier2Name = `${entityAnchor}_${entry.baseName}`;
+    }
+
+    // Tier 3: signature / certification zone role (e.g. Signature_Date, Signer_Name, Signer_Title)
+    const sigRole = inferSignatureZoneRole(
+      entry.baseName,
+      entry.rect,
+      labels,
+      pendingNamingEntries,
+      medianFontPt,
+      pageH,
+      Boolean(entry.tier2Name)
+    );
+    if (sigRole) {
+      entry.tier3Name = sigRole.roleName;
+      entry.forceSignatureDate = sigRole.isSameRowSignatureDate;
+    }
+
+    // Always apply Signature_Date when bare Date sits beside a Signature field on the same row
+    entry.currentName =
+      entry.forceSignatureDate && entry.tier3Name ? entry.tier3Name : entry.baseName;
+  }
+
+  // 2. Group entries by current base name and resolve collisions together across all members of each group
+  const collisionGroups = new Map<string, typeof pendingNamingEntries>();
+  for (const entry of pendingNamingEntries) {
+    const key = (entry.currentName || entry.baseName).toLowerCase();
+    const list = collisionGroups.get(key) || [];
+    list.push(entry);
+    collisionGroups.set(key, list);
+  }
+
+  for (const [groupKey, group] of collisionGroups) {
+    const collidesWithEarlierPage = usedFieldNames.has(groupKey);
+    if (group.length <= 1 && !collidesWithEarlierPage) continue;
+
+    // Count tier candidate occurrences within this collision group to distinguish discriminating anchors
+    const tier1Counts = new Map<string, number>();
+    const tier2Counts = new Map<string, number>();
+    const tier3Counts = new Map<string, number>();
+    for (const e of group) {
+      if (e.tier1Name) {
+        const k = e.tier1Name.toLowerCase();
+        tier1Counts.set(k, (tier1Counts.get(k) || 0) + 1);
+      }
+      if (e.tier2Name) {
+        const k = e.tier2Name.toLowerCase();
+        tier2Counts.set(k, (tier2Counts.get(k) || 0) + 1);
+      }
+      if (e.tier3Name) {
+        const k = e.tier3Name.toLowerCase();
+        tier3Counts.set(k, (tier3Counts.get(k) || 0) + 1);
+      }
+    }
+
+    const pickDiscriminatingAnchor = (e: (typeof group)[number]): string | undefined => {
+      if (e.tier1Name) {
+        const k = e.tier1Name.toLowerCase();
+        if (k !== groupKey && (tier1Counts.get(k) || 0) === 1 && !usedFieldNames.has(k)) {
+          return e.tier1Name;
+        }
+      }
+      if (e.tier2Name) {
+        const k = e.tier2Name.toLowerCase();
+        if (k !== groupKey && (tier2Counts.get(k) || 0) === 1 && !usedFieldNames.has(k)) {
+          return e.tier2Name;
+        }
+      }
+      if (e.tier3Name) {
+        const k = e.tier3Name.toLowerCase();
+        if (k !== groupKey && (tier3Counts.get(k) || 0) === 1 && !usedFieldNames.has(k)) {
+          return e.tier3Name;
+        }
+      }
+      return undefined;
+    };
+
+    const anchored: Array<{ entry: (typeof group)[number]; candidate: string }> = [];
+    const unanchored: Array<(typeof group)[number]> = [];
+    for (const e of group) {
+      const cand = pickDiscriminatingAnchor(e);
+      if (cand) {
+        anchored.push({ entry: e, candidate: cand });
+      } else {
+        unanchored.push(e);
+      }
+    }
+
+    if (anchored.length > 0) {
+      // Rename strongly anchored field(s) first so a single unanchored field keeps the clean base name
+      for (const { entry, candidate } of anchored) {
+        entry.currentName = candidate;
+      }
+      // If multiple unanchored fields still collide (or 1 unanchored collides with earlier pages), try secondary tiers
+      if (unanchored.length > 1 || (unanchored.length === 1 && collidesWithEarlierPage)) {
+        for (const e of unanchored) {
+          const fallback = e.tier2Name || e.tier3Name || e.tier1Name;
+          if (fallback && fallback.toLowerCase() !== groupKey) {
+            e.currentName = fallback;
+          }
+        }
+      }
+    } else if (collidesWithEarlierPage) {
+      // Single or multiple fields colliding with an earlier page when all share the same anchor
+      for (const e of group) {
+        const fallback = e.tier1Name || e.tier2Name || e.tier3Name;
+        if (fallback && fallback.toLowerCase() !== groupKey) {
+          e.currentName = fallback;
+        }
+      }
+    }
+  }
+
+  // 3. Final uniqueness allocation (_2 / _3 fallback only if a collision still remains)
+  for (const entry of pendingNamingEntries) {
+    const { fieldName, mappingName } = allocateUniqueName(
+      entry.currentName || entry.baseName,
+      entry.fallbackPrefix,
+      usedFieldNames,
+      usedMappingNames
+    );
+    for (const annot of entry.annotations) {
+      annot.fieldName = fieldName;
+      if (annot.formField) {
+        annot.formField.mappingName = mappingName;
+      }
     }
   }
 
