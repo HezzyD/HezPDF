@@ -193,7 +193,7 @@ import {
   isFormFieldType,
   isLineCapToolOrType,
   isTextCapableFormFieldType,
-  isTextCapableToolOrType,
+  isTextOrMarkColorCapable,
 } from './utils/styleCapabilities';
 import {
   applyTypewriterTextLayout,
@@ -319,6 +319,7 @@ import {
 } from './components/EmailCompressModal';
 import {
   AdjustSnapModal,
+  BorderlessCheckboxOversizeModal,
   ClipboardModal,
   DeskewProgressCard,
   ExportDiagnosticModal,
@@ -516,6 +517,8 @@ export default function App() {
   );
 
   const [focusedFillFormFieldId, setFocusedFillFormFieldId] = useState<string | null>(null);
+  const focusedFillFormFieldIdRef = useRef<string | null>(null);
+  focusedFillFormFieldIdRef.current = focusedFillFormFieldId;
   const [applyToAllFormTextSourceId, setApplyToAllFormTextSourceId] = useState<string | null>(null);
   const [recentFormValues, setRecentFormValues] = useState<string[]>([]);
 
@@ -613,6 +616,10 @@ export default function App() {
       ),
     [setTabUiFieldForTab]
   );
+
+  const [borderlessOversizeModalTool, setBorderlessOversizeModalTool] = useState<
+    'form-checkbox' | 'form-radio' | null
+  >(null);
 
   const exportDiagnostic = activeTabUi.exportDiagnostic;
   const setExportDiagnostic: React.Dispatch<
@@ -2241,7 +2248,7 @@ export default function App() {
     ocrOptionsModalOpen,
     snapSettingsOpen,
     closeConfirmModalOpen,
-    adjustSnapModalOpen: adjustSnapModalState.open,
+    adjustSnapModalOpen: adjustSnapModalState.open || borderlessOversizeModalTool !== null,
     presetModalOpen,
     capListModalTool,
     savedTextModalOpen,
@@ -2259,6 +2266,7 @@ export default function App() {
     snapSettingsOpen ||
     closeConfirmModalOpen ||
     adjustSnapModalState.open ||
+    borderlessOversizeModalTool !== null ||
     presetModalOpen ||
     capListModalTool !== null ||
     savedTextModalOpen ||
@@ -2506,7 +2514,7 @@ export default function App() {
     fixScanModalOpen,
     ocrOptionsModalOpen,
     snapSettingsOpen,
-    adjustSnapModalOpen: adjustSnapModalState.open,
+    adjustSnapModalOpen: adjustSnapModalState.open || borderlessOversizeModalTool !== null,
     presetModalOpen,
     capListModalTool,
     savedTextModalOpen,
@@ -3825,6 +3833,25 @@ export default function App() {
     }
     handleSelectTabViewMode('form');
   }, [handleSelectTabViewMode]);
+
+  const handleChangeFocusedFillFormFieldId = useCallback(
+    (id: string | null) => {
+      focusedFillFormFieldIdRef.current = id;
+      setFocusedFillFormFieldId(id);
+      if (id !== null) {
+        if (viewModeRef.current !== 'form') {
+          setActiveTab('format');
+        }
+      } else if (
+        viewModeRef.current !== 'form' &&
+        selectedAnnotationIdsRef.current.length === 0 &&
+        lockedToolRef.current === null
+      ) {
+        setActiveTab((prev) => (prev === 'format' ? 'home' : prev));
+      }
+    },
+    [lockedToolRef, selectedAnnotationIdsRef]
+  );
 
   // Flush active tab scroll/state before browser unload or refresh
   useEffect(() => {
@@ -11248,8 +11275,8 @@ export default function App() {
       }
 
       const isTargetTextCapable =
-        (presetScopeTool !== null && isTextCapableToolOrType(presetScopeTool)) ||
-        selectedAnnotations.some((a) => isTextCapableToolOrType(a.type));
+        (presetScopeTool !== null && isTextOrMarkColorCapable(presetScopeTool)) ||
+        selectedAnnotations.some((a) => isTextOrMarkColorCapable(a.type));
       if (isTargetTextCapable) {
         const resolvedTextColor = preset.textColor ?? preset.overrideValues?.textColor;
         if (resolvedTextColor !== undefined) {
@@ -12062,6 +12089,10 @@ export default function App() {
           setAdjustSnapModalState((prev) => ({ ...prev, open: false }));
           return;
         }
+        if (borderlessOversizeModalTool !== null) {
+          setBorderlessOversizeModalTool(null);
+          return;
+        }
         if (savedTextModalOpen) {
           setSavedTextModalOpen(false);
           return;
@@ -12123,6 +12154,8 @@ export default function App() {
           activeEl.blur();
         }
 
+        const hadFocusedFillFormField = focusedFillFormFieldIdRef.current !== null;
+        focusedFillFormFieldIdRef.current = null;
         setFocusedFillFormFieldId(null);
         setContextMenu(null);
         setSearchOpen(false);
@@ -12167,6 +12200,12 @@ export default function App() {
           setActiveTab(viewModeRef.current === 'form' ? 'forms' : 'home');
         } else if (viewModeRef.current === 'form') {
           setActiveTab('forms');
+        } else if (
+          hadFocusedFillFormField &&
+          selectedAnnotationIds.length === 0 &&
+          lockedTool === null
+        ) {
+          setActiveTab((prev) => (prev === 'format' ? 'home' : prev));
         }
         return;
       }
@@ -12200,6 +12239,7 @@ export default function App() {
         snapSettingsOpen ||
         closeConfirmModalOpen ||
         adjustSnapModalState.open ||
+        borderlessOversizeModalTool !== null ||
         presetModalOpen ||
         capListModalTool !== null ||
         savedTextModalOpen ||
@@ -12508,6 +12548,7 @@ export default function App() {
     handleCloseSavedTextWidget,
     formFieldPropsAnnotId,
     adjustSnapModalState.open,
+    borderlessOversizeModalTool,
     snapSettingsOpen,
     closeConfirmModalOpen,
     closeConfirmSaving,
@@ -12559,6 +12600,7 @@ export default function App() {
       ocrOptionsModalOpen ||
       snapSettingsOpen ||
       adjustSnapModalState.open ||
+      borderlessOversizeModalTool !== null ||
       presetModalOpen ||
       capListModalTool !== null ||
       savedTextModalOpen ||
@@ -12624,6 +12666,7 @@ export default function App() {
     ocrOptionsModalOpen,
     snapSettingsOpen,
     adjustSnapModalState.open,
+    borderlessOversizeModalTool,
     presetModalOpen,
     capListModalTool,
     savedTextModalOpen,
@@ -13422,6 +13465,7 @@ export default function App() {
         clipboard={clipboard}
         annotationCount={annotations.length}
         allAnnotations={annotations}
+        pageDimensions={pageDimensions}
         selectedAnnotations={selectedAnnotations}
         focusedFillFormField={
           focusedFillFormFieldId
@@ -13541,6 +13585,7 @@ export default function App() {
         calculationOrder={activeTabForTabOrder?.calculationOrder}
         onChangeCalculationOrder={handleChangeCalculationOrder}
         onOpenAdjustSnapModal={handleOpenAdjustSnapModal}
+        onOpenBorderlessOversizeModal={(tool) => setBorderlessOversizeModalTool(tool)}
         insertionMode={showManualInsertionGlow}
         onOpenInsertionModeModal={() => setInsertionModalOpen(true)}
         richTextRangeStyle={richTextRangeStyle}
@@ -14127,7 +14172,7 @@ export default function App() {
                                 onExecuteFormButtonAction={handleExecuteFormButtonAction}
                                 onFillFormTabNavigate={handleFillFormTabNavigate}
                                 focusedFillFormFieldId={focusedFillFormFieldId}
-                                onChangeFocusedFillFormFieldId={setFocusedFillFormFieldId}
+                                onChangeFocusedFillFormFieldId={handleChangeFocusedFillFormFieldId}
                                 savedTextEntries={savedTextEntries}
                                 recentFormValues={recentFormValues}
                                 onRecordRecentFormValue={handleRecordRecentFormValue}
@@ -15282,7 +15327,7 @@ export default function App() {
             presetScopeTool !== 'checkmark' &&
             presetScopeTool !== 'stamp'
           }
-          allowTextColor={Boolean(presetScopeTool && isTextCapableToolOrType(presetScopeTool))}
+          allowTextColor={Boolean(presetScopeTool && isTextOrMarkColorCapable(presetScopeTool))}
           currentStyle={selectedAnnotations[0]?.style || activeStyle}
           onSelectPreset={handleSelectPreset}
           onUpdatePreset={handleUpdatePreset}
@@ -15331,6 +15376,17 @@ export default function App() {
             })
           }
           onClose={() => setAdjustSnapModalState((prev) => ({ ...prev, open: false }))}
+        />
+      )}
+
+      {borderlessOversizeModalTool !== null && (
+        <BorderlessCheckboxOversizeModal
+          initialTool={borderlessOversizeModalTool}
+          toolSnapSettings={toolSnapSettings}
+          onChangePct={(tool, pct) =>
+            handleUpdateToolSnap(tool, { borderlessOversizePct: pct })
+          }
+          onClose={() => setBorderlessOversizeModalTool(null)}
         />
       )}
 

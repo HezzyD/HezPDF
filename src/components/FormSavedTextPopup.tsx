@@ -12,12 +12,18 @@ import {
   Calendar,
   Check,
   Clock,
+  History,
   MapPin,
-  Plus,
   SlidersHorizontal,
   Sparkles,
+  X,
 } from 'lucide-react';
 import { FormChoiceOption, SavedTextEntry } from '../types/pdf';
+import {
+  getFormAutofillSuggestions,
+  recordSavedTextFieldLink,
+  removeFormAutofillSuggestion,
+} from '../utils/formAutofillHistory';
 import {
   findMatchingAddressUnitIndex,
   getAddressUnits,
@@ -101,9 +107,15 @@ export interface FormSavedTextPopupProps {
 
 interface KeyboardNavItem {
   id: string;
-  kind: 'dropdown-option' | 'saved-unit' | 'saved-entry' | 'recent' | 'save-query';
+  kind:
+    | 'dropdown-option'
+    | 'autofill-history'
+    | 'saved-unit'
+    | 'saved-entry'
+    | 'recent';
   value: string;
   isTokenChunk?: boolean;
+  entryId?: string;
 }
 
 export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSavedTextPopupProps>(
@@ -139,6 +151,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
       unitIdx: number;
     } | null>(null);
     const [activeNavIdx, setActiveNavIdx] = useState<number>(-1);
+    const [historyVersion, setHistoryVersion] = useState(0);
     const listScrollRef = useRef<HTMLDivElement | null>(null);
     const navRowRefs = useRef<Map<string, HTMLElement>>(new Map());
 
@@ -149,10 +162,10 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
 
     const normalizedQuery = manualFilterQuery.trim().toLowerCase();
 
-    const ranked = useMemo(
-      () => rankSavedTextForFormField(savedTextEntries, fieldMeta),
-      [savedTextEntries, fieldMeta]
-    );
+    const ranked = useMemo(() => {
+      void historyVersion;
+      return rankSavedTextForFormField(savedTextEntries, fieldMeta);
+    }, [savedTextEntries, fieldMeta, historyVersion]);
 
     const matchesFilterQuery = useCallback(
       (text: string): boolean => {
@@ -188,6 +201,48 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
       return set;
     }, [savedTextEntries]);
 
+    const dropdownValuesLowerSet = useMemo(() => {
+      const set = new Set<string>();
+      if (!dropdownOptions) return set;
+      for (const opt of dropdownOptions) {
+        const lbl = (opt.label || '').trim().toLowerCase();
+        const exp = (opt.exportValue || '').trim().toLowerCase();
+        if (lbl) set.add(lbl);
+        if (exp) set.add(exp);
+      }
+      return set;
+    }, [dropdownOptions]);
+
+    const autofillSuggestions = useMemo(() => {
+      void historyVersion;
+      const raw = getFormAutofillSuggestions(fieldMeta, manualFilterQuery, 8);
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const item of raw) {
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        const lower = trimmed.toLowerCase();
+        if (seen.has(lower)) continue;
+        if (dropdownValuesLowerSet.has(lower) || resolvedSavedValuesLowerSet.has(lower)) {
+          continue;
+        }
+        seen.add(lower);
+        out.push(trimmed);
+      }
+      return out;
+    }, [
+      fieldMeta,
+      manualFilterQuery,
+      dropdownValuesLowerSet,
+      resolvedSavedValuesLowerSet,
+      historyVersion,
+    ]);
+
+    const autofillSuggestionsLowerSet = useMemo(
+      () => new Set(autofillSuggestions.map((s) => s.toLowerCase())),
+      [autofillSuggestions]
+    );
+
     const filteredRecents = useMemo(() => {
       const out: string[] = [];
       const seen = new Set<string>();
@@ -195,13 +250,24 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
         const trimmed = item.trim();
         if (!trimmed) continue;
         const lower = trimmed.toLowerCase();
-        if (seen.has(lower) || resolvedSavedValuesLowerSet.has(lower)) continue;
+        if (
+          seen.has(lower) ||
+          resolvedSavedValuesLowerSet.has(lower) ||
+          autofillSuggestionsLowerSet.has(lower)
+        ) {
+          continue;
+        }
         if (!matchesFilterQuery(trimmed)) continue;
         seen.add(lower);
         out.push(trimmed);
       }
       return out;
-    }, [recentFormValues, resolvedSavedValuesLowerSet, matchesFilterQuery]);
+    }, [
+      recentFormValues,
+      resolvedSavedValuesLowerSet,
+      autofillSuggestionsLowerSet,
+      matchesFilterQuery,
+    ]);
 
     const filteredDropdownOptions = useMemo(() => {
       if (!dropdownOptions || dropdownOptions.length === 0) return [];
@@ -216,11 +282,10 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
       });
     }, [dropdownOptions, normalizedQuery]);
 
-    const totalSavedMatches = filteredSuggested.length + filteredOthers.length;
-    const canQuickSaveQuery =
-      normalizedQuery.length > 0 &&
-      totalSavedMatches === 0 &&
-      !resolvedSavedValuesLowerSet.has(normalizedQuery);
+    const trimmedQuery = manualFilterQuery.trim();
+    const canSaveQueryInFooter =
+      trimmedQuery.length >= 2 &&
+      !resolvedSavedValuesLowerSet.has(trimmedQuery.toLowerCase());
 
     const navItems = useMemo<KeyboardNavItem[]>(() => {
       const items: KeyboardNavItem[] = [];
@@ -230,6 +295,14 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
           id: `dd-${i}`,
           kind: 'dropdown-option',
           value: opt.exportValue ?? opt.label,
+        });
+      }
+      for (let i = 0; i < autofillSuggestions.length; i++) {
+        items.push({
+          id: `af-${i}`,
+          kind: 'autofill-history',
+          value: autofillSuggestions[i],
+          isTokenChunk: false,
         });
       }
       for (const entry of filteredSuggested) {
@@ -245,6 +318,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
               kind: 'saved-unit',
               value: units[matchedUnitIdx].partial,
               isTokenChunk: true,
+              entryId: entry.id,
             });
           }
         }
@@ -253,6 +327,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
           kind: 'saved-entry',
           value: resolveSavedTextEntryValue(entry),
           isTokenChunk: false,
+          entryId: entry.id,
         });
       }
       for (const entry of filteredOthers) {
@@ -261,13 +336,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
           kind: 'saved-entry',
           value: resolveSavedTextEntryValue(entry),
           isTokenChunk: false,
-        });
-      }
-      if (canQuickSaveQuery) {
-        items.push({
-          id: 'save-query',
-          kind: 'save-query',
-          value: manualFilterQuery.trim(),
+          entryId: entry.id,
         });
       }
       for (let i = 0; i < filteredRecents.length; i++) {
@@ -281,13 +350,16 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
       return items;
     }, [
       filteredDropdownOptions,
+      autofillSuggestions,
       filteredSuggested,
       filteredOthers,
       filteredRecents,
       ranked.matchedAddressUnitHint,
-      canQuickSaveQuery,
-      manualFilterQuery,
     ]);
+
+    useEffect(() => {
+      setActiveNavIdx((prev) => (prev >= navItems.length ? navItems.length - 1 : prev));
+    }, [navItems.length]);
 
     useEffect(() => {
       if (activeNavIdx < 0 || activeNavIdx >= navItems.length) return;
@@ -322,16 +394,20 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
             setActiveNavIdx((prev) => (prev <= 0 ? navItems.length - 1 : prev - 1));
             return true;
           }
-          if (e.key === 'Enter' && !e.shiftKey) {
+          if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
             if (activeNavIdx >= 0 && activeNavIdx < navItems.length) {
               e.preventDefault();
               e.stopPropagation();
               const target = navItems[activeNavIdx];
               if (target.kind === 'dropdown-option') {
                 onSelectDropdownOption?.(target.value);
-              } else if (target.kind === 'save-query') {
-                onAddTextToSavedText(target.value);
               } else {
+                if (
+                  target.entryId &&
+                  (target.kind === 'saved-unit' || target.kind === 'saved-entry')
+                ) {
+                  recordSavedTextFieldLink(fieldMeta, target.entryId);
+                }
                 onInsertText(target.value, target.isTokenChunk);
               }
               return true;
@@ -342,8 +418,8 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
       }),
       [
         activeNavIdx,
+        fieldMeta,
         navItems,
-        onAddTextToSavedText,
         onDismiss,
         onInsertText,
         onSelectDropdownOption,
@@ -480,6 +556,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
+                  recordSavedTextFieldLink(fieldMeta, entry.id);
                   onInsertText(promotedAddrUnit.partial, true);
                 }}
                 title={`Insert matched ${ranked.matchedAddressUnitHint}: "${promotedAddrUnit.partial}"`}
@@ -513,6 +590,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
               }}
               onClick={(e) => {
                 e.stopPropagation();
+                recordSavedTextFieldLink(fieldMeta, entry.id);
                 onInsertText(resolved, false);
               }}
               className={`w-6 shrink-0 border-r flex items-center justify-center transition-colors ${
@@ -538,6 +616,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
                 }}
                 onClick={(e) => {
                   e.stopPropagation();
+                  recordSavedTextFieldLink(fieldMeta, entry.id);
                   onInsertText(resolved, false);
                 }}
                 className="flex-1 min-w-0 px-2 py-1.5 text-left whitespace-pre-wrap break-words leading-snug flex items-center justify-between gap-1.5"
@@ -570,6 +649,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
                 }}
                 onClick={(e) => {
                   if (e.target !== e.currentTarget) return;
+                  recordSavedTextFieldLink(fieldMeta, entry.id);
                   onInsertText(resolved, false);
                 }}
                 className="flex-1 min-w-0 px-2 py-1.5 text-left whitespace-pre-wrap break-words leading-snug cursor-pointer"
@@ -590,6 +670,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
                           }}
                           onClick={(e) => {
                             e.stopPropagation();
+                            recordSavedTextFieldLink(fieldMeta, entry.id);
                             onInsertText(au.partial, true);
                           }}
                           title={`Insert address unit: "${au.partial}"`}
@@ -628,6 +709,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
                 }}
                 onClick={(e) => {
                   if (e.target !== e.currentTarget) return;
+                  recordSavedTextFieldLink(fieldMeta, entry.id);
                   onInsertText(resolved, false);
                 }}
                 className="flex-1 min-w-0 px-2 py-1.5 text-left whitespace-pre-wrap break-words leading-snug cursor-pointer flex items-center justify-between gap-1.5"
@@ -649,6 +731,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
                           e.stopPropagation();
                           const resolvedChunk = resolveHoveredTokenRange(tokens, tIdx);
                           if (!resolvedChunk) return;
+                          recordSavedTextFieldLink(fieldMeta, entry.id);
                           onInsertText(resolvedChunk.text, true);
                         }}
                         className={`rounded-[2px] transition-colors cursor-pointer ${
@@ -664,6 +747,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
                   <span
                     onClick={(e) => {
                       e.stopPropagation();
+                      recordSavedTextFieldLink(fieldMeta, entry.id);
                       onInsertText(resolved, false);
                     }}
                     className="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100"
@@ -765,6 +849,63 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
             </div>
           )}
 
+          {/* 1.5 Cross-PDF "Previously Typed" Section */}
+          {autofillSuggestions.length > 0 && (
+            <div className="divide-y divide-slate-100">
+              <div className="px-2.5 py-1 bg-slate-100/80 text-[10px] font-semibold uppercase tracking-wider text-slate-600 flex items-center gap-1">
+                <History className="w-3 h-3 shrink-0" />
+                <span>Previously Typed</span>
+              </div>
+              {autofillSuggestions.map((val, idx) => {
+                const navId = `af-${idx}`;
+                const isKeyFocused =
+                  activeNavIdx >= 0 && navItems[activeNavIdx]?.id === navId;
+                return (
+                  <div
+                    key={`af-${idx}-${val}`}
+                    ref={(el) => {
+                      if (el) navRowRefs.current.set(navId, el);
+                      else navRowRefs.current.delete(navId);
+                    }}
+                    className={`group flex items-center justify-between gap-1 px-2 py-1 text-xs transition-colors ${
+                      isKeyFocused ? 'bg-blue-100 text-blue-950' : 'bg-white hover:bg-slate-50'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onInsertText(val, false);
+                      }}
+                      title={`Insert previously typed value: "${val}"`}
+                      className="flex-1 min-w-0 text-left truncate py-0.5 text-slate-700 hover:text-blue-700"
+                    >
+                      {val}
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                      }}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        removeFormAutofillSuggestion(fieldMeta, val);
+                        setHistoryVersion((v) => v + 1);
+                      }}
+                      title={`Remove "${val}" from Previously Typed`}
+                      aria-label={`Remove ${val}`}
+                      className="shrink-0 opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 transition-all"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* 2. Suggested Saved Text Section */}
           {filteredSuggested.length > 0 && (
             <div className="divide-y divide-slate-100">
@@ -790,34 +931,10 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
             {filteredOthers.length > 0 ? (
               filteredOthers.map((entry) => renderSavedTextEntryRow(entry, 'oth', false))
             ) : filteredSuggested.length === 0 ? (
-              <div className="px-2.5 py-2.5 text-center text-xs space-y-1.5">
-                {canQuickSaveQuery ? (
-                  <button
-                    ref={(el) => {
-                      if (el) navRowRefs.current.set('save-query', el);
-                      else navRowRefs.current.delete('save-query');
-                    }}
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onAddTextToSavedText(manualFilterQuery.trim());
-                    }}
-                    className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors shadow-2xs ${
-                      activeNavIdx >= 0 && navItems[activeNavIdx]?.id === 'save-query'
-                        ? 'bg-blue-700 text-white ring-2 ring-blue-300'
-                        : 'bg-blue-600 hover:bg-blue-700 text-white'
-                    }`}
-                  >
-                    <Plus className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">
-                      Save &ldquo;{manualFilterQuery.trim()}&rdquo; to Saved Text
-                    </span>
-                  </button>
-                ) : (
-                  <p className="text-[11px] text-slate-400">
-                    No saved text entries. Click &ldquo;Edit list&rdquo; below to add entries.
-                  </p>
-                )}
+              <div className="px-2.5 py-2.5 text-center text-xs">
+                <p className="text-[11px] text-slate-400">
+                  No saved text entries. Click &ldquo;Edit list&rdquo; below to add entries.
+                </p>
               </div>
             ) : null}
           </div>
@@ -874,19 +991,36 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
           )}
         </div>
 
-        {/* Footer: Edit list + Resize Grip */}
+        {/* Footer: Edit list + Quiet Quick-Save + Hint */}
         <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-2 py-1 flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenSavedTextModal();
-            }}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-slate-700 hover:text-blue-700 hover:bg-blue-50 transition-colors"
-          >
-            <SlidersHorizontal className="w-3 h-3 shrink-0" />
-            <span>Edit list</span>
-          </button>
+          <div className="flex items-center gap-1 min-w-0">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenSavedTextModal();
+              }}
+              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-slate-700 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+            >
+              <SlidersHorizontal className="w-3 h-3 shrink-0" />
+              <span>Edit list</span>
+            </button>
+            {canSaveQueryInFooter && (
+              <button
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onAddTextToSavedText(trimmedQuery);
+                }}
+                title="Save to permanent Saved Text"
+                className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-700 hover:bg-slate-100/80 rounded px-1.5 py-0.5 transition-colors truncate max-w-[140px]"
+              >
+                <BookmarkPlus className="w-3 h-3 shrink-0" />
+                <span className="truncate">Save &ldquo;{trimmedQuery}&rdquo;</span>
+              </button>
+            )}
+          </div>
           <span className="text-[10px] text-slate-400 truncate">
             Click word or full row • Esc to hide
           </span>

@@ -24,9 +24,18 @@ import {
   PDFOptionList,
   StandardFonts,
   TextAlignment,
+  adjustDimsForRotation,
+  componentsToColor,
+  defaultButtonAppearanceProvider,
+  defaultCheckBoxAppearanceProvider,
+  defaultDropdownAppearanceProvider,
+  defaultOptionListAppearanceProvider,
+  defaultTextFieldAppearanceProvider,
   degrees,
+  drawLine,
   popGraphicsState,
   pushGraphicsState,
+  reduceRotation,
   rgb,
   setCharacterSpacing,
   setLineJoin,
@@ -73,6 +82,7 @@ import {
   resolveCapAlign,
 } from './lineCaps';
 import { computeFormFieldFontSizePt, wrapTextToWidthPt } from './formFieldFit';
+import { computeInnerBoxSize, getCheckboxRadioMarkRatio } from './formFieldLayout';
 import { getStampSymbolById, rasterizeStampSymbolToPngBytes } from './stampSymbols';
 import {
   buildPdfDefaultStyleString,
@@ -2738,6 +2748,7 @@ export async function flattenAnnotationsToPdf(
         );
         const formBorderStyle: FormBorderStyle =
           annot.formField?.borderStyle ??
+          annot.style.formBorderStyle ??
           (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
         const hasAuthorBorder =
           hasStroke && formBorderWidth > 0 && borderOp > 0;
@@ -2897,8 +2908,8 @@ export async function flattenAnnotationsToPdf(
               annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
                 ? annot.style.textAlign
                 : 'left';
-            const padXPt = 4;
-            const padYPt = 3;
+            const padXPt = 2;
+            const padYPt = 1.5;
             const maxLineW =
               ccwDeg === 0
                 ? Math.max(8, w - padXPt * 2)
@@ -3293,8 +3304,8 @@ export async function flattenAnnotationsToPdf(
                 });
               }
             } else {
-              const padXPt = 4;
-              const padYPt = 3;
+              const padXPt = 2;
+              const padYPt = 1.5;
               const lines = annot.formField?.multiline
                 ? wrapTextToWidthPt(
                     content,
@@ -3410,6 +3421,7 @@ export async function flattenAnnotationsToPdf(
         );
         const formBorderStyle: FormBorderStyle =
           annot.formField?.borderStyle ??
+          annot.style.formBorderStyle ??
           (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
         const hasAuthorBorder =
           hasStroke && formBorderWidth > 0 && borderOp > 0;
@@ -3519,19 +3531,25 @@ export async function flattenAnnotationsToPdf(
         if (annot.formField?.checked) {
           const markStyle: FormCheckMarkStyle =
             annot.formField.markStyle || (isRadio ? 'circle' : 'check');
-          const boxSize = Math.max(4, Math.min(w, h));
+          const effBorderPt =
+            hasAuthorBorder && formBorderStyle !== 'underline'
+              ? Math.max(0.5, formBorderWidth)
+              : 0;
+          const innerSize = computeInnerBoxSize(w, h, effBorderPt, 4);
+          const markSize = innerSize * getCheckboxRadioMarkRatio(isRadio, markStyle);
           const cx = x + w / 2;
           const cy = bottomY + h / 2;
-          const markThickness = Math.max(1.2, boxSize * 0.14);
+          const markThickness = Math.max(1, markSize * 0.16);
+          const mx = (vx: number) => cx + ((vx - 50) / 100) * markSize;
+          const my = (vy: number) => cy + ((50 - vy) / 100) * markSize;
 
           if (markStyle === 'check') {
-            const half = boxSize * 0.32;
-            const x1 = cx - half * 0.9;
-            const y1 = cy - half * 0.08;
-            const x2 = cx - half * 0.22;
-            const y2 = cy - half * 0.72;
-            const x3 = cx + half * 0.95;
-            const y3 = cy + half * 0.75;
+            const x1 = mx(9);
+            const y1 = my(55);
+            const x2 = mx(38);
+            const y2 = my(86);
+            const x3 = mx(91);
+            const y3 = my(14);
             page.drawLine({
               start: { x: x1, y: y1 },
               end: { x: x2, y: y2 },
@@ -3549,18 +3567,17 @@ export async function flattenAnnotationsToPdf(
               lineCap: PdfLineCapStyle.Round,
             });
           } else if (markStyle === 'cross') {
-            const half = boxSize * 0.28;
             page.drawLine({
-              start: { x: cx - half, y: cy - half },
-              end: { x: cx + half, y: cy + half },
+              start: { x: mx(10), y: my(10) },
+              end: { x: mx(90), y: my(90) },
               thickness: markThickness,
               color: textColor,
               opacity,
               lineCap: PdfLineCapStyle.Round,
             });
             page.drawLine({
-              start: { x: cx - half, y: cy + half },
-              end: { x: cx + half, y: cy - half },
+              start: { x: mx(10), y: my(90) },
+              end: { x: mx(90), y: my(10) },
               thickness: markThickness,
               color: textColor,
               opacity,
@@ -3570,12 +3587,12 @@ export async function flattenAnnotationsToPdf(
             page.drawCircle({
               x: cx,
               y: cy,
-              size: Math.max(1.5, boxSize * 0.26),
+              size: Math.max(1.2, markSize * 0.5),
               color: textColor,
               opacity,
             });
           } else if (markStyle === 'square') {
-            const sq = Math.max(3, boxSize * 0.5);
+            const sq = Math.max(2, markSize);
             page.drawRectangle({
               x: cx - sq / 2,
               y: cy - sq / 2,
@@ -3585,7 +3602,7 @@ export async function flattenAnnotationsToPdf(
               opacity,
             });
           } else if (markStyle === 'diamond') {
-            const r = boxSize * 0.3;
+            const r = markSize * 0.5;
             const dPath = `M 0 ${-r} L ${r} 0 L 0 ${r} L ${-r} 0 Z`;
             page.drawSvgPath(dPath, {
               x: cx,
@@ -3594,7 +3611,7 @@ export async function flattenAnnotationsToPdf(
               opacity,
             });
           } else if (markStyle === 'star') {
-            const rOut = boxSize * 0.33;
+            const rOut = markSize * 0.5;
             const rIn = rOut * 0.42;
             const pts: string[] = [];
             for (let i = 0; i < 10; i++) {
@@ -3607,7 +3624,7 @@ export async function flattenAnnotationsToPdf(
             pts.push('Z');
             page.drawSvgPath(pts.join(' '), {
               x: cx,
-              y: cy,
+              y: cy - markSize * 0.02,
               color: textColor,
               opacity,
             });
@@ -3626,6 +3643,7 @@ export async function flattenAnnotationsToPdf(
         );
         const formBorderStyle: FormBorderStyle =
           annot.formField?.borderStyle ??
+          annot.style.formBorderStyle ??
           (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
         const hasAuthorBorder =
           hasStroke && formBorderWidth > 0 && borderOp > 0;
@@ -3733,7 +3751,7 @@ export async function flattenAnnotationsToPdf(
             lineHeight: 1.15,
             customMeasureWidth: (s, sz) => activePdfFont.widthOfTextAtSize(s, sz),
           });
-          const padXPt = 4;
+          const padXPt = 2;
           const align =
             annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
               ? annot.style.textAlign
@@ -3765,6 +3783,7 @@ export async function flattenAnnotationsToPdf(
         );
         const formBorderStyle: FormBorderStyle =
           annot.formField?.borderStyle ??
+          annot.style.formBorderStyle ??
           (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
         const hasAuthorBorder =
           hasStroke && formBorderWidth > 0 && borderOp > 0;
@@ -3875,8 +3894,8 @@ export async function flattenAnnotationsToPdf(
             ? Math.max(6, Math.min(11, (h - 4) / Math.max(1, options.length * 1.25)))
             : Math.max(4, Math.min(72, annot.style.fontSize));
           const rowH = effectiveFontSize * 1.25;
-          const padXPt = 4;
-          const padYPt = 2;
+          const padXPt = 2;
+          const padYPt = 1.5;
           const align =
             annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
               ? annot.style.textAlign
@@ -3935,6 +3954,7 @@ export async function flattenAnnotationsToPdf(
         );
         const formBorderStyle: FormBorderStyle =
           annot.formField?.borderStyle ??
+          annot.style.formBorderStyle ??
           (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
         const hasAuthorBorder = hasStroke && formBorderWidth > 0 && borderOp > 0;
         const formFillOp = (annot.style.fillOpacity ?? 1) * opacity;
@@ -4025,7 +4045,7 @@ export async function flattenAnnotationsToPdf(
         const rawCaption = (annot.formField?.buttonCaption ?? '').replace(/\r?\n/g, ' ').trim();
         const caption = sanitizePdfWinAnsiText(rawCaption, activePdfFont, false);
         if (caption.length > 0) {
-          const padXPt = 4;
+          const padXPt = 2;
           const availW = Math.max(4, w - padXPt * 2);
           const availH = Math.max(4, h - 4);
           const requestedSize =
@@ -4906,6 +4926,10 @@ export async function writeAcroFormFieldsToPdf(
   const courierBold = await pdfDoc.embedFont(StandardFonts.CourierBold);
   const courierOblique = await pdfDoc.embedFont(StandardFonts.CourierOblique);
   const courierBoldOblique = await pdfDoc.embedFont(StandardFonts.CourierBoldOblique);
+  const zapfDingbats =
+    checkboxFields.length > 0 || radioFields.length > 0
+      ? await pdfDoc.embedFont(StandardFonts.ZapfDingbats)
+      : null;
 
   const pickPdfFont = (family?: string, weight?: string, style?: string): PDFFont => {
     const f = (family || '').toLowerCase();
@@ -4959,6 +4983,7 @@ export async function writeAcroFormFieldsToPdf(
     const effectiveBorderWidth = hasExplicitBorder ? Math.max(0.5, resolvedBw || 1) : 0;
     const rawStyle: FormBorderStyle =
       annot.formField?.borderStyle ??
+      annot.style.formBorderStyle ??
       (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
     const styleCode =
       rawStyle === 'dashed'
@@ -4988,6 +5013,78 @@ export async function writeAcroFormFieldsToPdf(
         mkObj.delete(PDFName.of('BG'));
       }
     }
+  };
+
+  type PdfLibWidget = ReturnType<PDFCheckBox['acroField']['getWidgets']>[number];
+
+  const withUnderlineAppearanceSuppression = <T>(
+    widget: PdfLibWidget,
+    produce: () => T
+  ): { result: T; underlineOps: PDFOperator[] | null } => {
+    const bsObj = pdfDoc.context.lookup(widget.dict.get(PDFName.of('BS')));
+    const bsDict = bsObj instanceof PDFDict ? bsObj : null;
+    const isUnderline =
+      bsDict !== null && bsDict.get(PDFName.of('S')) === PDFName.of('U');
+    const bs = widget.getBorderStyle();
+    const bw = bs?.getWidth() ?? 0;
+    const ap = widget.getAppearanceCharacteristics();
+    const bcColor = componentsToColor(ap?.getBorderColor());
+    if (!isUnderline || !bsDict || bw <= 0 || !bcColor) {
+      return { result: produce(), underlineOps: null };
+    }
+
+    const origW = bsDict.get(PDFName.of('W'));
+    const mkObj = pdfDoc.context.lookup(widget.dict.get(PDFName.of('MK')));
+    const mkDict = mkObj instanceof PDFDict ? mkObj : null;
+    const origBC = mkDict ? mkDict.get(PDFName.of('BC')) : undefined;
+
+    bsDict.set(PDFName.of('W'), PDFNumber.of(0));
+    if (mkDict) {
+      mkDict.delete(PDFName.of('BC'));
+    }
+
+    let result: T;
+    try {
+      result = produce();
+    } finally {
+      if (origW !== undefined) {
+        bsDict.set(PDFName.of('W'), origW);
+      } else {
+        bsDict.set(PDFName.of('W'), PDFNumber.of(bw));
+      }
+      if (mkDict && origBC !== undefined) {
+        mkDict.set(PDFName.of('BC'), origBC);
+      }
+    }
+
+    const rect = widget.getRectangle();
+    const rotation = reduceRotation(ap?.getRotation());
+    const { width: adjW } = adjustDimsForRotation(rect, rotation);
+    const underlineOps = drawLine({
+      start: { x: 0, y: bw / 2 },
+      end: { x: adjW, y: bw / 2 },
+      thickness: bw,
+      color: bcColor,
+    });
+    return { result, underlineOps };
+  };
+
+  const appendUnderlineToOpsAppearance = (
+    appearance:
+      | PDFOperator[]
+      | { normal: PDFOperator[]; rollover?: PDFOperator[]; down?: PDFOperator[] },
+    underlineOps: PDFOperator[] | null
+  ) => {
+    if (!underlineOps) return appearance;
+    if (Array.isArray(appearance)) return [...appearance, ...underlineOps];
+    return {
+      ...appearance,
+      normal: [...appearance.normal, ...underlineOps],
+      ...(appearance.rollover
+        ? { rollover: [...appearance.rollover, ...underlineOps] }
+        : {}),
+      ...(appearance.down ? { down: [...appearance.down, ...underlineOps] } : {}),
+    };
   };
 
   const fieldByName = new Map<
@@ -5546,12 +5643,63 @@ export async function writeAcroFormFieldsToPdf(
     }
   }
 
+  // Pre-apply /BS on checkboxes so /AP appearance generation honors /BS /S /U (underline)
+  for (const { checkBox, widgetsMeta } of checkBoxByName.values()) {
+    const widgets = checkBox.acroField.getWidgets();
+    const primaryMeta = widgetsMeta[0];
+    for (let idx = 0; idx < widgets.length; idx++) {
+      const wWidget = widgets[idx];
+      const meta = widgetsMeta[idx] || primaryMeta;
+      if (!wWidget || !meta) continue;
+      applyWidgetFlagsAndBorderStyle(
+        wWidget.dict,
+        meta.annot,
+        meta.hasExplicitBorder,
+        meta.hasExplicitFill
+      );
+    }
+  }
+
   // Generate appearances strictly for managed checkboxes and radio groups BEFORE post-processing
   // custom exportValue, /MK /CA markStyle, transparent /BC /BG, and /BS borders — never touch
   // unmanaged fields remaining in form.getFields() (such as /FT /Sig or /AP-only buttons).
   for (const [fName, { checkBox }] of checkBoxByName.entries()) {
     try {
-      checkBox.defaultUpdateAppearances();
+      checkBox.updateAppearances((cb, widget) => {
+        const { result, underlineOps } = withUnderlineAppearanceSuppression(widget, () =>
+          defaultCheckBoxAppearanceProvider(cb, widget)
+        );
+        if (!underlineOps) return result;
+        if ('normal' in result) {
+          return {
+            ...result,
+            normal: {
+              on: [...result.normal.on, ...underlineOps],
+              off: [...result.normal.off, ...underlineOps],
+            },
+            ...(result.rollover
+              ? {
+                  rollover: {
+                    on: [...result.rollover.on, ...underlineOps],
+                    off: [...result.rollover.off, ...underlineOps],
+                  },
+                }
+              : {}),
+            ...(result.down
+              ? {
+                  down: {
+                    on: [...result.down.on, ...underlineOps],
+                    off: [...result.down.off, ...underlineOps],
+                  },
+                }
+              : {}),
+          };
+        }
+        return {
+          on: [...result.on, ...underlineOps],
+          off: [...result.off, ...underlineOps],
+        };
+      });
     } catch (err) {
       log(`Warning: checkbox appearance fallback for "${fName}" (${String(err)})`);
     }
@@ -5564,7 +5712,13 @@ export async function writeAcroFormFieldsToPdf(
     }
   }
 
-  // Post-process checkbox and radio widgets to apply custom exportValue, /DV, /MK /CA markStyle, and strip default /BC /BG when transparent
+  const buildZapfDingbatsDa = (hexColor?: string): string => {
+    const col = hexToRgb(hexColor || '#0F172A');
+    const fmt = (n: number) => Number(n.toFixed(4)).toString();
+    return `${fmt(col.red)} ${fmt(col.green)} ${fmt(col.blue)} rg /ZaDb 0 Tf`;
+  };
+
+  // Post-process checkbox and radio widgets to apply custom exportValue, /DV, /DA (/ZaDb 0 Tf), /MK /CA markStyle, and strip default /BC /BG when transparent
   for (const { checkBox, widgetsMeta } of checkBoxByName.values()) {
     const widgets = checkBox.acroField.getWidgets();
     const primaryMeta = widgetsMeta[0];
@@ -5594,6 +5748,7 @@ export async function writeAcroFormFieldsToPdf(
 
       const isWidgetChecked = Boolean(meta.annot.formField?.checked) || anyChecked;
       wWidget.dict.set(PDFName.of('AS'), PDFName.of(isWidgetChecked ? expVal : 'Off'));
+      wWidget.dict.set(PDFName.of('DA'), PDFString.of(buildZapfDingbatsDa(meta.annot.style.textColor)));
 
       const rawMk = pdfDoc.context.lookup(wWidget.dict.get(PDFName.of('MK')));
       let mkDict: PDFDict;
@@ -5616,6 +5771,10 @@ export async function writeAcroFormFieldsToPdf(
     }
 
     checkBox.acroField.dict.set(
+      PDFName.of('DA'),
+      PDFString.of(buildZapfDingbatsDa(primaryMeta?.annot.style.textColor))
+    );
+    checkBox.acroField.dict.set(
       PDFName.of('V'),
       PDFName.of(anyChecked ? primaryExportVal : 'Off')
     );
@@ -5632,6 +5791,8 @@ export async function writeAcroFormFieldsToPdf(
       const wWidget = widgets[idx];
       const meta = widgetsMeta[idx];
       if (!wWidget || !meta) continue;
+
+      wWidget.dict.set(PDFName.of('DA'), PDFString.of(buildZapfDingbatsDa(meta.annot.style.textColor)));
 
       const rawMk = pdfDoc.context.lookup(wWidget.dict.get(PDFName.of('MK')));
       let mkDict: PDFDict;
@@ -5653,6 +5814,10 @@ export async function writeAcroFormFieldsToPdf(
       );
     }
 
+    radioGroup.acroField.dict.set(
+      PDFName.of('DA'),
+      PDFString.of(buildZapfDingbatsDa(widgetsMeta[0]?.annot.style.textColor))
+    );
     if (selectedOption) {
       radioGroup.acroField.dict.set(PDFName.of('V'), PDFName.of(selectedOption));
     } else {
@@ -6145,6 +6310,10 @@ export async function writeAcroFormFieldsToPdf(
   }
   fontDict.set(PDFName.of(helvetica.name), helvetica.ref);
   fontDict.set(PDFName.of('Helv'), helvetica.ref);
+  if (zapfDingbats) {
+    fontDict.set(PDFName.of(zapfDingbats.name), zapfDingbats.ref);
+    fontDict.set(PDFName.of('ZaDb'), zapfDingbats.ref);
+  }
 
   const readCurrentFf = (dict: PDFDict): number => {
     const raw = pdfDoc.context.lookup(dict.get(PDFName.of('Ff')));
@@ -6239,7 +6408,12 @@ export async function writeAcroFormFieldsToPdf(
         );
       }
       try {
-        textField.defaultUpdateAppearances(font);
+        textField.updateAppearances(font, (tf, widget, usedFont) => {
+          const { result, underlineOps } = withUnderlineAppearanceSuppression(widget, () =>
+            defaultTextFieldAppearanceProvider(tf, widget, usedFont)
+          );
+          return appendUnderlineToOpsAppearance(result, underlineOps);
+        });
       } finally {
         if (shouldTempFormat) {
           if (prevV !== undefined) {
@@ -6284,7 +6458,21 @@ export async function writeAcroFormFieldsToPdf(
     field.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
     applyFieldAaScripts(fName, field.ref, field.acroField.dict, primaryConfig);
     try {
-      field.defaultUpdateAppearances(font);
+      if (field instanceof PDFDropdown) {
+        field.updateAppearances(font, (dd, widget, usedFont) => {
+          const { result, underlineOps } = withUnderlineAppearanceSuppression(widget, () =>
+            defaultDropdownAppearanceProvider(dd, widget, usedFont)
+          );
+          return appendUnderlineToOpsAppearance(result, underlineOps);
+        });
+      } else {
+        field.updateAppearances(font, (ol, widget, usedFont) => {
+          const { result, underlineOps } = withUnderlineAppearanceSuppression(widget, () =>
+            defaultOptionListAppearanceProvider(ol, widget, usedFont)
+          );
+          return appendUnderlineToOpsAppearance(result, underlineOps);
+        });
+      }
     } catch (err) {
       log(`Warning: choice field appearance fallback for "${fName}" (${String(err)})`);
     }
@@ -6300,7 +6488,12 @@ export async function writeAcroFormFieldsToPdf(
     button.acroField.dict.set(PDFName.of('Ff'), PDFNumber.of(mergedFf));
     applyFieldAaScripts(fName, button.ref, button.acroField.dict, primaryConfig);
     try {
-      button.defaultUpdateAppearances(font);
+      button.updateAppearances(font, (btn, widget, usedFont) => {
+        const { result, underlineOps } = withUnderlineAppearanceSuppression(widget, () =>
+          defaultButtonAppearanceProvider(btn, widget, usedFont)
+        );
+        return appendUnderlineToOpsAppearance(result, underlineOps);
+      });
     } catch (err) {
       log(`Warning: button appearance fallback for "${fName}" (${String(err)})`);
     }

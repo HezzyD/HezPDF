@@ -46,6 +46,11 @@ import { saveNudgeStepPt } from '../utils/settingsPersistence';
 import { buildStyledSelectionHtml } from '../utils/columnSelect';
 import { recomputeFormCalculations } from '../utils/formFieldFormatters';
 import {
+  computeDropdownAutoWidthPt,
+  shouldRecomputeDropdownAutoWidthOnPatch,
+  shouldRecomputeDropdownAutoWidthOnStyleKeys,
+} from '../utils/formFieldLayout';
+import {
   DEFAULT_STYLE,
   LOCKED_TYPEWRITER_PRESET,
   alignAnnotations,
@@ -1170,7 +1175,16 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           };
         }
 
-        const updatedTarget: PdfAnnotation = { ...target, ...mergedPatch };
+        let updatedTarget: PdfAnnotation = { ...target, ...mergedPatch };
+        if (shouldRecomputeDropdownAutoWidthOnPatch(target, mergedPatch)) {
+          const pageW = pageDimensions[updatedTarget.pageNumber]?.width || 612;
+          const { x: autoX, width: autoW } = computeDropdownAutoWidthPt(updatedTarget, pageW);
+          updatedTarget = {
+            ...updatedTarget,
+            x: autoX,
+            width: autoW,
+          };
+        }
         const targetFieldName = (updatedTarget.fieldName || '').trim();
 
         const shouldMirrorTextField =
@@ -1363,7 +1377,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         commitAnnotationsEdit(updater);
       }
     },
-    [commitAnnotationsEdit, getActiveCalculationOrder, setAnnotations, viewModeRef]
+    [commitAnnotationsEdit, getActiveCalculationOrder, pageDimensions, setAnnotations, viewModeRef]
   );
 
   const handleBatchUpdateAnnotations = useCallback(
@@ -1521,6 +1535,33 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         return nextPatch;
       };
 
+      const enrichFormToolStyleBorder = (
+        base: AnnotationStyle,
+        filtered: Partial<AnnotationStyle>
+      ): Partial<AnnotationStyle> => {
+        if (filtered.strokeColor === 'transparent' && filtered.strokeWidth === undefined) {
+          return {
+            ...filtered,
+            strokeWidth: 0,
+            borderOpacity: filtered.borderOpacity ?? 0,
+          };
+        }
+        if (
+          filtered.strokeColor !== undefined &&
+          filtered.strokeColor !== 'transparent' &&
+          filtered.strokeWidth === undefined &&
+          (base.strokeWidth ?? 0) <= 0
+        ) {
+          return {
+            ...filtered,
+            strokeWidth: 1,
+            borderOpacity: filtered.borderOpacity ?? (base.borderOpacity || 1),
+            lineStyle: filtered.lineStyle ?? base.lineStyle ?? 'solid',
+          };
+        }
+        return filtered;
+      };
+
       if (selectedAnnotationIds.length > 0) {
         const idSet = new Set(selectedAnnotationIds);
         const selectedItems = annotationsRef.current.filter((a) => idSet.has(a.id));
@@ -1605,6 +1646,13 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
               filtered: Partial<AnnotationStyle>
             ): Partial<AnnotationStyle> => {
               if (!isFormFieldType(baseAnnot.type)) return filtered;
+              if (filtered.strokeColor === 'transparent' && filtered.strokeWidth === undefined) {
+                return {
+                  ...filtered,
+                  strokeWidth: 0,
+                  borderOpacity: filtered.borderOpacity ?? 0,
+                };
+              }
               if (
                 filtered.strokeColor !== undefined &&
                 filtered.strokeColor !== 'transparent' &&
@@ -1648,7 +1696,9 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
               if (validPatch.strokeWidth !== undefined) {
                 ffPatch.borderWidth = validPatch.strokeWidth;
               }
-              if (validPatch.lineStyle !== undefined) {
+              if (validPatch.formBorderStyle !== undefined) {
+                ffPatch.borderStyle = validPatch.formBorderStyle;
+              } else if (validPatch.lineStyle !== undefined) {
                 ffPatch.borderStyle = validPatch.lineStyle === 'dashed' ? 'dashed' : 'solid';
               }
               if (
@@ -1661,9 +1711,12 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
                 validPatch.strokeColor !== undefined &&
                 validPatch.strokeColor !== 'transparent' &&
                 validPatch.strokeWidth !== undefined &&
-                !a.formField?.borderStyle
+                !a.formField?.borderStyle &&
+                !validPatch.formBorderStyle
               ) {
-                ffPatch.borderStyle = nextStyle.lineStyle === 'dashed' ? 'dashed' : 'solid';
+                ffPatch.borderStyle =
+                  nextStyle.formBorderStyle ??
+                  (nextStyle.lineStyle === 'dashed' ? 'dashed' : 'solid');
               }
               if (Object.keys(ffPatch).length > 0) {
                 nextFormField = { ...(a.formField || {}), ...ffPatch };
@@ -1685,6 +1738,19 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
                 pageDimensions[nextAnnot.pageNumber],
                 Object.keys(validPatch)
               );
+            }
+            if (
+              a.type === 'form-dropdown' &&
+              nextAnnot.formField?.autoWidth === true &&
+              shouldRecomputeDropdownAutoWidthOnStyleKeys(Object.keys(validPatch))
+            ) {
+              const pageW = pageDimensions[nextAnnot.pageNumber]?.width || 612;
+              const { x: autoX, width: autoW } = computeDropdownAutoWidthPt(nextAnnot, pageW);
+              return {
+                ...nextAnnot,
+                x: autoX,
+                width: autoW,
+              };
             }
             if (!shouldStyleChangeTriggerTextboxAutoGrow(Object.keys(validPatch))) {
               return nextAnnot;
@@ -1708,6 +1774,8 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
               const base = next[key] || DEFAULT_STYLE;
               if (key === 'typewriter') {
                 validPatch = enrichTypewriterBorder(base, validPatch);
+              } else if (isFormFieldType(key)) {
+                validPatch = enrichFormToolStyleBorder(base, validPatch);
               }
               if (Object.keys(validPatch).length === 0) return;
               next[key] = { ...base, ...validPatch };
@@ -1724,6 +1792,8 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           const base = prev[activeTool] || DEFAULT_STYLE;
           if (activeTool === 'typewriter') {
             validPatch = enrichTypewriterBorder(base, validPatch);
+          } else if (isFormFieldType(activeTool)) {
+            validPatch = enrichFormToolStyleBorder(base, validPatch);
           }
           if (Object.keys(validPatch).length === 0) return prev;
           const next = { ...prev, [activeTool]: { ...base, ...validPatch } };

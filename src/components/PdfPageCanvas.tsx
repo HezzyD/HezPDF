@@ -59,10 +59,15 @@ import {
 } from './FormSavedTextPopup';
 import { FormTabOrderOverlay } from './FormTabOrderOverlay';
 import { getFormFieldDisplayLabel } from '../utils/savedText';
+import { recordFormAutofillValue } from '../utils/formAutofillHistory';
 import {
   formatFormFieldValue,
   validateFormFieldValue,
 } from '../utils/formFieldFormatters';
+import {
+  computeInnerBoxSize,
+  getCheckboxRadioMarkRatio,
+} from '../utils/formFieldLayout';
 import {
   ActivePrinterMarginInfo,
   DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
@@ -911,8 +916,8 @@ const RichTextInlineDisplay: React.FC<{
   const spaceAfterPx = isFormRichText ? 0 : (annot.style.spaceAfter ?? 0) * effScale * scale;
 
   const useFlexVerticalAlign = isUnifiedBox || isFormRichText;
-  const formPadX = isFormRichText ? Math.max(1, 4 * scale) : 0;
-  const formPadY = isFormRichText && multiline ? Math.max(1, 3 * scale) : 0;
+  const formPadX = isFormRichText ? Math.max(0.5, 2 * scale) : 0;
+  const formPadY = isFormRichText && multiline ? Math.max(0.5, 1.5 * scale) : 0;
 
   const blockContent = (
     <div
@@ -1529,8 +1534,8 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     (!(annot.text || '').length ||
       (isTypewriter && isTypewriterEmptyOrPhantomNewline(annot.text)));
   const placeholderText = isTypewriter ? 'Type' : 'Enter text...';
-  const formPadX = isFormRichText ? Math.max(1, 4 * scale) : 0;
-  const formPadY = isFormRichText && multiline ? Math.max(1, 3 * scale) : 0;
+  const formPadX = isFormRichText ? Math.max(0.5, 2 * scale) : 0;
+  const formPadY = isFormRichText && multiline ? Math.max(0.5, 1.5 * scale) : 0;
 
   const editableEl = (
     <div
@@ -3914,8 +3919,8 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
       : effectiveRawText;
     const isShowingPreview = !hasRealValue && rawPreviewText.length > 0;
     const isCombMode = comb && (maxLength ?? 0) > 0 && !multiline;
-    const padX = Math.max(1, 4 * scale);
-    const padY = Math.max(1, 3 * scale);
+    const padX = Math.max(0.5, 2 * scale);
+    const padY = Math.max(0.5, 1.5 * scale);
     const effectiveAlignItems = multiline ? 'flex-start' : 'center';
 
     if (isCombMode && maxLength && maxLength > 0) {
@@ -4766,6 +4771,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         yPt: number;
         wPt: number;
         hPt: number;
+        rawXPt?: number;
+        rawYPt?: number;
       }
     | {
         kind: 'line';
@@ -10137,9 +10144,338 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     getVisibleBoundsPt,
   ]);
 
+  const computeFormFieldPlacementPreview = useCallback(
+    (
+      tool: ToolId,
+      rawXPt: number,
+      rawYPt: number,
+      ctrl: boolean,
+      shift: boolean
+    ): {
+      tool: ToolId;
+      boxLeftPt: number;
+      boxTopPt: number;
+      boxWidthPt: number;
+      boxHeightPt: number;
+      textAlign: 'left' | 'center' | 'right';
+      snapped: boolean;
+      snappedX: boolean;
+      snappedY: boolean;
+      isPointMode: boolean;
+      guides: SnapGuideLine[];
+      underlineWidthPt?: number;
+    } | null => {
+      if (!isFormFieldType(tool)) return null;
+      const cfg = resolveEffectiveSnapConfig({
+        tool,
+        settingsMap: toolSnapSettings,
+        globalSnapEnabled,
+        ctrlPressed: ctrl,
+        shiftPressed: shift,
+      });
+      const rawBorderStyle: FormBorderStyle =
+        activeStyle.formBorderStyle ??
+        (activeStyle.lineStyle === 'dashed' ? 'dashed' : 'solid');
+      const effStrokeW =
+        activeStyle.strokeColor &&
+        activeStyle.strokeColor !== 'transparent' &&
+        (activeStyle.borderOpacity ?? 1) > 0 &&
+        (activeStyle.strokeWidth ?? 0) > 0
+          ? activeStyle.strokeWidth
+          : 0;
+      const hasAuthorBorder = effStrokeW > 0;
+      const isUnderlineBorder = hasAuthorBorder && rawBorderStyle === 'underline';
+
+      if (tool === 'form-textfield' || tool === 'form-dropdown') {
+        const fsPt =
+          activeStyle.fontSize && activeStyle.fontSize > 0 ? activeStyle.fontSize : 12;
+        const topBorderPt = hasAuthorBorder && !isUnderlineBorder ? effStrokeW : 0;
+        const bottomBorderPt = hasAuthorBorder ? effStrokeW : 0;
+        const tightContentH = Math.max(10, Math.round(fsPt * 1.25 * 10) / 10);
+        const hPt = Math.round((tightContentH + topBorderPt + bottomBorderPt) * 10) / 10;
+        const baselineFromBoxTopPt =
+          topBorderPt +
+          (tightContentH - fsPt) / 2 +
+          getTypewriterBaselineOffsetPt(
+            fsPt,
+            1,
+            activeStyle.fontFamily,
+            activeStyle.fontWeight,
+            activeStyle.fontStyle
+          );
+        const defaultAlign: 'left' | 'center' | 'right' =
+          activeStyle.textAlign === 'center' || activeStyle.textAlign === 'right'
+            ? activeStyle.textAlign
+            : 'left';
+
+        const twSnap = solveSmartTypewriterSnap({
+          rawXPt,
+          rawYPt,
+          pageWidthPt: baseSize.width,
+          pageHeightPt: baseSize.height,
+          scale,
+          fontSizePt: fsPt,
+          fontFamily: activeStyle.fontFamily,
+          fontWeight: activeStyle.fontWeight,
+          fontStyle: activeStyle.fontStyle,
+          lineHeight: 1,
+          defaultTextAlign: defaultAlign,
+          strokeWidth: effStrokeW,
+          borderPt: topBorderPt,
+          targets: effectiveTargets,
+          useBaseline: cfg.snapBaseline,
+          useBelowText: cfg.snapBelowText,
+          useTopOfText: cfg.snapTopOfText,
+          useLineSnap: cfg.lineSnap,
+          useHorizontalLines: cfg.snapHorizontalLines,
+          useCellCenter: cfg.snapCellCenter,
+          smartAlign: cfg.smartAlign,
+          proximity: snapProximity,
+          snapOffsetSettings,
+          visibleBoundsPt: getVisibleBoundsPt(),
+        });
+
+        let boxWidthPt = Math.min(160, Math.max(24, baseSize.width));
+        let boxLeftPt = 0;
+        let boxHeightPt = hPt;
+        if (twSnap.gridCellRect) {
+          const cell = twSnap.gridCellRect;
+          boxLeftPt = Math.max(0, cell.leftX);
+          boxWidthPt = Math.max(16, Math.min(baseSize.width - boxLeftPt, cell.rightX - cell.leftX));
+          const cellH = cell.bottomY - cell.topY;
+          if (cellH >= 10 && cellH < boxHeightPt) {
+            boxHeightPt = cellH;
+          }
+        } else if (
+          twSnap.targetLineStartPt !== undefined &&
+          twSnap.targetLineEndPt !== undefined
+        ) {
+          boxLeftPt = Math.max(0, twSnap.targetLineStartPt);
+          boxWidthPt = Math.max(
+            24,
+            Math.min(baseSize.width - boxLeftPt, twSnap.targetLineEndPt - boxLeftPt)
+          );
+        } else if (twSnap.textAlign === 'center') {
+          boxLeftPt = Math.max(
+            0,
+            Math.min(baseSize.width - boxWidthPt, twSnap.anchorXPt - boxWidthPt / 2)
+          );
+        } else if (twSnap.textAlign === 'right') {
+          boxLeftPt = Math.max(
+            0,
+            Math.min(baseSize.width - boxWidthPt, twSnap.anchorXPt - boxWidthPt)
+          );
+        } else {
+          boxLeftPt = Math.max(0, Math.min(baseSize.width - boxWidthPt, twSnap.anchorXPt));
+        }
+
+        const innerH = Math.max(8, boxHeightPt - topBorderPt - bottomBorderPt);
+        const effBaselineOffset =
+          topBorderPt +
+          (innerH - fsPt) / 2 +
+          getTypewriterBaselineOffsetPt(
+            fsPt,
+            1,
+            activeStyle.fontFamily,
+            activeStyle.fontWeight,
+            activeStyle.fontStyle
+          );
+        const boxTopPt = Math.max(
+          0,
+          Math.min(baseSize.height - boxHeightPt, twSnap.baselineYPt - effBaselineOffset)
+        );
+
+        return {
+          tool,
+          boxLeftPt,
+          boxTopPt,
+          boxWidthPt,
+          boxHeightPt,
+          textAlign: twSnap.textAlign,
+          snapped: twSnap.snapped,
+          snappedX: twSnap.guides.some((g) => g.kind === 'v' || g.kind === 'point'),
+          snappedY: twSnap.guides.some(
+            (g) => g.kind === 'h' || g.kind === 'target-line' || g.kind === 'point'
+          ),
+          isPointMode: false,
+          guides: twSnap.guides,
+          underlineWidthPt: isUnderlineBorder ? effStrokeW : undefined,
+        };
+      }
+
+      if (tool === 'form-checkbox' || tool === 'form-radio') {
+        const stSnap = solveSmartStampSnap({
+          rawXPt,
+          rawYPt,
+          pageWidthPt: baseSize.width,
+          pageHeightPt: baseSize.height,
+          scale,
+          baseWidthPt: 14,
+          baseHeightPt: 14,
+          writingLineOffsetY: 0.82,
+          centerOffsetX: 0.5,
+          cellCenterOffsetX: 0.5,
+          cellCenterOffsetY: 0.5,
+          autoShrink: cfg.autoShrink,
+          autoExpand: cfg.autoExpand,
+          constrainAutoExpandToSquareCell: true,
+          minFitBoxPt: 8,
+          cellMarginPt: hasAuthorBorder ? 2 : 0,
+          targets: effectiveTargets,
+          useBaseline: cfg.snapBaseline,
+          useBelowText: cfg.snapBelowText,
+          useTopOfText: cfg.snapTopOfText,
+          useLineSnap: cfg.lineSnap,
+          useHorizontalLines: cfg.snapHorizontalLines,
+          useCellCenter: cfg.snapCellCenter,
+          smartAlign: false,
+          proximity: snapProximity,
+          snapOffsetSettings,
+          visibleBoundsPt: getVisibleBoundsPt(),
+        });
+
+        let boxLeftPt = stSnap.boxLeftPt;
+        let boxTopPt = stSnap.boxTopPt;
+        let boxWidthPt = stSnap.boxWidthPt;
+        let boxHeightPt = stSnap.boxHeightPt;
+
+        if (
+          !hasAuthorBorder &&
+          stSnap.gridCellIsSmallSquare &&
+          stSnap.gridCellAutoFitted &&
+          cfg.borderlessOversizePct > 0
+        ) {
+          const factor = 1 + cfg.borderlessOversizePct / 100;
+          const cx = boxLeftPt + boxWidthPt / 2;
+          const cy = boxTopPt + boxHeightPt / 2;
+          boxWidthPt = Math.min(baseSize.width, boxWidthPt * factor);
+          boxHeightPt = Math.min(baseSize.height, boxHeightPt * factor);
+          boxLeftPt = Math.max(0, Math.min(baseSize.width - boxWidthPt, cx - boxWidthPt / 2));
+          boxTopPt = Math.max(0, Math.min(baseSize.height - boxHeightPt, cy - boxHeightPt / 2));
+        }
+
+        return {
+          tool,
+          boxLeftPt,
+          boxTopPt,
+          boxWidthPt,
+          boxHeightPt,
+          textAlign: 'center',
+          snapped: stSnap.snapped,
+          snappedX: stSnap.guides.some((g) => g.kind === 'v' || g.kind === 'point'),
+          snappedY: stSnap.guides.some(
+            (g) => g.kind === 'h' || g.kind === 'target-line' || g.kind === 'point'
+          ),
+          isPointMode: false,
+          guides: stSnap.guides,
+        };
+      }
+
+      // form-listbox / form-button: point-snapped top-left placement preview
+      const thickOff = getToolBorderOffsetPt(tool, activeStyle.strokeWidth ?? 1, scale);
+      const boxInsetPt =
+        !isUnderlineBorder ? getBorderBoxCenterInsetPt(tool, activeStyle, scale) : 0;
+      const printMarginInsetPt = Math.max(
+        getPrintMarginHalfStrokePt(tool, activeStyle, 1.5),
+        boxInsetPt
+      );
+      const ptSnap = solvePointSnap({
+        rawXPt,
+        rawYPt,
+        pageWidthPt: baseSize.width,
+        pageHeightPt: baseSize.height,
+        scale,
+        targets: effectiveTargets,
+        useBaseline: cfg.snapBaseline,
+        useBelowText: cfg.snapBelowText,
+        useTopOfText: cfg.snapTopOfText,
+        useLineSnap: cfg.lineSnap,
+        useUnderscoreLines: cfg.snapUnderscoreLines,
+        thicknessOffsetPt: thickOff,
+        printMarginInsetPt,
+        proximity: snapProximity,
+        emitPointGuide: true,
+        visibleBoundsPt: getVisibleBoundsPt(),
+      });
+      const defW = tool === 'form-button' ? 96 : 160;
+      const defH = tool === 'form-button' ? 26 : 64;
+      const boxLeftPt = Math.max(
+        0,
+        Math.min(baseSize.width - defW, ptSnap.xPt - boxInsetPt)
+      );
+      const boxTopPt = Math.max(
+        0,
+        Math.min(baseSize.height - defH, ptSnap.yPt - boxInsetPt)
+      );
+
+      return {
+        tool,
+        boxLeftPt,
+        boxTopPt,
+        boxWidthPt: defW,
+        boxHeightPt: defH,
+        textAlign:
+          tool === 'form-button'
+            ? activeStyle.textAlign === 'left' || activeStyle.textAlign === 'right'
+              ? activeStyle.textAlign
+              : 'center'
+            : activeStyle.textAlign === 'center' || activeStyle.textAlign === 'right'
+            ? activeStyle.textAlign
+            : 'left',
+        snapped: ptSnap.snappedX || ptSnap.snappedY,
+        snappedX: ptSnap.snappedX,
+        snappedY: ptSnap.snappedY,
+        isPointMode: true,
+        guides: ptSnap.guides,
+      };
+    },
+    [
+      activeStyle,
+      baseSize.height,
+      baseSize.width,
+      effectiveTargets,
+      getVisibleBoundsPt,
+      globalSnapEnabled,
+      scale,
+      snapOffsetSettings,
+      snapProximity,
+      toolSnapSettings,
+    ]
+  );
+
+  const formPreview = useMemo(() => {
+    if (
+      !isFormFieldType(activeTool) ||
+      !cursorPt ||
+      drawDraft ||
+      dragActionRef.current ||
+      pendingCursorPaste ||
+      inspectorPickActive
+    ) {
+      return null;
+    }
+    return computeFormFieldPlacementPreview(
+      activeTool,
+      cursorPt.xPt,
+      cursorPt.yPt,
+      ctrlPressed,
+      shiftPressed
+    );
+  }, [
+    activeTool,
+    computeFormFieldPlacementPreview,
+    ctrlPressed,
+    cursorPt,
+    drawDraft,
+    inspectorPickActive,
+    pendingCursorPaste,
+    shiftPressed,
+  ]);
+
   const firstPointHoverSnap = useMemo(() => {
     if (
       !FIRST_POINT_SNAP_HOVER_TOOLS.has(activeTool) ||
+      isFormFieldType(activeTool) ||
       !cursorPt ||
       drawDraft ||
       dragActionRef.current ||
@@ -10503,12 +10839,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             }
           } else {
             const borderInsetPt =
-              item.type === 'textbox'
-                ? getBorderBoxCenterInsetPt('textbox', item.style, scale)
+              item.type === 'textbox' || isFormFieldType(item.type)
+                ? getBorderBoxCenterInsetPt(item.type, item.style, scale)
                 : 0;
             const printMarginInsetPt =
-              item.type === 'textbox'
-                ? Math.max(getPrintMarginHalfStrokePt('textbox', item.style), borderInsetPt)
+              item.type === 'textbox' || isFormFieldType(item.type)
+                ? Math.max(getPrintMarginHalfStrokePt(item.type, item.style), borderInsetPt)
                 : getPrintMarginHalfStrokePt(item.type, item.style, 1.5);
             const res = solveBoxMoveSnap({
               xPt: candXPt,
@@ -10709,14 +11045,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               );
             } else {
               const borderInsetPt =
-                item.type === 'textbox'
-                  ? getBorderBoxCenterInsetPt('textbox', item.style, scale)
+                item.type === 'textbox' || isFormFieldType(item.type)
+                  ? getBorderBoxCenterInsetPt(item.type, item.style, scale)
                   : 0;
               const safeInsetX = Math.min(Math.max(0, borderInsetPt), origWPt / 4);
               const safeInsetY = Math.min(Math.max(0, borderInsetPt), origHPt / 4);
               const printMarginInsetPt =
-                item.type === 'textbox'
-                  ? Math.max(getPrintMarginHalfStrokePt('textbox', item.style), borderInsetPt)
+                item.type === 'textbox' || isFormFieldType(item.type)
+                  ? Math.max(getPrintMarginHalfStrokePt(item.type, item.style), borderInsetPt)
                   : getPrintMarginHalfStrokePt(item.type, item.style, 1.5);
               horizontalEdges.push(
                 {
@@ -10913,6 +11249,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         });
       }
     }
+    if (formPreview) {
+      const edges = extractSnappedPrintMarginEdges(formPreview.guides);
+      if (edges.length > 0) {
+        return buildSeams(edges, {
+          xMinPt: formPreview.boxLeftPt,
+          yMinPt: formPreview.boxTopPt,
+          xMaxPt: formPreview.boxLeftPt + formPreview.boxWidthPt,
+          yMaxPt: formPreview.boxTopPt + formPreview.boxHeightPt,
+        });
+      }
+    }
     if (firstPointHoverSnap) {
       const edges = extractSnappedPrintMarginEdges(firstPointHoverSnap.guides);
       if (edges.length > 0) {
@@ -10931,6 +11278,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     drawDraft,
     typewriterPreview,
     stampPreview,
+    formPreview,
     firstPointHoverSnap,
     scale,
     baseSize.width,
@@ -10965,6 +11313,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         xMaxPt: stampPreview.boxLeftPt + stampPreview.boxWidthPt,
         yMaxPt: stampPreview.boxTopPt + stampPreview.boxHeightPt,
       };
+    } else if (formPreview) {
+      probeBox = {
+        xMinPt: formPreview.boxLeftPt,
+        yMinPt: formPreview.boxTopPt,
+        xMaxPt: formPreview.boxLeftPt + formPreview.boxWidthPt,
+        yMaxPt: formPreview.boxTopPt + formPreview.boxHeightPt,
+      };
     } else if (firstPointHoverSnap) {
       probeBox = {
         xMinPt: firstPointHoverSnap.xPt,
@@ -10994,6 +11349,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     cursorPt,
     typewriterPreview,
     stampPreview,
+    formPreview,
     firstPointHoverSnap,
     baseSize.width,
     baseSize.height,
@@ -11368,12 +11724,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               };
             } else {
               const borderInsetPt =
-                primary.type === 'textbox'
-                  ? getBorderBoxCenterInsetPt('textbox', primary.style, scale)
+                primary.type === 'textbox' || isFormFieldType(primary.type)
+                  ? getBorderBoxCenterInsetPt(primary.type, primary.style, scale)
                   : 0;
               const printMarginInsetPt =
-                primary.type === 'textbox'
-                  ? Math.max(getPrintMarginHalfStrokePt('textbox', primary.style), borderInsetPt)
+                primary.type === 'textbox' || isFormFieldType(primary.type)
+                  ? Math.max(getPrintMarginHalfStrokePt(primary.type, primary.style), borderInsetPt)
                   : getPrintMarginHalfStrokePt(primary.type, primary.style, 1.5);
               const res = solveBoxMoveSnap({
                 xPt: candXPt,
@@ -11655,12 +12011,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const ox2 = (primary.x + primary.width) * baseSize.width;
         const oy2 = (primary.y + primary.height) * baseSize.height;
         const borderInsetPt =
-          primary.type === 'textbox'
-            ? getBorderBoxCenterInsetPt('textbox', primary.style, scale)
+          primary.type === 'textbox' || isFormFieldType(primary.type)
+            ? getBorderBoxCenterInsetPt(primary.type, primary.style, scale)
             : 0;
         const printMarginInsetPt =
-          primary.type === 'textbox'
-            ? Math.max(getPrintMarginHalfStrokePt('textbox', primary.style), borderInsetPt)
+          primary.type === 'textbox' || isFormFieldType(primary.type)
+            ? Math.max(getPrintMarginHalfStrokePt(primary.type, primary.style), borderInsetPt)
             : getPrintMarginHalfStrokePt(primary.type, primary.style, 1.5);
         const snapXDir = handle.includes('w') ? 1 : handle.includes('e') ? -1 : 0;
         const snapYDir = handle.includes('n') ? 1 : handle.includes('s') ? -1 : 0;
@@ -11713,7 +12069,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
         if (
           cfg.circleSnap &&
-          (primary.type === 'rect' || primary.type === 'oval' || primary.type === 'textbox')
+          (primary.type === 'rect' ||
+            primary.type === 'oval' ||
+            primary.type === 'textbox' ||
+            primary.type === 'form-checkbox' ||
+            primary.type === 'form-radio')
         ) {
           const isHorzEdge = handle === 'e' || handle === 'w';
           let side = isCornerHandle ? Math.max(wPt, hPt) : isHorzEdge ? wPt : hPt;
@@ -11881,6 +12241,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           width: newWNorm,
           height: newHNorm,
           ...(primary.type === 'textbox' && cfg.circleSnap ? { squareWrap: true } : {}),
+          ...(primary.type === 'form-dropdown'
+            ? {
+                formField: {
+                  ...(primary.formField || {}),
+                  autoWidth: false,
+                },
+              }
+            : {}),
         };
         if (primary.rects && primary.rects.length > 0) {
           const oldW = Math.max(1e-6, primary.width);
@@ -11935,12 +12303,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       });
       const thickOff = getToolBorderOffsetPt(drawDraft.tool, activeStyle.strokeWidth ?? 1, scale);
       const draftTbInsetPt =
-        drawDraft.tool === 'textbox'
-          ? getBorderBoxCenterInsetPt('textbox', activeStyle, scale)
+        drawDraft.tool === 'textbox' || isFormFieldType(drawDraft.tool)
+          ? getBorderBoxCenterInsetPt(drawDraft.tool, activeStyle, scale)
           : 0;
       const draftPrintMarginInsetPt =
-        drawDraft.tool === 'textbox'
-          ? Math.max(getPrintMarginHalfStrokePt('textbox', activeStyle), draftTbInsetPt)
+        drawDraft.tool === 'textbox' || isFormFieldType(drawDraft.tool)
+          ? Math.max(getPrintMarginHalfStrokePt(drawDraft.tool, activeStyle), draftTbInsetPt)
           : getPrintMarginHalfStrokePt(drawDraft.tool, activeStyle, 1.5);
 
       if (drawDraft.kind === 'line') {
@@ -12014,8 +12382,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         );
 
         const tbInsetPt =
-          drawDraft.tool === 'textbox'
-            ? getBorderBoxCenterInsetPt('textbox', activeStyle, scale)
+          drawDraft.tool === 'textbox' || isFormFieldType(drawDraft.tool)
+            ? getBorderBoxCenterInsetPt(drawDraft.tool, activeStyle, scale)
             : 0;
         let rx = Math.min(drawDraft.startXPt, res.xPt) - tbInsetPt;
         let ry = Math.min(drawDraft.startYPt, res.yPt) - tbInsetPt;
@@ -12023,7 +12391,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         let rh = Math.abs(res.yPt - drawDraft.startYPt) + tbInsetPt * 2;
         if (
           cfg.circleSnap &&
-          (drawDraft.tool === 'rect' || drawDraft.tool === 'oval' || drawDraft.tool === 'textbox')
+          (drawDraft.tool === 'rect' ||
+            drawDraft.tool === 'oval' ||
+            drawDraft.tool === 'textbox' ||
+            drawDraft.tool === 'form-checkbox' ||
+            drawDraft.tool === 'form-radio')
         ) {
           const side = Math.max(rw, rh);
           rx =
@@ -12313,8 +12685,20 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             ctrlPressed: e.ctrlKey,
             shiftPressed: e.shiftKey,
           });
+          const clickFormPreview =
+            isClick && isFormFieldType(drawDraft.tool)
+              ? computeFormFieldPlacementPreview(
+                  drawDraft.tool,
+                  drawDraft.rawXPt ?? drawDraft.startXPt,
+                  drawDraft.rawYPt ?? drawDraft.startYPt,
+                  e.ctrlKey,
+                  e.shiftKey
+                )
+              : null;
           const isSquareTextboxDrop = drawDraft.tool === 'textbox' && upCfg.circleSnap;
-          const wPt = isClick
+          const wPt = clickFormPreview
+            ? clickFormPreview.boxWidthPt
+            : isClick
             ? isCheckboxOrRadioTool
               ? 14
               : isButtonTool
@@ -12323,7 +12707,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               ? 80
               : 160
             : Math.max(isCheckboxOrRadioTool ? 8 : 12, drawDraft.wPt);
-          const hPt = isClick
+          const hPt = clickFormPreview
+            ? clickFormPreview.boxHeightPt
+            : isClick
             ? isCheckboxOrRadioTool
               ? 14
               : isButtonTool
@@ -12344,15 +12730,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             !e.ctrlKey &&
             resolvedPrintMarginsPt.right > 0 &&
             Math.abs(drawDraft.startXPt - rightMarginX) <= 1.5;
-          const rawDropXPt = snappedToRightPrintMargin
+          const rawDropXPt = clickFormPreview
+            ? clickFormPreview.boxLeftPt
+            : snappedToRightPrintMargin
             ? Math.max(0, rightMarginX - wPt)
             : isClick && isCheckboxOrRadioTool
             ? Math.max(0, drawDraft.startXPt - wPt / 2)
             : drawDraft.xPt;
-          const rawDropYPt =
-            isClick && isCheckboxOrRadioTool
-              ? Math.max(0, drawDraft.startYPt - hPt / 2)
-              : drawDraft.yPt;
+          const rawDropYPt = clickFormPreview
+            ? clickFormPreview.boxTopPt
+            : isClick && isCheckboxOrRadioTool
+            ? Math.max(0, drawDraft.startYPt - hPt / 2)
+            : drawDraft.yPt;
           const xPt = Math.min(Math.max(0, rawDropXPt), Math.max(0, baseSize.width - wPt));
           const yPt = Math.min(Math.max(0, rawDropYPt), Math.max(0, baseSize.height - hPt));
           const id = `annot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -12360,6 +12749,21 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           const normY = yPt / Math.max(1, baseSize.height);
           const normW = wPt / Math.max(1, baseSize.width);
           const normH = hPt / Math.max(1, baseSize.height);
+          const formBorderStyleValue: FormBorderStyle =
+            activeStyle.formBorderStyle ??
+            (activeStyle.lineStyle === 'dashed' ? 'dashed' : 'solid');
+          const formBorderWidthValue =
+            activeStyle.strokeColor &&
+            activeStyle.strokeColor !== 'transparent' &&
+            (activeStyle.borderOpacity ?? 1) > 0 &&
+            (activeStyle.strokeWidth ?? 0) > 0
+              ? activeStyle.strokeWidth
+              : 0;
+          const createdFormTextAlign: 'left' | 'center' | 'right' = clickFormPreview
+            ? clickFormPreview.textAlign
+            : activeStyle.textAlign === 'center' || activeStyle.textAlign === 'right'
+            ? activeStyle.textAlign
+            : 'left';
 
           const newAnnot: PdfAnnotation = {
             id,
@@ -12372,6 +12776,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             ...(drawDraft.tool === 'textbox' && upCfg.circleSnap ? { squareWrap: true } : {}),
             ...(snappedToRightPrintMargin
               ? { textAlign: 'right', snapAnchorAlign: 'right' }
+              : clickFormPreview && (drawDraft.tool === 'form-textfield' || drawDraft.tool === 'form-dropdown')
+              ? { textAlign: createdFormTextAlign, snapAnchorAlign: createdFormTextAlign }
               : {}),
             ...(drawDraft.tool === 'callout'
               ? {
@@ -12401,6 +12807,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     formField: {
                       multiline: false,
                       shrinkToFit: false,
+                      borderWidth: formBorderWidthValue,
+                      borderStyle: formBorderStyleValue,
                       mappingName: toExcelSafeMappingName(fn),
                       mappingNameAutoSync: true,
                     },
@@ -12427,6 +12835,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       defaultChecked: false,
                       exportValue: 'Yes',
                       markStyle: 'check' as FormCheckMarkStyle,
+                      borderWidth: formBorderWidthValue,
+                      borderStyle: formBorderStyleValue,
                       mappingName: toExcelSafeMappingName(fn),
                       mappingNameAutoSync: true,
                     },
@@ -12460,6 +12870,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       defaultChecked: false,
                       exportValue: `Option_${optIdx}`,
                       markStyle: 'circle' as FormCheckMarkStyle,
+                      borderWidth: formBorderWidthValue,
+                      borderStyle: formBorderStyleValue,
                       mappingName: groupMappingName ?? toExcelSafeMappingName(groupName),
                       mappingNameAutoSync: groupMappingAutoSync,
                     },
@@ -12485,7 +12897,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     fieldName: fn,
                     formField: {
                       shrinkToFit: false,
-                      ...(isDropdown ? { allowCustomText: false } : { multiSelect: false }),
+                      borderWidth: formBorderWidthValue,
+                      borderStyle: formBorderStyleValue,
+                      ...(isDropdown
+                        ? { allowCustomText: false, autoWidth: true }
+                        : { multiSelect: false }),
                       options: [
                         { label: 'Option 1' },
                         { label: 'Option 2' },
@@ -12515,6 +12931,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     formField: {
                       buttonCaption: 'Button',
                       buttonActionType: 'none' as const,
+                      borderWidth:
+                        formBorderWidthValue > 0 ? formBorderWidthValue : 1,
+                      borderStyle: formBorderStyleValue,
                       mappingName: toExcelSafeMappingName(fn),
                       mappingNameAutoSync: true,
                     },
@@ -12539,15 +12958,32 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         : '#F1F5F9',
                     fillOpacity:
                       (activeStyle.fillOpacity ?? 1) > 0 ? (activeStyle.fillOpacity ?? 1) : 1,
+                    lineStyle: formBorderStyleValue === 'dashed' ? 'dashed' : 'solid',
+                    formBorderStyle: formBorderStyleValue,
                     textAlign: activeStyle.textAlign || 'center',
                   }
                 : isFormFieldType(drawDraft.tool)
                 ? {
-                    strokeColor: 'transparent',
-                    strokeWidth: 0,
-                    borderOpacity: 0,
-                    fillColor: 'transparent',
-                    fillOpacity: 0,
+                    strokeColor:
+                      formBorderWidthValue > 0 ? activeStyle.strokeColor : 'transparent',
+                    strokeWidth: formBorderWidthValue,
+                    borderOpacity:
+                      formBorderWidthValue > 0 ? (activeStyle.borderOpacity ?? 1) : 0,
+                    fillColor:
+                      activeStyle.fillColor &&
+                      activeStyle.fillColor !== 'transparent' &&
+                      (activeStyle.fillOpacity ?? 0) > 0
+                        ? activeStyle.fillColor
+                        : 'transparent',
+                    fillOpacity:
+                      activeStyle.fillColor && activeStyle.fillColor !== 'transparent'
+                        ? (activeStyle.fillOpacity ?? 0)
+                        : 0,
+                    lineStyle: formBorderStyleValue === 'dashed' ? 'dashed' : 'solid',
+                    formBorderStyle: formBorderStyleValue,
+                    ...(drawDraft.tool === 'form-textfield' || drawDraft.tool === 'form-dropdown'
+                      ? { textAlign: createdFormTextAlign }
+                      : {}),
                   }
                 : {}),
             },
@@ -13144,12 +13580,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       });
       const thickOff = getToolBorderOffsetPt(activeTool, activeStyle.strokeWidth ?? 1, scale);
       const tbInsetPt =
-        activeTool === 'textbox'
-          ? getBorderBoxCenterInsetPt('textbox', activeStyle, scale)
+        activeTool === 'textbox' || isFormFieldType(activeTool)
+          ? getBorderBoxCenterInsetPt(activeTool, activeStyle, scale)
           : 0;
       const startPrintMarginInsetPt =
-        activeTool === 'textbox'
-          ? Math.max(getPrintMarginHalfStrokePt('textbox', activeStyle), tbInsetPt)
+        activeTool === 'textbox' || isFormFieldType(activeTool)
+          ? Math.max(getPrintMarginHalfStrokePt(activeTool, activeStyle), tbInsetPt)
           : getPrintMarginHalfStrokePt(activeTool, activeStyle, 1.5);
       const startSnap = solvePointSnap({
         rawXPt: xPt,
@@ -13191,6 +13627,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         yPt: Math.max(0, startSnap.yPt - tbInsetPt),
         wPt: tbInsetPt * 2,
         hPt: tbInsetPt * 2,
+        rawXPt: xPt,
+        rawYPt: yPt,
       });
     }
   };
@@ -13987,8 +14425,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     drawDraft !== null ||
     snapGuides.length > 0 ||
     firstPointHoverSnap !== null ||
+    (formPreview?.isPointMode ?? false) ||
     (typewriterPreview?.guides?.length ?? 0) > 0 ||
     (stampPreview?.guides?.length ?? 0) > 0 ||
+    (formPreview?.guides?.length ?? 0) > 0 ||
     (cursorPastePreview?.guides?.length ?? 0) > 0 ||
     (showRasterLineDebugOverlay && (detectedRasterLines?.length ?? 0) > 0) ||
     Boolean(activeDebugHighlight && activeDebugHighlight.pageNumber === pageNumber);
@@ -16356,6 +16796,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   onClick={(e) => {
                     if (!isFormMode) {
                       e.stopPropagation();
+                      if (!isReadOnly) {
+                        onChangeFocusedFillFormFieldId?.(annot.id);
+                      }
                       handleToggleCheckOrRadio();
                     }
                   }}
@@ -16375,50 +16818,68 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     isFormMode ? 'pointer-events-none' : isReadOnly ? 'cursor-default' : 'cursor-pointer'
                   }`}
                 >
-                  {showMark && (
-                    <svg
-                      viewBox="0 0 24 24"
-                      className="w-[78%] h-[78%] pointer-events-none select-none shrink-0"
-                      style={{ opacity: markOpacity }}
-                      aria-hidden="true"
-                    >
-                      {markStyle === 'check' && (
-                        <path
-                          d="M4.5 12.6L9.6 17.7L19.5 6.3"
-                          fill="none"
-                          stroke={markColor}
-                          strokeWidth="2.8"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      )}
-                      {markStyle === 'cross' && (
-                        <path
-                          d="M6 6L18 18M18 6L6 18"
-                          fill="none"
-                          stroke={markColor}
-                          strokeWidth="2.8"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      )}
-                      {markStyle === 'circle' && (
-                        <circle cx="12" cy="12" r="5.6" fill={markColor} />
-                      )}
-                      {markStyle === 'square' && (
-                        <rect x="6" y="6" width="12" height="12" rx="1.2" fill={markColor} />
-                      )}
-                      {markStyle === 'diamond' && (
-                        <polygon points="12,4.5 19.5,12 12,19.5 4.5,12" fill={markColor} />
-                      )}
-                      {markStyle === 'star' && (
-                        <polygon
-                          points="12,3.5 14.3,9.2 20.4,9.6 15.7,13.6 17.2,19.6 12,16.3 6.8,19.6 8.3,13.6 3.6,9.6 9.7,9.2"
-                          fill={markColor}
-                        />
-                      )}
-                    </svg>
-                  )}
+                  {showMark && (() => {
+                    const effBorderPx =
+                      hasAuthorFormBorder && resolvedFormBorderStyle !== 'underline'
+                        ? authorFormBorderPx
+                        : 0;
+                    const innerSizePx = computeInnerBoxSize(
+                      divWidth,
+                      divMinOrFixedH,
+                      effBorderPx,
+                      Math.max(2, 4 * scale)
+                    );
+                    const markSizePx =
+                      innerSizePx * getCheckboxRadioMarkRatio(isRadioField, markStyle);
+                    return (
+                      <svg
+                        viewBox="0 0 100 100"
+                        className="pointer-events-none select-none shrink-0"
+                        style={{
+                          width: `${markSizePx}px`,
+                          height: `${markSizePx}px`,
+                          opacity: markOpacity,
+                        }}
+                        aria-hidden="true"
+                      >
+                        {markStyle === 'check' && (
+                          <path
+                            d="M9 55L38 86L91 14"
+                            fill="none"
+                            stroke={markColor}
+                            strokeWidth="16"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        )}
+                        {markStyle === 'cross' && (
+                          <path
+                            d="M10 10L90 90M90 10L10 90"
+                            fill="none"
+                            stroke={markColor}
+                            strokeWidth="16"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        )}
+                        {markStyle === 'circle' && (
+                          <circle cx="50" cy="50" r="50" fill={markColor} />
+                        )}
+                        {markStyle === 'square' && (
+                          <rect x="0" y="0" width="100" height="100" rx="6" fill={markColor} />
+                        )}
+                        {markStyle === 'diamond' && (
+                          <polygon points="50,0 100,50 50,100 0,50" fill={markColor} />
+                        )}
+                        {markStyle === 'star' && (
+                          <polygon
+                            points="50,2 62.34,35.01 97.55,36.55 69.97,58.49 79.39,92.45 50,73 20.61,92.45 30.03,58.49 2.45,36.55 37.66,35.01"
+                            fill={markColor}
+                          />
+                        )}
+                      </svg>
+                    );
+                  })()}
                 </div>
               );
             })()}
@@ -16573,6 +17034,28 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         }
                         if ((annot.text || '').trim()) {
                           onRecordRecentFormValue?.((annot.text || '').trim());
+                          if (!isFormMode && !annot.formField?.readOnly) {
+                            const fmtRule = annot.formField?.formatRule;
+                            recordFormAutofillValue(
+                              {
+                                tooltip: annot.formField?.tooltip,
+                                fieldName: annot.fieldName,
+                                mappingName: annot.formField?.mappingName,
+                              },
+                              annot.text || '',
+                              {
+                                isPassword: annot.formField?.password,
+                                isMultiline: annot.formField?.multiline,
+                                isCalculated:
+                                  Boolean(annot.formField?.calculationRule) ||
+                                  Boolean(annot.formField?.rawAaScripts?.C),
+                                formatCategory:
+                                  fmtRule?.kind === 'special' && fmtRule.subtype === 'ssn'
+                                    ? 'ssn'
+                                    : fmtRule?.kind,
+                              }
+                            );
+                          }
                         }
                         if (textEditHistoryRecordedRef.current === annot.id) {
                           textEditHistoryRecordedRef.current = null;
@@ -16584,10 +17067,42 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         }
                       }}
                       onFormKeyDown={(e) => {
-                        if (e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
-                          e.preventDefault();
-                          e.stopPropagation();
+                        if (
+                          e.key === 'Tab' &&
+                          !e.shiftKey &&
+                          !formPopupDismissedForFocus &&
+                          formSavedTextPopupRef.current?.handleKeyDown(e)
+                        ) {
                           return true;
+                        }
+                        if (e.key === 'Tab') {
+                          if (!isFormMode && !annot.formField?.readOnly && (annot.text || '').trim()) {
+                            const fmtRule = annot.formField?.formatRule;
+                            recordFormAutofillValue(
+                              {
+                                tooltip: annot.formField?.tooltip,
+                                fieldName: annot.fieldName,
+                                mappingName: annot.formField?.mappingName,
+                              },
+                              annot.text || '',
+                              {
+                                isPassword: annot.formField?.password,
+                                isMultiline: annot.formField?.multiline,
+                                isCalculated:
+                                  Boolean(annot.formField?.calculationRule) ||
+                                  Boolean(annot.formField?.rawAaScripts?.C),
+                                formatCategory:
+                                  fmtRule?.kind === 'special' && fmtRule.subtype === 'ssn'
+                                    ? 'ssn'
+                                    : fmtRule?.kind,
+                              }
+                            );
+                          }
+                          if (onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            return true;
+                          }
                         }
                         if (!formPopupDismissedForFocus && formSavedTextPopupRef.current) {
                           const handled = formSavedTextPopupRef.current.handleKeyDown(e);
@@ -16607,6 +17122,28 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                           e.preventDefault();
                           if ((annot.text || '').trim()) {
                             onRecordRecentFormValue?.((annot.text || '').trim());
+                            if (!isFormMode && !annot.formField?.readOnly) {
+                              const fmtRule = annot.formField?.formatRule;
+                              recordFormAutofillValue(
+                                {
+                                  tooltip: annot.formField?.tooltip,
+                                  fieldName: annot.fieldName,
+                                  mappingName: annot.formField?.mappingName,
+                                },
+                                annot.text || '',
+                                {
+                                  isPassword: annot.formField?.password,
+                                  isMultiline: annot.formField?.multiline,
+                                  isCalculated:
+                                    Boolean(annot.formField?.calculationRule) ||
+                                    Boolean(annot.formField?.rawAaScripts?.C),
+                                  formatCategory:
+                                    fmtRule?.kind === 'special' && fmtRule.subtype === 'ssn'
+                                      ? 'ssn'
+                                      : fmtRule?.kind,
+                                }
+                              );
+                            }
                           }
                           setFormPopupDismissedForFocus(true);
                           return true;
@@ -16728,16 +17265,71 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       (annot.text || '').trim()
                     ) {
                       onRecordRecentFormValue?.((annot.text || '').trim());
+                      const fmtRule = annot.formField?.formatRule;
+                      recordFormAutofillValue(
+                        {
+                          tooltip: annot.formField?.tooltip,
+                          fieldName: annot.fieldName,
+                          mappingName: annot.formField?.mappingName,
+                        },
+                        annot.text || '',
+                        {
+                          isPassword: annot.formField?.password,
+                          isMultiline: annot.formField?.multiline,
+                          isCalculated:
+                            Boolean(annot.formField?.calculationRule) ||
+                            Boolean(annot.formField?.rawAaScripts?.C),
+                          formatCategory:
+                            fmtRule?.kind === 'special' && fmtRule.subtype === 'ssn'
+                              ? 'ssn'
+                              : fmtRule?.kind,
+                        }
+                      );
                     }
                     if (textEditHistoryRecordedRef.current === annot.id) {
                       textEditHistoryRecordedRef.current = null;
                     }
                   }}
                   onKeyDown={(e) => {
-                    if (!isFormMode && e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
-                      e.preventDefault();
-                      e.stopPropagation();
+                    if (
+                      !isFormMode &&
+                      !annot.formField?.readOnly &&
+                      !annot.formField?.password &&
+                      e.key === 'Tab' &&
+                      !e.shiftKey &&
+                      !formPopupDismissedForFocus &&
+                      formSavedTextPopupRef.current?.handleKeyDown(e)
+                    ) {
                       return;
+                    }
+                    if (!isFormMode && e.key === 'Tab') {
+                      if (!annot.formField?.readOnly && !annot.formField?.password && (annot.text || '').trim()) {
+                        const fmtRule = annot.formField?.formatRule;
+                        recordFormAutofillValue(
+                          {
+                            tooltip: annot.formField?.tooltip,
+                            fieldName: annot.fieldName,
+                            mappingName: annot.formField?.mappingName,
+                          },
+                          annot.text || '',
+                          {
+                            isPassword: annot.formField?.password,
+                            isMultiline: annot.formField?.multiline,
+                            isCalculated:
+                              Boolean(annot.formField?.calculationRule) ||
+                              Boolean(annot.formField?.rawAaScripts?.C),
+                            formatCategory:
+                              fmtRule?.kind === 'special' && fmtRule.subtype === 'ssn'
+                                ? 'ssn'
+                                : fmtRule?.kind,
+                          }
+                        );
+                      }
+                      if (onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        return;
+                      }
                     }
                     if (isFormMode || annot.formField?.readOnly || annot.formField?.password) {
                       return;
@@ -16755,6 +17347,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     if (e.key === 'Enter' && !annot.formField?.multiline) {
                       if ((annot.text || '').trim()) {
                         onRecordRecentFormValue?.((annot.text || '').trim());
+                        const fmtRule = annot.formField?.formatRule;
+                        recordFormAutofillValue(
+                          {
+                            tooltip: annot.formField?.tooltip,
+                            fieldName: annot.fieldName,
+                            mappingName: annot.formField?.mappingName,
+                          },
+                          annot.text || '',
+                          {
+                            isPassword: annot.formField?.password,
+                            isMultiline: annot.formField?.multiline,
+                            isCalculated:
+                              Boolean(annot.formField?.calculationRule) ||
+                              Boolean(annot.formField?.rawAaScripts?.C),
+                            formatCategory:
+                              fmtRule?.kind === 'special' && fmtRule.subtype === 'ssn'
+                                ? 'ssn'
+                                : fmtRule?.kind,
+                          }
+                        );
                       }
                       setFormPopupDismissedForFocus(true);
                     }
@@ -16857,7 +17469,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 (defaultOpt ? defaultOpt.label : defaultVal) ||
                 (isFormMode ? options[0]?.label || 'Sample' : '');
               const isShowingSamplePreview = !displayLabel && Boolean(previewLabel);
-              const padX = Math.max(1, 4 * scale);
+              const padX = Math.max(0.5, 2 * scale);
               const chevronSizePx = Math.max(10, Math.min(16, 13 * scale));
               const resolvedFontFamily = resolveCanvasFontFamily(annot.style.fontFamily);
               const resolvedFontSizePx = formFontSizePt * scale;
@@ -16965,17 +17577,71 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         setOpenEditableDropdownId((prev) => (prev === annot.id ? null : prev));
                         if ((annot.text || '').trim()) {
                           onRecordRecentFormValue?.((annot.text || '').trim());
+                          if (!isFormMode && !isReadOnly) {
+                            const fmtRule = annot.formField?.formatRule;
+                            recordFormAutofillValue(
+                              {
+                                tooltip: annot.formField?.tooltip,
+                                fieldName: annot.fieldName,
+                                mappingName: annot.formField?.mappingName,
+                              },
+                              annot.text || '',
+                              {
+                                isPassword: annot.formField?.password,
+                                isMultiline: annot.formField?.multiline,
+                                isCalculated:
+                                  Boolean(annot.formField?.calculationRule) ||
+                                  Boolean(annot.formField?.rawAaScripts?.C),
+                                formatCategory:
+                                  fmtRule?.kind === 'special' && fmtRule.subtype === 'ssn'
+                                    ? 'ssn'
+                                    : fmtRule?.kind,
+                              }
+                            );
+                          }
                         }
                         if (textEditHistoryRecordedRef.current === annot.id) {
                           textEditHistoryRecordedRef.current = null;
                         }
                       }}
                       onKeyDown={(e) => {
-                        if (e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          setOpenEditableDropdownId(null);
+                        if (
+                          e.key === 'Tab' &&
+                          !e.shiftKey &&
+                          !formPopupDismissedForFocus &&
+                          formSavedTextPopupRef.current?.handleKeyDown(e)
+                        ) {
                           return;
+                        }
+                        if (e.key === 'Tab') {
+                          if (!isFormMode && !isReadOnly && (annot.text || '').trim()) {
+                            const fmtRule = annot.formField?.formatRule;
+                            recordFormAutofillValue(
+                              {
+                                tooltip: annot.formField?.tooltip,
+                                fieldName: annot.fieldName,
+                                mappingName: annot.formField?.mappingName,
+                              },
+                              annot.text || '',
+                              {
+                                isPassword: annot.formField?.password,
+                                isMultiline: annot.formField?.multiline,
+                                isCalculated:
+                                  Boolean(annot.formField?.calculationRule) ||
+                                  Boolean(annot.formField?.rawAaScripts?.C),
+                                formatCategory:
+                                  fmtRule?.kind === 'special' && fmtRule.subtype === 'ssn'
+                                    ? 'ssn'
+                                    : fmtRule?.kind,
+                              }
+                            );
+                          }
+                          if (onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setOpenEditableDropdownId(null);
+                            return;
+                          }
                         }
                         if (!formPopupDismissedForFocus && formSavedTextPopupRef.current) {
                           const handled = formSavedTextPopupRef.current.handleKeyDown(e);
@@ -16991,6 +17657,28 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         } else if (e.key === 'Enter') {
                           if ((annot.text || '').trim()) {
                             onRecordRecentFormValue?.((annot.text || '').trim());
+                            if (!isFormMode && !isReadOnly) {
+                              const fmtRule = annot.formField?.formatRule;
+                              recordFormAutofillValue(
+                                {
+                                  tooltip: annot.formField?.tooltip,
+                                  fieldName: annot.fieldName,
+                                  mappingName: annot.formField?.mappingName,
+                                },
+                                annot.text || '',
+                                {
+                                  isPassword: annot.formField?.password,
+                                  isMultiline: annot.formField?.multiline,
+                                  isCalculated:
+                                    Boolean(annot.formField?.calculationRule) ||
+                                    Boolean(annot.formField?.rawAaScripts?.C),
+                                  formatCategory:
+                                    fmtRule?.kind === 'special' && fmtRule.subtype === 'ssn'
+                                      ? 'ssn'
+                                      : fmtRule?.kind,
+                                }
+                              );
+                            }
                           }
                           setFormPopupDismissedForFocus(true);
                         }
@@ -17074,6 +17762,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     title={fillHoverTitle}
                     onPointerDown={(e) => {
                       e.stopPropagation();
+                      onChangeFocusedFillFormFieldId?.(annot.id);
                     }}
                     onFocus={() => {
                       setFocusedFormFieldId(annot.id);
@@ -17096,7 +17785,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     className="w-full h-full bg-transparent outline-none cursor-pointer appearance-none"
                     style={{
                       paddingLeft: `${padX}px`,
-                      paddingRight: `${chevronSizePx + 6}px`,
+                      paddingRight: `${chevronSizePx + Math.max(2, 2 * scale)}px`,
                       fontFamily: resolvedFontFamily,
                       fontSize: `${resolvedFontSizePx}px`,
                       fontWeight: resolvedFontWeight,
@@ -17152,8 +17841,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     : []
                   : [];
               const selectedSet = new Set(selectedList);
-              const padX = Math.max(1, 4 * scale);
-              const padY = Math.max(1, 2 * scale);
+              const padX = Math.max(0.5, 2 * scale);
+              const padY = Math.max(0.5, 1.5 * scale);
               const resolvedFontFamily = resolveCanvasFontFamily(annot.style.fontFamily);
               const resolvedFontSizePx = formFontSizePt * scale;
               const resolvedFontWeight = annot.style.fontWeight === 'bold' ? 'bold' : 'normal';
@@ -17313,7 +18002,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   : resolvedTextAlign === 'right'
                   ? 'justify-end'
                   : 'justify-center';
-              const padX = Math.max(4, Math.round(5 * scale));
+              const padX = Math.max(0.5, 2 * scale);
 
               const actionBadgeLabel =
                 actionType === 'reset'
@@ -17388,6 +18077,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   onClick={(e) => {
                     e.stopPropagation();
                     if (!isReadOnly) {
+                      onChangeFocusedFillFormFieldId?.(annot.id);
                       onExecuteFormButtonAction?.(annot);
                     }
                   }}
@@ -17992,6 +18682,20 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               return boxRect;
             }
 
+            if (drawDraft.tool === 'form-radio') {
+              return (
+                <ellipse
+                  cx={dx + dw / 2}
+                  cy={dy + dh / 2}
+                  rx={Math.max(1, dw / 2)}
+                  ry={Math.max(1, dh / 2)}
+                  fill="rgba(37, 99, 235, 0.08)"
+                  stroke={tempFormFieldColor || '#2563EB'}
+                  strokeWidth={1.5}
+                />
+              );
+            }
+
             return (
               <rect
                 x={dx}
@@ -18003,7 +18707,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     ? 'rgba(37, 99, 235, 0.12)'
                     : 'rgba(37, 99, 235, 0.08)'
                 }
-                stroke="#2563EB"
+                stroke={isFormFieldType(drawDraft.tool) ? tempFormFieldColor || '#2563EB' : '#2563EB'}
                 strokeWidth={1.5}
                 strokeDasharray={drawDraft.tool === 'snapshot' ? '4 3' : undefined}
               />
@@ -18259,6 +18963,38 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         {/* Always-on Unsnapped Alignment Crosshairs (faint dashed gray for any unsnapped axis) */}
         {showUnsnappedCrosshairs &&
           (() => {
+            if (formPreview?.isPointMode && !drawDraft) {
+              const cx = formPreview.boxLeftPt * scale;
+              const cy = formPreview.boxTopPt * scale;
+              return (
+                <g pointerEvents="none">
+                  {!formPreview.snappedX && (
+                    <line
+                      x1={cx}
+                      y1={0}
+                      x2={cx}
+                      y2={heightPx}
+                      stroke="#94A3B8"
+                      strokeWidth={1}
+                      strokeDasharray="4 4"
+                      opacity={0.45}
+                    />
+                  )}
+                  {!formPreview.snappedY && (
+                    <line
+                      x1={0}
+                      y1={cy}
+                      x2={widthPx}
+                      y2={cy}
+                      stroke="#94A3B8"
+                      strokeWidth={1}
+                      strokeDasharray="4 4"
+                      opacity={0.45}
+                    />
+                  )}
+                </g>
+              );
+            }
             if (firstPointHoverSnap && !drawDraft) {
               const cx = firstPointHoverSnap.xPt * scale;
               const cy = firstPointHoverSnap.yPt * scale;
@@ -18340,6 +19076,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           ...(firstPointHoverSnap?.guides || []),
           ...(typewriterPreview?.guides || []),
           ...(stampPreview?.guides || []),
+          ...(formPreview?.guides || []),
           ...(cursorPastePreview?.guides || []),
         ].map((g, idx) => {
           const x1 = g.x1Pt * scale;
@@ -18658,6 +19395,209 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             </div>
           );
         })()}
+
+      {formPreview && (() => {
+        const opacity = activeStyle.opacity ?? 1;
+        const borderOp = (activeStyle.borderOpacity ?? 1) * opacity;
+        const fillOp = (activeStyle.fillOpacity ?? 0) * opacity;
+        const rawBorderStyle: FormBorderStyle =
+          activeStyle.formBorderStyle ??
+          (activeStyle.lineStyle === 'dashed' ? 'dashed' : 'solid');
+        const effW =
+          activeStyle.strokeColor &&
+          activeStyle.strokeColor !== 'transparent' &&
+          borderOp > 0 &&
+          (activeStyle.strokeWidth ?? 0) > 0
+            ? activeStyle.strokeWidth
+            : 0;
+        const hasAuthorBorder = effW > 0;
+        const hasAuthorFill =
+          Boolean(activeStyle.fillColor && activeStyle.fillColor !== 'transparent') && fillOp > 0;
+        const borderPx = hasAuthorBorder ? Math.max(1, effW * scale) : 0;
+        const authorBorderColor = hasAuthorBorder
+          ? stampColorToRgba(activeStyle.strokeColor, borderOp, activeStyle.strokeColor)
+          : undefined;
+        const authorFillColor = hasAuthorFill
+          ? stampColorToRgba(activeStyle.fillColor, fillOp, activeStyle.fillColor)
+          : undefined;
+        const isRadio = formPreview.tool === 'form-radio';
+        const isCheckbox = formPreview.tool === 'form-checkbox';
+        const isDropdown = formPreview.tool === 'form-dropdown';
+        const isListbox = formPreview.tool === 'form-listbox';
+        const isButton = formPreview.tool === 'form-button';
+        const fsPx = (activeStyle.fontSize && activeStyle.fontSize > 0 ? activeStyle.fontSize : 12) * scale;
+        const padX = Math.max(0.5, 2 * scale);
+        const padY = Math.max(0.5, 1.5 * scale);
+        const ringColor = stampColorToRgba(tempFormFieldColor, 0.85, tempFormFieldColor);
+        const textCol = stampColorToRgba(activeStyle.textColor || '#0F172A', 0.55, '#0F172A');
+        const borderProps: React.CSSProperties = hasAuthorBorder
+          ? rawBorderStyle === 'underline'
+            ? {
+                borderTop: 'none',
+                borderLeft: 'none',
+                borderRight: 'none',
+                borderBottom: `${borderPx}px solid ${authorBorderColor}`,
+              }
+            : {
+                borderWidth: `${borderPx}px`,
+                borderStyle:
+                  rawBorderStyle === 'dashed'
+                    ? 'dashed'
+                    : rawBorderStyle === 'beveled'
+                    ? 'outset'
+                    : rawBorderStyle === 'inset'
+                    ? 'inset'
+                    : 'solid',
+                borderColor: authorBorderColor,
+              }
+          : isButton
+          ? { border: '1px solid #94A3B8' }
+          : { border: `1px dashed ${ringColor}` };
+
+        return (
+          <div
+            className="absolute pointer-events-none box-border flex overflow-hidden"
+            style={{
+              zIndex: BASE_TIER_Z.CANVAS.GHOST_PREVIEW,
+              left: `${formPreview.boxLeftPt * scale}px`,
+              top: `${formPreview.boxTopPt * scale}px`,
+              width: `${formPreview.boxWidthPt * scale}px`,
+              height: `${formPreview.boxHeightPt * scale}px`,
+              borderRadius: isRadio ? '9999px' : undefined,
+              backgroundColor: hasAuthorFill
+                ? authorFillColor
+                : isButton
+                ? 'rgba(241, 245, 249, 0.78)'
+                : 'rgba(239, 246, 255, 0.28)',
+              ...borderProps,
+              outline: hasAuthorBorder ? `1px dashed ${ringColor}` : undefined,
+              outlineOffset: hasAuthorBorder ? '0px' : undefined,
+              alignItems: isListbox ? 'flex-start' : 'center',
+              justifyContent:
+                isCheckbox || isRadio || isButton ? 'center' : undefined,
+              opacity: 0.82,
+            }}
+          >
+            {(isCheckbox || isRadio) && (() => {
+              const effPreviewBorderPx =
+                hasAuthorBorder && rawBorderStyle !== 'underline' ? borderPx : 0;
+              const previewInnerSizePx = computeInnerBoxSize(
+                formPreview.boxWidthPt * scale,
+                formPreview.boxHeightPt * scale,
+                effPreviewBorderPx,
+                Math.max(2, 4 * scale)
+              );
+              const previewMarkSizePx =
+                previewInnerSizePx *
+                getCheckboxRadioMarkRatio(isRadio, isRadio ? 'circle' : 'check');
+              return (
+                <svg
+                  viewBox="0 0 100 100"
+                  className="pointer-events-none shrink-0"
+                  style={{
+                    width: `${previewMarkSizePx}px`,
+                    height: `${previewMarkSizePx}px`,
+                    opacity: 0.55,
+                  }}
+                  aria-hidden="true"
+                >
+                  {isRadio ? (
+                    <circle cx="50" cy="50" r="50" fill={activeStyle.textColor || '#0F172A'} />
+                  ) : (
+                    <path
+                      d="M9 55L38 86L91 14"
+                      fill="none"
+                      stroke={activeStyle.textColor || '#0F172A'}
+                      strokeWidth="16"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  )}
+                </svg>
+              );
+            })()}
+            {formPreview.tool === 'form-textfield' && (
+              <div
+                className="w-full truncate"
+                style={{
+                  padding: `0 ${padX}px`,
+                  fontFamily: resolveCanvasFontFamily(activeStyle.fontFamily),
+                  fontSize: `${fsPx}px`,
+                  fontWeight: activeStyle.fontWeight === 'bold' ? 'bold' : 'normal',
+                  fontStyle: activeStyle.fontStyle === 'italic' ? 'italic' : 'normal',
+                  lineHeight: 1,
+                  color: textCol,
+                  textAlign: formPreview.textAlign,
+                }}
+              >
+                Sample
+              </div>
+            )}
+            {isDropdown && (
+              <div
+                className="w-full flex items-center justify-between"
+                style={{
+                  padding: `0 ${padX}px`,
+                  fontFamily: resolveCanvasFontFamily(activeStyle.fontFamily),
+                  fontSize: `${fsPx}px`,
+                  fontWeight: activeStyle.fontWeight === 'bold' ? 'bold' : 'normal',
+                  fontStyle: activeStyle.fontStyle === 'italic' ? 'italic' : 'normal',
+                  lineHeight: 1,
+                  color: textCol,
+                }}
+              >
+                <span className="flex-1 truncate" style={{ textAlign: formPreview.textAlign }}>
+                  Sample
+                </span>
+                <ChevronDown
+                  className="shrink-0 ml-1 opacity-60"
+                  style={{
+                    width: `${Math.max(10, Math.min(16, 13 * scale))}px`,
+                    height: `${Math.max(10, Math.min(16, 13 * scale))}px`,
+                  }}
+                />
+              </div>
+            )}
+            {isListbox && (
+              <div className="w-full">
+                {['Option 1', 'Option 2', 'Option 3'].map((lbl) => (
+                  <div
+                    key={lbl}
+                    className="truncate"
+                    style={{
+                      padding: `${padY}px ${padX}px`,
+                      fontFamily: resolveCanvasFontFamily(activeStyle.fontFamily),
+                      fontSize: `${fsPx}px`,
+                      lineHeight: 1.2,
+                      color: textCol,
+                      textAlign: formPreview.textAlign,
+                    }}
+                  >
+                    {lbl}
+                  </div>
+                ))}
+              </div>
+            )}
+            {isButton && (
+              <span
+                className="truncate"
+                style={{
+                  padding: `0 ${padX}px`,
+                  fontFamily: resolveCanvasFontFamily(activeStyle.fontFamily),
+                  fontSize: `${fsPx}px`,
+                  fontWeight: activeStyle.fontWeight === 'bold' ? 'bold' : 'normal',
+                  fontStyle: activeStyle.fontStyle === 'italic' ? 'italic' : 'normal',
+                  lineHeight: 1,
+                  color: activeStyle.textColor || '#0F172A',
+                  textAlign: formPreview.textAlign,
+                }}
+              >
+                Button
+              </span>
+            )}
+          </div>
+        );
+      })()}
 
       {cursorPastePreview?.kind === 'external-image' && (
         <div
