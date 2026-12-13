@@ -666,7 +666,7 @@ async function extractPrintedTokensAndInlineMarks(
         if (!trimmed) continue;
         const isUnderscore =
           piece.classification === 'line-equivalent' || isLineEquivalentTextItem(trimmed);
-        if (isUnderscore && piece.xMax - piece.xMin >= 20) {
+        if (isUnderscore && piece.xMax - piece.xMin >= 18) {
           inlineUnderlineSegments.push({
             orientation: 'h',
             posPt: baselineY + fontSize * 0.12,
@@ -972,9 +972,257 @@ function findNearestMarkLabel(
 }
 
 /**
+ * Re-center deduplicated inline glyph checkbox/radio marks against actual rendered
+ * canvas ink pixels so proportional-font text runs align tightly on the printed glyph.
+ * Skips rendering completely if no mark has sourceOrigin === 'inline' or if canvas is unavailable.
+ */
+async function recenterInlineMarksWithCanvasInk(
+  page: PDFPageProxy,
+  vp: { width: number; height: number },
+  marks: MarkCandidate[]
+): Promise<void> {
+  const inlineTargets = marks.filter((m) => m.sourceOrigin === 'inline');
+  if (inlineTargets.length === 0) return;
+  if (typeof document === 'undefined' || vp.width <= 0 || vp.height <= 0) return;
+
+  const scale = 2;
+  const renderVp = page.getViewport({ scale });
+  const canvasW = Math.max(1, Math.ceil(renderVp.width));
+  const canvasH = Math.max(1, Math.ceil(renderVp.height));
+
+  let canvas: HTMLCanvasElement | null = null;
+  try {
+    canvas = document.createElement('canvas');
+    canvas.width = canvasW;
+    canvas.height = canvasH;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvasW, canvasH);
+    await page.render({
+      canvas,
+      canvasContext: ctx,
+      viewport: renderVp,
+    }).promise;
+
+    const padXPt = 6;
+    const padYPt = 4;
+
+    for (const mark of inlineTargets) {
+      const winX1 = Math.max(0, Math.floor((mark.x1 - padXPt) * scale));
+      const winY1 = Math.max(0, Math.floor((mark.y1 - padYPt) * scale));
+      const winX2 = Math.min(canvasW, Math.ceil((mark.x2 + padXPt) * scale));
+      const winY2 = Math.min(canvasH, Math.ceil((mark.y2 + padYPt) * scale));
+      const winW = winX2 - winX1;
+      const winH = winY2 - winY1;
+      if (winW < 6 || winH < 6) continue;
+
+      const img = ctx.getImageData(winX1, winY1, winW, winH).data;
+      const mask = new Uint8Array(winW * winH);
+      for (let i = 0, p = 0; i < img.length; i += 4, p++) {
+        const a = img[i + 3];
+        if (a < 40) continue;
+        const lum = 0.299 * img[i] + 0.587 * img[i + 1] + 0.114 * img[i + 2];
+        if (lum < 185) {
+          mask[p] = 1;
+        }
+      }
+
+      // Strip thin table border lines running along the outer 2px edges of the search window
+      const rowEdgeStrip = Math.min(2, Math.floor(winH / 4));
+      for (let ly = 0; ly < winH; ly++) {
+        if (ly >= rowEdgeStrip && ly < winH - rowEdgeStrip) continue;
+        let darkCount = 0;
+        const rowOff = ly * winW;
+        for (let lx = 0; lx < winW; lx++) {
+          if (mask[rowOff + lx]) darkCount++;
+        }
+        if (darkCount >= winW * 0.72) {
+          for (let lx = 0; lx < winW; lx++) mask[rowOff + lx] = 0;
+        }
+      }
+      const colEdgeStrip = Math.min(2, Math.floor(winW / 4));
+      for (let lx = 0; lx < winW; lx++) {
+        if (lx >= colEdgeStrip && lx < winW - colEdgeStrip) continue;
+        let darkCount = 0;
+        for (let ly = 0; ly < winH; ly++) {
+          if (mask[ly * winW + lx]) darkCount++;
+        }
+        if (darkCount >= winH * 0.72) {
+          for (let ly = 0; ly < winH; ly++) mask[ly * winW + lx] = 0;
+        }
+      }
+
+      const estCxLocal = mark.cx * scale - winX1;
+      const estCyLocal = mark.cy * scale - winY1;
+      const maxCenterDxPx = (mark.w * 0.85 + padXPt) * scale;
+      const maxCenterDyPx = (mark.h * 0.75 + padYPt) * scale;
+
+      // Connected-component labeling (8-connected BFS) to isolate the printed glyph cleanly
+      const visited = new Uint8Array(winW * winH);
+      interface InkComp {
+        minX: number;
+        minY: number;
+        maxX: number;
+        maxY: number;
+        count: number;
+        cx: number;
+        cy: number;
+        wPt: number;
+        hPt: number;
+      }
+      const components: InkComp[] = [];
+      const queue = new Int32Array(winW * winH);
+
+      for (let ly = 0; ly < winH; ly++) {
+        for (let lx = 0; lx < winW; lx++) {
+          const startIdx = ly * winW + lx;
+          if (!mask[startIdx] || visited[startIdx]) continue;
+
+          let head = 0;
+          let tail = 0;
+          queue[tail++] = startIdx;
+          visited[startIdx] = 1;
+
+          let minX = lx;
+          let maxX = lx;
+          let minY = ly;
+          let maxY = ly;
+          let count = 0;
+
+          while (head < tail) {
+            const idx = queue[head++];
+            const cy = Math.floor(idx / winW);
+            const cx = idx - cy * winW;
+            count++;
+            if (cx < minX) minX = cx;
+            if (cx > maxX) maxX = cx;
+            if (cy < minY) minY = cy;
+            if (cy > maxY) maxY = cy;
+
+            for (let dy = -1; dy <= 1; dy++) {
+              const ny = cy + dy;
+              if (ny < 0 || ny >= winH) continue;
+              const nyOff = ny * winW;
+              for (let dx = -1; dx <= 1; dx++) {
+                if (dx === 0 && dy === 0) continue;
+                const nx = cx + dx;
+                if (nx < 0 || nx >= winW) continue;
+                const nIdx = nyOff + nx;
+                if (mask[nIdx] && !visited[nIdx]) {
+                  visited[nIdx] = 1;
+                  queue[tail++] = nIdx;
+                }
+              }
+            }
+          }
+
+          if (count < 8) continue;
+          const wPt = (maxX - minX + 1) / scale;
+          const hPt = (maxY - minY + 1) / scale;
+          components.push({
+            minX,
+            minY,
+            maxX,
+            maxY,
+            count,
+            cx: (minX + maxX + 1) * 0.5,
+            cy: (minY + maxY + 1) * 0.5,
+            wPt,
+            hPt,
+          });
+        }
+      }
+
+      let bestBox: { minX: number; minY: number; maxX: number; maxY: number; score: number } | null =
+        null;
+
+      for (const comp of components) {
+        if (comp.wPt < 6 || comp.wPt > 24 || comp.hPt < 6 || comp.hPt > 24) continue;
+        const aspect = comp.wPt / comp.hPt;
+        if (aspect < 0.65 || aspect > 1.5) continue;
+        const dx = Math.abs(comp.cx - estCxLocal);
+        const dy = Math.abs(comp.cy - estCyLocal);
+        if (dx > maxCenterDxPx || dy > maxCenterDyPx) continue;
+
+        const dist = Math.hypot(dx, dy);
+        if (!bestBox || dist < bestBox.score) {
+          bestBox = {
+            minX: comp.minX,
+            minY: comp.minY,
+            maxX: comp.maxX,
+            maxY: comp.maxY,
+            score: dist,
+          };
+        }
+      }
+
+      // Secondary fallback for split glyphs like "[ ]" or "( )" whose left/right brackets are two nearby components
+      if (!bestBox && components.length >= 2) {
+        const bracketCands = components.filter(
+          (c) =>
+            c.hPt >= 5.5 &&
+            c.hPt <= 24 &&
+            c.wPt <= 10 &&
+            Math.abs(c.cy - estCyLocal) <= maxCenterDyPx &&
+            Math.abs(c.cx - estCxLocal) <= maxCenterDxPx
+        );
+        for (let i = 0; i < bracketCands.length; i++) {
+          for (let j = i + 1; j < bracketCands.length; j++) {
+            const a = bracketCands[i];
+            const b = bracketCands[j];
+            if (Math.abs(a.cy - b.cy) > 3 * scale) continue;
+            const minX = Math.min(a.minX, b.minX);
+            const maxX = Math.max(a.maxX, b.maxX);
+            const minY = Math.min(a.minY, b.minY);
+            const maxY = Math.max(a.maxY, b.maxY);
+            const wPt = (maxX - minX + 1) / scale;
+            const hPt = (maxY - minY + 1) / scale;
+            if (wPt < 6 || wPt > 24 || hPt < 6 || hPt > 24) continue;
+            const aspect = wPt / hPt;
+            if (aspect < 0.65 || aspect > 1.5) continue;
+            const dist = Math.hypot((minX + maxX + 1) * 0.5 - estCxLocal, (minY + maxY + 1) * 0.5 - estCyLocal);
+            if (!bestBox || dist < bestBox.score) {
+              bestBox = { minX, minY, maxX, maxY, score: dist };
+            }
+          }
+        }
+      }
+
+      if (bestBox) {
+        const inkX1 = (winX1 + bestBox.minX) / scale;
+        const inkY1 = (winY1 + bestBox.minY) / scale;
+        const inkX2 = (winX1 + bestBox.maxX + 1) / scale;
+        const inkY2 = (winY1 + bestBox.maxY + 1) / scale;
+        const inkW = inkX2 - inkX1;
+        const inkH = inkY2 - inkY1;
+        if (inkW >= 6 && inkW <= 24 && inkH >= 6 && inkH <= 24) {
+          mark.x1 = inkX1;
+          mark.y1 = inkY1;
+          mark.x2 = inkX2;
+          mark.y2 = inkY2;
+          mark.cx = (inkX1 + inkX2) * 0.5;
+          mark.cy = (inkY1 + inkY2) * 0.5;
+          mark.w = inkW;
+          mark.h = inkH;
+        }
+      }
+    }
+  } catch {
+    // Graceful fallback if offscreen canvas rendering is unavailable
+  } finally {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+}
+
+/**
  * Find the nearest printed label for a horizontal writing line or underscore run.
  * Checks: (1) immediately to the left on same baseline, (2) directly below (signature/date captions),
- * (3) directly above left-aligned or horizontally overlapping.
+ * (3) directly above left-aligned or horizontally overlapping, (4) immediately to the right (unit/suffix labels).
  */
 function findLabelForWritingLine(
   lineStartX: number,
@@ -1022,7 +1270,22 @@ function findLabelForWritingLine(
       bestAbove = { label: lbl, dist: score };
     }
   }
-  return bestAbove ? bestAbove.label : null;
+  if (bestAbove) return bestAbove.label;
+
+  // 4. Right-side suffix / unit label on same row (e.g. "_____ psid (A)" or "_____ psi")
+  let bestRight: { label: PrintedLabel; dist: number } | null = null;
+  for (const lbl of labels) {
+    const lblMidY = (lbl.yMin + lbl.yMax) * 0.5;
+    if (Math.abs(lblMidY - (lineY - 4)) > 10) continue;
+    if (lbl.xMin < lineEndX - 2) continue;
+    const gap = lbl.xMin - lineEndX;
+    if (gap > 32) continue;
+    const dist = Math.max(0, gap);
+    if (!bestRight || dist < bestRight.dist) {
+      bestRight = { label: lbl, dist };
+    }
+  }
+  return bestRight ? bestRight.label : null;
 }
 
 /**
@@ -1254,6 +1517,9 @@ export async function recognizeFormFieldsOnPage(
       }
     }
 
+    // Refine inline glyph marks against rendered canvas ink pixels (skips if all marks are vectors)
+    await recenterInlineMarksWithCanvasInk(page, vp, marks);
+
     // Pair each mark with its nearest label
     for (const m of marks) {
       const found = findNearestMarkLabel(m, labels);
@@ -1465,14 +1731,52 @@ export async function recognizeFormFieldsOnPage(
       );
       if (enclosesSmallerRect) continue;
 
+      // Bounding-box overlap test (catches spanning or edge-aligned printed tokens missed by midpoint checks)
+      const innerX1 = r.x1 + 1;
+      const innerX2 = r.x2 - 1;
+      const innerY1 = r.y1 + 1;
+      const innerY2 = r.y2 - 1;
       const tokensInside = nonUnderscoreTokens.filter((t) => {
-        const tcx = (t.xMin + t.xMax) * 0.5;
-        const tcy = (t.yMin + t.yMax) * 0.5;
-        return tcx >= r.x1 + 1.5 && tcx <= r.x2 - 1.5 && tcy >= r.y1 + 1 && tcy <= r.y2 - 1;
+        const tokenW = Math.max(0.5, t.xMax - t.xMin);
+        const tokenH = Math.max(0.5, t.yMax - t.yMin);
+        const overlapX = Math.min(innerX2, t.xMax) - Math.max(innerX1, t.xMin);
+        const overlapY = Math.min(innerY2, t.yMax) - Math.max(innerY1, t.yMin);
+        if (overlapX <= 0 || overlapY <= 0) return false;
+        return (overlapX >= 3 || overlapX >= tokenW * 0.35) && overlapY >= tokenH * 0.35;
       });
 
       cellCandidates.push({ x1: r.x1, y1: r.y1, x2: r.x2, y2: r.y2, w, h, tokensInside });
     }
+
+    const cellHasInternalBlank = (cell: TableCellCandidate): boolean => {
+      const yTop = cell.y1 + 4;
+      const yBot = cell.y2 - 2;
+      if (yBot <= yTop) return false;
+      const cLeft = cell.x1 + 1;
+      const cRight = cell.x2 - 1;
+      for (const h of structuralHLines) {
+        if (h.posPt <= yTop || h.posPt >= yBot) continue;
+        const spanInside = Math.min(cRight, h.endPt) - Math.max(cLeft, h.startPt);
+        if (spanInside >= 18) return true;
+      }
+      for (const u of underscoreLines) {
+        const uY =
+          u.baselineYPt !== undefined ? u.baselineYPt + (u.fontSizePt || 10) * 0.12 : u.posPt;
+        if (uY <= yTop || uY >= yBot) continue;
+        const spanInside = Math.min(cRight, u.endPt) - Math.max(cLeft, u.startPt);
+        if (spanInside >= 18) return true;
+      }
+      return false;
+    };
+
+    const rectOverlapsPrintedTokens = (rect: RectPt, list: PrintedToken[]): boolean =>
+      list.some((t) => {
+        const tokenW = Math.max(0.5, t.xMax - t.xMin);
+        const tokenH = Math.max(0.5, t.yMax - t.yMin);
+        const ovX = Math.min(rect.x2, t.xMax) - Math.max(rect.x1, t.xMin);
+        const ovY = Math.min(rect.y2, t.yMax) - Math.max(rect.y1, t.yMin);
+        return ovX > 0 && ovY > 0 && (ovX >= 2 || ovX >= tokenW * 0.25) && ovY >= tokenH * 0.25;
+      });
 
     // Classify filled header/label cells vs fillable cells (empty or top-left corner-labeled)
     const filledLabelCells: Array<TableCellCandidate & { text: string }> = [];
@@ -1487,16 +1791,25 @@ export async function recognizeFormFieldsOnPage(
       if (cell.tokensInside.length === 0) {
         const padX = Math.min(2.5, cell.w * 0.06);
         const padY = Math.min(2, cell.h * 0.08);
+        const openRect: RectPt = {
+          x1: cell.x1 + padX,
+          y1: cell.y1 + padY,
+          x2: cell.x2 - padX,
+          y2: cell.y2 - padY,
+        };
+        if (rectOverlapsPrintedTokens(openRect, nonUnderscoreTokens)) continue;
         fillableCells.push({
           cell,
-          openRect: {
-            x1: cell.x1 + padX,
-            y1: cell.y1 + padY,
-            x2: cell.x2 - padX,
-            y2: cell.y2 - padY,
-          },
+          openRect,
           fontSizePt: Math.max(8, Math.min(12, medianFontPt)),
         });
+        continue;
+      }
+
+      // If a cell contains both printed text AND an internal writing line/underscore
+      // (e.g. "Opened at / _____ psid (B)"), leave it unclaimed so Stage 2 places a tight
+      // baseline-snapped field directly on the internal blank.
+      if (cellHasInternalBlank(cell)) {
         continue;
       }
 
@@ -1525,17 +1838,25 @@ export async function recognizeFormFieldsOnPage(
       if (isTopLeftCornerLabeled) {
         const padX = Math.min(2.5, cell.w * 0.06);
         const padBottom = Math.min(2, remainingH * 0.08);
-        fillableCells.push({
-          cell,
-          cornerLabel: cleanLabelToBaseName(labelText),
-          openRect: {
-            x1: cell.x1 + padX,
-            y1: maxTokenY + 1.2,
-            x2: cell.x2 - padX,
-            y2: cell.y2 - padBottom,
-          },
-          fontSizePt: Math.max(8, Math.min(12, Math.max(avgTokenFont + 1, medianFontPt))),
-        });
+        const openRect: RectPt = {
+          x1: cell.x1 + padX,
+          y1: maxTokenY + 1.2,
+          x2: cell.x2 - padX,
+          y2: cell.y2 - padBottom,
+        };
+        if (
+          !rectOverlapsPrintedTokens(openRect, cell.tokensInside) &&
+          !rectOverlapsPrintedTokens(openRect, nonUnderscoreTokens)
+        ) {
+          fillableCells.push({
+            cell,
+            cornerLabel: cleanLabelToBaseName(labelText),
+            openRect,
+            fontSizePt: Math.max(8, Math.min(12, Math.max(avgTokenFont + 1, medianFontPt))),
+          });
+        } else {
+          filledLabelCells.push({ ...cell, text: cleanLabelToBaseName(labelText) });
+        }
       } else {
         // Header or static label cell
         filledLabelCells.push({ ...cell, text: cleanLabelToBaseName(labelText) });
@@ -1653,13 +1974,16 @@ export async function recognizeFormFieldsOnPage(
 
     for (const h of structuralHLines) {
       const len = h.endPt - h.startPt;
-      if (len < 36) continue;
-      // Skip lines that are top/bottom edges of an already-claimed table cell or checkbox
-      const isCellEdge = claimedStructuralRects.some(
-        (r) =>
-          (Math.abs(h.posPt - r.y1) <= 3.5 || Math.abs(h.posPt - r.y2) <= 3.5) &&
-          Math.min(h.endPt, r.x2) - Math.max(h.startPt, r.x1) >= Math.min(len, r.x2 - r.x1) * 0.65
-      );
+      if (len < 18) continue;
+      // Skip lines that are top/bottom borders of an already-claimed table cell or checkbox
+      // (Internal writing lines sitting inside a cell, not within 3.5 pt of r.y1/r.y2, are kept)
+      const isCellEdge = claimedStructuralRects.some((r) => {
+        const onTopOrBottomBorder =
+          Math.abs(h.posPt - r.y1) <= 3.5 || Math.abs(h.posPt - r.y2) <= 3.5;
+        if (!onTopOrBottomBorder) return false;
+        const overlapX = Math.min(h.endPt, r.x2) - Math.max(h.startPt, r.x1);
+        return overlapX >= Math.min(len, r.x2 - r.x1) * 0.65;
+      });
       if (isCellEdge) continue;
       lineCandidates.push({
         startPt: h.startPt,
@@ -1671,7 +1995,7 @@ export async function recognizeFormFieldsOnPage(
 
     for (const u of underscoreLines) {
       const len = u.endPt - u.startPt;
-      if (len < 24) continue;
+      if (len < 18) continue;
       lineCandidates.push({
         startPt: u.startPt,
         endPt: u.endPt,
@@ -1715,8 +2039,8 @@ export async function recognizeFormFieldsOnPage(
         }
         const totalLen = lineEnd - lineStart;
         const remainingRightSpan = lineEnd - (maxTokenXOnLeft + 4);
-        // If text covers >= 45% of line OR leaves < 32pt blank tail, it's an underlined heading -> skip!
-        if (coveredSpan / totalLen >= 0.45 || remainingRightSpan < 32) {
+        // If text covers >= 45% of line OR leaves < 18pt blank tail, it's an underlined heading -> skip!
+        if (coveredSpan / totalLen >= 0.45 || remainingRightSpan < 18) {
           continue;
         }
         // Otherwise, printed label sits on the left of a continuous line -> trim field to blank right portion!
@@ -1729,9 +2053,9 @@ export async function recognizeFormFieldsOnPage(
       }
 
       const finalWidthPt = lineEnd - lineStart;
-      if (finalWidthPt < (cand.isUnderscore ? 24 : 36)) continue;
+      if (finalWidthPt < 18) continue;
 
-      // Pair with nearest label
+      // Pair with nearest label (left, below, above, or right-side unit/suffix)
       const pairedLabel = findLabelForWritingLine(lineStart, lineEnd, cand.posPt, labels);
       const resolvedLabelText = cleanLabelToBaseName(inlinePrefixLabel || pairedLabel?.text);
 
@@ -1739,8 +2063,9 @@ export async function recognizeFormFieldsOnPage(
       if (!cand.isUnderscore && finalWidthPt / pageW > 0.85 && !resolvedLabelText) {
         continue;
       }
-      // For short underscore runs (24–35 pt), require an adjacent label
-      if (cand.isUnderscore && finalWidthPt < 36 && !resolvedLabelText) {
+      // Allow short lines & underscore runs (18–35 pt) only when paired with an adjacent label;
+      // keep requiring >= 36 pt for unlabeled standalone lines.
+      if (finalWidthPt < 36 && !resolvedLabelText) {
         continue;
       }
 
