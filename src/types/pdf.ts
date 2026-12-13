@@ -194,6 +194,7 @@ export interface AnnotationStyle {
   highlightTextOpacity?: number;
   strokeWidth: number;
   lineStyle?: LineStyle;
+  formBorderStyle?: FormBorderStyle;
   lineStartCap?: LineCapStyle;
   lineEndCap?: LineCapStyle;
   lineStartCapAlign?: LineCapAlign;
@@ -309,6 +310,7 @@ export interface FormFieldConfig {
   markStyle?: FormCheckMarkStyle; // PDF /MK /CA ZapfDingbats mark style
   options?: FormChoiceOption[]; // PDF /Opt entries, preserving [exportValue, label] pairs verbatim
   allowCustomText?: boolean; // PDF /Ff bit 19 Edit (1 << 18) for editable dropdowns
+  autoWidth?: boolean; // Auto-size dropdown width on option/font/border edits until manually resized
   multiSelect?: boolean; // PDF /Ff bit 22 MultiSelect (1 << 21) for list boxes
   selectedValues?: string[]; // for multi-select list boxes; single-select uses annot.text
   defaultSelectedValues?: string[]; // for multi-select list box /DV
@@ -712,8 +714,11 @@ export interface ToolSnapSettings {
   snapUnderscoreLines?: boolean; // Snap to estimated center of underscore text lines (non-typewriter/non-sig tools)
   angleSnapEnabled: boolean;
   angleStep: AngleSnapStep;
-  circleSnapEnabled?: boolean; // Oval / Rectangle 1:1 Perfect Circle / Square aspect ratio lock
-  smartAlignEnabled?: boolean; // Typewriter / Signature 3-zone dynamic alignment
+  circleSnapEnabled?: boolean; // Oval / Rectangle / Checkbox / Radio 1:1 Perfect Circle / Square aspect ratio lock
+  smartAlignEnabled?: boolean; // Typewriter / Signature / Form-TextField / Form-Dropdown 3-zone dynamic alignment
+  autoShrink?: boolean; // Form checkbox/radio auto-shrink to fit grid cell
+  autoExpand?: boolean; // Form checkbox/radio auto-grow to fill small square cell
+  borderlessOversizePct?: number; // Borderless checkbox/radio auto-fit oversize % (0..40, default 20)
 }
 
 export type ToolSnapSettingsMap = Partial<Record<ToolId, ToolSnapSettings>>;

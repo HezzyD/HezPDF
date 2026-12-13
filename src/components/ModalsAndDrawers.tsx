@@ -113,6 +113,7 @@ import {
   TextVerticalAlign,
   ToolId,
   ToolLineCapListMap,
+  ToolSnapSettingsMap,
   VectorLineSnapTarget,
 } from '../types/pdf';
 import {
@@ -15176,6 +15177,250 @@ export const CompressPdfModal: React.FC<{
     </ModalShell>
   );
 };
+
+const BORDERLESS_MARK_STYLES: Array<{ value: FormCheckMarkStyle; label: string }> = [
+  { value: 'check', label: 'Check' },
+  { value: 'cross', label: 'Cross' },
+  { value: 'circle', label: 'Circle' },
+  { value: 'square', label: 'Square' },
+  { value: 'diamond', label: 'Diamond' },
+  { value: 'star', label: 'Star' },
+];
+
+export const BorderlessCheckboxOversizeModal: React.FC<{
+  initialTool: 'form-checkbox' | 'form-radio';
+  toolSnapSettings: ToolSnapSettingsMap;
+  onChangePct: (tool: 'form-checkbox' | 'form-radio', pct: number) => void;
+  onClose: () => void;
+}> = ({ initialTool, toolSnapSettings, onChangePct, onClose }) => {
+  const [selectedTool, setSelectedTool] = useState<'form-checkbox' | 'form-radio'>(initialTool);
+  const [previewMarkStyle, setPreviewMarkStyle] = useState<FormCheckMarkStyle>(
+    initialTool === 'form-radio' ? 'circle' : 'check'
+  );
+
+  useEffect(() => {
+    setSelectedTool(initialTool);
+    setPreviewMarkStyle(initialTool === 'form-radio' ? 'circle' : 'check');
+  }, [initialTool]);
+
+  const rawPct = toolSnapSettings[selectedTool]?.borderlessOversizePct;
+  const pct =
+    typeof rawPct === 'number' && Number.isFinite(rawPct)
+      ? Math.max(0, Math.min(40, Math.round(rawPct)))
+      : 20;
+
+  const updatePct = (nextRaw: number) => {
+    const clamped = Number.isFinite(nextRaw) ? Math.max(0, Math.min(40, Math.round(nextRaw))) : 20;
+    onChangePct(selectedTool, clamped);
+  };
+
+  const baseBoxPx = 64;
+  const rectBoxPx = baseBoxPx * (1 + pct / 100);
+  const effectiveFillPct = Math.round(75 * (1 + pct / 100));
+
+  return (
+    <ModalShell
+      title="Borderless Auto-Fit Oversize"
+      onClose={onClose}
+      maxWidth="max-w-lg"
+      overlayId="borderless-checkbox-oversize-modal"
+    >
+      <div className="space-y-3.5">
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+          <div className="inline-flex rounded-md bg-slate-100 p-0.5 border border-slate-200">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedTool('form-checkbox');
+                setPreviewMarkStyle('check');
+              }}
+              className={`px-3 py-1 rounded text-xs font-semibold transition-colors ${
+                selectedTool === 'form-checkbox'
+                  ? 'bg-white text-blue-700 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Checkbox
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedTool('form-radio');
+                setPreviewMarkStyle('circle');
+              }}
+              className={`px-3 py-1 rounded text-xs font-semibold transition-colors ${
+                selectedTool === 'form-radio'
+                  ? 'bg-white text-blue-700 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Radio Button
+            </button>
+          </div>
+          <span className="text-[11px] font-mono text-slate-500">
+            Mark size: ~{effectiveFillPct}% of printed box
+          </span>
+        </div>
+
+        <p className="text-[11.5px] text-slate-600 leading-relaxed">
+          Acrobat, Foxit, and PDFium draw check and radio marks at ~75% of the field box and ignore
+          padding metadata. When placing a <strong>borderless</strong> field inside a pre-printed PDF
+          square, oversizing the invisible field box lets the rendered mark fill the printed box
+          naturally. Only applies to borderless fields auto-fitted to a printed box.
+        </p>
+
+        {/* Live Preview Canvas */}
+        <div className="rounded-md border border-slate-200 bg-slate-50 p-4 flex flex-col items-center gap-3">
+          <div className="relative flex items-center justify-center w-[124px] h-[124px] bg-white rounded border border-slate-200 shadow-2xs">
+            {/* Dashed Blue Oversized Field /Rect */}
+            <div
+              className="absolute border-[1.5px] border-dashed border-blue-500 bg-blue-500/5 flex items-center justify-center transition-all duration-75"
+              style={{
+                width: `${rectBoxPx}px`,
+                height: `${rectBoxPx}px`,
+                borderRadius: selectedTool === 'form-radio' ? '9999px' : undefined,
+              }}
+            >
+              {/* Viewer ~75% Mark */}
+              <svg
+                viewBox="0 0 24 24"
+                className="w-[75%] h-[75%] pointer-events-none shrink-0"
+                aria-hidden="true"
+              >
+                {previewMarkStyle === 'check' && (
+                  <path
+                    d="M4.5 12.6L9.6 17.7L19.5 6.3"
+                    fill="none"
+                    stroke="#0F172A"
+                    strokeWidth="2.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                )}
+                {previewMarkStyle === 'cross' && (
+                  <path
+                    d="M6 6L18 18M18 6L6 18"
+                    fill="none"
+                    stroke="#0F172A"
+                    strokeWidth="2.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                )}
+                {previewMarkStyle === 'circle' && (
+                  <circle cx="12" cy="12" r="5.6" fill="#0F172A" />
+                )}
+                {previewMarkStyle === 'square' && (
+                  <rect x="6" y="6" width="12" height="12" rx="1.2" fill="#0F172A" />
+                )}
+                {previewMarkStyle === 'diamond' && (
+                  <polygon points="12,4.5 19.5,12 12,19.5 4.5,12" fill="#0F172A" />
+                )}
+                {previewMarkStyle === 'star' && (
+                  <polygon
+                    points="12,3.5 14.3,9.2 20.4,9.6 15.7,13.6 17.2,19.6 12,16.3 6.8,19.6 8.3,13.6 3.6,9.6 9.7,9.2"
+                    fill="#0F172A"
+                  />
+                )}
+              </svg>
+            </div>
+
+            {/* Black Pre-Printed PDF Box */}
+            <div
+              className="relative pointer-events-none border-2 border-slate-900"
+              style={{
+                width: `${baseBoxPx}px`,
+                height: `${baseBoxPx}px`,
+                borderRadius: selectedTool === 'form-radio' ? '9999px' : undefined,
+              }}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-3 text-[10.5px] text-slate-600">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-3 border-2 border-slate-900 inline-block" />
+              <span>Pre-printed PDF square</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-3 border border-dashed border-blue-500 bg-blue-500/10 inline-block" />
+              <span>Field box (+{pct}%)</span>
+            </span>
+          </div>
+
+          {/* Preview Mark Switcher */}
+          <div className="flex flex-wrap items-center justify-center gap-1 pt-1">
+            {BORDERLESS_MARK_STYLES.map((ms) => (
+              <button
+                key={ms.value}
+                type="button"
+                onClick={() => setPreviewMarkStyle(ms.value)}
+                className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors ${
+                  previewMarkStyle === ms.value
+                    ? 'bg-cyan-50 border-cyan-500 text-cyan-800'
+                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                {ms.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Slider + Numeric Input */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-700">Oversize Percentage</span>
+            <span className="flex items-center gap-1">
+              <input
+                type="number"
+                min={0}
+                max={40}
+                step={1}
+                value={pct}
+                onChange={(e) => updatePct(Number(e.target.value))}
+                className="w-16 h-7 px-2 text-right text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+              />
+              <span className="text-xs text-slate-500 font-mono">%</span>
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={40}
+            step={1}
+            value={pct}
+            onChange={(e) => updatePct(Number(e.target.value))}
+            className="w-full accent-cyan-600 cursor-pointer"
+          />
+          <div className="flex justify-between text-[10px] font-mono text-slate-400">
+            <span>0% (exact box)</span>
+            <span>20% (default)</span>
+            <span>40%</span>
+          </div>
+        </div>
+
+        {/* Footer Buttons */}
+        <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={() => updatePct(20)}
+            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+          >
+            Reset Default (20%)
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs cursor-pointer"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
 
 
 

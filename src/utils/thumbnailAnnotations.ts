@@ -1,5 +1,6 @@
 import {
   DistanceScale,
+  FormCheckMarkStyle,
   LineCapAlign,
   LineCapStyle,
   MeasureSettings,
@@ -19,6 +20,7 @@ import { getStampSymbolById, stampColorToRgba } from './stampSymbols';
 import { loadImageElement } from './signatureCleanup';
 import { getAnnotationRuns } from './richText';
 import { computeFormFieldFontSizePt, resolveCanvasFontFamily, wrapTextToWidthPt } from './formFieldFit';
+import { computeInnerBoxSize, getCheckboxRadioMarkRatio } from './formFieldLayout';
 import { computeTextboxBoxMetrics, resolveRotatedBoxGeometry } from './textboxLayout';
 import { computeTypewriterFitScale, resolveTypewriterLocalSizePt } from './typewriterLayout';
 import { loadTempFormFieldColor } from './settingsPersistence';
@@ -307,7 +309,8 @@ function drawTextLinesOnCanvas(
   paddingPx: number,
   scale: number,
   fitScale: number,
-  customFontSizePt?: number
+  customFontSizePt?: number,
+  verticalPaddingPx?: number
 ): void {
   const runs = getAnnotationRuns(annot);
   const fullText = runs.map((r) => r.text).join('');
@@ -350,7 +353,8 @@ function drawTextLinesOnCanvas(
       : align === 'right'
       ? leftPx + widthPx - paddingPx
       : leftPx + paddingPx;
-  let curY = topPx + paddingPx;
+  const vPadPx = verticalPaddingPx ?? paddingPx;
+  let curY = topPx + vPadPx;
 
   for (const line of wrappedLines) {
     if (curY > topPx + heightPx) break;
@@ -820,9 +824,114 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         0.14 * opacity,
         'rgba(59, 130, 246, 0.14)'
       );
+      const effBorderW = annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0;
+      const borderOp = (annot.style.borderOpacity ?? 1) * opacity;
+      const hasAuthorBorder =
+        Boolean(annot.style.strokeColor) &&
+        annot.style.strokeColor !== 'transparent' &&
+        effBorderW > 0 &&
+        borderOp > 0;
+      const fillOp = (annot.style.fillOpacity ?? 0) * opacity;
+      const hasAuthorFill =
+        Boolean(annot.style.fillColor) &&
+        annot.style.fillColor !== 'transparent' &&
+        fillOp > 0;
+      const resolvedBorderStyle =
+        annot.formField?.borderStyle ??
+        annot.style.formBorderStyle ??
+        (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
+      const resolvedFillStyle = hasAuthorFill
+        ? stampColorToRgba(annot.style.fillColor, fillOp, fillBg)
+        : fillBg;
+      const resolvedStrokeStyle = hasAuthorBorder
+        ? stampColorToRgba(annot.style.strokeColor, borderOp, borderColor)
+        : borderColor;
+      const resolvedLineWidth = hasAuthorBorder
+        ? Math.max(0.75, effBorderW * scale)
+        : 0.75;
+      const applyBorderDash = () => {
+        if (hasAuthorBorder && resolvedBorderStyle === 'dashed') {
+          ctx.setLineDash([Math.max(2, resolvedLineWidth * 2.5), Math.max(1.5, resolvedLineWidth * 1.5)]);
+        } else {
+          ctx.setLineDash([]);
+        }
+      };
+
       ctx.save();
-      ctx.fillStyle = fillBg;
+      ctx.fillStyle = resolvedFillStyle;
       ctx.globalAlpha = 1;
+      const drawThumbCheckOrRadioMark = (isRadio: boolean) => {
+        const markStyle: FormCheckMarkStyle =
+          annot.formField?.markStyle || (isRadio ? 'circle' : 'check');
+        const effBorderPx =
+          hasAuthorBorder && resolvedBorderStyle !== 'underline' ? resolvedLineWidth : 0;
+        const innerSize = computeInnerBoxSize(w, h, effBorderPx, 2);
+        const markSize = innerSize * getCheckboxRadioMarkRatio(isRadio, markStyle);
+        const cx = x + w / 2;
+        const cy = y + h / 2;
+        const markColor = annot.style.textColor || '#0F172A';
+        const mx = (vx: number) => cx + ((vx - 50) / 100) * markSize;
+        const my = (vy: number) => cy + ((vy - 50) / 100) * markSize;
+
+        if (markStyle === 'check') {
+          ctx.strokeStyle = markColor;
+          ctx.lineWidth = Math.max(0.8, markSize * 0.16);
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          ctx.moveTo(mx(9), my(55));
+          ctx.lineTo(mx(38), my(86));
+          ctx.lineTo(mx(91), my(14));
+          ctx.stroke();
+        } else if (markStyle === 'cross') {
+          ctx.strokeStyle = markColor;
+          ctx.lineWidth = Math.max(0.8, markSize * 0.16);
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          ctx.moveTo(mx(10), my(10));
+          ctx.lineTo(mx(90), my(90));
+          ctx.moveTo(mx(90), my(10));
+          ctx.lineTo(mx(10), my(90));
+          ctx.stroke();
+        } else if (markStyle === 'circle') {
+          ctx.fillStyle = markColor;
+          ctx.beginPath();
+          ctx.arc(cx, cy, Math.max(0.8, markSize * 0.5), 0, Math.PI * 2);
+          ctx.fill();
+        } else if (markStyle === 'square') {
+          const sq = Math.max(1.5, markSize);
+          ctx.fillStyle = markColor;
+          ctx.fillRect(cx - sq / 2, cy - sq / 2, sq, sq);
+        } else if (markStyle === 'diamond') {
+          const half = markSize * 0.5;
+          ctx.fillStyle = markColor;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy - half);
+          ctx.lineTo(cx + half, cy);
+          ctx.lineTo(cx, cy + half);
+          ctx.lineTo(cx - half, cy);
+          ctx.closePath();
+          ctx.fill();
+        } else if (markStyle === 'star') {
+          const rOut = markSize * 0.5;
+          const rIn = rOut * 0.42;
+          const starCy = cy + markSize * 0.02;
+          ctx.fillStyle = markColor;
+          ctx.beginPath();
+          for (let i = 0; i < 10; i++) {
+            const rad = -Math.PI / 2 + (i * Math.PI) / 5;
+            const rr = i % 2 === 0 ? rOut : rIn;
+            const px = cx + Math.cos(rad) * rr;
+            const py = starCy + Math.sin(rad) * rr;
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+      };
+
       if (annot.type === 'form-radio') {
         const cx = x + w / 2;
         const cy = y + h / 2;
@@ -830,36 +939,47 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         ctx.beginPath();
         ctx.arc(cx, cy, r, 0, Math.PI * 2);
         ctx.fill();
-        ctx.strokeStyle = borderColor;
-        ctx.lineWidth = 0.75;
+        ctx.strokeStyle = resolvedStrokeStyle;
+        ctx.lineWidth = resolvedLineWidth;
+        applyBorderDash();
         ctx.stroke();
+        ctx.setLineDash([]);
         if (annot.formField?.checked) {
-          ctx.fillStyle = annot.style.textColor || '#0F172A';
-          ctx.beginPath();
-          ctx.arc(cx, cy, r * 0.45, 0, Math.PI * 2);
-          ctx.fill();
+          drawThumbCheckOrRadioMark(true);
         }
       } else if (annot.type === 'form-checkbox') {
         ctx.fillRect(x, y, w, h);
-        ctx.strokeStyle = borderColor;
-        ctx.lineWidth = 0.75;
-        ctx.strokeRect(x, y, w, h);
-        if (annot.formField?.checked) {
-          ctx.strokeStyle = annot.style.textColor || '#0F172A';
-          ctx.lineWidth = Math.max(1, Math.min(w, h) * 0.14);
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
+        ctx.strokeStyle = resolvedStrokeStyle;
+        ctx.lineWidth = resolvedLineWidth;
+        if (hasAuthorBorder && resolvedBorderStyle === 'underline') {
+          ctx.setLineDash([]);
           ctx.beginPath();
-          ctx.moveTo(x + w * 0.22, y + h * 0.54);
-          ctx.lineTo(x + w * 0.43, y + h * 0.74);
-          ctx.lineTo(x + w * 0.78, y + h * 0.26);
+          ctx.moveTo(x, y + h - resolvedLineWidth / 2);
+          ctx.lineTo(x + w, y + h - resolvedLineWidth / 2);
           ctx.stroke();
+        } else {
+          applyBorderDash();
+          ctx.strokeRect(x, y, w, h);
+          ctx.setLineDash([]);
+        }
+        if (annot.formField?.checked) {
+          drawThumbCheckOrRadioMark(false);
         }
       } else {
         ctx.fillRect(x, y, w, h);
-        ctx.strokeStyle = borderColor;
-        ctx.lineWidth = 0.75;
-        ctx.strokeRect(x, y, w, h);
+        ctx.strokeStyle = resolvedStrokeStyle;
+        ctx.lineWidth = resolvedLineWidth;
+        if (hasAuthorBorder && resolvedBorderStyle === 'underline') {
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(x, y + h - resolvedLineWidth / 2);
+          ctx.lineTo(x + w, y + h - resolvedLineWidth / 2);
+          ctx.stroke();
+        } else {
+          applyBorderDash();
+          ctx.strokeRect(x, y, w, h);
+          ctx.setLineDash([]);
+        }
         const previewText =
           annot.type === 'form-button'
             ? annot.formField?.buttonCaption || 'Button'
@@ -877,13 +997,14 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
                 return matched ? matched.label : rawVal;
               })()
             : annot.text || '';
+        const isMultilineForm = Boolean(annot.formField?.multiline) || annot.type === 'form-listbox';
         const ffFontPt = computeFormFieldFontSizePt({
           text: previewText,
           boxWidthPt: annot.width * safeBaseW,
           boxHeightPt: annot.height * safeBaseH,
           maxFontSizePt: annot.style.fontSize ?? 12,
           shrinkToFit: Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0,
-          multiline: Boolean(annot.formField?.multiline) || annot.type === 'form-listbox',
+          multiline: isMultilineForm,
           lineHeight: annot.style.lineHeight ?? 1,
         });
         drawTextLinesOnCanvas(
@@ -896,7 +1017,8 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
           2 * scale,
           scale,
           1,
-          ffFontPt
+          ffFontPt,
+          isMultilineForm ? 1.5 * scale : Math.max(0, (h - Math.max(2, ffFontPt * scale)) / 2)
         );
       }
       ctx.restore();

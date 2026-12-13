@@ -54,7 +54,7 @@ import {
   LEGACY_STOCK_PRESET_NAMES,
   LOCKED_TYPEWRITER_PRESET,
   generatePresetAutoName,
-  isTextCapableToolOrType,
+  isTextOrMarkColorCapable,
   normalizeToStandardPdfFontFamily,
 } from './styleCapabilities';
 import { DEFAULT_BLUEPRINT_CACHE_SORT_ORDER } from './blueprintSheetIndex';
@@ -300,19 +300,43 @@ export function loadToolSnapSettings(): ToolSnapSettingsMap {
       k === 'signature' && !saved.signature && Boolean(saved.stamp && typeof saved.stamp === 'object');
     const stored = isLegacySignatureMigration ? saved.stamp : saved[k];
     if (stored && typeof stored === 'object') {
-      const next = {
+      const clampOversize = (val: unknown, fallback: number): number => {
+        const n = Number(val);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.max(0, Math.min(40, Math.round(n)));
+      };
+      const isCbOrRadio = k === 'form-checkbox' || k === 'form-radio';
+      const next: ToolSnapSettings = {
         ...base,
         ...stored,
         snapUnderscoreLines: stored.snapUnderscoreLines ?? base.snapUnderscoreLines ?? true,
         snapHorizontalLines: stored.snapHorizontalLines ?? base.snapHorizontalLines ?? false,
         snapCellCenter: stored.snapCellCenter ?? base.snapCellCenter ?? false,
+        ...(isCbOrRadio
+          ? {
+              circleSnapEnabled: stored.circleSnapEnabled ?? base.circleSnapEnabled ?? true,
+              autoShrink: stored.autoShrink ?? base.autoShrink ?? true,
+              autoExpand: stored.autoExpand ?? base.autoExpand ?? false,
+              borderlessOversizePct: clampOversize(
+                stored.borderlessOversizePct,
+                base.borderlessOversizePct ?? 20
+              ),
+            }
+          : {}),
       };
       // Upgrade legacy stamp defaults migrated into signature before smart alignment & writing-line snap
       if (isLegacySignatureMigration && stored.smartAlignEnabled === undefined) {
         next.snapBaseline = true;
         next.smartAlignEnabled = true;
       }
-      if ((k === 'typewriter' || k === 'signature' || k === 'stamp') && !next.snapBaseline) {
+      if (
+        (k === 'typewriter' ||
+          k === 'signature' ||
+          k === 'stamp' ||
+          k === 'form-textfield' ||
+          k === 'form-dropdown') &&
+        !next.snapBaseline
+      ) {
         next.smartAlignEnabled = false;
       }
       merged[k] = next;
@@ -644,10 +668,24 @@ export function sanitizeToolSnapPatch(
 ): ToolSnapSettings {
   const base = current || INITIAL_TOOL_SNAP_SETTINGS[tool] || DEFAULT_TOOL_SNAP;
   const next = { ...base, ...patch };
-  if (tool === 'typewriter' || tool === 'signature' || tool === 'stamp') {
+  if (
+    tool === 'typewriter' ||
+    tool === 'signature' ||
+    tool === 'stamp' ||
+    tool === 'form-textfield' ||
+    tool === 'form-dropdown'
+  ) {
     if (!next.snapBaseline) {
       next.smartAlignEnabled = false;
     }
+  }
+  if (tool === 'form-checkbox' || tool === 'form-radio') {
+    const rawPct = Number(next.borderlessOversizePct);
+    next.borderlessOversizePct = Number.isFinite(rawPct)
+      ? Math.max(0, Math.min(40, Math.round(rawPct)))
+      : 20;
+    next.autoShrink = next.autoShrink !== false;
+    next.autoExpand = Boolean(next.autoExpand);
   }
   return next;
 }
@@ -709,7 +747,7 @@ export function loadToolPresets(defaults: ToolPresetsMap): ToolPresetsMap {
   allKeys.forEach((k) => {
     const defList = defaults[k] || [];
     const savedList = saved && typeof saved === 'object' ? saved[k] : undefined;
-    const isTextTool = isTextCapableToolOrType(k);
+    const isTextTool = isTextOrMarkColorCapable(k);
     const isHighlightTool = k === 'highlight' || k === 'area-highlight';
     if (Array.isArray(savedList) && savedList.length > 0) {
       result[k] = savedList.map((p) => {

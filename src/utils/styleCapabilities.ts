@@ -584,8 +584,8 @@ function makeFormFieldPresets(prefix: string): FormatPreset[] {
       fillColor: 'transparent',
       fillOpacity: 0,
       textColor: '#0F172A',
-      overrideKeys: ['strokeWidth', 'lineStyle'],
-      overrideValues: { strokeWidth: 0, lineStyle: 'solid' },
+      overrideKeys: ['strokeWidth', 'formBorderStyle'],
+      overrideValues: { strokeWidth: 0, formBorderStyle: 'solid', lineStyle: 'solid' },
     },
     {
       suffix: 'black-border-white',
@@ -595,8 +595,8 @@ function makeFormFieldPresets(prefix: string): FormatPreset[] {
       fillColor: '#FFFFFF',
       fillOpacity: 1,
       textColor: '#0F172A',
-      overrideKeys: ['strokeWidth', 'lineStyle'],
-      overrideValues: { strokeWidth: 1, lineStyle: 'solid' },
+      overrideKeys: ['strokeWidth', 'formBorderStyle'],
+      overrideValues: { strokeWidth: 1, formBorderStyle: 'solid', lineStyle: 'solid' },
     },
     {
       suffix: 'blue-border-tint',
@@ -606,8 +606,8 @@ function makeFormFieldPresets(prefix: string): FormatPreset[] {
       fillColor: '#EFF6FF',
       fillOpacity: 1,
       textColor: '#0F172A',
-      overrideKeys: ['strokeWidth', 'lineStyle'],
-      overrideValues: { strokeWidth: 1, lineStyle: 'solid' },
+      overrideKeys: ['strokeWidth', 'formBorderStyle'],
+      overrideValues: { strokeWidth: 1, formBorderStyle: 'solid', lineStyle: 'solid' },
     },
     {
       suffix: 'red-border-white',
@@ -617,8 +617,8 @@ function makeFormFieldPresets(prefix: string): FormatPreset[] {
       fillColor: '#FFFFFF',
       fillOpacity: 1,
       textColor: '#DC2626',
-      overrideKeys: ['strokeWidth', 'lineStyle'],
-      overrideValues: { strokeWidth: 1, lineStyle: 'solid' },
+      overrideKeys: ['strokeWidth', 'formBorderStyle'],
+      overrideValues: { strokeWidth: 1, formBorderStyle: 'solid', lineStyle: 'solid' },
     },
   ];
   return defs.map((d) => ({
@@ -857,6 +857,11 @@ export function isTextCapableToolOrType(t: string): boolean {
   );
 }
 
+export function isTextOrMarkColorCapable(t?: string | null): boolean {
+  if (!t) return false;
+  return isTextCapableToolOrType(t) || t === 'form-checkbox' || t === 'form-radio';
+}
+
 export function isLineCapToolOrType(t: string): boolean {
   return t === 'line' || t === 'arrow' || t === 'distance';
 }
@@ -953,6 +958,9 @@ export function isStylePropertyValidForType(
         isFormFieldType(type)
       );
 
+    case 'formBorderStyle':
+      return isFormFieldType(type);
+
     case 'lineStartCap':
     case 'lineEndCap':
     case 'lineStartCapAlign':
@@ -969,9 +977,8 @@ export function isStylePropertyValidForType(
       return isTextCapableToolOrType(type);
 
     case 'textColor':
-      return (
-        isTextCapableToolOrType(type) || type === 'form-checkbox' || type === 'form-radio'
-      );
+    case 'textOpacity':
+      return isTextOrMarkColorCapable(type);
 
     case 'underline':
     case 'strikethrough':
@@ -979,7 +986,6 @@ export function isStylePropertyValidForType(
     case 'charScaleX':
     case 'letterSpacing':
     case 'wordSpacing':
-    case 'textOpacity':
     case 'textHighlightColor':
     case 'verticalAlign':
     case 'lineHeight':
@@ -1028,6 +1034,7 @@ export const ALL_STYLE_DESCRIPTORS: StyleSettingDescriptor[] = [
   { key: 'highlightTextOpacity', label: 'Highlight Text Overlay Opacity (%)', category: 'Appearance' },
   { key: 'strokeWidth', label: 'Line Thickness (pt)', category: 'Line & Caps' },
   { key: 'lineStyle', label: 'Line Style (Solid/Dashed/Dotted)', category: 'Line & Caps' },
+  { key: 'formBorderStyle', label: 'Form Border Style (Solid/Dashed/Beveled/Inset/Underline)', category: 'Line & Caps' },
   { key: 'lineStartCap', label: 'Start Line Cap', category: 'Line & Caps' },
   { key: 'lineStartCapAlign', label: 'Start Cap Alignment (Center / Edge)', category: 'Line & Caps' },
   { key: 'lineEndCap', label: 'End Line Cap', category: 'Line & Caps' },

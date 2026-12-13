@@ -210,13 +210,17 @@ export const INITIAL_TOOL_SNAP_SETTINGS: ToolSnapSettingsMap = {
     smartAlignEnabled: true,
   },
   'form-textfield': {
-    snapBaseline: false,
+    snapBaseline: true,
     snapBelowText: true,
     snapTopOfText: true,
     lineSnapEnabled: true,
+    snapHorizontalLines: false,
+    snapCellCenter: true,
     snapUnderscoreLines: true,
     angleSnapEnabled: false,
     angleStep: 45,
+    circleSnapEnabled: false,
+    smartAlignEnabled: true,
   },
   'form-checkbox': {
     snapBaseline: false,
@@ -228,6 +232,10 @@ export const INITIAL_TOOL_SNAP_SETTINGS: ToolSnapSettingsMap = {
     snapUnderscoreLines: true,
     angleSnapEnabled: false,
     angleStep: 45,
+    circleSnapEnabled: true,
+    autoShrink: true,
+    autoExpand: false,
+    borderlessOversizePct: 20,
   },
   'form-radio': {
     snapBaseline: false,
@@ -239,15 +247,23 @@ export const INITIAL_TOOL_SNAP_SETTINGS: ToolSnapSettingsMap = {
     snapUnderscoreLines: true,
     angleSnapEnabled: false,
     angleStep: 45,
+    circleSnapEnabled: true,
+    autoShrink: true,
+    autoExpand: false,
+    borderlessOversizePct: 20,
   },
   'form-dropdown': {
-    snapBaseline: false,
+    snapBaseline: true,
     snapBelowText: true,
     snapTopOfText: true,
     lineSnapEnabled: true,
+    snapHorizontalLines: false,
+    snapCellCenter: true,
     snapUnderscoreLines: true,
     angleSnapEnabled: false,
     angleStep: 45,
+    circleSnapEnabled: false,
+    smartAlignEnabled: true,
   },
   'form-listbox': {
     snapBaseline: false,
@@ -257,6 +273,7 @@ export const INITIAL_TOOL_SNAP_SETTINGS: ToolSnapSettingsMap = {
     snapUnderscoreLines: true,
     angleSnapEnabled: false,
     angleStep: 45,
+    circleSnapEnabled: false,
   },
   'form-button': {
     snapBaseline: false,
@@ -266,6 +283,7 @@ export const INITIAL_TOOL_SNAP_SETTINGS: ToolSnapSettingsMap = {
     snapUnderscoreLines: true,
     angleSnapEnabled: false,
     angleStep: 45,
+    circleSnapEnabled: false,
   },
   checkmark: {
     snapBaseline: false,
@@ -357,7 +375,15 @@ export function getBorderBoxCenterInsetPt(
   style?: Partial<AnnotationStyle>,
   scale = 1
 ): number {
-  if (tool !== 'textbox') return 0;
+  const isFourSidedFormBorder =
+    (tool === 'form-textfield' ||
+      tool === 'form-checkbox' ||
+      tool === 'form-radio' ||
+      tool === 'form-dropdown' ||
+      tool === 'form-listbox' ||
+      tool === 'form-button') &&
+    style?.formBorderStyle !== 'underline';
+  if (tool !== 'textbox' && !isFourSidedFormBorder) return 0;
   const strokeColor = style?.strokeColor;
   const borderOp = style?.borderOpacity ?? 1;
   const strokeWidth = style?.strokeWidth ?? 0;
@@ -421,17 +447,31 @@ export function resolveEffectiveSnapConfig(params: {
   circleSnap: boolean;
   smartAlign: boolean;
   autoFitToggle: boolean;
+  autoShrink: boolean;
+  autoExpand: boolean;
+  borderlessOversizePct: number;
 } {
   const { tool, settingsMap, globalSnapEnabled, ctrlPressed, shiftPressed } = params;
   const mapKey: ToolId =
     tool === 'signature' ? 'signature' : tool === 'image-stamp' ? 'stamp' : (tool as ToolId);
   const raw = settingsMap[mapKey] || DEFAULT_TOOL_SNAP;
   const canBaseline = allowsWritingLineTarget(tool);
+  const isCheckboxOrRadio = tool === 'form-checkbox' || tool === 'form-radio';
+  const resolvedAutoShrink = isCheckboxOrRadio ? raw.autoShrink !== false : false;
+  const resolvedAutoExpand = isCheckboxOrRadio ? Boolean(raw.autoExpand) : false;
+  const rawOversize = Number(raw.borderlessOversizePct);
+  const resolvedOversizePct = Number.isFinite(rawOversize)
+    ? Math.max(0, Math.min(40, Math.round(rawOversize)))
+    : 20;
 
-  // Shift toggles 1:1 for Oval, Rectangle, and Textbox; Ctrl never toggles 1:1
+  // Shift toggles 1:1 for Oval, Rectangle, Textbox, Checkbox, and Radio; Ctrl never toggles 1:1
   const baseCircle = Boolean(raw.circleSnapEnabled);
   const circleSnap =
-    tool === 'oval' || tool === 'rect' || tool === 'textbox'
+    tool === 'oval' ||
+    tool === 'rect' ||
+    tool === 'textbox' ||
+    tool === 'form-checkbox' ||
+    tool === 'form-radio'
       ? shiftPressed
         ? !baseCircle
         : baseCircle
@@ -451,6 +491,9 @@ export function resolveEffectiveSnapConfig(params: {
       circleSnap,
       smartAlign: false,
       autoFitToggle: false,
+      autoShrink: resolvedAutoShrink,
+      autoExpand: resolvedAutoExpand,
+      borderlessOversizePct: resolvedOversizePct,
     };
   }
 
@@ -461,10 +504,15 @@ export function resolveEffectiveSnapConfig(params: {
   const baseUnderscore = raw.snapUnderscoreLines !== false;
   const rawSmartAlign = raw.smartAlignEnabled !== false;
 
-  // Typewriter & Signature modifier matrix:
+  // Typewriter, Signature, Form-TextField & Form-Dropdown modifier matrix:
   // - Main group: Below Text, Top of Text, Vertical Lines, Horizontal Lines, Cell Center
   // - Shift target: Smart Alignment (coupled to Writing Line)
-  if (tool === 'typewriter' || tool === 'signature') {
+  if (
+    tool === 'typewriter' ||
+    tool === 'signature' ||
+    tool === 'form-textfield' ||
+    tool === 'form-dropdown'
+  ) {
     const baseVertLine = baseLine;
     const baseHorzLine = Boolean(raw.snapHorizontalLines);
     const baseCellCenter = raw.snapCellCenter !== false;
@@ -530,6 +578,9 @@ export function resolveEffectiveSnapConfig(params: {
       circleSnap,
       smartAlign,
       autoFitToggle: false,
+      autoShrink: resolvedAutoShrink,
+      autoExpand: resolvedAutoExpand,
+      borderlessOversizePct: resolvedOversizePct,
     };
   }
 
@@ -596,10 +647,16 @@ export function resolveEffectiveSnapConfig(params: {
       circleSnap,
       smartAlign,
       autoFitToggle: false,
+      autoShrink: resolvedAutoShrink,
+      autoExpand: resolvedAutoExpand,
+      borderlessOversizePct: resolvedOversizePct,
     };
   }
 
-  const anyPageSnapOn = baseBaseline || baseBelow || baseTop || baseLine || baseUnderscore;
+  const baseHorz = isCheckboxOrRadio ? raw.snapHorizontalLines !== false : false;
+  const baseCell = isCheckboxOrRadio ? raw.snapCellCenter !== false : false;
+  const anyPageSnapOn =
+    baseBaseline || baseBelow || baseTop || baseLine || baseUnderscore || baseHorz || baseCell;
 
   // Holding Ctrl inverts page/text/line snapping (any enabled -> all off; all off -> enabled)
   const snapBaseline = ctrlPressed ? (anyPageSnapOn ? false : canBaseline) : baseBaseline;
@@ -607,14 +664,24 @@ export function resolveEffectiveSnapConfig(params: {
   const snapTopOfText = ctrlPressed ? !anyPageSnapOn : baseTop;
   const lineSnap = ctrlPressed ? !anyPageSnapOn : baseLine;
   const snapUnderscoreLines = ctrlPressed ? !anyPageSnapOn : baseUnderscore;
+  const snapHorizontalLines = isCheckboxOrRadio
+    ? ctrlPressed
+      ? !anyPageSnapOn
+      : baseHorz
+    : lineSnap;
+  const snapCellCenter = isCheckboxOrRadio
+    ? ctrlPressed
+      ? !anyPageSnapOn
+      : baseCell
+    : false;
 
   return {
     snapBaseline,
     snapBelowText,
     snapTopOfText,
     lineSnap,
-    snapHorizontalLines: lineSnap,
-    snapCellCenter: false,
+    snapHorizontalLines,
+    snapCellCenter,
     snapUnderscoreLines,
     angleSnap: isAngleSnapTool(tool)
       ? shiftPressed
@@ -625,6 +692,9 @@ export function resolveEffectiveSnapConfig(params: {
     circleSnap,
     smartAlign: false,
     autoFitToggle: false,
+    autoShrink: resolvedAutoShrink,
+    autoExpand: resolvedAutoExpand,
+    borderlessOversizePct: resolvedOversizePct,
   };
 }
 
@@ -3994,6 +4064,9 @@ export interface SmartTypewriterSnapResult {
   zone: 'default' | 'left' | 'tab' | 'center' | 'right';
   snapped: boolean;
   guides: SnapGuideLine[];
+  targetLineStartPt?: number;
+  targetLineEndPt?: number;
+  gridCellRect?: { leftX: number; rightX: number; topY: number; bottomY: number };
 }
 
 /**
@@ -4184,6 +4257,12 @@ export function solveSmartTypewriterSnap(params: {
         zone: 'center',
         snapped: true,
         guides: cellGuides,
+        gridCellRect: {
+          leftX: gridCell.leftX,
+          rightX: gridCell.rightX,
+          topY: gridCell.topY,
+          bottomY: gridCell.bottomY,
+        },
       };
     }
   }
@@ -4737,6 +4816,12 @@ export function solveSmartTypewriterSnap(params: {
     zone,
     snapped,
     guides,
+    ...(targetMatch
+      ? {
+          targetLineStartPt: targetMatch.vl.startPt,
+          targetLineEndPt: targetMatch.vl.endPt,
+        }
+      : {}),
   };
 }
 
@@ -4754,6 +4839,9 @@ export interface SmartStampSnapResult {
   guides: SnapGuideLine[];
   resizeAnchorX?: number;
   resizeAnchorY?: number;
+  gridCellRect?: { leftX: number; rightX: number; topY: number; bottomY: number };
+  gridCellIsSmallSquare?: boolean;
+  gridCellAutoFitted?: boolean;
 }
 
 /**
@@ -5063,6 +5151,9 @@ export function solveSmartStampSnap(params: {
   borderWidthPt?: number;
   autoShrink?: boolean;
   autoExpand?: boolean;
+  constrainAutoExpandToSquareCell?: boolean;
+  minFitBoxPt?: number;
+  cellMarginPt?: number;
   targets: PageSnapTargets;
   useBaseline: boolean;
   useBelowText: boolean;
@@ -5095,6 +5186,9 @@ export function solveSmartStampSnap(params: {
     borderWidthPt = 0,
     autoShrink = false,
     autoExpand = false,
+    constrainAutoExpandToSquareCell = false,
+    minFitBoxPt = 10,
+    cellMarginPt = 2,
     targets,
     useBaseline,
     useBelowText,
@@ -5125,19 +5219,25 @@ export function solveSmartStampSnap(params: {
   if (useCellCenter) {
     const gridCell = detectGridCellCenter(rawXPt, rawYPt, targets.vectorLines);
     if (gridCell) {
-      const marginPt = 2;
-      const availW = Math.max(8, gridCell.width - marginPt * 2);
+      const marginPt = Math.max(0, cellMarginPt);
+      const availW = Math.max(6, gridCell.width - marginPt * 2);
       const availH = Math.max(6, gridCell.height - marginPt * 2);
       const fitK = Math.min(availW / w0, availH / h0);
+      const cellAspect = gridCell.width / Math.max(1, gridCell.height);
+      const cellMaxSide = Math.max(gridCell.width, gridCell.height);
+      const isSmallSquareCell = cellAspect >= 0.65 && cellAspect <= 1.5 && cellMaxSide <= 36;
+      const allowExpandHere =
+        autoExpand && (!constrainAutoExpandToSquareCell || isSmallSquareCell);
       let appliedScale = 1.0;
-      if (autoShrink && autoExpand) {
+      if (autoShrink && allowExpandHere) {
         appliedScale = fitK;
       } else if (autoShrink) {
         appliedScale = Math.min(1.0, fitK);
-      } else if (autoExpand) {
+      } else if (allowExpandHere) {
         appliedScale = Math.max(1.0, fitK);
       }
-      const minFitScale = Math.min(1, Math.max(10 / w0, 6 / h0));
+      const minBox = Math.max(4, minFitBoxPt);
+      const minFitScale = Math.min(1, Math.max(minBox / w0, Math.min(minBox, 6) / h0));
       const maxFitScale = Math.min((pageWidthPt - 4) / w0, (pageHeightPt - 4) / h0);
       const clampedFit = Math.max(minFitScale, Math.min(maxFitScale, appliedScale));
       const boxWidthPt = w0 * clampedFit;
@@ -5204,6 +5304,16 @@ export function solveSmartStampSnap(params: {
         guides,
         resizeAnchorX: cellAnchorX,
         resizeAnchorY: cellAnchorY,
+        gridCellRect: {
+          leftX: gridCell.leftX,
+          rightX: gridCell.rightX,
+          topY: gridCell.topY,
+          bottomY: gridCell.bottomY,
+        },
+        gridCellIsSmallSquare: isSmallSquareCell,
+        gridCellAutoFitted:
+          isSmallSquareCell &&
+          ((autoShrink && fitK <= 1.05) || (allowExpandHere && fitK >= 0.95)),
       };
     }
   }
@@ -5762,7 +5872,8 @@ export function solveSmartStampSnap(params: {
     // Optional Auto Shrink / Auto Expand (base size unchanged when both are off)
     let boxWidthPt = w0;
     let boxHeightPt = h0;
-    if (autoShrink || autoExpand) {
+    const allowNonCellExpand = autoExpand && !constrainAutoExpandToSquareCell;
+    if (autoShrink || allowNonCellExpand) {
       const prelimTop = resolvedBestY ? resolvedBestY.boxTopPt : unsnappedTop;
       const prelimLeft =
         smartAlignXAnchor !== null
@@ -5788,12 +5899,13 @@ export function solveSmartStampSnap(params: {
         targets,
       });
       const fitFactor =
-        autoShrink && autoExpand
+        autoShrink && allowNonCellExpand
           ? kMax
           : autoShrink
           ? Math.min(1.0, kMax)
           : Math.max(1.0, kMax);
-      const minFitScale = Math.min(1, Math.max(12 / w0, 6 / h0));
+      const minBox = Math.max(4, minFitBoxPt);
+      const minFitScale = Math.min(1, Math.max(minBox / w0, Math.min(minBox, 6) / h0));
       const maxFitScale = Math.min((pageWidthPt - 4) / w0, (pageHeightPt - 4) / h0);
       const clampedFit = Math.max(minFitScale, Math.min(maxFitScale, fitFactor));
       boxWidthPt = w0 * clampedFit;
@@ -6220,8 +6332,9 @@ export function solveSmartStampSnap(params: {
   }
 
   // 3. Apply Auto Shrink / Auto Expand relative to anchor & surrounding constraints (works with or without snapping)
+  const allowNonCellExpand = autoExpand && !constrainAutoExpandToSquareCell;
   let fitFactor = 1.0;
-  if (autoShrink || autoExpand) {
+  if (autoShrink || allowNonCellExpand) {
     const kMax = computeSignatureMaxSafeScale({
       anchorXPt,
       writingLineYPt,
@@ -6235,16 +6348,17 @@ export function solveSmartStampSnap(params: {
       targetLine,
       targets,
     });
-    if (autoShrink && autoExpand) {
+    if (autoShrink && allowNonCellExpand) {
       fitFactor = kMax;
     } else if (autoShrink) {
       fitFactor = Math.min(1.0, kMax);
-    } else if (autoExpand) {
+    } else if (allowNonCellExpand) {
       fitFactor = Math.max(1.0, kMax);
     }
   }
 
-  const minFitScale = Math.min(1, Math.max(12 / w0, 6 / h0));
+  const minBox = Math.max(4, minFitBoxPt);
+  const minFitScale = Math.min(1, Math.max(minBox / w0, Math.min(minBox, 6) / h0));
   const maxFitScale = Math.min((pageWidthPt - 4) / w0, (pageHeightPt - 4) / h0);
   const clampedFit = Math.max(minFitScale, Math.min(maxFitScale, fitFactor));
   const boxWidthPt = w0 * clampedFit;

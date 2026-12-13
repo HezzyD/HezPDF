@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import {
   AnnotationStyle,
+  FormBorderStyle,
   FormatPreset,
   LineCapAlign,
   LineCapStyle,
@@ -34,7 +35,8 @@ import {
   formatToolOrTypeLabel,
   generatePresetAutoName,
   getAvailableStyleDescriptorsForTool,
-  isTextCapableToolOrType,
+  isFormFieldType,
+  isTextOrMarkColorCapable,
   normalizeToStandardPdfFontFamily,
 } from '../utils/styleCapabilities';
 import { PresetShapePreview } from './PresetShapePreview';
@@ -206,8 +208,11 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   onApplyColorsToCurrent,
   onClose,
 }) => {
+  const isFormTool = Boolean(activeTool && isFormFieldType(activeTool));
+  const isFormCheckOrRadioTool =
+    activeTool === 'form-checkbox' || activeTool === 'form-radio';
   const showTextColor =
-    allowTextColor ?? Boolean(activeTool && isTextCapableToolOrType(activeTool));
+    allowTextColor ?? Boolean(activeTool && isTextOrMarkColorCapable(activeTool));
   const isHighlightTool = activeTool === 'highlight' || activeTool === 'area-highlight';
 
   const [editingPresetId, setEditingPresetId] = useState<string>(
@@ -353,6 +358,35 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         borderColor: normalized,
         borderOpacity: nextBorderOp,
       };
+      const applyPatch: Partial<AnnotationStyle> = {
+        strokeColor: normalized,
+        borderOpacity: nextBorderOp,
+      };
+      if (isFormTool) {
+        if (normalized === 'transparent') {
+          applyPatch.strokeWidth = 0;
+          if (selectedPreset.saveMoreOptions && selectedPreset.overrideKeys.includes('strokeWidth')) {
+            presetPatch.overrideValues = {
+              ...selectedPreset.overrideValues,
+              strokeWidth: 0,
+            };
+          }
+        } else {
+          if (
+            selectedPreset.saveMoreOptions &&
+            selectedPreset.overrideKeys.includes('strokeWidth') &&
+            (selectedPreset.overrideValues.strokeWidth ?? 0) <= 0
+          ) {
+            presetPatch.overrideValues = {
+              ...selectedPreset.overrideValues,
+              strokeWidth: 1,
+            };
+            applyPatch.strokeWidth = 1;
+          } else if ((currentStyle.strokeWidth ?? 0) <= 0) {
+            applyPatch.strokeWidth = 1;
+          }
+        }
+      }
       if (!selectedPreset.isCustomName) {
         presetPatch.name = generatePresetAutoName(
           normalized,
@@ -362,7 +396,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         );
       }
       onUpdatePreset(selectedPreset.id, presetPatch);
-      onApplyColorsToCurrent({ strokeColor: normalized, borderOpacity: nextBorderOp });
+      onApplyColorsToCurrent(applyPatch);
     } else if (colorTab === 'fill') {
       if (!allowFill) return;
       const nextFillOp =
@@ -590,10 +624,11 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       case 'strokeWidth':
         return (
           <select
-            value={Number(val ?? 2)}
+            value={Number(val ?? (isFormTool ? 1 : 2))}
             onChange={(e) => setOverrideValue('strokeWidth', Number(e.target.value))}
             className="px-1.5 py-0.5 text-[11px] font-mono bg-white border border-slate-300 rounded"
           >
+            {isFormTool && <option value={0}>0 pt (None)</option>}
             {LINE_THICKNESS_OPTIONS.map((w) => (
               <option key={w} value={w}>
                 {w} pt
@@ -613,6 +648,20 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                 {opt.label}
               </option>
             ))}
+          </select>
+        );
+      case 'formBorderStyle':
+        return (
+          <select
+            value={(val as FormBorderStyle) || 'solid'}
+            onChange={(e) => setOverrideValue('formBorderStyle', e.target.value as FormBorderStyle)}
+            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded"
+          >
+            <option value="solid">Solid</option>
+            <option value="dashed">Dashed</option>
+            <option value="beveled">Beveled</option>
+            <option value="inset">Inset</option>
+            {activeTool !== 'form-radio' && <option value="underline">Underline</option>}
           </select>
         );
       case 'lineStartCap':
@@ -1078,9 +1127,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                         color: selectedPresetTextColor,
                       }}
                     >
-                      A
+                      {isFormCheckOrRadioTool ? (activeTool === 'form-radio' ? '●' : '✓') : 'A'}
                     </span>
-                    <span>Text Color</span>
+                    <span>{isFormCheckOrRadioTool ? 'Mark Color' : 'Text Color'}</span>
                   </button>
                 )}
               </div>
@@ -1460,14 +1509,14 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                   {showTextColor && (
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
-                        <span>Text Opacity</span>
+                        <span>{isFormCheckOrRadioTool ? 'Mark Opacity' : 'Text Opacity'}</span>
                         <span className="font-mono tabular-nums text-slate-900 font-semibold">
                           {Math.round(selectedPresetTextOpacity * 100)}%
                         </span>
                       </div>
                       <input
                         type="range"
-                        aria-label="Text Opacity"
+                        aria-label={isFormCheckOrRadioTool ? 'Mark Opacity' : 'Text Opacity'}
                         min={0}
                         max={1}
                         step={0.05}

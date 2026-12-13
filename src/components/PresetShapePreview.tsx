@@ -302,6 +302,11 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
   ) {
     const hasBorder = border !== 'none' && borderOp > 0;
     const hasFill = fill !== 'none' && fillOp > 0;
+    const presetFormBorderStyle =
+      preset.saveMoreOptions && preset.overrideKeys.includes('formBorderStyle')
+        ? preset.overrideValues.formBorderStyle
+        : undefined;
+    const formDash = presetFormBorderStyle === 'dashed' ? '3 2' : dash;
     if (tool === 'form-radio') {
       return (
         <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
@@ -314,7 +319,7 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
             stroke={hasBorder ? border : '#CBD5E1'}
             strokeOpacity={hasBorder ? borderOp : 0.9}
             strokeWidth={hasBorder ? '1.6' : '0.9'}
-            strokeDasharray={hasBorder ? dash : '2 1.5'}
+            strokeDasharray={hasBorder ? formDash : '2 1.5'}
           />
           <circle cx="10" cy="9" r="3" fill={resolvedTextColor} fillOpacity={resolvedTextOp} />
         </svg>
@@ -334,7 +339,7 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
             stroke={hasBorder ? border : '#CBD5E1'}
             strokeOpacity={hasBorder ? borderOp : 0.9}
             strokeWidth={hasBorder ? '1.6' : '0.9'}
-            strokeDasharray={hasBorder ? dash : '2 1.5'}
+            strokeDasharray={hasBorder ? formDash : '2 1.5'}
           />
           <polyline
             points="6.2,9.2 8.8,11.8 13.8,6.2"
@@ -348,22 +353,48 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
         </svg>
       );
     }
+    const isUnderlineBorder = hasBorder && presetFormBorderStyle === 'underline';
     return (
       <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
-        {(hasBorder || hasFill) && (
-          <rect
-            x="2"
-            y="3"
-            width="16"
-            height="12"
-            rx="1.5"
-            fill={hasFill ? fill : 'none'}
-            fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
-            stroke={hasBorder ? border : '#CBD5E1'}
-            strokeOpacity={hasBorder ? borderOp : 0.9}
-            strokeWidth={hasBorder ? '1.6' : '0.9'}
-            strokeDasharray={hasBorder ? dash : '2 1.5'}
-          />
+        {isUnderlineBorder ? (
+          <>
+            {hasFill && (
+              <rect
+                x="2"
+                y="3"
+                width="16"
+                height="12"
+                rx="1.5"
+                fill={fill}
+                fillOpacity={Math.max(0.25, fillOp)}
+              />
+            )}
+            <line
+              x1="2"
+              y1="15"
+              x2="18"
+              y2="15"
+              stroke={border}
+              strokeOpacity={borderOp}
+              strokeWidth="1.8"
+            />
+          </>
+        ) : (
+          (hasBorder || hasFill) && (
+            <rect
+              x="2"
+              y="3"
+              width="16"
+              height="12"
+              rx="1.5"
+              fill={hasFill ? fill : 'none'}
+              fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
+              stroke={hasBorder ? border : '#CBD5E1'}
+              strokeOpacity={hasBorder ? borderOp : 0.9}
+              strokeWidth={hasBorder ? '1.6' : '0.9'}
+              strokeDasharray={hasBorder ? formDash : '2 1.5'}
+            />
+          )
         )}
         <text
           x="10"

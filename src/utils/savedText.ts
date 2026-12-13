@@ -4,6 +4,7 @@ import {
   SavedTextDateMode,
   SavedTextEntry,
 } from '../types/pdf';
+import { getLearnedSavedTextScores } from './formAutofillHistory';
 
 export const SAVED_TEXT_DATE_FORMAT_OPTIONS: Array<{
   value: SavedTextDateFormat;
@@ -733,6 +734,8 @@ export function rankSavedTextForFormField(
     return resolved.length > 0;
   });
 
+  const learnedScores = getLearnedSavedTextScores(meta);
+
   const primaryHint = getFormFieldDisplayLabel(meta);
   const fallbackHint = [meta.tooltip || '', meta.mappingName || '', meta.fieldName || '']
     .join(' ')
@@ -743,7 +746,7 @@ export function rankSavedTextForFormField(
     .replace(/[_\-./\\]+/g, ' ')
     .trim();
 
-  if (!rawHint || !combinedHint) {
+  if ((!rawHint || !combinedHint) && learnedScores.size === 0) {
     return { suggested: [], others: visibleEntries };
   }
 
@@ -818,10 +821,22 @@ export function rankSavedTextForFormField(
     .map((w) => w.replace(/[^a-z0-9]/g, ''))
     .filter((w) => w.length >= 3 && !['the', 'and', 'for', 'field', 'form', 'text', 'box'].includes(w));
 
-  const suggested: SavedTextEntry[] = [];
+  const learnedSuggested: SavedTextEntry[] = [];
+  const heuristicSuggested: SavedTextEntry[] = [];
   const others: SavedTextEntry[] = [];
 
   for (const entry of visibleEntries) {
+    const learnedScore = learnedScores.get(entry.id) ?? 0;
+    if (learnedScore > 0) {
+      learnedSuggested.push(entry);
+      continue;
+    }
+
+    if (!rawHint || !combinedHint) {
+      others.push(entry);
+      continue;
+    }
+
     const resolved = resolveSavedTextEntryValue(entry, now).trim();
     const resolvedLower = resolved.toLowerCase();
     let isMatch = false;
@@ -863,14 +878,18 @@ export function rankSavedTextForFormField(
     }
 
     if (isMatch) {
-      suggested.push(entry);
+      heuristicSuggested.push(entry);
     } else {
       others.push(entry);
     }
   }
 
+  learnedSuggested.sort(
+    (a, b) => (learnedScores.get(b.id) ?? 0) - (learnedScores.get(a.id) ?? 0)
+  );
+
   return {
-    suggested,
+    suggested: [...learnedSuggested, ...heuristicSuggested],
     others,
     matchedAddressUnitHint,
   };
