@@ -49,6 +49,7 @@ interface FormatPresetModalProps {
   presets: FormatPreset[];
   activePresetId: string | null;
   activeTool: ToolId | null;
+  initialSection?: 'border' | 'fill' | 'text';
   allowBorder?: boolean;
   allowFill?: boolean;
   allowTextColor?: boolean;
@@ -197,6 +198,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   presets,
   activePresetId,
   activeTool,
+  initialSection,
   allowBorder = true,
   allowFill = true,
   allowTextColor,
@@ -220,9 +222,12 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       ? activePresetId
       : presets[0]?.id || ''
   );
-  const [colorTab, setColorTab] = useState<'border' | 'fill' | 'text'>(() =>
-    !allowBorder && allowFill ? 'fill' : 'border'
-  );
+  const [colorTab, setColorTab] = useState<'border' | 'fill' | 'text'>(() => {
+    if (initialSection === 'border' && allowBorder) return 'border';
+    if (initialSection === 'fill' && allowFill) return 'fill';
+    if (initialSection === 'text' && showTextColor) return 'text';
+    return !allowBorder && allowFill ? 'fill' : 'border';
+  });
   const [expandedOverrides, setExpandedOverrides] = useState<boolean>(false);
   const [advancedBlendingOpen, setAdvancedBlendingOpen] = useState<boolean>(false);
 
@@ -241,6 +246,16 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
     minHeight: 320,
     persistAnchor: false,
   });
+
+  useEffect(() => {
+    if (initialSection === 'border' && allowBorder) {
+      setColorTab('border');
+    } else if (initialSection === 'fill' && allowFill) {
+      setColorTab('fill');
+    } else if (initialSection === 'text' && showTextColor) {
+      setColorTab('text');
+    }
+  }, [initialSection, allowBorder, allowFill, showTextColor]);
 
   useEffect(() => {
     if (colorTab === 'border' && !allowBorder) {
@@ -362,31 +377,6 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         strokeColor: normalized,
         borderOpacity: nextBorderOp,
       };
-      if (isFormTool) {
-        if (normalized === 'transparent') {
-          applyPatch.strokeWidth = 0;
-          if (selectedPreset.saveMoreOptions && selectedPreset.overrideKeys.includes('strokeWidth')) {
-            presetPatch.overrideValues = {
-              ...selectedPreset.overrideValues,
-              strokeWidth: 0,
-            };
-          }
-        } else {
-          if (
-            selectedPreset.saveMoreOptions &&
-            selectedPreset.overrideKeys.includes('strokeWidth') &&
-            (selectedPreset.overrideValues.strokeWidth ?? 0) <= 0
-          ) {
-            presetPatch.overrideValues = {
-              ...selectedPreset.overrideValues,
-              strokeWidth: 1,
-            };
-            applyPatch.strokeWidth = 1;
-          } else if ((currentStyle.strokeWidth ?? 0) <= 0) {
-            applyPatch.strokeWidth = 1;
-          }
-        }
-      }
       if (!selectedPreset.isCustomName) {
         presetPatch.name = generatePresetAutoName(
           normalized,
@@ -1047,7 +1037,15 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
               <div className="px-2.5 py-2 rounded border border-amber-200 bg-amber-50 text-[11px] text-amber-900 flex items-start gap-2">
                 <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
                 <span>
-                  Preset 1 is permanently locked to the borderless default typewriter style (transparent fill, black text, no border). Select Presets 2+ or add a preset to customize independent Typewriter styles.
+                  {activeTool === 'form-button'
+                    ? 'Preset 1 is permanently locked to the default Pushbutton style (slate border, light gray fill, dark text). Select Presets 2+ or add a preset to customize independent Pushbutton styles.'
+                    : activeTool && isFormFieldType(activeTool)
+                    ? `Preset 1 is permanently locked to the borderless default ${formatToolOrTypeLabel(
+                        activeTool
+                      )} style (transparent fill, dark text/mark, no border). Select Presets 2+ or add a preset to customize independent ${formatToolOrTypeLabel(
+                        activeTool
+                      )} styles.`
+                    : 'Preset 1 is permanently locked to the borderless default typewriter style (transparent fill, black text, no border). Select Presets 2+ or add a preset to customize independent Typewriter styles.'}
                 </span>
               </div>
             )}

@@ -84,7 +84,8 @@ export const FORM_FIELD_FLAG_CATALOG: FormFieldFlagDefinition[] = [
     category: 'general',
     applicableTypes: ALL_FORM_FIELD_TYPES,
     bitMask: 1 << 2,
-    description: 'Exclude this field when exporting form data.',
+    description:
+      'Exclude from data exports to Excel/CSV or form submissions (still visible when saving, printing, or flattening the PDF).',
   },
 
   // Visibility & Print (PDF Widget /F annotation flags)

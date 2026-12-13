@@ -213,7 +213,7 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     fillOpacity: 0,
     textColor: '#0F172A',
     textOpacity: 1,
-    strokeWidth: 0,
+    strokeWidth: 1,
     fontSize: 11,
   },
   'form-checkbox': {
@@ -224,7 +224,7 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     fillOpacity: 0,
     textColor: '#0F172A',
     textOpacity: 1,
-    strokeWidth: 0,
+    strokeWidth: 1,
     fontSize: 11,
   },
   'form-radio': {
@@ -235,7 +235,7 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     fillOpacity: 0,
     textColor: '#0F172A',
     textOpacity: 1,
-    strokeWidth: 0,
+    strokeWidth: 1,
     fontSize: 11,
   },
   'form-dropdown': {
@@ -246,7 +246,7 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     fillOpacity: 0,
     textColor: '#0F172A',
     textOpacity: 1,
-    strokeWidth: 0,
+    strokeWidth: 1,
     fontSize: 11,
   },
   'form-listbox': {
@@ -257,7 +257,7 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     fillOpacity: 0,
     textColor: '#0F172A',
     textOpacity: 1,
-    strokeWidth: 0,
+    strokeWidth: 1,
     fontSize: 11,
   },
   'form-button': {
@@ -317,6 +317,99 @@ export const LOCKED_TYPEWRITER_PRESET: FormatPreset = {
     textOpacity: 1,
   },
 };
+
+export type FormFieldToolKey =
+  | 'form-textfield'
+  | 'form-checkbox'
+  | 'form-radio'
+  | 'form-dropdown'
+  | 'form-listbox'
+  | 'form-button';
+
+function makeLockedFormPreset(prefix: string, variant: 'clear' | 'gray-button'): FormatPreset {
+  if (variant === 'gray-button') {
+    return {
+      id: `preset-${prefix}-gray-default`,
+      name: 'Gray Button (Default)',
+      isCustomName: true,
+      borderColor: '#94A3B8',
+      fillColor: '#F1F5F9',
+      borderOpacity: 1,
+      fillOpacity: 1,
+      textColor: '#0F172A',
+      textOpacity: 1,
+      isDefault: true,
+      isLocked: true,
+      saveMoreOptions: true,
+      allowMainTabSync: false,
+      overrideKeys: [
+        'strokeColor',
+        'fillColor',
+        'textColor',
+        'borderOpacity',
+        'fillOpacity',
+        'textOpacity',
+      ],
+      overrideValues: {
+        strokeColor: '#94A3B8',
+        fillColor: '#F1F5F9',
+        textColor: '#0F172A',
+        borderOpacity: 1,
+        fillOpacity: 1,
+        textOpacity: 1,
+      },
+    };
+  }
+  return {
+    id: `preset-${prefix}-black-text-clear`,
+    name: 'Black Text / Clear',
+    isCustomName: true,
+    borderColor: 'transparent',
+    fillColor: 'transparent',
+    borderOpacity: 0,
+    fillOpacity: 0,
+    textColor: '#0F172A',
+    textOpacity: 1,
+    isDefault: true,
+    isLocked: true,
+    saveMoreOptions: true,
+    allowMainTabSync: false,
+    overrideKeys: [
+      'strokeColor',
+      'fillColor',
+      'textColor',
+      'borderOpacity',
+      'fillOpacity',
+      'textOpacity',
+    ],
+    overrideValues: {
+      strokeColor: 'transparent',
+      fillColor: 'transparent',
+      textColor: '#0F172A',
+      borderOpacity: 0,
+      fillOpacity: 0,
+      textOpacity: 1,
+    },
+  };
+}
+
+export const LOCKED_FORM_TOOL_PRESETS: Record<FormFieldToolKey, FormatPreset> = {
+  'form-textfield': makeLockedFormPreset('field', 'clear'),
+  'form-checkbox': makeLockedFormPreset('checkbox', 'clear'),
+  'form-radio': makeLockedFormPreset('radio', 'clear'),
+  'form-dropdown': makeLockedFormPreset('dropdown', 'clear'),
+  'form-listbox': makeLockedFormPreset('listbox', 'clear'),
+  'form-button': makeLockedFormPreset('button', 'gray-button'),
+};
+
+export function getLockedPresetForTool(tool: ToolId | null | undefined): FormatPreset | null {
+  if (!tool) return null;
+  if (tool === 'typewriter') return LOCKED_TYPEWRITER_PRESET;
+  if (tool in LOCKED_FORM_TOOL_PRESETS) {
+    return LOCKED_FORM_TOOL_PRESETS[tool as FormFieldToolKey];
+  }
+  return null;
+}
 
 const KNOWN_HEX_COLOR_NAMES: Record<string, string> = {
   '#0F172A': 'Black',
@@ -564,8 +657,9 @@ function makeTextboxPresets(prefix: string): FormatPreset[] {
   }));
 }
 
-function makeFormFieldPresets(prefix: string): FormatPreset[] {
-  const defs: Array<{
+function makeFormFieldPresets(prefix: string, tool: FormFieldToolKey): FormatPreset[] {
+  const lockedPreset = LOCKED_FORM_TOOL_PRESETS[tool];
+  const editableDefs: Array<{
     suffix: string;
     name: string;
     borderColor: string;
@@ -573,20 +667,7 @@ function makeFormFieldPresets(prefix: string): FormatPreset[] {
     fillColor: string;
     fillOpacity: number;
     textColor: string;
-    overrideKeys?: StyleOverrideKey[];
-    overrideValues?: Partial<AnnotationStyle>;
   }> = [
-    {
-      suffix: 'black-text-clear',
-      name: 'Black Text / Clear',
-      borderColor: 'transparent',
-      borderOpacity: 0,
-      fillColor: 'transparent',
-      fillOpacity: 0,
-      textColor: '#0F172A',
-      overrideKeys: ['strokeWidth', 'formBorderStyle'],
-      overrideValues: { strokeWidth: 0, formBorderStyle: 'solid', lineStyle: 'solid' },
-    },
     {
       suffix: 'black-border-white',
       name: 'Black Border / White Fill',
@@ -595,8 +676,6 @@ function makeFormFieldPresets(prefix: string): FormatPreset[] {
       fillColor: '#FFFFFF',
       fillOpacity: 1,
       textColor: '#0F172A',
-      overrideKeys: ['strokeWidth', 'formBorderStyle'],
-      overrideValues: { strokeWidth: 1, formBorderStyle: 'solid', lineStyle: 'solid' },
     },
     {
       suffix: 'blue-border-tint',
@@ -606,8 +685,6 @@ function makeFormFieldPresets(prefix: string): FormatPreset[] {
       fillColor: '#EFF6FF',
       fillOpacity: 1,
       textColor: '#0F172A',
-      overrideKeys: ['strokeWidth', 'formBorderStyle'],
-      overrideValues: { strokeWidth: 1, formBorderStyle: 'solid', lineStyle: 'solid' },
     },
     {
       suffix: 'red-border-white',
@@ -617,26 +694,31 @@ function makeFormFieldPresets(prefix: string): FormatPreset[] {
       fillColor: '#FFFFFF',
       fillOpacity: 1,
       textColor: '#DC2626',
-      overrideKeys: ['strokeWidth', 'formBorderStyle'],
-      overrideValues: { strokeWidth: 1, formBorderStyle: 'solid', lineStyle: 'solid' },
     },
   ];
-  return defs.map((d) => ({
-    id: `preset-${prefix}-${d.suffix}`,
-    name: d.name,
-    isCustomName: true,
-    borderColor: d.borderColor,
-    fillColor: d.fillColor,
-    borderOpacity: d.borderOpacity,
-    fillOpacity: d.fillOpacity,
-    textColor: d.textColor,
-    textOpacity: 1,
-    isDefault: true,
-    saveMoreOptions: Boolean(d.overrideKeys && d.overrideKeys.length > 0),
-    allowMainTabSync: false,
-    overrideKeys: d.overrideKeys ? [...d.overrideKeys] : [],
-    overrideValues: d.overrideValues ? { ...d.overrideValues } : {},
-  }));
+  return [
+    {
+      ...lockedPreset,
+      overrideKeys: [...lockedPreset.overrideKeys],
+      overrideValues: { ...lockedPreset.overrideValues },
+    },
+    ...editableDefs.map((d) => ({
+      id: `preset-${prefix}-${d.suffix}`,
+      name: d.name,
+      isCustomName: true,
+      borderColor: d.borderColor,
+      fillColor: d.fillColor,
+      borderOpacity: d.borderOpacity,
+      fillOpacity: d.fillOpacity,
+      textColor: d.textColor,
+      textOpacity: 1,
+      isDefault: true,
+      saveMoreOptions: false,
+      allowMainTabSync: false,
+      overrideKeys: [],
+      overrideValues: {},
+    })),
+  ];
 }
 
 function makeTypewriterPresets(): FormatPreset[] {
@@ -712,12 +794,12 @@ export const DEFAULT_TOOL_PRESETS: ToolPresetsMap = {
   typewriter: makeTypewriterPresets(),
   textbox: makeTextboxPresets('textbox'),
   callout: makeTextboxPresets('callout'),
-  'form-textfield': makeFormFieldPresets('field'),
-  'form-checkbox': makeFormFieldPresets('checkbox'),
-  'form-radio': makeFormFieldPresets('radio'),
-  'form-dropdown': makeFormFieldPresets('dropdown'),
-  'form-listbox': makeFormFieldPresets('listbox'),
-  'form-button': makeFormFieldPresets('button'),
+  'form-textfield': makeFormFieldPresets('field', 'form-textfield'),
+  'form-checkbox': makeFormFieldPresets('checkbox', 'form-checkbox'),
+  'form-radio': makeFormFieldPresets('radio', 'form-radio'),
+  'form-dropdown': makeFormFieldPresets('dropdown', 'form-dropdown'),
+  'form-listbox': makeFormFieldPresets('listbox', 'form-listbox'),
+  'form-button': makeFormFieldPresets('button', 'form-button'),
   checkmark: makeLinePresets('check'),
   stamp: makeLinePresets('stamp'),
 };
@@ -736,9 +818,17 @@ export function getPresetsForTool(
 ): FormatPreset[] {
   const bucket = getPresetTargetBucketTool(tool);
   const list = toolPresets[bucket] || DEFAULT_TOOL_PRESETS[bucket] || DEFAULT_FORMAT_PRESETS;
-  if (bucket === 'typewriter') {
-    const withoutLocked = list.filter((p) => p.id !== LOCKED_TYPEWRITER_PRESET.id);
-    return [LOCKED_TYPEWRITER_PRESET, ...withoutLocked];
+  const lockedPreset = getLockedPresetForTool(bucket);
+  if (lockedPreset) {
+    const withoutLocked = list.filter((p) => p.id !== lockedPreset.id);
+    return [
+      {
+        ...lockedPreset,
+        overrideKeys: [...lockedPreset.overrideKeys],
+        overrideValues: { ...lockedPreset.overrideValues },
+      },
+      ...withoutLocked,
+    ];
   }
   return list;
 }

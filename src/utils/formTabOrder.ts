@@ -330,3 +330,96 @@ export function getOrderedFocusableFormFields(
   }
   return result;
 }
+
+/**
+ * Parses a human-entered page-range string like "2-5, 8" into sorted unique 1-based page numbers
+ * clamped to `[1, maxPage]`. Returns an empty array if no valid page numbers are found.
+ */
+export function parseTabOrderPageRange(input: string, maxPage: number): number[] {
+  const safeMax = Math.max(1, Math.floor(maxPage || 1));
+  const pages = new Set<number>();
+  const parts = input.split(/[,;]+/);
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const rangeMatch = part.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (rangeMatch) {
+      const a = parseInt(rangeMatch[1], 10);
+      const b = parseInt(rangeMatch[2], 10);
+      if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+      const lo = Math.max(1, Math.min(a, b));
+      const hi = Math.min(safeMax, Math.max(a, b));
+      for (let p = lo; p <= hi; p++) {
+        pages.add(p);
+      }
+      continue;
+    }
+    const single = parseInt(part, 10);
+    if (Number.isFinite(single) && single >= 1 && single <= safeMax) {
+      pages.add(single);
+    }
+  }
+  return Array.from(pages).sort((a, b) => a - b);
+}
+
+/**
+ * Matches target page form fields 1-to-1 against `sourceOrderedFields` by nearest normalized
+ * `(x, y)` center within `toleranceNorm` (default 6% = 0.06) using greedy closest-pair matching.
+ * Matched fields inherit the source page's exact sequence; unmatched target fields are appended
+ * at the end in clean Row order.
+ */
+export function matchManualTabOrderByPosition(
+  sourceOrderedFields: PdfAnnotation[],
+  targetPageFields: PdfAnnotation[],
+  toleranceNorm = 0.06
+): Map<string, number> {
+  const result = new Map<string, number>();
+  if (targetPageFields.length === 0) return result;
+
+  const sourceCenters = sourceOrderedFields.map((f) => ({
+    cx: f.x + (f.width || 0) / 2,
+    cy: f.y + (f.height || 0) / 2,
+  }));
+  const targetCenters = targetPageFields.map((f) => ({
+    cx: f.x + (f.width || 0) / 2,
+    cy: f.y + (f.height || 0) / 2,
+  }));
+
+  const candidates: Array<{ srcIdx: number; tgtIdx: number; dist: number }> = [];
+  for (let s = 0; s < sourceCenters.length; s++) {
+    const sc = sourceCenters[s];
+    for (let t = 0; t < targetCenters.length; t++) {
+      const tc = targetCenters[t];
+      const dist = Math.hypot(sc.cx - tc.cx, sc.cy - tc.cy);
+      if (dist <= toleranceNorm) {
+        candidates.push({ srcIdx: s, tgtIdx: t, dist });
+      }
+    }
+  }
+
+  // Greedy closest-pair 1-to-1 matching
+  candidates.sort((a, b) => a.dist - b.dist || a.srcIdx - b.srcIdx || a.tgtIdx - b.tgtIdx);
+  const usedSource = new Set<number>();
+  const usedTarget = new Set<number>();
+  const matchedPairs: Array<{ srcIdx: number; field: PdfAnnotation }> = [];
+
+  for (const c of candidates) {
+    if (usedSource.has(c.srcIdx) || usedTarget.has(c.tgtIdx)) continue;
+    usedSource.add(c.srcIdx);
+    usedTarget.add(c.tgtIdx);
+    matchedPairs.push({ srcIdx: c.srcIdx, field: targetPageFields[c.tgtIdx] });
+  }
+
+  // Matched fields inherit exact source sequence
+  matchedPairs.sort((a, b) => a.srcIdx - b.srcIdx);
+  const unmatchedFields = targetPageFields.filter((_, idx) => !usedTarget.has(idx));
+  const sortedUnmatched = sortFormFieldsByMode(unmatchedFields, 'R');
+
+  const finalOrder = [...matchedPairs.map((m) => m.field), ...sortedUnmatched];
+  finalOrder.forEach((field, idx) => {
+    result.set(field.id, idx + 1);
+  });
+
+  return result;
+}
+
