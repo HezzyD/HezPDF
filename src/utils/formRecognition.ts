@@ -86,6 +86,8 @@ interface PrintedLabel {
 
 interface MarkCandidate {
   kind: 'checkbox' | 'radio';
+  sourceShape: 'square' | 'circle';
+  sourceOrigin: 'vector' | 'inline';
   x1: number;
   y1: number;
   x2: number;
@@ -97,6 +99,58 @@ interface MarkCandidate {
   label?: string;
   labelSide?: 'right' | 'left';
   labelBox?: PrintedLabel;
+}
+
+let _proportionalMeasureCtx: CanvasRenderingContext2D | null | undefined;
+const _proportionalWidthCache = new Map<string, number>();
+
+function getFallbackProportionalCharWeight(ch: string): number {
+  if (ch === ' ') return 0.28;
+  if (/[ilI1|!.,;:'`[\]()]/.test(ch)) return 0.3;
+  if (/[fjrt]/.test(ch)) return 0.38;
+  if (/[MW@#%&]/.test(ch)) return 0.88;
+  if (/[A-Z0-9☐□▢◻⬜○◯⚪]/.test(ch)) return 0.72;
+  if (/[mw]/.test(ch)) return 0.78;
+  return 0.54;
+}
+
+function measureProportionalTextWidth(text: string): number {
+  if (!text) return 0;
+  const cached = _proportionalWidthCache.get(text);
+  if (cached !== undefined) return cached;
+
+  if (_proportionalMeasureCtx === undefined) {
+    try {
+      if (typeof document !== 'undefined') {
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.font = '16px Helvetica, Arial, sans-serif';
+        }
+        _proportionalMeasureCtx = ctx;
+      } else {
+        _proportionalMeasureCtx = null;
+      }
+    } catch {
+      _proportionalMeasureCtx = null;
+    }
+  }
+
+  let width = 0;
+  if (_proportionalMeasureCtx) {
+    width = _proportionalMeasureCtx.measureText(text).width;
+  }
+  if (!Number.isFinite(width) || width <= 0) {
+    for (let i = 0; i < text.length; i++) {
+      width += getFallbackProportionalCharWeight(text[i]) * 16;
+    }
+  }
+
+  if (_proportionalWidthCache.size > 4000) {
+    _proportionalWidthCache.clear();
+  }
+  _proportionalWidthCache.set(text, width);
+  return width;
 }
 
 interface TableCellCandidate {
@@ -521,25 +575,50 @@ async function extractPrintedTokensAndInlineMarks(
 
       // Scan for inline Unicode checkbox/radio glyphs or bracket patterns like "[ ]" / "( )"
       const fullStr = item.str;
-      const charW = fullStr.length > 0 ? rawW / fullStr.length : fontSize * 0.55;
+      let cachedTotalW: number | null = null;
+      const measureInlineGlyphSpan = (
+        startIdx: number,
+        matchStr: string
+      ): { mx1: number; actualGlyphW: number } => {
+        if (cachedTotalW === null) {
+          cachedTotalW = measureProportionalTextWidth(fullStr);
+        }
+        if (cachedTotalW > 0 && fullStr.length > 0) {
+          const prefixW =
+            startIdx > 0 ? measureProportionalTextWidth(fullStr.slice(0, startIdx)) : 0;
+          const glyphW = measureProportionalTextWidth(matchStr);
+          const mx1 = x + (prefixW / cachedTotalW) * rawW;
+          const actualGlyphW = Math.max(2, (glyphW / cachedTotalW) * rawW);
+          return { mx1, actualGlyphW };
+        }
+        const fallbackCharW = fullStr.length > 0 ? rawW / fullStr.length : fontSize * 0.55;
+        return {
+          mx1: x + startIdx * fallbackCharW,
+          actualGlyphW: Math.max(2, matchStr.length * fallbackCharW),
+        };
+      };
 
       for (let ci = 0; ci < fullStr.length; ci++) {
         const ch = fullStr[ci];
         const isBoxGlyph = CHECKBOX_GLYPH_RE.test(ch);
         const isRadioGlyph = RADIO_GLYPH_RE.test(ch);
         if (isBoxGlyph || isRadioGlyph) {
-          const mx1 = x + ci * charW;
-          const mw = Math.max(8, Math.min(20, Math.max(charW, fontSize * 0.85)));
+          const { mx1, actualGlyphW } = measureInlineGlyphSpan(ci, ch);
+          const centerX = mx1 + actualGlyphW * 0.5;
+          const mw = Math.max(8, Math.min(20, Math.max(actualGlyphW, fontSize * 0.85)));
           const mh = mw;
+          const bx1 = centerX - mw * 0.5;
           const my2 = baselineY + fontSize * 0.08;
           const my1 = my2 - mh;
           inlineMarks.push({
             kind: isRadioGlyph ? 'radio' : 'checkbox',
-            x1: mx1,
+            sourceShape: isRadioGlyph ? 'circle' : 'square',
+            sourceOrigin: 'inline',
+            x1: bx1,
             y1: my1,
-            x2: mx1 + mw,
+            x2: bx1 + mw,
             y2: my2,
-            cx: mx1 + mw * 0.5,
+            cx: centerX,
             cy: my1 + mh * 0.5,
             w: mw,
             h: mh,
@@ -547,30 +626,38 @@ async function extractPrintedTokensAndInlineMarks(
         }
       }
 
-      const scanInlinePattern = (re: RegExp, kind: 'checkbox' | 'radio') => {
+      const scanInlinePattern = (
+        re: RegExp,
+        kind: 'checkbox' | 'radio',
+        sourceShape: 'square' | 'circle'
+      ) => {
         re.lastIndex = 0;
         let m: RegExpExecArray | null;
         while ((m = re.exec(fullStr)) !== null) {
-          const mx1 = x + m.index * charW;
-          const mw = Math.max(8, Math.min(20, m[0].length * charW));
+          const { mx1, actualGlyphW } = measureInlineGlyphSpan(m.index, m[0]);
+          const centerX = mx1 + actualGlyphW * 0.5;
+          const mw = Math.max(8, Math.min(20, actualGlyphW));
           const mh = Math.max(8, Math.min(20, fontSize * 0.92));
+          const bx1 = centerX - mw * 0.5;
           const my2 = baselineY + fontSize * 0.1;
           const my1 = my2 - mh;
           inlineMarks.push({
             kind,
-            x1: mx1,
+            sourceShape,
+            sourceOrigin: 'inline',
+            x1: bx1,
             y1: my1,
-            x2: mx1 + mw,
+            x2: bx1 + mw,
             y2: my2,
-            cx: mx1 + mw * 0.5,
+            cx: centerX,
             cy: my1 + mh * 0.5,
             w: mw,
             h: mh,
           });
         }
       };
-      scanInlinePattern(INLINE_BRACKET_CHECK_RE, 'checkbox');
-      scanInlinePattern(INLINE_PAREN_RADIO_RE, 'radio');
+      scanInlinePattern(INLINE_BRACKET_CHECK_RE, 'checkbox', 'square');
+      scanInlinePattern(INLINE_PAREN_RADIO_RE, 'radio', 'circle');
 
       // Segment mixed runs (e.g. "Date: _________") using snapEngine's segmentPdfTextItem
       const pieces = segmentPdfTextItem(fullStr, x, rawW);
@@ -1089,6 +1176,8 @@ export async function recognizeFormFieldsOnPage(
       if (hasTextInside) continue;
       rawMarks.push({
         kind: 'checkbox',
+        sourceShape: 'square',
+        sourceOrigin: 'vector',
         x1: r.x1,
         y1: r.y1,
         x2: r.x2,
@@ -1115,6 +1204,8 @@ export async function recognizeFormFieldsOnPage(
       if (hasTextInside) continue;
       rawMarks.push({
         kind: 'radio',
+        sourceShape: 'circle',
+        sourceOrigin: 'vector',
         x1: c.x1,
         y1: c.y1,
         x2: c.x2,
@@ -1131,16 +1222,35 @@ export async function recognizeFormFieldsOnPage(
       rawMarks.push(im);
     }
 
-    // Deduplicate overlapping mark candidates (prefer radio circle if concentric)
+    // Deduplicate overlapping mark candidates:
+    // Always prefer exact vector square/circle coordinates over inline text-run estimates;
+    // between same-origin overlapping candidates, prefer radio circle if concentric.
+    const marksOverlap = (a: MarkCandidate, b: MarkCandidate): boolean => {
+      if (Math.hypot(a.cx - b.cx, a.cy - b.cy) <= Math.max(6, Math.min(a.w, b.w) * 0.75)) {
+        return true;
+      }
+      return rectsCollide(
+        { x1: a.x1, y1: a.y1, x2: a.x2, y2: a.y2 },
+        { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 },
+        0.25
+      );
+    };
     const marks: MarkCandidate[] = [];
     for (const m of rawMarks) {
-      const existingIdx = marks.findIndex(
-        (ex) => Math.hypot(ex.cx - m.cx, ex.cy - m.cy) <= Math.max(6, Math.min(ex.w, m.w) * 0.7)
-      );
+      const existingIdx = marks.findIndex((ex) => marksOverlap(ex, m));
       if (existingIdx === -1) {
         marks.push(m);
-      } else if (m.kind === 'radio' && marks[existingIdx].kind !== 'radio') {
-        marks[existingIdx] = m;
+      } else {
+        const existing = marks[existingIdx];
+        if (m.sourceOrigin === 'vector' && existing.sourceOrigin !== 'vector') {
+          marks[existingIdx] = m;
+        } else if (
+          m.sourceOrigin === existing.sourceOrigin &&
+          m.kind === 'radio' &&
+          existing.kind !== 'radio'
+        ) {
+          marks[existingIdx] = m;
+        }
       }
     }
 
@@ -1276,7 +1386,7 @@ export async function recognizeFormFieldsOnPage(
             exportValue: exportVal,
             checked: false,
             defaultChecked: false,
-            markStyle: 'circle',
+            markStyle: mark.sourceShape === 'square' ? 'check' : 'circle',
             tooltip: groupPromptLabel
               ? `${cleanLabelToBaseName(groupPromptLabel)}: ${mark.label || exportVal}`
               : mark.label || undefined,
@@ -1317,7 +1427,7 @@ export async function recognizeFormFieldsOnPage(
           exportValue: isRadio ? toFriendlyFieldName(m.label, 'Option_1') : 'Yes',
           checked: false,
           defaultChecked: false,
-          markStyle: isRadio ? 'circle' : 'check',
+          markStyle: isRadio && m.sourceShape === 'circle' ? 'circle' : 'check',
           tooltip: m.label || undefined,
         },
         createdAt: createdAtBase + seqId,

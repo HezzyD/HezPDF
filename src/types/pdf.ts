@@ -1179,6 +1179,18 @@ export type FormModeOtherMarkupsMode = 'locked' | 'dimmed' | 'editable';
 
 export type FormModeEditTrigger = 'double-click' | 'alt-click';
 
+export type FormFieldToolId =
+  | 'form-textfield'
+  | 'form-checkbox'
+  | 'form-radio'
+  | 'form-dropdown'
+  | 'form-listbox'
+  | 'form-button';
+
+export type ToolFormFieldDefaultsMap = Partial<
+  Record<FormFieldToolId, Partial<FormFieldConfig>>
+>;
+
 export interface PdfDocumentTab {
   id: string;
   fileName: string;

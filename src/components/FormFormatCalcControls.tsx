@@ -43,8 +43,8 @@ export interface FormFormatCalcControlsProps {
   onChangeFormField: (patch: Partial<FormFieldConfig>) => void;
   /** Emits updated /AcroForm /CO field name array when the user reorders calculated fields */
   onChangeCalculationOrder?: (nextOrder: string[]) => void;
-  /** Which sections to render: 'format' (Format + Validation), 'calculate' (Calculation + /CO), or 'all' */
-  section?: 'all' | 'format' | 'calculate';
+  /** Which sections to render: 'format' (Format + Validation), 'calculate' (Calculation + /CO), or 'all' / 'both' */
+  section?: 'all' | 'both' | 'format' | 'calculate';
   /** Compact density for ribbon popovers */
   compact?: boolean;
 }
@@ -188,8 +188,8 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
   section = 'all',
   compact = false,
 }) => {
-  const showFormat = section === 'all' || section === 'format';
-  const showCalculate = section === 'all' || section === 'calculate';
+  const showFormat = section === 'all' || section === 'both' || section === 'format';
+  const showCalculate = section === 'all' || section === 'both' || section === 'calculate';
 
   const formatRule: FormFormatRule = formField?.formatRule ?? { kind: 'none' };
   const validationRule = formField?.validationRule;

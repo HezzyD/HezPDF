@@ -328,10 +328,21 @@ export function cloneImportedPageGroupsSnapshot(groups: ImportedPageGroup[]): Im
   }));
 }
 
-export function findAffectedAnnotationPage(
+export interface AffectedAnnotationTarget {
+  pageNumber: number;
+  bounds: {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+  };
+}
+
+export function findAffectedAnnotationTarget(
   before: PdfAnnotation[],
-  after: PdfAnnotation[]
-): number | null {
+  after: PdfAnnotation[],
+  preferPage?: number
+): AffectedAnnotationTarget | null {
   const beforeMap = new Map<string, PdfAnnotation>();
   for (let i = 0; i < before.length; i++) {
     beforeMap.set(before[i].id, before[i]);
@@ -340,20 +351,56 @@ export function findAffectedAnnotationPage(
   for (let i = 0; i < after.length; i++) {
     afterMap.set(after[i].id, after[i]);
   }
+
+  const affected: PdfAnnotation[] = [];
   for (let i = 0; i < after.length; i++) {
     const a = after[i];
     const b = beforeMap.get(a.id);
     if (!b || JSON.stringify(b) !== JSON.stringify(a)) {
-      return a.pageNumber;
+      affected.push(a);
     }
   }
   for (let i = 0; i < before.length; i++) {
     const b = before[i];
     if (!afterMap.has(b.id)) {
-      return b.pageNumber;
+      affected.push(b);
     }
   }
-  return null;
+
+  if (affected.length === 0) return null;
+
+  let targetPage = affected[0].pageNumber;
+  if (
+    preferPage !== undefined &&
+    affected.some((a) => a.pageNumber === preferPage)
+  ) {
+    targetPage = preferPage;
+  } else {
+    for (let i = 1; i < affected.length; i++) {
+      if (affected[i].pageNumber < targetPage) {
+        targetPage = affected[i].pageNumber;
+      }
+    }
+  }
+
+  const pageAffected = affected.filter((a) => a.pageNumber === targetPage);
+  const rawBounds = getGroupBoundsNorm(pageAffected);
+  const minX = Math.max(0, Math.min(1, rawBounds.minX));
+  const minY = Math.max(0, Math.min(1, rawBounds.minY));
+  const maxX = Math.max(minX, Math.min(1, rawBounds.maxX));
+  const maxY = Math.max(minY, Math.min(1, rawBounds.maxY));
+
+  return {
+    pageNumber: targetPage,
+    bounds: { minX, minY, maxX, maxY },
+  };
+}
+
+export function findAffectedAnnotationPage(
+  before: PdfAnnotation[],
+  after: PdfAnnotation[]
+): number | null {
+  return findAffectedAnnotationTarget(before, after)?.pageNumber ?? null;
 }
 
 export function toolKeyForAnnotation(annot: PdfAnnotation): ToolId {
@@ -369,6 +416,38 @@ export function getAnnotBoundsNorm(a: PdfAnnotation): {
   maxX: number;
   maxY: number;
 } {
+  if (a.rects && a.rects.length > 0) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const r of a.rects) {
+      minX = Math.min(minX, r.x);
+      minY = Math.min(minY, r.y);
+      maxX = Math.max(maxX, r.x + r.width);
+      maxY = Math.max(maxY, r.y + r.height);
+    }
+    if (Number.isFinite(minX)) {
+      return { minX, minY, maxX, maxY };
+    }
+  }
+  if (a.inkPaths && a.inkPaths.length > 0) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const path of a.inkPaths) {
+      for (const pt of path) {
+        minX = Math.min(minX, pt.x);
+        minY = Math.min(minY, pt.y);
+        maxX = Math.max(maxX, pt.x);
+        maxY = Math.max(maxY, pt.y);
+      }
+    }
+    if (Number.isFinite(minX)) {
+      return { minX, minY, maxX, maxY };
+    }
+  }
   if (a.type === 'line' || a.type === 'arrow' || a.type === 'distance') {
     const x2 = a.x2 ?? a.x + a.width;
     const y2 = a.y2 ?? a.y + a.height;
@@ -429,6 +508,32 @@ export function cloneAnnotationDeep(a: PdfAnnotation): PdfAnnotation {
     inkPaths: a.inkPaths ? a.inkPaths.map((path) => path.map((pt) => ({ ...pt }))) : undefined,
     distanceScale: a.distanceScale ? { ...a.distanceScale } : undefined,
     measureSettings: a.measureSettings ? { ...a.measureSettings } : undefined,
+    formField: a.formField
+      ? {
+          ...a.formField,
+          options: a.formField.options
+            ? a.formField.options.map((o) => ({ ...o }))
+            : undefined,
+          selectedValues: a.formField.selectedValues
+            ? [...a.formField.selectedValues]
+            : undefined,
+          defaultSelectedValues: a.formField.defaultSelectedValues
+            ? [...a.formField.defaultSelectedValues]
+            : undefined,
+          buttonResetFields: a.formField.buttonResetFields
+            ? [...a.formField.buttonResetFields]
+            : undefined,
+          formatRule: a.formField.formatRule ? { ...a.formField.formatRule } : undefined,
+          calculationRule: a.formField.calculationRule
+            ? a.formField.calculationRule.op === 'EXPR'
+              ? { ...a.formField.calculationRule }
+              : {
+                  ...a.formField.calculationRule,
+                  sourceFieldNames: [...a.formField.calculationRule.sourceFieldNames],
+                }
+            : undefined,
+        }
+      : undefined,
   };
 }
 

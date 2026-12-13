@@ -28,6 +28,7 @@ import {
   DocumentPrintMarginSettings,
   FormBorderStyle,
   FormCheckMarkStyle,
+  FormFieldToolId,
   FormModeEditTrigger,
   FormModeOtherMarkupsMode,
   LineCapAlign,
@@ -50,6 +51,7 @@ import {
   SnapOffsetSettings,
   SnapProximitySettings,
   TextSelectCopyFormat,
+  ToolFormFieldDefaultsMap,
   ToolId,
   ToolSnapSettingsMap,
   VectorLineSnapTarget,
@@ -345,6 +347,7 @@ export interface PdfPageCanvasProps {
   onDetectedRasterLines?: (pageNumber: number, lines: VectorLineSnapTarget[]) => void;
   globalSnapEnabled: boolean;
   toolSnapSettings: ToolSnapSettingsMap;
+  toolFormFieldDefaults?: ToolFormFieldDefaultsMap;
   snapProximity: SnapProximitySettings;
   snapOffsetSettings: SnapOffsetSettings;
   showUnsnappedCrosshairs?: boolean;
@@ -4242,6 +4245,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onPrimaryRenderComplete,
   activeTool,
   activeStyle,
+  toolFormFieldDefaults,
   distanceScale,
   measureSettings,
   activeStamp,
@@ -12914,11 +12918,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     nextIdx++;
                   }
                   const fn = `TextField_${nextIdx}`;
+                  const toolDef = toolFormFieldDefaults?.['form-textfield'] || {};
                   return {
                     fieldName: fn,
                     formField: {
                       multiline: false,
                       shrinkToFit: false,
+                      ...toolDef,
                       borderWidth: formBorderWidthValue,
                       borderStyle: formBorderStyleValue,
                       mappingName: toExcelSafeMappingName(fn),
@@ -12940,13 +12946,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     nextIdx++;
                   }
                   const fn = `Checkbox_${nextIdx}`;
+                  const toolDef = toolFormFieldDefaults?.['form-checkbox'] || {};
                   return {
                     fieldName: fn,
                     formField: {
-                      checked: false,
-                      defaultChecked: false,
                       exportValue: 'Yes',
                       markStyle: 'check' as FormCheckMarkStyle,
+                      ...toolDef,
+                      checked: false,
+                      defaultChecked: false,
                       borderWidth: formBorderWidthValue,
                       borderStyle: formBorderStyleValue,
                       mappingName: toExcelSafeMappingName(fn),
@@ -12975,13 +12983,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   while (usedOptions.has(`Option_${optIdx}`)) {
                     optIdx++;
                   }
+                  const toolDef = toolFormFieldDefaults?.['form-radio'] || {};
                   return {
                     fieldName: groupName,
                     formField: {
+                      markStyle: 'circle' as FormCheckMarkStyle,
+                      ...toolDef,
                       checked: false,
                       defaultChecked: false,
                       exportValue: `Option_${optIdx}`,
-                      markStyle: 'circle' as FormCheckMarkStyle,
                       borderWidth: formBorderWidthValue,
                       borderStyle: formBorderStyleValue,
                       mappingName: groupMappingName ?? toExcelSafeMappingName(groupName),
@@ -13005,20 +13015,27 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     nextIdx++;
                   }
                   const fn = `${prefix}_${nextIdx}`;
+                  const toolDef =
+                    toolFormFieldDefaults?.[drawDraft.tool as FormFieldToolId] || {};
+                  const defaultOptions =
+                    Array.isArray(toolDef.options) && toolDef.options.length > 0
+                      ? toolDef.options.map((o) => ({ ...o }))
+                      : [
+                          { label: 'Option 1' },
+                          { label: 'Option 2' },
+                          { label: 'Option 3' },
+                        ];
                   return {
                     fieldName: fn,
                     formField: {
                       shrinkToFit: false,
-                      borderWidth: formBorderWidthValue,
-                      borderStyle: formBorderStyleValue,
                       ...(isDropdown
                         ? { allowCustomText: false, autoWidth: true }
                         : { multiSelect: false }),
-                      options: [
-                        { label: 'Option 1' },
-                        { label: 'Option 2' },
-                        { label: 'Option 3' },
-                      ],
+                      ...toolDef,
+                      options: defaultOptions,
+                      borderWidth: formBorderWidthValue,
+                      borderStyle: formBorderStyleValue,
                       mappingName: toExcelSafeMappingName(fn),
                       mappingNameAutoSync: true,
                     },
@@ -13038,11 +13055,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     nextIdx++;
                   }
                   const fn = `Button_${nextIdx}`;
+                  const toolDef = toolFormFieldDefaults?.['form-button'] || {};
                   return {
                     fieldName: fn,
                     formField: {
                       buttonCaption: 'Button',
                       buttonActionType: 'none' as const,
+                      ...toolDef,
                       borderWidth:
                         formBorderWidthValue > 0 ? formBorderWidthValue : 1,
                       borderStyle: formBorderStyleValue,
@@ -13141,6 +13160,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     snapOffsetSettings,
     snapProximity,
     toolSnapSettings,
+    toolFormFieldDefaults,
     getVisibleBoundsPt,
     docKey,
     docRevision,
