@@ -25,6 +25,7 @@ import {
   SavedTextEntry,
   ToolActivePresetMap,
   ToolCapLinkSettingsMap,
+  ToolFormFieldDefaultsMap,
   ToolId,
   ToolLineCapListMap,
   ToolPresetsMap,
@@ -89,6 +90,7 @@ const KEYS = {
   inspectZoomSettings: 'hezpdf.inspectZoomSettings.v1',
   tempFormFieldColor: 'hezpdf.tempFormFieldColor.v1',
   formModeEditTrigger: 'hezpdf.formModeEditTrigger.v1',
+  toolFormFieldDefaults: 'hezpdf.toolFormFieldDefaults.v1',
   pageQueueHotkeys: 'hezpdf.pageQueueHotkeys.v1',
   stamps: 'hezpdf.stamps.v1',
   lockStampsByDefault: 'hezpdf.lockStampsByDefault.v1',
@@ -2175,6 +2177,33 @@ export function saveFormModeEditTrigger(trigger: FormModeEditTrigger): void {
   } catch {
     // ignore storage errors
   }
+}
+
+export function loadToolFormFieldDefaults(): ToolFormFieldDefaultsMap {
+  const saved = safeReadJson<ToolFormFieldDefaultsMap>(KEYS.toolFormFieldDefaults);
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+    return {};
+  }
+  const result: ToolFormFieldDefaultsMap = {};
+  const validKeys: Array<keyof ToolFormFieldDefaultsMap> = [
+    'form-textfield',
+    'form-checkbox',
+    'form-radio',
+    'form-dropdown',
+    'form-listbox',
+    'form-button',
+  ];
+  for (const k of validKeys) {
+    const val = saved[k];
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      result[k] = { ...val };
+    }
+  }
+  return result;
+}
+
+export function saveToolFormFieldDefaults(defaults: ToolFormFieldDefaultsMap): void {
+  safeWriteJson(KEYS.toolFormFieldDefaults, defaults);
 }
 
 

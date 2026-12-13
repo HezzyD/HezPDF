@@ -104,7 +104,7 @@ import {
   clonePageQueuesSnapshot,
   collectDetachedRestoreTransferPaths,
   collectStructuralBlobKeys,
-  findAffectedAnnotationPage,
+  findAffectedAnnotationTarget,
   getGroupBoundsNorm,
   readFreshPageDimensionsFromDoc,
   inspectPdfPageCountAndDimensionsFromBytes,
@@ -129,6 +129,7 @@ export interface AnnotationActionsDelegates {
   pageRefs: React.MutableRefObject<Record<number, HTMLDivElement | null>>;
   globalPanXRef: React.MutableRefObject<number>;
   setGlobalPanX: React.Dispatch<React.SetStateAction<number>>;
+  clearLocalPanByPage?: () => void;
   setVirtualWindow: React.Dispatch<React.SetStateAction<{ start: number; end: number }>>;
   ocrBlocksRef: React.MutableRefObject<OcrResultBlock[]>;
   setOcrBlocks: React.Dispatch<React.SetStateAction<OcrResultBlock[]>>;
@@ -420,18 +421,23 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       annotationsRef.current = cloned;
       setAnnotationsState(cloned);
 
-      const restoredIds = new Set(cloned.map((a) => a.id));
-      const nextSelected = selectedAnnotationIdsRef.current.filter((id) => restoredIds.has(id));
+      const restoredById = new Map(cloned.map((a) => [a.id, a]));
+      const isFormMode = viewModeRef.current === 'form';
+      const nextSelected = selectedAnnotationIdsRef.current.filter((id) => {
+        const annot = restoredById.get(id);
+        if (!annot) return false;
+        return isFormMode || !isFormFieldType(annot.type);
+      });
       selectedAnnotationIdsRef.current = nextSelected;
       setSelectedAnnotationIdsState(nextSelected);
 
       setRichTextSelection(null);
       setContextMenu(null);
-      setFormFieldPropsAnnotId((prev) => (prev && !restoredIds.has(prev) ? null : prev));
+      setFormFieldPropsAnnotId((prev) => (prev && !restoredById.has(prev) ? null : prev));
 
       if (
         savedTextPopulatedAnnotIdRef.current &&
-        !restoredIds.has(savedTextPopulatedAnnotIdRef.current)
+        !restoredById.has(savedTextPopulatedAnnotIdRef.current)
       ) {
         savedTextPopulatedAnnotIdRef.current = null;
         setSavedTextSelectionResetNonce((n) => n + 1);
@@ -442,7 +448,8 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       } else if (nextSelected.length > 1) {
         setActiveTab('align');
       } else if (lockedToolRef.current === null) {
-        setActiveTab((prev) => (prev === 'format' || prev === 'align' ? 'home' : prev));
+        const fallbackTab: RibbonTab = isFormMode ? 'forms' : 'home';
+        setActiveTab((prev) => (prev === 'format' || prev === 'align' ? fallbackTab : prev));
       }
     },
     [
@@ -452,6 +459,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       setContextMenu,
       setFormFieldPropsAnnotId,
       setSavedTextSelectionResetNonce,
+      viewModeRef,
     ]
   );
 
@@ -470,6 +478,110 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       return visibleHeight >= minThreshold;
     },
     [delegatesRef]
+  );
+
+  const scrollToAffectedTargetIfOffscreen = useCallback(
+    (before: PdfAnnotation[], after: PdfAnnotation[]) => {
+      const target = findAffectedAnnotationTarget(before, after, currentPageRef.current);
+      if (!target) return;
+
+      const delegates = delegatesRef.current;
+      const vp = delegates?.viewportRef.current;
+      if (!vp || !delegates) return;
+
+      const resolvePageEl = (pageNum: number): HTMLElement | null =>
+        (vp.querySelector(`[data-page-number="${pageNum}"]`) as HTMLElement | null) ||
+        delegates.pageRefs.current[pageNum] ||
+        null;
+
+      const scrollPageBoundsIntoView = (pageEl: HTMLElement, smooth: boolean) => {
+        const vpRect = vp.getBoundingClientRect();
+        const pageRect = pageEl.getBoundingClientRect();
+        if (pageRect.width <= 0 || pageRect.height <= 0) return;
+
+        const centerXNorm = (target.bounds.minX + target.bounds.maxX) * 0.5;
+        const centerYNorm = (target.bounds.minY + target.bounds.maxY) * 0.5;
+        const targetClientX = pageRect.left + centerXNorm * pageRect.width;
+        const targetClientY = pageRect.top + centerYNorm * pageRect.height;
+        const vpCenterX = vpRect.left + vpRect.width * 0.5;
+        const vpCenterY = vpRect.top + vpRect.height * 0.5;
+
+        const targetMaxPan = Math.max(0, (pageRect.width - vp.clientWidth) / 2);
+        if (targetMaxPan > 0.5) {
+          const basePanX = Math.max(
+            -targetMaxPan,
+            Math.min(targetMaxPan, delegates.globalPanXRef.current)
+          );
+          const nextPanX = Math.max(
+            -targetMaxPan,
+            Math.min(targetMaxPan, basePanX + (targetClientX - vpCenterX))
+          );
+          if (Math.abs(nextPanX - delegates.globalPanXRef.current) > 1) {
+            delegates.clearLocalPanByPage?.();
+            delegates.globalPanXRef.current = nextPanX;
+            delegates.setGlobalPanX(nextPanX);
+            vp.scrollLeft = 0;
+          }
+        }
+
+        const maxScrollTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+        const desiredScrollTop = Math.max(
+          0,
+          Math.min(maxScrollTop, vp.scrollTop + (targetClientY - vpCenterY))
+        );
+        if (Math.abs(desiredScrollTop - vp.scrollTop) > 1) {
+          vp.scrollTo({
+            top: desiredScrollTop,
+            behavior: smooth ? 'smooth' : 'auto',
+          });
+        }
+      };
+
+      const existingPageEl = resolvePageEl(target.pageNumber);
+      if (existingPageEl) {
+        const vpRect = vp.getBoundingClientRect();
+        const pageRect = existingPageEl.getBoundingClientRect();
+        if (pageRect.width > 0 && pageRect.height > 0) {
+          const targetLeft = pageRect.left + target.bounds.minX * pageRect.width;
+          const targetRight = pageRect.left + target.bounds.maxX * pageRect.width;
+          const targetTop = pageRect.top + target.bounds.minY * pageRect.height;
+          const targetBottom = pageRect.top + target.bounds.maxY * pageRect.height;
+
+          const visW = Math.min(vpRect.right, targetRight) - Math.max(vpRect.left, targetLeft);
+          const visH = Math.min(vpRect.bottom, targetBottom) - Math.max(vpRect.top, targetTop);
+          const targetW = Math.max(1, targetRight - targetLeft);
+          const targetH = Math.max(1, targetBottom - targetTop);
+
+          const isHorizontallyVisible =
+            (targetLeft >= vpRect.left - 4 && targetRight <= vpRect.right + 4) ||
+            visW >= Math.min(targetW * 0.5, vpRect.width * 0.35);
+          const isVerticallyVisible =
+            (targetTop >= vpRect.top - 4 && targetBottom <= vpRect.bottom + 4) ||
+            visH >= Math.min(targetH * 0.5, vpRect.height * 0.35);
+
+          if (visW > 0 && visH > 0 && isHorizontallyVisible && isVerticallyVisible) {
+            return; // Target is already visible in viewport — do NOT scroll
+          }
+
+          scrollPageBoundsIntoView(existingPageEl, true);
+          return;
+        }
+      }
+
+      // Target page is outside the currently mounted virtual window: jump to mount it, then smoothly center bounds
+      const tabIdAtJump = activeDocTabIdRef.current;
+      jumpToPageRef.current(target.pageNumber, { skipHistory: true });
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          if (activeDocTabIdRef.current !== tabIdAtJump) return;
+          const mountedEl = resolvePageEl(target.pageNumber);
+          if (mountedEl) {
+            scrollPageBoundsIntoView(mountedEl, true);
+          }
+        });
+      });
+    },
+    [activeDocTabIdRef, currentPageRef, delegatesRef]
   );
 
   const pushStructuralUndoPoint = useCallback(
@@ -623,7 +735,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
   );
 
   const applySingleRamStep = useCallback(
-    (direction: 'undo' | 'redo'): boolean => {
+    (direction: 'undo' | 'redo', options?: { suppressAutoScroll?: boolean }): boolean => {
       if (direction === 'undo') {
         const prevUndo = undoStackRef.current;
         if (prevUndo.length === 0) return false;
@@ -647,9 +759,8 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         setRedoStackState(nextRedo);
 
         applyRestoredAnnotationsState(entry);
-        const affectedPage = findAffectedAnnotationPage(prevAnnots, entry);
-        if (affectedPage !== null && !isPageVisibleInViewport(affectedPage)) {
-          jumpToPageRef.current(affectedPage, { skipHistory: true });
+        if (!options?.suppressAutoScroll) {
+          scrollToAffectedTargetIfOffscreen(prevAnnots, entry);
         }
         return true;
       } else {
@@ -675,14 +786,13 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         setRedoStackState(nextRedo);
 
         applyRestoredAnnotationsState(entry);
-        const affectedPage = findAffectedAnnotationPage(prevAnnots, entry);
-        if (affectedPage !== null && !isPageVisibleInViewport(affectedPage)) {
-          jumpToPageRef.current(affectedPage, { skipHistory: true });
+        if (!options?.suppressAutoScroll) {
+          scrollToAffectedTargetIfOffscreen(prevAnnots, entry);
         }
         return true;
       }
     },
-    [applyRestoredAnnotationsState, isPageVisibleInViewport]
+    [applyRestoredAnnotationsState, scrollToAffectedTargetIfOffscreen]
   );
 
   const applySingleStructuralStep = useCallback(
@@ -1018,6 +1128,9 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       isApplyingStructuralUndoRef.current = true;
       void (async () => {
         try {
+          const initialAnnots = annotationsRef.current;
+          let appliedRamStep = false;
+          let appliedStructuralStep = false;
           const queue: Array<{ dir: 'undo' | 'redo'; steps: number }> = [
             { dir: direction, steps },
           ];
@@ -1028,15 +1141,21 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
               if (stack.length === 0) break;
               const top = job.dir === 'undo' ? stack[stack.length - 1] : stack[0];
               if (!isStructuralUndoPayload(top)) {
-                applySingleRamStep(job.dir);
+                if (applySingleRamStep(job.dir, { suppressAutoScroll: true })) {
+                  appliedRamStep = true;
+                }
               } else {
                 const ok = await applySingleStructuralStep(job.dir);
                 if (!ok) break;
+                appliedStructuralStep = true;
               }
             }
             if (pendingUndoRedoQueueRef.current.length > 0) {
               queue.push(...pendingUndoRedoQueueRef.current.splice(0));
             }
+          }
+          if (appliedRamStep && !appliedStructuralStep) {
+            scrollToAffectedTargetIfOffscreen(initialAnnots, annotationsRef.current);
           }
         } finally {
           pendingUndoRedoQueueRef.current = [];
@@ -1045,7 +1164,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         }
       })();
     },
-    [applySingleRamStep, applySingleStructuralStep]
+    [applySingleRamStep, applySingleStructuralStep, scrollToAffectedTargetIfOffscreen]
   );
 
   const handleUndoSteps = useCallback(

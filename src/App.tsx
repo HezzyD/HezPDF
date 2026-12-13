@@ -72,6 +72,9 @@ import {
   ToolPresetsMap,
   ToolSnapSettings,
   ToolSnapSettingsMap,
+  FormFieldConfig,
+  FormFieldToolId,
+  ToolFormFieldDefaultsMap,
   ToolStyleMap,
   PerformanceDiagnosticsSnapshot,
   UndoHistoryEntry,
@@ -157,11 +160,13 @@ import {
   loadToolLineCapLists,
   loadToolPresets,
   loadToolSnapSettings,
+  loadToolFormFieldDefaults,
   DEFAULT_TEMP_FORM_FIELD_COLOR,
   loadFormModeEditTrigger,
   loadTempFormFieldColor,
   saveFormModeEditTrigger,
   saveTempFormFieldColor,
+  saveToolFormFieldDefaults,
   loadToolStyles,
   saveBlueprintDistanceScale,
   saveBlueprintDistanceToolStyle,
@@ -1003,6 +1008,21 @@ export default function App() {
   const [toolSnapSettings, setToolSnapSettings] = useState<ToolSnapSettingsMap>(() =>
     loadToolSnapSettings()
   );
+  const [toolFormFieldDefaults, setToolFormFieldDefaults] = useState<ToolFormFieldDefaultsMap>(
+    () => loadToolFormFieldDefaults()
+  );
+  const handleUpdateToolFormFieldDefault = useCallback(
+    (tool: FormFieldToolId, patch: Partial<FormFieldConfig>) => {
+      setToolFormFieldDefaults((prev) => ({
+        ...prev,
+        [tool]: {
+          ...(prev[tool] || {}),
+          ...patch,
+        },
+      }));
+    },
+    []
+  );
   const [snapProximity, setSnapProximity] = useState<SnapProximitySettings>(() =>
     loadSnapProximity()
   );
@@ -1764,6 +1784,9 @@ export default function App() {
       }
       if (syncAll || key === 'hezpdf.toolSnapSettings.v1') {
         setToolSnapSettings(loadToolSnapSettings());
+      }
+      if (syncAll || key === 'hezpdf.toolFormFieldDefaults.v1') {
+        setToolFormFieldDefaults(loadToolFormFieldDefaults());
       }
       if (syncAll || key === 'hezpdf.globalSnapEnabled.v1') {
         setGlobalSnapEnabled(loadGlobalSnapEnabled());
@@ -2557,6 +2580,7 @@ export default function App() {
     pageRefs,
     globalPanXRef,
     setGlobalPanX,
+    clearLocalPanByPage,
     setVirtualWindow,
     ocrBlocksRef,
     setOcrBlocks,
@@ -2842,6 +2866,10 @@ export default function App() {
   useEffect(() => {
     saveToolSnapSettings(toolSnapSettings);
   }, [toolSnapSettings]);
+
+  useEffect(() => {
+    saveToolFormFieldDefaults(toolFormFieldDefaults);
+  }, [toolFormFieldDefaults]);
 
   useEffect(() => {
     saveSnapProximity(snapProximity);
@@ -3691,7 +3719,22 @@ export default function App() {
     []
   );
 
+  // Intentionally never clears or filters undoStack/redoStack so form-mode edits
+  // remain in the single unified Ctrl+Z / Ctrl+Y history across Form Mode and Fill Mode.
   const applyFormModeExitCleanup = useCallback(() => {
+    focusedFillFormFieldIdRef.current = null;
+    setFocusedFillFormFieldId(null);
+    if (typeof document !== 'undefined') {
+      const activeEl = document.activeElement;
+      if (
+        activeEl instanceof HTMLElement &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT')
+      ) {
+        activeEl.blur();
+      }
+    }
     setLockedTool((prev) => (isFormFieldType(prev) ? null : prev));
     setActiveTool((prev) => (isFormFieldType(prev) ? 'hand' : prev));
     setSelectedAnnotationIds((prev) => {
@@ -13609,6 +13652,8 @@ export default function App() {
         onToggleGlobalSnap={handleToggleGlobalSnap}
         toolSnapSettings={toolSnapSettings}
         onUpdateToolSnap={handleUpdateToolSnap}
+        toolFormFieldDefaults={toolFormFieldDefaults}
+        onUpdateToolFormFieldDefault={handleUpdateToolFormFieldDefault}
         ctrlPressed={ctrlPressed}
         shiftPressed={shiftPressed}
         lastCreationTool={lastCreationTool}
@@ -14301,6 +14346,7 @@ export default function App() {
                                 onDetectedRasterLines={handleDetectedRasterLines}
                                 globalSnapEnabled={globalSnapEnabled}
                                 toolSnapSettings={toolSnapSettings}
+                                toolFormFieldDefaults={toolFormFieldDefaults}
                                 snapProximity={snapProximity}
                                 snapOffsetSettings={snapOffsetSettings}
                                 showUnsnappedCrosshairs={showUnsnappedCrosshairs}
