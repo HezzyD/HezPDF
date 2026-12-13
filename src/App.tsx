@@ -92,6 +92,13 @@ import {
 } from './utils/formTabOrder';
 import { recomputeFormCalculations } from './utils/formFieldFormatters';
 import {
+  isSelectAllBlockedByFocusOrMenu,
+  resolveSelectAllScope,
+  SelectAllScopeResult,
+  SelectAllStage,
+} from './utils/selectAllScope';
+import { SelectAllScopePill } from './components/SelectAllScopePill';
+import {
   buildCleanClipboardHtml,
   extractNormalizedTextLayerSelection,
   writeCleanClipboardPayload,
@@ -2460,6 +2467,8 @@ export default function App() {
     annotations,
     setAnnotations,
     activeStyle,
+    toolStyles,
+    toolSnapSettings,
     setActiveTool,
     setIsBusy,
     recordHistory,
@@ -12018,86 +12027,83 @@ export default function App() {
     showToast,
   ]);
 
-  const selectAllAnnotationsScoped = useCallback(
-    (filterType: AnnotationType | null) => {
-      window.getSelection()?.removeAllRanges();
+  const [selectAllPillState, setSelectAllPillState] = useState<{
+    scope: SelectAllScopeResult;
+    activeStage: SelectAllStage;
+    expectedIds: string[];
+    modeAtTrigger: string;
+  } | null>(null);
 
-      const PLURAL_LABELS: Record<AnnotationType, [string, string]> = {
-        rect: ['rectangle', 'rectangles'],
-        oval: ['oval', 'ovals'],
-        cloud: ['cloud', 'clouds'],
-        line: ['line', 'lines'],
-        arrow: ['arrow', 'arrows'],
-        distance: ['measurement', 'measurements'],
-        textbox: ['text box', 'text boxes'],
-        callout: ['callout', 'callouts'],
-        typewriter: ['typewriter note', 'typewriter notes'],
-        highlight: ['highlight', 'highlights'],
-        'area-highlight': ['area highlight', 'area highlights'],
-        'image-stamp': ['stamp', 'stamps'],
-        signature: ['signature', 'signatures'],
-        checkmark: ['checkmark', 'checkmarks'],
-        'form-textfield': ['text field', 'text fields'],
-        'form-checkbox': ['checkbox', 'checkboxes'],
-        'form-radio': ['radio button', 'radio buttons'],
-        'form-dropdown': ['dropdown', 'dropdowns'],
-        'form-listbox': ['list box', 'list boxes'],
-        'form-button': ['button', 'buttons'],
-        ink: ['ink stroke', 'ink strokes'],
-      };
-
-      const labelForCount = (count: number): string => {
-        if (!filterType) {
-          return `${count} annotation${count === 1 ? '' : 's'}`;
-        }
-        const [singular, plural] = PLURAL_LABELS[filterType] || ['annotation', 'annotations'];
-        return `${count} ${count === 1 ? singular : plural}`;
-      };
-      const pluralName = filterType
-        ? PLURAL_LABELS[filterType]?.[1] || 'annotations'
-        : 'annotations';
-
-      const isFormMode = viewModeRef.current === 'form';
-      if (!isFormMode && isFormFieldType(filterType)) {
+  useEffect(() => {
+    if (!selectAllPillState) return;
+    if (viewMode !== selectAllPillState.modeAtTrigger) {
+      setSelectAllPillState(null);
+      return;
+    }
+    const expected = selectAllPillState.expectedIds;
+    if (selectedAnnotationIds.length !== expected.length) {
+      setSelectAllPillState(null);
+      return;
+    }
+    const expectedSet = new Set(expected);
+    for (const id of selectedAnnotationIds) {
+      if (!expectedSet.has(id)) {
+        setSelectAllPillState(null);
         return;
       }
-      const eligibleAnnotations = isFormMode
-        ? formModeOtherMarkupsModeRef.current !== 'locked'
-          ? annotations
-          : annotations.filter((a) => isFormFieldType(a.type))
-        : annotations.filter((a) => !isFormFieldType(a.type));
-      const docMatches = filterType
-        ? eligibleAnnotations.filter((a) => a.type === filterType)
-        : eligibleAnnotations;
-      const pageMatches = docMatches.filter((a) => a.pageNumber === currentPage);
-      const hasMoreInDoc = docMatches.length > pageMatches.length;
+    }
+  }, [selectedAnnotationIds, viewMode, selectAllPillState]);
 
-      handleSelectAnnotations(pageMatches.map((a) => a.id));
+  useEffect(() => {
+    setSelectAllPillState(null);
+  }, [activeDocTabId]);
 
-      const expandAction = hasMoreInDoc
-        ? {
-            label: `Select all ${docMatches.length} in document`,
-            onClick: () => {
-              window.getSelection()?.removeAllRanges();
-              handleSelectAnnotations(docMatches.map((a) => a.id));
-              showToast(`Selected all ${labelForCount(docMatches.length)} in document`);
-            },
-          }
-        : undefined;
+  const runUnifiedSelectAll = useCallback((): boolean => {
+    const mode = viewModeRef.current;
+    const scope = resolveSelectAllScope({
+      viewMode: mode,
+      activeTool,
+      annotations,
+      currentPage,
+    });
+    if (!scope) {
+      return false;
+    }
 
-      if (pageMatches.length > 0) {
-        showToast(
-          `Selected ${labelForCount(pageMatches.length)} on Page ${currentPage}`,
-          expandAction
-        );
-      } else if (docMatches.length > 0) {
-        showToast(`No ${pluralName} on Page ${currentPage}`, expandAction);
-      } else {
-        showToast(`No ${pluralName} in document`);
-      }
-    },
-    [annotations, currentPage, handleSelectAnnotations, showToast]
-  );
+    window.getSelection()?.removeAllRanges();
+
+    if (
+      mode !== 'form' &&
+      activeTool === 'hand' &&
+      scope.allInModeAllPagesIds.length === 0
+    ) {
+      selectAllTextOnCurrentPage();
+      return true;
+    }
+
+    handleSelectAnnotations(scope.primaryIds);
+
+    if (scope.allInModeAllPagesIds.length === 0) {
+      setSelectAllPillState(null);
+      showToast(`No ${scope.modePluralLabel} in document`);
+      return true;
+    }
+
+    setSelectAllPillState({
+      scope,
+      activeStage: 'primary',
+      expectedIds: scope.primaryIds,
+      modeAtTrigger: mode,
+    });
+    return true;
+  }, [
+    activeTool,
+    annotations,
+    currentPage,
+    handleSelectAnnotations,
+    selectAllTextOnCurrentPage,
+    showToast,
+  ]);
 
   const nudgeAnnotationsByArrow = useCallback(
     (
@@ -12281,6 +12287,7 @@ export default function App() {
         focusedFillFormFieldIdRef.current = null;
         setFocusedFillFormFieldId(null);
         setContextMenu(null);
+        setSelectAllPillState(null);
         setSearchOpen(false);
         if (columnSelection !== null || columnSelectMode !== 'none') {
           setColumnSelection(null);
@@ -12480,69 +12487,17 @@ export default function App() {
       }
 
       if (isMod && lowerKey === 'a' && !e.shiftKey) {
-        if (hasBlockingModal || !hasActiveDoc) {
+        if (
+          hasBlockingModal ||
+          !hasActiveDoc ||
+          Boolean(contextMenu) ||
+          isSelectAllBlockedByFocusOrMenu(targetEl, activeEl)
+        ) {
           return;
         }
-        e.preventDefault();
-
-        const CREATION_TOOL_TO_ANNOT_TYPE: Partial<Record<ToolId, AnnotationType>> = {
-          rect: 'rect',
-          oval: 'oval',
-          cloud: 'cloud',
-          line: 'line',
-          arrow: 'arrow',
-          distance: 'distance',
-          textbox: 'textbox',
-          callout: 'callout',
-          typewriter: 'typewriter',
-          highlight: 'highlight',
-          'area-highlight': 'area-highlight',
-          stamp: 'image-stamp',
-          signature: 'signature',
-          checkmark: 'checkmark',
-          'form-textfield': 'form-textfield',
-          'form-checkbox': 'form-checkbox',
-          'form-radio': 'form-radio',
-          'form-dropdown': 'form-dropdown',
-          'form-listbox': 'form-listbox',
-          'form-button': 'form-button',
-        };
-
-        const mappedType = CREATION_TOOL_TO_ANNOT_TYPE[activeTool];
-        if (mappedType) {
-          selectAllAnnotationsScoped(mappedType);
-          return;
-        }
-        if (activeTool === 'annot-select') {
-          selectAllAnnotationsScoped(null);
-          return;
-        }
-        if (activeTool === 'text-select') {
-          selectAllTextOnCurrentPage();
-          return;
-        }
-        if (activeTool === 'hand') {
-          if (hoveredAnnotRef.current?.annotId) {
-            selectAllAnnotationsScoped(null);
-            return;
-          }
-          if (isHoveringPdfTextRef.current) {
-            selectAllTextOnCurrentPage();
-            return;
-          }
-          const pageHasAnnotations = annotations.some(
-            (a) =>
-              a.pageNumber === currentPage &&
-              (viewModeRef.current === 'form' || !isFormFieldType(a.type))
-          );
-          const resolvedTarget: 'annotation' | 'text' =
-            lastHandTargetRef.current ?? (pageHasAnnotations ? 'annotation' : 'text');
-          if (resolvedTarget === 'text') {
-            selectAllTextOnCurrentPage();
-          } else {
-            selectAllAnnotationsScoped(null);
-          }
-          return;
+        const handled = runUnifiedSelectAll();
+        if (handled) {
+          e.preventDefault();
         }
         return;
       }
@@ -12705,7 +12660,8 @@ export default function App() {
     showToast,
     annotations,
     currentPage,
-    selectAllAnnotationsScoped,
+    contextMenu,
+    runUnifiedSelectAll,
     selectAllTextOnCurrentPage,
     numPages,
     pdfDocRevision,
@@ -15873,6 +15829,28 @@ export default function App() {
             passwordPromptResolverRef.current = null;
             resolver?.(null);
           }}
+        />
+      )}
+      {selectAllPillState && (
+        <SelectAllScopePill
+          scope={selectAllPillState.scope}
+          activeStage={selectAllPillState.activeStage}
+          selectedCount={selectedAnnotationIds.length}
+          zIndex={OVERLAY_TIER_Z.TOAST - 5}
+          onExpand={(nextStage, nextIds) => {
+            window.getSelection()?.removeAllRanges();
+            handleSelectAnnotations(nextIds);
+            setSelectAllPillState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    activeStage: nextStage,
+                    expectedIds: nextIds,
+                  }
+                : null
+            );
+          }}
+          onDismiss={() => setSelectAllPillState(null)}
         />
       )}
       <UiSnapSeamOverlay />

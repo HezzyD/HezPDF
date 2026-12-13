@@ -173,6 +173,11 @@ import {
   normalizeToStandardPdfFontFamily,
   toExcelSafeMappingName,
 } from '../utils/styleCapabilities';
+import {
+  DEFAULT_FORM_RECOGNITION_OPTIONS,
+  FormRecognitionOptions,
+  FormRecognitionRequest,
+} from '../utils/formRecognition';
 import { PresetShapePreview } from './PresetShapePreview';
 import { getStampSymbolById, stampColorToRgba } from '../utils/stampSymbols';
 import { StampSymbolSvg } from './StampSymbolSvg';
@@ -226,7 +231,7 @@ interface RibbonToolbarProps {
   deskewRunning?: boolean;
   onToggleSearchBar: () => void;
   searchBarOpen: boolean;
-  onRunFormRecognition: () => void;
+  onRunFormRecognition: (request?: FormRecognitionRequest) => void;
   onOpenSignaturesModal: () => void;
   onOpenStampsModal: () => void;
   onOpenClipboardPopover: () => void;
@@ -1282,6 +1287,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [tabOrderRangeDraft, setTabOrderRangeDraft] = useState('');
   const tabOrderScopeRef = useRef<HTMLDivElement | null>(null);
   const tabOrderScopeMenuRef = useRef<HTMLDivElement | null>(null);
+  const [formRecogOptions, setFormRecogOptions] = useState<FormRecognitionOptions>(() => ({
+    ...DEFAULT_FORM_RECOGNITION_OPTIONS,
+  }));
+  const [formRecogMenuOpen, setFormRecogMenuOpen] = useState(false);
+  const [formRecogMenuPos, setFormRecogMenuPos] = useState<{ top: number; left: number }>({
+    top: 0,
+    left: 0,
+  });
+  const [formRecogRangeDraft, setFormRecogRangeDraft] = useState('');
+  const formRecogWrapRef = useRef<HTMLDivElement | null>(null);
+  const formRecogMenuRef = useRef<HTMLDivElement | null>(null);
 
   const pageCounterRef = useRef<HTMLDivElement | null>(null);
   const nudgeWrapRef = useRef<HTMLDivElement | null>(null);
@@ -1572,7 +1588,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     sigDropOpen ||
     stampDropOpen ||
     quickTagOpen ||
-    tabOrderScopeOpen;
+    tabOrderScopeOpen ||
+    formRecogMenuOpen;
 
   useEffect(() => {
     if (!anyStandardMenuOpen && !snapDropOpen) return;
@@ -1657,6 +1674,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         !tabOrderScopeMenuRef.current?.contains(target)
       ) {
         setTabOrderScopeOpen(false);
+      }
+      if (
+        formRecogMenuOpen &&
+        !formRecogWrapRef.current?.contains(target) &&
+        !formRecogMenuRef.current?.contains(target)
+      ) {
+        setFormRecogMenuOpen(false);
       }
       if (
         formBorderOpen &&
@@ -1831,6 +1855,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setSigDropOpen(false);
         setStampDropOpen(false);
         setTabOrderScopeOpen(false);
+        setFormRecogMenuOpen(false);
       }
     };
 
@@ -1854,6 +1879,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     textColorOpen,
     fieldColorOpen,
     tabOrderScopeOpen,
+    formRecogMenuOpen,
     formBorderOpen,
     formChoicesOpen,
     formFlagsOpen,
@@ -1887,6 +1913,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     setAutoGrowMarginOpen(false);
     setFieldColorOpen(false);
     setTabOrderScopeOpen(false);
+    setFormRecogMenuOpen(false);
     setFormBorderOpen(false);
     setFormChoicesOpen(false);
     if (skipNextStampDropCloseRef.current) {
@@ -4982,57 +5009,72 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </button>
             </RibbonGroup>
 
-            <RibbonGroup label="Page Order">
-              <div className="flex flex-col justify-center gap-1.5 h-[62px]">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[10px] font-semibold text-slate-500 whitespace-nowrap">
-                    This Page:
+            <RibbonGroup
+              label="This Page"
+              title="Page tab order mode (/Tabs). Editing any field manually auto-switches this page to Manual."
+            >
+              <div className="flex items-center gap-2.5 h-[62px]">
+                <div
+                  role="radiogroup"
+                  aria-label="This Page tab order mode"
+                  className="flex flex-col justify-center gap-[2px]"
+                  title="Page tab order mode (/Tabs). Editing any field manually auto-switches this page to Manual."
+                >
+                  <span className="text-[9.5px] font-semibold uppercase tracking-wide text-slate-400 leading-none mb-[1px]">
+                    This Page
                   </span>
-                  <div
-                    role="group"
-                    aria-label="Current page tab order mode"
-                    className="inline-flex rounded border border-slate-300 bg-slate-50 overflow-hidden"
-                    title="Page Tab Order mode (/Tabs): Row (left-to-right), Column (top-to-bottom), or Manual custom sequence"
-                  >
-                    {(
-                      [
-                        { id: 'R', label: 'Row' },
-                        { id: 'C', label: 'Column' },
-                        { id: 'manual', label: 'Manual' },
-                      ] as Array<{ id: PageTabOrderMode; label: string }>
-                    ).map((opt) => {
-                      const active = currentPageTabOrderMode === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
+                  {(
+                    [
+                      {
+                        id: 'R' as const,
+                        label: 'Row',
+                        title: 'Order fields left-to-right, top-to-bottom. Editing any field auto-switches this page to Manual.',
+                      },
+                      {
+                        id: 'C' as const,
+                        label: 'Column',
+                        title: 'Order fields top-to-bottom, left-to-right. Editing any field auto-switches this page to Manual.',
+                      },
+                      {
+                        id: 'manual' as const,
+                        label: 'Manual',
+                        title: 'Use custom manual tab order for this page. Editing any field auto-switches this page to Manual.',
+                      },
+                    ] as Array<{ id: PageTabOrderMode; label: string; title: string }>
+                  ).map((opt) => {
+                    const checked = currentPageTabOrderMode === opt.id;
+                    return (
+                      <label
+                        key={opt.id}
+                        title={opt.title}
+                        className={`flex items-center gap-1.5 text-[10.5px] leading-tight whitespace-nowrap select-none ${
+                          isBusy ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
+                        } ${checked ? 'font-semibold text-indigo-700' : 'font-medium text-slate-700 hover:text-slate-950'}`}
+                      >
+                        <input
+                          type="radio"
+                          name="ribbon-tab-order-page-mode"
+                          value={opt.id}
+                          checked={checked}
                           disabled={isBusy}
-                          onClick={() => onChangeCurrentPageTabOrderMode?.(opt.id)}
-                          className={`px-2.5 h-[24px] text-[11px] font-semibold transition-colors cursor-pointer ${
-                            active
-                              ? 'bg-indigo-600 text-white'
-                              : 'text-slate-700 hover:bg-slate-200/70'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    title="Switch current page to Manual mode and clear all fields on this page to End so you can number cleanly from 1"
-                    onClick={() => onClearCurrentPageTabOrder?.()}
-                    className="inline-flex items-center gap-1 px-2 h-[24px] rounded border border-slate-300 bg-white hover:bg-rose-50 hover:border-rose-300 hover:text-rose-700 text-[10.5px] font-medium text-slate-700 transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <Eraser className="w-3 h-3" />
-                    <span>Clear Page</span>
-                  </button>
+                          onChange={() => onChangeCurrentPageTabOrderMode?.(opt.id)}
+                          className="w-3 h-3 m-0 accent-indigo-600 cursor-pointer shrink-0"
+                        />
+                        <span>{opt.label}</span>
+                      </label>
+                    );
+                  })}
                 </div>
-                <span className="text-[9.5px] text-slate-500 leading-none">
-                  Editing any field auto-switches this page to Manual
-                </span>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  title="Switch current page to Manual mode and clear all fields on this page to End so you can number cleanly from 1"
+                  onClick={() => onClearCurrentPageTabOrder?.()}
+                  className="flex flex-col items-center justify-center gap-1 px-2 h-[54px] rounded border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-300 hover:text-rose-700 text-[10px] font-medium text-slate-700 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-40"
+                >
+                  <Eraser className="w-3.5 h-3.5 shrink-0" />
+                  <span>Clear Page</span>
+                </button>
               </div>
             </RibbonGroup>
 
@@ -5194,56 +5236,46 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               })()}
             </RibbonGroup>
 
-            <RibbonGroup label="Tab Number Badges" isLast>
-              <div className="flex flex-col justify-center gap-1 h-[62px]">
+            <RibbonGroup label="Tab Numbers" isLast>
+              <div
+                role="radiogroup"
+                aria-label="Tab Numbers visibility"
+                className="flex flex-col justify-center gap-1 h-[62px]"
+              >
                 <span className="text-[9.5px] font-semibold uppercase tracking-wide text-slate-400 leading-none">
-                  Tab Number Badges
+                  Tab Numbers
                 </span>
-                <div className="flex flex-col gap-0.5">
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    aria-pressed={!showTabNumbersAlways}
-                    onClick={() => onSetShowTabNumbersAlways?.(false)}
-                    className={`flex items-center gap-1.5 px-2 h-[20px] rounded text-[10.5px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                      !showTabNumbersAlways
-                        ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-300'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                    }`}
+                <div className="flex flex-col gap-1">
+                  <label
+                    className={`flex items-center gap-1.5 text-[10.5px] leading-tight whitespace-nowrap select-none ${
+                      isBusy ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
+                    } ${!showTabNumbersAlways ? 'font-semibold text-indigo-700' : 'font-medium text-slate-700 hover:text-slate-950'}`}
                   >
-                    <span
-                      className={`w-2.5 h-2.5 rounded-full border flex items-center justify-center shrink-0 ${
-                        !showTabNumbersAlways ? 'border-indigo-600' : 'border-slate-400'
-                      }`}
-                    >
-                      {!showTabNumbersAlways && (
-                        <span className="w-1.5 h-1.5 rounded-full bg-indigo-600" />
-                      )}
-                    </span>
-                    <span>Show only in Tab Order tool</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    aria-pressed={showTabNumbersAlways}
-                    onClick={() => onSetShowTabNumbersAlways?.(true)}
-                    className={`flex items-center gap-1.5 px-2 h-[20px] rounded text-[10.5px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                      showTabNumbersAlways
-                        ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-300'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                    }`}
+                    <input
+                      type="radio"
+                      name="ribbon-tab-order-numbers-visibility"
+                      checked={!showTabNumbersAlways}
+                      disabled={isBusy}
+                      onChange={() => onSetShowTabNumbersAlways?.(false)}
+                      className="w-3 h-3 m-0 accent-indigo-600 cursor-pointer shrink-0"
+                    />
+                    <span>Only in Tab Order tool</span>
+                  </label>
+                  <label
+                    className={`flex items-center gap-1.5 text-[10.5px] leading-tight whitespace-nowrap select-none ${
+                      isBusy ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
+                    } ${showTabNumbersAlways ? 'font-semibold text-indigo-700' : 'font-medium text-slate-700 hover:text-slate-950'}`}
                   >
-                    <span
-                      className={`w-2.5 h-2.5 rounded-full border flex items-center justify-center shrink-0 ${
-                        showTabNumbersAlways ? 'border-indigo-600' : 'border-slate-400'
-                      }`}
-                    >
-                      {showTabNumbersAlways && (
-                        <span className="w-1.5 h-1.5 rounded-full bg-indigo-600" />
-                      )}
-                    </span>
-                    <span>Always show in Form mode</span>
-                  </button>
+                    <input
+                      type="radio"
+                      name="ribbon-tab-order-numbers-visibility"
+                      checked={showTabNumbersAlways}
+                      disabled={isBusy}
+                      onChange={() => onSetShowTabNumbersAlways?.(true)}
+                      className="w-3 h-3 m-0 accent-indigo-600 cursor-pointer shrink-0"
+                    />
+                    <span>Always in Form mode</span>
+                  </label>
                 </div>
               </div>
             </RibbonGroup>
@@ -9382,7 +9414,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   className="flex items-center gap-1.5 px-2 h-[19px] rounded bg-indigo-600 text-white hover:bg-indigo-700 active:bg-indigo-800 text-[10.5px] font-semibold leading-none whitespace-nowrap transition-colors cursor-pointer"
                 >
                   <ArrowLeft className="w-3 h-3 shrink-0" />
-                  <span>Return to Fill Form</span>
+                  <span>Back to Fill Form</span>
                 </button>
                 <button
                   type="button"
@@ -9402,7 +9434,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   className="flex items-center gap-1.5 px-2 h-[19px] rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 hover:border-slate-300 active:bg-slate-200/70 disabled:opacity-40 text-[10.5px] font-medium leading-none whitespace-nowrap transition-colors cursor-pointer"
                 >
                   <Layers className="w-3 h-3 shrink-0" />
-                  <span>Exit &amp; Flatten</span>
+                  <span>Flatten &amp; Save As</span>
                 </button>
               </div>
             </RibbonGroup>
@@ -9427,15 +9459,224 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </div>
             </RibbonGroup>
 
-            {/* 3. Form Fields: Form Recognition + two 3-button stacks */}
+            {/* 3. Form Fields: Form Recognition split button + two 3-button stacks */}
             <RibbonGroup label="Form Fields">
-              <LargeRibbonButton
-                icon={<Wand2 className="w-[18px] h-[18px]" />}
-                label="Form Recog."
-                title="Form Field Recognition — Auto-detect fields on page"
-                disabled={isBusy}
-                onClick={onRunFormRecognition}
-              />
+              <div ref={formRecogWrapRef} className="relative shrink-0">
+                <div
+                  className={`flex items-stretch h-[62px] rounded-md border overflow-hidden select-none transition-colors ${
+                    formRecogMenuOpen
+                      ? 'bg-blue-50 border-blue-300 text-blue-700'
+                      : 'border-transparent text-slate-700 hover:border-slate-200'
+                  } ${isBusy ? 'opacity-45' : ''}`}
+                >
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    title="Form Field Recognition — Auto-detect fields on current page"
+                    onClick={() => {
+                      setFormRecogMenuOpen(false);
+                      onRunFormRecognition({
+                        pageScope: 'current',
+                        options: formRecogOptions,
+                      });
+                    }}
+                    className={`flex flex-col items-center justify-center gap-1 px-2 min-w-[54px] text-[11px] font-medium leading-tight transition-colors ${
+                      isBusy
+                        ? 'cursor-not-allowed'
+                        : formRecogMenuOpen
+                        ? 'hover:bg-blue-100/70'
+                        : 'hover:bg-slate-100 hover:text-slate-950'
+                    }`}
+                  >
+                    <Wand2 className="w-[18px] h-[18px]" />
+                    <span className="whitespace-nowrap tracking-[-0.01em]">Form Recog.</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    title="Form Recognition options & page range"
+                    aria-label="Form Recognition options and page range"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!formRecogMenuOpen) {
+                        const anchor = formRecogWrapRef.current || e.currentTarget;
+                        setFormRecogMenuPos(computeFixedPos(anchor, 256));
+                      }
+                      setFormRecogMenuOpen((v) => !v);
+                    }}
+                    className={`flex items-center justify-center w-[18px] border-l transition-colors ${
+                      isBusy
+                        ? 'cursor-not-allowed border-slate-200/70'
+                        : formRecogMenuOpen
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'border-slate-200/70 text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <ChevronDown className="w-3 h-3" />
+                  </button>
+                </div>
+
+                <OverlayPortal id="ribbon-form-recog-popover" open={formRecogMenuOpen}>
+                  {({ zIndex, bringToFront }) => {
+                    const hasAnyCategory =
+                      formRecogOptions.detectTextFields ||
+                      formRecogOptions.detectCheckboxesAndRadios ||
+                      formRecogOptions.detectTableCells;
+                    const totalPages = Math.max(1, numPages);
+                    const runWithScope = (
+                      pageScope: 'current' | 'all' | 'following' | 'custom'
+                    ) => {
+                      if (!hasAnyCategory) return;
+                      if (pageScope === 'custom' && !formRecogRangeDraft.trim()) return;
+                      setFormRecogMenuOpen(false);
+                      onRunFormRecognition({
+                        pageScope,
+                        customRange: pageScope === 'custom' ? formRecogRangeDraft.trim() : undefined,
+                        options: formRecogOptions,
+                      });
+                    };
+
+                    return (
+                      <div
+                        ref={formRecogMenuRef}
+                        onMouseDown={bringToFront}
+                        style={{
+                          top: formRecogMenuPos.top,
+                          left: formRecogMenuPos.left,
+                          zIndex,
+                        }}
+                        className="fixed w-[256px] bg-white border border-slate-200 rounded-lg shadow-xl p-2.5 text-[11px] text-slate-700"
+                      >
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 mb-1.5">
+                          Detect
+                        </div>
+                        <div className="flex flex-col gap-1 mb-2.5">
+                          <label className="flex items-center gap-2 px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={formRecogOptions.detectTextFields}
+                              onChange={(e) =>
+                                setFormRecogOptions((prev) => ({
+                                  ...prev,
+                                  detectTextFields: e.target.checked,
+                                }))
+                              }
+                              className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                            />
+                            <span className="font-medium text-slate-700">Text Fields</span>
+                          </label>
+                          <label className="flex items-center gap-2 px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={formRecogOptions.detectCheckboxesAndRadios}
+                              onChange={(e) =>
+                                setFormRecogOptions((prev) => ({
+                                  ...prev,
+                                  detectCheckboxesAndRadios: e.target.checked,
+                                }))
+                              }
+                              className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                            />
+                            <span className="font-medium text-slate-700">
+                              Checkboxes &amp; Radios
+                            </span>
+                          </label>
+                          <label className="flex items-center gap-2 px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={formRecogOptions.detectTableCells}
+                              onChange={(e) =>
+                                setFormRecogOptions((prev) => ({
+                                  ...prev,
+                                  detectTableCells: e.target.checked,
+                                }))
+                              }
+                              className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                            />
+                            <span className="font-medium text-slate-700">Table Cells</span>
+                          </label>
+                        </div>
+
+                        {!hasAnyCategory && (
+                          <div className="text-[10.5px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1 mb-2">
+                            Select at least one category to detect.
+                          </div>
+                        )}
+
+                        <div className="border-t border-slate-100 pt-2">
+                          <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 mb-1.5">
+                            Run On
+                          </div>
+                          <div className="flex flex-col gap-0.5">
+                            <button
+                              type="button"
+                              disabled={!hasAnyCategory || isBusy}
+                              onClick={() => runWithScope('current')}
+                              className="flex items-center justify-between w-full px-2 py-1.5 rounded text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-slate-700 transition-colors"
+                            >
+                              <span className="font-medium">Current Page</span>
+                              <span className="text-[10px] text-slate-400">Page {currentPage}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!hasAnyCategory || isBusy}
+                              onClick={() => runWithScope('all')}
+                              className="flex items-center justify-between w-full px-2 py-1.5 rounded text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-slate-700 transition-colors"
+                            >
+                              <span className="font-medium">All Pages</span>
+                              <span className="text-[10px] text-slate-400">
+                                {totalPages === 1 ? 'Page 1' : `1–${totalPages}`}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!hasAnyCategory || isBusy}
+                              onClick={() => runWithScope('following')}
+                              className="flex items-center justify-between w-full px-2 py-1.5 rounded text-left hover:bg-blue-50 hover:text-blue-700 disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-slate-700 transition-colors"
+                            >
+                              <span className="font-medium">Following Pages</span>
+                              <span className="text-[10px] text-slate-400">
+                                {currentPage >= totalPages
+                                  ? `Page ${currentPage}`
+                                  : `Pages ${currentPage}–${totalPages}`}
+                              </span>
+                            </button>
+                          </div>
+
+                          <div className="mt-2 pt-2 border-t border-slate-100">
+                            <div className="text-[10.5px] font-medium text-slate-600 mb-1">
+                              Specific Pages
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={formRecogRangeDraft}
+                                onChange={(e) => setFormRecogRangeDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    runWithScope('custom');
+                                  }
+                                }}
+                                placeholder="e.g. 2-5, 8"
+                                className="flex-1 min-w-0 h-7 px-2 rounded border border-slate-200 bg-white text-[11px] text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-400"
+                              />
+                              <button
+                                type="button"
+                                disabled={!hasAnyCategory || isBusy || !formRecogRangeDraft.trim()}
+                                onClick={() => runWithScope('custom')}
+                                className="h-7 px-2.5 rounded bg-blue-600 text-white text-[11px] font-medium hover:bg-blue-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors shrink-0"
+                              >
+                                Run
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }}
+                </OverlayPortal>
+              </div>
               <div className="flex flex-col justify-center gap-0.5 h-[62px]">
                 <SmallRibbonButton
                   icon={<FormInput className="w-3.5 h-3.5" />}
@@ -9635,121 +9876,129 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </div>
             </RibbonGroup>
 
-            {/* 6. In-Form-Mode Quick-Fill Trigger */}
+            {/* 6. Double-Click behavior in Create Form mode */}
             <RibbonGroup
-              label="Fill Trigger"
-              title="Choose how to quick-fill/test form fields while staying in Create Form mode"
+              label="Double-Click"
+              title="Choose what double-clicking a form field does in Create Form mode (Alt+Click always performs the opposite action)"
             >
-              <div className="flex flex-col justify-center gap-1 px-0.5">
-                <div
-                  role="group"
-                  aria-label="Quick-Fill trigger in Create Form mode"
-                  className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100/80 p-0.5"
-                >
-                  {(
-                    [
-                      {
-                        id: 'double-click' as const,
-                        label: 'Double-Click',
-                        title:
-                          'Double-click a form field in Create Form mode to type text, toggle check/radio, pick dropdown/list items, or edit button caption. Open Field Properties via the Properties button or right-click menu.',
-                      },
-                      {
-                        id: 'alt-click' as const,
-                        label: 'Alt+Click',
-                        title:
-                          'Alt+Click a form field to quick-fill/toggle without leaving Create Form mode; double-click opens Field Properties.',
-                      },
-                    ] as const
-                  ).map((item) => {
-                    const isActiveTrigger = formModeEditTrigger === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        title={item.title}
-                        aria-pressed={isActiveTrigger}
-                        onClick={() => onChangeFormModeEditTrigger?.(item.id)}
-                        className={`px-2 py-1 rounded-[5px] text-[10.5px] font-semibold transition-all cursor-pointer select-none whitespace-nowrap ${
-                          isActiveTrigger
-                            ? 'bg-indigo-600 text-white shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900 hover:bg-white/70'
-                        }`}
-                      >
-                        {item.label}
-                      </button>
-                    );
-                  })}
-                </div>
-                <span className="text-[9.5px] text-slate-500 text-center leading-none whitespace-nowrap">
-                  {formModeEditTrigger === 'double-click'
-                    ? 'Fill Trigger: Dbl-click to fill'
-                    : 'Fill Trigger: Alt+Click · Dbl-click = Props'}
+              <div
+                role="radiogroup"
+                aria-label="Double-Click behavior in Create Form mode"
+                className="flex flex-col justify-center gap-[2px] h-[62px] px-0.5"
+              >
+                <span className="text-[9.5px] font-semibold uppercase tracking-wide text-slate-400 leading-none mb-[1px]">
+                  Double-Click
                 </span>
+                {(
+                  [
+                    {
+                      id: 'double-click' as const,
+                      main: 'Test / use field',
+                      sub: 'Alt+Click for Properties',
+                      title:
+                        'Double-click a form field to type text, toggle check/radio, pick dropdown/list items, or edit button caption. Alt+Click opens Field Properties.',
+                    },
+                    {
+                      id: 'alt-click' as const,
+                      main: 'Open Properties',
+                      sub: 'Alt+Click to test / use',
+                      title:
+                        'Double-click a form field to open Field Properties. Alt+Click tests/uses the field right inside Create Form mode.',
+                    },
+                  ] as const
+                ).map((item) => {
+                  const checked = formModeEditTrigger === item.id;
+                  return (
+                    <label
+                      key={item.id}
+                      title={item.title}
+                      className="flex items-start gap-1.5 cursor-pointer select-none whitespace-nowrap"
+                    >
+                      <input
+                        type="radio"
+                        name="ribbon-form-double-click-trigger"
+                        value={item.id}
+                        checked={checked}
+                        onChange={() => onChangeFormModeEditTrigger?.(item.id)}
+                        className="w-3 h-3 mt-[1px] m-0 accent-indigo-600 cursor-pointer shrink-0"
+                      />
+                      <span className="flex flex-col">
+                        <span
+                          className={`text-[10.5px] font-medium leading-[1.15] ${
+                            checked ? 'text-indigo-700 font-semibold' : 'text-slate-700'
+                          }`}
+                        >
+                          {item.main}
+                        </span>
+                        <span className="text-[9px] text-slate-400 leading-[1.1]">
+                          {item.sub}
+                        </span>
+                      </span>
+                    </label>
+                  );
+                })}
               </div>
             </RibbonGroup>
 
-            {/* 7. Non-Form Markups */}
+            {/* 7. Non-Form Annotations */}
             <RibbonGroup
-              label="Non-Form Markups"
-              title="How non-form markups like text, shapes, and highlights behave while editing form fields"
+              label="Non-Form Annotations"
+              title="Controls how non-form annotations like text, shapes, and highlights behave while editing form fields"
               isLast
             >
-              <div className="flex flex-col justify-center gap-1 px-0.5">
-                <div
-                  role="group"
-                  aria-label="How non-form markups like text, shapes, and highlights behave while editing form fields"
-                  className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100/80 p-0.5"
-                >
-                  {(
-                    [
-                      {
-                        mode: 'locked' as const,
-                        label: 'Locked (Dimmed)',
-                        title:
-                          'Non-form markups render at 30% opacity and cannot be clicked, selected, or moved while editing form fields',
-                      },
-                      {
-                        mode: 'dimmed' as const,
-                        label: 'Dimmed (Editable)',
-                        title:
-                          'Non-form markups render at 30% opacity to stay out of the way, but remain selectable and editable',
-                      },
-                      {
-                        mode: 'editable' as const,
-                        label: 'Normal (Editable)',
-                        title:
-                          'Non-form markups render at 100% opacity and remain fully selectable and editable',
-                      },
-                    ] as const
-                  ).map((item) => {
-                    const isActiveMode = formModeOtherMarkupsMode === item.mode;
-                    return (
-                      <button
-                        key={item.mode}
-                        type="button"
-                        title={item.title}
-                        aria-pressed={isActiveMode}
-                        onClick={() => onChangeFormModeOtherMarkupsMode?.(item.mode)}
-                        className={`px-2 py-1 rounded-[5px] text-[10.5px] font-semibold transition-all cursor-pointer select-none whitespace-nowrap ${
-                          isActiveMode
-                            ? 'bg-indigo-600 text-white shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900 hover:bg-white/70'
-                        }`}
-                      >
-                        {item.label}
-                      </button>
-                    );
-                  })}
-                </div>
-                <span className="text-[9.5px] text-slate-500 text-center leading-none whitespace-nowrap">
-                  Non-Form Markups:{' '}
-                  {formModeOtherMarkupsMode === 'locked'
-                    ? '30% opacity, click-through'
-                    : formModeOtherMarkupsMode === 'dimmed'
-                    ? '30% opacity, editable'
-                    : '100% opacity, editable'}
+              <div
+                role="radiogroup"
+                aria-label="Controls how non-form annotations like text, shapes, and highlights behave while editing form fields"
+                className="flex flex-col justify-center gap-[2px] h-[62px] px-0.5"
+              >
+                <span className="text-[9.5px] font-semibold uppercase tracking-wide text-slate-400 leading-none mb-[1px]">
+                  Non-Form Annotations
                 </span>
+                {(
+                  [
+                    {
+                      mode: 'locked' as const,
+                      label: 'Locked (dimmed)',
+                      title:
+                        '30% opacity — non-form annotations cannot be clicked, selected, or moved while editing form fields',
+                    },
+                    {
+                      mode: 'dimmed' as const,
+                      label: 'Dimmed (editable)',
+                      title:
+                        '30% opacity — non-form annotations stay muted but remain selectable and editable',
+                    },
+                    {
+                      mode: 'editable' as const,
+                      label: 'Normal (editable)',
+                      title:
+                        '100% opacity — non-form annotations remain fully visible, selectable, and editable',
+                    },
+                  ] as const
+                ).map((item) => {
+                  const checked = formModeOtherMarkupsMode === item.mode;
+                  return (
+                    <label
+                      key={item.mode}
+                      title={item.title}
+                      className={`flex items-center gap-1.5 text-[10.5px] leading-tight whitespace-nowrap cursor-pointer select-none ${
+                        checked
+                          ? 'font-semibold text-indigo-700'
+                          : 'font-medium text-slate-700 hover:text-slate-950'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="ribbon-non-form-annotations"
+                        value={item.mode}
+                        checked={checked}
+                        onChange={() => onChangeFormModeOtherMarkupsMode?.(item.mode)}
+                        className="w-3 h-3 m-0 accent-indigo-600 cursor-pointer shrink-0"
+                      />
+                      <span>{item.label}</span>
+                    </label>
+                  );
+                })}
               </div>
             </RibbonGroup>
           </>

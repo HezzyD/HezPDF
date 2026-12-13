@@ -428,6 +428,34 @@ export const FormTabOrderOverlay: React.FC<FormTabOrderOverlayProps> = ({
           if (!badge) return null;
           const xPx = field.x * widthPx;
           const yPx = field.y * heightPx;
+          const fieldWidthPx = field.width * widthPx;
+          const fieldHeightPx = field.height * heightPx;
+          const isCompactField =
+            field.type === 'form-checkbox' ||
+            field.type === 'form-radio' ||
+            fieldWidthPx < 24 ||
+            fieldHeightPx < 24;
+          const flipBelow = yPx < 22;
+          const badgeEstWidth = badge.isEnd || badge.label.length >= 3 ? 28 : badge.label.length >= 2 ? 22 : 18;
+          let badgeLeftPx: number;
+          let badgeTopPx: number;
+          if (isCompactField) {
+            // Place just outside the top-left corner so it never covers the checkbox/radio box or mark
+            if (!flipBelow) {
+              badgeLeftPx = Math.max(0, xPx - 2);
+              badgeTopPx = Math.max(0, yPx - 19);
+            } else if (xPx >= badgeEstWidth + 3) {
+              badgeLeftPx = Math.max(0, xPx - badgeEstWidth - 3);
+              badgeTopPx = Math.max(0, yPx);
+            } else {
+              badgeLeftPx = Math.max(0, xPx);
+              badgeTopPx = yPx + fieldHeightPx + 3;
+            }
+          } else {
+            // Standard field: align on same row as field-name pill (above field, or below if near top edge)
+            badgeLeftPx = Math.max(0, xPx);
+            badgeTopPx = flipBelow ? yPx + fieldHeightPx + 3 : Math.max(0, yPx - 19);
+          }
           const isInLiveBox = Boolean(activeSelectedSet?.has(field.id));
           return (
             <div
@@ -447,8 +475,8 @@ export const FormTabOrderOverlay: React.FC<FormTabOrderOverlayProps> = ({
                   : 'bg-indigo-600 text-white border-white/90'
               }`}
               style={{
-                left: `${Math.max(0, xPx - 2)}px`,
-                top: `${Math.max(0, yPx - 14)}px`,
+                left: `${badgeLeftPx}px`,
+                top: `${badgeTopPx}px`,
               }}
             >
               {badge.label}

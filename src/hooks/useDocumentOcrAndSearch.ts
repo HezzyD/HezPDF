@@ -13,6 +13,8 @@ import type {
   PdfDocumentTab,
   SearchMatch,
   ToolId,
+  ToolSnapSettingsMap,
+  ToolStyleMap,
   VectorLineSnapTarget,
 } from '../types/pdf';
 import { getOcrGeometryEngine } from '../utils/ocrEngine';
@@ -23,6 +25,13 @@ import { savePersistedTabState } from '../utils/appHelpers';
 import { getDesktopBridge } from '../utils/desktopBridge';
 import { pageRenderCache } from '../utils/pageRenderCache';
 import { ensurePdfJsDoc, hasActiveDocument } from '../utils/pdfJsLazyLoader';
+import { DEFAULT_STYLE, INITIAL_TOOL_STYLES, isFormFieldType } from '../utils/styleCapabilities';
+import { parseTabOrderPageRange } from '../utils/formTabOrder';
+import {
+  DEFAULT_FORM_RECOGNITION_OPTIONS,
+  FormRecognitionRequest,
+  recognizeFormFieldsOnPage,
+} from '../utils/formRecognition';
 
 export interface DocumentOcrAndSearchDelegates {
   jumpToPage: (
@@ -69,6 +78,8 @@ export interface UseDocumentOcrAndSearchParams {
     updater: PdfAnnotation[] | ((prev: PdfAnnotation[]) => PdfAnnotation[])
   ) => void;
   activeStyle: AnnotationStyle;
+  toolStyles: ToolStyleMap;
+  toolSnapSettings: ToolSnapSettingsMap;
   setActiveTool: React.Dispatch<React.SetStateAction<ToolId>>;
   setIsBusy: React.Dispatch<React.SetStateAction<boolean>>;
   recordHistory: () => void;
@@ -97,6 +108,8 @@ export function useDocumentOcrAndSearch({
   annotations,
   setAnnotations,
   activeStyle,
+  toolStyles,
+  toolSnapSettings,
   setActiveTool,
   setIsBusy,
   recordHistory,
@@ -686,157 +699,144 @@ export function useDocumentOcrAndSearch({
     ]
   );
 
-  // Form Field Recognition: combines native text + OCR text blocks + detected raster lines
-  const handleRunFormRecognition = async () => {
+  // Form Field Recognition: geometry-aware engine reusing snapEngine vector/cell/underscore targets + OCR + raster lines
+  const handleRunFormRecognition = async (request?: FormRecognitionRequest) => {
+    const pageScope = request?.pageScope ?? 'current';
+    const borderlessOversizePct =
+      request?.options?.borderlessOversizePct ??
+      toolSnapSettings['form-checkbox']?.borderlessOversizePct ??
+      toolSnapSettings['form-radio']?.borderlessOversizePct ??
+      DEFAULT_FORM_RECOGNITION_OPTIONS.borderlessOversizePct ??
+      20;
+    const options = {
+      ...DEFAULT_FORM_RECOGNITION_OPTIONS,
+      ...(request?.options || {}),
+      borderlessOversizePct,
+    };
+
+    if (
+      !options.detectTextFields &&
+      !options.detectCheckboxesAndRadios &&
+      !options.detectTableCells
+    ) {
+      showToast('Enable at least one detection category in Form Recognition options.');
+      return;
+    }
+
     const doc = pdfDoc ?? (await ensurePdfJsDoc(activeDocTabId, 'form-field-recognition'));
     if (!doc) return;
+
+    const totalPages = Math.max(1, numPages || doc.numPages);
+    const clampedCurrentPage = Math.max(1, Math.min(totalPages, currentPage));
+    let targetPages: number[];
+    if (pageScope === 'all') {
+      targetPages = Array.from({ length: totalPages }, (_, i) => i + 1);
+    } else if (pageScope === 'following') {
+      targetPages = Array.from(
+        { length: Math.max(0, totalPages - clampedCurrentPage + 1) },
+        (_, i) => clampedCurrentPage + i
+      );
+    } else if (pageScope === 'custom') {
+      targetPages = parseTabOrderPageRange(request?.customRange || '', totalPages);
+    } else {
+      targetPages = [clampedCurrentPage];
+    }
+
+    if (targetPages.length === 0) {
+      showToast('Enter at least one valid page number (e.g. 2-5, 8).');
+      return;
+    }
+
     setIsBusy(true);
     try {
-      const page = await doc.getPage(currentPage);
-      const vp = page.getViewport({ scale: 1 });
-      const textContent = await page.getTextContent();
-
-      const labelRegex =
-        /(name|date|department|email|address|signature|notes|comments|phone|title|company|amount|total|account|id)\s*:?/i;
-      const createdFields: PdfAnnotation[] = [];
-
-      const pushFieldIfNew = (
-        fieldX: number,
-        fieldY: number,
-        fieldW: number,
-        fieldH: number,
-        cleanName: string,
-        suffix: string
-      ) => {
-        const clampedX = Math.max(0.03, Math.min(0.9, fieldX));
-        const clampedY = Math.max(0.03, Math.min(0.95, fieldY));
-        const clampedW = Math.max(0.08, Math.min(0.94 - clampedX, fieldW));
-        const clampedH = Math.max(0.02, Math.min(0.15, fieldH));
-        const duplicate = [...annotations, ...createdFields].some(
-          (a) =>
-            a.type === 'form-textfield' &&
-            a.pageNumber === currentPage &&
-            Math.abs(a.x - clampedX) < 0.03 &&
-            Math.abs(a.y - clampedY) < 0.025
-        );
-        if (!duplicate) {
-          createdFields.push({
-            id: `form-rec-${Date.now()}-${suffix}`,
-            type: 'form-textfield',
-            pageNumber: currentPage,
-            x: clampedX,
-            y: clampedY,
-            width: clampedW,
-            height: clampedH,
-            fieldName: cleanName || `Field_${createdFields.length + 1}`,
-            text: '',
-            style: { ...activeStyle },
-            createdAt: Date.now(),
-          });
+      const usedFieldNames = new Set<string>();
+      const usedMappingNames = new Set<string>();
+      for (const a of annotations) {
+        if (!isFormFieldType(a.type)) continue;
+        if (a.fieldName?.trim()) usedFieldNames.add(a.fieldName.trim().toLowerCase());
+        if (a.formField?.mappingName?.trim()) {
+          usedMappingNames.add(a.formField.mappingName.trim().toLowerCase());
         }
+      }
+
+      const recognitionToolStyles = {
+        textFieldStyle: {
+          ...DEFAULT_STYLE,
+          ...(INITIAL_TOOL_STYLES['form-textfield'] || {}),
+          ...(toolStyles['form-textfield'] || {}),
+        },
+        checkboxStyle: {
+          ...DEFAULT_STYLE,
+          ...(INITIAL_TOOL_STYLES['form-checkbox'] || {}),
+          ...(toolStyles['form-checkbox'] || {}),
+        },
+        radioStyle: {
+          ...DEFAULT_STYLE,
+          ...(INITIAL_TOOL_STYLES['form-radio'] || {}),
+          ...(toolStyles['form-radio'] || {}),
+        },
       };
 
-      // 1. Native PDF text labels
-      textContent.items.forEach((item, idx) => {
-        if (!('str' in item)) return;
-        const str = item.str.trim();
-        if (
-          !/(name|date|department|email|address|signature|notes|comments|phone|title|company)\s*:/i.test(
-            str
-          )
-        ) {
-          return;
+      const createdFields: PdfAnnotation[] = [];
+      for (const p of targetPages) {
+        const page = await doc.getPage(p);
+        const existingPageAnnotations = annotations.filter((a) => a.pageNumber === p);
+        const pageOcr = ocrBlocks.filter((b) => b.pageNumber === p);
+        const rasterLines = detectedLinesByPageRef.current[p] || [];
+
+        const pageFields = await recognizeFormFieldsOnPage({
+          page,
+          pageNumber: p,
+          existingPageAnnotations,
+          usedFieldNames,
+          usedMappingNames,
+          ocrBlocks: pageOcr,
+          rasterLines,
+          toolStyles: recognitionToolStyles,
+          options,
+        });
+        if (pageFields.length > 0) {
+          createdFields.push(...pageFields);
         }
-        const tx = pdfjsLib.Util.transform(vp.transform, item.transform);
-        const h = Math.max(10, Math.hypot(tx[2], tx[3]));
-        const fieldX = Math.max(0.05, Math.min(0.7, tx[4] / vp.width));
-        const fieldY = Math.max(0.05, Math.min(0.92, (tx[5] + 4) / vp.height));
-        const fieldW = Math.min(0.88 - fieldX, Math.max(0.22, (item.width + 80) / vp.width));
-        const fieldH = Math.max(0.026, (h * 1.9) / vp.height);
-        pushFieldIfNew(
-          fieldX,
-          fieldY,
-          fieldW,
-          fieldH,
-          str.replace(/[:_]/g, '').trim(),
-          `nat-${idx}`
-        );
-      });
-
-      // 2. Recognized OCR text labels on scanned pages + nearby raster lines
-      const pageOcr = ocrBlocks.filter((b) => b.pageNumber === currentPage);
-      const rasterLines = (detectedLinesByPageRef.current[currentPage] || []).filter(
-        (l) => l.orientation === 'h'
-      );
-
-      pageOcr.forEach((b, idx) => {
-        const str = b.text.trim();
-        if (!str.endsWith(':') && !labelRegex.test(str)) return;
-        const labelRightPt = (b.x + b.width) * vp.width;
-        const labelMidYPt = (b.y + b.height * 0.5) * vp.height;
-        const labelBotPt = (b.y + b.height) * vp.height;
-
-        // Check for a horizontal raster underline right beside or immediately below the label
-        const adjacentLine = rasterLines.find(
-          (l) =>
-            l.endPt - l.startPt >= 36 &&
-            ((l.startPt >= labelRightPt - 10 && Math.abs(l.posPt - labelBotPt) <= 10) ||
-              (l.startPt >= b.x * vp.width - 12 &&
-                l.posPt > labelMidYPt &&
-                l.posPt <= labelBotPt + 24))
-        );
-
-        if (adjacentLine) {
-          const fxPt = Math.max(adjacentLine.startPt, labelRightPt + 4);
-          const fwPt = Math.max(48, adjacentLine.endPt - fxPt);
-          const fhPt = Math.max(16, b.height * vp.height * 1.4);
-          pushFieldIfNew(
-            fxPt / vp.width,
-            (adjacentLine.posPt - fhPt) / vp.height,
-            fwPt / vp.width,
-            fhPt / vp.height,
-            str.replace(/[:_]/g, '').trim(),
-            `ocr-line-${idx}`
-          );
-        } else if (str.endsWith(':')) {
-          const fx = Math.min(0.75, b.x + b.width + 0.015);
-          const fh = Math.max(0.025, b.height * 1.35);
-          pushFieldIfNew(
-            fx,
-            b.y,
-            Math.max(0.18, 0.88 - fx),
-            fh,
-            str.replace(/[:_]/g, '').trim(),
-            `ocr-${idx}`
-          );
-        }
-      });
-
-      // 3. Standalone horizontal raster lines on scanned forms (long fill-in blanks without matched label)
-      rasterLines.forEach((l, idx) => {
-        const lenPt = l.endPt - l.startPt;
-        if (lenPt < 65) return;
-        const fx = l.startPt / vp.width;
-        const fh = 18 / vp.height;
-        const fy = (l.posPt - 18) / vp.height;
-        const fw = lenPt / vp.width;
-        if (fy < 0.03 || fy > 0.94) return;
-        pushFieldIfNew(fx, fy, fw, fh, `Field_${createdFields.length + 1}`, `rline-${idx}`);
-      });
+      }
 
       if (createdFields.length > 0) {
         recordHistory();
         setAnnotations((prev) => [...prev, ...createdFields]);
         setActiveTool('annot-select');
-        showToast(`Recognized and created ${createdFields.length} interactive form field(s).`);
+
+        let textCount = 0;
+        let checkCount = 0;
+        let radioCount = 0;
+        const pagesWithHits = new Set<number>();
+        for (const f of createdFields) {
+          pagesWithHits.add(f.pageNumber);
+          if (f.type === 'form-checkbox') checkCount += 1;
+          else if (f.type === 'form-radio') radioCount += 1;
+          else textCount += 1;
+        }
+        const parts: string[] = [];
+        if (textCount > 0) parts.push(`${textCount} text`);
+        if (checkCount > 0) parts.push(`${checkCount} checkbox${checkCount === 1 ? '' : 'es'}`);
+        if (radioCount > 0) parts.push(`${radioCount} radio`);
+        const breakdown = parts.length > 0 ? ` (${parts.join(', ')})` : '';
+        const scopeSuffix =
+          targetPages.length === 1
+            ? ` on Page ${targetPages[0]}`
+            : ` across ${pagesWithHits.size} of ${targetPages.length} pages`;
+        showToast(
+          `Recognized ${createdFields.length} field${createdFields.length === 1 ? '' : 's'}${breakdown}${scopeSuffix}.`
+        );
       } else {
         showToast(
-          'No new form field labels or lines detected on this page. Use Text Field to draw manually.'
+          targetPages.length === 1
+            ? `No new form fields detected on Page ${targetPages[0]}. Use Text Field or Checkbox to draw manually.`
+            : `No new form fields detected across ${targetPages.length} pages.`
         );
       }
     } catch (err) {
       console.error('Form field recognition failed:', err);
-      showToast('Could not analyze form fields on this page.');
+      showToast('Could not analyze form fields on this document.');
     } finally {
       setIsBusy(false);
     }
