@@ -1431,14 +1431,13 @@ async function extractPrintedTokensAndInlineMarks(
       for (let i = 0; i < singleUnderscoreTokens.length; i++) {
         if (absorbedIndices.has(i)) continue;
         const u = singleUnderscoreTokens[i];
-        const yTol = Math.max(1.0, u.fontSize * 0.15);
+        const yTol = Math.max(1.5, u.fontSize * 0.22);
         const xTol = Math.max(2.0, u.fontSize * 0.45);
         let matchedSeg: VectorLineSnapTarget | undefined;
         for (let k = 0; k < inlineUnderlineSegments.length; k++) {
           const seg = inlineUnderlineSegments[k];
-          const sameBaseline =
-            Math.abs(u.baselineY - seg.posPt) <= yTol ||
-            (seg.baselineYPt !== undefined && Math.abs(u.baselineY - seg.baselineYPt) <= yTol);
+          const segRefY = seg.baselineYPt ?? seg.posPt;
+          const sameBaseline = Math.abs(u.baselineY - segRefY) <= yTol;
           if (sameBaseline && u.xMin <= seg.endPt + xTol && u.xMax >= seg.startPt - xTol) {
             matchedSeg = seg;
             break;
@@ -1471,7 +1470,7 @@ async function extractPrintedTokensAndInlineMarks(
         const cluster = clusters[c];
         const last = singleUnderscoreTokens[cluster[cluster.length - 1]];
         const maxFont = Math.max(u.fontSize, last.fontSize);
-        const yTol = Math.max(1.0, maxFont * 0.15);
+        const yTol = Math.max(1.5, maxFont * 0.22);
         const xTol = Math.max(2.0, maxFont * 0.45);
         if (Math.abs(u.baselineY - last.baselineY) > yTol) continue;
         let cMinX = Infinity;
@@ -2577,8 +2576,8 @@ export async function recognizeFormFieldsOnPage(
   for (const r of enclosedRects) {
     const w = r.x2 - r.x1;
     const h = r.y2 - r.y1;
-    if (w < 26 || h < 12) continue;
-    if (w <= 24.5 && h <= 24.5) continue;
+    if (w < 22 || h < 8.5) continue;
+    if (w <= 24.5 && h <= 24.5 && w / h >= 0.72 && w / h <= 1.38) continue;
     if (w > pageW * 0.92 && h > pageH * 0.5) continue;
 
     const enclosesSmallerRect = enclosedRects.some(
@@ -2590,7 +2589,7 @@ export async function recognizeFormFieldsOnPage(
         inner.y2 <= r.y2 + 2 &&
         rectArea(inner) < rectArea(r) * 0.85 &&
         inner.x2 - inner.x1 >= 18 &&
-        inner.y2 - inner.y1 >= 10
+        inner.y2 - inner.y1 >= 8.0
     );
     if (enclosesSmallerRect) continue;
 
@@ -2646,6 +2645,7 @@ export async function recognizeFormFieldsOnPage(
     cornerLabel?: string;
     openRect: RectPt;
     fontSizePt: number;
+    isInlineLabeled?: boolean;
   }> = [];
 
   for (const cell of cellCandidates) {
@@ -2718,7 +2718,44 @@ export async function recognizeFormFieldsOnPage(
         filledLabelCells.push({ ...cell, text: cleanLabelToBaseName(labelText) });
       }
     } else {
-      filledLabelCells.push({ ...cell, text: cleanLabelToBaseName(labelText) });
+      // Inline-labeled single-row prompt cell (e.g. "Contract Value: $", "Public Utilities Receipts #:")
+      const minBaseline = Math.min(...cell.tokensInside.map((t) => t.baselineY));
+      const maxBaseline = Math.max(...cell.tokensInside.map((t) => t.baselineY));
+      const maxTokenX = Math.max(...cell.tokensInside.map((t) => t.xMax));
+      const inlineStartX = maxTokenX + 3;
+      const inlineEndX = cell.x2 - 2;
+      const isInlineLabeledPromptCell =
+        cell.h >= 8.5 &&
+        cell.h <= 24 &&
+        cell.w >= 60 &&
+        maxBaseline - minBaseline <= 3 &&
+        /(?:#:|[:$#])\s*$/.test(labelText) &&
+        inlineEndX - inlineStartX >= 36;
+
+      if (isInlineLabeledPromptCell) {
+        const openRect: RectPt = {
+          x1: inlineStartX,
+          y1: cell.y1 + 1,
+          x2: inlineEndX,
+          y2: cell.y2 - 1,
+        };
+        if (
+          !rectOverlapsPrintedTokens(openRect, cell.tokensInside) &&
+          !rectOverlapsPrintedTokens(openRect, nonUnderscoreTokens)
+        ) {
+          fillableCells.push({
+            cell,
+            cornerLabel: cleanLabelToBaseName(labelText),
+            openRect,
+            fontSizePt: Math.max(8, Math.min(12, avgTokenFont || medianFontPt)),
+            isInlineLabeled: true,
+          });
+        } else {
+          filledLabelCells.push({ ...cell, text: cleanLabelToBaseName(labelText) });
+        }
+      } else {
+        filledLabelCells.push({ ...cell, text: cleanLabelToBaseName(labelText) });
+      }
     }
   }
 
@@ -3249,7 +3286,8 @@ export async function recognizeFormFieldsOnPage(
       const openW = openRect.x2 - openRect.x1;
       const openH = openRect.y2 - openRect.y1;
       const isMultiline = openH >= Math.max(28, fontSizePt * 2.2);
-      const cellTextAlign: 'left' | 'center' | 'right' = openW < 90 ? 'center' : 'left';
+      const cellTextAlign: 'left' | 'center' | 'right' =
+        item.isInlineLabeled ? 'left' : openW < 90 ? 'center' : 'left';
       const sectionBanner = findNearestSectionBannerAbove(
         (cell.x1 + cell.x2) * 0.5,
         cell.y1,
@@ -3324,14 +3362,14 @@ export async function recognizeFormFieldsOnPage(
       resolvedLabelBaselineY?: number;
     }
 
-    // Check structural line borders against ALL atomic enclosedRects (w >= 26 && h >= 12)
+    // Check structural line borders against ALL atomic enclosedRects (w >= 22 && h >= 8.5)
     // in addition to claimedStructuralRects so container/mixed-content box edges never spawn text fields.
     const cellEdgeRects: RectPt[] = [
       ...claimedStructuralRects,
-      ...enclosedRects.filter((r) => r.x2 - r.x1 >= 26 && r.y2 - r.y1 >= 12),
+      ...enclosedRects.filter((r) => r.x2 - r.x1 >= 22 && r.y2 - r.y1 >= 8.5),
     ];
 
-    const lineCandidates: LineCandidate[] = [];
+    const rawLineCandidates: LineCandidate[] = [];
 
     for (const h of structuralHLines) {
       const len = h.endPt - h.startPt;
@@ -3348,7 +3386,7 @@ export async function recognizeFormFieldsOnPage(
         return overlapX >= Math.min(len, r.x2 - r.x1) * 0.65;
       });
       if (isCellEdge) continue;
-      lineCandidates.push({
+      rawLineCandidates.push({
         startPt: h.startPt,
         endPt: h.endPt,
         posPt: h.posPt,
@@ -3362,7 +3400,7 @@ export async function recognizeFormFieldsOnPage(
     for (const u of underscoreLines) {
       const len = u.endPt - u.startPt;
       if (len < 18) continue;
-      lineCandidates.push({
+      rawLineCandidates.push({
         startPt: u.startPt,
         endPt: u.endPt,
         posPt: u.baselineYPt !== undefined ? u.baselineYPt + (u.fontSizePt || 10) * 0.12 : u.posPt,
@@ -3372,6 +3410,54 @@ export async function recognizeFormFieldsOnPage(
         baselineYPt: u.baselineYPt,
         thicknessPt: u.thicknessPt,
       });
+    }
+
+    // Clip/split Stage 2 writing lines at structural vertical dividers crossing the row
+    // so a Stage 2 writing-line field never crosses a vertical border.
+    const lineCandidates: LineCandidate[] = [];
+    for (const cand of rawLineCandidates) {
+      const rawDividers = structuralVLines
+        .filter(
+          (vl) =>
+            vl.startPt <= cand.posPt + 2 &&
+            vl.endPt >= cand.posPt - 10 &&
+            vl.posPt > cand.startPt + 6 &&
+            vl.posPt < cand.endPt - 6
+        )
+        .map((vl) => vl.posPt)
+        .sort((a, b) => a - b);
+
+      if (rawDividers.length === 0) {
+        lineCandidates.push(cand);
+        continue;
+      }
+
+      const dividers: number[] = [];
+      for (const x of rawDividers) {
+        if (dividers.length === 0 || x - dividers[dividers.length - 1] > 2) {
+          dividers.push(x);
+        }
+      }
+
+      let curStart = cand.startPt;
+      for (const divX of dividers) {
+        const subEnd = divX - 1.5;
+        if (subEnd - curStart >= 18) {
+          lineCandidates.push({
+            ...cand,
+            startPt: curStart,
+            endPt: subEnd,
+          });
+        }
+        curStart = divX + 1.5;
+      }
+      if (cand.endPt - curStart >= 18) {
+        lineCandidates.push({
+          ...cand,
+          startPt: curStart,
+          endPt: cand.endPt,
+        });
+      }
     }
 
     // Sort top-to-bottom, left-to-right
@@ -3724,30 +3810,44 @@ export async function recognizeFormFieldsOnPage(
       };
 
       let nearbyFontPt = Math.max(8, Math.min(13, resolveStage2BaseFontPt()));
+      const adjLabelBaselineY = cand.isUnderscore
+        ? null
+        : (resolveVectorLineLabelBaselineY(lineStart, lineEnd, cand) ??
+          cand.resolvedLabelBaselineY ??
+          null);
+      const probeTargetBaselineY = resolveWritingLineTargetBaselineY(
+        cand,
+        nearbyFontPt,
+        toolStyles.textFieldStyle.fontFamily,
+        toolStyles.textFieldStyle.fontWeight,
+        toolStyles.textFieldStyle.fontStyle,
+        adjLabelBaselineY
+      );
 
-      // Check vertical bare-core clearance from cand.posPt up to any printed text token or existing field bare text core
-      // directly overlapping [lineStart, lineEnd] above the line. Keep standard padding and ONLY lower nearbyFontPt
-      // when the bare font height itself would collide.
-      let availCoreH = Infinity;
+      // Check vertical cap-height clearance from targetBaselineY up to any printed text token's ink bottom
+      // (t.baselineY + t.fontSize * 0.15) or existing field text ink bottom overlapping [lineStart, lineEnd].
+      // Only shrink nearbyFontPt when actual cap height (fontPt * 0.72) genuinely collides with ink above.
+      let availCapH = Infinity;
       for (const t of nonUnderscoreTokens) {
         const ovX = Math.min(lineEnd, t.xMax) - Math.max(lineStart, t.xMin);
         if (ovX < 3) continue;
         // Ignore tokens on the same baseline (already handled by tokensOnLine) or below the line
-        if (cand.posPt - t.baselineY <= 6) continue;
-        if (t.yMax >= cand.posPt) continue;
-        const clearance = cand.posPt - t.yMax;
-        if (clearance < availCoreH) availCoreH = clearance;
+        if (probeTargetBaselineY - t.baselineY <= 6) continue;
+        const tokenInkBottomY = t.baselineY + t.fontSize * 0.15;
+        if (tokenInkBottomY >= probeTargetBaselineY) continue;
+        const capClearance = probeTargetBaselineY - tokenInkBottomY;
+        if (capClearance < availCapH) availCapH = capClearance;
       }
       for (const core of placedTextFieldCores) {
         const ovX = Math.min(lineEnd, core.x2) - Math.max(lineStart, core.x1);
         if (ovX < 3) continue;
         // Ignore same-line duplicates so canPlaceRect skips them cleanly
-        if (core.y2 >= cand.posPt - 3) continue;
-        const clearance = cand.posPt - core.y2;
-        if (clearance < availCoreH) availCoreH = clearance;
+        if (core.y2 >= probeTargetBaselineY - 3) continue;
+        const capClearance = probeTargetBaselineY - core.y2;
+        if (capClearance < availCapH) availCapH = capClearance;
       }
-      if (availCoreH < nearbyFontPt) {
-        nearbyFontPt = Math.max(6, Math.floor(availCoreH));
+      if (availCapH < nearbyFontPt * 0.72) {
+        nearbyFontPt = Math.max(6, Math.floor(availCapH / 0.72));
       }
 
       const textFieldBorderWidthPt = getEffectiveFieldBorderWidthPt(toolStyles.textFieldStyle);
@@ -3759,11 +3859,6 @@ export async function recognizeFormFieldsOnPage(
         calibratedHeightPt,
         textFieldBorderWidthPt
       );
-      const adjLabelBaselineY = cand.isUnderscore
-        ? null
-        : (resolveVectorLineLabelBaselineY(lineStart, lineEnd, cand) ??
-          cand.resolvedLabelBaselineY ??
-          null);
       const targetBaselineY = resolveWritingLineTargetBaselineY(
         cand,
         nearbyFontPt,
@@ -3782,13 +3877,13 @@ export async function recognizeFormFieldsOnPage(
         y2: fieldY2,
       };
 
-      // Guard against cutting through printed words on this writing band (check bare core band so standard top padding
-      // touching the row above does not falsely trim or drop tightly stacked rows).
+      // Guard against cutting through printed words on this writing band (check actual cap-height core band
+      // so standard top padding touching the row above does not falsely trim or drop tightly stacked rows).
       const bareCoreRect = (r: RectPt): RectPt => ({
         x1: r.x1,
-        y1: Math.max(2, targetBaselineY - nearbyFontPt),
+        y1: Math.max(2, targetBaselineY - nearbyFontPt * 0.72),
         x2: r.x2,
-        y2: Math.min(pageH - 2, targetBaselineY + baselineOffsetFromBottomPt * 0.5),
+        y2: Math.min(pageH - 2, targetBaselineY + nearbyFontPt * 0.15),
       });
       const overlappingText = findOverlappingPrintedTokens(bareCoreRect(fieldRect));
       if (overlappingText.length > 0) {
@@ -3929,9 +4024,9 @@ export async function recognizeFormFieldsOnPage(
       reserveRect(fieldRect);
       placedTextFieldCores.push({
         x1: fieldRect.x1,
-        y1: Math.max(2, cand.posPt - nearbyFontPt),
+        y1: Math.max(2, targetBaselineY - nearbyFontPt * 0.72),
         x2: fieldRect.x2,
-        y2: cand.posPt,
+        y2: Math.min(pageH - 2, targetBaselineY + nearbyFontPt * 0.15),
       });
       const annot: PdfAnnotation = {
         id: `form-rec-${createdAtBase}-${pageNumber}-txt-${seqId++}`,
