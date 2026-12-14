@@ -205,6 +205,7 @@ import {
   DEFAULT_STYLE,
   DEFAULT_TOOL_PRESETS,
   INITIAL_TOOL_STYLES,
+  filterStylePatchForType,
   getLockedPresetForTool,
   getPresetTargetBucketTool,
   formatToolOrTypeLabel,
@@ -11765,6 +11766,75 @@ export default function App() {
     ]
   );
 
+  const handleRevertToolStyleToActivePreset = useCallback(
+    (tool: ToolId) => {
+      if (
+        tool !== 'typewriter' &&
+        tool !== 'textbox' &&
+        tool !== 'callout' &&
+        tool !== 'form-textfield' &&
+        tool !== 'form-dropdown' &&
+        tool !== 'form-listbox' &&
+        tool !== 'form-button'
+      ) {
+        return;
+      }
+      const list = getPresetsForTool(tool, toolPresets);
+      const savedId = toolActivePresets[tool];
+      const lockedPreset = getLockedPresetForTool(tool);
+      const preset =
+        (savedId ? list.find((p) => p.id === savedId) : undefined) ??
+        (lockedPreset ? list.find((p) => p.id === lockedPreset.id) ?? lockedPreset : undefined);
+      if (!preset) return;
+
+      const patch: Partial<AnnotationStyle> = {
+        strokeColor: preset.borderColor,
+        fillColor: preset.fillColor,
+      };
+      if (preset.borderOpacity !== undefined) {
+        patch.borderOpacity = preset.borderOpacity;
+      }
+      if (preset.fillOpacity !== undefined) {
+        patch.fillOpacity = preset.fillOpacity;
+      }
+      if (isTextOrMarkColorCapable(tool)) {
+        const resolvedTextColor = preset.textColor ?? preset.overrideValues?.textColor;
+        if (resolvedTextColor !== undefined) {
+          patch.textColor = resolvedTextColor;
+        }
+        patch.textOpacity = preset.textOpacity ?? preset.overrideValues?.textOpacity ?? 1;
+      }
+      if (preset.saveMoreOptions) {
+        preset.overrideKeys.forEach((key) => {
+          const val = preset.overrideValues[key];
+          if (val !== undefined) {
+            (patch as Record<string, unknown>)[key] = val;
+          }
+        });
+      }
+
+      setToolStyles((prev) => {
+        let validPatch = filterStylePatchForType(tool, patch);
+        if (
+          isFormFieldType(tool) &&
+          validPatch.strokeColor === 'transparent' &&
+          validPatch.borderOpacity === undefined
+        ) {
+          validPatch = { ...validPatch, borderOpacity: 0 };
+        }
+        const keys = Object.keys(validPatch) as Array<keyof AnnotationStyle>;
+        if (keys.length === 0) return prev;
+        const base = prev[tool] || DEFAULT_STYLE;
+        const hasDiff = keys.some((k) => base[k] !== validPatch[k]);
+        if (!hasDiff) return prev;
+        const next = { ...prev, [tool]: { ...base, ...validPatch } };
+        persistToolStylesForMode(next);
+        return next;
+      });
+    },
+    [toolPresets, toolActivePresets, setToolStyles, persistToolStylesForMode]
+  );
+
   const handleUpdatePreset = useCallback(
     (presetId: string, patch: Partial<FormatPreset>) => {
       if (getLockedPresetForTool(presetScopeTool)?.id === presetId) return;
@@ -13876,7 +13946,7 @@ export default function App() {
         onOpenFormFieldPropertiesModal={(annotId) => setFormFieldPropsAnnotId(annotId)}
         onRequestApplyFormTextFormattingToAll={(annotId) => setApplyToAllFormTextSourceId(annotId)}
         activeStyle={activeStyle}
-        onUpdateStyle={(patch) => handleUpdateStyle(patch)}
+        onUpdateStyle={(patch, options) => handleUpdateStyle(patch, options)}
         toolCapLinkSettings={toolCapLinkSettings}
         onUpdateToolCapLinkSettings={handleUpdateToolCapLinkSettings}
         symbolAlignments={symbolAlignments}
@@ -14656,6 +14726,7 @@ export default function App() {
                                 onDebugCanvasPick={handleDebugCanvasPick}
                                 onSelectAnnotations={handleSelectAnnotations}
                                 onAddAnnotation={handleAddAnnotation}
+                                onRevertToolStyleToActivePreset={handleRevertToolStyleToActivePreset}
                                 onUpdateAnnotation={handleUpdateAnnotation}
                                 onBatchUpdateAnnotations={handleBatchUpdateAnnotations}
                                 onNudgeAnnotation={handleNudgeSingleAnnotation}

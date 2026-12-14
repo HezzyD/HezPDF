@@ -415,6 +415,7 @@ export interface PdfPageCanvasProps {
   onDebugCanvasPick: (pageNumber: number, xPt: number, yPt: number) => void;
   onSelectAnnotations: (ids: string[]) => void;
   onAddAnnotation: (annot: PdfAnnotation) => void;
+  onRevertToolStyleToActivePreset?: (tool: ToolId) => void;
   onUpdateAnnotation: (
     id: string,
     patch: Partial<PdfAnnotation>,
@@ -4348,6 +4349,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onDebugCanvasPick,
   onSelectAnnotations,
   onAddAnnotation,
+  onRevertToolStyleToActivePreset,
   onUpdateAnnotation,
   onBatchUpdateAnnotations,
   onNudgeAnnotation,
@@ -13351,6 +13353,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             createdAt: Date.now(),
           };
           onAddAnnotation(newAnnot);
+          if (
+            drawDraft.tool === 'textbox' ||
+            drawDraft.tool === 'callout' ||
+            drawDraft.tool === 'form-textfield' ||
+            drawDraft.tool === 'form-dropdown' ||
+            drawDraft.tool === 'form-listbox' ||
+            drawDraft.tool === 'form-button'
+          ) {
+            onRevertToolStyleToActivePreset?.(drawDraft.tool);
+          }
           onSelectAnnotations([id]);
           if (drawDraft.tool === 'textbox' || drawDraft.tool === 'callout') {
             setEditingAnnotId(id);
@@ -13378,6 +13390,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     globalSnapEnabled,
     measureSettings,
     onAddAnnotation,
+    onRevertToolStyleToActivePreset,
     onBatchUpdateAnnotations,
     onBeginAnnotationEdit,
     onCommitStampSize,
@@ -13729,6 +13742,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         createdAt: Date.now(),
       });
       onConsumePendingTypewriterText();
+      onRevertToolStyleToActivePreset?.('typewriter');
       onSelectAnnotations([id]);
       setEditingAnnotId(id);
       return;
