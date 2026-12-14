@@ -181,6 +181,9 @@ export interface UseAnnotationActionsParams {
   setLockedTool: React.Dispatch<React.SetStateAction<ToolId | null>>;
   setLastCreationTool: React.Dispatch<React.SetStateAction<ToolId | null>>;
   setActiveTab: React.Dispatch<React.SetStateAction<RibbonTab>>;
+  getNonContextualFallbackTab: () => RibbonTab;
+  dismissContextualTab: () => void;
+  onAutoUnlockOtherMarkupsForTool?: (tool: ToolId | AnnotationType) => void;
   activeStyle: AnnotationStyle;
   setToolStyles: React.Dispatch<React.SetStateAction<ToolStyleMap>>;
   persistToolStylesForMode: (styles: ToolStyleMap, mode?: DocumentViewMode) => void;
@@ -247,6 +250,9 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     setLockedTool,
     setLastCreationTool,
     setActiveTab,
+    getNonContextualFallbackTab,
+    dismissContextualTab,
+    onAutoUnlockOtherMarkupsForTool,
     activeStyle,
     setToolStyles,
     persistToolStylesForMode,
@@ -448,11 +454,11 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       } else if (nextSelected.length > 1) {
         setActiveTab('align');
       } else if (lockedToolRef.current === null) {
-        const fallbackTab: RibbonTab = isFormMode ? 'forms' : 'home';
-        setActiveTab((prev) => (prev === 'format' || prev === 'align' ? fallbackTab : prev));
+        dismissContextualTab();
       }
     },
     [
+      dismissContextualTab,
       lockedToolRef,
       savedTextPopulatedAnnotIdRef,
       setActiveTab,
@@ -1219,10 +1225,11 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       } else if (filteredIds.length > 1) {
         setActiveTab('align');
       } else if (prevCount > 0 && lockedTool === null) {
-        setActiveTab('home');
+        dismissContextualTab();
       }
     },
     [
+      dismissContextualTab,
       lockedTool,
       savedTextPopulatedAnnotIdRef,
       selectedAnnotationIds.length,
@@ -1235,6 +1242,9 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const handleAddAnnotation = useCallback(
     (annot: PdfAnnotation) => {
+      if (viewModeRef.current === 'form' && !isFormFieldType(annot.type)) {
+        onAutoUnlockOtherMarkupsForTool?.(annot.type);
+      }
       recordHistory();
       setAnnotations((prev) => [...prev, annot]);
       setActiveTab('format');
@@ -1248,11 +1258,13 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     [
       activeTool,
       lockedTool,
+      onAutoUnlockOtherMarkupsForTool,
       recordHistory,
       setActiveTab,
       setActiveTool,
       setAnnotations,
       setLastCreationTool,
+      viewModeRef,
     ]
   );
 
@@ -1536,11 +1548,20 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         setSavedTextSelectionResetNonce((n) => n + 1);
       }
       commitAnnotationsEdit((prev) => prev.filter((a) => !idSet.has(a.id)));
-      setSelectedAnnotationIds((prev) => prev.filter((id) => !idSet.has(id)));
+      const remainingSelected = selectedAnnotationIdsRef.current.filter((id) => !idSet.has(id));
+      setSelectedAnnotationIds(remainingSelected);
+      if (remainingSelected.length === 1) {
+        setActiveTab('format');
+      } else if (remainingSelected.length === 0 && lockedToolRef.current === null) {
+        dismissContextualTab();
+      }
     },
     [
       commitAnnotationsEdit,
+      dismissContextualTab,
+      lockedToolRef,
       savedTextPopulatedAnnotIdRef,
+      setActiveTab,
       setSavedTextSelectionResetNonce,
       setSelectedAnnotationIds,
       viewModeRef,
@@ -1562,10 +1583,10 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     (id: string) => {
       handleDeleteAnnotations([id]);
       if (lockedToolRef.current === null && selectedAnnotationIdsRef.current.length <= 1) {
-        setActiveTab(viewModeRef.current === 'form' ? 'forms' : 'home');
+        dismissContextualTab();
       }
     },
-    [handleDeleteAnnotations, lockedToolRef, setActiveTab, viewModeRef]
+    [dismissContextualTab, handleDeleteAnnotations, lockedToolRef]
   );
 
   const handleCanvasAnnotationContextMenu = useCallback(
@@ -2403,7 +2424,8 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       setPendingTypewriterText(san.text);
       setActiveTool('typewriter');
       setLastCreationTool('typewriter');
-      setActiveTab('home');
+      onAutoUnlockOtherMarkupsForTool?.('typewriter');
+      setActiveTab(getNonContextualFallbackTab());
       showToast(
         notice
           ? `${notice} — click anywhere on the PDF to place.`
@@ -2411,6 +2433,8 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       );
     },
     [
+      getNonContextualFallbackTab,
+      onAutoUnlockOtherMarkupsForTool,
       setActiveTab,
       setActiveTool,
       setLastCreationTool,
@@ -2562,7 +2586,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       if (isCut) {
         const cutCount = clones.length;
         handleDeleteAnnotations(effectiveSelectedAnnotations.map((a) => a.id));
-        if (lockedTool === null) setActiveTab('home');
+        if (lockedTool === null) dismissContextualTab();
         setContextMenu(null);
         showToast(`Cut ${cutCount} annotation${cutCount > 1 ? 's' : ''}.`);
       } else {
@@ -2572,13 +2596,13 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     },
     [
       activeDocTabId,
+      dismissContextualTab,
       pdfDocRevision,
       textSelectCopyFormat,
       selectedAnnotations,
       lockedTool,
       handleDeleteAnnotations,
       pushClipboardItem,
-      setActiveTab,
       viewModeRef,
       setContextMenu,
       showToast,

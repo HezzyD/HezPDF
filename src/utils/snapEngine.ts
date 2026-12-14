@@ -1226,6 +1226,9 @@ export function buildPageSnapTargetsFromData(params: {
     descenderY: number;
     ascenderY: number;
     fontSize: number;
+    isSingleUnderscore?: boolean;
+    singleUnderscorePosPt?: number;
+    singleUnderscoreThicknessPt?: number;
   }> = [];
   const lineEquivRuns: Array<{
     posPt: number;
@@ -1335,6 +1338,17 @@ export function buildPageSnapTargetsFromData(params: {
         const topRatio = measureCapHeightRatio(seg.text, item.fontName, styleInfo, isBold);
         const ascenderY = baselineY - topRatio * fontSize;
         const descenderY = baselineY + descentRatio * fontSize;
+        const isSingleUnderscore = /^[_＿]$/.test(seg.text.trim());
+        const singleUnderscoreMetrics = isSingleUnderscore
+          ? measureLineEquivalentMetrics(
+              seg.text,
+              baselineY,
+              fontSize,
+              item.fontName,
+              styleInfo,
+              isBold
+            )
+          : undefined;
 
         rawTextRuns.push({
           xMin: seg.xMin,
@@ -1343,6 +1357,9 @@ export function buildPageSnapTargetsFromData(params: {
           descenderY,
           ascenderY,
           fontSize,
+          isSingleUnderscore,
+          singleUnderscorePosPt: singleUnderscoreMetrics?.posPt,
+          singleUnderscoreThicknessPt: singleUnderscoreMetrics?.thicknessPt,
         });
 
         textChunks.push({
@@ -1351,6 +1368,138 @@ export function buildPageSnapTargetsFromData(params: {
           topYPt: ascenderY,
           bottomYPt: descenderY,
         });
+      }
+    }
+
+    // Absorb single-underscore ("_") prose runs sitting on the same baseline and touching/overlapping
+    // an existing line-equivalent run (or another single-underscore run) so split leading underscores
+    // expand the underline span instead of polluting prose textLines / textChunks.
+    const singleUnderscoreIndices: number[] = [];
+    for (let i = 0; i < rawTextRuns.length; i++) {
+      if (rawTextRuns[i].isSingleUnderscore) {
+        singleUnderscoreIndices.push(i);
+      }
+    }
+    if (singleUnderscoreIndices.length > 0) {
+      const absorbedRunIndices = new Set<number>();
+
+      // Pass 1: Fixed-point absorb into existing lineEquivRuns
+      let absorbedAny = true;
+      while (absorbedAny) {
+        absorbedAny = false;
+        for (const idx of singleUnderscoreIndices) {
+          if (absorbedRunIndices.has(idx)) continue;
+          const run = rawTextRuns[idx];
+          const yTol = Math.max(0.75, run.fontSize * 0.12);
+          const xTol = Math.max(2.0, run.fontSize * 0.45);
+          let matchedLe: (typeof lineEquivRuns)[number] | undefined;
+          for (let k = 0; k < lineEquivRuns.length; k++) {
+            const le = lineEquivRuns[k];
+            if (
+              Math.abs(run.baselineY - le.baselineYPt) <= yTol &&
+              run.xMin <= le.endPt + xTol &&
+              run.xMax >= le.startPt - xTol
+            ) {
+              matchedLe = le;
+              break;
+            }
+          }
+          if (matchedLe) {
+            matchedLe.startPt = Math.min(matchedLe.startPt, run.xMin);
+            matchedLe.endPt = Math.max(matchedLe.endPt, run.xMax);
+            matchedLe.fontSize = Math.max(matchedLe.fontSize, run.fontSize);
+            if (run.singleUnderscoreThicknessPt !== undefined) {
+              matchedLe.thicknessPt = Math.max(
+                matchedLe.thicknessPt,
+                run.singleUnderscoreThicknessPt
+              );
+            }
+            absorbedRunIndices.add(idx);
+            absorbedAny = true;
+          }
+        }
+      }
+
+      // Pass 2: Promote pairs/chains of touching single-underscore runs on the same baseline
+      const remainingIndices = singleUnderscoreIndices
+        .filter((idx) => !absorbedRunIndices.has(idx))
+        .sort(
+          (a, b) =>
+            rawTextRuns[a].baselineY - rawTextRuns[b].baselineY ||
+            rawTextRuns[a].xMin - rawTextRuns[b].xMin
+        );
+      const clusters: number[][] = [];
+      for (const idx of remainingIndices) {
+        const run = rawTextRuns[idx];
+        let joinedCluster: number[] | undefined;
+        for (let c = clusters.length - 1; c >= 0; c--) {
+          const cluster = clusters[c];
+          const last = rawTextRuns[cluster[cluster.length - 1]];
+          const maxFont = Math.max(run.fontSize, last.fontSize);
+          const yTol = Math.max(0.75, maxFont * 0.12);
+          const xTol = Math.max(2.0, maxFont * 0.45);
+          if (Math.abs(run.baselineY - last.baselineY) > yTol) continue;
+          let cMinX = Infinity;
+          let cMaxX = -Infinity;
+          for (const mIdx of cluster) {
+            if (rawTextRuns[mIdx].xMin < cMinX) cMinX = rawTextRuns[mIdx].xMin;
+            if (rawTextRuns[mIdx].xMax > cMaxX) cMaxX = rawTextRuns[mIdx].xMax;
+          }
+          if (run.xMin <= cMaxX + xTol && run.xMax >= cMinX - xTol) {
+            joinedCluster = cluster;
+            break;
+          }
+        }
+        if (joinedCluster) {
+          joinedCluster.push(idx);
+        } else {
+          clusters.push([idx]);
+        }
+      }
+      for (const cluster of clusters) {
+        if (cluster.length < 2) continue;
+        let startPt = Infinity;
+        let endPt = -Infinity;
+        let fontSize = 0;
+        let baselineSum = 0;
+        let posPtSum = 0;
+        let thicknessPt = 1;
+        for (const idx of cluster) {
+          const r = rawTextRuns[idx];
+          startPt = Math.min(startPt, r.xMin);
+          endPt = Math.max(endPt, r.xMax);
+          fontSize = Math.max(fontSize, r.fontSize);
+          baselineSum += r.baselineY;
+          posPtSum += r.singleUnderscorePosPt ?? r.baselineY + r.fontSize * 0.12;
+          thicknessPt = Math.max(thicknessPt, r.singleUnderscoreThicknessPt ?? 1);
+          absorbedRunIndices.add(idx);
+        }
+        const avgPosPt = posPtSum / cluster.length;
+        const avgBaselineY = baselineSum / cluster.length;
+        if (avgPosPt >= 0 && avgPosPt <= pageH && endPt - startPt >= 1) {
+          lineEquivRuns.push({
+            posPt: avgPosPt,
+            startPt,
+            endPt,
+            fontSize,
+            baselineYPt: avgBaselineY,
+            thicknessPt,
+          });
+        }
+      }
+
+      if (absorbedRunIndices.size > 0) {
+        let writeIdx = 0;
+        for (let readIdx = 0; readIdx < rawTextRuns.length; readIdx++) {
+          if (absorbedRunIndices.has(readIdx)) continue;
+          if (writeIdx !== readIdx) {
+            rawTextRuns[writeIdx] = rawTextRuns[readIdx];
+            textChunks[writeIdx] = textChunks[readIdx];
+          }
+          writeIdx++;
+        }
+        rawTextRuns.length = writeIdx;
+        textChunks.length = writeIdx;
       }
     }
 
@@ -2546,6 +2695,140 @@ export async function extractPageDebugData(
         });
       }
     }
+
+    // Mirror buildPageSnapTargetsFromData: absorb single-underscore ("_") prose items adjacent
+    // to a line-equivalent span (or touching another single-underscore on the same baseline).
+    const debugSingleUnderscoreIndices: number[] = [];
+    for (let i = 0; i < textItems.length; i++) {
+      const ti = textItems[i];
+      if (ti.classification === 'prose' && /^[_＿]$/.test(ti.str.trim())) {
+        debugSingleUnderscoreIndices.push(i);
+      }
+    }
+    if (debugSingleUnderscoreIndices.length > 0) {
+      const removedDebugIndices = new Set<number>();
+
+      let mergedAny = true;
+      while (mergedAny) {
+        mergedAny = false;
+        for (const idx of debugSingleUnderscoreIndices) {
+          if (removedDebugIndices.has(idx)) continue;
+          const u = textItems[idx];
+          const yTol = Math.max(0.75, u.fontSizePt * 0.12);
+          const xTol = Math.max(2.0, u.fontSizePt * 0.45);
+          let matchedLe: DebugTextItemInfo | undefined;
+          for (let k = 0; k < textItems.length; k++) {
+            if (removedDebugIndices.has(k)) continue;
+            const le = textItems[k];
+            if (le.classification !== 'line-equivalent') continue;
+            if (
+              Math.abs(u.baselineYPt - le.baselineYPt) <= yTol &&
+              u.xMinPt <= le.xMaxPt + xTol &&
+              u.xMaxPt >= le.xMinPt - xTol
+            ) {
+              matchedLe = le;
+              break;
+            }
+          }
+          if (matchedLe) {
+            const isLeading = u.xMinPt < matchedLe.xMinPt;
+            matchedLe.xMinPt = Math.min(matchedLe.xMinPt, u.xMinPt);
+            matchedLe.xMaxPt = Math.max(matchedLe.xMaxPt, u.xMaxPt);
+            matchedLe.str = isLeading
+              ? `${u.str.trim()}${matchedLe.str}`
+              : `${matchedLe.str}${u.str.trim()}`;
+            removedDebugIndices.add(idx);
+            mergedAny = true;
+          }
+        }
+      }
+
+      const remainingDebugIndices = debugSingleUnderscoreIndices
+        .filter((idx) => !removedDebugIndices.has(idx))
+        .sort(
+          (a, b) =>
+            textItems[a].baselineYPt - textItems[b].baselineYPt ||
+            textItems[a].xMinPt - textItems[b].xMinPt
+        );
+      const debugClusters: number[][] = [];
+      for (const idx of remainingDebugIndices) {
+        const u = textItems[idx];
+        let joinedCluster: number[] | undefined;
+        for (let c = debugClusters.length - 1; c >= 0; c--) {
+          const cluster = debugClusters[c];
+          const last = textItems[cluster[cluster.length - 1]];
+          const maxFont = Math.max(u.fontSizePt, last.fontSizePt);
+          const yTol = Math.max(0.75, maxFont * 0.12);
+          const xTol = Math.max(2.0, maxFont * 0.45);
+          if (Math.abs(u.baselineYPt - last.baselineYPt) > yTol) continue;
+          let cMinX = Infinity;
+          let cMaxX = -Infinity;
+          for (const mIdx of cluster) {
+            if (textItems[mIdx].xMinPt < cMinX) cMinX = textItems[mIdx].xMinPt;
+            if (textItems[mIdx].xMaxPt > cMaxX) cMaxX = textItems[mIdx].xMaxPt;
+          }
+          if (u.xMinPt <= cMaxX + xTol && u.xMaxPt >= cMinX - xTol) {
+            joinedCluster = cluster;
+            break;
+          }
+        }
+        if (joinedCluster) {
+          joinedCluster.push(idx);
+        } else {
+          debugClusters.push([idx]);
+        }
+      }
+      for (const cluster of debugClusters) {
+        if (cluster.length < 2) continue;
+        cluster.sort((a, b) => textItems[a].xMinPt - textItems[b].xMinPt);
+        const primary = textItems[cluster[0]];
+        let combinedStr = '';
+        let xMinPt = Infinity;
+        let xMaxPt = -Infinity;
+        let fontSizePt = 0;
+        let baselineSum = 0;
+        for (let cIdx = 0; cIdx < cluster.length; cIdx++) {
+          const ti = textItems[cluster[cIdx]];
+          combinedStr += ti.str.trim();
+          xMinPt = Math.min(xMinPt, ti.xMinPt);
+          xMaxPt = Math.max(xMaxPt, ti.xMaxPt);
+          fontSizePt = Math.max(fontSizePt, ti.fontSizePt);
+          baselineSum += ti.baselineYPt;
+          if (cIdx > 0) {
+            removedDebugIndices.add(cluster[cIdx]);
+          }
+        }
+        const avgBaselineY = baselineSum / cluster.length;
+        const metrics = measureLineEquivalentMetrics(
+          combinedStr,
+          avgBaselineY,
+          fontSizePt,
+          primary.fontName,
+          { fontFamily: primary.fontName },
+          false
+        );
+        primary.str = combinedStr;
+        primary.xMinPt = xMinPt;
+        primary.xMaxPt = xMaxPt;
+        primary.yMinPt = metrics.topPt;
+        primary.yMaxPt = metrics.topPt + metrics.thicknessPt;
+        primary.baselineYPt = avgBaselineY;
+        primary.fontSizePt = fontSizePt;
+        primary.classification = 'line-equivalent';
+      }
+
+      if (removedDebugIndices.size > 0) {
+        let writeIdx = 0;
+        for (let readIdx = 0; readIdx < textItems.length; readIdx++) {
+          if (removedDebugIndices.has(readIdx)) continue;
+          const kept = textItems[readIdx];
+          kept.index = writeIdx;
+          textItems[writeIdx] = kept;
+          writeIdx++;
+        }
+        textItems.length = writeIdx;
+      }
+    }
   } catch {
     // ignore debug text errors
   }
@@ -3574,6 +3857,60 @@ export function getTypewriterBaselineRulePaddingPt(
   return (totalTextHeightPt * pct) / 100;
 }
 
+/**
+ * Resolves the printed baseline Y of an immediately adjacent same-row label for a native horizontal
+ * vector writing line so text placed on that line aligns flush with its printed label.
+ * Returns null if no adjacent label sits within the tight vertical guardrail.
+ */
+export function resolveAdjacentLabelBaselineForVectorLine(
+  vl: VectorLineSnapTarget,
+  textLines: PageSnapTargets['textLines']
+): number | null {
+  if (vl.orientation !== 'h' || vl.origin === 'line-equiv-text' || vl.origin === 'print-margin') {
+    return null;
+  }
+  if (!textLines || textLines.length === 0) return null;
+
+  const thickness = vl.thicknessPt || 1;
+  const topEdgeY = vl.posPt - thickness / 2;
+
+  let bestLeft: { baselineYPt: number; gap: number } | null = null;
+  let bestRight: { baselineYPt: number; gap: number } | null = null;
+
+  for (const tl of textLines) {
+    if (tl.fontSizePt < 5 || tl.fontSizePt > 24) continue;
+    const delta = topEdgeY - tl.baselineYPt;
+    const maxDelta = Math.min(4.5, Math.max(2.5, tl.fontSizePt * 0.42));
+    if (delta < -0.5 || delta > maxDelta) continue;
+
+    if (tl.xMaxPt <= vl.startPt + 2 && vl.startPt - tl.xMaxPt <= 20) {
+      const gap = Math.max(0, vl.startPt - tl.xMaxPt);
+      if (!bestLeft || gap < bestLeft.gap) {
+        bestLeft = { baselineYPt: tl.baselineYPt, gap };
+      }
+    }
+    if (tl.xMinPt >= vl.endPt - 2 && tl.xMinPt - vl.endPt <= 18) {
+      const gap = Math.max(0, tl.xMinPt - vl.endPt);
+      if (!bestRight || gap < bestRight.gap) {
+        bestRight = { baselineYPt: tl.baselineYPt, gap };
+      }
+    }
+  }
+
+  let matchedBaselineY: number | null = null;
+  if (bestLeft && bestRight && Math.abs(bestLeft.baselineYPt - bestRight.baselineYPt) <= 1.5) {
+    matchedBaselineY = (bestLeft.baselineYPt + bestRight.baselineYPt) / 2;
+  } else if (bestLeft) {
+    matchedBaselineY = bestLeft.baselineYPt;
+  } else if (bestRight) {
+    matchedBaselineY = bestRight.baselineYPt;
+  } else {
+    return null;
+  }
+
+  return Math.min(matchedBaselineY, topEdgeY - 0.5);
+}
+
 
 
 /**
@@ -3592,6 +3929,7 @@ export function solveTextAnnotationMoveSnap(params: {
   lineHeight?: number;
   spaceBefore?: number;
   baselinePaddingPct?: number;
+  baselineOffsetPtOverride?: number;
   textAlign?: 'left' | 'center' | 'right' | 'justify';
   borderPt?: number;
   pageWidthPt: number;
@@ -3621,6 +3959,7 @@ export function solveTextAnnotationMoveSnap(params: {
     fontStyle,
     lineHeight = 1,
     spaceBefore = 0,
+    baselineOffsetPtOverride,
     textAlign = 'left',
     borderPt = 0,
     pageWidthPt,
@@ -3656,7 +3995,10 @@ export function solveTextAnnotationMoveSnap(params: {
   );
   const lineExtensionReachPt = proximity.lineExtensionReachPt;
   const useTextEdges = useBaseline || useBelowText || useTopOfText;
-  const baselineOffsetPt = getTypewriterBaselineOffsetPt(fontSizePt, lineHeight) + spaceBefore;
+  const baselineOffsetPt =
+    baselineOffsetPtOverride !== undefined
+      ? baselineOffsetPtOverride
+      : getTypewriterBaselineOffsetPt(fontSizePt, lineHeight) + spaceBefore;
   const singleLineHeightPt = Math.max(4, fontSizePt) * Math.max(0.8, lineHeight || 1);
   const twOffsets = snapOffsetSettings.typewriter || DEFAULT_SNAP_OFFSET_SETTINGS.typewriter;
   const autoVectorOffsetPt = getFontDescentPt(fontSizePt, fontFamily, fontWeight, fontStyle) / 3;
@@ -3675,8 +4017,11 @@ export function solveTextAnnotationMoveSnap(params: {
         topEdgeY,
       };
     }
+    const adjBaselineY = resolveAdjacentLabelBaselineForVectorLine(vl, targets.textLines);
     const expectedBaselineY =
-      topEdgeY - autoVectorOffsetPt - (singleLineHeightPt * twOffsets.vectorOffsetPct) / 100;
+      adjBaselineY !== null
+        ? adjBaselineY - (singleLineHeightPt * twOffsets.vectorOffsetPct) / 100
+        : topEdgeY - autoVectorOffsetPt - (singleLineHeightPt * twOffsets.vectorOffsetPct) / 100;
     return {
       expectedBaselineY,
       visualGuideY: topEdgeY,
@@ -4280,8 +4625,11 @@ export function solveSmartTypewriterSnap(params: {
         topEdgeY,
       };
     }
+    const adjBaselineY = resolveAdjacentLabelBaselineForVectorLine(vl, targets.textLines);
     const expectedBaselineY =
-      topEdgeY - autoVectorOffsetPt - (singleLineHeightPt * twOffsets.vectorOffsetPct) / 100;
+      adjBaselineY !== null
+        ? adjBaselineY - (singleLineHeightPt * twOffsets.vectorOffsetPct) / 100
+        : topEdgeY - autoVectorOffsetPt - (singleLineHeightPt * twOffsets.vectorOffsetPct) / 100;
     return {
       expectedBaselineY,
       visualGuideY: topEdgeY,
@@ -7319,9 +7667,14 @@ export function solveMultiAnnotationOuterEdgesSnap(params: {
           const thickness = vl.thicknessPt || (vl.origin === 'line-equiv-text' ? 1.5 : 1);
           const topEdgeY = vl.posPt - thickness / 2;
           const isUnderscoreLine = vl.origin === 'line-equiv-text' && vl.baselineYPt !== undefined;
+          const adjBaselineY = isUnderscoreLine
+            ? null
+            : resolveAdjacentLabelBaselineForVectorLine(vl, targets.textLines);
           const expectedBaselineY = isUnderscoreLine
             ? vl.baselineYPt! - (singleLineHeightPt * twOffsets.underscoreOffsetPct) / 100
-            : topEdgeY - autoVectorOffsetPt - (singleLineHeightPt * twOffsets.vectorOffsetPct) / 100;
+            : adjBaselineY !== null
+              ? adjBaselineY - (singleLineHeightPt * twOffsets.vectorOffsetPct) / 100
+              : topEdgeY - autoVectorOffsetPt - (singleLineHeightPt * twOffsets.vectorOffsetPct) / 100;
           const visualGuideY = isUnderscoreLine ? vl.baselineYPt! : topEdgeY;
 
           if (edge.useBaseline) {
