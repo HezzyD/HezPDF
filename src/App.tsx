@@ -1760,6 +1760,10 @@ export default function App() {
     const initial = loadStamps(DEFAULT_STAMPS).filter((s) => s.kind !== 'signature-image');
     return initial.find((s) => s.visible !== false) || initial[0] || null;
   });
+  const savedSignatures = useMemo(
+    () => stamps.filter((s) => s.kind === 'signature-image' && s.visible !== false),
+    [stamps]
+  );
 
   useEffect(() => {
     saveStamps(stamps);
@@ -14977,6 +14981,8 @@ export default function App() {
                                 distanceScale={distanceScale}
                                 measureSettings={measureSettings}
                                 activeStamp={activeTool === 'signature' ? activeSignature : activeStamp}
+                                savedSignatures={savedSignatures}
+                                onOpenSignaturesModal={() => setSignatureStampsModalScope('signature')}
                                 pendingTypewriterText={pendingTypewriterText}
                                 onConsumePendingTypewriterText={handleConsumePendingTypewriterText}
                                 focusTextareaRequest={focusTextareaRequest}
