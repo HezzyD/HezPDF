@@ -3339,7 +3339,30 @@ export async function recognizeFormFieldsOnPage(
 
       const openW = openRect.x2 - openRect.x1;
       const openH = openRect.y2 - openRect.y1;
-      const isMultiline = openH >= Math.max(28, fontSizePt * 2.2);
+      const isMultiline = !item.isInlineLabeled && openH >= Math.max(20, fontSizePt * 1.9);
+      let placedRect: RectPt = openRect;
+      if (!isMultiline && !item.isInlineLabeled) {
+        const calibratedHeightPt = computeBoxHeightPtForAutoMaxFont(
+          Math.round(fontSizePt),
+          getEffectiveFieldBorderWidthPt(toolStyles.textFieldStyle)
+        );
+        if (openH > calibratedHeightPt + 2) {
+          const midY = (openRect.y1 + openRect.y2) * 0.5;
+          let y1 = Math.max(cell.y1, midY - calibratedHeightPt * 0.5);
+          let y2 = Math.min(cell.y2, y1 + calibratedHeightPt);
+          if (y2 - y1 < calibratedHeightPt) {
+            y1 = Math.max(cell.y1, y2 - calibratedHeightPt);
+          }
+          placedRect = {
+            x1: openRect.x1,
+            y1,
+            x2: openRect.x2,
+            y2,
+          };
+        }
+      }
+      const placedW = placedRect.x2 - placedRect.x1;
+      const placedH = placedRect.y2 - placedRect.y1;
       const cellTextAlign: 'left' | 'center' | 'right' =
         item.isInlineLabeled ? 'left' : openW < 90 ? 'center' : 'left';
       const sectionBanner = findNearestSectionBannerAbove(
@@ -3355,19 +3378,19 @@ export async function recognizeFormFieldsOnPage(
 
       reserveRect(openRect);
       placedTextFieldCores.push({
-        x1: openRect.x1,
-        y1: openRect.y1,
-        x2: openRect.x2,
-        y2: openRect.y2,
+        x1: placedRect.x1,
+        y1: placedRect.y1,
+        x2: placedRect.x2,
+        y2: placedRect.y2,
       });
       const annot: PdfAnnotation = {
         id: `form-rec-${createdAtBase}-${pageNumber}-cell-${seqId++}`,
         type: 'form-textfield',
         pageNumber,
-        x: openRect.x1 / pageW,
-        y: openRect.y1 / pageH,
-        width: openW / pageW,
-        height: openH / pageH,
+        x: placedRect.x1 / pageW,
+        y: placedRect.y1 / pageH,
+        width: placedW / pageW,
+        height: placedH / pageH,
         fieldName: '',
         text: '',
         style: {
@@ -3391,7 +3414,7 @@ export async function recognizeFormFieldsOnPage(
         fallbackPrefix: 'Cell',
         rawBaseName: inferredLabel || '',
         baseName: toFriendlyFieldName(inferredLabel, 'Cell', 64),
-        rect: openRect,
+        rect: placedRect,
         labelXMin: cellLabelXMin ?? cell.x1,
         sectionBanner,
         tablePrefix: cellTablePrefix,
@@ -5140,14 +5163,25 @@ export async function fixExistingFormFieldsOnPage(
     return best;
   };
 
-  const patches: FixFormFieldPatch[] = [];
-  const summaryCounts = {
-    totalFixed: 0,
-    baselineSnapped: 0,
-    fontAdjusted: 0,
-    heightAdjusted: 0,
-    alignmentAdjusted: 0,
-  };
+  interface PendingFixCandidate {
+    annot: PdfAnnotation;
+    fx1: number;
+    fy1: number;
+    fx2: number;
+    fy2: number;
+    fh: number;
+    borderW: number;
+    curBaselineY: number;
+    targetBaselineY: number;
+    didSnapBaseline: boolean;
+    resolvedFontPt: number;
+    existingAlign: AnnotationStyle['textAlign'];
+    nextTextAlign: 'left' | 'center' | 'right';
+    nextY1: number;
+    nextY2: number;
+  }
+
+  const pendingCandidates: PendingFixCandidate[] = [];
 
   for (const annot of eligibleFields) {
     const fx1 = annot.x * pageW;
@@ -5217,9 +5251,9 @@ export async function fixExistingFormFieldsOnPage(
       return medianFontPt;
     };
 
-    const resolvedFontPt = Math.round(Math.max(8, Math.min(13, resolveFontSizePt(curBaselineY))));
+    let resolvedFontPt = Math.round(Math.max(8, Math.min(13, resolveFontSizePt(curBaselineY))));
 
-    // Step C — Minor Vertical Baseline Snap (only when already close)
+    // Step C — Minor Vertical Baseline Snap (including tall single-line boxes sitting on/around a writing line)
     const effectiveBorderStyle = annot.style?.formBorderStyle ?? annot.formField?.borderStyle;
     const hasOwnFourSidedBorder =
       Boolean(annot.style?.strokeColor && annot.style.strokeColor !== 'transparent') &&
@@ -5227,13 +5261,18 @@ export async function fixExistingFormFieldsOnPage(
       effectiveBorderStyle !== 'underline';
 
     let matchedLine: (VectorLineSnapTarget & { isUnderscore: boolean }) | null = null;
+    let matchedAdjLabelBaselineY: number | null = null;
     let matchedTargetBaselineY: number | null = null;
     let hasUnderlyingLineWithin4Pt = false;
-    let bestDist = Infinity;
+    let bestBottomDist = Infinity;
+    let bestBaselineDist = Infinity;
 
     for (const line of writingLines) {
       const ovX = Math.min(fx2, line.endPt) - Math.max(fx1, line.startPt);
       if (ovX < fw * 0.5) continue;
+
+      const nearBottomEdge = line.posPt >= fy2 - 4 && line.posPt <= fy2 + 5;
+      const inTallLowerHalf = fh >= 14 && line.posPt >= fy1 + fh * 0.5 && line.posPt <= fy2 + 5;
 
       if (Math.abs(line.posPt - fy2) <= 4 || Math.abs(line.posPt - curBaselineY) <= 4) {
         hasUnderlyingLineWithin4Pt = true;
@@ -5254,10 +5293,19 @@ export async function fixExistingFormFieldsOnPage(
         annot.style?.fontStyle,
         adjLabelBaselineY
       );
-      const dist = Math.abs(curBaselineY - candBaselineY);
-      if (dist <= 6 && dist < bestDist) {
-        bestDist = dist;
+      const baselineDist = Math.abs(curBaselineY - candBaselineY);
+      const isCandidate = baselineDist <= 6 || nearBottomEdge || inTallLowerHalf;
+      if (!isCandidate) continue;
+
+      const bottomDist = Math.abs(line.posPt - fy2);
+      if (
+        bottomDist < bestBottomDist - 1e-6 ||
+        (Math.abs(bottomDist - bestBottomDist) <= 1e-6 && baselineDist < bestBaselineDist)
+      ) {
+        bestBottomDist = bottomDist;
+        bestBaselineDist = baselineDist;
         matchedLine = line;
+        matchedAdjLabelBaselineY = adjLabelBaselineY;
         matchedTargetBaselineY = candBaselineY;
       }
     }
@@ -5268,7 +5316,16 @@ export async function fixExistingFormFieldsOnPage(
     let targetBaselineY = curBaselineY;
     let didSnapBaseline = false;
     if (!skipBaselineShift && matchedLine && matchedTargetBaselineY !== null) {
-      targetBaselineY = matchedTargetBaselineY;
+      // Re-resolve font size anchored at the matched writing line row so tall boxes match their row's printed label
+      resolvedFontPt = Math.round(Math.max(8, Math.min(13, resolveFontSizePt(matchedLine.posPt))));
+      targetBaselineY = resolveWritingLineTargetBaselineY(
+        matchedLine,
+        resolvedFontPt,
+        annot.style?.fontFamily,
+        annot.style?.fontWeight,
+        annot.style?.fontStyle,
+        matchedAdjLabelBaselineY
+      );
       didSnapBaseline = Math.abs(targetBaselineY - curBaselineY) > 0.25;
     }
 
@@ -5376,7 +5433,8 @@ export async function fixExistingFormFieldsOnPage(
 
     const nextTextAlign = resolveFieldTextAlign();
 
-    // Step D — Vertical Box Height Only (anchored around the writing line, keeping x & width untouched)
+    // Step D — Vertical Box Height Only (anchored around targetBaselineY so nextY2 drops ~2-2.5 pt
+    // below the writing line for descenders and text baseline lands directly on the writing line)
     const calibratedHeightPt = computeBoxHeightPtForAutoMaxFont(resolvedFontPt, borderW);
     const baselineOffsetFromBottomPt = getSingleLineBaselineOffsetFromBottomPt(
       calibratedHeightPt,
@@ -5410,7 +5468,57 @@ export async function fixExistingFormFieldsOnPage(
       }
     }
 
-    // Anti-overlap clamp: never steal clicks from any horizontally overlapping form field (>= 0.5 pt gap, min height 8 pt)
+    // Record calibrated target rect before Pass 2 anti-overlap clamping so stacked tall boxes
+    // do not prematurely clip each other against unshrunk original box heights.
+    finalRectByAnnotId.set(annot.id, { x1: fx1, y1: nextY1, x2: fx2, y2: nextY2 });
+    pendingCandidates.push({
+      annot,
+      fx1,
+      fy1,
+      fx2,
+      fy2,
+      fh,
+      borderW,
+      curBaselineY,
+      targetBaselineY,
+      didSnapBaseline,
+      resolvedFontPt,
+      existingAlign,
+      nextTextAlign,
+      nextY1,
+      nextY2,
+    });
+  }
+
+  // Pass 2: Anti-overlap clamp against all horizontally overlapping form fields (>= 0.5 pt gap, min height 8 pt)
+  const patches: FixFormFieldPatch[] = [];
+  const summaryCounts = {
+    totalFixed: 0,
+    baselineSnapped: 0,
+    fontAdjusted: 0,
+    heightAdjusted: 0,
+    alignmentAdjusted: 0,
+  };
+
+  for (const cand of pendingCandidates) {
+    const {
+      annot,
+      fx1,
+      fy1,
+      fx2,
+      fy2,
+      fh,
+      borderW,
+      curBaselineY,
+      targetBaselineY,
+      didSnapBaseline,
+      resolvedFontPt,
+      existingAlign,
+      nextTextAlign,
+    } = cand;
+    let nextY1 = cand.nextY1;
+    let nextY2 = cand.nextY2;
+
     const curMidY = (fy1 + fy2) * 0.5;
     let minAllowedY1 = 2;
     let maxAllowedY2 = pageH - 2;
@@ -5420,9 +5528,9 @@ export async function fixExistingFormFieldsOnPage(
       const ovX = Math.min(fx2, otherRect.x2) - Math.max(fx1, otherRect.x1);
       if (ovX <= 2) continue;
       const otherMidY = (otherRect.y1 + otherRect.y2) * 0.5;
-      if (otherMidY < curMidY && otherRect.y2 <= fy2 + 1) {
+      if (otherMidY < curMidY && otherRect.y2 <= Math.max(fy2, nextY2) + 1) {
         minAllowedY1 = Math.max(minAllowedY1, otherRect.y2 + 0.5);
-      } else if (otherMidY > curMidY && otherRect.y1 >= fy1 - 1) {
+      } else if (otherMidY > curMidY && otherRect.y1 >= Math.min(fy1, nextY1) - 1) {
         maxAllowedY2 = Math.min(maxAllowedY2, otherRect.y1 - 0.5);
       }
     }
@@ -5434,7 +5542,10 @@ export async function fixExistingFormFieldsOnPage(
       if (maxAllowedY2 - minAllowedY1 >= 8) {
         // Preserve 8 pt minimum height anchored as close to targetBaselineY as neighbor bounds allow
         const minOffset = getSingleLineBaselineOffsetFromBottomPt(8, borderW);
-        let anchoredY2 = Math.min(maxAllowedY2, Math.max(minAllowedY1 + 8, targetBaselineY + minOffset));
+        let anchoredY2 = Math.min(
+          maxAllowedY2,
+          Math.max(minAllowedY1 + 8, targetBaselineY + minOffset)
+        );
         let anchoredY1 = anchoredY2 - 8;
         if (anchoredY1 < minAllowedY1) {
           anchoredY1 = minAllowedY1;
