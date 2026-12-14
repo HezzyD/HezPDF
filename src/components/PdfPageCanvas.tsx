@@ -377,6 +377,8 @@ export interface PdfPageCanvasProps {
   distanceScale: DistanceScale;
   measureSettings: MeasureSettings;
   activeStamp: PredefinedStamp | null;
+  savedSignatures?: PredefinedStamp[];
+  onOpenSignaturesModal?: () => void;
   pendingTypewriterText: string | null;
   onConsumePendingTypewriterText: () => void;
   focusTextareaRequest: { annotId: string; nonce: number } | null;
@@ -4312,6 +4314,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   distanceScale,
   measureSettings,
   activeStamp,
+  savedSignatures = [],
+  onOpenSignaturesModal,
   pendingTypewriterText,
   onConsumePendingTypewriterText,
   focusTextareaRequest,
@@ -5096,14 +5100,91 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const restoredListboxTopRef = useRef<Set<string>>(new Set());
   const [openEditableDropdownId, setOpenEditableDropdownId] = useState<string | null>(null);
   const [formPopupManualFilterQuery, setFormPopupManualFilterQuery] = useState<string>('');
-  const [formPopupDismissedForFocus, setFormPopupDismissedForFocus] = useState<boolean>(false);
+  const [formPopupDismissedForFocus, setFormPopupDismissedForFocusState] = useState<boolean>(false);
+  const formPopupDismissedForFocusRef = useRef<boolean>(false);
+  const setFormPopupDismissedForFocus = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved =
+        typeof next === 'function' ? next(formPopupDismissedForFocusRef.current) : next;
+      formPopupDismissedForFocusRef.current = resolved;
+      setFormPopupDismissedForFocusState(resolved);
+    },
+    []
+  );
   const formSavedTextPopupRef = useRef<FormSavedTextPopupHandle | null>(null);
   const editableDropdownAlreadyFocusedOnPointerDownRef = useRef<string | null>(null);
+
+  const { signatureCoveredTextFieldIds, coveringSignaturesByFieldId } = useMemo(() => {
+    const coveredIds = new Set<string>();
+    const byField = new Map<string, PdfAnnotation[]>();
+    if (isFormMode) {
+      return { signatureCoveredTextFieldIds: coveredIds, coveringSignaturesByFieldId: byField };
+    }
+    const pageSigs = pageAnnotations.filter((a) => a.type === 'signature');
+    if (pageSigs.length === 0) {
+      return { signatureCoveredTextFieldIds: coveredIds, coveringSignaturesByFieldId: byField };
+    }
+    const pageW = Math.max(1, baseSize.width);
+    const pageH = Math.max(1, baseSize.height);
+    for (const annot of pageAnnotations) {
+      if (annot.type !== 'form-textfield') continue;
+      if (annot.text && annot.text.trim().length > 0) continue;
+      const ax1 = annot.x;
+      const ay1 = annot.y;
+      const ax2 = annot.x + annot.width;
+      const ay2 = annot.y + annot.height;
+      const covering: PdfAnnotation[] = [];
+      for (const sig of pageSigs) {
+        const ix1 = Math.max(ax1, sig.x);
+        const iy1 = Math.max(ay1, sig.y);
+        const ix2 = Math.min(ax2, sig.x + sig.width);
+        const iy2 = Math.min(ay2, sig.y + sig.height);
+        const iw = ix2 - ix1;
+        const ih = iy2 - iy1;
+        if (iw <= 0 || ih <= 0) continue;
+        const iwPt = iw * pageW;
+        const ihPt = ih * pageH;
+        const minW = Math.max(1e-6, Math.min(annot.width, sig.width));
+        const minH = Math.max(1e-6, Math.min(annot.height, sig.height));
+        if (iw / minW >= 0.25 && iwPt >= 6 && ih / minH >= 0.25 && ihPt >= 3) {
+          covering.push(sig);
+        }
+      }
+      if (covering.length > 0) {
+        coveredIds.add(annot.id);
+        byField.set(annot.id, covering);
+      }
+    }
+    return { signatureCoveredTextFieldIds: coveredIds, coveringSignaturesByFieldId: byField };
+  }, [isFormMode, pageAnnotations, baseSize.width, baseSize.height]);
 
   const shouldBypassAnnotationHit = useCallback(
     (annot: PdfAnnotation): boolean => {
       if (isFormMode && formModeOtherMarkupsMode === 'locked' && !isFormFieldType(annot.type)) {
         return true;
+      }
+      if (!isFormMode && annot.type === 'form-textfield') {
+        const coveringSigs = coveringSignaturesByFieldId.get(annot.id);
+        if (coveringSigs && coveringSigs.length > 0) {
+          const isPointerOverCoveringSig =
+            (hoveredAnnotId !== null && coveringSigs.some((s) => s.id === hoveredAnnotId)) ||
+            (cursorPt !== null &&
+              coveringSigs.some((s) => {
+                const sx1 = s.x * baseSize.width;
+                const sy1 = s.y * baseSize.height;
+                const sx2 = (s.x + s.width) * baseSize.width;
+                const sy2 = (s.y + s.height) * baseSize.height;
+                return (
+                  cursorPt.xPt >= sx1 &&
+                  cursorPt.xPt <= sx2 &&
+                  cursorPt.yPt >= sy1 &&
+                  cursorPt.yPt <= sy2
+                );
+              }));
+          if (isPointerOverCoveringSig) {
+            return true;
+          }
+        }
       }
       if (isArmedCursorPaste) return true;
       if (isArmedSavedText) return true;
@@ -5125,6 +5206,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     [
       isFormMode,
       formModeOtherMarkupsMode,
+      coveringSignaturesByFieldId,
+      hoveredAnnotId,
+      cursorPt,
+      baseSize.width,
+      baseSize.height,
       isArmedCursorPaste,
       isArmedSavedText,
       activeTool,
@@ -10461,7 +10547,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           twSnap.targetLineStartPt !== undefined &&
           twSnap.targetLineEndPt !== undefined
         ) {
-          boxLeftPt = Math.max(0, twSnap.targetLineStartPt);
+          const resolvedStartXPt =
+            twSnap.zone === 'tab'
+              ? Math.max(twSnap.targetLineStartPt, twSnap.anchorXPt)
+              : twSnap.targetLineStartPt;
+          boxLeftPt = Math.max(0, resolvedStartXPt);
           boxWidthPt = Math.max(
             24,
             Math.min(baseSize.width - boxLeftPt, twSnap.targetLineEndPt - boxLeftPt)
@@ -10651,6 +10741,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       scale,
       snapOffsetSettings,
       snapProximity,
+      toolFormFieldDefaults,
       toolSnapSettings,
     ]
   );
@@ -16663,6 +16754,25 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               boxShadow: 'none',
               outline: 'none',
             };
+          } else if (
+            !isFormMode &&
+            signatureCoveredTextFieldIds.has(annot.id) &&
+            !isFormFieldFocused &&
+            !isFormFieldHovered
+          ) {
+            // 1E. Empty text field covered by a signature in Fill Mode: dynamically suppress Fill-Mode tint & border without mutating PDF hidden flag
+            formFieldStyleOverrides = {
+              display: 'flex',
+              alignItems: formAlignItems,
+              overflow: 'clip',
+              lineHeight: 0,
+              borderRadius: formCornerRadiusPx,
+              backgroundColor: 'transparent',
+              backgroundImage: 'none',
+              border: 'none',
+              boxShadow: 'none',
+              outline: 'none',
+            };
           } else if (hasAuthorFormBorder || hasAuthorFormFill) {
             // 1C. Editable fields WITH explicit author border or background: preserve author design underneath + subtle rounded corner + hover/focus ring
             const emptyTopTint =
@@ -16886,6 +16996,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               zIndex:
                 isFormField && isEditableDropdownPopoverOpen
                   ? BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS + 20
+                  : !isFormMode && annot.type === 'signature'
+                  ? BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS + (isSelected ? 5 : 4)
                   : isFormField && (isSelected || isFormFieldHovered || isFormFieldFocused)
                   ? BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS + 2
                   : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
@@ -17454,7 +17566,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       }}
                       onAfterCommitText={(cleanText) => {
                         setFormPopupManualFilterQuery(cleanText);
-                        setFormPopupDismissedForFocus(false);
+                        if (!formPopupDismissedForFocusRef.current) {
+                          setFormPopupDismissedForFocus(false);
+                        }
                         if (
                           formFieldValidationErrors[annot.id] &&
                           validateFormFieldValue(cleanText, annot.formField?.validationRule).valid
@@ -17904,7 +18018,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       textEditHistoryRecordedRef.current = annot.id;
                     }
                     setFormPopupManualFilterQuery(san.text);
-                    setFormPopupDismissedForFocus(false);
+                    if (!formPopupDismissedForFocusRef.current) {
+                      setFormPopupDismissedForFocus(false);
+                    }
                     if (
                       formFieldValidationErrors[annot.id] &&
                       validateFormFieldValue(san.text, annot.formField?.validationRule).valid
@@ -19030,6 +19146,184 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   });
                 };
 
+                const handlePopupStampSignature = (sig: PredefinedStamp) => {
+                  const pageW = Math.max(1, baseSize.width);
+                  const pageH = Math.max(1, baseSize.height);
+                  const fieldLeftPt = activeAnnot.x * pageW;
+                  const fieldTopPt = activeAnnot.y * pageH;
+                  const fieldWidthPt = Math.max(8, activeAnnot.width * pageW);
+                  const fieldHeightPt = Math.max(8, activeAnnot.height * pageH);
+                  const fieldRightPt = fieldLeftPt + fieldWidthPt;
+                  const fieldBottomPt = fieldTopPt + fieldHeightPt;
+                  const fieldCenterXPt = fieldLeftPt + fieldWidthPt / 2;
+
+                  const effectiveFieldAlign =
+                    activeAnnot.style.textAlign ?? activeAnnot.textAlign ?? 'left';
+                  const targetAlign: 'center' | 'left' =
+                    effectiveFieldAlign === 'center' || fieldWidthPt <= 90 ? 'center' : 'left';
+
+                  const baseW = Math.max(8, sig.defaultWidthPt || 130);
+                  const baseH = Math.max(6, sig.defaultHeightPt || 44);
+                  const effAutoShrink = Boolean(sig.autoShrink);
+                  const effAutoExpand = Boolean(sig.autoExpand);
+                  const resolvedWritingLineOffsetY = sig.writingLineOffsetY ?? 0.85;
+                  const resolvedCenterOffsetX = Math.max(
+                    0.05,
+                    Math.min(0.95, sig.centerOffsetX ?? 0.5)
+                  );
+
+                  const sigSnapCfg = resolveEffectiveSnapConfig({
+                    tool: 'signature',
+                    settingsMap: toolSnapSettings,
+                    globalSnapEnabled: true,
+                    ctrlPressed: false,
+                    shiftPressed: false,
+                  });
+
+                  const probeXPt =
+                    targetAlign === 'center'
+                      ? fieldCenterXPt
+                      : Math.min(fieldRightPt - 1, fieldLeftPt + 2);
+                  const res = solveSmartStampSnap({
+                    rawXPt: probeXPt,
+                    rawYPt: fieldBottomPt,
+                    pageWidthPt: pageW,
+                    pageHeightPt: pageH,
+                    scale,
+                    baseWidthPt: baseW,
+                    baseHeightPt: baseH,
+                    writingLineOffsetY: resolvedWritingLineOffsetY,
+                    centerOffsetX: resolvedCenterOffsetX,
+                    cellCenterOffsetX: 0.5,
+                    cellCenterOffsetY: 0.5,
+                    autoShrink: effAutoShrink,
+                    autoExpand: effAutoExpand,
+                    targets: effectiveTargets,
+                    useBaseline: true,
+                    useBelowText: sigSnapCfg.snapBelowText,
+                    useTopOfText: sigSnapCfg.snapTopOfText,
+                    useLineSnap: true,
+                    useHorizontalLines: false,
+                    useCellCenter: false,
+                    smartAlign: true,
+                    proximity: snapProximity,
+                    snapOffsetSettings,
+                    visibleBoundsPt: getVisibleBoundsPt(),
+                  });
+
+                  const snapNearFieldWritingLine =
+                    res.snapped &&
+                    Math.abs(res.writingLineYPt - fieldBottomPt) <= Math.max(12, fieldHeightPt);
+                  const writingLineYPt = snapNearFieldWritingLine
+                    ? res.writingLineYPt
+                    : fieldBottomPt;
+
+                  // Compute horizontal scale budget inside the text field's horizontal span
+                  const fieldAvailW = Math.max(8, fieldWidthPt - 2);
+                  const fieldWidthScale =
+                    targetAlign === 'center'
+                      ? Math.min(
+                          (fieldCenterXPt - fieldLeftPt) / Math.max(1, resolvedCenterOffsetX * baseW),
+                          (fieldRightPt - fieldCenterXPt) /
+                            Math.max(1, (1 - resolvedCenterOffsetX) * baseW)
+                        )
+                      : fieldAvailW / baseW;
+
+                  const snapScale = res.boxWidthPt / baseW;
+                  let finalScale = snapNearFieldWritingLine ? snapScale : 1.0;
+
+                  if (effAutoShrink && effAutoExpand) {
+                    if (snapNearFieldWritingLine) {
+                      finalScale = Math.min(snapScale, fieldWidthScale);
+                    } else {
+                      const ceilingScale =
+                        Math.max(fieldHeightPt * 2.2, baseH * 1.5) / Math.max(1, baseH);
+                      const topBoundScale =
+                        Math.max(4, writingLineYPt - 2) /
+                        Math.max(1, resolvedWritingLineOffsetY * baseH);
+                      finalScale = Math.min(fieldWidthScale, ceilingScale, topBoundScale);
+                    }
+                  } else if (effAutoShrink) {
+                    finalScale = Math.min(1.0, finalScale, fieldWidthScale);
+                  } else if (effAutoExpand) {
+                    if (snapNearFieldWritingLine) {
+                      finalScale = Math.max(1.0, Math.min(snapScale, fieldWidthScale));
+                    } else {
+                      const ceilingScale =
+                        Math.max(fieldHeightPt * 2.2, baseH * 1.5) / Math.max(1, baseH);
+                      const topBoundScale =
+                        Math.max(4, writingLineYPt - 2) /
+                        Math.max(1, resolvedWritingLineOffsetY * baseH);
+                      finalScale = Math.max(
+                        1.0,
+                        Math.min(fieldWidthScale, ceilingScale, topBoundScale)
+                      );
+                    }
+                  } else {
+                    finalScale = 1.0;
+                  }
+
+                  const minFitScale = Math.min(1, Math.max(10 / baseW, 6 / baseH));
+                  const maxFitScale = Math.min((pageW - 4) / baseW, (pageH - 4) / baseH);
+                  const clampedScale = Math.max(minFitScale, Math.min(maxFitScale, finalScale));
+                  const finalW = baseW * clampedScale;
+                  const finalH = baseH * clampedScale;
+
+                  const rawBoxLeftPt =
+                    targetAlign === 'center'
+                      ? fieldCenterXPt - resolvedCenterOffsetX * finalW
+                      : fieldLeftPt;
+                  const boxLeftPt = Math.max(0, Math.min(pageW - finalW, rawBoxLeftPt));
+                  const boxTopPt = Math.max(
+                    0,
+                    Math.min(pageH - finalH, writingLineYPt - resolvedWritingLineOffsetY * finalH)
+                  );
+
+                  const sigId = `stamp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+                  onAddAnnotation({
+                    id: sigId,
+                    type: 'signature',
+                    pageNumber,
+                    x: boxLeftPt / pageW,
+                    y: boxTopPt / pageH,
+                    width: finalW / pageW,
+                    height: finalH / pageH,
+                    imageDataUrl: sig.imageDataUrl,
+                    stampId: sig.id,
+                    stampSymbolId: sig.symbolId,
+                    text: sig.text || sig.label,
+                    writingLineOffsetY: resolvedWritingLineOffsetY,
+                    centerOffsetX: sig.centerOffsetX,
+                    snapAnchorAlign: targetAlign,
+                    resizeAnchorX: targetAlign === 'center' ? resolvedCenterOffsetX : 0,
+                    resizeAnchorY: resolvedWritingLineOffsetY,
+                    style: {
+                      ...activeStyle,
+                      strokeColor: sig.borderColor || sig.color || activeStyle.strokeColor,
+                      fillColor: sig.fillColor || 'transparent',
+                      textColor: sig.textColor || sig.color || activeStyle.textColor,
+                      borderOpacity: sig.borderOpacity ?? activeStyle.borderOpacity,
+                      fillOpacity: sig.fillOpacity ?? activeStyle.fillOpacity,
+                      textOpacity: sig.textOpacity ?? activeStyle.textOpacity,
+                      strokeWidth: sig.borderWidth ?? activeStyle.strokeWidth,
+                    },
+                    createdAt: Date.now(),
+                  });
+
+                  setFormPopupDismissedForFocus(true);
+                  setFocusedFormFieldId((prev) => (prev === activeAnnot.id ? null : prev));
+                  onChangeFocusedFillFormFieldId?.(null);
+                  const activeInputEl = containerRef.current?.querySelector<HTMLElement>(
+                    `[data-form-field-id="${activeAnnot.id}"]`
+                  );
+                  if (activeInputEl && document.activeElement === activeInputEl) {
+                    activeInputEl.blur();
+                  } else if (document.activeElement instanceof HTMLElement) {
+                    document.activeElement.blur();
+                  }
+                  onSelectAnnotations([sigId]);
+                };
+
                 return (
                   <FormSavedTextPopup
                     ref={formSavedTextPopupRef}
@@ -19045,6 +19339,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     manualFilterQuery={formPopupManualFilterQuery}
                     savedTextEntries={savedTextEntries}
                     recentFormValues={recentFormValues}
+                    savedSignatures={savedSignatures}
                     dropdownOptions={
                       isEligibleEditableDropdown
                         ? activeAnnot.formField?.sortOptions
@@ -19076,6 +19371,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         }
                       });
                     }}
+                    onStampSignature={handlePopupStampSignature}
+                    onOpenSignaturesModal={onOpenSignaturesModal}
                     onInsertText={handlePopupInsertText}
                     onAddTextToSavedText={(txt) => onAddTextToSavedText?.(txt)}
                     onOpenSavedTextModal={() => onOpenSavedTextModal?.()}
