@@ -19829,9 +19829,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 y1={y1}
                 x2={x2}
                 y2={y2}
-                stroke="#06b6d4"
-                strokeWidth={Math.max(1.5, (vl.thicknessPt || 1) * scale)}
-                opacity={0.75}
+                stroke="#d946ef"
+                strokeWidth={Math.max(0.5, vl.thicknessPt && vl.thicknessPt > 0 ? vl.thicknessPt : 0.75) * scale}
+                opacity={0.9}
               />
             );
           })}

@@ -6587,10 +6587,10 @@ export const SnapSettingsModal: React.FC<{
                 Line-Equiv: <strong className="text-amber-700">{debugCounts.lineEquiv}</strong>
               </span>
               <span>
-                Horz: <strong className="text-cyan-700">{debugCounts.horz}</strong>
+                Horz: <strong className="text-fuchsia-600">{debugCounts.horz}</strong>
               </span>
               <span>
-                Vert: <strong className="text-cyan-700">{debugCounts.vert}</strong>
+                Vert: <strong className="text-fuchsia-600">{debugCounts.vert}</strong>
               </span>
               <span>
                 Raster: <strong className="text-emerald-700">{debugCounts.raster}</strong>
@@ -6614,7 +6614,7 @@ export const SnapSettingsModal: React.FC<{
                     type="checkbox"
                     checked={showVectorLineDebugOverlay}
                     onChange={onToggleVectorLineDebugOverlay}
-                    className="accent-cyan-600"
+                    className="accent-fuchsia-600"
                   />
                   <span>Overlay vector lines ({debugCounts.vectorLines})</span>
                 </label>
