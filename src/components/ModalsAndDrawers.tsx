@@ -2918,6 +2918,10 @@ export const SnapSettingsModal: React.FC<{
   detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
   showRasterLineDebugOverlay?: boolean;
   onToggleRasterLineDebugOverlay?: () => void;
+  showVectorLineDebugOverlay?: boolean;
+  onToggleVectorLineDebugOverlay?: () => void;
+  showLineEquivDebugOverlay?: boolean;
+  onToggleLineEquivDebugOverlay?: () => void;
   ocrBlocks?: OcrResultBlock[];
   ocrPageMeta?: Record<number, OcrPageState>;
   ocrPageDiagnostics?: OcrRunDiagnostics | null;
@@ -2969,6 +2973,10 @@ export const SnapSettingsModal: React.FC<{
   detectedLinesByPage = {},
   showRasterLineDebugOverlay = false,
   onToggleRasterLineDebugOverlay,
+  showVectorLineDebugOverlay = false,
+  onToggleVectorLineDebugOverlay,
+  showLineEquivDebugOverlay = false,
+  onToggleLineEquivDebugOverlay,
   ocrBlocks = [],
   ocrPageMeta = {},
   ocrPageDiagnostics = null,
@@ -3769,19 +3777,38 @@ export const SnapSettingsModal: React.FC<{
 
   const debugCounts = useMemo(() => {
     if (!snapshot) {
-      return { prose: 0, lineEquiv: 0, horz: 0, vert: 0, raster: 0, totalText: 0 };
+      return {
+        prose: 0,
+        lineEquiv: 0,
+        horz: 0,
+        vert: 0,
+        raster: 0,
+        vectorLines: 0,
+        lineEquivLines: 0,
+        totalText: 0,
+      };
     }
     const prose = snapshot.textItems.filter((t) => t.classification === 'prose').length;
     const lineEquiv = snapshot.textItems.filter((t) => t.classification === 'line-equivalent').length;
     const horz = snapshot.vectorLines.filter((vl) => vl.orientation === 'h').length;
     const vert = snapshot.vectorLines.filter((vl) => vl.orientation === 'v').length;
     const raster = snapshot.vectorLines.filter((vl) => vl.origin === 'raster-line').length;
+    const vectorLines = snapshot.vectorLines.filter(
+      (vl) =>
+        (vl.orientation === 'h' || vl.orientation === 'v') &&
+        (vl.origin === 'vector' || !vl.origin)
+    ).length;
+    const lineEquivLines = snapshot.vectorLines.filter(
+      (vl) => vl.origin === 'line-equiv-text'
+    ).length;
     return {
       prose,
       lineEquiv,
       horz,
       vert,
       raster,
+      vectorLines,
+      lineEquivLines,
       totalText: snapshot.textItems.length,
     };
   }, [snapshot]);
@@ -6569,7 +6596,7 @@ export const SnapSettingsModal: React.FC<{
                 Raster: <strong className="text-emerald-700">{debugCounts.raster}</strong>
               </span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               {onToggleRasterLineDebugOverlay && (
                 <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer select-none">
                   <input
@@ -6579,6 +6606,28 @@ export const SnapSettingsModal: React.FC<{
                     className="accent-emerald-600"
                   />
                   <span>Overlay raster lines ({pageRasterLines.length})</span>
+                </label>
+              )}
+              {onToggleVectorLineDebugOverlay && (
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={showVectorLineDebugOverlay}
+                    onChange={onToggleVectorLineDebugOverlay}
+                    className="accent-cyan-600"
+                  />
+                  <span>Overlay vector lines ({debugCounts.vectorLines})</span>
+                </label>
+              )}
+              {onToggleLineEquivDebugOverlay && (
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={showLineEquivDebugOverlay}
+                    onChange={onToggleLineEquivDebugOverlay}
+                    className="accent-amber-600"
+                  />
+                  <span>Overlay line equivalents ({debugCounts.lineEquivLines})</span>
                 </label>
               )}
               <button

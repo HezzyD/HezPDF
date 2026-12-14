@@ -164,12 +164,62 @@ import {
 import {
   computeBoxHeightPtForAutoMaxFont,
   computeFormFieldFontSizePt,
+  deriveAutoMaxFontSizePt,
   doesFormFieldTextFitPt,
   getEffectiveFieldBorderWidthPt,
   getSingleLineBaselineOffsetFromBottomPt,
   registerKnownPageSizePt,
   resolveCanvasFontFamily,
 } from '../utils/formFieldFit';
+
+function getFormFieldEffectiveFontPt(item: PdfAnnotation, boxHeightPt: number): number {
+  const borderW = getEffectiveFieldBorderWidthPt(item.style);
+  const isMultiline = item.type === 'form-textfield' && Boolean(item.formField?.multiline);
+  const isAuto =
+    item.type === 'form-textfield' &&
+    (Boolean(item.formField?.shrinkToFit) || item.style.fontSize === 0);
+  if (isAuto) {
+    return deriveAutoMaxFontSizePt(boxHeightPt, borderW, isMultiline);
+  }
+  return item.style.fontSize && item.style.fontSize > 0 ? item.style.fontSize : 11;
+}
+
+function getFormFieldBaselineOffsetPt(item: PdfAnnotation, boxHeightPt: number): number {
+  const borderW = getEffectiveFieldBorderWidthPt(item.style);
+  if (item.type === 'form-textfield' && item.formField?.multiline) {
+    const effectiveFontPt = getFormFieldEffectiveFontPt(item, boxHeightPt);
+    return (
+      borderW +
+      getTypewriterBaselineOffsetPt(
+        effectiveFontPt,
+        1.12,
+        item.style.fontFamily,
+        item.style.fontWeight,
+        item.style.fontStyle
+      )
+    );
+  }
+  return boxHeightPt - getSingleLineBaselineOffsetFromBottomPt(boxHeightPt, borderW);
+}
+
+function resetHiddenAncestorScroll(focusedEl: HTMLElement | null): void {
+  if (!focusedEl || typeof window === 'undefined') return;
+  let el: HTMLElement | null = focusedEl.parentElement;
+  while (el && el !== document.body && el !== document.documentElement) {
+    const isMainViewport = el.hasAttribute('data-pdf-viewport');
+    const cs = window.getComputedStyle(el);
+    const ox = cs.overflowX;
+    const oy = cs.overflowY;
+    if ((ox === 'hidden' || ox === 'clip') && el.scrollLeft !== 0) {
+      el.scrollLeft = 0;
+    }
+    if ((oy === 'hidden' || oy === 'clip') && el.scrollTop !== 0) {
+      el.scrollTop = 0;
+    }
+    if (isMainViewport) break;
+    el = el.parentElement;
+  }
+}
 import { getStampSymbolById, stampColorToRgba } from '../utils/stampSymbols';
 import {
   TEXTBOX_INDENT_STEP_PT,
@@ -298,6 +348,7 @@ export interface PdfPageCanvasProps {
   isFormMode?: boolean;
   tempFormFieldColor?: string;
   formModeOtherMarkupsMode?: FormModeOtherMarkupsMode;
+  onAutoUnlockOtherMarkupsForTool?: (tool: ToolId) => void;
   formModeEditTrigger?: FormModeEditTrigger;
   onOpenFormFieldPropertiesModal?: (id: string) => void;
   activeRadioGroupName?: string;
@@ -347,6 +398,8 @@ export interface PdfPageCanvasProps {
   detectedRasterLines?: VectorLineSnapTarget[];
   skipAutoLineDetect?: boolean;
   showRasterLineDebugOverlay?: boolean;
+  showVectorLineDebugOverlay?: boolean;
+  showLineEquivDebugOverlay?: boolean;
   onPageTriage?: (triage: PageTriageInfo) => void;
   onDetectedRasterLines?: (pageNumber: number, lines: VectorLineSnapTarget[]) => void;
   globalSnapEnabled: boolean;
@@ -1130,7 +1183,8 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
       requestAnimationFrame(() => {
         const el = editorRef.current;
         if (!el) return;
-        el.focus();
+        el.focus({ preventScroll: true });
+        resetHiddenAncestorScroll(el);
         setEditableSelectionOffsets(el, initSel.start, initSel.end);
         onSelectionChange({
           annotId: annot.id,
@@ -1154,7 +1208,8 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         const el = editorRef.current;
         if (!el) return;
         const cur = lastSelectionRef.current;
-        el.focus();
+        el.focus({ preventScroll: true });
+        resetHiddenAncestorScroll(el);
         setEditableSelectionOffsets(el, cur.start, cur.end);
         onSelectionChange({
           annotId: annot.id,
@@ -1754,7 +1809,8 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
               pendingRestoreSelRef.current = curSel;
               onNudge(dirX, dirY, e.repeat);
               if (el && document.activeElement !== el) {
-                el.focus();
+                el.focus({ preventScroll: true });
+                resetHiddenAncestorScroll(el);
               }
               return;
             }
@@ -1876,7 +1932,8 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
           e.stopPropagation();
           if (e.target === e.currentTarget) {
             e.preventDefault();
-            editorRef.current?.focus();
+            editorRef.current?.focus({ preventScroll: true });
+            resetHiddenAncestorScroll(editorRef.current);
           }
         }}
         style={{
@@ -3043,7 +3100,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                 bringSidecarToFront(colId);
                 handleCellChange(cellKey, '');
                 window.setTimeout(() => {
-                  inputRefs.current[`${colId}::${bandIdx}`]?.focus();
+                  inputRefs.current[`${colId}::${bandIdx}`]?.focus({ preventScroll: true });
                 }, 0);
               }}
               style={{ fontSize: `${Math.max(7, cellFontSizePx - 1)}px`, lineHeight: 1 }}
@@ -3102,7 +3159,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                 for (let next = bandIdx + 1; next < bands.length; next++) {
                   const nextEl = inputRefs.current[`${colId}::${next}`];
                   if (nextEl) {
-                    nextEl.focus();
+                    nextEl.focus({ preventScroll: true });
                     nextEl.select();
                     break;
                   }
@@ -3112,7 +3169,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                 for (let prev = bandIdx - 1; prev >= 0; prev--) {
                   const prevEl = inputRefs.current[`${colId}::${prev}`];
                   if (prevEl) {
-                    prevEl.focus();
+                    prevEl.focus({ preventScroll: true });
                     prevEl.select();
                     break;
                   }
@@ -3937,7 +3994,7 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
       const cells = Array.from({ length: maxLength }, (_, idx) => displayText[idx] || '');
       return (
         <div
-          className="relative w-full h-full overflow-hidden"
+          className="relative w-full h-full overflow-clip"
           style={{
             display: 'flex',
             alignItems: 'center',
@@ -3947,7 +4004,7 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
         >
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-0 flex overflow-hidden"
+            className="pointer-events-none absolute inset-0 flex overflow-clip"
             style={{
               alignItems: 'center',
               fontFamily,
@@ -4038,7 +4095,7 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
     if (multiline) {
       return (
         <div
-          className="relative w-full h-full overflow-hidden"
+          className="relative w-full h-full overflow-clip"
           style={{
             display: 'flex',
             alignItems: 'flex-start',
@@ -4049,7 +4106,7 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
           {isShowingPreview && (
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 overflow-hidden"
+              className="pointer-events-none absolute inset-0 overflow-clip"
               style={{
                 display: 'block',
                 boxSizing: 'border-box',
@@ -4126,7 +4183,7 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
 
     return (
       <div
-        className="relative w-full h-full overflow-hidden"
+        className="relative w-full h-full overflow-clip"
         style={{
           display: 'flex',
           alignItems: effectiveAlignItems,
@@ -4137,7 +4194,7 @@ const FormTextFieldInput = React.memo<FormTextFieldInputProps>(
         {isShowingPreview && (
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre"
+            className="pointer-events-none absolute inset-0 overflow-clip whitespace-pre"
             style={{
               display: 'flex',
               alignItems: effectiveAlignItems,
@@ -4228,6 +4285,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   isFormMode = false,
   tempFormFieldColor = '#3B82F6',
   formModeOtherMarkupsMode = 'locked',
+  onAutoUnlockOtherMarkupsForTool,
   formModeEditTrigger = 'double-click',
   onOpenFormFieldPropertiesModal,
   activeRadioGroupName = 'RadioGroup_1',
@@ -4274,6 +4332,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   detectedRasterLines,
   skipAutoLineDetect = false,
   showRasterLineDebugOverlay = false,
+  showVectorLineDebugOverlay = false,
+  showLineEquivDebugOverlay = false,
   onPageTriage,
   onDetectedRasterLines,
   globalSnapEnabled,
@@ -5246,7 +5306,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           `[data-form-field-id="${annot.id}"], [data-form-button-caption-id="${annot.id}"]`
         );
         if (!el) return;
-        el.focus();
+        el.focus({ preventScroll: true });
+        resetHiddenAncestorScroll(el);
         if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
           if (el.value.length > 0) {
             el.select();
@@ -5602,9 +5663,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   }, [pdfDoc, pageNumber, docKey, docRevision, canvasPaintedNonce]);
 
   // Promote this page immediately to high priority if the user activates a snap-eligible tool
-  // while snap targets have not finished extracting yet.
+  // or enables a vector/line-equivalent debug overlay while snap targets have not finished extracting yet.
   useEffect(() => {
-    if (!isSnapEligibleTool(activeTool) || !globalSnapEnabled || baseSnapTargets !== EMPTY_TARGETS) {
+    const needsDebugVectorTargets = showVectorLineDebugOverlay || showLineEquivDebugOverlay;
+    if (
+      (!needsDebugVectorTargets && (!isSnapEligibleTool(activeTool) || !globalSnapEnabled)) ||
+      baseSnapTargets !== EMPTY_TARGETS
+    ) {
       return;
     }
 
@@ -5657,7 +5722,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [pdfDoc, pageNumber, docKey, docRevision, activeTool, globalSnapEnabled, baseSnapTargets]);
+  }, [
+    pdfDoc,
+    pageNumber,
+    docKey,
+    docRevision,
+    activeTool,
+    globalSnapEnabled,
+    baseSnapTargets,
+    showVectorLineDebugOverlay,
+    showLineEquivDebugOverlay,
+  ]);
 
   // Re-evaluate pure-scan classification once snap targets actually finish loading
   useEffect(() => {
@@ -10889,6 +10964,43 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             snapDxPt = res.xPt - candXPt;
             snapDyPt = res.yPt - candYPt;
             guides = res.guides;
+          } else if (item.type === 'form-textfield' || item.type === 'form-dropdown') {
+            const effFontPt = getFormFieldEffectiveFontPt(item, origHPt);
+            const borderW = getEffectiveFieldBorderWidthPt(item.style);
+            const isMultilineField =
+              item.type === 'form-textfield' && Boolean(item.formField?.multiline);
+            const res = solveTextAnnotationMoveSnap({
+              xPt: candXPt,
+              yPt: candYPt,
+              wPt: origWPt,
+              hPt: origHPt,
+              fontSizePt: effFontPt,
+              fontFamily: item.style.fontFamily,
+              fontWeight: item.style.fontWeight,
+              fontStyle: item.style.fontStyle,
+              lineHeight: isMultilineField ? 1.12 : 1,
+              baselineOffsetPtOverride: getFormFieldBaselineOffsetPt(item, origHPt),
+              textAlign: item.style.textAlign || item.textAlign || 'left',
+              borderPt: borderW,
+              pageWidthPt: baseSize.width,
+              pageHeightPt: baseSize.height,
+              scale,
+              targets: snapTargets,
+              useBaseline: cfg.snapBaseline,
+              useBelowText: cfg.snapBelowText,
+              useTopOfText: cfg.snapTopOfText,
+              useLineSnap: cfg.lineSnap,
+              useHorizontalLines: cfg.snapHorizontalLines,
+              useCellCenter: cfg.snapCellCenter,
+              smartAlign: cfg.smartAlign,
+              thicknessOffsetPt: thickOff,
+              proximity: snapProximity,
+              snapOffsetSettings,
+              visibleBoundsPt,
+            });
+            snapDxPt = res.xPt - candXPt;
+            snapDyPt = res.yPt - candYPt;
+            guides = res.guides;
           } else if (item.type === 'signature' || item.type === 'image-stamp') {
             const res = solveStampMoveSnap({
               xPt: candXPt,
@@ -11079,6 +11191,55 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   useTextEdges,
                   thicknessOffsetPt: thickOff,
                   printMarginInsetPt: twMarginInsetPt,
+                }
+              );
+            } else if (item.type === 'form-textfield' || item.type === 'form-dropdown') {
+              const effFontPt = getFormFieldEffectiveFontPt(item, origHPt);
+              const borderW = getEffectiveFieldBorderWidthPt(item.style);
+              const fieldMarginInsetPt = Math.max(0, borderW) / 2;
+              const isMultilineField =
+                item.type === 'form-textfield' && Boolean(item.formField?.multiline);
+              const baselineYPt = candYPt + getFormFieldBaselineOffsetPt(item, origHPt);
+
+              horizontalEdges.push({
+                posPt: baselineYPt,
+                refXMinPt: candXPt,
+                refXMaxPt: candXPt + origWPt,
+                kind: 'typewriter-baseline',
+                useBaseline: cfg.snapBaseline,
+                useBelowText: cfg.snapBelowText,
+                useTopOfText: cfg.snapTopOfText,
+                useLineSnap: cfg.lineSnap,
+                useHorizontalLines: cfg.snapHorizontalLines,
+                useUnderscoreLines: cfg.snapUnderscoreLines,
+                thicknessOffsetPt: thickOff,
+                printMarginInsetPt: fieldMarginInsetPt,
+                fontSizePt: effFontPt,
+                fontFamily: item.style.fontFamily,
+                fontWeight: item.style.fontWeight,
+                fontStyle: item.style.fontStyle,
+                lineHeight: isMultilineField ? 1.12 : 1,
+              });
+              verticalEdges.push(
+                {
+                  posPt: candXPt,
+                  refYMinPt: candYPt,
+                  refYMaxPt: candYPt + origHPt,
+                  useLineSnap: cfg.lineSnap,
+                  useUnderscoreLines: cfg.lineSnap,
+                  useTextEdges,
+                  thicknessOffsetPt: thickOff,
+                  printMarginInsetPt: fieldMarginInsetPt,
+                },
+                {
+                  posPt: candXPt + origWPt,
+                  refYMinPt: candYPt,
+                  refYMaxPt: candYPt + origHPt,
+                  useLineSnap: cfg.lineSnap,
+                  useUnderscoreLines: cfg.lineSnap,
+                  useTextEdges,
+                  thicknessOffsetPt: thickOff,
+                  printMarginInsetPt: fieldMarginInsetPt,
                 }
               );
             } else if (item.type === 'signature' || item.type === 'image-stamp') {
@@ -11809,6 +11970,43 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   primary.style.baselinePaddingPct ?? DEFAULT_TYPEWRITER_BASELINE_PAD_PCT,
                 textAlign: primary.style.textAlign || primary.textAlign || 'left',
                 borderPt: getTypewriterBorderPt(primary.style),
+                pageWidthPt: baseSize.width,
+                pageHeightPt: baseSize.height,
+                scale,
+                targets: snapTargets,
+                useBaseline: cfg.snapBaseline,
+                useBelowText: cfg.snapBelowText,
+                useTopOfText: cfg.snapTopOfText,
+                useLineSnap: cfg.lineSnap,
+                useHorizontalLines: cfg.snapHorizontalLines,
+                useCellCenter: cfg.snapCellCenter,
+                smartAlign: cfg.smartAlign,
+                thicknessOffsetPt: thickOff,
+                proximity: snapProximity,
+                snapOffsetSettings,
+                visibleBoundsPt: getVisibleBoundsPt(),
+              });
+              snappedXPt = res.xPt;
+              snappedYPt = res.yPt;
+              nextGuides = res.guides;
+            } else if (primary.type === 'form-textfield' || primary.type === 'form-dropdown') {
+              const effFontPt = getFormFieldEffectiveFontPt(primary, origHPt);
+              const borderW = getEffectiveFieldBorderWidthPt(primary.style);
+              const isMultilineField =
+                primary.type === 'form-textfield' && Boolean(primary.formField?.multiline);
+              const res = solveTextAnnotationMoveSnap({
+                xPt: candXPt,
+                yPt: candYPt,
+                wPt: origWPt,
+                hPt: origHPt,
+                fontSizePt: effFontPt,
+                fontFamily: primary.style.fontFamily,
+                fontWeight: primary.style.fontWeight,
+                fontStyle: primary.style.fontStyle,
+                lineHeight: isMultilineField ? 1.12 : 1,
+                baselineOffsetPtOverride: getFormFieldBaselineOffsetPt(primary, origHPt),
+                textAlign: primary.style.textAlign || primary.textAlign || 'left',
+                borderPt: borderW,
                 pageWidthPt: baseSize.width,
                 pageHeightPt: baseSize.height,
                 scale,
@@ -13451,6 +13649,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       return;
     }
 
+    if (
+      isFormMode &&
+      formModeOtherMarkupsMode === 'locked' &&
+      !isFormFieldType(activeTool) &&
+      activeTool !== 'snapshot' &&
+      ((activeTool !== 'stamp' && activeTool !== 'signature') || Boolean(activeStamp))
+    ) {
+      onAutoUnlockOtherMarkupsForTool?.(activeTool);
+    }
+
     if (activeTool === 'typewriter') {
       e.stopPropagation();
       const cfg = resolveEffectiveSnapConfig({
@@ -14547,6 +14755,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     .filter(Boolean)
     .join(' ');
 
+  const vectorDebugLines = useMemo(() => {
+    if (!showVectorLineDebugOverlay) return [];
+    return baseSnapTargets.vectorLines.filter(
+      (vl) => vl.source === 'vector' && (vl.origin === 'vector' || !vl.origin)
+    );
+  }, [showVectorLineDebugOverlay, baseSnapTargets.vectorLines]);
+
+  const lineEquivDebugLines = useMemo(() => {
+    if (!showLineEquivDebugOverlay) return [];
+    return baseSnapTargets.vectorLines.filter((vl) => vl.origin === 'line-equiv-text');
+  }, [showLineEquivDebugOverlay, baseSnapTargets.vectorLines]);
+
   const shouldRenderDraftAndGuideSvg =
     drawDraft !== null ||
     snapGuides.length > 0 ||
@@ -14557,6 +14777,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     (formPreview?.guides?.length ?? 0) > 0 ||
     (cursorPastePreview?.guides?.length ?? 0) > 0 ||
     (showRasterLineDebugOverlay && (detectedRasterLines?.length ?? 0) > 0) ||
+    (showVectorLineDebugOverlay && vectorDebugLines.length > 0) ||
+    (showLineEquivDebugOverlay && lineEquivDebugLines.length > 0) ||
     Boolean(activeDebugHighlight && activeDebugHighlight.pageNumber === pageNumber);
 
   const hasSelectedLineAnnotation = useMemo(() => {
@@ -14582,6 +14804,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         width: `${widthPx}px`,
         height: `${heightPx}px`,
         isolation: 'isolate',
+      }}
+      onFocusCapture={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (!target) return;
+        resetHiddenAncestorScroll(target);
+        requestAnimationFrame(() => resetHiddenAncestorScroll(target));
       }}
       onPointerDown={handleCanvasPointerDown}
       onContextMenu={(e) => {
@@ -16367,7 +16595,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              overflow: 'hidden',
+              overflow: 'clip',
               lineHeight: 0,
               borderRadius: formCornerRadiusPx,
               backgroundColor: hasAuthorFormFill
@@ -16413,7 +16641,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               display: 'flex',
               alignItems: formAlignItems,
               justifyContent: formJustifyContent,
-              overflow: 'hidden',
+              overflow: 'clip',
               lineHeight: 0,
               borderRadius: isRadioField ? '9999px' : undefined,
               backgroundColor: hasAuthorFormFill ? authorFormFillColor : 'transparent',
@@ -16499,7 +16727,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             formFieldStyleOverrides = {
               display: 'flex',
               alignItems: formAlignItems,
-              overflow: 'hidden',
+              overflow: 'clip',
               lineHeight: 0,
               borderRadius: formCornerRadiusPx,
               backgroundColor: hasAuthorFormFill
@@ -16518,7 +16746,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               formFieldStyleOverrides = {
                 display: 'flex',
                 alignItems: formAlignItems,
-                overflow: 'hidden',
+                overflow: 'clip',
                 lineHeight: 0,
                 borderRadius: formCornerRadiusPx,
                 backgroundColor: 'rgba(15, 23, 42, 0.02)',
@@ -16533,7 +16761,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               formFieldStyleOverrides = {
                 display: 'flex',
                 alignItems: formAlignItems,
-                overflow: 'hidden',
+                overflow: 'clip',
                 lineHeight: 0,
                 borderRadius: formCornerRadiusPx,
                 backgroundColor: 'transparent',
@@ -16557,7 +16785,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               formFieldStyleOverrides = {
                 display: 'flex',
                 alignItems: formAlignItems,
-                overflow: 'hidden',
+                overflow: 'clip',
                 lineHeight: 0,
                 borderRadius: formCornerRadiusPx,
                 backgroundColor: 'transparent',
@@ -16583,7 +16811,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               formFieldStyleOverrides = {
                 display: 'flex',
                 alignItems: formAlignItems,
-                overflow: 'hidden',
+                overflow: 'clip',
                 lineHeight: 0,
                 borderRadius: formCornerRadiusPx,
                 backgroundColor: 'transparent',
@@ -17012,7 +17240,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     }
                   }}
                   onKeyDown={(e) => {
-                    if (!isFormMode && e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                    if (e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
                       e.preventDefault();
                       e.stopPropagation();
                       return;
@@ -17138,7 +17366,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 return (
                   <div
                     title={combinedTooltip}
-                    className="w-full h-full overflow-hidden pointer-events-none select-none"
+                    className="w-full h-full overflow-clip pointer-events-none select-none"
                   >
                     <RichTextInlineDisplay
                       annot={annot}
@@ -17402,7 +17630,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       }
                     }}
                     onFocus={handleFocusRichField}
-                    className={`w-full h-full overflow-hidden outline-none ${
+                    className={`w-full h-full overflow-clip outline-none ${
                       isReadOnlyField ? 'cursor-default' : 'cursor-text'
                     }`}
                   >
@@ -17460,6 +17688,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   selectAllOnInitialFocus={!isFormMode && !annot.formField?.readOnly}
                   onFocus={() => {
                     setFocusedFormFieldId(annot.id);
+                    if (isFormMode && !annot.formField?.readOnly) {
+                      setEditingAnnotId(annot.id);
+                    }
                     setFormPopupManualFilterQuery('');
                     setFormPopupDismissedForFocus(false);
                     if (!isFormMode && !annot.formField?.readOnly) {
@@ -17534,8 +17765,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     ) {
                       return;
                     }
-                    if (!isFormMode && e.key === 'Tab') {
-                      if (!annot.formField?.readOnly && !annot.formField?.password && (annot.text || '').trim()) {
+                    if (e.key === 'Tab') {
+                      if (!isFormMode && !annot.formField?.readOnly && !annot.formField?.password && (annot.text || '').trim()) {
                         const fmtRule = annot.formField?.formatRule;
                         recordFormAutofillValue(
                           {
@@ -17743,7 +17974,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 return (
                   <div
                     title={fillHoverTitle}
-                    className={`relative w-full h-full flex items-center justify-between overflow-hidden select-none ${
+                    className={`relative w-full h-full flex items-center justify-between overflow-clip select-none ${
                       isFormMode ? 'pointer-events-none' : 'cursor-default'
                     }`}
                     style={{
@@ -17985,7 +18216,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                           `[data-form-field-id="${annot.id}"]`
                         );
                         if (inputEl && document.activeElement !== inputEl) {
-                          inputEl.focus();
+                          inputEl.focus({ preventScroll: true });
+                          resetHiddenAncestorScroll(inputEl);
                         }
                         setFocusedFormFieldId(annot.id);
                         onChangeFocusedFillFormFieldId?.(annot.id);
@@ -18045,7 +18277,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 options.some((o) => (o.exportValue ?? o.label) === rawVal || o.label === rawVal);
 
               return (
-                <div className="relative w-full h-full flex items-center overflow-hidden">
+                <div className="relative w-full h-full flex items-center overflow-clip">
                   <select
                     data-form-field-id={annot.id}
                     value={matchedOpt ? matchedOpt.exportValue ?? matchedOpt.label : rawVal}
@@ -18056,6 +18288,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     }}
                     onFocus={() => {
                       setFocusedFormFieldId(annot.id);
+                      if (isFormMode && !isReadOnly) {
+                        setEditingAnnotId(annot.id);
+                      }
                       onChangeFocusedFillFormFieldId?.(annot.id);
                     }}
                     onBlur={() => {
@@ -18071,7 +18306,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         setEditingAnnotId((prev) => (prev === annot.id ? null : prev));
                         return;
                       }
-                      if (!isFormMode && e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                      if (e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
                         e.preventDefault();
                         e.stopPropagation();
                       }
@@ -18194,6 +18429,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   }}
                   onFocus={() => {
                     setFocusedFormFieldId(annot.id);
+                    if (isFormMode && !isReadOnly) {
+                      setEditingAnnotId(annot.id);
+                    }
                     if (!isFormMode && !isReadOnly) {
                       onChangeFocusedFillFormFieldId?.(annot.id);
                     }
@@ -18211,7 +18449,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       setEditingAnnotId((prev) => (prev === annot.id ? null : prev));
                       return;
                     }
-                    if (!isFormMode && e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                    if (e.key === 'Tab' && onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
                       e.preventDefault();
                       e.stopPropagation();
                     }
@@ -18342,7 +18580,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 if (isEditing) {
                   return (
                     <div
-                      className={`relative w-full h-full flex items-center ${justifyClass} overflow-hidden`}
+                      className={`relative w-full h-full flex items-center ${justifyClass} overflow-clip`}
                       style={{
                         paddingLeft: `${padX}px`,
                         paddingRight: `${padX}px`,
@@ -18406,7 +18644,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 }
                 return (
                   <div
-                    className={`relative w-full h-full flex items-center ${justifyClass} overflow-hidden pointer-events-none select-none`}
+                    className={`relative w-full h-full flex items-center ${justifyClass} overflow-clip pointer-events-none select-none`}
                     style={{
                       paddingLeft: `${padX}px`,
                       paddingRight: `${padX}px`,
@@ -18464,7 +18702,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       return;
                     }
                   }}
-                  className={`w-full h-full flex items-center ${justifyClass} overflow-hidden outline-none select-none transition-transform ${
+                  className={`w-full h-full flex items-center ${justifyClass} overflow-clip outline-none select-none transition-transform ${
                     isReadOnly
                       ? 'cursor-default opacity-75'
                       : 'cursor-pointer active:translate-y-[0.5px]'
@@ -18487,7 +18725,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             })()}
 
             {(annot.type === 'signature' || annot.type === 'image-stamp') && (
-              <div className="w-full h-full flex items-center justify-center overflow-hidden">
+              <div className="w-full h-full flex items-center justify-center overflow-clip">
                 {symbolDef ? (
                   <StampSymbolSvg
                     symbol={symbolDef}
@@ -18666,7 +18904,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       );
                       if (targetEl) {
                         if (document.activeElement !== targetEl) {
-                          targetEl.focus();
+                          targetEl.focus({ preventScroll: true });
+                          resetHiddenAncestorScroll(targetEl);
                         }
                         setEditableSelectionOffsets(targetEl, nextCursorPos, nextCursorPos);
                         onRichTextSelectionChange({
@@ -18768,7 +19007,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     >(`[data-form-field-id="${activeAnnot.id}"]`);
                     if (targetEl) {
                       if (document.activeElement !== targetEl) {
-                        targetEl.focus();
+                        targetEl.focus({ preventScroll: true });
+                        resetHiddenAncestorScroll(targetEl);
                       }
                       const clampedPos = Math.min(nextCursorPos, targetEl.value.length);
                       targetEl.setSelectionRange(clampedPos, clampedPos);
@@ -18813,7 +19053,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                           `[data-form-field-id="${activeAnnot.id}"]`
                         );
                         if (targetEl) {
-                          if (document.activeElement !== targetEl) targetEl.focus();
+                          if (document.activeElement !== targetEl) {
+                            targetEl.focus({ preventScroll: true });
+                            resetHiddenAncestorScroll(targetEl);
+                          }
                           const endPos = targetEl.value.length;
                           targetEl.setSelectionRange(endPos, endPos);
                         }
@@ -19555,6 +19798,50 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 strokeWidth={Math.max(1.5, (rl.thicknessPt || 1) * scale)}
                 opacity={0.75}
               />
+            );
+          })}
+
+        {/* Visual Debug Overlay: Native Vector Lines */}
+        {showVectorLineDebugOverlay &&
+          vectorDebugLines.map((vl, vIdx) => {
+            const x1 = (vl.orientation === 'h' ? vl.startPt : vl.posPt) * scale;
+            const y1 = (vl.orientation === 'h' ? vl.posPt : vl.startPt) * scale;
+            const x2 = (vl.orientation === 'h' ? vl.endPt : vl.posPt) * scale;
+            const y2 = (vl.orientation === 'h' ? vl.posPt : vl.endPt) * scale;
+            return (
+              <line
+                key={`vector-dbg-${vIdx}`}
+                x1={x1}
+                y1={y1}
+                x2={x2}
+                y2={y2}
+                stroke="#06b6d4"
+                strokeWidth={Math.max(1.5, (vl.thicknessPt || 1) * scale)}
+                opacity={0.75}
+              />
+            );
+          })}
+
+        {/* Visual Debug Overlay: Line-Equivalent Text Targets */}
+        {showLineEquivDebugOverlay &&
+          lineEquivDebugLines.map((vl, leIdx) => {
+            const yPt = vl.baselineYPt ?? vl.posPt;
+            const x1 = vl.startPt * scale;
+            const x2 = vl.endPt * scale;
+            const y = yPt * scale;
+            return (
+              <g key={`line-equiv-dbg-${leIdx}`} opacity={0.85}>
+                <line
+                  x1={x1}
+                  y1={y}
+                  x2={x2}
+                  y2={y}
+                  stroke="#d97706"
+                  strokeWidth={Math.max(1.75, (vl.thicknessPt || 1) * scale)}
+                />
+                <line x1={x1} y1={y - 3} x2={x1} y2={y + 3} stroke="#d97706" strokeWidth={1.25} />
+                <line x1={x2} y1={y - 3} x2={x2} y2={y + 3} stroke="#d97706" strokeWidth={1.25} />
+              </g>
             );
           })}
 

@@ -207,6 +207,7 @@ import {
   INITIAL_TOOL_STYLES,
   getLockedPresetForTool,
   getPresetTargetBucketTool,
+  formatToolOrTypeLabel,
   getPresetsForTool,
   isFormFieldType,
   isLineCapToolOrType,
@@ -928,7 +929,35 @@ export default function App() {
   isBusyRef.current = isBusy;
 
   // Ribbon & tool state (per-tool independent settings memory + double-click sticky lock + persistence)
-  const [activeTab, setActiveTab] = useState<RibbonTab>('home');
+  const [activeTab, setActiveTabState] = useState<RibbonTab>('home');
+  const lastNonContextualTabRef = useRef<RibbonTab>('home');
+  const setActiveTab: React.Dispatch<React.SetStateAction<RibbonTab>> = useCallback(
+    (nextOrUpdater) => {
+      setActiveTabState((prev) => {
+        const next =
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
+        if (next !== 'format' && next !== 'align') {
+          lastNonContextualTabRef.current = next;
+        }
+        return next;
+      });
+    },
+    []
+  );
+  const getNonContextualFallbackTab = useCallback((): RibbonTab => {
+    if (viewModeRef.current === 'form') {
+      return 'forms';
+    }
+    const last = lastNonContextualTabRef.current;
+    if (last && last !== 'format' && last !== 'align' && last !== 'forms') {
+      return last;
+    }
+    return 'home';
+  }, []);
+  const dismissContextualTab = useCallback(() => {
+    const fallback = getNonContextualFallbackTab();
+    setActiveTab((prev) => (prev === 'format' || prev === 'align' ? fallback : prev));
+  }, [getNonContextualFallbackTab, setActiveTab]);
   const [activeTool, setActiveTool] = useState<ToolId>('hand');
   const [lockedTool, setLockedTool] = useState<ToolId | null>(null);
   const lockedToolRef = useRef<ToolId | null>(lockedTool);
@@ -1935,6 +1964,7 @@ export default function App() {
   const [toastAction, setToastAction] = useState<{ label: string; onClick: () => void } | null>(
     null
   );
+  const [toastDurationMs, setToastDurationMs] = useState<number | null>(null);
 
   // Per-tab unsaved/dirty state tracking (used for desktop window close guard)
   const [dirtyTabIds, setDirtyTabIds] = useState<Record<string, boolean>>({});
@@ -2132,22 +2162,101 @@ export default function App() {
   );
 
   const showToast = useCallback(
-    (msg: string, action?: { label: string; onClick: () => void } | null) => {
+    (
+      msg: string,
+      options?:
+        | { label: string; onClick: () => void; durationMs?: number }
+        | { actionLabel?: string; onAction?: () => void; durationMs?: number }
+        | null
+    ) => {
       setToast(msg);
-      setToastAction(action ?? null);
+      if (options && 'actionLabel' in options && options.actionLabel && options.onAction) {
+        setToastAction({ label: options.actionLabel, onClick: options.onAction });
+      } else if (options && 'label' in options && options.label && options.onClick) {
+        setToastAction({ label: options.label, onClick: options.onClick });
+      } else {
+        setToastAction(null);
+      }
+      setToastDurationMs(
+        options && typeof options.durationMs === 'number' && options.durationMs > 0
+          ? options.durationMs
+          : null
+      );
     },
     []
   );
 
+  const maybeAutoUnlockNonFormMarkups = useCallback(
+    (tool: ToolId | AnnotationType | null | undefined): boolean => {
+      if (!tool) return false;
+      if (viewModeRef.current !== 'form') return false;
+      if (formModeOtherMarkupsModeRef.current !== 'locked') return false;
+      if (isFormFieldType(tool)) return false;
+      const isNonFormCreation =
+        tool === 'typewriter' ||
+        tool === 'textbox' ||
+        tool === 'callout' ||
+        tool === 'rect' ||
+        tool === 'oval' ||
+        tool === 'cloud' ||
+        tool === 'line' ||
+        tool === 'arrow' ||
+        tool === 'distance' ||
+        tool === 'ink' ||
+        tool === 'highlight' ||
+        tool === 'area-highlight' ||
+        tool === 'checkmark' ||
+        tool === 'signature' ||
+        tool === 'stamp' ||
+        tool === 'image-stamp';
+      if (!isNonFormCreation) return false;
+      handleChangeFormModeOtherMarkupsMode('editable');
+      const displayName =
+        tool === 'typewriter'
+          ? 'Typewriter'
+          : tool === 'textbox'
+          ? 'Text Box'
+          : tool === 'callout'
+          ? 'Callout'
+          : tool === 'rect'
+          ? 'Rectangle'
+          : tool === 'oval'
+          ? 'Oval'
+          : tool === 'cloud'
+          ? 'Cloud'
+          : tool === 'line'
+          ? 'Line'
+          : tool === 'arrow'
+          ? 'Arrow'
+          : tool === 'ink'
+          ? 'Pencil'
+          : tool === 'highlight'
+          ? 'Highlight'
+          : tool === 'checkmark'
+          ? 'Checkmark'
+          : (() => {
+              const raw = formatToolOrTypeLabel(tool);
+              return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : 'Markup Tool';
+            })();
+      showToast(`Unlocked non-form annotations to use ${displayName}`, {
+        actionLabel: 'Re-lock',
+        onAction: () => handleChangeFormModeOtherMarkupsMode('locked'),
+      });
+      return true;
+    },
+    [handleChangeFormModeOtherMarkupsMode, showToast]
+  );
+
   useEffect(() => {
     if (!toast) return;
-    const duration = toastAction ? 5500 : 3200;
+    const duration = toastDurationMs ?? (toastAction ? 5500 : 3200);
     const t = setTimeout(() => {
       setToast(null);
       setToastAction(null);
+      setToastDurationMs(null);
     }, duration);
     return () => clearTimeout(t);
-  }, [toast, toastAction]);
+  }, [toast, toastAction, toastDurationMs]);
 
   // Wait for any in-flight background sanitization before mutating, saving, exporting, or printing
   const awaitTabSanitizationIfPending = useCallback(
@@ -2273,6 +2382,9 @@ export default function App() {
     setLockedTool,
     setLastCreationTool,
     setActiveTab,
+    getNonContextualFallbackTab,
+    dismissContextualTab,
+    onAutoUnlockOtherMarkupsForTool: maybeAutoUnlockNonFormMarkups,
     activeStyle,
     setToolStyles,
     persistToolStylesForMode,
@@ -2417,6 +2529,9 @@ export default function App() {
     hasBlockingModal: hasBlockingModalForInspectZoom,
     delegatesRef: viewportDelegatesRef,
   });
+
+  const [showVectorLineDebugOverlay, setShowVectorLineDebugOverlay] = useState(false);
+  const [showLineEquivDebugOverlay, setShowLineEquivDebugOverlay] = useState(false);
 
   const ocrAndSearchDelegatesRef = useRef<DocumentOcrAndSearchDelegates | null>(null);
   const {
@@ -3793,6 +3908,12 @@ export default function App() {
             )
           );
         }
+        if (prevMode !== 'form') {
+          setLockedTool((prev) => (prev && !isFormFieldType(prev) ? null : prev));
+          setActiveTool((prev) =>
+            isCreationToolId(prev) && !isFormFieldType(prev) ? 'hand' : prev
+          );
+        }
         if (formModeOtherMarkupsModeRef.current === 'locked') {
           setSelectedAnnotationIds((prev) =>
             prev.filter((id) => {
@@ -3917,10 +4038,10 @@ export default function App() {
         selectedAnnotationIdsRef.current.length === 0 &&
         lockedToolRef.current === null
       ) {
-        setActiveTab((prev) => (prev === 'format' ? 'home' : prev));
+        dismissContextualTab();
       }
     },
-    [lockedToolRef, selectedAnnotationIdsRef]
+    [dismissContextualTab, lockedToolRef, selectedAnnotationIdsRef]
   );
 
   // Flush active tab scroll/state before browser unload or refresh
@@ -6035,7 +6156,7 @@ export default function App() {
     setActiveDebugHighlight(null);
     setCurrentPage(1);
     if (lockedToolRef.current === null) {
-      setActiveTab((prev) => (prev === 'format' || prev === 'align' ? 'home' : prev));
+      dismissContextualTab();
     }
     void savePersistedSessionMeta(null, []);
   }, [
@@ -10282,9 +10403,9 @@ export default function App() {
       setSelectedAnnotationIds([]);
       setActiveTab('format');
     } else {
-      setActiveTab((prev) => (prev === 'format' ? 'forms' : prev));
+      dismissContextualTab();
     }
-  }, [setActiveTool, setSelectedAnnotationIds, updateActiveTabTabOrderMeta]);
+  }, [dismissContextualTab, setActiveTab, setActiveTool, setSelectedAnnotationIds, updateActiveTabTabOrderMeta]);
 
   const handleToggleShowTabNumbers = useCallback(() => {
     updateActiveTabTabOrderMeta((t) => ({
@@ -10619,8 +10740,112 @@ export default function App() {
         const selector = `[data-form-field-id="${target.id}"]`;
         const el = document.querySelector<HTMLElement>(selector);
         if (!el) return false;
-        el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
         el.focus({ preventScroll: true });
+
+        // Reset any hidden/clip ancestor scroll offsets (including viewport's hidden X axis)
+        let anc: HTMLElement | null = el.parentElement;
+        while (anc && anc !== document.body && anc !== document.documentElement) {
+          const isMainVp = anc.hasAttribute('data-pdf-viewport');
+          const cs = window.getComputedStyle(anc);
+          if ((cs.overflowX === 'hidden' || cs.overflowX === 'clip') && anc.scrollLeft !== 0) {
+            anc.scrollLeft = 0;
+          }
+          if ((cs.overflowY === 'hidden' || cs.overflowY === 'clip') && anc.scrollTop !== 0) {
+            anc.scrollTop = 0;
+          }
+          if (isMainVp) break;
+          anc = anc.parentElement;
+        }
+
+        // Pan ONLY the primary scrollable PDF viewport container if target lies outside visible bounds
+        const vp =
+          viewportRef.current ||
+          el.closest<HTMLElement>('[data-pdf-viewport="true"]') ||
+          (() => {
+            let p: HTMLElement | null = el.parentElement;
+            while (p && p !== document.body) {
+              const cs = window.getComputedStyle(p);
+              if (
+                cs.overflowY === 'auto' ||
+                cs.overflowY === 'scroll' ||
+                cs.overflowX === 'auto' ||
+                cs.overflowX === 'scroll'
+              ) {
+                return p;
+              }
+              p = p.parentElement;
+            }
+            return null;
+          })();
+
+        if (vp) {
+          const vpRect = vp.getBoundingClientRect();
+          const elRect = el.getBoundingClientRect();
+          const margin = 28;
+          const vpStyle = window.getComputedStyle(vp);
+
+          if (vpStyle.overflowY === 'auto' || vpStyle.overflowY === 'scroll') {
+            let nextScrollTop = vp.scrollTop;
+            if (elRect.top < vpRect.top + margin) {
+              nextScrollTop -= vpRect.top + margin - elRect.top;
+            } else if (elRect.bottom > vpRect.bottom - margin) {
+              nextScrollTop += elRect.bottom - (vpRect.bottom - margin);
+            }
+            const maxScrollTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+            const clampedTop = Math.max(0, Math.min(maxScrollTop, nextScrollTop));
+            if (Math.abs(clampedTop - vp.scrollTop) > 0.5) {
+              vp.scrollTop = clampedTop;
+            }
+          }
+
+          if (vpStyle.overflowX === 'auto' || vpStyle.overflowX === 'scroll') {
+            let nextScrollLeft = vp.scrollLeft;
+            if (elRect.left < vpRect.left + margin) {
+              nextScrollLeft -= vpRect.left + margin - elRect.left;
+            } else if (elRect.right > vpRect.right - margin) {
+              nextScrollLeft += elRect.right - (vpRect.right - margin);
+            }
+            const maxScrollLeft = Math.max(0, vp.scrollWidth - vp.clientWidth);
+            const clampedLeft = Math.max(0, Math.min(maxScrollLeft, nextScrollLeft));
+            if (Math.abs(clampedLeft - vp.scrollLeft) > 0.5) {
+              vp.scrollLeft = clampedLeft;
+            }
+          } else {
+            if (vp.scrollLeft !== 0) {
+              vp.scrollLeft = 0;
+            }
+            let deltaX = 0;
+            if (elRect.left < vpRect.left + margin) {
+              deltaX = elRect.left - (vpRect.left + margin);
+            } else if (elRect.right > vpRect.right - margin) {
+              deltaX = elRect.right - (vpRect.right - margin);
+            }
+            if (Math.abs(deltaX) > 0.5) {
+              const pageEl =
+                el.closest<HTMLElement>('[data-page-number]') ||
+                pageRefs.current[target.pageNumber] ||
+                null;
+              const pageW = pageEl ? pageEl.getBoundingClientRect().width : 0;
+              const maxPan = pageW > 0 ? Math.max(0, (pageW - vp.clientWidth) / 2) : 0;
+              if (maxPan > 0.5) {
+                const curPan =
+                  localPanByPageRef.current[target.pageNumber] !== undefined
+                    ? localPanByPageRef.current[target.pageNumber]
+                    : globalPanXRef.current;
+                const nextPanX = Math.max(-maxPan, Math.min(maxPan, curPan + deltaX));
+                clearLocalPanByPage();
+                globalPanXRef.current = nextPanX;
+                setGlobalPanX(nextPanX);
+                if (activeDocTabIdRef.current) {
+                  tabScrollMapRef.current[activeDocTabIdRef.current] = {
+                    left: nextPanX,
+                    top: vp.scrollTop,
+                  };
+                }
+              }
+            }
+          }
+        }
         return true;
       };
 
@@ -10642,7 +10867,7 @@ export default function App() {
       requestAnimationFrame(pollFocus);
       return true;
     },
-    [jumpToPage]
+    [clearLocalPanByPage, jumpToPage]
   );
 
   const handleConfirmApplyFormTextFormattingToAll = useCallback(() => {
@@ -10924,6 +11149,7 @@ export default function App() {
         setLockedTool(null);
         setActiveTool('typewriter');
         setLastCreationTool('typewriter');
+        maybeAutoUnlockNonFormMarkups('typewriter');
         const keepMenuOpen =
           (savedTextWidget.isDetached && savedTextPins.detached) ||
           (!savedTextWidget.isDetached && savedTextPins.docked);
@@ -10939,7 +11165,7 @@ export default function App() {
 
       if (tool !== 'hand' && activeTool === tool && !resetFromSavedText) {
         if (isMultiClick) {
-          if (!keepTab) setActiveTab('home');
+          if (!keepTab) dismissContextualTab();
           return;
         }
         typewriterFromSavedTextRef.current = false;
@@ -10959,7 +11185,7 @@ export default function App() {
         setSelectedSavedChunk(null);
         setSelectedAnnotationIds([]);
         if (!keepTab) {
-          setActiveTab('home');
+          dismissContextualTab();
         }
         const isFloatingPinned = savedTextWidget.isDetached && savedTextPins.detached;
         if (!isFloatingPinned) {
@@ -11008,6 +11234,7 @@ export default function App() {
       setActiveTool(tool);
       if (isCreationToolId(tool)) {
         setLastCreationTool(tool);
+        maybeAutoUnlockNonFormMarkups(tool);
       }
       const keepActiveEmptySelected =
         tool === 'typewriter' && keepTab && Boolean(activeEmptyTypewriter);
@@ -11021,13 +11248,15 @@ export default function App() {
         setSavedTextWidget((prev) => (prev.open ? { ...prev, open: false } : prev));
       }
       if (!keepTab) {
-        setActiveTab('home');
+        dismissContextualTab();
       }
     },
     [
       activeTool,
       activeEmptyTypewriter,
       discardEmptyTypewriter,
+      dismissContextualTab,
+      maybeAutoUnlockNonFormMarkups,
       pendingTypewriterText,
       savedTextWidget.isDetached,
       savedTextPins.detached,
@@ -11078,8 +11307,8 @@ export default function App() {
     setLockedTool(null);
     setActiveTool('hand');
     setSelectedAnnotationIds([]);
-    setActiveTab('home');
-  }, [activeEmptyTypewriter, discardEmptyTypewriter, setSelectedAnnotationIds]);
+    dismissContextualTab();
+  }, [activeEmptyTypewriter, discardEmptyTypewriter, dismissContextualTab, setSelectedAnnotationIds]);
 
   const handleToggleSavedTextWidget = useCallback(
     (anchorRect: { left: number; top: number }) => {
@@ -11134,15 +11363,21 @@ export default function App() {
       setPendingTypewriterText(selection.text);
       setActiveTool('typewriter');
       setLastCreationTool('typewriter');
+      const unlockedForSavedText = maybeAutoUnlockNonFormMarkups('typewriter');
       setSelectedAnnotationIds([]);
-      setActiveTab((prev) => (prev === 'format' ? 'format' : 'home'));
-      showToast(`Typewriter armed with "${selection.text}" — click anywhere on the PDF.`);
+      setActiveTab((prev) => (prev === 'format' ? 'format' : getNonContextualFallbackTab()));
+      if (!unlockedForSavedText) {
+        showToast(`Typewriter armed with "${selection.text}" — click anywhere on the PDF.`);
+      }
     },
     [
       targetSavedTextBox,
       activeSavedTextPin,
       pageDimensions,
       commitAnnotationsEdit,
+      getNonContextualFallbackTab,
+      maybeAutoUnlockNonFormMarkups,
+      setActiveTab,
       setSelectedAnnotationIds,
       showToast,
     ]
@@ -11222,6 +11457,7 @@ export default function App() {
         setActiveTool(tool);
         if (isCreationToolId(tool)) {
           setLastCreationTool(tool);
+          maybeAutoUnlockNonFormMarkups(tool);
         }
         const keepActiveEmptySelected =
           tool === 'typewriter' && keepTab && Boolean(activeEmptyTypewriter);
@@ -11229,7 +11465,7 @@ export default function App() {
           setSelectedAnnotationIds([]);
         }
         if (!keepTab) {
-          setActiveTab('home');
+          dismissContextualTab();
         }
       }
       const keepMenuOpen =
@@ -11242,6 +11478,8 @@ export default function App() {
     [
       activeEmptyTypewriter,
       discardEmptyTypewriter,
+      dismissContextualTab,
+      maybeAutoUnlockNonFormMarkups,
       savedTextWidget.isDetached,
       savedTextPins.detached,
       savedTextPins.docked,
@@ -11259,10 +11497,11 @@ export default function App() {
       setLockedTool(null);
       setActiveTool('signature');
       setLastCreationTool('signature');
+      maybeAutoUnlockNonFormMarkups('signature');
       setSelectedAnnotationIds([]);
-      setActiveTab('home');
+      dismissContextualTab();
     },
-    [setSelectedAnnotationIds]
+    [dismissContextualTab, maybeAutoUnlockNonFormMarkups, setSelectedAnnotationIds]
   );
 
   const handleSelectStamp = useCallback(
@@ -11276,12 +11515,13 @@ export default function App() {
       setLockedTool(shouldLock ? 'stamp' : null);
       setActiveTool('stamp');
       setLastCreationTool('stamp');
+      maybeAutoUnlockNonFormMarkups('stamp');
       setSelectedAnnotationIds([]);
       if (!options?.keepCurrentTab) {
-        setActiveTab('home');
+        dismissContextualTab();
       }
     },
-    [lockStampsByDefault, setSelectedAnnotationIds]
+    [dismissContextualTab, lockStampsByDefault, maybeAutoUnlockNonFormMarkups, setSelectedAnnotationIds]
   );
 
   const handleToggleStampLock = useCallback(
@@ -12398,17 +12638,17 @@ export default function App() {
           setLockedTool(null);
           setActiveTool('hand');
           setSelectedAnnotationIds([]);
-          setActiveTab(viewModeRef.current === 'form' ? 'forms' : 'home');
+          setActiveTab(getNonContextualFallbackTab());
         } else if (selectedAnnotationIds.length > 0) {
           handleSelectAnnotations([]);
-          if (viewModeRef.current === 'form' && lockedTool === null) {
-            setActiveTab('forms');
+          if (lockedTool === null) {
+            dismissContextualTab();
           }
         } else if (lockedTool !== null || activeTool !== 'hand') {
           setPendingTypewriterText(null);
           setLockedTool(null);
           setActiveTool('hand');
-          setActiveTab(viewModeRef.current === 'form' ? 'forms' : 'home');
+          setActiveTab(getNonContextualFallbackTab());
         } else if (viewModeRef.current === 'form') {
           setActiveTab('forms');
         } else if (
@@ -12416,7 +12656,7 @@ export default function App() {
           selectedAnnotationIds.length === 0 &&
           lockedTool === null
         ) {
-          setActiveTab((prev) => (prev === 'format' ? 'home' : prev));
+          dismissContextualTab();
         }
         return;
       }
@@ -12654,7 +12894,7 @@ export default function App() {
         if (deletableIds.length > 0) {
           e.preventDefault();
           handleDeleteAnnotations(deletableIds);
-          if (lockedTool === null) setActiveTab('home');
+          if (lockedTool === null) dismissContextualTab();
           setContextMenu(null);
         }
       } else if (
@@ -13666,7 +13906,7 @@ export default function App() {
         onDuplicateSelected={handleDuplicateSelected}
         onDeleteSelected={() => {
           handleDeleteAnnotations(selectedAnnotationIds);
-          if (lockedTool === null) setActiveTab('home');
+          if (lockedTool === null) dismissContextualTab();
         }}
         onReorderSelected={handleReorderSelected}
         currentPage={currentPage}
@@ -14153,6 +14393,9 @@ export default function App() {
                 data-pdf-viewport="true"
                 tabIndex={-1}
                 onScroll={() => {
+                  if (viewportRef.current && viewportRef.current.scrollLeft !== 0) {
+                    viewportRef.current.scrollLeft = 0;
+                  }
                   handleViewportScroll();
                   if (contextMenu) setContextMenu(null);
                   if (pageContextMenu) setPageContextMenu(null);
@@ -14339,6 +14582,7 @@ export default function App() {
                                 isBlueprintMode={viewMode === 'blueprint'}
                                 isFormMode={viewMode === 'form'}
                                 formModeOtherMarkupsMode={formModeOtherMarkupsMode}
+                                onAutoUnlockOtherMarkupsForTool={maybeAutoUnlockNonFormMarkups}
                                 formModeEditTrigger={formModeEditTrigger}
                                 onOpenFormFieldPropertiesModal={(annotId) => setFormFieldPropsAnnotId(annotId)}
                                 tempFormFieldColor={tempFormFieldColor}
@@ -14391,6 +14635,8 @@ export default function App() {
                                       autoScanRunningByTab[activeDocTabId])
                                 )}
                                 showRasterLineDebugOverlay={showRasterLineDebugOverlay}
+                                showVectorLineDebugOverlay={showVectorLineDebugOverlay}
+                                showLineEquivDebugOverlay={showLineEquivDebugOverlay}
                                 onPageTriage={handlePageTriage}
                                 onDetectedRasterLines={handleDetectedRasterLines}
                                 globalSnapEnabled={globalSnapEnabled}
@@ -14846,6 +15092,7 @@ export default function App() {
                         const action = toastAction;
                         setToast(null);
                         setToastAction(null);
+                        setToastDurationMs(null);
                         action.onClick();
                       }}
                       className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold transition-colors whitespace-nowrap"
@@ -15260,25 +15507,30 @@ export default function App() {
           onChangeStamps={setStamps}
           onSelectAndArmStamp={(item) => {
             const isSig = item.kind === 'signature-image';
+            let unlockedForStamp = false;
             if (isSig) {
               setActiveSignature(item);
               setActiveTool('signature');
               setLastCreationTool('signature');
               setLockedTool(null);
+              unlockedForStamp = maybeAutoUnlockNonFormMarkups('signature');
             } else {
               setActiveStamp(item);
               setActiveTool('stamp');
               setLastCreationTool('stamp');
               setLockedTool(lockStampsByDefault ? 'stamp' : null);
+              unlockedForStamp = maybeAutoUnlockNonFormMarkups('stamp');
             }
             setSelectedAnnotationIds([]);
-            setActiveTab('home');
+            dismissContextualTab();
             setSignatureStampsModalScope(null);
-            showToast(
-              !isSig && lockStampsByDefault
-                ? `Click anywhere on a page to place "${item.label}" (locked for repeated placement · Esc to exit).`
-                : `Click anywhere on a page to place "${item.label}".`
-            );
+            if (!unlockedForStamp) {
+              showToast(
+                !isSig && lockStampsByDefault
+                  ? `Click anywhere on a page to place "${item.label}" (locked for repeated placement · Esc to exit).`
+                  : `Click anywhere on a page to place "${item.label}".`
+              );
+            }
           }}
           lockStampsByDefault={lockStampsByDefault}
           onChangeLockStampsByDefault={setLockStampsByDefault}
@@ -15412,6 +15664,10 @@ export default function App() {
           detectedLinesByPage={detectedLinesByPage}
           showRasterLineDebugOverlay={showRasterLineDebugOverlay}
           onToggleRasterLineDebugOverlay={() => setShowRasterLineDebugOverlay((v) => !v)}
+          showVectorLineDebugOverlay={showVectorLineDebugOverlay}
+          onToggleVectorLineDebugOverlay={() => setShowVectorLineDebugOverlay((v) => !v)}
+          showLineEquivDebugOverlay={showLineEquivDebugOverlay}
+          onToggleLineEquivDebugOverlay={() => setShowLineEquivDebugOverlay((v) => !v)}
           ocrBlocks={ocrBlocks}
           ocrPageMeta={ocrPageMeta}
           ocrPageDiagnostics={
