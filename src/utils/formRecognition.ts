@@ -329,6 +329,7 @@ function isSectionBannerLabel(
   medianFontPt: number,
   pageH: number
 ): string | null {
+  if (lbl.text.trim().endsWith(':')) return null;
   const cleaned = cleanLabelToBaseName(lbl.text, 52);
   if (cleaned.length < 4 || cleaned.length > 48) return null;
 
@@ -388,7 +389,7 @@ function findNearestSectionBannerAbove(
   const containerRects = enclosedRects.filter((r) => {
     const w = r.x2 - r.x1;
     const h = r.y2 - r.y1;
-    if (w < 26 || h < 12) return false;
+    if (w < 22 || h < 8.5) return false;
     if (pageW > 0 && pageH > 0 && w > pageW * 0.92 && h > pageH * 0.5) return false;
     return true;
   });
@@ -628,8 +629,8 @@ function findVerticalEntityAnchor(
   // Enclosing box (if any) containing this field — don't cross out of a closed container box
   const fieldBoxes = enclosedRects.filter(
     (r) =>
-      r.x2 - r.x1 >= 26 &&
-      r.y2 - r.y1 >= 12 &&
+      r.x2 - r.x1 >= 22 &&
+      r.y2 - r.y1 >= 8.5 &&
       fieldCx >= r.x1 + 1 &&
       fieldCx <= r.x2 - 1 &&
       fieldCy >= r.y1 + 1 &&
@@ -680,8 +681,8 @@ function findVerticalEntityAnchor(
 
     const inDifferentBox = enclosedRects.some(
       (r) =>
-        r.x2 - r.x1 >= 26 &&
-        r.y2 - r.y1 >= 12 &&
+        r.x2 - r.x1 >= 22 &&
+        r.y2 - r.y1 >= 8.5 &&
         lblCx >= r.x1 + 1 &&
         lblCx <= r.x2 - 1 &&
         lblCy >= r.y1 + 1 &&
@@ -1343,7 +1344,7 @@ async function extractPrintedTokensAndInlineMarks(
           });
           continue;
         }
-        if (isUnderscore && txMax - txMin >= 18) {
+        if (isUnderscore && txMax - txMin >= 1) {
           inlineUnderlineSegments.push({
             orientation: 'h',
             posPt: baselineY + fontSize * 0.12,
@@ -2497,7 +2498,12 @@ export async function recognizeFormFieldsOnPage(
     ...snapTargets.vectorLines,
     ...(rasterLines || []),
   ]);
-  const dedupedUnderscoreLines = deduplicateVectorLineSnapTargets(inlineUnderlineSegments);
+  const dedupedUnderscoreLines = deduplicateVectorLineSnapTargets([
+    ...snapTargets.vectorLines.filter(
+      (l) => l.orientation === 'h' && l.origin === 'line-equiv-text'
+    ),
+    ...inlineUnderlineSegments,
+  ]);
 
   // Axis-aligned structural lines (vector + raster) for rectangles/boxes/cells/writing lines
   const structuralHLines = structuralLines.filter(
@@ -2630,6 +2636,19 @@ export async function recognizeFormFieldsOnPage(
     return false;
   };
 
+  const insetRectForTokenProbe = (r: RectPt, insetPt = 1): RectPt => {
+    const w = r.x2 - r.x1;
+    const h = r.y2 - r.y1;
+    const dx = Math.min(insetPt, Math.max(0, (w - 0.5) * 0.5));
+    const dy = Math.min(insetPt, Math.max(0, (h - 0.5) * 0.5));
+    return {
+      x1: r.x1 + dx,
+      y1: r.y1 + dy,
+      x2: r.x2 - dx,
+      y2: r.y2 - dy,
+    };
+  };
+
   const rectOverlapsPrintedTokens = (rect: RectPt, list: PrintedToken[]): boolean =>
     list.some((t) => {
       const tokenW = Math.max(0.5, t.xMax - t.xMin);
@@ -2650,15 +2669,15 @@ export async function recognizeFormFieldsOnPage(
 
   for (const cell of cellCandidates) {
     if (cell.tokensInside.length === 0) {
-      const padX = Math.min(2.5, cell.w * 0.06);
-      const padY = Math.min(2, cell.h * 0.08);
       const openRect: RectPt = {
-        x1: cell.x1 + padX,
-        y1: cell.y1 + padY,
-        x2: cell.x2 - padX,
-        y2: cell.y2 - padY,
+        x1: cell.x1,
+        y1: cell.y1,
+        x2: cell.x2,
+        y2: cell.y2,
       };
-      if (rectOverlapsPrintedTokens(openRect, nonUnderscoreTokens)) continue;
+      if (rectOverlapsPrintedTokens(insetRectForTokenProbe(openRect), nonUnderscoreTokens)) {
+        continue;
+      }
       fillableCells.push({
         cell,
         openRect,
@@ -2696,17 +2715,16 @@ export async function recognizeFormFieldsOnPage(
       labelText.length <= 64;
 
     if (isTopLeftCornerLabeled) {
-      const padX = Math.min(2.5, cell.w * 0.06);
-      const padBottom = Math.min(2, remainingH * 0.08);
       const openRect: RectPt = {
-        x1: cell.x1 + padX,
-        y1: maxTokenY + 1.2,
-        x2: cell.x2 - padX,
-        y2: cell.y2 - padBottom,
+        x1: cell.x1,
+        y1: maxTokenY + 1,
+        x2: cell.x2,
+        y2: cell.y2,
       };
+      const probeRect = insetRectForTokenProbe(openRect);
       if (
-        !rectOverlapsPrintedTokens(openRect, cell.tokensInside) &&
-        !rectOverlapsPrintedTokens(openRect, nonUnderscoreTokens)
+        !rectOverlapsPrintedTokens(probeRect, cell.tokensInside) &&
+        !rectOverlapsPrintedTokens(probeRect, nonUnderscoreTokens)
       ) {
         fillableCells.push({
           cell,
@@ -2722,8 +2740,8 @@ export async function recognizeFormFieldsOnPage(
       const minBaseline = Math.min(...cell.tokensInside.map((t) => t.baselineY));
       const maxBaseline = Math.max(...cell.tokensInside.map((t) => t.baselineY));
       const maxTokenX = Math.max(...cell.tokensInside.map((t) => t.xMax));
-      const inlineStartX = maxTokenX + 3;
-      const inlineEndX = cell.x2 - 2;
+      const inlineStartX = maxTokenX + 2;
+      const inlineEndX = cell.x2;
       const isInlineLabeledPromptCell =
         cell.h >= 8.5 &&
         cell.h <= 24 &&
@@ -2735,13 +2753,14 @@ export async function recognizeFormFieldsOnPage(
       if (isInlineLabeledPromptCell) {
         const openRect: RectPt = {
           x1: inlineStartX,
-          y1: cell.y1 + 1,
+          y1: cell.y1,
           x2: inlineEndX,
-          y2: cell.y2 - 1,
+          y2: cell.y2,
         };
+        const probeRect = insetRectForTokenProbe(openRect);
         if (
-          !rectOverlapsPrintedTokens(openRect, cell.tokensInside) &&
-          !rectOverlapsPrintedTokens(openRect, nonUnderscoreTokens)
+          !rectOverlapsPrintedTokens(probeRect, cell.tokensInside) &&
+          !rectOverlapsPrintedTokens(probeRect, nonUnderscoreTokens)
         ) {
           fillableCells.push({
             cell,
@@ -3441,7 +3460,7 @@ export async function recognizeFormFieldsOnPage(
 
       let curStart = cand.startPt;
       for (const divX of dividers) {
-        const subEnd = divX - 1.5;
+        const subEnd = divX;
         if (subEnd - curStart >= 18) {
           lineCandidates.push({
             ...cand,
@@ -3449,7 +3468,7 @@ export async function recognizeFormFieldsOnPage(
             endPt: subEnd,
           });
         }
-        curStart = divX + 1.5;
+        curStart = divX;
       }
       if (cand.endPt - curStart >= 18) {
         lineCandidates.push({
@@ -3743,8 +3762,7 @@ export async function recognizeFormFieldsOnPage(
         if (
           pairedLabel &&
           labelResult.side === 'left' &&
-          /:\s*$/.test(pairedLabel.text.trim()) &&
-          !isSectionBannerLabel(pairedLabel, medianFontPt, pageH)
+          /:\s*$/.test(pairedLabel.text.trim())
         ) {
           return pairedLabel.fontSize;
         }
@@ -3755,7 +3773,6 @@ export async function recognizeFormFieldsOnPage(
           if (gap < -6 || gap > 130) continue;
           if (gap > 6 && !isRowSpanUnobstructed(lbl.xMax, lineStart)) continue;
           if (!/:\s*$/.test(lbl.text.trim())) continue;
-          if (isSectionBannerLabel(lbl, medianFontPt, pageH)) continue;
           const g = Math.max(0, gap);
           if (!bestColonLeft || g < bestColonLeft.gap) {
             bestColonLeft = { fontSize: lbl.fontSize, gap: g };
@@ -4191,7 +4208,7 @@ export async function recognizeFormFieldsOnPage(
           }
         }
         const blankEnd =
-          commonEndX !== undefined ? Math.min(rect.x2 - 1, commonEndX) : rect.x2 - 2;
+          commonEndX !== undefined ? Math.min(rect.x2, commonEndX) : rect.x2;
 
         if (blankEnd - blankStart < 24) continue;
 
