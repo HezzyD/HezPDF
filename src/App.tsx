@@ -34,6 +34,9 @@ import {
   DocumentViewMode,
   ExportDiagnosticReport,
   ExportSanitizationSummary,
+  FixFormFieldSnapshot,
+  FixFormSummary,
+  FixFormTabState,
   FormModeEditTrigger,
   FormModeOtherMarkupsMode,
   FormatPreset,
@@ -91,9 +94,12 @@ import { classifyExtractedTextPagesAsScan } from './utils/scanDeskew';
 import {
   getOrderedFocusableFormFields,
   matchManualTabOrderByPosition,
+  parseTabOrderPageRange,
   snapshotGeometricTabOrder,
   sortFormFieldsByMode,
 } from './utils/formTabOrder';
+import { fixExistingFormFieldsOnPage } from './utils/formRecognition';
+import { FixFormModal } from './components/FixFormModal';
 import { recomputeFormCalculations } from './utils/formFieldFormatters';
 import {
   isSelectAllBlockedByFocusOrMenu,
@@ -542,6 +548,8 @@ export default function App() {
   const focusedFillFormFieldIdRef = useRef<string | null>(null);
   focusedFillFormFieldIdRef.current = focusedFillFormFieldId;
   const [applyToAllFormTextSourceId, setApplyToAllFormTextSourceId] = useState<string | null>(null);
+  const [showFixFormModal, setShowFixFormModal] = useState(false);
+  const [fixFormRunning, setFixFormRunning] = useState(false);
   const [recentFormValues, setRecentFormValues] = useState<string[]>([]);
 
   const printModalOpen = activeTabUi.printModalOpen;
@@ -10916,6 +10924,229 @@ export default function App() {
     );
   }, [applyToAllFormTextSourceId, commitAnnotationsEdit, showToast]);
 
+  const activeFixFormState = useMemo(() => {
+    if (!activeDocTabId) return undefined;
+    return docTabs.find((t) => t.id === activeDocTabId)?.fixFormState;
+  }, [docTabs, activeDocTabId]);
+
+  const hasFormFields = useMemo(
+    () => annotations.some((a) => isFormFieldType(a.type)),
+    [annotations]
+  );
+
+  const handleRunFixForm = useCallback(
+    async (customPageRange?: string) => {
+      const tabId = activeDocTabIdRef.current;
+      if (!tabId) return;
+
+      const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'fix-form'));
+      if (!doc) return;
+
+      const totalPages = Math.max(1, numPages || doc.numPages);
+      let targetPages: number[];
+      if (customPageRange && customPageRange.trim()) {
+        targetPages = parseTabOrderPageRange(customPageRange, totalPages);
+        if (targetPages.length === 0) {
+          showToast('Enter at least one valid page number (e.g. 1, 3-5).');
+          return;
+        }
+      } else {
+        targetPages = Array.from({ length: totalPages }, (_, i) => i + 1);
+      }
+
+      setFixFormRunning(true);
+      try {
+        const currentAnnotations = annotationsRef.current;
+        const allPatches: Array<
+          Awaited<ReturnType<typeof fixExistingFormFieldsOnPage>>['patches'][number]
+        > = [];
+        let pagesProcessed = 0;
+
+        for (const p of targetPages) {
+          const pageAnnots = currentAnnotations.filter((a) => a.pageNumber === p);
+          const hasSingleLineTextField = pageAnnots.some(
+            (a) => a.type === 'form-textfield' && !a.formField?.multiline
+          );
+          if (!hasSingleLineTextField) continue;
+
+          const page = await doc.getPage(p);
+          const pageOcr = ocrBlocksRef.current.filter((b) => b.pageNumber === p);
+          const rasterLines = detectedLinesByPageRef.current[p] || [];
+
+          const result = await fixExistingFormFieldsOnPage({
+            page,
+            pageNumber: p,
+            existingPageAnnotations: pageAnnots,
+            ocrBlocks: pageOcr,
+            rasterLines,
+            snapOffsetSettings,
+          });
+          pagesProcessed++;
+          if (result.patches.length > 0) {
+            allPatches.push(...result.patches);
+          }
+        }
+
+        if (allPatches.length === 0) {
+          showToast('No single-line text fields needed adjustment.');
+          return;
+        }
+
+        const existingFixState = docTabsRef.current.find((t) => t.id === tabId)?.fixFormState;
+        const prevSnapshots = existingFixState?.snapshotsByAnnotId || {};
+        const nextSnapshots: Record<string, FixFormFieldSnapshot> = { ...prevSnapshots };
+        const patchById = new Map(allPatches.map((p) => [p.annotId, p]));
+
+        let newBaselineSnapped = 0;
+        let newFontAdjusted = 0;
+        let newHeightAdjusted = 0;
+        let newAlignmentAdjusted = 0;
+
+        for (const patch of allPatches) {
+          if (!nextSnapshots[patch.annotId]) {
+            const orig = currentAnnotations.find((a) => a.id === patch.annotId);
+            if (orig) {
+              nextSnapshots[patch.annotId] = {
+                y: orig.y,
+                height: orig.height,
+                fontSize: orig.style?.fontSize,
+                textAlign: orig.style?.textAlign ?? orig.textAlign,
+                shrinkToFit: orig.formField?.shrinkToFit,
+                scrollLongText: orig.formField?.scrollLongText,
+              };
+            }
+            if (patch.changedFlags.baselineSnapped) newBaselineSnapped++;
+            if (patch.changedFlags.fontAdjusted) newFontAdjusted++;
+            if (patch.changedFlags.heightAdjusted) newHeightAdjusted++;
+            if (patch.changedFlags.alignmentAdjusted) newAlignmentAdjusted++;
+          }
+        }
+
+        commitAnnotationsEdit((prev) =>
+          prev.map((a) => {
+            const patch = patchById.get(a.id);
+            if (!patch) return a;
+            return {
+              ...a,
+              y: patch.nextY,
+              height: patch.nextHeight,
+              textAlign: patch.nextTextAlign,
+              style: {
+                ...a.style,
+                fontSize: patch.nextFontSize,
+                textAlign: patch.nextTextAlign,
+              },
+              formField: {
+                ...(a.formField || {}),
+                shrinkToFit: patch.nextShrinkToFit,
+                scrollLongText: patch.nextScrollLongText,
+              },
+            };
+          })
+        );
+
+        const nextSummary: FixFormSummary = existingFixState?.applied
+          ? {
+              totalFixed: Object.keys(nextSnapshots).length,
+              baselineSnapped: existingFixState.summary.baselineSnapped + newBaselineSnapped,
+              fontAdjusted: existingFixState.summary.fontAdjusted + newFontAdjusted,
+              heightAdjusted: existingFixState.summary.heightAdjusted + newHeightAdjusted,
+              alignmentAdjusted:
+                existingFixState.summary.alignmentAdjusted + newAlignmentAdjusted,
+              pagesProcessed: Math.max(existingFixState.summary.pagesProcessed, pagesProcessed),
+            }
+          : {
+              totalFixed: allPatches.length,
+              baselineSnapped: newBaselineSnapped,
+              fontAdjusted: newFontAdjusted,
+              heightAdjusted: newHeightAdjusted,
+              alignmentAdjusted: newAlignmentAdjusted,
+              pagesProcessed,
+            };
+
+        const nextFixState: FixFormTabState = {
+          applied: true,
+          snapshotsByAnnotId: nextSnapshots,
+          summary: nextSummary,
+        };
+
+        setDocTabs((prev) =>
+          prev.map((t) => (t.id === tabId ? { ...t, fixFormState: nextFixState } : t))
+        );
+        setShowFixFormModal(false);
+        showToast(
+          `Fixed ${allPatches.length} text field${allPatches.length === 1 ? '' : 's'} across ${pagesProcessed} page${pagesProcessed === 1 ? '' : 's'}.`
+        );
+      } catch (err) {
+        console.error('Fix Form failed:', err);
+        showToast('Fix Form encountered an error while analyzing this document.');
+      } finally {
+        setFixFormRunning(false);
+      }
+    },
+    [
+      commitAnnotationsEdit,
+      detectedLinesByPageRef,
+      ensurePdfJsDoc,
+      numPages,
+      ocrBlocksRef,
+      pdfDoc,
+      showToast,
+      snapOffsetSettings,
+    ]
+  );
+
+  const handleRestoreFixForm = useCallback(() => {
+    const tabId = activeDocTabIdRef.current;
+    if (!tabId) return;
+    const fixState = docTabsRef.current.find((t) => t.id === tabId)?.fixFormState;
+    if (!fixState?.applied) return;
+
+    const snapshots = fixState.snapshotsByAnnotId || {};
+    if (Object.keys(snapshots).length > 0) {
+      commitAnnotationsEdit((prev) =>
+        prev.map((a) => {
+          const snap = snapshots[a.id];
+          if (!snap) return a;
+          const nextStyle: AnnotationStyle = { ...a.style };
+          if (snap.fontSize !== undefined) {
+            nextStyle.fontSize = snap.fontSize;
+          }
+          if (snap.textAlign !== undefined) {
+            nextStyle.textAlign = snap.textAlign;
+          } else {
+            delete nextStyle.textAlign;
+          }
+          const nextFormField: FormFieldConfig = { ...(a.formField || {}) };
+          if (snap.shrinkToFit !== undefined) {
+            nextFormField.shrinkToFit = snap.shrinkToFit;
+          } else {
+            delete nextFormField.shrinkToFit;
+          }
+          if (snap.scrollLongText !== undefined) {
+            nextFormField.scrollLongText = snap.scrollLongText;
+          } else {
+            delete nextFormField.scrollLongText;
+          }
+          return {
+            ...a,
+            y: snap.y,
+            height: snap.height,
+            textAlign: snap.textAlign,
+            style: nextStyle,
+            formField: nextFormField,
+          };
+        })
+      );
+    }
+
+    setDocTabs((prev) =>
+      prev.map((t) => (t.id === tabId ? { ...t, fixFormState: undefined } : t))
+    );
+    setShowFixFormModal(false);
+    showToast('Restored original form layout (typed text preserved)');
+  }, [commitAnnotationsEdit, showToast]);
+
   const handleRecordRecentFormValue = useCallback((rawValue: string) => {
     const trimmed = rawValue.trim();
     if (!trimmed) return;
@@ -13905,6 +14136,9 @@ export default function App() {
         }}
         searchBarOpen={searchOpen}
         onRunFormRecognition={handleRunFormRecognition}
+        hasFormFields={hasFormFields}
+        isFixFormApplied={Boolean(activeFixFormState?.applied)}
+        onOpenFixFormModal={() => setShowFixFormModal(true)}
         onOpenSignaturesModal={() => {
           typewriterFromSavedTextRef.current = false;
           if (activeEmptyTypewriter) {
@@ -16179,6 +16413,21 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {showFixFormModal && (
+        <FixFormModal
+          open={showFixFormModal}
+          numPages={Math.max(1, numPages)}
+          currentPage={currentPage}
+          fixFormState={activeFixFormState}
+          isRunning={fixFormRunning}
+          onRun={handleRunFixForm}
+          onRestore={handleRestoreFixForm}
+          onClose={() => {
+            if (!fixFormRunning) setShowFixFormModal(false);
+          }}
+        />
       )}
 
       {formModeEmailWarningOpen && (
