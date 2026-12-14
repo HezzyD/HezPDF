@@ -80,7 +80,6 @@ export interface UseDocumentOcrAndSearchParams {
   activeStyle: AnnotationStyle;
   toolStyles: ToolStyleMap;
   toolSnapSettings: ToolSnapSettingsMap;
-  setActiveTool: React.Dispatch<React.SetStateAction<ToolId>>;
   setIsBusy: React.Dispatch<React.SetStateAction<boolean>>;
   recordHistory: () => void;
   showToast: (msg: string, action?: { label: string; onClick: () => void } | null) => void;
@@ -110,7 +109,6 @@ export function useDocumentOcrAndSearch({
   activeStyle,
   toolStyles,
   toolSnapSettings,
-  setActiveTool,
   setIsBusy,
   recordHistory,
   showToast,
@@ -803,7 +801,6 @@ export function useDocumentOcrAndSearch({
       if (createdFields.length > 0) {
         recordHistory();
         setAnnotations((prev) => [...prev, ...createdFields]);
-        setActiveTool('annot-select');
 
         let textCount = 0;
         let checkCount = 0;
