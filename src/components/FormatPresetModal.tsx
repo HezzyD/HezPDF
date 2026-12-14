@@ -1642,7 +1642,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                   }
                   className="w-4 h-4 accent-blue-600 rounded"
                 />
-                <span>Allow main format tab to edit & save these settings</span>
+                <span>Allow ribbon to edit & save these settings</span>
               </label>
               <button
                 type="button"
@@ -1696,7 +1696,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             </div>
 
             <div className="shrink-0 px-4 py-2 border-t border-slate-200 bg-white text-[11px] text-slate-500 flex items-center justify-between">
-              <span>Unchecked settings inherit from the main format tab.</span>
+              <span>Unchecked settings inherit from the ribbon.</span>
               <span className="font-mono tabular-nums text-slate-700">
                 {selectedPreset.overrideKeys.length} overridden
               </span>

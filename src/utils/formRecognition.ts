@@ -1211,6 +1211,7 @@ async function extractPrintedTokensAndInlineMarks(
   const tokens: PrintedToken[] = [];
   const inlineMarks: MarkCandidate[] = [];
   const inlineUnderlineSegments: VectorLineSnapTarget[] = [];
+  const singleUnderscoreTokens: PrintedToken[] = [];
 
   try {
     const textContent = await page.getTextContent();
@@ -1329,6 +1330,19 @@ async function extractPrintedTokensAndInlineMarks(
         const txMax = Math.max(piece.xMin, piece.xMax);
         const isUnderscore =
           piece.classification === 'line-equivalent' || isLineEquivalentTextItem(trimmed);
+        if (!isUnderscore && /^[_＿]$/.test(trimmed)) {
+          singleUnderscoreTokens.push({
+            text: trimmed,
+            xMin: txMin,
+            xMax: txMax,
+            yMin,
+            yMax,
+            baselineY,
+            fontSize,
+            isUnderscoreRun: false,
+          });
+          continue;
+        }
         if (isUnderscore && txMax - txMin >= 18) {
           inlineUnderlineSegments.push({
             orientation: 'h',
@@ -1401,6 +1415,114 @@ async function extractPrintedTokensAndInlineMarks(
           fontSizePt: fontSize,
           thicknessPt: 1,
         });
+      }
+    }
+  }
+
+  // Absorb leading/trailing single-underscore ("_") tokens into adjacent inlineUnderlineSegments
+  // or promote touching pairs/chains of single underscores on the same baseline into a line-equiv-text segment.
+  if (singleUnderscoreTokens.length > 0) {
+    const absorbedIndices = new Set<number>();
+
+    // Pass 1: Fixed-point absorb into existing inlineUnderlineSegments
+    let absorbedAny = true;
+    while (absorbedAny) {
+      absorbedAny = false;
+      for (let i = 0; i < singleUnderscoreTokens.length; i++) {
+        if (absorbedIndices.has(i)) continue;
+        const u = singleUnderscoreTokens[i];
+        const yTol = Math.max(1.0, u.fontSize * 0.15);
+        const xTol = Math.max(2.0, u.fontSize * 0.45);
+        let matchedSeg: VectorLineSnapTarget | undefined;
+        for (let k = 0; k < inlineUnderlineSegments.length; k++) {
+          const seg = inlineUnderlineSegments[k];
+          const sameBaseline =
+            Math.abs(u.baselineY - seg.posPt) <= yTol ||
+            (seg.baselineYPt !== undefined && Math.abs(u.baselineY - seg.baselineYPt) <= yTol);
+          if (sameBaseline && u.xMin <= seg.endPt + xTol && u.xMax >= seg.startPt - xTol) {
+            matchedSeg = seg;
+            break;
+          }
+        }
+        if (matchedSeg) {
+          matchedSeg.startPt = Math.min(matchedSeg.startPt, u.xMin);
+          matchedSeg.endPt = Math.max(matchedSeg.endPt, u.xMax);
+          absorbedIndices.add(i);
+          absorbedAny = true;
+        }
+      }
+    }
+
+    // Pass 2: Merge touching pairs/chains of remaining single-underscore tokens on the same baseline
+    const remainingIndices: number[] = [];
+    for (let i = 0; i < singleUnderscoreTokens.length; i++) {
+      if (!absorbedIndices.has(i)) remainingIndices.push(i);
+    }
+    remainingIndices.sort(
+      (a, b) =>
+        singleUnderscoreTokens[a].baselineY - singleUnderscoreTokens[b].baselineY ||
+        singleUnderscoreTokens[a].xMin - singleUnderscoreTokens[b].xMin
+    );
+    const clusters: number[][] = [];
+    for (const idx of remainingIndices) {
+      const u = singleUnderscoreTokens[idx];
+      let joinedCluster: number[] | undefined;
+      for (let c = clusters.length - 1; c >= 0; c--) {
+        const cluster = clusters[c];
+        const last = singleUnderscoreTokens[cluster[cluster.length - 1]];
+        const maxFont = Math.max(u.fontSize, last.fontSize);
+        const yTol = Math.max(1.0, maxFont * 0.15);
+        const xTol = Math.max(2.0, maxFont * 0.45);
+        if (Math.abs(u.baselineY - last.baselineY) > yTol) continue;
+        let cMinX = Infinity;
+        let cMaxX = -Infinity;
+        for (const mIdx of cluster) {
+          if (singleUnderscoreTokens[mIdx].xMin < cMinX) cMinX = singleUnderscoreTokens[mIdx].xMin;
+          if (singleUnderscoreTokens[mIdx].xMax > cMaxX) cMaxX = singleUnderscoreTokens[mIdx].xMax;
+        }
+        if (u.xMin <= cMaxX + xTol && u.xMax >= cMinX - xTol) {
+          joinedCluster = cluster;
+          break;
+        }
+      }
+      if (joinedCluster) {
+        joinedCluster.push(idx);
+      } else {
+        clusters.push([idx]);
+      }
+    }
+    for (const cluster of clusters) {
+      if (cluster.length < 2) continue;
+      let startPt = Infinity;
+      let endPt = -Infinity;
+      let maxFont = 0;
+      let baselineSum = 0;
+      for (const idx of cluster) {
+        const u = singleUnderscoreTokens[idx];
+        startPt = Math.min(startPt, u.xMin);
+        endPt = Math.max(endPt, u.xMax);
+        maxFont = Math.max(maxFont, u.fontSize);
+        baselineSum += u.baselineY;
+        absorbedIndices.add(idx);
+      }
+      const avgBaselineY = baselineSum / cluster.length;
+      inlineUnderlineSegments.push({
+        orientation: 'h',
+        posPt: avgBaselineY + maxFont * 0.12,
+        startPt,
+        endPt,
+        source: 'text-grid',
+        origin: 'line-equiv-text',
+        baselineYPt: avgBaselineY,
+        fontSizePt: maxFont,
+        thicknessPt: 1,
+      });
+    }
+
+    // Keep only genuinely isolated standalone "_" items that did not attach to any underline
+    for (let i = 0; i < singleUnderscoreTokens.length; i++) {
+      if (!absorbedIndices.has(i)) {
+        tokens.push(singleUnderscoreTokens[i]);
       }
     }
   }

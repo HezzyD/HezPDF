@@ -1653,7 +1653,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
   const handleUpdateStyle = useCallback(
     (
       patch: Partial<AnnotationStyle>,
-      options?: { fromPreset?: boolean; skipHistory?: boolean }
+      options?: { fromPreset?: boolean; skipHistory?: boolean; skipPresetSync?: boolean }
     ) => {
       const enrichTypewriterBorder = (
         baseStyle: AnnotationStyle,
@@ -1902,6 +1902,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       const presetScopeTool = delegatesRef.current?.presetScopeTool ?? null;
       if (
         !options?.fromPreset &&
+        !options?.skipPresetSync &&
         activePresetId &&
         presetScopeTool &&
         activePresetId !== getLockedPresetForTool(presetScopeTool)?.id

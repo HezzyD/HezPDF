@@ -183,7 +183,7 @@ import {
 import { PresetShapePreview } from './PresetShapePreview';
 import { getStampSymbolById, stampColorToRgba } from '../utils/stampSymbols';
 import { StampSymbolSvg } from './StampSymbolSvg';
-import { OverlayPortal, TOOLBAR_TIER_Z } from '../utils/uiStacking';
+import { OVERLAY_TIER_Z, OverlayPortal, TOOLBAR_TIER_Z } from '../utils/uiStacking';
 import { markRibbonPointerInteraction } from '../utils/richText';
 import {
   DEFAULT_INSPECT_ZOOM_SETTINGS,
@@ -249,7 +249,10 @@ interface RibbonToolbarProps {
   annotationCount: number;
   selectedAnnotations: PdfAnnotation[];
   activeStyle: AnnotationStyle;
-  onUpdateStyle: (patch: Partial<AnnotationStyle>) => void;
+  onUpdateStyle: (
+    patch: Partial<AnnotationStyle>,
+    options?: { skipPresetSync?: boolean }
+  ) => void;
   onUpdateFieldName: (fieldName: string) => void;
   onChangeTextCase: (mode: TextCaseMode) => void;
   onToggleTextList: (listType: TextListType) => void;
@@ -1185,6 +1188,81 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [nudgeStepDraft, setNudgeStepDraft] = useState<string>(() => String(nudgeStepPt));
   const [nudgeInputFocused, setNudgeInputFocused] = useState(false);
   const nudgeSelectOnMouseUpRef = useRef(false);
+  const [presetStudioSpotlightRect, setPresetStudioSpotlightRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  const triggerPresetStudioSpotlight = useCallback(() => {
+    const el = document.querySelector<HTMLElement>('[data-preset-studio-button="true"]');
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    setPresetStudioSpotlightRect({
+      left: r.left,
+      top: r.top,
+      width: r.width,
+      height: r.height,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!presetStudioSpotlightRect) return;
+    const targetEl = document.querySelector<HTMLElement>('[data-preset-studio-button="true"]');
+    if (!targetEl) {
+      setPresetStudioSpotlightRect(null);
+      return;
+    }
+
+    const updateRect = () => {
+      const el = document.querySelector<HTMLElement>('[data-preset-studio-button="true"]');
+      if (!el) {
+        setPresetStudioSpotlightRect(null);
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      setPresetStudioSpotlightRect({
+        left: r.left,
+        top: r.top,
+        width: r.width,
+        height: r.height,
+      });
+    };
+
+    const dismiss = () => {
+      setPresetStudioSpotlightRect(null);
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        dismiss();
+      }
+    };
+
+    let armed = false;
+    const rafId = window.requestAnimationFrame(() => {
+      armed = true;
+    });
+    const handleGlobalPointerDown = () => {
+      if (!armed) return;
+      dismiss();
+    };
+
+    targetEl.addEventListener('click', dismiss, { capture: true });
+    window.addEventListener('pointerdown', handleGlobalPointerDown, { capture: true });
+    window.addEventListener('resize', updateRect);
+    window.addEventListener('scroll', updateRect, { capture: true });
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      targetEl.removeEventListener('click', dismiss, { capture: true });
+      window.removeEventListener('pointerdown', handleGlobalPointerDown, { capture: true });
+      window.removeEventListener('resize', updateRect);
+      window.removeEventListener('scroll', updateRect, { capture: true });
+      window.removeEventListener('keydown', handleKeyDown, { capture: true });
+    };
+  }, [Boolean(presetStudioSpotlightRect)]);
 
   const parseNudgeStepInput = useCallback((raw: string): number | null => {
     const trimmed = raw.trim();
@@ -2094,7 +2172,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
   const applyRibbonStylePatch = (
     patch: Partial<AnnotationStyle>,
-    formFieldPatch?: Partial<FormFieldConfig>
+    formFieldPatch?: Partial<FormFieldConfig>,
+    styleOptions?: { skipPresetSync?: boolean }
   ) => {
     if (activeFillFormField) {
       if (onApplyFillFormFieldStyle) {
@@ -2123,7 +2202,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       });
       return;
     }
-    onUpdateStyle(patch);
+    onUpdateStyle(patch, styleOptions);
     if (formFieldPatch && selectedAnnotations.length > 0 && onUpdateFormFieldAnnotation) {
       for (const a of selectedAnnotations) {
         if (isFormFieldType(a.type)) {
@@ -6279,6 +6358,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   {/* Color Wheel / Palette Icon Button -> Opens Color & Preset Studio Modal */}
                   <button
                     type="button"
+                    data-preset-studio-button="true"
                     disabled={colorPresetsDisabled}
                     onClick={() => onOpenPresetModal()}
                     title="Border & Fill Color Studio / Opacity / Manage Presets"
@@ -6287,6 +6367,35 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     <Palette className="w-4 h-4" />
                     <span className="text-[9px] font-medium leading-none">Colors</span>
                   </button>
+
+                  {/* Compact Preset Ribbon Sync Status Indicator */}
+                  {(() => {
+                    const activePreset = presets.find((p) => p.id === activePresetId) ?? null;
+                    if (!activePreset || colorPresetsDisabled) return null;
+                    const isRibbonSyncOn =
+                      !activePreset.isLocked &&
+                      Boolean(activePreset.saveMoreOptions && activePreset.allowMainTabSync);
+                    const badgeLabel = isRibbonSyncOn
+                      ? 'Ribbon Sync ON'
+                      : activePreset.isLocked
+                      ? 'Preset Locked'
+                      : 'Temp Ribbon Edits';
+                    const badgeTitle = isRibbonSyncOn
+                      ? 'Ribbon edits automatically save to this preset'
+                      : 'Ribbon tweaks are temporary and revert after placement';
+                    return (
+                      <span
+                        title={badgeTitle}
+                        className={`flex items-center justify-center text-center px-1.5 py-1 rounded border text-[9px] font-medium leading-tight w-[54px] h-[62px] select-none shrink-0 ${
+                          isRibbonSyncOn
+                            ? 'bg-blue-50/90 border-blue-200 text-blue-700'
+                            : 'bg-slate-100/90 border-slate-200 text-slate-500'
+                        }`}
+                      >
+                        {badgeLabel}
+                      </span>
+                    );
+                  })()}
                 </div>
               </RibbonGroup>
             )}
@@ -7637,7 +7746,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               onPointerDownCapture={bringToFront}
                               style={{ top: textColorPos.top, left: textColorPos.left, zIndex }}
                               className={`fixed ${
-                                isOnlyFormTextField ? 'w-36' : 'w-64'
+                                isOnlyFormTextField ? 'w-48' : 'w-64'
                               } bg-white border border-slate-200 rounded-md shadow-2xl p-3 space-y-2.5`}
                             >
                             {/* Dual Menu: Text Ink Color + Background Highlight Color */}
@@ -7652,7 +7761,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     <button
                                       key={hex}
                                       type="button"
-                                      onClick={() => applyRibbonStylePatch({ textColor: hex })}
+                                      onClick={() =>
+                                        applyRibbonStylePatch(
+                                          { textColor: hex },
+                                          undefined,
+                                          { skipPresetSync: true }
+                                        )
+                                      }
                                       style={{ backgroundColor: hex }}
                                       className={`w-5 h-5 rounded border ${
                                         (effectiveStyle.textColor || '#0F172A').toUpperCase() === hex
@@ -7667,7 +7782,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   aria-label="Custom Text Color"
                                   value={effectiveStyle.textColor || '#0F172A'}
                                   onChange={(e) =>
-                                    applyRibbonStylePatch({ textColor: e.target.value.toUpperCase() })
+                                    applyRibbonStylePatch(
+                                      { textColor: e.target.value.toUpperCase() },
+                                      undefined,
+                                      { skipPresetSync: true }
+                                    )
                                   }
                                   className="w-full h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white"
                                 />
@@ -7718,6 +7837,23 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 </div>
                               )}
                             </div>
+
+                            {/* Compact helper note for temporary color & Color Studio spotlight */}
+                            {!activeFillFormField && !colorPresetsDisabled && (
+                              <div className="pt-2 border-t border-slate-100 text-[10px] leading-snug text-slate-500">
+                                Temporary color (resets after drop). Save permanently in Color Studio —{' '}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setTextColorOpen(false);
+                                    triggerPresetStudioSpotlight();
+                                  }}
+                                  className="text-blue-600 hover:text-blue-700 font-semibold underline underline-offset-2 cursor-pointer"
+                                >
+                                  Show me where
+                                </button>
+                              </div>
+                            )}
                           </div>
                           )}
                         </OverlayPortal>
@@ -11592,6 +11728,70 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           );
         }}
       </OverlayPortal>
+
+      {/* Persistent "Show me where" Spotlight & Callout for [data-preset-studio-button="true"] */}
+      {presetStudioSpotlightRect && (
+        <OverlayPortal id="preset-studio-spotlight">
+          {({ zIndex: spotZ }) => {
+            const pad = 4;
+            const ringLeft = presetStudioSpotlightRect.left - pad;
+            const ringTop = presetStudioSpotlightRect.top - pad;
+            const ringWidth = presetStudioSpotlightRect.width + pad * 2;
+            const ringHeight = presetStudioSpotlightRect.height + pad * 2;
+            const centerX =
+              presetStudioSpotlightRect.left + presetStudioSpotlightRect.width / 2;
+            const calloutWidth = 284;
+            const calloutLeft = Math.max(
+              8,
+              Math.min(
+                Math.round(centerX - calloutWidth / 2),
+                (typeof window !== 'undefined' ? window.innerWidth : 1280) - calloutWidth - 8
+              )
+            );
+            const arrowOffsetX = Math.max(
+              14,
+              Math.min(calloutWidth - 14, Math.round(centerX - calloutLeft))
+            );
+            const calloutTop = ringTop + ringHeight + 8;
+
+            return (
+              <div
+                style={{ zIndex: Math.max(spotZ, OVERLAY_TIER_Z.TOAST) }}
+                className="fixed inset-0 pointer-events-none select-none"
+              >
+                {/* Pulsing Blue Spotlight Ring */}
+                <div
+                  style={{
+                    left: ringLeft,
+                    top: ringTop,
+                    width: ringWidth,
+                    height: ringHeight,
+                  }}
+                  className="fixed rounded-md ring-2 ring-blue-500 border-2 border-blue-600 shadow-[0_0_0_4px_rgba(37,99,235,0.28),0_0_18px_rgba(37,99,235,0.65)] animate-pulse"
+                />
+
+                {/* Floating Arrow Callout */}
+                <div
+                  style={{
+                    left: calloutLeft,
+                    top: calloutTop,
+                    width: calloutWidth,
+                  }}
+                  className="fixed px-2.5 py-1.5 rounded-md bg-blue-600 text-white text-[11px] font-semibold shadow-xl border border-blue-400 flex items-center justify-center text-center leading-snug"
+                >
+                  <span
+                    style={{ left: arrowOffsetX - 6 }}
+                    className="absolute -top-1.5 w-3 h-3 rotate-45 bg-blue-600 border-l border-t border-blue-400"
+                  />
+                  <span className="relative z-10">
+                    Click here to open Color Studio and save colors to a preset
+                  </span>
+                </div>
+              </div>
+            );
+          }}
+        </OverlayPortal>
+      )}
     </div>
   );
 };
