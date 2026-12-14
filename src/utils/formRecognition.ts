@@ -13,6 +13,11 @@ import {
   segmentPdfTextItem,
 } from './snapEngine';
 import { isFormFieldType, toExcelSafeMappingName } from './styleCapabilities';
+import {
+  computeBoxHeightPtForAutoMaxFont,
+  getEffectiveFieldBorderWidthPt,
+  getSingleLineBaselineOffsetFromBottomPt,
+} from './formFieldFit';
 
 export interface FormRecognitionOptions {
   detectTextFields: boolean;
@@ -2310,6 +2315,7 @@ export async function recognizeFormFieldsOnPage(
     tier3Name?: string;
     forceSignatureDate?: boolean;
     currentName?: string;
+    tableColKey?: string;
   }
 
   const created: PdfAnnotation[] = [];
@@ -2328,6 +2334,9 @@ export async function recognizeFormFieldsOnPage(
   const reserveRect = (r: RectPt) => {
     occupiedRects.push(r);
   };
+
+  // Track bare text cores of placed text fields so Stage 2 tight-row stacking only shrinks font when bare cores collide
+  const placedTextFieldCores: RectPt[] = [];
 
   // Track rects claimed by checkboxes/radios and table cells so later stages don't double-detect their edges
   const claimedStructuralRects: RectPt[] = [];
@@ -3007,8 +3016,10 @@ export async function recognizeFormFieldsOnPage(
         }
       }
 
+      const openW = openRect.x2 - openRect.x1;
       const openH = openRect.y2 - openRect.y1;
-      const isMultiline = openH >= 32;
+      const isMultiline = openH >= Math.max(28, fontSizePt * 2.2);
+      const cellTextAlign: 'left' | 'center' | 'right' = openW < 90 ? 'center' : 'left';
       const sectionBanner = findNearestSectionBannerAbove(
         (cell.x1 + cell.x2) * 0.5,
         cell.y1,
@@ -3021,25 +3032,33 @@ export async function recognizeFormFieldsOnPage(
       );
 
       reserveRect(openRect);
+      placedTextFieldCores.push({
+        x1: openRect.x1,
+        y1: openRect.y1,
+        x2: openRect.x2,
+        y2: openRect.y2,
+      });
       const annot: PdfAnnotation = {
         id: `form-rec-${createdAtBase}-${pageNumber}-cell-${seqId++}`,
         type: 'form-textfield',
         pageNumber,
         x: openRect.x1 / pageW,
         y: openRect.y1 / pageH,
-        width: (openRect.x2 - openRect.x1) / pageW,
+        width: openW / pageW,
         height: openH / pageH,
         fieldName: '',
         text: '',
         style: {
           ...toolStyles.textFieldStyle,
           fontSize: Math.round(fontSizePt),
+          textAlign: cellTextAlign,
         },
         formField: {
           mappingName: '',
           mappingNameAutoSync: true,
           multiline: isMultiline,
-          scrollLongText: true,
+          shrinkToFit: true,
+          scrollLongText: false,
           tooltip: inferredLabel || undefined,
         },
         createdAt: createdAtBase + seqId,
@@ -3054,6 +3073,7 @@ export async function recognizeFormFieldsOnPage(
         labelXMin: cellLabelXMin ?? cell.x1,
         sectionBanner,
         tablePrefix: cellTablePrefix,
+        tableColKey: columnKey(cell),
       });
     }
   }
@@ -3318,14 +3338,156 @@ export async function recognizeFormFieldsOnPage(
         continue;
       }
 
-      const nearbyFontPt = Math.max(
-        8,
-        Math.min(13, pairedLabel?.fontSize || cand.sourceFontPt || medianFontPt)
+      // Font-size priority for Stage 2 writing lines (never pull from tiny helper captions below or oversized banners above):
+      // 1. Same-row left label ending in ':'
+      // 2. Same-row left or right non-caption label
+      // 3. Page medianFontPt
+      const isRowSpanUnobstructed = (fromX: number, toX: number): boolean => {
+        const spanL = fromX + 2;
+        const spanR = toX - 2;
+        if (spanR <= spanL) return true;
+        for (const v of structuralVLines) {
+          if (v.posPt <= spanL || v.posPt >= spanR) continue;
+          if (v.startPt <= cand.posPt + 3 && v.endPt >= cand.posPt - 9) return false;
+        }
+        for (const m of detectedMarks) {
+          if (Math.abs(m.cy - (cand.posPt - 4)) > 10) continue;
+          if (m.cx > spanL && m.cx < spanR) return false;
+        }
+        return true;
+      };
+
+      const isCaptionOrBannerLabel = (lbl: PrintedLabel): boolean => {
+        const txt = lbl.text.trim();
+        if (!txt) return true;
+        if (isSectionBannerLabel(lbl, medianFontPt, pageH)) return true;
+        if (/^\([^)]+\)$/.test(txt) && lbl.fontSize < medianFontPt * 0.9) return true;
+        if (lbl.fontSize < medianFontPt * 0.72) return true;
+        return false;
+      };
+
+      const resolveStage2BaseFontPt = (): number => {
+        const leftInlineToks = tokensOnLine.filter((t) => t.xMax <= lineStart + 6);
+        const leftInlineStr = leftInlineToks
+          .slice()
+          .sort((a, b) => a.xMin - b.xMin)
+          .map((t) => t.text)
+          .join(' ')
+          .trim();
+        const leftInlineFontPt =
+          leftInlineToks.length > 0 ? Math.max(...leftInlineToks.map((t) => t.fontSize)) : undefined;
+
+        // Priority 1: Same-row left label ending in ':'
+        if (leftInlineStr && /:\s*$/.test(leftInlineStr) && leftInlineFontPt) {
+          return leftInlineFontPt;
+        }
+        if (
+          pairedLabel &&
+          labelResult.side === 'left' &&
+          /:\s*$/.test(pairedLabel.text.trim()) &&
+          !isSectionBannerLabel(pairedLabel, medianFontPt, pageH)
+        ) {
+          return pairedLabel.fontSize;
+        }
+        let bestColonLeft: { fontSize: number; gap: number } | null = null;
+        for (const lbl of labels) {
+          if (Math.abs(lbl.baselineY - cand.posPt) > Math.max(9, lbl.fontSize * 0.9)) continue;
+          const gap = lineStart - lbl.xMax;
+          if (gap < -6 || gap > 130) continue;
+          if (gap > 6 && !isRowSpanUnobstructed(lbl.xMax, lineStart)) continue;
+          if (!/:\s*$/.test(lbl.text.trim())) continue;
+          if (isSectionBannerLabel(lbl, medianFontPt, pageH)) continue;
+          const g = Math.max(0, gap);
+          if (!bestColonLeft || g < bestColonLeft.gap) {
+            bestColonLeft = { fontSize: lbl.fontSize, gap: g };
+          }
+        }
+        if (bestColonLeft) return bestColonLeft.fontSize;
+
+        // Priority 2: Same-row left or right non-caption label
+        if (leftInlineStr && leftInlineFontPt && leftInlineFontPt >= medianFontPt * 0.72) {
+          return leftInlineFontPt;
+        }
+        if (
+          pairedLabel &&
+          (labelResult.side === 'left' || labelResult.side === 'right') &&
+          !isCaptionOrBannerLabel(pairedLabel)
+        ) {
+          return pairedLabel.fontSize;
+        }
+        let bestSameRowLabel: { fontSize: number; gap: number } | null = null;
+        for (const lbl of labels) {
+          if (isCaptionOrBannerLabel(lbl)) continue;
+          const leftGap = lineStart - lbl.xMax;
+          if (
+            Math.abs(lbl.baselineY - cand.posPt) <= Math.max(9, lbl.fontSize * 0.9) &&
+            leftGap >= -6 &&
+            leftGap <= 130 &&
+            (leftGap <= 6 || isRowSpanUnobstructed(lbl.xMax, lineStart))
+          ) {
+            const g = Math.max(0, leftGap);
+            if (!bestSameRowLabel || g < bestSameRowLabel.gap) {
+              bestSameRowLabel = { fontSize: lbl.fontSize, gap: g };
+            }
+          }
+          const lblMidY = (lbl.yMin + lbl.yMax) * 0.5;
+          const rightGap = lbl.xMin - lineEnd;
+          if (
+            Math.abs(lblMidY - (cand.posPt - 4)) <= 10 &&
+            rightGap >= -4 &&
+            rightGap <= 32 &&
+            (rightGap <= 6 || isRowSpanUnobstructed(lineEnd, lbl.xMin))
+          ) {
+            const g = Math.max(0, rightGap) + 4;
+            if (!bestSameRowLabel || g < bestSameRowLabel.gap) {
+              bestSameRowLabel = { fontSize: lbl.fontSize, gap: g };
+            }
+          }
+        }
+        if (bestSameRowLabel) return bestSameRowLabel.fontSize;
+
+        // Priority 3: Page medianFontPt (ignore labels strictly below or oversized banners above)
+        return medianFontPt;
+      };
+
+      let nearbyFontPt = Math.max(8, Math.min(13, resolveStage2BaseFontPt()));
+
+      // Check vertical bare-core clearance from cand.posPt up to any printed text token or existing field bare text core
+      // directly overlapping [lineStart, lineEnd] above the line. Keep standard padding and ONLY lower nearbyFontPt
+      // when the bare font height itself would collide.
+      let availCoreH = Infinity;
+      for (const t of nonUnderscoreTokens) {
+        const ovX = Math.min(lineEnd, t.xMax) - Math.max(lineStart, t.xMin);
+        if (ovX < 3) continue;
+        // Ignore tokens on the same baseline (already handled by tokensOnLine) or below the line
+        if (cand.posPt - t.baselineY <= 6) continue;
+        if (t.yMax >= cand.posPt) continue;
+        const clearance = cand.posPt - t.yMax;
+        if (clearance < availCoreH) availCoreH = clearance;
+      }
+      for (const core of placedTextFieldCores) {
+        const ovX = Math.min(lineEnd, core.x2) - Math.max(lineStart, core.x1);
+        if (ovX < 3) continue;
+        // Ignore same-line duplicates so canPlaceRect skips them cleanly
+        if (core.y2 >= cand.posPt - 3) continue;
+        const clearance = cand.posPt - core.y2;
+        if (clearance < availCoreH) availCoreH = clearance;
+      }
+      if (availCoreH < nearbyFontPt) {
+        nearbyFontPt = Math.max(6, Math.floor(availCoreH));
+      }
+
+      const textFieldBorderWidthPt = getEffectiveFieldBorderWidthPt(toolStyles.textFieldStyle);
+      const calibratedHeightPt = computeBoxHeightPtForAutoMaxFont(
+        nearbyFontPt,
+        textFieldBorderWidthPt
       );
-      const fieldHeightPt = Math.max(12, Math.min(24, nearbyFontPt * 1.32));
-      const descentPadPt = Math.max(1.5, nearbyFontPt * 0.16);
-      const fieldY2 = Math.min(pageH - 2, cand.posPt + descentPadPt);
-      const fieldY1 = Math.max(2, fieldY2 - fieldHeightPt);
+      const baselineOffsetFromBottomPt = getSingleLineBaselineOffsetFromBottomPt(
+        calibratedHeightPt,
+        textFieldBorderWidthPt
+      );
+      const fieldY2 = Math.min(pageH - 2, cand.posPt + baselineOffsetFromBottomPt);
+      const fieldY1 = Math.max(2, fieldY2 - calibratedHeightPt);
 
       let fieldRect: RectPt = {
         x1: Math.max(2, lineStart),
@@ -3334,8 +3496,15 @@ export async function recognizeFormFieldsOnPage(
         y2: fieldY2,
       };
 
-      // Guard against cutting through printed words: trim horizontally or skip if overlapping text
-      const overlappingText = findOverlappingPrintedTokens(fieldRect);
+      // Guard against cutting through printed words on this writing band (check bare core band so standard top padding
+      // touching the row above does not falsely trim or drop tightly stacked rows).
+      const bareCoreRect = (r: RectPt): RectPt => ({
+        x1: r.x1,
+        y1: Math.max(2, cand.posPt - nearbyFontPt),
+        x2: r.x2,
+        y2: Math.min(pageH - 2, cand.posPt + baselineOffsetFromBottomPt * 0.5),
+      });
+      const overlappingText = findOverlappingPrintedTokens(bareCoreRect(fieldRect));
       if (overlappingText.length > 0) {
         let minOvX = fieldRect.x2;
         let maxOvX = fieldRect.x1;
@@ -3348,8 +3517,10 @@ export async function recognizeFormFieldsOnPage(
         const leftW = leftTrim.x2 - leftTrim.x1;
         const rightW = rightTrim.x2 - rightTrim.x1;
         const minReqW = resolvedLabelText ? 18 : 36;
-        const leftOk = leftW >= minReqW && findOverlappingPrintedTokens(leftTrim).length === 0;
-        const rightOk = rightW >= minReqW && findOverlappingPrintedTokens(rightTrim).length === 0;
+        const leftOk =
+          leftW >= minReqW && findOverlappingPrintedTokens(bareCoreRect(leftTrim)).length === 0;
+        const rightOk =
+          rightW >= minReqW && findOverlappingPrintedTokens(bareCoreRect(rightTrim)).length === 0;
         if (leftOk && (!rightOk || leftW >= rightW)) {
           fieldRect = leftTrim;
         } else if (rightOk) {
@@ -3359,7 +3530,98 @@ export async function recognizeFormFieldsOnPage(
         }
       }
 
-      if (!canPlaceRect(fieldRect, 0.25)) continue;
+      // Evaluate at 0.50 overlap threshold AFTER any font-size adjustment so tightly stacked rows with overlapping
+      // padding are preserved while true duplicates on the same line are still skipped.
+      if (!canPlaceRect(fieldRect, 0.5)) continue;
+
+      // Determine smart horizontal alignment for this Stage 2 writing line
+      const actualWidthPt = fieldRect.x2 - fieldRect.x1;
+      const resolveStage2TextAlign = (): 'left' | 'center' | 'right' => {
+        // Short blank (e.g. State:, Zip:, ____ psi) -> Center
+        if (actualWidthPt <= 60) return 'center';
+
+        // Sandwiched inline between printed text on both left and right on the same row
+        // (e.g. "Opened at _____ psid", "through _____ only") -> Center
+        let nearestLeft: { text: string; gap: number } | null = null;
+        for (const lbl of labels) {
+          if (Math.abs(lbl.baselineY - cand.posPt) > Math.max(9, lbl.fontSize * 0.9)) continue;
+          const gap = fieldRect.x1 - lbl.xMax;
+          if (gap < -6 || gap > 28) continue;
+          if (gap > 4 && !isRowSpanUnobstructed(lbl.xMax, fieldRect.x1)) continue;
+          const g = Math.max(0, gap);
+          if (!nearestLeft || g < nearestLeft.gap) {
+            nearestLeft = { text: lbl.text.trim(), gap: g };
+          }
+        }
+        let nearestRight: { text: string; gap: number } | null = null;
+        for (const lbl of labels) {
+          const lblMidY = (lbl.yMin + lbl.yMax) * 0.5;
+          if (Math.abs(lblMidY - (cand.posPt - 4)) > 10) continue;
+          const gap = lbl.xMin - fieldRect.x2;
+          if (gap < -4 || gap > 24) continue;
+          if (gap > 4 && !isRowSpanUnobstructed(fieldRect.x2, lbl.xMin)) continue;
+          const g = Math.max(0, gap);
+          if (!nearestRight || g < nearestRight.gap) {
+            nearestRight = { text: lbl.text.trim(), gap: g };
+          }
+        }
+        if (nearestLeft && nearestRight && !/:\s*$/.test(nearestRight.text)) {
+          const leftEndsWithColon = /:\s*$/.test(nearestLeft.text);
+          if (!leftEndsWithColon || isUnitOnlyLabel(nearestRight.text)) {
+            return 'center';
+          }
+        }
+
+        // Blank <= 288 pt (4 inches) with a centered under-caption directly below it -> Center
+        if (actualWidthPt <= 288) {
+          const belowLabels = labels.filter((lbl) => {
+            const vertGap = lbl.yMin - cand.posPt;
+            if (vertGap < -1 || vertGap > 14) return false;
+            const ovX = Math.min(fieldRect.x2, lbl.xMax) - Math.max(fieldRect.x1, lbl.xMin);
+            if (ovX <= 4) return false;
+            const txt = lbl.text.trim();
+            if (!txt || /:\s*$/.test(txt)) return false;
+            // Ignore labels that belong to a next-row writing line immediately to their right
+            const isNextRowFieldLabel = lineCandidates.some(
+              (lc) =>
+                Math.abs(lc.posPt - lbl.baselineY) <= 6 &&
+                lc.startPt - lbl.xMax >= -6 &&
+                lc.startPt - lbl.xMax <= 20
+            );
+            return !isNextRowFieldLabel;
+          });
+          if (belowLabels.length > 0) {
+            const minVertGap = Math.min(...belowLabels.map((l) => l.yMin - cand.posPt));
+            const topCaptionRow = belowLabels.filter((l) => l.yMin - cand.posPt <= minVertGap + 4);
+            if (topCaptionRow.length === 1) {
+              const cap = topCaptionRow[0];
+              const capText = cap.text.trim();
+              const words = capText.split(/\s+/).filter(Boolean);
+              const isParenthesized = /^\([^)]+\)$/.test(capText);
+              const isShortCaption =
+                capText.length <= 45 &&
+                (words.length <= 4 || (isParenthesized && words.length <= 6));
+              if (isShortCaption) {
+                const lineMidX = (fieldRect.x1 + fieldRect.x2) * 0.5;
+                const capMidX = (cap.xMin + cap.xMax) * 0.5;
+                const leftMargin = cap.xMin - fieldRect.x1;
+                const rightMargin = fieldRect.x2 - cap.xMax;
+                const minSidePad = Math.max(4, actualWidthPt * 0.05);
+                if (
+                  Math.abs(capMidX - lineMidX) <= actualWidthPt * 0.2 &&
+                  leftMargin >= minSidePad &&
+                  rightMargin >= minSidePad
+                ) {
+                  return 'center';
+                }
+              }
+            }
+          }
+        }
+
+        return 'left';
+      };
+      const lineTextAlign = resolveStage2TextAlign();
 
       const sectionBanner = findNearestSectionBannerAbove(
         (fieldRect.x1 + fieldRect.x2) * 0.5,
@@ -3379,6 +3641,12 @@ export async function recognizeFormFieldsOnPage(
           : undefined;
 
       reserveRect(fieldRect);
+      placedTextFieldCores.push({
+        x1: fieldRect.x1,
+        y1: Math.max(2, cand.posPt - nearbyFontPt),
+        x2: fieldRect.x2,
+        y2: cand.posPt,
+      });
       const annot: PdfAnnotation = {
         id: `form-rec-${createdAtBase}-${pageNumber}-txt-${seqId++}`,
         type: 'form-textfield',
@@ -3392,12 +3660,14 @@ export async function recognizeFormFieldsOnPage(
         style: {
           ...toolStyles.textFieldStyle,
           fontSize: Math.round(nearbyFontPt),
+          textAlign: lineTextAlign,
         },
         formField: {
           mappingName: '',
           mappingNameAutoSync: true,
           multiline: false,
-          scrollLongText: true,
+          shrinkToFit: true,
+          scrollLongText: false,
           tooltip: resolvedLabelText || undefined,
         },
         createdAt: createdAtBase + seqId,
@@ -3415,7 +3685,285 @@ export async function recognizeFormFieldsOnPage(
           tableCtx.cell && (tableCtx.rowLabel || tableCtx.colHeader)
             ? composeFieldLabelParts([tableCtx.rowLabel, tableCtx.colHeader])
             : undefined,
+        tableColKey: tableCtx.cell
+          ? `${Math.round(tableCtx.cell.x1 / 4)}_${Math.round(tableCtx.cell.x2 / 4)}`
+          : undefined,
       });
+    }
+
+    // -------------------------------------------------------------------------
+    // Stacked Label Box Bottom-Row Pass (e.g. unlined "Size:" sitting directly above box bottom border)
+    // Keeps Stage 2's isCellEdge filter strictly intact while recovering bottom-row colon-labeled fields
+    // inside boxes that already hold 2+ stacked rows of text fields.
+    // -------------------------------------------------------------------------
+    const stackedBoxCandidates = enclosedRects
+      .filter((r) => {
+        const w = r.x2 - r.x1;
+        const h = r.y2 - r.y1;
+        if (w < 80 || h < 40) return false;
+        if (w > pageW * 0.92 && h > pageH * 0.5) return false;
+        return true;
+      })
+      .sort((a, b) => rectArea(a) - rectArea(b));
+
+    for (const rect of stackedBoxCandidates) {
+      const insideTextFields = created
+        .filter((a) => a.type === 'form-textfield')
+        .map((a) => {
+          const fx1 = a.x * pageW;
+          const fy1 = a.y * pageH;
+          const fx2 = (a.x + a.width) * pageW;
+          const fy2 = (a.y + a.height) * pageH;
+          return {
+            annot: a,
+            x1: fx1,
+            y1: fy1,
+            x2: fx2,
+            y2: fy2,
+            cx: (fx1 + fx2) * 0.5,
+            cy: (fy1 + fy2) * 0.5,
+          };
+        })
+        .filter(
+          (f) => f.cx >= rect.x1 && f.cx <= rect.x2 && f.cy >= rect.y1 && f.cy <= rect.y2
+        );
+
+      if (insideTextFields.length < 2) continue;
+
+      // Require at least 2 distinct vertical rows (>= 8 pt apart) to confirm a stacked label box
+      const sortedByCy = insideTextFields.slice().sort((a, b) => a.cy - b.cy);
+      const distinctRowYs: number[] = [];
+      for (const f of sortedByCy) {
+        if (distinctRowYs.length === 0 || f.cy - distinctRowYs[distinctRowYs.length - 1] >= 8) {
+          distinctRowYs.push(f.cy);
+        }
+      }
+      if (distinctRowYs.length < 2) continue;
+
+      // Look for a left-aligned colon-ending label sitting on the bottom row directly above rect.y2
+      const bottomColonLabels = labels
+        .filter((lbl) => {
+          if (lbl.yMax < rect.y2 - 16 || lbl.yMax > rect.y2 + 2) return false;
+          if (lbl.xMin < rect.x1 - 2 || lbl.xMin > rect.x1 + 36) return false;
+          if (lbl.xMax >= rect.x2 - 20) return false;
+          return /:\s*$/.test(lbl.text.trim());
+        })
+        .sort((a, b) => a.xMin - b.xMin || b.yMax - a.yMax);
+
+      if (bottomColonLabels.length === 0) continue;
+
+      for (const lbl of bottomColonLabels) {
+        const lblMidY = (lbl.yMin + lbl.yMax) * 0.5;
+        const rowAlreadyHasField = insideTextFields.some((f) => Math.abs(f.cy - lblMidY) <= 8);
+        if (rowAlreadyHasField) continue;
+
+        const fieldsAbove = insideTextFields
+          .filter((f) => f.cy < lblMidY - 6)
+          .sort((a, b) => b.cy - a.cy);
+        if (fieldsAbove.length < 2) continue;
+
+        // Collect fields from the lowest 3 distinct rows above lbl for left-edge column alignment
+        const lowestRowCenters: number[] = [];
+        const lowestAboveFields: typeof fieldsAbove = [];
+        for (const f of fieldsAbove) {
+          const matchesExistingRow = lowestRowCenters.some((ry) => Math.abs(ry - f.cy) < 8);
+          if (!matchesExistingRow) {
+            if (lowestRowCenters.length >= 3) break;
+            lowestRowCenters.push(f.cy);
+          }
+          lowestAboveFields.push(f);
+        }
+
+        // Check if >= 2 fields above share an aligned left edge (within +-6 pt) at x1 >= lbl.xMax + 4
+        let alignedStartX: number | undefined;
+        let bestStartClusterSize = 0;
+        for (const seed of lowestAboveFields) {
+          const cluster = lowestAboveFields.filter((g) => Math.abs(g.x1 - seed.x1) <= 6);
+          if (cluster.length < 2) continue;
+          const avgX1 = cluster.reduce((sum, g) => sum + g.x1, 0) / cluster.length;
+          if (avgX1 < lbl.xMax + 4) continue;
+          if (
+            cluster.length > bestStartClusterSize ||
+            (cluster.length === bestStartClusterSize &&
+              (alignedStartX === undefined || avgX1 < alignedStartX))
+          ) {
+            bestStartClusterSize = cluster.length;
+            alignedStartX = avgX1;
+          }
+        }
+        const blankStart = alignedStartX !== undefined ? alignedStartX : lbl.xMax + 6;
+
+        // Match common right edge of fields above (clamped inside rect.x2 - 1), or fall back to rect.x2 - 2
+        let commonEndX: number | undefined;
+        let bestEndClusterSize = 0;
+        for (const seed of fieldsAbove) {
+          const cluster = fieldsAbove.filter((g) => Math.abs(g.x2 - seed.x2) <= 6);
+          if (cluster.length < 2) continue;
+          const avgX2 = cluster.reduce((sum, g) => sum + g.x2, 0) / cluster.length;
+          if (
+            cluster.length > bestEndClusterSize ||
+            (cluster.length === bestEndClusterSize &&
+              (commonEndX === undefined || avgX2 > commonEndX))
+          ) {
+            bestEndClusterSize = cluster.length;
+            commonEndX = avgX2;
+          }
+        }
+        const blankEnd =
+          commonEndX !== undefined ? Math.min(rect.x2 - 1, commonEndX) : rect.x2 - 2;
+
+        if (blankEnd - blankStart < 24) continue;
+
+        const candPosPt = rect.y2;
+        let nearbyFontPt = Math.max(8, Math.min(13, lbl.fontSize || medianFontPt));
+
+        // Bare-font-core clearance check above candPosPt (keep standard padding unless bare cores collide)
+        let availCoreH = Infinity;
+        for (const t of nonUnderscoreTokens) {
+          const ovX = Math.min(blankEnd, t.xMax) - Math.max(blankStart, t.xMin);
+          if (ovX < 3) continue;
+          if (candPosPt - t.baselineY <= 6) continue;
+          if (t.yMax >= candPosPt) continue;
+          const clearance = candPosPt - t.yMax;
+          if (clearance < availCoreH) availCoreH = clearance;
+        }
+        for (const core of placedTextFieldCores) {
+          const ovX = Math.min(blankEnd, core.x2) - Math.max(blankStart, core.x1);
+          if (ovX < 3) continue;
+          if (core.y2 >= candPosPt - 3) continue;
+          const clearance = candPosPt - core.y2;
+          if (clearance < availCoreH) availCoreH = clearance;
+        }
+        if (availCoreH < nearbyFontPt) {
+          nearbyFontPt = Math.max(6, Math.floor(availCoreH));
+        }
+
+        const textFieldBorderWidthPt = getEffectiveFieldBorderWidthPt(toolStyles.textFieldStyle);
+        const calibratedHeightPt = computeBoxHeightPtForAutoMaxFont(
+          nearbyFontPt,
+          textFieldBorderWidthPt
+        );
+        const baselineOffsetFromBottomPt = getSingleLineBaselineOffsetFromBottomPt(
+          calibratedHeightPt,
+          textFieldBorderWidthPt
+        );
+        const fieldY2 = Math.min(pageH - 2, candPosPt + baselineOffsetFromBottomPt);
+        const fieldY1 = Math.max(2, fieldY2 - calibratedHeightPt);
+
+        const fieldRect: RectPt = {
+          x1: Math.max(2, blankStart),
+          y1: fieldY1,
+          x2: Math.min(pageW - 2, blankEnd),
+          y2: fieldY2,
+        };
+
+        // Ensure target bottom-row span [blankStart, blankEnd] is completely clear of printed tokens on this row
+        const rowCheckTop = Math.max(2, candPosPt - nearbyFontPt);
+        const rowCheckBottom = Math.min(pageH - 2, candPosPt + baselineOffsetFromBottomPt);
+        const hasPrintedTokenOverlap = nonUnderscoreTokens.some((t) => {
+          const tokenH = Math.max(0.5, t.yMax - t.yMin);
+          const ovX = Math.min(blankEnd, t.xMax) - Math.max(blankStart, t.xMin);
+          const ovY = Math.min(rowCheckBottom, t.yMax) - Math.max(rowCheckTop, t.yMin);
+          return ovX >= 2 && ovY >= tokenH * 0.25;
+        });
+        if (hasPrintedTokenOverlap) continue;
+
+        if (!canPlaceRect(fieldRect, 0.5)) continue;
+
+        const actualWidthPt = fieldRect.x2 - fieldRect.x1;
+        const bottomTextAlign: 'left' | 'center' | 'right' =
+          actualWidthPt <= 60 ? 'center' : 'left';
+
+        // Treat this stacked label box itself as an ignored multi-field container cell
+        const ignoredBoxCells = new Set<TableCellCandidate>(multiFieldContainerCells);
+        for (const c of cellCandidates) {
+          if (
+            Math.abs(c.x1 - rect.x1) <= 2 &&
+            Math.abs(c.y1 - rect.y1) <= 2 &&
+            Math.abs(c.x2 - rect.x2) <= 2 &&
+            Math.abs(c.y2 - rect.y2) <= 2
+          ) {
+            ignoredBoxCells.add(c);
+          }
+        }
+        const tableCtx = getTableContextForPoint(
+          (fieldRect.x1 + fieldRect.x2) * 0.5,
+          candPosPt - 3,
+          cellCandidates,
+          filledLabelCells,
+          pageW,
+          undefined,
+          {
+            ignoredCells: ignoredBoxCells,
+            skipCellPrompt: true,
+          }
+        );
+        const resolvedLabelText = tableCtx.cell
+          ? composeFieldLabelParts([tableCtx.rowLabel, tableCtx.colHeader, lbl.text])
+          : cleanLabelToBaseName(lbl.text);
+
+        const sectionBanner = findNearestSectionBannerAbove(
+          (fieldRect.x1 + fieldRect.x2) * 0.5,
+          fieldRect.y1,
+          labels,
+          enclosedRects,
+          structuralHLines,
+          pageW,
+          medianFontPt,
+          pageH
+        );
+
+        reserveRect(fieldRect);
+        placedTextFieldCores.push({
+          x1: fieldRect.x1,
+          y1: Math.max(2, candPosPt - nearbyFontPt),
+          x2: fieldRect.x2,
+          y2: candPosPt,
+        });
+        const annot: PdfAnnotation = {
+          id: `form-rec-${createdAtBase}-${pageNumber}-btm-${seqId++}`,
+          type: 'form-textfield',
+          pageNumber,
+          x: fieldRect.x1 / pageW,
+          y: fieldRect.y1 / pageH,
+          width: actualWidthPt / pageW,
+          height: (fieldRect.y2 - fieldRect.y1) / pageH,
+          fieldName: '',
+          text: '',
+          style: {
+            ...toolStyles.textFieldStyle,
+            fontSize: Math.round(nearbyFontPt),
+            textAlign: bottomTextAlign,
+          },
+          formField: {
+            mappingName: '',
+            mappingNameAutoSync: true,
+            multiline: false,
+            shrinkToFit: true,
+            scrollLongText: false,
+            tooltip: resolvedLabelText || undefined,
+          },
+          createdAt: createdAtBase + seqId,
+        };
+        created.push(annot);
+        pendingNamingEntries.push({
+          annotations: [annot],
+          fallbackPrefix: 'TextField',
+          rawBaseName: resolvedLabelText || '',
+          baseName: toFriendlyFieldName(resolvedLabelText, 'TextField', 64),
+          rect: fieldRect,
+          labelXMin: lbl.xMin,
+          sectionBanner,
+          tablePrefix:
+            tableCtx.cell && (tableCtx.rowLabel || tableCtx.colHeader)
+              ? composeFieldLabelParts([tableCtx.rowLabel, tableCtx.colHeader])
+              : undefined,
+          tableColKey: tableCtx.cell
+            ? `${Math.round(tableCtx.cell.x1 / 4)}_${Math.round(tableCtx.cell.x2 / 4)}`
+            : undefined,
+        });
+        break;
+      }
     }
   }
 
@@ -3597,6 +4145,59 @@ export async function recognizeFormFieldsOnPage(
       annot.fieldName = fieldName;
       if (annot.formField) {
         annot.formField.mappingName = mappingName;
+      }
+    }
+  }
+
+  // 4. Post-pass: right-align stacked numeric / currency columns (ONLY when 2+ numeric/currency fields share a column)
+  const NUMERIC_CURRENCY_LABEL_RE =
+    /\b(amount|total|subtotal|tax|price|rate|cost|balance|fee|payment|credit|debit)\b/i;
+
+  const hasDollarPrefixLeft = (rect: RectPt): boolean => {
+    const midY = (rect.y1 + rect.y2) * 0.5;
+    const tolY = Math.max(9, (rect.y2 - rect.y1) * 0.65);
+    for (const t of nonUnderscoreTokens) {
+      const txt = t.text.trim();
+      if (!txt || !/\$\s*$/.test(txt)) continue;
+      const tMidY = (t.yMin + t.yMax) * 0.5;
+      if (Math.abs(tMidY - midY) > tolY) continue;
+      const gap = rect.x1 - t.xMax;
+      if (gap >= -6 && gap <= 24) return true;
+    }
+    return false;
+  };
+
+  const numericTextEntries = pendingNamingEntries.filter((entry) => {
+    const annot = entry.annotations[0];
+    if (!annot || annot.type !== 'form-textfield') return false;
+    if (hasDollarPrefixLeft(entry.rect)) return true;
+    const combinedLabel = [
+      entry.rawBaseName,
+      entry.tablePrefix,
+      entry.baseName,
+      annot.fieldName,
+      annot.formField?.tooltip,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .replace(/_/g, ' ');
+    return NUMERIC_CURRENCY_LABEL_RE.test(combinedLabel);
+  });
+
+  if (numericTextEntries.length >= 2) {
+    for (const a of numericTextEntries) {
+      const sharesColumn = numericTextEntries.some(
+        (b) =>
+          b !== a &&
+          Math.abs(a.rect.y1 - b.rect.y1) > 4 &&
+          (Math.abs(a.rect.x2 - b.rect.x2) <= 10 ||
+            (a.tableColKey !== undefined && a.tableColKey === b.tableColKey))
+      );
+      if (sharesColumn) {
+        const annot = a.annotations[0];
+        if (annot && annot.style) {
+          annot.style.textAlign = 'right';
+        }
       }
     }
   }

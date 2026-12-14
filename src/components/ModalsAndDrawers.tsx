@@ -174,6 +174,13 @@ import {
   getCategorizedFlagsForTypes,
   getFormFieldFlagChecked,
 } from '../utils/formFieldFlags';
+import {
+  computeBoxHeightPtForAutoMaxFont,
+  computeFormFieldFontSizePt,
+  deriveAutoMaxFontSizePt,
+  getEffectiveFieldBorderWidthPt,
+  resizeSingleLineBoxAroundBaselinePt,
+} from '../utils/formFieldFit';
 import { FormFormatCalcControls } from './FormFormatCalcControls';
 import {
   BLUEPRINT_CACHE_OTHER_KEY,
@@ -12103,7 +12110,9 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
   const [noView, setNoView] = useState(Boolean(annotation.formField?.noView));
   const [annotLocked, setAnnotLocked] = useState(Boolean(annotation.formField?.annotLocked));
 
-  const [shrinkToFit, setShrinkToFit] = useState(Boolean(annotation.formField?.shrinkToFit));
+  const [shrinkToFit, setShrinkToFit] = useState(
+    Boolean(annotation.formField?.shrinkToFit) || annotation.style.fontSize === 0
+  );
   const [fontFamily, setFontFamily] = useState(
     normalizeToStandardPdfFontFamily(annotation.style.fontFamily)
   );
@@ -12202,6 +12211,67 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
     setTopDraft(formatPositionDim(topPt, nextUnit));
     setWidthDraft(formatPositionDim(widthPt, nextUnit));
     setHeightDraft(formatPositionDim(heightPt, nextUnit));
+  };
+
+  const effectiveBorderWidthForFit = getEffectiveFieldBorderWidthPt({
+    strokeColor,
+    strokeWidth: strokeColor !== 'transparent' ? borderWidth : 0,
+  });
+  const isModalSingleLineTextField = annotation.type === 'form-textfield' && !multiline;
+  const isModalMultilineTextField = annotation.type === 'form-textfield' && multiline;
+  const derivedAutoMaxPt = deriveAutoMaxFontSizePt(
+    heightPt,
+    effectiveBorderWidthForFit,
+    isModalMultilineTextField
+  );
+  const currentAutoRenderedPt = computeFormFieldFontSizePt({
+    text: isButton ? buttonCaption : valueText || defaultValue,
+    boxWidthPt: Math.max(12, widthPt - (isDropdown ? 14 : isButton ? 8 : 0)),
+    boxHeightPt: Math.max(4, heightPt),
+    maxFontSizePt: shrinkToFit
+      ? isModalMultilineTextField
+        ? 0
+        : derivedAutoMaxPt
+      : fontSize || 11,
+    shrinkToFit,
+    multiline: isModalMultilineTextField,
+    borderWidthPt: effectiveBorderWidthForFit,
+    lineHeight: shrinkToFit && isModalMultilineTextField ? 1.12 : 1.15,
+    fontFamily,
+    fontWeight,
+    fontStyle,
+  });
+  const [autoMaxDraft, setAutoMaxDraft] = useState<string>(() => String(derivedAutoMaxPt));
+  const [autoMaxFocused, setAutoMaxFocused] = useState(false);
+
+  useEffect(() => {
+    if (!autoMaxFocused) {
+      setAutoMaxDraft(String(derivedAutoMaxPt));
+    }
+  }, [derivedAutoMaxPt, autoMaxFocused]);
+
+  const applyModalAutoMaxFontPt = (nextMaxPt: number) => {
+    const clampedMax = Math.max(4, Math.min(72, Math.round(nextMaxPt * 10) / 10));
+    setFontSize(clampedMax);
+    if (isModalSingleLineTextField) {
+      const nextHeightPt = computeBoxHeightPtForAutoMaxFont(
+        clampedMax,
+        effectiveBorderWidthForFit
+      );
+      const resized = resizeSingleLineBoxAroundBaselinePt(
+        topPt,
+        heightPt,
+        nextHeightPt,
+        effectiveBorderWidthForFit,
+        ph
+      );
+      const nextTopRounded = roundPosition3(resized.topPt);
+      const nextHeightRounded = roundPosition3(resized.heightPt);
+      setTopPt(nextTopRounded);
+      setHeightPt(nextHeightRounded);
+      setTopDraft(formatPositionDim(nextTopRounded, positionUnit));
+      setHeightDraft(formatPositionDim(nextHeightRounded, positionUnit));
+    }
   };
 
   const linkedOtherFieldsCount = useMemo(() => {
@@ -12328,7 +12398,9 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
     const nextStyle: AnnotationStyle = {
       ...annotation.style,
       fontFamily,
-      fontSize: shrinkToFit ? 0 : Math.max(3, Math.min(72, fontSize || 11)),
+      fontSize: shrinkToFit
+        ? Math.max(4, Math.min(72, derivedAutoMaxPt || fontSize || 11))
+        : Math.max(3, Math.min(72, fontSize || 11)),
       fontWeight,
       fontStyle,
       underline: false,
@@ -12610,12 +12682,20 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
               {!isCheckOrRadio && (
                 <>
                   {/* Auto-Shrink highlighted control */}
-                  <div className="p-2.5 rounded-md bg-blue-50/70 border border-blue-200 space-y-1">
+                  <div className="p-2.5 rounded-md bg-blue-50/70 border border-blue-200 space-y-1.5">
                     <label className="flex items-center gap-2 text-xs font-semibold text-slate-900 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={shrinkToFit}
-                        onChange={(e) => setShrinkToFit(e.target.checked)}
+                        onChange={(e) => {
+                          const nextChecked = e.target.checked;
+                          setShrinkToFit(nextChecked);
+                          if (nextChecked) {
+                            setAutoMaxDraft(String(derivedAutoMaxPt));
+                          } else if (!fontSize || fontSize <= 0) {
+                            setFontSize(derivedAutoMaxPt || 11);
+                          }
+                        }}
                         className="accent-blue-600"
                       />
                       <span>Auto font size (Shrink text size to fit the form field)</span>
@@ -12623,6 +12703,62 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                     <p className="text-[10px] text-slate-600 pl-5 leading-snug">
                       Automatically scales down the text inside this box so long entries fit cleanly inside the field bounds without clipping (PDF <code className="font-mono">0 Tf</code>).
                     </p>
+                    {shrinkToFit && (
+                      <div className="ml-5 pt-1.5 mt-1 border-t border-blue-200/70 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="font-medium text-slate-700">
+                            Current:{' '}
+                            <span className="font-mono tabular-nums font-semibold text-blue-700">
+                              {currentAutoRenderedPt} pt
+                            </span>
+                          </span>
+                          {isModalMultilineTextField ? (
+                            <span className="text-slate-600 font-mono tabular-nums">
+                              Max: {derivedAutoMaxPt} pt{' '}
+                              <span className="font-sans text-[10px] text-slate-500">
+                                (12 pt multiline PDF cap)
+                              </span>
+                            </span>
+                          ) : (
+                            <label className="flex items-center gap-1.5">
+                              <span className="font-medium text-slate-700">Max (from height):</span>
+                              <input
+                                type="number"
+                                min={4}
+                                max={72}
+                                step={0.5}
+                                value={autoMaxDraft}
+                                onFocus={() => setAutoMaxFocused(true)}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setAutoMaxDraft(raw);
+                                  const n = parseFloat(raw);
+                                  if (Number.isFinite(n) && n >= 4 && n <= 72) {
+                                    applyModalAutoMaxFontPt(n);
+                                  }
+                                }}
+                                onBlur={() => {
+                                  setAutoMaxFocused(false);
+                                  const n = parseFloat(autoMaxDraft);
+                                  if (Number.isFinite(n) && n >= 4 && n <= 72) {
+                                    applyModalAutoMaxFontPt(n);
+                                  } else {
+                                    setAutoMaxDraft(String(derivedAutoMaxPt));
+                                  }
+                                }}
+                                className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                              />
+                              <span className="text-[10px] text-slate-500">pt</span>
+                            </label>
+                          )}
+                        </div>
+                        {!isModalMultilineTextField && (
+                          <div className="text-[10px] text-slate-500 leading-snug">
+                            Adjusts field height around the writing line so Chrome/Foxit/Acrobat auto-size to this max.
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* Font Controls */}
@@ -12642,20 +12778,30 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
 
                     <label className="block space-y-1">
                       <span className="text-[11px] font-semibold text-slate-700">
-                        {shrinkToFit ? 'Max Font Size (pt)' : 'Font Size (pt)'}
+                        {shrinkToFit ? 'Font Size (Auto)' : 'Font Size (pt)'}
                       </span>
-                      <input
-                        type="number"
-                        min={4}
-                        max={72}
-                        step={0.5}
-                        value={fontSize || 11}
-                        onChange={(e) => {
-                          const n = parseFloat(e.target.value);
-                          if (Number.isFinite(n)) setFontSize(n);
-                        }}
-                        className="w-full px-2 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
-                      />
+                      {shrinkToFit ? (
+                        <input
+                          type="text"
+                          readOnly
+                          disabled
+                          value={`Auto (Max ${derivedAutoMaxPt} pt)`}
+                          className="w-full px-2 py-1.5 text-xs font-mono tabular-nums bg-slate-100 text-slate-500 border border-slate-200 rounded cursor-not-allowed"
+                        />
+                      ) : (
+                        <input
+                          type="number"
+                          min={4}
+                          max={72}
+                          step={0.5}
+                          value={fontSize || 11}
+                          onChange={(e) => {
+                            const n = parseFloat(e.target.value);
+                            if (Number.isFinite(n)) setFontSize(n);
+                          }}
+                          className="w-full px-2 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                        />
+                      )}
                     </label>
                   </div>
 
@@ -13465,6 +13611,11 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                                   <div className="text-[10px] text-slate-500">
                                     {def.description}
                                   </div>
+                                  {def.key === 'multiline' && (
+                                    <div className="text-[10px] text-slate-400 italic mt-0.5">
+                                      Always top-aligned (PDF standard)
+                                    </div>
+                                  )}
                                 </div>
                               </label>
                             );

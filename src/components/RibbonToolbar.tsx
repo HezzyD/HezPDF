@@ -201,6 +201,14 @@ import {
   getCalcBadgeLabel,
   getFormatBadgeLabel,
 } from './FormFormatCalcControls';
+import {
+  computeBoxHeightPtForAutoMaxFont,
+  computeFormFieldFontSizePt,
+  deriveAutoMaxFontSizePt,
+  getEffectiveFieldBorderWidthPt,
+  getKnownPageSizePt,
+  resizeSingleLineBoxAroundBaselinePt,
+} from '../utils/formFieldFit';
 
 export function isCreationToolId(tool: ToolId): boolean {
   return (
@@ -2116,7 +2124,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       return;
     }
     onUpdateStyle(patch);
-    if (formFieldPatch && onUpdateFormFieldAnnotation && selectedAnnotations.length > 0) {
+    if (formFieldPatch && selectedAnnotations.length > 0 && onUpdateFormFieldAnnotation) {
       for (const a of selectedAnnotations) {
         if (isFormFieldType(a.type)) {
           onUpdateFormFieldAnnotation(a.id, {
@@ -2124,6 +2132,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           });
         }
       }
+    } else if (
+      formFieldPatch &&
+      selectedAnnotations.length === 0 &&
+      !activeFillFormField &&
+      onUpdateToolFormFieldDefault &&
+      formatTool &&
+      isFormFieldType(formatTool)
+    ) {
+      onUpdateToolFormFieldDefault(formatTool as FormFieldToolId, formFieldPatch);
     }
   };
 
@@ -2343,10 +2360,145 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     activeFillFormField ||
     (singleSelected && isTextCapableFormFieldType(singleSelected.type) ? singleSelected : null);
 
+  const selectedFormTextAnnots = activeFillFormField
+    ? [activeFillFormField]
+    : selectedAnnotations.filter((a) => isTextCapableFormFieldType(a.type));
+
+  const toolDefaultAutoFontSize = Boolean(
+    selectedFormTextAnnots.length === 0 &&
+      formatTool &&
+      isFormFieldType(formatTool) &&
+      toolFormFieldDefaults?.[formatTool as FormFieldToolId]?.shrinkToFit
+  );
+
   const isAutoFontSize =
     isOnlyFormTextField &&
-    (Boolean(targetFormTextAnnot?.formField?.shrinkToFit) ||
-      (targetFormTextAnnot ? targetFormTextAnnot.style.fontSize === 0 : effectiveStyle.fontSize === 0));
+    (selectedFormTextAnnots.length > 0
+      ? selectedFormTextAnnots.every(
+          (a) => Boolean(a.formField?.shrinkToFit) || a.style.fontSize === 0
+        )
+      : toolDefaultAutoFontSize || effectiveStyle.fontSize === 0);
+
+  const selectedFormTextFieldsOnly =
+    selectedFormTextAnnots.length > 0 &&
+    selectedFormTextAnnots.every((a) => a.type === 'form-textfield');
+
+  const isSelectedAutoMultiline =
+    isAutoFontSize &&
+    selectedFormTextAnnots.length > 0 &&
+    selectedFormTextAnnots.some(
+      (a) => a.type === 'form-textfield' && Boolean(a.formField?.multiline)
+    );
+
+  const isToolDefaultAutoTextField =
+    isAutoFontSize &&
+    selectedFormTextAnnots.length === 0 &&
+    formatTool === 'form-textfield';
+
+  const autoFontMetrics = (() => {
+    if (!isAutoFontSize) return null;
+    if (selectedFormTextAnnots.length === 0) {
+      const targetMax =
+        effectiveStyle.fontSize && effectiveStyle.fontSize > 0
+          ? Math.round(effectiveStyle.fontSize * 10) / 10
+          : 11;
+      const isToolMulti = Boolean(
+        formatTool === 'form-textfield' && toolFormFieldDefaults?.['form-textfield']?.multiline
+      );
+      return {
+        isExistingSelection: false,
+        derivedMaxPt: isToolMulti ? Math.min(12, targetMax) : targetMax,
+        isMixedDerivedMax: false,
+        currentRenderedPt: isToolMulti ? Math.min(12, targetMax) : targetMax,
+        isMultiline: isToolMulti,
+      };
+    }
+
+    const derivedList = selectedFormTextAnnots.map((a) => {
+      const pSize = getKnownPageSizePt(a.pageNumber);
+      const bW = getEffectiveFieldBorderWidthPt(a.style);
+      const isMulti = a.type === 'form-textfield' && Boolean(a.formField?.multiline);
+      return deriveAutoMaxFontSizePt(a.height * pSize.height, bW, isMulti);
+    });
+    const firstMax = derivedList[0];
+    const isMixedDerivedMax = derivedList.some((v) => Math.abs(v - firstMax) > 0.15);
+
+    const primary = targetFormTextAnnot || selectedFormTextAnnots[0];
+    const primaryPage = getKnownPageSizePt(primary.pageNumber);
+    const primaryBorderW = getEffectiveFieldBorderWidthPt(primary.style);
+    const primaryMulti =
+      primary.type === 'form-textfield' && Boolean(primary.formField?.multiline);
+    const primaryBoxW = Math.max(
+      12,
+      primary.width * primaryPage.width -
+        (primary.type === 'form-dropdown' ? 14 : primary.type === 'form-button' ? 8 : 0)
+    );
+    const primaryBoxH = Math.max(4, primary.height * primaryPage.height);
+    const primaryText =
+      primary.type === 'form-button'
+        ? primary.formField?.buttonCaption || ''
+        : primary.text || primary.formField?.defaultValue || '';
+    const currentRenderedPt = computeFormFieldFontSizePt({
+      text: primaryText,
+      boxWidthPt: primaryBoxW,
+      boxHeightPt: primaryBoxH,
+      maxFontSizePt: primary.style.fontSize > 0 ? primary.style.fontSize : 0,
+      shrinkToFit: true,
+      multiline: primaryMulti,
+      borderWidthPt: primaryBorderW,
+      lineHeight: primaryMulti ? 1.12 : 1.15,
+      fontFamily: primary.style.fontFamily,
+      fontWeight: primary.style.fontWeight === 'bold' ? 'bold' : 'normal',
+      fontStyle: primary.style.fontStyle === 'italic' ? 'italic' : 'normal',
+    });
+
+    return {
+      isExistingSelection: true,
+      derivedMaxPt: firstMax,
+      isMixedDerivedMax,
+      currentRenderedPt,
+      isMultiline: isSelectedAutoMultiline,
+    };
+  })();
+
+  const applyBaselineAnchoredAutoMaxFontSize = (nextMaxPt: number) => {
+    const clampedMax = Math.max(4, Math.min(72, Math.round(nextMaxPt * 10) / 10));
+    if (selectedFormTextAnnots.length === 0) {
+      applyRibbonStylePatch({ fontSize: clampedMax }, { shrinkToFit: true });
+      return;
+    }
+    if (!onUpdateFormFieldAnnotation) {
+      applyRibbonStylePatch({ fontSize: clampedMax }, { shrinkToFit: true });
+      return;
+    }
+    for (const a of selectedFormTextAnnots) {
+      if (a.type === 'form-textfield' && !a.formField?.multiline) {
+        const pSize = getKnownPageSizePt(a.pageNumber);
+        const bW = getEffectiveFieldBorderWidthPt(a.style);
+        const oldTopPt = a.y * pSize.height;
+        const oldHeightPt = a.height * pSize.height;
+        const newHeightPt = computeBoxHeightPtForAutoMaxFont(clampedMax, bW);
+        const resized = resizeSingleLineBoxAroundBaselinePt(
+          oldTopPt,
+          oldHeightPt,
+          newHeightPt,
+          bW,
+          pSize.height
+        );
+        onUpdateFormFieldAnnotation(a.id, {
+          y: resized.topPt / pSize.height,
+          height: resized.heightPt / pSize.height,
+          style: { ...a.style, fontSize: clampedMax },
+          formField: { ...(a.formField || {}), shrinkToFit: true },
+        });
+      } else {
+        onUpdateFormFieldAnnotation(a.id, {
+          style: { ...a.style, fontSize: clampedMax },
+          formField: { ...(a.formField || {}), shrinkToFit: true },
+        });
+      }
+    }
+  };
 
   const formatDisabled = !ctx.hasContext && effectiveSelectedAnnotations.length === 0;
   const colorPresetsDisabled = formatDisabled || isSignatureSelected || Boolean(activeFillFormField);
@@ -7042,58 +7194,121 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         </OverlayPortal>
                       </div>
 
-                      {/* Font Size: ALargeSmall icon + point-size dropdown + dedicated Auto (Shrink-to-Fit) toggle for form fields */}
-                      <div className="flex items-center gap-1 bg-white border border-slate-300 rounded px-1.5 h-[24px]">
-                        <ALargeSmall className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                        <select
-                          aria-label={isAutoFontSize ? 'Max Font Size (pt)' : 'Font Size'}
-                          title={
-                            isAutoFontSize
-                              ? 'Max Font Size (pt) — Auto Font Size active (select a point size to switch to fixed size)'
-                              : 'Font Size (pt)'
-                          }
-                          disabled={formatDisabled}
-                          value={isAutoFontSize ? 'auto' : currentFontSizeVal}
-                          onChange={(e) => {
-                            const raw = e.target.value;
-                            if (!raw) return;
-                            if (raw === 'auto') {
-                              applyRibbonStylePatch({ fontSize: 0 }, { shrinkToFit: true });
-                            } else {
-                              const nextSz = Number(raw);
-                              if (Number.isFinite(nextSz) && nextSz > 0) {
-                                applyRibbonStylePatch(
-                                  { fontSize: nextSz },
-                                  isOnlyFormTextField ? { shrinkToFit: false } : undefined
-                                );
-                              }
-                            }
-                            e.currentTarget.blur();
-                            onRestoreRichTextFocus?.();
-                          }}
-                          className="text-[11px] font-mono tabular-nums bg-transparent text-slate-900 focus:outline-none cursor-pointer"
+                      {/* Font Size: ALargeSmall icon + point-size dropdown + dedicated Auto (Shrink-to-Fit) toggle & live readout for form fields */}
+                      {isAutoFontSize && autoFontMetrics?.isExistingSelection && autoFontMetrics.isMultiline ? (
+                        <div
+                          title="Multiline Auto (0 Tf) is capped at 12 pt in Chrome and Foxit"
+                          className="flex items-center gap-1 bg-slate-100 border border-slate-300 rounded px-1.5 h-[24px] text-[10.5px] font-mono tabular-nums text-slate-600 select-none cursor-not-allowed"
                         >
-                          {isMixedFontSize && (
-                            <option value="" disabled>
-                              Mixed
-                            </option>
+                          <ALargeSmall className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span>Max {autoFontMetrics.derivedMaxPt}pt</span>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1 bg-white border border-slate-300 rounded px-1.5 h-[24px]">
+                          <ALargeSmall className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          {isAutoFontSize && (selectedFormTextFieldsOnly || isToolDefaultAutoTextField) && (
+                            <span className="text-[9.5px] font-semibold uppercase tracking-tight text-slate-400 shrink-0">
+                              Max
+                            </span>
                           )}
-                          {isOnlyFormTextField && (
-                            <option value="auto">Auto</option>
-                          )}
-                          {!isMixedFontSize &&
-                            !isAutoFontSize &&
-                            !hasExactFontSizeOption &&
-                            Number(currentFontSizeVal) > 0 && (
-                              <option value={currentFontSizeVal}>{currentFontSizeVal} pt</option>
-                            )}
-                          {FONT_SIZE_OPTIONS.map((sz) => (
-                            <option key={sz} value={sz}>
-                              {sz} pt
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                          {(() => {
+                            const isAutoSingleLineEdit =
+                              isAutoFontSize &&
+                              (selectedFormTextFieldsOnly || isToolDefaultAutoTextField) &&
+                              !autoFontMetrics?.isMultiline;
+                            const autoDisplayMaxVal = autoFontMetrics
+                              ? autoFontMetrics.isMixedDerivedMax
+                                ? ''
+                                : String(autoFontMetrics.derivedMaxPt)
+                              : '11';
+                            const selectVal = isAutoSingleLineEdit
+                              ? autoDisplayMaxVal
+                              : isAutoFontSize
+                              ? 'auto'
+                              : currentFontSizeVal;
+                            const hasExactAutoMaxOption =
+                              Boolean(autoDisplayMaxVal) &&
+                              FONT_SIZE_OPTIONS.some((sz) => String(sz) === autoDisplayMaxVal);
+                            return (
+                              <select
+                                aria-label={isAutoFontSize ? 'Max Font Size (pt)' : 'Font Size'}
+                                title={
+                                  isAutoSingleLineEdit
+                                    ? autoFontMetrics?.isExistingSelection
+                                      ? 'Max Font Size (pt) — adjusts field height around the writing line while keeping Auto (0 Tf) enabled'
+                                      : 'Target Max Font Size (pt) — sizes newly clicked Auto text fields to this max height'
+                                    : isAutoFontSize
+                                    ? 'Auto Font Size active (select a point size to switch to fixed size)'
+                                    : 'Font Size (pt)'
+                                }
+                                disabled={formatDisabled}
+                                value={selectVal}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  if (!raw) return;
+                                  if (raw === 'auto') {
+                                    const nextTarget =
+                                      autoFontMetrics?.derivedMaxPt ??
+                                      (effectiveStyle.fontSize && effectiveStyle.fontSize > 0
+                                        ? effectiveStyle.fontSize
+                                        : 11);
+                                    applyRibbonStylePatch(
+                                      { fontSize: nextTarget },
+                                      { shrinkToFit: true }
+                                    );
+                                  } else {
+                                    const nextSz = Number(raw);
+                                    if (Number.isFinite(nextSz) && nextSz > 0) {
+                                      if (isAutoSingleLineEdit) {
+                                        applyBaselineAnchoredAutoMaxFontSize(nextSz);
+                                      } else {
+                                        applyRibbonStylePatch(
+                                          { fontSize: nextSz },
+                                          isOnlyFormTextField ? { shrinkToFit: false } : undefined
+                                        );
+                                      }
+                                    }
+                                  }
+                                  e.currentTarget.blur();
+                                  onRestoreRichTextFocus?.();
+                                }}
+                                className="text-[11px] font-mono tabular-nums bg-transparent text-slate-900 focus:outline-none cursor-pointer"
+                              >
+                                {(isAutoSingleLineEdit ? autoFontMetrics?.isMixedDerivedMax : isMixedFontSize) && (
+                                  <option value="" disabled>
+                                    Mixed
+                                  </option>
+                                )}
+                                {isOnlyFormTextField && !isAutoSingleLineEdit && (
+                                  <option value="auto">Auto</option>
+                                )}
+                                {isAutoSingleLineEdit &&
+                                  !autoFontMetrics?.isMixedDerivedMax &&
+                                  !hasExactAutoMaxOption &&
+                                  Number(autoDisplayMaxVal) > 0 && (
+                                    <option value={autoDisplayMaxVal}>
+                                      {autoDisplayMaxVal} pt
+                                    </option>
+                                  )}
+                                {!isAutoSingleLineEdit &&
+                                  !isMixedFontSize &&
+                                  !isAutoFontSize &&
+                                  !hasExactFontSizeOption &&
+                                  Number(currentFontSizeVal) > 0 && (
+                                    <option value={currentFontSizeVal}>
+                                      {currentFontSizeVal} pt
+                                    </option>
+                                  )}
+                                {FONT_SIZE_OPTIONS.map((sz) => (
+                                  <option key={sz} value={sz}>
+                                    {sz} pt
+                                  </option>
+                                ))}
+                              </select>
+                            );
+                          })()}
+                        </div>
+                      )}
 
                       {isOnlyFormTextField && (
                         <button
@@ -7108,15 +7323,36 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           onClick={() => {
                             if (isAutoFontSize) {
                               const fallbackSize =
-                                effectiveStyle.fontSize && effectiveStyle.fontSize > 0
+                                autoFontMetrics?.derivedMaxPt ??
+                                (effectiveStyle.fontSize && effectiveStyle.fontSize > 0
                                   ? effectiveStyle.fontSize
-                                  : 11;
+                                  : 11);
                               applyRibbonStylePatch(
                                 { fontSize: fallbackSize },
                                 { shrinkToFit: false }
                               );
                             } else {
-                              applyRibbonStylePatch({ fontSize: 0 }, { shrinkToFit: true });
+                              const nextTarget =
+                                selectedFormTextAnnots.length > 0
+                                  ? (() => {
+                                      const a = targetFormTextAnnot || selectedFormTextAnnots[0];
+                                      const pSize = getKnownPageSizePt(a.pageNumber);
+                                      const bW = getEffectiveFieldBorderWidthPt(a.style);
+                                      const isMulti =
+                                        a.type === 'form-textfield' && Boolean(a.formField?.multiline);
+                                      return deriveAutoMaxFontSizePt(
+                                        a.height * pSize.height,
+                                        bW,
+                                        isMulti
+                                      );
+                                    })()
+                                  : effectiveStyle.fontSize && effectiveStyle.fontSize > 0
+                                  ? effectiveStyle.fontSize
+                                  : 11;
+                              applyRibbonStylePatch(
+                                { fontSize: nextTarget },
+                                { shrinkToFit: true }
+                              );
                             }
                             onRestoreRichTextFocus?.();
                           }}
@@ -7128,6 +7364,18 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         >
                           Auto
                         </button>
+                      )}
+
+                      {isAutoFontSize && autoFontMetrics?.isExistingSelection && (
+                        <span
+                          title={`Live rendered font size: ${autoFontMetrics.currentRenderedPt} pt (Max ${autoFontMetrics.derivedMaxPt} pt)`}
+                          className="h-[24px] inline-flex items-center px-1.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-mono tabular-nums text-slate-600 shrink-0 select-none"
+                        >
+                          {autoFontMetrics.isMultiline ||
+                          autoFontMetrics.currentRenderedPt < autoFontMetrics.derivedMaxPt - 0.05
+                            ? `Cur ${autoFontMetrics.currentRenderedPt}pt`
+                            : `${autoFontMetrics.currentRenderedPt}pt`}
+                        </span>
                       )}
                     </div>
 

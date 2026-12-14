@@ -573,6 +573,47 @@ export async function rotatePdfPages(
 }
 
 /**
+ * Creates a new 1-page blank PDF in memory (defaults to US Letter 612 × 792 pt).
+ */
+export async function createBlankPdfBytes(
+  widthPt = 612,
+  heightPt = 792
+): Promise<Uint8Array> {
+  const safeWidth = Number.isFinite(widthPt) && widthPt > 0 ? widthPt : 612;
+  const safeHeight = Number.isFinite(heightPt) && heightPt > 0 ? heightPt : 792;
+  const doc = await PDFDocument.create();
+  doc.addPage([safeWidth, safeHeight]);
+  return doc.save({ useObjectStreams: false, updateFieldAppearances: false });
+}
+
+/**
+ * Resizes a 0-indexed page in an existing PDF by updating its MediaBox/CropBox
+ * via pdf-lib's page.setSize(widthPt, heightPt) while preserving orientation and content.
+ */
+export async function resizePdfPage(
+  pdfBytes: Uint8Array,
+  pageIndex: number,
+  widthPt: number,
+  heightPt: number
+): Promise<Uint8Array> {
+  const pdfDoc = await loadNormalizedPdfDocument(pdfBytes);
+  const pages = pdfDoc.getPages();
+  const page = pages[pageIndex];
+  if (page && Number.isFinite(widthPt) && Number.isFinite(heightPt) && widthPt > 0 && heightPt > 0) {
+    page.setSize(widthPt, heightPt);
+    if (page.node.CropBox()) {
+      const mediaBox = page.getMediaBox();
+      page.setCropBox(mediaBox.x, mediaBox.y, widthPt, heightPt);
+    }
+  }
+  return pdfDoc.save({
+    useObjectStreams: false,
+    addDefaultPage: false,
+    updateFieldAppearances: false,
+  });
+}
+
+/**
  * Inserts a blank page before or after the specified 1-indexed page number.
  */
 export async function insertBlankPdfPage(

@@ -47,6 +47,7 @@ import {
   mergeExternalPdfsAtPosition,
   parsePageRange,
   reorderPdfPages,
+  resizePdfPage,
 } from '../utils/pdfOperations';
 import {
   collapseAutoSplitGroups,
@@ -492,12 +493,15 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     }
   };
 
-  // Page operations (Insert Blank / Merge / Insert Placement / Delete / Extract)
-  const handleInsertBlank = async (position: 'before' | 'after') => {
-    if (!pdfBytes) return;
+  // Page operations (Insert Blank / Resize Page / Merge / Insert Placement / Delete / Extract)
+  const handleInsertBlank = async (
+    position: 'before' | 'after',
+    options?: { widthPt?: number; heightPt?: number }
+  ): Promise<number | null> => {
+    if (!pdfBytes) return null;
     if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
       showToast('Wait for active scan deskew to finish before inserting pages.');
-      return;
+      return null;
     }
     cancelOcrJobForTab(activeDocTabId);
     if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
@@ -505,9 +509,17 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     let pushedUndo: StructuralUndoPayload | null = null;
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'inserting pages');
-      if (!freshBytes) return;
+      if (!freshBytes) return null;
       const prevTotal = Math.max(1, numPages);
       const dim = pageDimensions[currentPage] || { width: 612, height: 792 };
+      const insertWidth =
+        options?.widthPt && Number.isFinite(options.widthPt) && options.widthPt > 0
+          ? options.widthPt
+          : dim.width;
+      const insertHeight =
+        options?.heightPt && Number.isFinite(options.heightPt) && options.heightPt > 0
+          ? options.heightPt
+          : dim.height;
       const shiftFrom = position === 'before' ? currentPage : currentPage + 1;
       if (activeDocTabId) {
         pushedUndo = await pushStructuralUndoPoint({
@@ -530,8 +542,8 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
         freshBytes,
         currentPage,
         position,
-        dim.width,
-        dim.height
+        insertWidth,
+        insertHeight
       );
       let nextOriginal = next;
       const curOrigBytes = originalRawPdfBytesRef.current;
@@ -541,8 +553,8 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
             curOrigBytes,
             currentPage,
             position,
-            dim.width,
-            dim.height
+            insertWidth,
+            insertHeight
           );
         } catch {
           nextOriginal = curOrigBytes;
@@ -563,18 +575,22 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
         shiftRecordOnInsert(prev, shiftFrom, 1, (m, nextNum) => ({ ...m, pageNumber: nextNum }))
       );
       setDetectedLinesByPage((prev) => shiftRecordOnInsert(prev, shiftFrom, 1));
-      setPageDimensions((prev) => ({
-        ...shiftRecordOnInsert(prev, shiftFrom, 1, (d, nextNum) => ({
-          ...d,
-          pageNumber: nextNum,
-        })),
-        [shiftFrom]: {
-          pageNumber: shiftFrom,
-          width: dim.width,
-          height: dim.height,
-          rotation: 0,
-        },
-      }));
+      setPageDimensions((prev) => {
+        const nextDims: Record<number, PageDimension> = {
+          ...shiftRecordOnInsert(prev, shiftFrom, 1, (d, nextNum) => ({
+            ...d,
+            pageNumber: nextNum,
+          })),
+          [shiftFrom]: {
+            pageNumber: shiftFrom,
+            width: insertWidth,
+            height: insertHeight,
+            rotation: 0,
+          },
+        };
+        pageDimensionsRef.current = nextDims;
+        return nextDims;
+      });
       setImportedPageGroups((prev) =>
         shiftPageGroupsOnInsert(
           prev,
@@ -619,10 +635,178 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       }
       setPageModalMode(null);
       showToast(`Inserted blank page ${position} Page ${currentPage}`);
+      return shiftFrom;
     } catch (err) {
       rollbackStructuralUndoPoint(activeDocTabId, pushedUndo?.blobKey ?? null);
       console.error('Insert blank page failed:', err);
       showToast('Could not insert blank page.');
+      return null;
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleResizePage = async (
+    targetPageNumber: number,
+    widthPt: number,
+    heightPt: number
+  ): Promise<boolean> => {
+    if (!pdfBytes) return false;
+    if (
+      !Number.isFinite(widthPt) ||
+      !Number.isFinite(heightPt) ||
+      widthPt <= 0 ||
+      heightPt <= 0
+    ) {
+      return false;
+    }
+    const clampedPage = Math.max(1, Math.min(Math.max(1, numPages), Math.floor(targetPageNumber)));
+    const existingDim = pageDimensionsRef.current[clampedPage];
+    if (
+      existingDim &&
+      Math.abs(existingDim.width - widthPt) < 0.5 &&
+      Math.abs(existingDim.height - heightPt) < 0.5
+    ) {
+      return true;
+    }
+    if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
+      showToast('Wait for active scan deskew to finish before resizing pages.');
+      return false;
+    }
+    cancelOcrJobForTab(activeDocTabId);
+    if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
+    setIsBusy(true);
+    let pushedUndo: StructuralUndoPayload | null = null;
+    try {
+      const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'resizing page');
+      if (!freshBytes) return false;
+      if (activeDocTabId) {
+        pushedUndo = await pushStructuralUndoPoint({
+          tabId: activeDocTabId,
+          label: 'Resize Page',
+          preBytes: freshBytes,
+          cacheOp: { kind: 'rotate', pages: [clampedPage] },
+          preAnnotations: annotationsRef.current,
+          prePageQueues: pageQueuesRef.current,
+          preActiveQueueId: activePageQueueIdRef.current,
+          focusPage: clampedPage,
+          prePageDimensions: pageDimensionsRef.current,
+          preImportedPageGroups: importedPageGroupsRef.current,
+          preOcrBlocks: ocrBlocksRef.current,
+          preOcrPageMeta: ocrPageMetaRef.current,
+          preDetectedLinesByPage: detectedLinesByPageRef.current,
+        });
+      }
+
+      const existingRot = (((existingDim?.rotation ?? 0) % 360) + 360) % 360;
+      const swapsAxes = existingRot === 90 || existingRot === 270;
+      const rawWidthPt = swapsAxes ? heightPt : widthPt;
+      const rawHeightPt = swapsAxes ? widthPt : heightPt;
+
+      const next = await resizePdfPage(freshBytes, clampedPage - 1, rawWidthPt, rawHeightPt);
+      let nextOriginal = next;
+      const curOrigBytes = originalRawPdfBytesRef.current;
+      if (curOrigBytes) {
+        try {
+          nextOriginal = await resizePdfPage(curOrigBytes, clampedPage - 1, rawWidthPt, rawHeightPt);
+        } catch {
+          nextOriginal = curOrigBytes;
+        }
+      }
+
+      const updatedDims: Record<number, PageDimension> = {
+        ...pageDimensionsRef.current,
+        [clampedPage]: {
+          pageNumber: clampedPage,
+          width: widthPt,
+          height: heightPt,
+          rotation: existingRot,
+        },
+      };
+      pageDimensionsRef.current = updatedDims;
+      setPageDimensions(updatedDims);
+      setOcrBlocks((prev) => prev.filter((b) => b.pageNumber !== clampedPage));
+      setOcrPageMeta((prev) => {
+        if (!(clampedPage in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[clampedPage];
+        return copy;
+      });
+      setDetectedLinesByPage((prev) => {
+        if (!(clampedPage in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[clampedPage];
+        return copy;
+      });
+      setSearchMatches([]);
+
+      let reloadedDoc: PDFDocumentProxy | null = null;
+      let nextRev: number | null = null;
+      if (activeDocTabId) {
+        const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
+        if (skipEagerPdfJs) {
+          releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
+        } else {
+          reloadedDoc = await pageRenderCache.getOrLoadTabPdfDoc(activeDocTabId, next);
+        }
+        await pageRenderCache.applyStructuralCacheTransform(
+          activeDocTabId,
+          { kind: 'rotate', pages: [clampedPage] },
+          'forward'
+        );
+        nextRev = pageRenderCache.getTabRevision(activeDocTabId);
+        clearBlueprintSheetMetaCache(activeDocTabId);
+        clearPageDataHubRevision(activeDocTabId, nextRev);
+        invalidateDocSnapTargets(activeDocTabId);
+        if (skipEagerPdfJs) {
+          await pageRenderCache.registerPdfiumDocument({
+            docKey: activeDocTabId,
+            revision: nextRev,
+            filePath: null,
+            bytes: next,
+            useDiskPath: false,
+          });
+        }
+      }
+
+      if (nextRev !== null) {
+        pdfDocForBytesRef.current = next;
+        pdfBytesRef.current = next;
+        setPdfDoc(reloadedDoc);
+        setPdfDocRevision(nextRev);
+      }
+      setOriginalRawPdfBytes(nextOriginal);
+      setPdfBytes(next);
+      if (activeDocTabId) {
+        setDocTabs((prevTabs) =>
+          prevTabs.map((t) => {
+            if (t.id !== activeDocTabId) return t;
+            const nextOcrMeta = { ...t.ocrPageMeta };
+            const nextDetectedLines = { ...t.detectedLinesByPage };
+            delete nextOcrMeta[clampedPage];
+            delete nextDetectedLines[clampedPage];
+            return {
+              ...t,
+              pdfBytes: next,
+              originalRawPdfBytes: nextOriginal,
+              ...(reloadedDoc ? { pdfDoc: reloadedDoc } : {}),
+              ...(nextRev !== null ? { pdfDocRevision: nextRev } : {}),
+              pageDimensions: { ...t.pageDimensions, ...updatedDims },
+              ocrBlocks: t.ocrBlocks.filter((b) => b.pageNumber !== clampedPage),
+              ocrPageMeta: nextOcrMeta,
+              detectedLinesByPage: nextDetectedLines,
+              searchMatches: [],
+            };
+          })
+        );
+        void savePersistedTabBinary(activeDocTabId, nextOriginal, next);
+      }
+      return true;
+    } catch (err) {
+      rollbackStructuralUndoPoint(activeDocTabId, pushedUndo?.blobKey ?? null);
+      console.error('Resize page failed:', err);
+      showToast('Could not resize page.');
+      return false;
     } finally {
       setIsBusy(false);
     }
@@ -2672,6 +2856,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
 
   return {
     handleInsertBlank,
+    handleResizePage,
     handleMergeExternalPdf,
     handleInsertSourcesAtPlacement,
     handleInsertFilesAtPlacement,

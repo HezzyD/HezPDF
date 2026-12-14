@@ -85,6 +85,104 @@ export function wrapTextToWidthPt(
   return lines;
 }
 
+export const AUTO_FONT_LINE_RATIO = 1.116;
+export const AUTO_MULTILINE_MAX_PT = 12;
+export const AUTO_MIN_FONT_PT = 4;
+export const AUTO_BASELINE_FROM_BOTTOM_RATIO = 0.215;
+
+const knownPageSizesPt = new Map<number, { width: number; height: number }>();
+
+export function registerKnownPageSizePt(
+  pageNumber: number,
+  widthPt: number,
+  heightPt: number
+): void {
+  if (
+    Number.isInteger(pageNumber) &&
+    pageNumber >= 1 &&
+    Number.isFinite(widthPt) &&
+    widthPt > 0 &&
+    Number.isFinite(heightPt) &&
+    heightPt > 0
+  ) {
+    knownPageSizesPt.set(pageNumber, { width: widthPt, height: heightPt });
+  }
+}
+
+export function getKnownPageSizePt(pageNumber: number): { width: number; height: number } {
+  return knownPageSizesPt.get(pageNumber) || { width: 612, height: 792 };
+}
+
+export function getEffectiveFieldBorderWidthPt(
+  style?: { strokeColor?: string; strokeWidth?: number } | null
+): number {
+  return style && style.strokeColor && style.strokeColor !== 'transparent'
+    ? Math.max(0, Number(style.strokeWidth ?? 0))
+    : 0;
+}
+
+export function deriveAutoMaxFontSizePt(
+  boxHeightPt: number,
+  borderWidthPt = 0,
+  multiline = false
+): number {
+  const safeBorder = Number.isFinite(borderWidthPt) ? Math.max(0, borderWidthPt) : 0;
+  const innerH = Math.max(AUTO_MIN_FONT_PT, boxHeightPt - 2 * safeBorder);
+  const rawMax = innerH / AUTO_FONT_LINE_RATIO;
+  if (multiline) {
+    return Math.max(
+      AUTO_MIN_FONT_PT,
+      Math.min(AUTO_MULTILINE_MAX_PT, Math.round(rawMax * 10) / 10)
+    );
+  }
+  return Math.max(AUTO_MIN_FONT_PT, Math.round(rawMax * 10) / 10);
+}
+
+export function computeBoxHeightPtForAutoMaxFont(
+  targetMaxFontPt: number,
+  borderWidthPt = 0
+): number {
+  const safeBorder = Number.isFinite(borderWidthPt) ? Math.max(0, borderWidthPt) : 0;
+  const clamped = Math.max(AUTO_MIN_FONT_PT, Math.min(144, targetMaxFontPt));
+  return Math.round((clamped * AUTO_FONT_LINE_RATIO + 2 * safeBorder) * 100) / 100;
+}
+
+export function getSingleLineBaselineOffsetFromBottomPt(
+  boxHeightPt: number,
+  borderWidthPt = 0
+): number {
+  const safeBorder = Number.isFinite(borderWidthPt) ? Math.max(0, borderWidthPt) : 0;
+  const innerH = Math.max(0, boxHeightPt - 2 * safeBorder);
+  return safeBorder + innerH * AUTO_BASELINE_FROM_BOTTOM_RATIO;
+}
+
+export function resizeSingleLineBoxAroundBaselinePt(
+  oldTopPt: number,
+  oldHeightPt: number,
+  newHeightPt: number,
+  borderWidthPt = 0,
+  pageHeightPt?: number
+): { topPt: number; heightPt: number } {
+  const safeNewH = Math.max(AUTO_MIN_FONT_PT, newHeightPt);
+  const baselinePt =
+    oldTopPt + oldHeightPt - getSingleLineBaselineOffsetFromBottomPt(oldHeightPt, borderWidthPt);
+  const newBottomPt = baselinePt + getSingleLineBaselineOffsetFromBottomPt(safeNewH, borderWidthPt);
+  let newTopPt = newBottomPt - safeNewH;
+  if (typeof pageHeightPt === 'number' && Number.isFinite(pageHeightPt) && pageHeightPt > 0) {
+    const clampedH = Math.min(safeNewH, pageHeightPt);
+    newTopPt = Math.max(0, Math.min(pageHeightPt - clampedH, newTopPt));
+    return {
+      topPt: Math.round(newTopPt * 1000) / 1000,
+      heightPt: Math.round(clampedH * 1000) / 1000,
+    };
+  }
+  newTopPt = Math.max(0, newTopPt);
+  return {
+    topPt: Math.round(newTopPt * 1000) / 1000,
+    heightPt: Math.round(safeNewH * 1000) / 1000,
+  };
+}
+
 export interface ComputeFormFieldFontSizeParams {
   text: string;
   boxWidthPt: number;
@@ -93,6 +191,7 @@ export interface ComputeFormFieldFontSizeParams {
   minFontSizePt?: number;
   shrinkToFit?: boolean;
   multiline?: boolean;
+  borderWidthPt?: number;
   lineHeight?: number;
   fontFamily?: string;
   fontWeight?: 'normal' | 'bold';
@@ -140,59 +239,75 @@ export function doesFormFieldTextFitPt({
 
 /**
  * Computes the effective font size in PDF points for a form text field.
- * When `shrinkToFit` is enabled, uses binary search to find the largest font size
- * (up to `maxFontSizePt`, or auto height ceiling when maxFontSizePt is 0) that
- * keeps the text cleanly inside `boxWidthPt × boxHeightPt`.
+ * When `shrinkToFit` is enabled, uses calibrated Foxit/Chrome `0 Tf` ceilings
+ * (derived from box height & border width for single-line, capped at 12 pt for multiline)
+ * and binary search to keep text cleanly inside `boxWidthPt × boxHeightPt`.
  */
 export function computeFormFieldFontSizePt({
   text,
   boxWidthPt,
   boxHeightPt,
   maxFontSizePt,
-  minFontSizePt = 4,
+  minFontSizePt = AUTO_MIN_FONT_PT,
   shrinkToFit = false,
   multiline = false,
-  lineHeight = 1,
+  borderWidthPt = 0,
+  lineHeight,
   fontFamily = STANDARD_PDF_FONT_HELVETICA || STANDARD_PDF_FONT_TIMES || STANDARD_PDF_FONT_COURIER,
   fontWeight = 'normal',
   fontStyle = 'normal',
   customMeasureWidth,
 }: ComputeFormFieldFontSizeParams): number {
-  const safeMax = maxFontSizePt > 0 ? maxFontSizePt : Math.max(8, Math.min(24, boxHeightPt * 0.72));
+  const safeBorder = Number.isFinite(borderWidthPt) ? Math.max(0, borderWidthPt) : 0;
+  const safeMax = maxFontSizePt > 0 ? maxFontSizePt : 0;
   if (!shrinkToFit) {
-    return Math.max(minFontSizePt, safeMax);
+    const fixedSize = safeMax > 0 ? safeMax : deriveAutoMaxFontSizePt(boxHeightPt, safeBorder, multiline);
+    return Math.max(minFontSizePt, fixedSize);
   }
+
+  const effectiveMin = Math.max(AUTO_MIN_FONT_PT, minFontSizePt);
+  const effectiveLineHeight =
+    lineHeight !== undefined ? lineHeight : multiline ? 1.12 : 1;
 
   const measure =
     customMeasureWidth ||
     ((s: string, sz: number) => measureTextWidthPt(s, sz, fontFamily, fontWeight, fontStyle));
 
-  const availW = Math.max(8, boxWidthPt - 8);
-  const availH = Math.max(6, boxHeightPt - (multiline ? 6 : 4));
+  const availW = Math.max(8, boxWidthPt - 2 * safeBorder - 6);
+  const availH = Math.max(6, boxHeightPt - 2 * safeBorder - (multiline ? 4 : 2));
 
-  const singleLineHeightCeiling = multiline
-    ? safeMax
-    : Math.min(safeMax, Math.max(minFontSizePt, availH * 0.85));
+  const autoCeiling = multiline
+    ? Math.max(
+        effectiveMin,
+        Math.min(
+          AUTO_MULTILINE_MAX_PT,
+          safeMax > 0 ? safeMax : AUTO_MULTILINE_MAX_PT
+        )
+      )
+    : Math.max(
+        effectiveMin,
+        deriveAutoMaxFontSizePt(boxHeightPt, safeBorder, false)
+      );
 
   if (!text) {
-    return Math.round(Math.max(minFontSizePt, singleLineHeightCeiling) * 10) / 10;
+    return Math.round(Math.max(effectiveMin, autoCeiling) * 10) / 10;
   }
 
   const fits = (sz: number): boolean => {
     if (!multiline) {
       const single = text.replace(/\r?\n/g, ' ');
-      return measure(single, sz) <= availW && sz <= availH * 0.92;
+      return measure(single, sz) <= availW && sz <= autoCeiling;
     }
     const wrapped = wrapTextToWidthPt(text, availW, sz, measure);
-    return wrapped.length * sz * lineHeight <= availH;
+    return wrapped.length * sz * effectiveLineHeight <= availH;
   };
 
-  if (fits(singleLineHeightCeiling)) {
-    return Math.round(singleLineHeightCeiling * 10) / 10;
+  if (fits(autoCeiling)) {
+    return Math.round(autoCeiling * 10) / 10;
   }
 
-  let lo = minFontSizePt;
-  let hi = Math.max(minFontSizePt, singleLineHeightCeiling);
+  let lo = effectiveMin;
+  let hi = Math.max(effectiveMin, autoCeiling);
   for (let i = 0; i < 14; i++) {
     const mid = (lo + hi) / 2;
     if (fits(mid)) {
@@ -201,5 +316,5 @@ export function computeFormFieldFontSizePt({
       hi = mid;
     }
   }
-  return Math.round(Math.max(minFontSizePt, lo) * 10) / 10;
+  return Math.round(Math.max(effectiveMin, lo) * 10) / 10;
 }

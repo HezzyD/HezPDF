@@ -162,8 +162,12 @@ import {
   wasRecentRibbonInteraction,
 } from '../utils/richText';
 import {
+  computeBoxHeightPtForAutoMaxFont,
   computeFormFieldFontSizePt,
   doesFormFieldTextFitPt,
+  getEffectiveFieldBorderWidthPt,
+  getSingleLineBaselineOffsetFromBottomPt,
+  registerKnownPageSizePt,
   resolveCanvasFontFamily,
 } from '../utils/formFieldFit';
 import { getStampSymbolById, stampColorToRgba } from '../utils/stampSymbols';
@@ -4374,6 +4378,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   });
   const baseSizeRef = useRef(baseSize);
   baseSizeRef.current = baseSize;
+  registerKnownPageSizePt(pageNumber, baseSize.width, baseSize.height);
   const lastInitialDimsRef = useRef<{
     width?: number;
     height?: number;
@@ -10303,22 +10308,35 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       const isUnderlineBorder = hasAuthorBorder && rawBorderStyle === 'underline';
 
       if (tool === 'form-textfield' || tool === 'form-dropdown') {
+        const tfToolDef = tool === 'form-textfield' ? toolFormFieldDefaults?.['form-textfield'] : undefined;
+        const isSingleLineAutoTextField =
+          tool === 'form-textfield' &&
+          !tfToolDef?.multiline &&
+          (Boolean(tfToolDef?.shrinkToFit) || activeStyle.fontSize === 0);
         const fsPt =
-          activeStyle.fontSize && activeStyle.fontSize > 0 ? activeStyle.fontSize : 12;
+          activeStyle.fontSize && activeStyle.fontSize > 0
+            ? activeStyle.fontSize
+            : isSingleLineAutoTextField
+            ? 11
+            : 12;
         const topBorderPt = hasAuthorBorder && !isUnderlineBorder ? effStrokeW : 0;
         const bottomBorderPt = hasAuthorBorder ? effStrokeW : 0;
+        const autoBorderW = getEffectiveFieldBorderWidthPt(activeStyle);
         const tightContentH = Math.max(10, Math.round(fsPt * 1.25 * 10) / 10);
-        const hPt = Math.round((tightContentH + topBorderPt + bottomBorderPt) * 10) / 10;
-        const baselineFromBoxTopPt =
-          topBorderPt +
-          (tightContentH - fsPt) / 2 +
-          getTypewriterBaselineOffsetPt(
-            fsPt,
-            1,
-            activeStyle.fontFamily,
-            activeStyle.fontWeight,
-            activeStyle.fontStyle
-          );
+        const hPt = isSingleLineAutoTextField
+          ? computeBoxHeightPtForAutoMaxFont(fsPt, autoBorderW)
+          : Math.round((tightContentH + topBorderPt + bottomBorderPt) * 10) / 10;
+        const baselineFromBoxTopPt = isSingleLineAutoTextField
+          ? hPt - getSingleLineBaselineOffsetFromBottomPt(hPt, autoBorderW)
+          : topBorderPt +
+            (tightContentH - fsPt) / 2 +
+            getTypewriterBaselineOffsetPt(
+              fsPt,
+              1,
+              activeStyle.fontFamily,
+              activeStyle.fontWeight,
+              activeStyle.fontStyle
+            );
         const defaultAlign: 'left' | 'center' | 'right' =
           activeStyle.textAlign === 'center' || activeStyle.textAlign === 'right'
             ? activeStyle.textAlign
@@ -10386,16 +10404,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
 
         const innerH = Math.max(8, boxHeightPt - topBorderPt - bottomBorderPt);
-        const effBaselineOffset =
-          topBorderPt +
-          (innerH - fsPt) / 2 +
-          getTypewriterBaselineOffsetPt(
-            fsPt,
-            1,
-            activeStyle.fontFamily,
-            activeStyle.fontWeight,
-            activeStyle.fontStyle
-          );
+        const effBaselineOffset = isSingleLineAutoTextField
+          ? boxHeightPt - getSingleLineBaselineOffsetFromBottomPt(boxHeightPt, autoBorderW)
+          : topBorderPt +
+            (innerH - fsPt) / 2 +
+            getTypewriterBaselineOffsetPt(
+              fsPt,
+              1,
+              activeStyle.fontFamily,
+              activeStyle.fontWeight,
+              activeStyle.fontStyle
+            );
         const boxTopPt = Math.max(
           0,
           Math.min(baseSize.height - boxHeightPt, twSnap.baselineYPt - effBaselineOffset)
@@ -12823,6 +12842,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               ? 80
               : 160
             : Math.max(isCheckboxOrRadioTool ? 8 : 12, drawDraft.wPt);
+          const tfClickDef =
+            drawDraft.tool === 'form-textfield'
+              ? toolFormFieldDefaults?.['form-textfield']
+              : undefined;
+          const isClickSingleLineAutoTextField =
+            drawDraft.tool === 'form-textfield' &&
+            !tfClickDef?.multiline &&
+            (Boolean(tfClickDef?.shrinkToFit) || activeStyle.fontSize === 0);
           const hPt = clickFormPreview
             ? clickFormPreview.boxHeightPt
             : isClick
@@ -12830,6 +12857,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               ? 14
               : isButtonTool
               ? 26
+              : isClickSingleLineAutoTextField
+              ? computeBoxHeightPtForAutoMaxFont(
+                  activeStyle.fontSize && activeStyle.fontSize > 0 ? activeStyle.fontSize : 11,
+                  getEffectiveFieldBorderWidthPt(activeStyle)
+                )
               : drawDraft.tool === 'form-textfield' || drawDraft.tool === 'form-dropdown'
               ? 24
               : drawDraft.tool === 'form-listbox'
@@ -12923,8 +12955,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     fieldName: fn,
                     formField: {
                       multiline: false,
-                      shrinkToFit: false,
                       ...toolDef,
+                      shrinkToFit: Boolean(toolDef.shrinkToFit) || activeStyle.fontSize === 0,
                       borderWidth: formBorderWidthValue,
                       borderStyle: formBorderStyleValue,
                       mappingName: toExcelSafeMappingName(fn),
@@ -16099,6 +16131,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   : '';
               })()
             : '';
+        const isFormAutoShrink =
+          Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0;
+        const isFormMultilineText =
+          annot.type === 'form-textfield' && Boolean(annot.formField?.multiline);
         const formFontSizePt =
           annot.type === 'form-textfield' || isDropdownField || isButtonField
             ? computeFormFieldFontSizePt({
@@ -16111,12 +16147,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 maxFontSizePt:
                   annot.style.fontSize && annot.style.fontSize > 0
                     ? annot.style.fontSize
+                    : isFormAutoShrink
+                    ? 0
                     : 11,
-                shrinkToFit:
-                  Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0,
-                multiline:
-                  annot.type === 'form-textfield' && Boolean(annot.formField?.multiline),
-                lineHeight: 1.15,
+                shrinkToFit: isFormAutoShrink,
+                multiline: isFormMultilineText,
+                borderWidthPt: getEffectiveFieldBorderWidthPt(annot.style),
+                lineHeight: isFormAutoShrink && isFormMultilineText ? 1.12 : 1.15,
                 fontFamily: annot.style.fontFamily,
                 fontWeight: annot.style.fontWeight === 'bold' ? 'bold' : 'normal',
                 fontStyle: annot.style.fontStyle === 'italic' ? 'italic' : 'normal',

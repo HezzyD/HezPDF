@@ -10,6 +10,7 @@ import {
   ArrowUpToLine,
   ClipboardPaste,
   Copy,
+  FilePlus2,
   FileUp,
   Info,
   Loader2,
@@ -259,6 +260,7 @@ import {
 } from './utils/workspacePersistence';
 import {
   DEFAULT_DISTANCE_SCALE,
+  createBlankPdfBytes,
   rotateAnnotationsForPages,
   rotatePdfPages,
 } from './utils/pdfOperations';
@@ -273,6 +275,7 @@ import {
 import { RibbonToolbar, isCreationToolId } from './components/RibbonToolbar';
 import { TopHeaderAndTabStrip } from './components/TopHeaderAndTabStrip';
 import { PdfPageCanvas } from './components/PdfPageCanvas';
+import { BlankPageSetupPanel } from './components/BlankPageSetupPanel';
 import { CachedGroupThumbnail, PagesFloatingPanel } from './components/PagesFloatingPanel';
 import { RevisionDateModal } from './components/RevisionDateModal';
 import { PageQueueWidget } from './components/PageQueueWidget';
@@ -1642,6 +1645,7 @@ export default function App() {
     }
   });
   const [activityMonitorManualOpen, setActivityMonitorManualOpen] = useState<boolean>(false);
+  const [pageSetupOpenByTab, setPageSetupOpenByTab] = useState<Record<string, boolean>>({});
   const handleToggleActivityMonitor = useCallback(() => {
     setActivityMonitorManualOpen((prev) => !prev);
   }, []);
@@ -9815,6 +9819,40 @@ export default function App() {
     openFileInputRef.current?.click();
   };
 
+  // Create a fresh 1-page US Letter blank PDF in the current empty tab (or a new tab) and open Page Setup
+  const handleCreateNewBlankDocument = async () => {
+    if (isBusy) return;
+    try {
+      const blankBytes = await createBlankPdfBytes(612, 792);
+      await openIncomingPdfSources(
+        [
+          {
+            name: 'Untitled.pdf',
+            bytes: blankBytes,
+            filePath: null,
+          },
+        ],
+        { sourceKind: 'import', forceCurrentWindow: true }
+      );
+      const createdTabId = activeDocTabIdRef.current;
+      if (createdTabId) {
+        cleanBaselineByTabRef.current[createdTabId] = {
+          pdfBytes: null,
+          annotations: [],
+          ocrBlocks: [],
+          pageQueuesKey: '',
+          printMarginSettingsKey: '',
+        };
+        dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [createdTabId]: true };
+        setDirtyTabIds((prev) => ({ ...prev, [createdTabId]: true }));
+        setPageSetupOpenByTab((prev) => ({ ...prev, [createdTabId]: true }));
+      }
+    } catch (err) {
+      console.error('Failed to create blank PDF:', err);
+      showToast('Could not create a new blank page.');
+    }
+  };
+
   const {
     triggerDownload,
     buildExportDiagnosticReport,
@@ -10699,6 +10737,7 @@ export default function App() {
   // Structural Page Operations, Split Export, Page Groups, and Flatten
   const {
     handleInsertBlank,
+    handleResizePage,
     handleMergeExternalPdf,
     handleInsertFilesAtPlacement,
     handleInsertDesktopFilesAtPlacement,
@@ -14012,15 +14051,26 @@ export default function App() {
                   <p className="text-sm text-slate-600 max-w-md mb-6">
                     Open standard PDF documents or previously exported HezPDF files with full editable layers preserved.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => void handleTriggerOpenFile()}
-                    disabled={isBusy}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white rounded-md shadow-sm transition-colors disabled:opacity-50 whitespace-nowrap"
-                  >
-                    <FileUp className="w-4 h-4" />
-                    <span>Import</span>
-                  </button>
+                  <div className="flex flex-wrap items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void handleTriggerOpenFile()}
+                      disabled={isBusy}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white rounded-md shadow-sm transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    >
+                      <FileUp className="w-4 h-4" />
+                      <span>Import</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCreateNewBlankDocument()}
+                      disabled={isBusy}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 hover:border-slate-400 rounded-md shadow-xs transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    >
+                      <FilePlus2 className="w-4 h-4 text-slate-600" />
+                      <span>New Blank Page</span>
+                    </button>
+                  </div>
                   <div className="mt-6 pt-5 border-t border-slate-200 w-full flex items-center justify-center gap-2 text-xs text-slate-500">
                     <Lock className="w-3.5 h-3.5 shrink-0 text-slate-400" />
                     <span>
@@ -15898,6 +15948,43 @@ export default function App() {
           onDismiss={() => setSelectAllPillState(null)}
         />
       )}
+      {activeDocTabId &&
+        Boolean(pageSetupOpenByTab[activeDocTabId]) &&
+        Boolean(pdfBytes) &&
+        (() => {
+          const activeDim = pageDimensions[currentPage] || {
+            pageNumber: currentPage,
+            width: 612,
+            height: 792,
+            rotation: 0,
+          };
+          return (
+            <BlankPageSetupPanel
+              open={true}
+              tabId={activeDocTabId}
+              currentPage={currentPage}
+              numPages={Math.max(1, numPages)}
+              pageWidthPt={activeDim.width}
+              pageHeightPt={activeDim.height}
+              isBusy={isBusy}
+              onResizePage={(pageNum, widthPt, heightPt) =>
+                handleResizePage(pageNum, widthPt, heightPt)
+              }
+              onAddPage={async (widthPt, heightPt) => {
+                const insertedPage = await handleInsertBlank('after', { widthPt, heightPt });
+                if (insertedPage !== null) {
+                  jumpToPage(insertedPage, {
+                    totalPagesOverride: Math.max(numPages + 1, insertedPage),
+                    historyLabel: `Page ${insertedPage}`,
+                  });
+                }
+              }}
+              onClose={() => {
+                setPageSetupOpenByTab((prev) => ({ ...prev, [activeDocTabId]: false }));
+              }}
+            />
+          );
+        })()}
       <UiSnapSeamOverlay />
       </div>
     </OverlayStackProvider>
