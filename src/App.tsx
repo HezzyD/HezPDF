@@ -98,7 +98,10 @@ import {
   snapshotGeometricTabOrder,
   sortFormFieldsByMode,
 } from './utils/formTabOrder';
-import { fixExistingFormFieldsOnPage } from './utils/formRecognition';
+import {
+  fixExistingFormFieldsOnPage,
+  type FormRecognitionRequest,
+} from './utils/formRecognition';
 import { FixFormModal } from './components/FixFormModal';
 import { recomputeFormCalculations } from './utils/formFieldFormatters';
 import {
@@ -11998,7 +12001,7 @@ export default function App() {
   );
 
   const handleRevertToolStyleToActivePreset = useCallback(
-    (tool: ToolId) => {
+    (tool: ToolId): boolean => {
       if (
         tool !== 'typewriter' &&
         tool !== 'textbox' &&
@@ -12008,32 +12011,53 @@ export default function App() {
         tool !== 'form-listbox' &&
         tool !== 'form-button'
       ) {
-        return;
+        return false;
       }
       const list = getPresetsForTool(tool, toolPresets);
       const savedId = toolActivePresets[tool];
       const lockedPreset = getLockedPresetForTool(tool);
       const preset =
         (savedId ? list.find((p) => p.id === savedId) : undefined) ??
-        (lockedPreset ? list.find((p) => p.id === lockedPreset.id) ?? lockedPreset : undefined);
-      if (!preset) return;
+        (lockedPreset ? list.find((p) => p.id === lockedPreset.id) ?? lockedPreset : undefined) ??
+        list[0];
+      if (!preset) return false;
+
+      const baselineDefault: AnnotationStyle = {
+        ...DEFAULT_STYLE,
+        ...(INITIAL_TOOL_STYLES[tool] || {}),
+      };
+      const resolvedStrokeColor =
+        preset.borderColor ?? preset.overrideValues?.strokeColor ?? baselineDefault.strokeColor;
+      const resolvedFillColor =
+        preset.fillColor ?? preset.overrideValues?.fillColor ?? baselineDefault.fillColor;
+      const resolvedBorderOpacity =
+        preset.borderOpacity ??
+        preset.overrideValues?.borderOpacity ??
+        (isFormFieldType(tool) && resolvedStrokeColor === 'transparent'
+          ? 0
+          : baselineDefault.borderOpacity);
+      const resolvedFillOpacity =
+        preset.fillOpacity ??
+        preset.overrideValues?.fillOpacity ??
+        (resolvedFillColor === 'transparent' ? 0 : baselineDefault.fillOpacity);
 
       const patch: Partial<AnnotationStyle> = {
-        strokeColor: preset.borderColor,
-        fillColor: preset.fillColor,
+        strokeColor: resolvedStrokeColor,
+        fillColor: resolvedFillColor,
+        borderOpacity: resolvedBorderOpacity,
+        fillOpacity: resolvedFillOpacity,
       };
-      if (preset.borderOpacity !== undefined) {
-        patch.borderOpacity = preset.borderOpacity;
-      }
-      if (preset.fillOpacity !== undefined) {
-        patch.fillOpacity = preset.fillOpacity;
-      }
       if (isTextOrMarkColorCapable(tool)) {
-        const resolvedTextColor = preset.textColor ?? preset.overrideValues?.textColor;
-        if (resolvedTextColor !== undefined) {
-          patch.textColor = resolvedTextColor;
-        }
-        patch.textOpacity = preset.textOpacity ?? preset.overrideValues?.textOpacity ?? 1;
+        patch.textColor =
+          preset.textColor ??
+          preset.overrideValues?.textColor ??
+          baselineDefault.textColor ??
+          DEFAULT_STYLE.textColor;
+        patch.textOpacity =
+          preset.textOpacity ??
+          preset.overrideValues?.textOpacity ??
+          baselineDefault.textOpacity ??
+          1;
       }
       if (preset.saveMoreOptions) {
         preset.overrideKeys.forEach((key) => {
@@ -12044,27 +12068,68 @@ export default function App() {
         });
       }
 
+      let validPatch = filterStylePatchForType(tool, patch);
+      if (
+        isFormFieldType(tool) &&
+        validPatch.strokeColor === 'transparent' &&
+        validPatch.borderOpacity === undefined
+      ) {
+        validPatch = { ...validPatch, borderOpacity: 0 };
+      }
+      const keys = Object.keys(validPatch) as Array<keyof AnnotationStyle>;
+      if (keys.length === 0) return false;
+
+      const currentBase = toolStyles[tool] || baselineDefault;
+      const changed = keys.some((k) => currentBase[k] !== validPatch[k]);
+
       setToolStyles((prev) => {
-        let validPatch = filterStylePatchForType(tool, patch);
-        if (
-          isFormFieldType(tool) &&
-          validPatch.strokeColor === 'transparent' &&
-          validPatch.borderOpacity === undefined
-        ) {
-          validPatch = { ...validPatch, borderOpacity: 0 };
-        }
-        const keys = Object.keys(validPatch) as Array<keyof AnnotationStyle>;
-        if (keys.length === 0) return prev;
-        const base = prev[tool] || DEFAULT_STYLE;
+        const base = prev[tool] || baselineDefault;
         const hasDiff = keys.some((k) => base[k] !== validPatch[k]);
         if (!hasDiff) return prev;
         const next = { ...prev, [tool]: { ...base, ...validPatch } };
         persistToolStylesForMode(next);
         return next;
       });
+      return changed;
     },
-    [toolPresets, toolActivePresets, setToolStyles, persistToolStylesForMode]
+    [toolPresets, toolActivePresets, toolStyles, setToolStyles, persistToolStylesForMode]
   );
+
+  const isFormModeNow = viewMode === 'form';
+  const prevActiveToolRef = useRef<ToolId>(activeTool);
+  const prevIsFormModeRef = useRef<boolean>(isFormModeNow);
+  useEffect(() => {
+    const prevTool = prevActiveToolRef.current;
+    const prevFormMode = prevIsFormModeRef.current;
+    if (prevTool !== activeTool || prevFormMode !== isFormModeNow) {
+      prevActiveToolRef.current = activeTool;
+      prevIsFormModeRef.current = isFormModeNow;
+      handleRevertToolStyleToActivePreset(prevTool);
+    }
+  }, [activeTool, isFormModeNow, handleRevertToolStyleToActivePreset]);
+
+  const [pendingFormRecRun, setPendingFormRecRun] = useState<{
+    request?: FormRecognitionRequest;
+  } | null>(null);
+
+  const handleRunFormRecognitionWithPresetRevert = useCallback(
+    (request?: FormRecognitionRequest) => {
+      const didRevert = handleRevertToolStyleToActivePreset('form-textfield');
+      if (didRevert) {
+        setPendingFormRecRun({ request });
+      } else {
+        void handleRunFormRecognition(request);
+      }
+    },
+    [handleRevertToolStyleToActivePreset, handleRunFormRecognition]
+  );
+
+  useEffect(() => {
+    if (!pendingFormRecRun) return;
+    const { request } = pendingFormRecRun;
+    setPendingFormRecRun(null);
+    void handleRunFormRecognition(request);
+  }, [pendingFormRecRun, handleRunFormRecognition]);
 
   const handleUpdatePreset = useCallback(
     (presetId: string, patch: Partial<FormatPreset>) => {
@@ -14135,7 +14200,7 @@ export default function App() {
           });
         }}
         searchBarOpen={searchOpen}
-        onRunFormRecognition={handleRunFormRecognition}
+        onRunFormRecognition={handleRunFormRecognitionWithPresetRevert}
         hasFormFields={hasFormFields}
         isFixFormApplied={Boolean(activeFixFormState?.applied)}
         onOpenFixFormModal={() => setShowFixFormModal(true)}

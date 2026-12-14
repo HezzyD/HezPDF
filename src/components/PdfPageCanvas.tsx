@@ -16749,7 +16749,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 : isFormFieldFocused
                 ? 'rgba(15, 23, 42, 0.02)'
                 : 'transparent',
-              backgroundImage: hasAuthorFormFill ? undefined : fallbackBgGradient,
+              backgroundImage: fallbackBgGradient,
               ...borderProps,
               boxShadow: shadowParts.join(', '),
               outline: 'none',
