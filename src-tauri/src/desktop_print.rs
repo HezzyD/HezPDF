@@ -916,12 +916,21 @@ mod windows_impl {
     struct RawPdfDocGuard<'a> {
         bindings: &'a dyn PdfiumLibraryBindings,
         handle: FPDF_DOCUMENT,
+        form_handle: FPDF_FORMHANDLE,
+        // Declared after `form_handle` so `FPDFDOC_ExitFormFillEnvironment` runs
+        // before this heap-pinned `FPDF_FORMFILLINFO` is dropped.
+        _form_fill_info: Box<FPDF_FORMFILLINFO>,
     }
 
     impl Drop for RawPdfDocGuard<'_> {
         fn drop(&mut self) {
+            if !self.form_handle.is_null() {
+                self.bindings.FPDFDOC_ExitFormFillEnvironment(self.form_handle);
+                self.form_handle = std::ptr::null_mut();
+            }
             if !self.handle.is_null() {
                 self.bindings.FPDF_CloseDocument(self.handle);
+                self.handle = std::ptr::null_mut();
             }
         }
     }
@@ -937,6 +946,60 @@ mod windows_impl {
                 self.bindings.FPDF_ClosePage(self.handle);
             }
         }
+    }
+
+    struct RawFormPageGuard<'a> {
+        bindings: &'a dyn PdfiumLibraryBindings,
+        page_handle: FPDF_PAGE,
+        form_handle: FPDF_FORMHANDLE,
+    }
+
+    impl Drop for RawFormPageGuard<'_> {
+        fn drop(&mut self) {
+            if !self.page_handle.is_null() && !self.form_handle.is_null() {
+                self.bindings
+                    .FORM_OnBeforeClosePage(self.page_handle, self.form_handle);
+            }
+        }
+    }
+
+    struct RawBitmapGuard<'a> {
+        bindings: &'a dyn PdfiumLibraryBindings,
+        handle: FPDF_BITMAP,
+    }
+
+    impl Drop for RawBitmapGuard<'_> {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                self.bindings.FPDFBitmap_Destroy(self.handle);
+            }
+        }
+    }
+
+    fn init_raw_doc_with_form<'a>(
+        bindings: &'a dyn PdfiumLibraryBindings,
+        pdf_bytes: &[u8],
+    ) -> Result<(RawPdfDocGuard<'a>, FPDF_DOCUMENT, FPDF_FORMHANDLE), String> {
+        let doc_handle = bindings.FPDF_LoadMemDocument(pdf_bytes, None);
+        if doc_handle.is_null() {
+            return Err("Failed to load PDF document with PDFium".into());
+        }
+        let mut form_fill_info: Box<FPDF_FORMFILLINFO> = Box::new(unsafe { std::mem::zeroed() });
+        form_fill_info.version = 1;
+        let form_handle = bindings.FPDFDOC_InitFormFillEnvironment(
+            doc_handle,
+            form_fill_info.as_mut() as *mut FPDF_FORMFILLINFO,
+        );
+        Ok((
+            RawPdfDocGuard {
+                bindings,
+                handle: doc_handle,
+                form_handle,
+                _form_fill_info: form_fill_info,
+            },
+            doc_handle,
+            form_handle,
+        ))
     }
 
     pub fn print_pdf_native(
@@ -1104,14 +1167,8 @@ mod windows_impl {
                 }
 
                 let bindings = pdfium.bindings();
-                let doc_handle = bindings.FPDF_LoadMemDocument(pdf_bytes, None);
-                if doc_handle.is_null() {
-                    return Err("Failed to load PDF document with PDFium".into());
-                }
-                let _raw_doc = RawPdfDocGuard {
-                    bindings,
-                    handle: doc_handle,
-                };
+                let (_raw_doc, doc_handle, form_handle) =
+                    init_raw_doc_with_form(bindings, pdf_bytes)?;
 
                 let page_count = bindings.FPDF_GetPageCount(doc_handle);
                 if page_count <= 0 {
@@ -1126,6 +1183,16 @@ mod windows_impl {
                     let _raw_page = RawPdfPageGuard {
                         bindings,
                         handle: page_handle,
+                    };
+                    let _form_page = if !form_handle.is_null() {
+                        bindings.FORM_OnAfterLoadPage(page_handle, form_handle);
+                        Some(RawFormPageGuard {
+                            bindings,
+                            page_handle,
+                            form_handle,
+                        })
+                    } else {
+                        None
                     };
 
                     if meta.choose_paper_source_by_pdf_size {
@@ -1201,18 +1268,42 @@ mod windows_impl {
             } else {
                 // Optional Raster ("Print as Image") path
                 const MAX_RASTER_DIM: i32 = 14400;
+                const FPDF_PRINTING_FLAG: i32 = 0x0800;
+                const FPDF_ANNOT_FLAG: i32 = 0x0001;
 
-                let document = pdfium
-                    .load_pdf_from_byte_slice(pdf_bytes, None)
-                    .map_err(|e| format!("Failed to load PDF document with PDFium: {e}"))?;
+                let bindings = pdfium.bindings();
+                let (_raw_doc, doc_handle, form_handle) =
+                    init_raw_doc_with_form(bindings, pdf_bytes)?;
 
-                if document.pages().is_empty() {
+                let page_count = bindings.FPDF_GetPageCount(doc_handle);
+                if page_count <= 0 {
                     return Err("PDF document contains no pages".into());
                 }
 
-                for (idx, page) in document.pages().iter().enumerate() {
-                    let page_w_in = (page.width().value as f64 / 72.0).max(0.1);
-                    let page_h_in = (page.height().value as f64 / 72.0).max(0.1);
+                for page_idx in 0..page_count {
+                    let page_handle = bindings.FPDF_LoadPage(doc_handle, page_idx);
+                    if page_handle.is_null() {
+                        return Err(format!("Failed to load PDF page {}", page_idx + 1));
+                    }
+                    let _raw_page = RawPdfPageGuard {
+                        bindings,
+                        handle: page_handle,
+                    };
+                    let _form_page = if !form_handle.is_null() {
+                        bindings.FORM_OnAfterLoadPage(page_handle, form_handle);
+                        Some(RawFormPageGuard {
+                            bindings,
+                            page_handle,
+                            form_handle,
+                        })
+                    } else {
+                        None
+                    };
+
+                    let page_w_in =
+                        (bindings.FPDF_GetPageWidthF(page_handle) as f64 / 72.0).max(0.1);
+                    let page_h_in =
+                        (bindings.FPDF_GetPageHeightF(page_handle) as f64 / 72.0).max(0.1);
 
                     if meta.choose_paper_source_by_pdf_size {
                         maybe_switch_page_devmode(
@@ -1231,7 +1322,7 @@ mod windows_impl {
                     if start_page_res <= 0 {
                         return Err(format!(
                             "StartPage failed on page {} (code {start_page_res})",
-                            idx + 1
+                            page_idx + 1
                         ));
                     }
 
@@ -1258,27 +1349,78 @@ mod windows_impl {
                         (raw_target_w, raw_target_h)
                     };
 
-                    let render_config = PdfRenderConfig::new()
-                        .set_target_width(target_w)
-                        .set_target_height(target_h)
-                        .use_print_quality(true);
-
-                    let bitmap = page.render_with_config(&render_config).map_err(|e| {
-                        format!("Failed to render page {} as image: {e}", idx + 1)
-                    })?;
-
-                    let bmp_w = bitmap.width() as i32;
-                    let bmp_h = bitmap.height() as i32;
-                    let mut bgra = bitmap.as_rgba_bytes();
-                    for px in bgra.chunks_exact_mut(4) {
-                        px.swap(0, 2);
+                    let bmp = bindings.FPDFBitmap_Create(target_w, target_h, 0);
+                    if bmp.is_null() {
+                        return Err(format!(
+                            "FPDFBitmap_Create failed on page {} ({target_w}x{target_h})",
+                            page_idx + 1
+                        ));
                     }
+                    let _bmp_guard = RawBitmapGuard {
+                        bindings,
+                        handle: bmp,
+                    };
+
+                    bindings.FPDFBitmap_FillRect(bmp, 0, 0, target_w, target_h, 0xFFFF_FFFF);
+
+                    let render_flags = FPDF_PRINTING_FLAG | FPDF_ANNOT_FLAG;
+                    bindings.FPDF_RenderPageBitmap(
+                        bmp,
+                        page_handle,
+                        0,
+                        0,
+                        target_w,
+                        target_h,
+                        0,
+                        render_flags,
+                    );
+                    if !form_handle.is_null() {
+                        bindings.FPDF_FFLDraw(
+                            form_handle,
+                            bmp,
+                            page_handle,
+                            0,
+                            0,
+                            target_w,
+                            target_h,
+                            0,
+                            render_flags,
+                        );
+                    }
+
+                    let buf_ptr = bindings.FPDFBitmap_GetBuffer(bmp) as *const u8;
+                    let stride = bindings.FPDFBitmap_GetStride(bmp);
+                    let row_bytes = (target_w as usize) * 4;
+                    if buf_ptr.is_null() || stride < 0 || (stride as usize) < row_bytes {
+                        return Err(format!(
+                            "PDFium returned invalid bitmap buffer or stride on page {}",
+                            page_idx + 1
+                        ));
+                    }
+                    let stride_usize = stride as usize;
+                    let tight_bgra: Option<Vec<u8>> = if stride_usize == row_bytes {
+                        None
+                    } else {
+                        let mut packed = Vec::with_capacity(row_bytes * (target_h as usize));
+                        for y in 0..(target_h as usize) {
+                            let row = std::slice::from_raw_parts(
+                                buf_ptr.add(y * stride_usize),
+                                row_bytes,
+                            );
+                            packed.extend_from_slice(row);
+                        }
+                        Some(packed)
+                    };
+                    let dib_ptr = match tight_bgra {
+                        Some(ref packed) => packed.as_ptr() as *const c_void,
+                        None => buf_ptr as *const c_void,
+                    };
 
                     let bmi = BITMAPINFO {
                         bmiHeader: BITMAPINFOHEADER {
                             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: bmp_w,
-                            biHeight: -bmp_h, // top-down DIB
+                            biWidth: target_w,
+                            biHeight: -target_h, // top-down DIB
                             biPlanes: 1,
                             biBitCount: 32,
                             biCompression: BI_RGB.0,
@@ -1302,22 +1444,22 @@ mod windows_impl {
                         phys_h,
                         0,
                         0,
-                        bmp_w,
-                        bmp_h,
-                        Some(bgra.as_ptr() as *const c_void),
+                        target_w,
+                        target_h,
+                        Some(dib_ptr),
                         &bmi,
                         DIB_RGB_COLORS,
                         SRCCOPY,
                     );
                     if lines == 0 {
-                        return Err(format!("StretchDIBits failed on page {}", idx + 1));
+                        return Err(format!("StretchDIBits failed on page {}", page_idx + 1));
                     }
 
                     let end_page_res = EndPage(hdc);
                     if end_page_res <= 0 {
                         return Err(format!(
                             "EndPage failed on page {} (code {end_page_res})",
-                            idx + 1
+                            page_idx + 1
                         ));
                     }
                 }

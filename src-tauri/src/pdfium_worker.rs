@@ -408,12 +408,36 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<(Vec<u8>, Vec<u8
 struct RawPdfDocGuard<'a> {
     bindings: &'a dyn PdfiumLibraryBindings,
     handle: FPDF_DOCUMENT,
+    form_handle: FPDF_FORMHANDLE,
+    // Declared after `form_handle` so `FPDFDOC_ExitFormFillEnvironment` runs
+    // before this heap-pinned `FPDF_FORMFILLINFO` is dropped.
+    _form_fill_info: Box<FPDF_FORMFILLINFO>,
 }
 
 impl Drop for RawPdfDocGuard<'_> {
     fn drop(&mut self) {
+        if !self.form_handle.is_null() {
+            self.bindings.FPDFDOC_ExitFormFillEnvironment(self.form_handle);
+            self.form_handle = std::ptr::null_mut();
+        }
         if !self.handle.is_null() {
             self.bindings.FPDF_CloseDocument(self.handle);
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+struct RawFormPageGuard<'a> {
+    bindings: &'a dyn PdfiumLibraryBindings,
+    page_handle: FPDF_PAGE,
+    form_handle: FPDF_FORMHANDLE,
+}
+
+impl Drop for RawFormPageGuard<'_> {
+    fn drop(&mut self) {
+        if !self.page_handle.is_null() && !self.form_handle.is_null() {
+            self.bindings
+                .FORM_OnBeforeClosePage(self.page_handle, self.form_handle);
         }
     }
 }
@@ -464,7 +488,7 @@ enum RawDocSource {
 
 struct CachedDoc<'a> {
     revision: u32,
-    doc: PdfDocument<'a>,
+    _doc: PdfDocument<'a>,
     // `raw_doc` must be declared before `raw_source` so FPDF_CloseDocument runs
     // before any backing `Bytes` buffer is dropped.
     raw_doc: Option<RawPdfDocGuard<'a>>,
@@ -476,9 +500,12 @@ struct CachedDoc<'a> {
 }
 
 impl<'a> CachedDoc<'a> {
-    fn ensure_raw_doc(&mut self, bindings: &'a dyn PdfiumLibraryBindings) -> Result<FPDF_DOCUMENT, String> {
+    fn ensure_raw_doc_and_form(
+        &mut self,
+        bindings: &'a dyn PdfiumLibraryBindings,
+    ) -> Result<(FPDF_DOCUMENT, FPDF_FORMHANDLE), String> {
         if let Some(ref guard) = self.raw_doc {
-            return Ok(guard.handle);
+            return Ok((guard.handle, guard.form_handle));
         }
         let handle = match &self.raw_source {
             RawDocSource::Path(path) => bindings.FPDF_LoadDocument(path, None),
@@ -487,8 +514,23 @@ impl<'a> CachedDoc<'a> {
         if handle.is_null() {
             return Err("Failed to open raw FPDF_DOCUMENT for clipped tile render".to_string());
         }
-        self.raw_doc = Some(RawPdfDocGuard { bindings, handle });
-        Ok(handle)
+        let mut form_fill_info: Box<FPDF_FORMFILLINFO> = Box::new(unsafe { std::mem::zeroed() });
+        form_fill_info.version = 1;
+        let form_handle = bindings.FPDFDOC_InitFormFillEnvironment(
+            handle,
+            form_fill_info.as_mut() as *mut FPDF_FORMFILLINFO,
+        );
+        self.raw_doc = Some(RawPdfDocGuard {
+            bindings,
+            handle,
+            form_handle,
+            _form_fill_info: form_fill_info,
+        });
+        Ok((handle, form_handle))
+    }
+
+    fn ensure_raw_doc(&mut self, bindings: &'a dyn PdfiumLibraryBindings) -> Result<FPDF_DOCUMENT, String> {
+        self.ensure_raw_doc_and_form(bindings).map(|(doc, _)| doc)
     }
 }
 
@@ -552,6 +594,100 @@ impl Drop for RawBitmapGuard<'_> {
     }
 }
 
+struct RenderedRawBitmap<'a> {
+    _bmp_guard: RawBitmapGuard<'a>,
+    _form_page_guard: Option<RawFormPageGuard<'a>>,
+    _page_guard: RawPdfPageGuard<'a>,
+    buf_ptr: *const u8,
+    stride_usize: usize,
+}
+
+fn render_page_bitmap_with_form<'a>(
+    bindings: &'a dyn PdfiumLibraryBindings,
+    entry: &mut CachedDoc<'a>,
+    page_index: u32,
+    out_w: u32,
+    out_h: u32,
+    start_x: i32,
+    start_y: i32,
+    full_w: i32,
+    full_h: i32,
+    render_flags: i32,
+) -> Result<RenderedRawBitmap<'a>, String> {
+    let page_idx_i32 = i32::try_from(page_index)
+        .map_err(|_| format!("Page index {page_index} out of range"))?;
+    let (raw_doc, form_handle) = entry.ensure_raw_doc_and_form(bindings)?;
+    let page_handle = bindings.FPDF_LoadPage(raw_doc, page_idx_i32);
+    if page_handle.is_null() {
+        return Err(format!("Failed to load page {page_index} for render"));
+    }
+    let page_guard = RawPdfPageGuard {
+        bindings,
+        handle: page_handle,
+    };
+    let form_page_guard = if !form_handle.is_null() {
+        bindings.FORM_OnAfterLoadPage(page_handle, form_handle);
+        Some(RawFormPageGuard {
+            bindings,
+            page_handle,
+            form_handle,
+        })
+    } else {
+        None
+    };
+
+    let bmp = bindings.FPDFBitmap_Create(out_w as i32, out_h as i32, 0);
+    if bmp.is_null() {
+        return Err(format!(
+            "FPDFBitmap_Create failed for {out_w}x{out_h} on page {page_index}"
+        ));
+    }
+    let bmp_guard = RawBitmapGuard {
+        bindings,
+        handle: bmp,
+    };
+
+    bindings.FPDFBitmap_FillRect(bmp, 0, 0, out_w as i32, out_h as i32, 0xFFFF_FFFF);
+    bindings.FPDF_RenderPageBitmap(
+        bmp,
+        page_handle,
+        start_x,
+        start_y,
+        full_w,
+        full_h,
+        0,
+        render_flags,
+    );
+    if !form_handle.is_null() {
+        bindings.FPDF_FFLDraw(
+            form_handle,
+            bmp,
+            page_handle,
+            start_x,
+            start_y,
+            full_w,
+            full_h,
+            0,
+            render_flags,
+        );
+    }
+
+    let buf_ptr = bindings.FPDFBitmap_GetBuffer(bmp) as *const u8;
+    let stride = bindings.FPDFBitmap_GetStride(bmp);
+    let row_bytes = (out_w as usize) * 4;
+    if buf_ptr.is_null() || stride < 0 || (stride as usize) < row_bytes {
+        return Err("PDFium returned invalid bitmap buffer or stride".to_string());
+    }
+
+    Ok(RenderedRawBitmap {
+        _bmp_guard: bmp_guard,
+        _form_page_guard: form_page_guard,
+        _page_guard: page_guard,
+        buf_ptr,
+        stride_usize: stride as usize,
+    })
+}
+
 fn render_region<'a>(
     bindings: &'a dyn PdfiumLibraryBindings,
     entry: &mut CachedDoc<'a>,
@@ -567,6 +703,9 @@ fn render_region<'a>(
     if width_px == 0 || height_px == 0 {
         return Err("Render widthPx and heightPx must be > 0".to_string());
     }
+
+    const FPDF_ANNOT_FLAG: i32 = 0x01;
+    const FPDF_LCD_TEXT_FLAG: i32 = 0x02;
 
     if let (Some(cx), Some(cy), Some(cw), Some(ch)) = (clip_x, clip_y, clip_w, clip_h) {
         if cw == 0 || ch == 0 {
@@ -590,51 +729,21 @@ fn render_region<'a>(
             return Err("Clip width and height must be > 0".to_string());
         }
 
-        let page_idx_i32 = i32::try_from(page_index)
-            .map_err(|_| format!("Page index {page_index} out of range"))?;
-        let raw_doc = entry.ensure_raw_doc(bindings)?;
-        let page_handle = bindings.FPDF_LoadPage(raw_doc, page_idx_i32);
-        if page_handle.is_null() {
-            return Err(format!("Failed to load page {page_index} for tile render"));
-        }
-        let _page_guard = RawPdfPageGuard {
+        let rendered = render_page_bitmap_with_form(
             bindings,
-            handle: page_handle,
-        };
-
-        let bmp = bindings.FPDFBitmap_Create(out_w as i32, out_h as i32, 0);
-        if bmp.is_null() {
-            return Err(format!(
-                "FPDFBitmap_Create failed for tile {out_w}x{out_h} on page {page_index}"
-            ));
-        }
-        let _bmp_guard = RawBitmapGuard {
-            bindings,
-            handle: bmp,
-        };
-
-        bindings.FPDFBitmap_FillRect(bmp, 0, 0, out_w as i32, out_h as i32, 0xFFFF_FFFF);
-
-        const FPDF_ANNOT_FLAG: i32 = 0x01;
-        const FPDF_LCD_TEXT_FLAG: i32 = 0x02;
-        bindings.FPDF_RenderPageBitmap(
-            bmp,
-            page_handle,
+            entry,
+            page_index,
+            out_w,
+            out_h,
             -left,
             -top,
             full_w,
             full_h,
-            0,
             FPDF_ANNOT_FLAG | FPDF_LCD_TEXT_FLAG,
-        );
-
-        let buf_ptr = bindings.FPDFBitmap_GetBuffer(bmp) as *const u8;
-        let stride = bindings.FPDFBitmap_GetStride(bmp);
+        )?;
+        let buf_ptr = rendered.buf_ptr;
+        let stride_usize = rendered.stride_usize;
         let row_bytes = (out_w as usize) * 4;
-        if buf_ptr.is_null() || stride < 0 || (stride as usize) < row_bytes {
-            return Err("PDFium returned invalid bitmap buffer or stride".to_string());
-        }
-        let stride_usize = stride as usize;
 
         let is_raw_rgba = match format {
             None => true,
@@ -685,34 +794,29 @@ fn render_region<'a>(
         return Ok(out);
     }
 
-    let page_idx_u16 = u16::try_from(page_index)
-        .map_err(|_| format!("Page index {page_index} out of range"))?;
-    let page = entry
-        .doc
-        .pages()
-        .get(page_idx_u16)
-        .map_err(|e| format!("Failed to load page {page_index}: {e}"))?;
-
+    let out_w = width_px.min(MAX_RENDER_DIM);
+    let out_h = height_px.min(MAX_RENDER_DIM);
     let is_jpeg = matches!(
         format,
         Some(f) if f.eq_ignore_ascii_case("jpeg") || f.eq_ignore_ascii_case("webp")
     );
+    let render_flags = FPDF_ANNOT_FLAG | if is_jpeg { 0 } else { FPDF_LCD_TEXT_FLAG };
 
-    let config = PdfRenderConfig::new()
-        .set_target_width(width_px.min(MAX_RENDER_DIM) as i32)
-        .set_target_height(height_px.min(MAX_RENDER_DIM) as i32)
-        .set_clear_color(PdfColor::WHITE)
-        .render_annotations(true)
-        .render_form_data(true)
-        .use_lcd_text_rendering(!is_jpeg);
-
-    let bitmap = page
-        .render_with_config(&config)
-        .map_err(|e| format!("PDFium render failed on page {page_index}: {e}"))?;
-
-    let out_w = bitmap.width() as u32;
-    let out_h = bitmap.height() as u32;
-    let rgba = bitmap.as_rgba_bytes();
+    let rendered = render_page_bitmap_with_form(
+        bindings,
+        entry,
+        page_index,
+        out_w,
+        out_h,
+        0,
+        0,
+        out_w as i32,
+        out_h as i32,
+        render_flags,
+    )?;
+    let buf_ptr = rendered.buf_ptr;
+    let stride_usize = rendered.stride_usize;
+    let row_bytes = (out_w as usize) * 4;
 
     if is_jpeg {
         let w_u16 = u16::try_from(out_w)
@@ -721,20 +825,16 @@ fn render_region<'a>(
             .map_err(|_| format!("JPEG height {out_h} exceeds u16::MAX"))?;
 
         let pixel_count = (out_w as usize).saturating_mul(out_h as usize);
-        if rgba.len() < pixel_count.saturating_mul(4) {
-            return Err(format!("Unexpected RGBA buffer length on page {page_index}"));
-        }
-
-        let mut rgb = vec![0u8; pixel_count * 3];
-        let mut src_idx = 0usize;
-        let mut dst_idx = 0usize;
-        let src_end = pixel_count * 4;
-        while src_idx < src_end {
-            rgb[dst_idx] = rgba[src_idx];
-            rgb[dst_idx + 1] = rgba[src_idx + 1];
-            rgb[dst_idx + 2] = rgba[src_idx + 2];
-            src_idx += 4;
-            dst_idx += 3;
+        let mut rgb = Vec::with_capacity(pixel_count * 3);
+        for y in 0..(out_h as usize) {
+            let row = unsafe {
+                std::slice::from_raw_parts(buf_ptr.add(y * stride_usize), row_bytes)
+            };
+            for bgra in row.chunks_exact(4) {
+                rgb.push(bgra[2]); // R
+                rgb.push(bgra[1]); // G
+                rgb.push(bgra[0]); // B
+            }
         }
 
         let mut out = Vec::with_capacity(pixel_count / 4);
@@ -745,10 +845,20 @@ fn render_region<'a>(
         return Ok(out);
     }
 
-    let mut out = Vec::with_capacity(8 + rgba.len());
+    let mut out = Vec::with_capacity(8 + row_bytes * (out_h as usize));
     out.extend_from_slice(&out_w.to_le_bytes());
     out.extend_from_slice(&out_h.to_le_bytes());
-    out.extend_from_slice(&rgba);
+    for y in 0..(out_h as usize) {
+        let row = unsafe {
+            std::slice::from_raw_parts(buf_ptr.add(y * stride_usize), row_bytes)
+        };
+        for bgra in row.chunks_exact(4) {
+            out.push(bgra[2]); // R
+            out.push(bgra[1]); // G
+            out.push(bgra[0]); // B
+            out.push(255); // A (BGRx opaque)
+        }
+    }
     Ok(out)
 }
 
@@ -3375,7 +3485,7 @@ pub fn run_pdfium_worker() -> i32 {
                             doc_key,
                             CachedDoc {
                                 revision,
-                                doc,
+                                _doc: doc,
                                 raw_doc: None,
                                 raw_source: RawDocSource::Path(path),
                                 page_text_cache: Vec::new(),
@@ -3470,7 +3580,7 @@ pub fn run_pdfium_worker() -> i32 {
                                         doc_key,
                                         CachedDoc {
                                             revision,
-                                            doc,
+                                            _doc: doc,
                                             raw_doc: None,
                                             raw_source: RawDocSource::Path(path),
                                             page_text_cache: Vec::new(),
@@ -3506,7 +3616,7 @@ pub fn run_pdfium_worker() -> i32 {
                             doc_key,
                             CachedDoc {
                                 revision,
-                                doc,
+                                _doc: doc,
                                 raw_doc: None,
                                 raw_source: RawDocSource::Bytes(raw_bytes),
                                 page_text_cache: Vec::new(),
