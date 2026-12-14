@@ -1191,6 +1191,30 @@ export type ToolFormFieldDefaultsMap = Partial<
   Record<FormFieldToolId, Partial<FormFieldConfig>>
 >;
 
+export interface FixFormFieldSnapshot {
+  y: number;
+  height: number;
+  fontSize?: number;
+  textAlign?: AnnotationStyle['textAlign'];
+  shrinkToFit?: boolean;
+  scrollLongText?: boolean;
+}
+
+export interface FixFormSummary {
+  totalFixed: number;
+  baselineSnapped: number;
+  fontAdjusted: number;
+  heightAdjusted: number;
+  alignmentAdjusted: number;
+  pagesProcessed: number;
+}
+
+export interface FixFormTabState {
+  applied: boolean;
+  snapshotsByAnnotId: Record<string, FixFormFieldSnapshot>;
+  summary: FixFormSummary;
+}
+
 export interface PdfDocumentTab {
   id: string;
   fileName: string;
@@ -1233,6 +1257,7 @@ export interface PdfDocumentTab {
   tabOrderToolActive?: boolean;
   showTabNumbers?: boolean;
   revDateModalState?: RevDateModalState;
+  fixFormState?: FixFormTabState;
   isLoading?: boolean;
   createdAt: number;
   updatedAt: number;

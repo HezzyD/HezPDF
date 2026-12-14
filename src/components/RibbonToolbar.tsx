@@ -397,6 +397,9 @@ interface RibbonToolbarProps {
   onClearCurrentPageTabOrder?: () => void;
   calculationOrder?: string[];
   onChangeCalculationOrder?: (nextOrder: string[]) => void;
+  hasFormFields?: boolean;
+  isFixFormApplied?: boolean;
+  onOpenFixFormModal?: () => void;
 }
 
 interface LargeButtonProps {
@@ -1182,6 +1185,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onClearCurrentPageTabOrder,
   calculationOrder,
   onChangeCalculationOrder,
+  hasFormFields = false,
+  isFixFormApplied = false,
+  onOpenFixFormModal,
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -2282,6 +2288,43 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     if (isCreationToolId(activeTool)) return activeTool;
     return null;
   })();
+
+  const showFixFormInHomeTab = !isFormMode && hasFormFields;
+  const showFixFormInFormatTab =
+    !isFormMode && hasFormFields && Boolean(formatTool && isFormFieldType(formatTool));
+
+  const renderFixFormGroup = () => (
+    <RibbonGroup label="Fix Form" isLast>
+      <button
+        type="button"
+        disabled={isBusy}
+        title={
+          isFixFormApplied
+            ? 'Form layout adjusted — click to view changes or restore original'
+            : 'Fix Form — Adjust single-line text field alignment, height, and font size to match the printed form'
+        }
+        onClick={() => onOpenFixFormModal?.()}
+        className={`relative group flex flex-col items-center justify-center gap-1 px-2 py-1.5 min-w-[54px] h-[64px] rounded-md text-[11px] font-medium leading-tight transition-colors select-none whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 ${
+          isBusy
+            ? 'opacity-40 cursor-not-allowed text-slate-400'
+            : isFixFormApplied
+            ? 'bg-emerald-50/90 text-emerald-800 ring-1 ring-emerald-300 hover:bg-emerald-100/80'
+            : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+        }`}
+      >
+        {isFixFormApplied && (
+          <span
+            aria-hidden="true"
+            className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-white pointer-events-none"
+          />
+        )}
+        <Wand2
+          className={`w-[18px] h-[18px] shrink-0 ${isFixFormApplied ? 'text-emerald-600' : ''}`}
+        />
+        <span>Fix Form</span>
+      </button>
+    </RibbonGroup>
+  );
 
   const getToolButtonMeta = (
     tool: ToolId
@@ -5219,7 +5262,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </RibbonGroup>
             )}
 
-            <RibbonGroup label="Forms" isLast>
+            <RibbonGroup label="Forms" isLast={!showFixFormInHomeTab}>
               <LargeRibbonButton
                 icon={<FormInput className="w-[18px] h-[18px]" />}
                 label="Create Forms"
@@ -5233,6 +5276,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 onClick={() => onEnterFormMode?.()}
               />
             </RibbonGroup>
+
+            {showFixFormInHomeTab && renderFixFormGroup()}
           </>
         )}
 
@@ -8091,7 +8136,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 </RibbonGroup>
 
                 {targetFormTextAnnot && onRequestApplyFormTextFormattingToAll && (
-                  <RibbonGroup label="Form Text" isLast={!isFormMode}>
+                  <RibbonGroup label="Form Text" isLast={!isFormMode && !showFixFormInFormatTab}>
                     <button
                       type="button"
                       disabled={isBusy}
@@ -8418,7 +8463,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               const markDisabled =
                 formatDisabled || (selectedMarkFields.length === 0 && !defaultMarkTool);
               return (
-                <RibbonGroup label="Mark Style" isLast={!isFormMode}>
+                <RibbonGroup label="Mark Style" isLast={!isFormMode && !showFixFormInFormatTab}>
                   <div
                     className={`flex flex-col justify-center gap-1 ${
                       formatDisabled ? 'opacity-40 pointer-events-none' : ''
@@ -9919,6 +9964,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   </>
                 );
               })()}
+
+            {showFixFormInFormatTab && renderFixFormGroup()}
           </>
         )}
 
