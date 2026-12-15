@@ -2789,103 +2789,237 @@ function parseOcrDescriptionCandidate(
 }
 
 async function renderAndOcrTitleBlockBox(params: {
-  page: PDFPageProxy;
+  page?: PDFPageProxy | null;
+  tabId: string;
+  revision: number;
+  pageNumber: number;
+  pageW: number;
+  pageH: number;
   cropBox: { xPt: number; yPt: number; wPt: number; hPt: number; angleDeg: number };
   signal?: AbortSignal;
 }): Promise<{ text: string; lines: Array<{ text: string; confidence: number }>; avgConfidence: number }> {
-  const { page, cropBox, signal } = params;
+  const { page, tabId, revision, pageNumber, pageW, pageH, cropBox, signal } = params;
   const empty = { text: '', lines: [], avgConfidence: 0 };
   if (signal?.aborted) return empty;
+  if (!(cropBox.wPt > 0 && cropBox.hPt > 0)) return empty;
 
-  const rawScale = 3.75; // ~270 DPI (within crisp 3.5x-4.0x target)
+  const QUIET_ZONE_PX = 18; // 16-20 px solid white quiet-zone padding around crop edges
   const maxSidePx = 1200;
-  const scale = Math.min(
-    rawScale,
-    maxSidePx / Math.max(1, cropBox.wPt),
-    maxSidePx / Math.max(1, cropBox.hPt)
-  );
-  const canvasW = Math.max(16, Math.round(cropBox.wPt * scale));
-  const canvasH = Math.max(16, Math.round(cropBox.hPt * scale));
 
   let cropCanvas: HTMLCanvasElement | null = null;
-  let rotatedCanvas: HTMLCanvasElement | null = null;
+  let paddedCanvas: HTMLCanvasElement | null = null;
+  let pdfiumBitmap: ImageBitmap | null = null;
+
+  const buildPaddedCanvas = (
+    source: HTMLCanvasElement | ImageBitmap,
+    srcX: number,
+    srcY: number,
+    srcW: number,
+    srcH: number
+  ): HTMLCanvasElement | null => {
+    const safeW = Math.max(1, Math.round(srcW));
+    const safeH = Math.max(1, Math.round(srcH));
+    const absAngle = Math.abs(cropBox.angleDeg);
+    const rotateVertical = absAngle >= 45 && absAngle <= 135;
+    const innerW = rotateVertical ? safeH : safeW;
+    const innerH = rotateVertical ? safeW : safeH;
+    const outW = innerW + QUIET_ZONE_PX * 2;
+    const outH = innerH + QUIET_ZONE_PX * 2;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const outCtx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    if (!outCtx) {
+      canvas.width = 0;
+      canvas.height = 0;
+      return null;
+    }
+
+    outCtx.fillStyle = '#FFFFFF';
+    outCtx.fillRect(0, 0, outW, outH);
+
+    if (rotateVertical) {
+      // Rotate vertical title-block crop upright inside the quiet-zone border:
+      // angleDeg < 0 (bottom-to-top) -> +90 deg CW; angleDeg > 0 (top-to-bottom) -> -90 deg CCW
+      outCtx.save();
+      if (cropBox.angleDeg < 0) {
+        outCtx.translate(QUIET_ZONE_PX + safeH, QUIET_ZONE_PX);
+        outCtx.rotate(Math.PI / 2);
+      } else {
+        outCtx.translate(QUIET_ZONE_PX, QUIET_ZONE_PX + safeW);
+        outCtx.rotate(-Math.PI / 2);
+      }
+      outCtx.drawImage(source, srcX, srcY, safeW, safeH, 0, 0, safeW, safeH);
+      outCtx.restore();
+    } else {
+      outCtx.drawImage(
+        source,
+        srcX,
+        srcY,
+        safeW,
+        safeH,
+        QUIET_ZONE_PX,
+        QUIET_ZONE_PX,
+        safeW,
+        safeH
+      );
+    }
+    return canvas;
+  };
 
   try {
-    cropCanvas = document.createElement('canvas');
-    cropCanvas.width = canvasW;
-    cropCanvas.height = canvasH;
-    const ctx = cropCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
-    if (!ctx) return empty;
+    if (page) {
+      const rawScale = 3.75; // ~270 DPI (within crisp 3.5x-4.0x target)
+      const scale = Math.min(
+        rawScale,
+        maxSidePx / Math.max(1, cropBox.wPt),
+        maxSidePx / Math.max(1, cropBox.hPt)
+      );
+      const canvasW = Math.max(16, Math.round(cropBox.wPt * scale));
+      const canvasH = Math.max(16, Math.round(cropBox.hPt * scale));
 
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, canvasW, canvasH);
+      cropCanvas = document.createElement('canvas');
+      cropCanvas.width = canvasW;
+      cropCanvas.height = canvasH;
+      const ctx = cropCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+      if (!ctx) return empty;
 
-    const vp = page.getViewport({
-      scale,
-      offsetX: -cropBox.xPt * scale,
-      offsetY: -cropBox.yPt * scale,
-    });
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvasW, canvasH);
 
-    const renderTask = page.render({
-      canvas: cropCanvas,
-      canvasContext: ctx,
-      viewport: vp,
-    });
+      const vp = page.getViewport({
+        scale,
+        offsetX: -cropBox.xPt * scale,
+        offsetY: -cropBox.yPt * scale,
+      });
 
-    const onAbort = () => {
+      const renderTask = page.render({
+        canvas: cropCanvas,
+        canvasContext: ctx,
+        viewport: vp,
+      });
+
+      const onAbort = () => {
+        try {
+          renderTask.cancel();
+        } catch {
+          // ignore
+        }
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
       try {
-        renderTask.cancel();
+        await renderTask.promise;
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+      }
+
+      if (signal?.aborted) return empty;
+
+      paddedCanvas = buildPaddedCanvas(cropCanvas, 0, 0, canvasW, canvasH);
+      cropCanvas.width = 0;
+      cropCanvas.height = 0;
+      cropCanvas = null;
+    } else if (pageRenderCache.isPdfiumAvailable()) {
+      if (!(pageW > 0 && pageH > 0)) return empty;
+
+      let pdfiumRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+      const registered =
+        pageRenderCache.isPdfiumDocRegistered(tabId, pdfiumRev) ||
+        (await pageRenderCache.waitForPdfiumDocRegistered(tabId, pdfiumRev));
+      if (!registered || signal?.aborted) return empty;
+      pdfiumRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+
+      // Target ~230 DPI (within crisp 200-240 DPI target), capped safely so memory stays low
+      const targetScale = 3.2;
+      const maxFullPageDimPx = 16384;
+      const scale = Math.min(
+        targetScale,
+        maxSidePx / Math.max(1, cropBox.wPt),
+        maxSidePx / Math.max(1, cropBox.hPt),
+        maxFullPageDimPx / Math.max(1, pageW, pageH)
+      );
+      if (!(scale > 0)) return empty;
+
+      const fullPageW = Math.max(1, Math.round(pageW * scale));
+      const fullPageH = Math.max(1, Math.round(pageH * scale));
+      const clipX = Math.max(0, Math.min(fullPageW - 1, Math.floor(cropBox.xPt * scale)));
+      const clipY = Math.max(0, Math.min(fullPageH - 1, Math.floor(cropBox.yPt * scale)));
+      const clipRight = Math.min(fullPageW, Math.ceil((cropBox.xPt + cropBox.wPt) * scale));
+      const clipBottom = Math.min(fullPageH, Math.ceil((cropBox.yPt + cropBox.hPt) * scale));
+      const clipW = Math.max(1, clipRight - clipX);
+      const clipH = Math.max(1, clipBottom - clipY);
+
+      pdfiumBitmap = await pageRenderCache.renderPageToImageBitmapViaPdfium({
+        docKey: tabId,
+        revision: pdfiumRev,
+        pageIndex: Math.max(0, pageNumber - 1),
+        widthPx: fullPageW,
+        heightPx: fullPageH,
+        clipX,
+        clipY,
+        clipW,
+        clipH,
+        tier: 'l2',
+      });
+      pageRenderCache.recordPdfiumRender();
+
+      if (signal?.aborted) return empty;
+
+      // Skip OCR when Rust returns its 1x1 solid-white clipped-tile sentinel
+      if (pdfiumBitmap.width <= 1 && pdfiumBitmap.height <= 1 && (clipW > 2 || clipH > 2)) {
+        return empty;
+      }
+
+      const isFullPageBitmap =
+        pdfiumBitmap.width >= fullPageW - 2 &&
+        pdfiumBitmap.height >= fullPageH - 2 &&
+        (clipW < fullPageW - 2 || clipH < fullPageH - 2);
+      const srcX = isFullPageBitmap ? clipX : 0;
+      const srcY = isFullPageBitmap ? clipY : 0;
+      const srcW = isFullPageBitmap
+        ? Math.max(1, Math.min(clipW, pdfiumBitmap.width - srcX))
+        : Math.max(1, pdfiumBitmap.width);
+      const srcH = isFullPageBitmap
+        ? Math.max(1, Math.min(clipH, pdfiumBitmap.height - srcY))
+        : Math.max(1, pdfiumBitmap.height);
+
+      paddedCanvas = buildPaddedCanvas(pdfiumBitmap, srcX, srcY, srcW, srcH);
+
+      try {
+        pdfiumBitmap.close();
       } catch {
         // ignore
       }
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    try {
-      await renderTask.promise;
-    } finally {
-      signal?.removeEventListener('abort', onAbort);
+      pdfiumBitmap = null;
+    } else {
+      return empty;
     }
 
-    if (signal?.aborted) return empty;
-
-    let targetCanvas: HTMLCanvasElement = cropCanvas;
-    const absAngle = Math.abs(cropBox.angleDeg);
-    if (absAngle >= 45 && absAngle <= 135) {
-      // Rotate vertical title-block crop upright before OCR:
-      // angleDeg < 0 (bottom-to-top) -> +90 deg CW; angleDeg > 0 (top-to-bottom) -> -90 deg CCW
-      rotatedCanvas = document.createElement('canvas');
-      rotatedCanvas.width = canvasH;
-      rotatedCanvas.height = canvasW;
-      const rCtx = rotatedCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
-      if (rCtx) {
-        rCtx.fillStyle = '#FFFFFF';
-        rCtx.fillRect(0, 0, rotatedCanvas.width, rotatedCanvas.height);
-        rCtx.save();
-        if (cropBox.angleDeg < 0) {
-          rCtx.translate(rotatedCanvas.width, 0);
-          rCtx.rotate(Math.PI / 2);
-        } else {
-          rCtx.translate(0, rotatedCanvas.height);
-          rCtx.rotate(-Math.PI / 2);
-        }
-        rCtx.drawImage(cropCanvas, 0, 0);
-        rCtx.restore();
-        targetCanvas = rotatedCanvas;
-      }
-    }
+    if (!paddedCanvas || signal?.aborted) return empty;
 
     const ocrEngine = getOcrGeometryEngine();
-    return await ocrEngine.recognizeCanvasCrop({ canvas: targetCanvas, signal });
+    return await ocrEngine.recognizeCanvasCrop({ canvas: paddedCanvas, signal });
   } catch {
     return empty;
   } finally {
+    if (pdfiumBitmap) {
+      try {
+        pdfiumBitmap.close();
+      } catch {
+        // ignore
+      }
+      pdfiumBitmap = null;
+    }
     if (cropCanvas) {
       cropCanvas.width = 0;
       cropCanvas.height = 0;
+      cropCanvas = null;
     }
-    if (rotatedCanvas) {
-      rotatedCanvas.width = 0;
-      rotatedCanvas.height = 0;
+    if (paddedCanvas) {
+      paddedCanvas.width = 0;
+      paddedCanvas.height = 0;
+      paddedCanvas = null;
     }
   }
 }
@@ -2920,6 +3054,38 @@ export async function runNeighborGuidedTitleBlockOcr(
   entry.fallbackOcrRunning = true;
 
   let anyUpdated = false;
+  let pendingNotifyCount = 0;
+  let hasNotifiedInLoop = false;
+  let lastNotifyAt = performance.now();
+
+  const flushBatchedNotifications = (force: boolean) => {
+    if (pendingNotifyCount <= 0) return;
+    const now = performance.now();
+    if (force || !hasNotifiedInLoop || pendingNotifyCount >= 4 || now - lastNotifyAt >= 250) {
+      pendingNotifyCount = 0;
+      hasNotifiedInLoop = true;
+      lastNotifyAt = now;
+      notifyBlueprintSubscribers(tabId, revision);
+    }
+  };
+
+  const resolveCachedPageDimensions = (
+    pageNum: number
+  ): { width: number; height: number } | null => {
+    const hubData = getPageUniversalData(tabId, revision, pageNum);
+    if (hubData && hubData.width > 0 && hubData.height > 0) {
+      return { width: hubData.width, height: hubData.height };
+    }
+    const cachedRegion = entry.titleBlockRegionsByPage.get(pageNum);
+    if (cachedRegion && cachedRegion.pageWidthPt > 0 && cachedRegion.pageHeightPt > 0) {
+      return { width: cachedRegion.pageWidthPt, height: cachedRegion.pageHeightPt };
+    }
+    const knownDim = pageRenderCache.getKnownPageDimensions(tabId, pageNum);
+    if (knownDim && knownDim.width > 0 && knownDim.height > 0) {
+      return { width: knownDim.width, height: knownDim.height };
+    }
+    return null;
+  };
 
   try {
     const desktop = getDesktopBridge();
@@ -2942,7 +3108,7 @@ export async function runNeighborGuidedTitleBlockOcr(
         }
         if (signal?.aborted) return anyUpdated;
       } catch {
-        // Fall back to PDF.js path below
+        // Fall back to PDF.js / PDFium OCR path below
       }
     }
 
@@ -2962,22 +3128,33 @@ export async function runNeighborGuidedTitleBlockOcr(
       return anyUpdated;
     }
 
-    // On desktop with PDFium active, do not lazily wake PDF.js in the background on tab open
-    if (pageRenderCache.isPdfiumAvailable() && (!pdfDoc || isPdfDocDestroyed(pdfDoc))) {
-      return anyUpdated;
-    }
+    const pdfiumAvailable = pageRenderCache.isPdfiumAvailable();
+    let activePdfDoc: PDFDocumentProxy | null =
+      pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null;
 
-    const activePdfDoc =
-      (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-      (options.ensurePdfJsDoc
+    // On desktop with PDFium active, do NOT lazily wake PDF.js when pdfDoc is null/destroyed.
+    if (!activePdfDoc && !pdfiumAvailable) {
+      activePdfDoc = options.ensurePdfJsDoc
         ? await options.ensurePdfJsDoc()
-        : await ensurePdfJsDoc(tabId, 'blueprint-titleblock-ocr-fallback'));
-    if (!activePdfDoc || isPdfDocDestroyed(activePdfDoc) || signal?.aborted) {
-      return anyUpdated;
+        : await ensurePdfJsDoc(tabId, 'blueprint-titleblock-ocr-fallback');
+      if (!activePdfDoc || isPdfDocDestroyed(activePdfDoc) || signal?.aborted) {
+        return anyUpdated;
+      }
     }
 
-    // Ensure Tier 1 Page Labels are loaded in case Worker 2 finished before outline/labels
-    if (!entry.pageLabelsLoaded) {
+    if (!activePdfDoc && pdfiumAvailable) {
+      const initialRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+      const registered =
+        pageRenderCache.isPdfiumDocRegistered(tabId, initialRev) ||
+        (await pageRenderCache.waitForPdfiumDocRegistered(tabId, initialRev));
+      if (!registered || signal?.aborted) {
+        return anyUpdated;
+      }
+    }
+
+    // Tier 1 Page Labels via PDF.js only when activePdfDoc is non-null
+    // (desktop already ran runDesktopOutlineAndTitleBlockPass)
+    if (activePdfDoc && !isPdfDocDestroyed(activePdfDoc) && !entry.pageLabelsLoaded) {
       const labelsUpdated = await loadDocumentPageLabels(activePdfDoc, entry, numPages, signal);
       if (labelsUpdated) {
         anyUpdated = true;
@@ -3011,13 +3188,33 @@ export async function runNeighborGuidedTitleBlockOcr(
 
       let page: PDFPageProxy | null = null;
       try {
-        if (isPdfDocDestroyed(activePdfDoc)) break;
-        page = await activePdfDoc.getPage(pageNum);
-        if (signal?.aborted) break;
+        let baseVp: ReturnType<PDFPageProxy['getViewport']> | null = null;
+        let pageW = 0;
+        let pageH = 0;
 
-        const baseVp = page.getViewport({ scale: 1 });
-        const pageW = baseVp.width;
-        const pageH = baseVp.height;
+        if (activePdfDoc) {
+          if (isPdfDocDestroyed(activePdfDoc)) {
+            activePdfDoc = null;
+            if (!pdfiumAvailable) break;
+          } else {
+            page = await activePdfDoc.getPage(pageNum);
+            if (signal?.aborted) break;
+            baseVp = page.getViewport({ scale: 1 });
+            pageW = baseVp.width;
+            pageH = baseVp.height;
+          }
+        }
+
+        if (!page) {
+          if (!pdfiumAvailable) break;
+          const cachedDim = resolveCachedPageDimensions(pageNum);
+          if (!cachedDim) {
+            continue;
+          }
+          pageW = cachedDim.width;
+          pageH = cachedDim.height;
+        }
+
         const sidebarLeftPt = resolveCachedSidebarLeftBoundary(
           tabId,
           revision,
@@ -3029,26 +3226,28 @@ export async function runNeighborGuidedTitleBlockOcr(
 
         let pageChanged = false;
 
-        // Tier 2: Page Annotations (FreeText / Widget inside title-block region)
-        const annotMeta = await extractSheetMetaFromPageAnnotations(
-          page,
-          pageNum,
-          baseVp,
-          pageW,
-          pageH,
-          sidebarLeftPt,
-          entry.boilerplateStrings,
-          signal
-        );
-        if (signal?.aborted) break;
+        // Tier 2: Page Annotations (FreeText / Widget inside title-block region) — PDF.js only
+        if (page && baseVp) {
+          const annotMeta = await extractSheetMetaFromPageAnnotations(
+            page,
+            pageNum,
+            baseVp,
+            pageW,
+            pageH,
+            sidebarLeftPt,
+            entry.boilerplateStrings,
+            signal
+          );
+          if (signal?.aborted) break;
 
-        if (!resolvedSheetNumber && annotMeta.sheetNumber) {
-          resolvedSheetNumber = annotMeta.sheetNumber;
-          pageChanged = true;
-        }
-        if (!resolvedDescription && annotMeta.description) {
-          resolvedDescription = annotMeta.description;
-          pageChanged = true;
+          if (!resolvedSheetNumber && annotMeta.sheetNumber) {
+            resolvedSheetNumber = annotMeta.sheetNumber;
+            pageChanged = true;
+          }
+          if (!resolvedDescription && annotMeta.description) {
+            resolvedDescription = annotMeta.description;
+            pageChanged = true;
+          }
         }
 
         // Tier 3: Neighbor-Guided Cropped Title-Block OCR for any field still missing
@@ -3072,6 +3271,11 @@ export async function runNeighborGuidedTitleBlockOcr(
             );
             const ocrRes = await renderAndOcrTitleBlockBox({
               page,
+              tabId,
+              revision,
+              pageNumber: pageNum,
+              pageW,
+              pageH,
               cropBox: expanded,
               signal,
             });
@@ -3112,6 +3316,11 @@ export async function runNeighborGuidedTitleBlockOcr(
             );
             const ocrRes = await renderAndOcrTitleBlockBox({
               page,
+              tabId,
+              revision,
+              pageNumber: pageNum,
+              pageW,
+              pageH,
               cropBox: expanded,
               signal,
             });
@@ -3135,7 +3344,9 @@ export async function runNeighborGuidedTitleBlockOcr(
 
         if (!signal?.aborted) {
           entry.fallbackOcrCompletedPages.add(pageNum);
-          if (pageChanged) {
+          const gainedSheetNumber = Boolean(!currentMeta?.sheetNumber && resolvedSheetNumber);
+          const gainedDescription = Boolean(!currentMeta?.description && resolvedDescription);
+          if (pageChanged && (gainedSheetNumber || gainedDescription)) {
             entry.fallbackResolvedPages.add(pageNum);
             entry.metaByPage.set(pageNum, {
               pageNumber: pageNum,
@@ -3149,7 +3360,8 @@ export async function runNeighborGuidedTitleBlockOcr(
                   : 'none',
             });
             anyUpdated = true;
-            notifyBlueprintSubscribers(tabId, revision);
+            pendingNotifyCount += 1;
+            flushBatchedNotifications(false);
           }
         }
       } catch {
@@ -3170,6 +3382,7 @@ export async function runNeighborGuidedTitleBlockOcr(
       }
     }
   } finally {
+    flushBatchedNotifications(true);
     entry.fallbackOcrRunning = false;
   }
 
