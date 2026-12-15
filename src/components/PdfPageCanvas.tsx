@@ -156,6 +156,7 @@ import {
   type ColumnExtractedRowWithAtoms,
   type ColumnOrderMode,
   type ColumnTextAtom,
+  type ColumnVerticalGridLine,
 } from '../utils/columnSelect';
 import {
   getStrokeDashArray,
@@ -2428,6 +2429,7 @@ interface ColumnSelectionOverlayProps {
   }) => Promise<boolean>;
   onRunColumnOcr?: () => Promise<void>;
   getPageColumnAtoms?: () => ColumnTextAtom[];
+  verticalLines?: ColumnVerticalGridLine[];
   isRunningOcr?: boolean;
   onToast?: (msg: string) => void;
 }
@@ -2533,6 +2535,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     onCopyRich,
     onRunColumnOcr,
     getPageColumnAtoms,
+    verticalLines,
     isRunningOcr = false,
     onToast,
   }) => {
@@ -2882,6 +2885,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           boxId: resizingCol.colId,
           splitGroupId: resizingCol.splitGroupId,
           wholeWords: latestCopyOptionsRef.current.wholeWords,
+          verticalLines,
         });
         hasMoved = true;
 
@@ -2928,7 +2932,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         window.removeEventListener('pointerup', onPointerEnd);
         window.removeEventListener('pointercancel', onPointerEnd);
       };
-    }, [resizingCol, scale, pageWidthPt, pageHeightPt, onChangeSelection]);
+    }, [resizingCol, scale, pageWidthPt, pageHeightPt, verticalLines, onChangeSelection]);
 
     const copyOptionsSig = useMemo(
       () =>
@@ -3475,6 +3479,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
             boxId: col.id,
             splitGroupId: col.splitGroupId,
             wholeWords: nextWholeWords,
+            verticalLines,
           })
         );
         applyCopyOptionsChange(nextOpts, undefined, {
@@ -6328,6 +6333,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     }
     return out;
   }, [baseSnapTargets.vectorLines, detectedRasterLines, isBlueprintMode]);
+
+  const pageColumnVerticalLines = useMemo<ColumnVerticalGridLine[]>(
+    () =>
+      pageVerticalBarrierLines.map((vl) => ({
+        x: vl.x,
+        top: vl.y1,
+        bottom: vl.y2,
+      })),
+    [pageVerticalBarrierLines]
+  );
 
   useEffect(() => {
     if (pageVerticalBarrierLines.length === 0) return;
@@ -14444,7 +14459,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           const persistedCopyOpts = getColumnCopyOptions();
 
           if (dragMode === 'single') {
-            const box = extractColumnBoxFromRect(atoms, rectPt);
+            const box = extractColumnBoxFromRect(atoms, rectPt, {
+              verticalLines: pageColumnVerticalLines,
+            });
             const nextSelection: ColumnSelectionState = {
               pageNumber,
               mode: 'single',
@@ -14473,6 +14490,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               extractColumnBoxFromRect(atoms, sr, {
                 boxId: `col-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
                 splitGroupId,
+                verticalLines: pageColumnVerticalLines,
               })
             );
 
@@ -15960,7 +15978,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         baseSize.height,
         includeTextAnnots
       );
-      const mergedBox = extractColumnBoxFromRect(atoms, splitGroup.sourceRectPt);
+      const mergedBox = extractColumnBoxFromRect(atoms, splitGroup.sourceRectPt, {
+        verticalLines: pageColumnVerticalLines,
+      });
       const splitIdSet = new Set(splitGroup.boxIds);
 
       onChangeColumnSelection?.((prev) => {
@@ -15988,6 +16008,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     textSelectIncludeTextAnnots,
     baseSize.width,
     baseSize.height,
+    pageColumnVerticalLines,
     onChangeColumnSelection,
     onColumnSelectionToast,
   ]);
@@ -16042,6 +16063,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       const reextracted = extractColumnBoxFromRect(atoms, col.rectPt, {
         boxId: col.id,
         splitGroupId: col.splitGroupId,
+        verticalLines: pageColumnVerticalLines,
       });
       if (reextracted.rows.length === col.rows.length) {
         return {
@@ -16079,6 +16101,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               ...((fresh.rightPt ?? oldWithAtoms.rightPt) !== undefined
                 ? { rightPt: fresh.rightPt ?? oldWithAtoms.rightPt }
                 : {}),
+              ...(typeof (fresh.isSpilloverRow ?? oldWithAtoms.isSpilloverRow) === 'boolean'
+                ? { isSpilloverRow: fresh.isSpilloverRow ?? oldWithAtoms.isSpilloverRow }
+                : {}),
+              ...(fresh.spilloverReason ?? oldWithAtoms.spilloverReason
+                ? { spilloverReason: fresh.spilloverReason ?? oldWithAtoms.spilloverReason }
+                : {}),
             };
             return nextRow;
           }),
@@ -16109,6 +16137,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     textSelectIncludeTextAnnots,
     baseSize.width,
     baseSize.height,
+    pageColumnVerticalLines,
     onChangeColumnSelection,
   ]);
 
@@ -16205,6 +16234,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const extracted = extractColumnBoxFromRect(ocrAtoms, col.rectPt, {
           boxId: col.id,
           splitGroupId: col.splitGroupId,
+          verticalLines: pageColumnVerticalLines,
         });
         ocrColumns.push(extracted);
       }
@@ -16265,6 +16295,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     pdfDoc,
     baseSize.width,
     baseSize.height,
+    pageColumnVerticalLines,
     onChangeColumnSelection,
     onColumnSelectionToast,
   ]);
@@ -22809,6 +22840,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             onCopyRich={handleCopyRichColumnSelection}
             onRunColumnOcr={handleRunColumnOcr}
             getPageColumnAtoms={getPageColumnAtoms}
+            verticalLines={pageColumnVerticalLines}
             isRunningOcr={isRunningColumnOcr}
             onToast={onColumnSelectionToast}
           />
