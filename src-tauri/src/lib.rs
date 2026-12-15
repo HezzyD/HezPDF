@@ -1788,6 +1788,15 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     };
   }
 
+  async function pickSavePathDialog(options) {
+    const opts = options || {};
+    const picked = await tauriInvoke('desktop_pick_save_path_dialog', {
+      defaultName: typeof opts.defaultName === 'string' ? opts.defaultName : '',
+      defaultDir: opts.defaultDir || null,
+    });
+    return picked || null;
+  }
+
   async function pickFolderDialog(options) {
     const opts = options || {};
     return await tauriInvoke('desktop_pick_folder_dialog', {
@@ -2592,6 +2601,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     readFileFromPath,
     saveFileInPlace,
     saveFileAsDialog,
+    pickSavePathDialog,
     pickFolderDialog,
     writeFilesToFolder,
     revealInExplorer,
@@ -2832,6 +2842,7 @@ pub fn run() {
             desktop_fs::desktop_read_file_bytes,
             desktop_fs::desktop_write_file_bytes,
             desktop_fs::desktop_save_file_as_dialog,
+            desktop_fs::desktop_pick_save_path_dialog,
             desktop_fs::desktop_pick_folder_dialog,
             desktop_fs::desktop_reveal_in_explorer,
             desktop_fs::desktop_rename_file,

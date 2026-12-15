@@ -1,6 +1,29 @@
+use serde::Serialize;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
+
+/// Result returned by `desktop_pick_save_path_dialog`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickedSavePath {
+    pub file_path: String,
+    pub file_name: String,
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_windows_explorer_path(raw: &str) -> String {
+    let normalized = raw.trim().replace('/', r"\");
+    if let Some(rest) = normalized.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        normalized
+    }
+}
 
 /// Converts a Tauri dialog `FilePath` into a UTF-8 `String`.
 fn file_path_to_string(fp: FilePath) -> Result<String, String> {
@@ -51,10 +74,12 @@ fn percent_decode(input: &str) -> Result<String, String> {
 #[tauri::command]
 pub async fn desktop_open_file_dialog(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     multiple: bool,
     default_dir: Option<String>,
 ) -> Result<Vec<String>, String> {
     let builder = apply_default_dir(app.dialog().file(), default_dir)
+        .set_parent(&window)
         .add_filter("PDF & HezPDF Files", &["pdf", "hez"]);
 
     if multiple {
@@ -133,10 +158,12 @@ pub async fn desktop_write_file_bytes(request: tauri::ipc::Request<'_>) -> Resul
 #[tauri::command]
 pub async fn desktop_save_file_as_dialog(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     default_name: String,
     default_dir: Option<String>,
 ) -> Result<Option<String>, String> {
     let builder = apply_default_dir(app.dialog().file(), default_dir)
+        .set_parent(&window)
         .add_filter("PDF Document", &["pdf"])
         .set_file_name(&default_name);
 
@@ -155,14 +182,53 @@ pub async fn desktop_save_file_as_dialog(
     }
 }
 
+/// Opens a lightweight native Save As dialog for PDF documents and returns only the chosen path and file name.
+#[tauri::command]
+pub async fn desktop_pick_save_path_dialog(
+    window: tauri::WebviewWindow,
+    default_name: String,
+    default_dir: Option<String>,
+) -> Result<Option<PickedSavePath>, String> {
+    let builder = apply_default_dir(window.dialog().file(), default_dir)
+        .set_parent(&window)
+        .add_filter("PDF Document", &["pdf"])
+        .set_file_name(&default_name);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.save_file(move |path| {
+        let _ = tx.send(path);
+    });
+
+    let path = rx
+        .await
+        .map_err(|_| "Save file dialog closed unexpectedly".to_string())?;
+
+    match path {
+        Some(path) => {
+            let file_path = file_path_to_string(path)?;
+            let file_name = Path::new(&file_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| file_path.clone());
+            Ok(Some(PickedSavePath {
+                file_path,
+                file_name,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Opens a native folder picker dialog.
 #[tauri::command]
 pub async fn desktop_pick_folder_dialog(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     default_dir: Option<String>,
     title: Option<String>,
 ) -> Result<Option<String>, String> {
-    let mut builder = apply_default_dir(app.dialog().file(), default_dir);
+    let mut builder = apply_default_dir(app.dialog().file(), default_dir).set_parent(&window);
     if let Some(t) = title {
         builder = builder.set_title(&t);
     }
@@ -185,18 +251,25 @@ pub async fn desktop_pick_folder_dialog(
 /// Reveals a file or directory in the OS file manager.
 #[tauri::command]
 pub fn desktop_reveal_in_explorer(path: String) -> Result<(), String> {
-    let target = Path::new(&path);
-
     #[cfg(target_os = "windows")]
     {
-        if target.exists() {
+        let clean_path = normalize_windows_explorer_path(&path);
+        let target = Path::new(&clean_path);
+
+        if target.is_dir() {
             Command::new("explorer")
-                .arg(format!("/select,{path}"))
+                .arg(&clean_path)
+                .spawn()
+                .map_err(|e| format!("Failed to launch explorer: {e}"))?;
+        } else if target.is_file() || target.exists() {
+            Command::new("explorer")
+                .raw_arg(format!("/select,\"{clean_path}\""))
                 .spawn()
                 .map_err(|e| format!("Failed to launch explorer: {e}"))?;
         } else if let Some(parent) = target.parent().filter(|p| p.exists()) {
+            let clean_parent = normalize_windows_explorer_path(&parent.to_string_lossy());
             Command::new("explorer")
-                .arg(parent)
+                .arg(&clean_parent)
                 .spawn()
                 .map_err(|e| format!("Failed to open parent directory in explorer: {e}"))?;
         } else {
@@ -207,6 +280,7 @@ pub fn desktop_reveal_in_explorer(path: String) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
+        let target = Path::new(&path);
         if target.exists() {
             Command::new("open")
                 .arg("-R")
@@ -226,6 +300,7 @@ pub fn desktop_reveal_in_explorer(path: String) -> Result<(), String> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let target = Path::new(&path);
         let open_target = if target.is_dir() {
             target
         } else {
