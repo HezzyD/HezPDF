@@ -31,6 +31,7 @@ import { extractTabStateForStorage } from '../utils/workspacePersistence';
 import { PdfFlattenError, extractPdfPages } from '../utils/pdfOperations';
 import { normalizeImportedPageGroups, remapRecordOnPageMap } from '../utils/pageGroups';
 import {
+  type NativeDialogOverlayState,
   dirnameFromPath,
   getDesktopBridge,
   stageTransferBytesForWindowHandoff,
@@ -146,6 +147,7 @@ export interface UseSaveExportAndEmailParams {
     tabId: string | null,
     actionLabel: string
   ) => Promise<Uint8Array | null>;
+  setNativeDialogOverlay?: React.Dispatch<React.SetStateAction<NativeDialogOverlayState>>;
   showToast: (msg: string, action?: { label: string; onClick: () => void } | null) => void;
 }
 
@@ -219,6 +221,7 @@ export function useSaveExportAndEmail({
   persistTabFilePath,
   markTabClean,
   awaitTabSanitizationIfPending,
+  setNativeDialogOverlay,
   showToast,
 }: UseSaveExportAndEmailParams) {
   // Download helper
@@ -705,6 +708,64 @@ export function useSaveExportAndEmail({
       }
 
       // 2. Native desktop Save As dialog for untitled / pathless tabs
+      if (desktop?.pickSavePathDialog && desktop?.saveFileInPlace) {
+        setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+        try {
+          const pickPromise = desktop.pickSavePathDialog({
+            defaultName: suggestedName,
+            defaultDir: dirnameFromPath(tab.filePath),
+          });
+          const buildPromise = (async () => {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            const built = await buildExportPdfBytesForTab(
+              tab,
+              suggestedName,
+              stepLogs,
+              workingBytes
+            );
+            return { ok: true as const, value: built };
+          })().catch((error: unknown) => ({ ok: false as const, error }));
+
+          const picked = await pickPromise;
+          if (!picked) {
+            // User cancelled Save As — abort closing and keep window open
+            return false;
+          }
+          setNativeDialogOverlay?.({ kind: 'save-as', phase: 'writing' });
+          const buildResult = await buildPromise;
+          if (!buildResult.ok) {
+            throw buildResult.error;
+          }
+          await desktop.saveFileInPlace(picked.filePath, buildResult.value.outBytes);
+          const nextName = picked.fileName || suggestedName;
+          const now = Date.now();
+          if (activeDocTabIdRef.current === tab.id) {
+            fileNameRef.current = nextName;
+            setFileName(nextName);
+          }
+          persistTabFilePath(tab.id, picked.filePath);
+          setDocTabs((prevTabs) => {
+            const nextTabs = prevTabs.map((t) => {
+              if (t.id !== tab.id) return t;
+              const updated: PdfDocumentTab = {
+                ...t,
+                fileName: nextName,
+                filePath: picked.filePath,
+                updatedAt: now,
+              };
+              void savePersistedTabState(extractTabStateForStorage(updated));
+              return updated;
+            });
+            docTabsRef.current = nextTabs;
+            return nextTabs;
+          });
+          markTabClean(tab.id, cleanSnapshot);
+          return true;
+        } finally {
+          setNativeDialogOverlay?.(null);
+        }
+      }
+
       if (desktop?.saveFileAsDialog) {
         const { outBytes } = await buildExportPdfBytesForTab(
           tab,
@@ -712,11 +773,17 @@ export function useSaveExportAndEmail({
           stepLogs,
           workingBytes
         );
-        const savedResult = await desktop.saveFileAsDialog({
-          defaultName: suggestedName,
-          defaultDir: dirnameFromPath(tab.filePath),
-          bytes: outBytes,
-        });
+        setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+        let savedResult: { path: string; name: string } | null = null;
+        try {
+          savedResult = await desktop.saveFileAsDialog({
+            defaultName: suggestedName,
+            defaultDir: dirnameFromPath(tab.filePath),
+            bytes: outBytes,
+          });
+        } finally {
+          setNativeDialogOverlay?.(null);
+        }
         if (!savedResult) {
           // User cancelled Save As — abort closing and keep window open
           return false;
@@ -957,7 +1024,106 @@ export function useSaveExportAndEmail({
     const tabId = activeDocTabId;
     const desktop = getDesktopBridge();
 
-    // Native desktop Save As path (progressive enhancement)
+    // Native desktop Save As path with parallel background PDF build
+    if (desktop?.pickSavePathDialog && desktop?.saveFileInPlace) {
+      setIsBusy(true);
+      const stepLogs: string[] = [];
+      const activeTab = docTabsRef.current.find((t) => t.id === tabId);
+      const defaultDir = dirnameFromPath(activeTab?.filePath);
+      setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+      try {
+        stepLogs.push(
+          `[${new Date().toISOString()}] Opening native Save As path picker (${suggestedName})`
+        );
+        const pickPromise = desktop.pickSavePathDialog({
+          defaultName: suggestedName,
+          defaultDir,
+        });
+        const buildPromise = (async () => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+          if (!freshBytes) return { ok: true as const, value: null };
+          const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
+          const tabSnapshot = snapshotTabs.find((t) => t.id === tabId);
+          const built = tabSnapshot
+            ? await buildExportPdfBytesForTab(
+                tabSnapshot,
+                suggestedName,
+                stepLogs,
+                freshBytes,
+                options
+              )
+            : await buildExportPdfBytes(suggestedName, stepLogs, freshBytes, options);
+          return { ok: true as const, value: built };
+        })().catch((error: unknown) => ({ ok: false as const, error }));
+
+        const picked = await pickPromise;
+        if (!picked) {
+          return { saved: false };
+        }
+        setNativeDialogOverlay?.({ kind: 'save-as', phase: 'writing' });
+        const buildResult = await buildPromise;
+        if (!buildResult.ok) {
+          throw buildResult.error;
+        }
+        if (!buildResult.value) {
+          return { saved: false };
+        }
+        const { outBytes, sanitizationSummary, flattenFormFields } = buildResult.value;
+        stepLogs.push(
+          `[${new Date().toISOString()}] Writing PDF to picked Save As path (${picked.filePath})`
+        );
+        await desktop.saveFileInPlace(picked.filePath, outBytes);
+
+        const nextName = picked.fileName || suggestedName;
+        const now = Date.now();
+        if (activeDocTabIdRef.current === tabId) {
+          fileNameRef.current = nextName;
+          setFileName(nextName);
+        }
+        persistTabFilePath(tabId, picked.filePath);
+        setDocTabs((prevTabs) => {
+          const nextTabs = prevTabs.map((t) => {
+            if (t.id !== tabId) return t;
+            const updated: PdfDocumentTab = {
+              ...t,
+              fileName: nextName,
+              filePath: picked.filePath,
+              updatedAt: now,
+            };
+            void savePersistedTabState(extractTabStateForStorage(updated));
+            return updated;
+          });
+          docTabsRef.current = nextTabs;
+          return nextTabs;
+        });
+        markTabClean(tabId);
+        notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary, flattenFormFields);
+        return {
+          saved: true,
+          fileName: nextName,
+          filePath: picked.filePath,
+          savedBytes: outBytes,
+        };
+      } catch (err) {
+        console.error(err);
+        setExportDiagnostic(
+          buildExportDiagnosticReport('export-pdf', err, stepLogs, {
+            fileName: fileName || 'document.pdf',
+            pageCount: numPages,
+            pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+            annotations,
+          })
+        );
+        showToast('Failed to save PDF — opened diagnostic report.');
+        return { saved: false };
+      } finally {
+        setNativeDialogOverlay?.(null);
+        setIsBusy(false);
+      }
+    }
+
+    // Native desktop Save As fallback path (progressive enhancement)
     if (desktop?.saveFileAsDialog) {
       setIsBusy(true);
       const stepLogs: string[] = [];
@@ -972,11 +1138,17 @@ export function useSaveExportAndEmail({
         );
         const activeTab = docTabsRef.current.find((t) => t.id === tabId);
         stepLogs.push(`[${new Date().toISOString()}] Opening native Save As dialog (${suggestedName})`);
-        const savedResult = await desktop.saveFileAsDialog({
-          defaultName: suggestedName,
-          defaultDir: dirnameFromPath(activeTab?.filePath),
-          bytes: outBytes,
-        });
+        setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+        let savedResult: { path: string; name: string } | null = null;
+        try {
+          savedResult = await desktop.saveFileAsDialog({
+            defaultName: suggestedName,
+            defaultDir: dirnameFromPath(activeTab?.filePath),
+            bytes: outBytes,
+          });
+        } finally {
+          setNativeDialogOverlay?.(null);
+        }
         if (!savedResult) {
           return { saved: false };
         }
@@ -1023,6 +1195,7 @@ export function useSaveExportAndEmail({
         showToast('Failed to save PDF — opened diagnostic report.');
         return { saved: false };
       } finally {
+        setNativeDialogOverlay?.(null);
         setIsBusy(false);
       }
     }
@@ -1437,11 +1610,17 @@ export function useSaveExportAndEmail({
             };
           }
           if (desktop?.saveFileAsDialog) {
-            const savedResult = await desktop.saveFileAsDialog({
-              defaultName: safeName,
-              defaultDir: resolvedDir,
-              bytes: outBytes,
-            });
+            setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+            let savedResult: { path: string; name: string } | null = null;
+            try {
+              savedResult = await desktop.saveFileAsDialog({
+                defaultName: safeName,
+                defaultDir: resolvedDir,
+                bytes: outBytes,
+              });
+            } finally {
+              setNativeDialogOverlay?.(null);
+            }
             if (!savedResult) return { saved: false };
             const copyName = savedResult.name || safeName;
             notifyExportSanitizationAndToast('Saved', copyName, sanitizationSummary);
@@ -1525,11 +1704,17 @@ export function useSaveExportAndEmail({
         // Mode 5: Save As (opens dialog, switches open HezPDF tab to new saved file path and name)
         const { outBytes, sanitizationSummary } = await buildForName(safeName);
         if (desktop?.saveFileAsDialog) {
-          const savedResult = await desktop.saveFileAsDialog({
-            defaultName: safeName,
-            defaultDir: targetDir || dirnameFromPath(tabObj?.filePath),
-            bytes: outBytes,
-          });
+          setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+          let savedResult: { path: string; name: string } | null = null;
+          try {
+            savedResult = await desktop.saveFileAsDialog({
+              defaultName: safeName,
+              defaultDir: targetDir || dirnameFromPath(tabObj?.filePath),
+              bytes: outBytes,
+            });
+          } finally {
+            setNativeDialogOverlay?.(null);
+          }
           if (!savedResult) return { saved: false };
           const nextName = savedResult.name || safeName;
           updateTabIdentity(nextName, savedResult.path, cleanSnapshot);
@@ -1611,11 +1796,17 @@ export function useSaveExportAndEmail({
         }
 
         if (desktop?.saveFileAsDialog) {
-          const savedResult = await desktop.saveFileAsDialog({
-            defaultName: safeName,
-            defaultDir: resolvedDir,
-            bytes: exportBytes,
-          });
+          setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+          let savedResult: { path: string; name: string } | null = null;
+          try {
+            savedResult = await desktop.saveFileAsDialog({
+              defaultName: safeName,
+              defaultDir: resolvedDir,
+              bytes: exportBytes,
+            });
+          } finally {
+            setNativeDialogOverlay?.(null);
+          }
           if (!savedResult) return null;
           const finalName = savedResult.name || safeName;
           showToast(`Saved ${finalName}`);
@@ -1700,11 +1891,17 @@ export function useSaveExportAndEmail({
 
       try {
         if (desktop?.saveFileAsDialog) {
-          const savedResult = await desktop.saveFileAsDialog({
-            defaultName: suggestedFileName,
-            defaultDir: defaultDir || dirnameFromPath(activeTab?.filePath),
-            bytes: compressedBytes,
-          });
+          setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+          let savedResult: { path: string; name: string } | null = null;
+          try {
+            savedResult = await desktop.saveFileAsDialog({
+              defaultName: suggestedFileName,
+              defaultDir: defaultDir || dirnameFromPath(activeTab?.filePath),
+              bytes: compressedBytes,
+            });
+          } finally {
+            setNativeDialogOverlay?.(null);
+          }
           if (!savedResult) {
             return false;
           }
@@ -1811,7 +2008,10 @@ export function useSaveExportAndEmail({
     }
 
     // On desktop without a filePath yet (e.g. extracted/untitled tab), route straight to Save As
-    if (desktop?.saveFileAsDialog && !activeTab?.filePath) {
+    if (
+      (desktop?.saveFileAsDialog || (desktop?.pickSavePathDialog && desktop?.saveFileInPlace)) &&
+      !activeTab?.filePath
+    ) {
       return handleSaveAsPdf(options);
     }
 
@@ -1910,14 +2110,80 @@ export function useSaveExportAndEmail({
         pageQueues: tab.pageQueues || [],
       };
 
+      if (desktop?.pickSavePathDialog && desktop?.saveFileInPlace) {
+        setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+        try {
+          const pickPromise = desktop.pickSavePathDialog({
+            defaultName: suggestedName,
+            defaultDir: dirnameFromPath(tab.filePath),
+          });
+          const buildPromise = (async () => {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            const built = await buildExportPdfBytesForTab(
+              tab,
+              suggestedName,
+              stepLogs,
+              workingBytes
+            );
+            return { ok: true as const, value: built };
+          })().catch((error: unknown) => ({ ok: false as const, error }));
+
+          const picked = await pickPromise;
+          if (!picked) {
+            return { saved: false };
+          }
+          setNativeDialogOverlay?.({ kind: 'save-as', phase: 'writing' });
+          const buildResult = await buildPromise;
+          if (!buildResult.ok) {
+            throw buildResult.error;
+          }
+          const { outBytes, sanitizationSummary, flattenFormFields } = buildResult.value;
+          await desktop.saveFileInPlace(picked.filePath, outBytes);
+          const nextName = picked.fileName || suggestedName;
+          const now = Date.now();
+          persistTabFilePath(tab.id, picked.filePath);
+          setDocTabs((prevTabs) => {
+            const nextTabs = prevTabs.map((t) => {
+              if (t.id !== tab.id) return t;
+              const updated: PdfDocumentTab = {
+                ...t,
+                fileName: nextName,
+                filePath: picked.filePath,
+                updatedAt: now,
+              };
+              void savePersistedTabState(extractTabStateForStorage(updated));
+              return updated;
+            });
+            docTabsRef.current = nextTabs;
+            return nextTabs;
+          });
+          markTabClean(tab.id, cleanSnapshot);
+          notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary, flattenFormFields);
+          return {
+            saved: true,
+            fileName: nextName,
+            filePath: picked.filePath,
+            savedBytes: outBytes,
+          };
+        } finally {
+          setNativeDialogOverlay?.(null);
+        }
+      }
+
       if (desktop?.saveFileAsDialog) {
         const { outBytes, sanitizationSummary, flattenFormFields } =
           await buildExportPdfBytesForTab(tab, suggestedName, stepLogs, workingBytes);
-        const savedResult = await desktop.saveFileAsDialog({
-          defaultName: suggestedName,
-          defaultDir: dirnameFromPath(tab.filePath),
-          bytes: outBytes,
-        });
+        setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+        let savedResult: { path: string; name: string } | null = null;
+        try {
+          savedResult = await desktop.saveFileAsDialog({
+            defaultName: suggestedName,
+            defaultDir: dirnameFromPath(tab.filePath),
+            bytes: outBytes,
+          });
+        } finally {
+          setNativeDialogOverlay?.(null);
+        }
         if (!savedResult) {
           return { saved: false };
         }

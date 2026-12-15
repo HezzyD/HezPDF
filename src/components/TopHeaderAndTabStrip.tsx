@@ -447,6 +447,8 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     });
   };
 
+  const isFormMode = viewMode === 'form';
+
   return (
     <>
       {/* 1. TOP BAR WITH QUICK ACCESS TOOLBAR & MULTI-PDF TAB STRIP */}
@@ -479,7 +481,11 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
             onClick={() => void handleSavePdf()}
             title="Save (Ctrl+S)"
             aria-label="Save"
-            className="flex items-center justify-center w-[26px] h-[26px] p-0.5 rounded text-slate-200 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-40 disabled:hover:bg-transparent shrink-0"
+            className={`flex items-center justify-center w-[26px] h-[26px] p-0.5 rounded transition-colors disabled:opacity-40 disabled:hover:bg-transparent shrink-0 ${
+              isFormMode
+                ? 'text-indigo-200 hover:bg-indigo-600/35 hover:text-indigo-100'
+                : 'text-slate-200 hover:bg-slate-800 hover:text-white'
+            }`}
           >
             <Save className="w-[18px] h-[18px]" />
           </button>
@@ -494,7 +500,11 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
             onClick={() => void handleSaveAsPdf()}
             title="Save As (Ctrl+Shift+S)"
             aria-label="Save As"
-            className="flex items-center justify-center w-[26px] h-[26px] p-0.5 rounded text-slate-200 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-40 disabled:hover:bg-transparent shrink-0"
+            className={`flex items-center justify-center w-[26px] h-[26px] p-0.5 rounded transition-colors disabled:opacity-40 disabled:hover:bg-transparent shrink-0 ${
+              isFormMode
+                ? 'text-indigo-200 hover:bg-indigo-600/35 hover:text-indigo-100'
+                : 'text-slate-200 hover:bg-slate-800 hover:text-white'
+            }`}
           >
             <svg
               viewBox="0 0 24 24"
