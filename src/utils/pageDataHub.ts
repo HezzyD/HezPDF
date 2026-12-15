@@ -2,6 +2,11 @@ import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import { getDesktopBridge, type DesktopPageTextResult } from './desktopBridge';
 import { pageRenderCache } from './pageRenderCache';
+import {
+  segmentAndOrderPageTextItems,
+  type LayoutTextItemInput,
+  type VerticalBarrierLine,
+} from './ocrTextLayout';
 
 /**
  * Plain-data universal text item extracted once per page and shared across
@@ -33,6 +38,10 @@ export interface UniversalTextItem {
   isItalic?: boolean;
   /** Hex string like #DC2626; undefined when default black or not yet hydrated */
   color?: string;
+  /** Original PDF content-stream index preserved when items are reordered into reading order */
+  streamIndex?: number;
+  /** Segmented layout block identifier assigned when reading-order segmentation runs */
+  layoutBlockId?: number;
 }
 
 export interface UniversalTextStyle {
@@ -52,6 +61,8 @@ export interface PageUniversalData {
   textStyles?: Record<string, UniversalTextStyle>;
   colorsHydrated?: boolean;
   isTitleBlockOnly?: boolean;
+  layoutSegmented?: boolean;
+  layoutVerticalFingerprint?: string;
 }
 
 export interface PageDataHubProgress {
@@ -90,6 +101,265 @@ const inFlightOpLists = new Map<string, Promise<PDFOperatorListResult | null>>()
 const inFlightDesktopText = new Map<string, Promise<PageUniversalData | null>>();
 /** Compact per-page image triage cache keyed by `${tabId}:${revision}:${pageNumber}` */
 const hasImagesByPage = new Map<string, boolean>();
+/** Cached vertical vector/raster barrier lines per page keyed by `${tabId}:${revision}:${pageNumber}` */
+const verticalLinesByPage = new Map<string, VerticalBarrierLine[]>();
+
+function computeVerticalLinesFingerprint(lines: VerticalBarrierLine[] | undefined): string {
+  if (!lines || lines.length === 0) return '0';
+  const first = lines[0];
+  const last = lines[lines.length - 1];
+  const mid = lines[lines.length >> 1];
+  return `${lines.length}:${Math.round(first.x)},${Math.round(first.y1)},${Math.round(first.y2)}|${Math.round(mid.x)},${Math.round(mid.y1)}|${Math.round(last.x)},${Math.round(last.y2)}`;
+}
+
+function normalizePageTextItemsReadingOrder(
+  items: UniversalTextItem[],
+  pageW: number,
+  pageH: number,
+  verticalLines?: VerticalBarrierLine[]
+): { items: UniversalTextItem[]; segmented: boolean } {
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].streamIndex === undefined) {
+      items[i].streamIndex = i;
+    }
+  }
+
+  if (items.length <= 1 || pageW <= 0 || pageH <= 0) {
+    return { items, segmented: false };
+  }
+
+  const hasBarriers = Boolean(verticalLines && verticalLines.length > 0);
+  const isLargeFormatBlueprint = Math.max(pageW, pageH) > 1020;
+
+  // Fast path: detect already-ordered simple single-column prose pages on standard paper sizes
+  // so we skip segmentation overhead entirely when there is no out-of-order stream, multi-column gutter,
+  // or vertical barrier splitting rows.
+  if (!isLargeFormatBlueprint) {
+    let backwardYJumps = 0;
+    let backwardXJumps = 0;
+    let wideIntraRowGaps = 0;
+    let barrierSplits = 0;
+    let hasRotatedMix = false;
+    let sawHorizontal = false;
+    let prevTop = -Infinity;
+    let prevX = -Infinity;
+    let prevRight = -Infinity;
+    let prevH = 10;
+
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it.str || it.str.trim().length === 0) continue;
+      const angleDeg = Number.isFinite(it.angleDeg) ? it.angleDeg : 0;
+      const isRotated = Math.abs(angleDeg) > 25 && Math.abs(Math.abs(angleDeg) - 180) > 25;
+      if (isRotated) {
+        if (sawHorizontal) hasRotatedMix = true;
+        continue;
+      }
+      sawHorizontal = true;
+
+      const fontH = Math.max(4, it.height || it.fontSizePt || 10);
+      const top = it.y - fontH * 0.85;
+      const visualW = Math.max(
+        1,
+        it.rawWidth > 0 ? it.rawWidth : it.width > 0 ? it.width : it.str.length * fontH * 0.52
+      );
+      const refH = Math.max(prevH, fontH, 4);
+
+      if (prevTop > -Infinity) {
+        const dy = top - prevTop;
+        if (dy < -refH * 1.5) {
+          backwardYJumps++;
+          if (backwardYJumps >= 2) break;
+        } else if (Math.abs(dy) <= refH * 0.55) {
+          if (it.x < prevX - refH * 1.5) {
+            backwardXJumps++;
+            if (backwardXJumps >= 2) break;
+          } else {
+            const gap = it.x - prevRight;
+            if (gap > refH * 2.8) {
+              wideIntraRowGaps++;
+            }
+            if (hasBarriers && verticalLines && gap >= -2) {
+              const rowCy = top + fontH * 0.5;
+              for (let b = 0; b < verticalLines.length; b++) {
+                const vl = verticalLines[b];
+                if (
+                  vl.x >= prevRight - 2 &&
+                  vl.x <= it.x + 2 &&
+                  vl.x > prevX &&
+                  vl.x < it.x + visualW &&
+                  vl.y1 <= rowCy &&
+                  vl.y2 >= rowCy
+                ) {
+                  barrierSplits++;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      prevTop = top;
+      prevX = it.x;
+      prevRight = it.x + visualW;
+      prevH = fontH;
+    }
+
+    const needsSegmentation =
+      backwardYJumps >= 2 ||
+      backwardXJumps >= 2 ||
+      wideIntraRowGaps >= 2 ||
+      barrierSplits >= 1 ||
+      hasRotatedMix;
+
+    if (!needsSegmentation) {
+      return { items, segmented: false };
+    }
+  }
+
+  const layoutInputs: LayoutTextItemInput<UniversalTextItem>[] = new Array(items.length);
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const angleDeg = Number.isFinite(it.angleDeg) ? it.angleDeg : 0;
+    const isRotated = Math.abs(angleDeg) > 1;
+    const fontH = Math.max(4, isRotated && it.fontSizePt > 0 ? it.fontSizePt : it.height || 10);
+    const visualW = Math.max(
+      1,
+      it.rawWidth > 0 ? it.rawWidth : it.width > 0 ? it.width : it.str.length * fontH * 0.52
+    );
+    const isVertical = Math.abs(Math.abs(angleDeg) - 90) <= 45;
+
+    let boxX: number;
+    let boxY: number;
+    let boxW: number;
+    let boxH: number;
+    if (isVertical) {
+      boxX = angleDeg < 0 ? it.x - fontH : it.x;
+      boxY = angleDeg < 0 ? it.y - visualW : it.y;
+      boxW = fontH;
+      boxH = visualW;
+    } else {
+      boxX = it.x;
+      boxY = it.y - fontH * 0.85;
+      boxW = visualW;
+      boxH = fontH;
+    }
+
+    layoutInputs[i] = {
+      x: boxX,
+      y: boxY,
+      width: boxW,
+      height: boxH,
+      text: it.str,
+      angleDeg,
+      data: it,
+    };
+  }
+
+  const segmented = segmentAndOrderPageTextItems(layoutInputs, {
+    pageWidthPt: pageW,
+    pageHeightPt: pageH,
+    verticalLines,
+  });
+
+  if (segmented.items.length !== items.length) {
+    return { items, segmented: false };
+  }
+
+  const ordered: UniversalTextItem[] = new Array(segmented.items.length);
+  for (let i = 0; i < segmented.items.length; i++) {
+    const orig = segmented.items[i].data;
+    ordered[i] = {
+      ...orig,
+      hasEOL: segmented.itemIsLineEnd[i],
+      layoutBlockId: segmented.itemBlockIds[i],
+    };
+  }
+
+  return { items: ordered, segmented: true };
+}
+
+/**
+ * Registers vertical vector/raster barrier lines for a page and re-segments
+ * cached PageUniversalData text items if needed so Text Select & Ctrl+F stay
+ * aligned with vertical gridlines and table dividers.
+ */
+export function setPageVerticalBarrierLines(
+  tabId: string,
+  revision: number,
+  pageNumber: number,
+  verticalLines: VerticalBarrierLine[]
+): boolean {
+  if (!tabId || pageNumber < 1) return false;
+  const normalized: VerticalBarrierLine[] = [];
+  for (let i = 0; i < verticalLines.length; i++) {
+    const vl = verticalLines[i];
+    if (!vl || !Number.isFinite(vl.x) || !Number.isFinite(vl.y1) || !Number.isFinite(vl.y2)) {
+      continue;
+    }
+    const y1 = Math.min(vl.y1, vl.y2);
+    const y2 = Math.max(vl.y1, vl.y2);
+    if (y2 - y1 < 8) continue;
+    normalized.push({ x: vl.x, y1, y2 });
+  }
+  normalized.sort((a, b) => a.x - b.x || a.y1 - b.y1);
+
+  const pageKey = makePageKey(tabId, revision, pageNumber);
+  if (normalized.length > 0) {
+    verticalLinesByPage.set(pageKey, normalized);
+  } else {
+    verticalLinesByPage.delete(pageKey);
+  }
+
+  const existing = getPageUniversalData(tabId, revision, pageNumber);
+  if (!existing || existing.isTitleBlockOnly || existing.textItems.length <= 1) {
+    return false;
+  }
+
+  const fp = computeVerticalLinesFingerprint(normalized);
+  if (existing.layoutVerticalFingerprint === fp) {
+    return false;
+  }
+  if (normalized.length === 0 && !existing.layoutVerticalFingerprint) {
+    existing.layoutVerticalFingerprint = fp;
+    return false;
+  }
+
+  // Restore original PDF stream order before re-segmenting with the new vertical barrier lines
+  const baseOrder = [...existing.textItems].sort(
+    (a, b) => (a.streamIndex ?? 0) - (b.streamIndex ?? 0)
+  );
+  const { items: nextItems, segmented } = normalizePageTextItemsReadingOrder(
+    baseOrder,
+    existing.width,
+    existing.height,
+    normalized
+  );
+
+  let changed = nextItems.length !== existing.textItems.length;
+  if (!changed) {
+    for (let i = 0; i < nextItems.length; i++) {
+      if (
+        nextItems[i].streamIndex !== existing.textItems[i].streamIndex ||
+        nextItems[i].layoutBlockId !== existing.textItems[i].layoutBlockId ||
+        nextItems[i].hasEOL !== existing.textItems[i].hasEOL
+      ) {
+        changed = true;
+        break;
+      }
+    }
+  }
+
+  existing.layoutVerticalFingerprint = fp;
+  if (changed) {
+    existing.textItems = nextItems;
+    existing.layoutSegmented = segmented;
+    notifyDocSubscribers(tabId, revision);
+    return true;
+  }
+  return false;
+}
 
 function makeDocKey(tabId: string, revision: number): string {
   return `${tabId}:${revision}`;
@@ -171,6 +441,7 @@ export function hydratePageUniversalDataFromDesktop(
       hasEOL: Boolean(it.hasEOL),
       transform: [cosA, sinA, -sinA || 0, cosA, x, pageH - y],
       rawWidth: itemRawWidth,
+      streamIndex: i,
       ...(it.fontFamily ? { fontFamily: it.fontFamily } : {}),
       ...(it.isBold !== undefined ? { isBold: Boolean(it.isBold) } : {}),
       ...(it.isItalic !== undefined ? { isItalic: Boolean(it.isItalic) } : {}),
@@ -178,14 +449,25 @@ export function hydratePageUniversalDataFromDesktop(
     };
   }
 
+  const pageW = Number(raw.width) || 0;
+  const cachedVerticalLines = tabId
+    ? verticalLinesByPage.get(makePageKey(tabId, revision, raw.pageNumber))
+    : undefined;
+  const { items: orderedTextItems, segmented } = normalizePageTextItemsReadingOrder(
+    textItems,
+    pageW,
+    pageH,
+    cachedVerticalLines
+  );
+
   const nativeCharCount =
     typeof raw.nativeCharCount === 'number' && Number.isFinite(raw.nativeCharCount)
       ? raw.nativeCharCount
-      : textItems.reduce((sum, it) => sum + it.str.replace(/\s+/g, '').length, 0);
+      : orderedTextItems.reduce((sum, it) => sum + it.str.replace(/\s+/g, '').length, 0);
 
   const data: PageUniversalData = {
     pageNumber: raw.pageNumber,
-    width: Number(raw.width) || 0,
+    width: pageW,
     height: pageH,
     rotation: Number(raw.rotation) || 0,
     nativeCharCount,
@@ -193,8 +475,10 @@ export function hydratePageUniversalDataFromDesktop(
       typeof raw.hasNativeText === 'boolean'
         ? raw.hasNativeText
         : nativeCharCount >= NATIVE_TEXT_CHAR_THRESHOLD,
-    textItems,
+    textItems: orderedTextItems,
     colorsHydrated: Boolean(raw.colorsHydrated),
+    layoutSegmented: segmented,
+    layoutVerticalFingerprint: computeVerticalLinesFingerprint(cachedVerticalLines),
   };
 
   if (tabId) {
@@ -612,12 +896,24 @@ export async function buildPageUniversalData(
         hasEOL: Boolean('hasEOL' in item && item.hasEOL),
         transform: rawTransform,
         rawWidth,
+        streamIndex: textItems.length,
         ...(fontMeta.fontFamily ? { fontFamily: fontMeta.fontFamily } : {}),
         isBold: fontMeta.isBold,
         isItalic: fontMeta.isItalic,
       });
     }
   }
+
+  const cachedVerticalLines =
+    tabId !== undefined && revision !== undefined
+      ? verticalLinesByPage.get(makePageKey(tabId, revision, pageNumber))
+      : undefined;
+  const { items: orderedTextItems, segmented } = normalizePageTextItemsReadingOrder(
+    textItems,
+    pageW,
+    pageH,
+    cachedVerticalLines
+  );
 
   const data: PageUniversalData = {
     pageNumber,
@@ -626,9 +922,11 @@ export async function buildPageUniversalData(
     rotation,
     nativeCharCount,
     hasNativeText: nativeCharCount >= NATIVE_TEXT_CHAR_THRESHOLD,
-    textItems,
+    textItems: orderedTextItems,
     textStyles,
     colorsHydrated: false,
+    layoutSegmented: segmented,
+    layoutVerticalFingerprint: computeVerticalLinesFingerprint(cachedVerticalLines),
   };
 
   if (tabId !== undefined && revision !== undefined) {
@@ -1246,11 +1544,15 @@ export async function ensurePageTextColors(
   };
 
   // Align operator-list colors & faux-bold rendering mode onto pageData.textItems
+  // Always walk in original PDF content-stream order when items were reordered into reading order.
   let charCursor = 0;
   const useCharAlignment = opChars.length > 0;
+  const streamOrderedItems = pageData.layoutSegmented
+    ? [...pageData.textItems].sort((a, b) => (a.streamIndex ?? 0) - (b.streamIndex ?? 0))
+    : pageData.textItems;
 
-  for (let i = 0; i < pageData.textItems.length; i++) {
-    const item = pageData.textItems[i];
+  for (let i = 0; i < streamOrderedItems.length; i++) {
+    const item = streamOrderedItems[i];
 
     // Enrich font metadata now that commonObjs holds loaded font descriptors & flags
     if (item.fontName) {
@@ -1396,6 +1698,9 @@ export function clearPageDataHubTab(tabId: string): void {
   for (const key of Array.from(hasImagesByPage.keys())) {
     if (key.startsWith(prefix)) hasImagesByPage.delete(key);
   }
+  for (const key of Array.from(verticalLinesByPage.keys())) {
+    if (key.startsWith(prefix)) verticalLinesByPage.delete(key);
+  }
 }
 
 export function clearPageDataHubRevision(tabId: string, keepRevision: number): void {
@@ -1426,6 +1731,9 @@ export function clearPageDataHubRevision(tabId: string, keepRevision: number): v
   }
   for (const key of Array.from(hasImagesByPage.keys())) {
     if (key.startsWith(prefix) && !key.startsWith(keepPagePrefix)) hasImagesByPage.delete(key);
+  }
+  for (const key of Array.from(verticalLinesByPage.keys())) {
+    if (key.startsWith(prefix) && !key.startsWith(keepPagePrefix)) verticalLinesByPage.delete(key);
   }
 }
 
@@ -1482,6 +1790,9 @@ export function evictInactivePageDataHubTabs(activeTabId: string | null): number
     }
     for (const key of Array.from(hasImagesByPage.keys())) {
       if (key.startsWith(pagePrefix)) hasImagesByPage.delete(key);
+    }
+    for (const key of Array.from(verticalLinesByPage.keys())) {
+      if (key.startsWith(pagePrefix)) verticalLinesByPage.delete(key);
     }
   }
 

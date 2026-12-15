@@ -7,6 +7,153 @@ import type {
   PdfAnnotation,
 } from '../types/pdf';
 import type { UniversalTextItem } from './pageDataHub';
+import {
+  evaluateLineBoundary,
+  joinNormalizedOcrLines,
+  type NormalizedLineJoinInput,
+} from './ocrTextLayout';
+
+export type AreaSelectLineHandling = 'wrap' | 'no-blanks' | 'blanks';
+
+export interface ColumnCleanRules {
+  dropSpillover: boolean;
+  stripTrailingUnits: boolean;
+  stripCurrencyAndCommas: boolean;
+  convertAccountingParens: boolean;
+  fixDecimalSpaces: boolean;
+  fixOcrDigits: boolean;
+}
+
+export interface ColumnCopyOptions {
+  lineHandling: AreaSelectLineHandling;
+  cleanEnabled: boolean;
+  cleanRules: ColumnCleanRules;
+}
+
+export const DEFAULT_COLUMN_CLEAN_RULES: ColumnCleanRules = {
+  dropSpillover: true,
+  stripTrailingUnits: true,
+  stripCurrencyAndCommas: true,
+  convertAccountingParens: true,
+  fixDecimalSpaces: true,
+  fixOcrDigits: true,
+};
+
+export const DEFAULT_COLUMN_COPY_OPTIONS: ColumnCopyOptions = {
+  lineHandling: 'no-blanks',
+  cleanEnabled: true,
+  cleanRules: { ...DEFAULT_COLUMN_CLEAN_RULES },
+};
+
+const COLUMN_COPY_OPTIONS_STORAGE_KEY = 'hezpdf.areaSelectCopyOptions.v1';
+
+let cachedColumnCopyOptions: ColumnCopyOptions | null = null;
+
+function sanitizeColumnCopyOptions(raw: Partial<ColumnCopyOptions> | null | undefined): ColumnCopyOptions {
+  const lineHandling: AreaSelectLineHandling =
+    raw?.lineHandling === 'wrap' || raw?.lineHandling === 'blanks' || raw?.lineHandling === 'no-blanks'
+      ? raw.lineHandling
+      : DEFAULT_COLUMN_COPY_OPTIONS.lineHandling;
+  const cleanEnabled =
+    typeof raw?.cleanEnabled === 'boolean'
+      ? raw.cleanEnabled
+      : DEFAULT_COLUMN_COPY_OPTIONS.cleanEnabled;
+  const r = raw?.cleanRules;
+  const cleanRules: ColumnCleanRules = {
+    dropSpillover:
+      typeof r?.dropSpillover === 'boolean'
+        ? r.dropSpillover
+        : DEFAULT_COLUMN_CLEAN_RULES.dropSpillover,
+    stripTrailingUnits:
+      typeof r?.stripTrailingUnits === 'boolean'
+        ? r.stripTrailingUnits
+        : DEFAULT_COLUMN_CLEAN_RULES.stripTrailingUnits,
+    stripCurrencyAndCommas:
+      typeof r?.stripCurrencyAndCommas === 'boolean'
+        ? r.stripCurrencyAndCommas
+        : DEFAULT_COLUMN_CLEAN_RULES.stripCurrencyAndCommas,
+    convertAccountingParens:
+      typeof r?.convertAccountingParens === 'boolean'
+        ? r.convertAccountingParens
+        : DEFAULT_COLUMN_CLEAN_RULES.convertAccountingParens,
+    fixDecimalSpaces:
+      typeof r?.fixDecimalSpaces === 'boolean'
+        ? r.fixDecimalSpaces
+        : DEFAULT_COLUMN_CLEAN_RULES.fixDecimalSpaces,
+    fixOcrDigits:
+      typeof r?.fixOcrDigits === 'boolean'
+        ? r.fixOcrDigits
+        : DEFAULT_COLUMN_CLEAN_RULES.fixOcrDigits,
+  };
+  return { lineHandling, cleanEnabled, cleanRules };
+}
+
+export function getColumnCopyOptions(): ColumnCopyOptions {
+  if (cachedColumnCopyOptions) {
+    return {
+      lineHandling: cachedColumnCopyOptions.lineHandling,
+      cleanEnabled: cachedColumnCopyOptions.cleanEnabled,
+      cleanRules: { ...cachedColumnCopyOptions.cleanRules },
+    };
+  }
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const stored = window.localStorage.getItem(COLUMN_COPY_OPTIONS_STORAGE_KEY);
+      if (stored) {
+        const parsed = JSON.parse(stored) as Partial<ColumnCopyOptions>;
+        cachedColumnCopyOptions = sanitizeColumnCopyOptions(parsed);
+        return {
+          lineHandling: cachedColumnCopyOptions.lineHandling,
+          cleanEnabled: cachedColumnCopyOptions.cleanEnabled,
+          cleanRules: { ...cachedColumnCopyOptions.cleanRules },
+        };
+      }
+    }
+  } catch {
+    // Ignore storage read failure
+  }
+  cachedColumnCopyOptions = sanitizeColumnCopyOptions(DEFAULT_COLUMN_COPY_OPTIONS);
+  return {
+    lineHandling: cachedColumnCopyOptions.lineHandling,
+    cleanEnabled: cachedColumnCopyOptions.cleanEnabled,
+    cleanRules: { ...cachedColumnCopyOptions.cleanRules },
+  };
+}
+
+export function saveColumnCopyOptions(next: ColumnCopyOptions): ColumnCopyOptions {
+  const sanitized = sanitizeColumnCopyOptions(next);
+  cachedColumnCopyOptions = sanitized;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(COLUMN_COPY_OPTIONS_STORAGE_KEY, JSON.stringify(sanitized));
+    }
+  } catch {
+    // Ignore storage write failure
+  }
+  return {
+    lineHandling: sanitized.lineHandling,
+    cleanEnabled: sanitized.cleanEnabled,
+    cleanRules: { ...sanitized.cleanRules },
+  };
+}
+
+export interface ColumnCapturedAtom {
+  text: string;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  isSpillover?: boolean;
+  precededBySpace?: boolean;
+  source: 'native' | 'ocr';
+  confidence: number;
+}
+
+export interface ColumnExtractedRowWithAtoms extends ColumnExtractedRow {
+  capturedAtoms?: ColumnCapturedAtom[];
+  leftPt?: number;
+  rightPt?: number;
+}
 
 export interface ColumnTextStyleMeta {
   fontFamily?: string;
@@ -30,6 +177,13 @@ export interface ColumnTextAtom extends ColumnTextStyleMeta {
   confidence: number; // 0..1
   /** True when this atom was split after explicit whitespace in a wider native span */
   precededBySpace?: boolean;
+  /** Original unclipped span start/end X in PDF points */
+  origLeft?: number;
+  origRight?: number;
+  /** True when the original unclipped span started significantly left of the selection box edge */
+  isSpillover?: boolean;
+  /** Exact clipped bounding rect in PDF points */
+  clippedRect?: ColumnSelectRectPt;
 }
 
 export interface AlignedColumnCell extends ColumnTextStyleMeta {
@@ -39,6 +193,8 @@ export interface AlignedColumnCell extends ColumnTextStyleMeta {
   displayText: string;
   yPt: number;
   heightPt: number;
+  leftPt?: number;
+  rightPt?: number;
   source: 'native' | 'ocr' | 'mixed' | 'blank';
   minConfidence: number;
   isUserLocked: boolean;
@@ -46,6 +202,8 @@ export interface AlignedColumnCell extends ColumnTextStyleMeta {
   suspectReason?: string;
   numericValue: number | null;
   isMissingSlot: boolean;
+  /** Exact clipped bounding rect(s) of atoms that survived active extraction + Clean rules */
+  capturedRects?: ColumnSelectRectPt[];
 }
 
 export interface AlignedColumnRowBand {
@@ -73,6 +231,13 @@ export interface AlignedColumnGrid {
   formattedSum: string;
   isNumericColumnById: Record<string, boolean>;
   columnStatsById: Record<string, ColumnStats>;
+  /** All surviving clipped atom bounding rects across the selection for live canvas highlighting */
+  capturedHighlightRects: ColumnSelectRectPt[];
+  /** Effective line handling mode used when building this grid */
+  lineHandling: AreaSelectLineHandling;
+  /** Effective Clean state used when building this grid */
+  cleanEnabled: boolean;
+  cleanRules: ColumnCleanRules;
 }
 
 function normalizeConfidence(raw: number | undefined): number {
@@ -168,6 +333,8 @@ function subTokenizeTextSpan(
       source,
       confidence,
       precededBySpace: part.startInRaw > 0 && /\s/.test(rawStr[part.startInRaw - 1]),
+      origLeft: tLeft,
+      origRight: tLeft + w,
       ...(style?.fontFamily ? { fontFamily: style.fontFamily } : {}),
       ...(typeof style?.fontSizePt === 'number' && Number.isFinite(style.fontSizePt)
         ? { fontSizePt: style.fontSizePt }
@@ -438,6 +605,12 @@ export function collectColumnTextAtoms(
   return atoms;
 }
 
+/**
+ * Clips text atoms at character-level granularity against `[rectPt.left, rectPt.right]`
+ * for every atom whose vertical range overlaps `[rectPt.top, rectPt.bottom]` (vertical
+ * center inside box OR >= 40% vertical overlap). Preserves original baseline Y and font
+ * height, stores exact clipped bounding rects, and flags left-edge geometric spillover.
+ */
 export function filterAtomsIntersectingRect(
   atoms: ColumnTextAtom[],
   rectPt: ColumnSelectRectPt
@@ -450,19 +623,100 @@ export function filterAtomsIntersectingRect(
   const hit: ColumnTextAtom[] = [];
   for (let i = 0; i < atoms.length; i++) {
     const a = atoms[i];
-    if (a.right < rLeft || a.left > rRight || a.bottom < rTop || a.top > rBottom) {
+    if (a.right <= rLeft || a.left >= rRight || a.bottom <= rTop || a.top >= rBottom) {
       continue;
     }
-    const overlapX = Math.max(0, Math.min(a.right, rRight) - Math.max(a.left, rLeft));
-    const overlapY = Math.max(0, Math.min(a.bottom, rBottom) - Math.max(a.top, rTop));
-    const xRatio = overlapX / Math.max(0.5, a.width);
-    const yRatio = overlapY / Math.max(0.5, a.height);
-    const centerInsideX = a.midX >= rLeft && a.midX <= rRight;
-    const centerInsideY = a.midY >= rTop && a.midY <= rBottom;
 
-    if ((centerInsideX || xRatio >= 0.35) && (centerInsideY || yRatio >= 0.35)) {
-      hit.push(a);
+    const overlapY = Math.max(0, Math.min(a.bottom, rBottom) - Math.max(a.top, rTop));
+    const yRatio = overlapY / Math.max(0.5, a.height);
+    const centerInsideY = a.midY >= rTop && a.midY <= rBottom;
+    if (!centerInsideY && yRatio < 0.4) {
+      continue;
     }
+
+    const origLeft = a.origLeft ?? a.left;
+    const origRight = a.origRight ?? a.right;
+
+    // Fast path: atom sits completely inside [rLeft, rRight]
+    if (a.left >= rLeft - 0.5 && a.right <= rRight + 0.5) {
+      hit.push({
+        ...a,
+        origLeft,
+        origRight,
+        isSpillover: Boolean(a.isSpillover),
+        clippedRect: {
+          left: a.left,
+          top: a.top,
+          right: a.right,
+          bottom: a.bottom,
+        },
+      });
+      continue;
+    }
+
+    // Character-level clipping along X by interpolated character X-centers inside [rLeft, rRight]
+    const str = a.text;
+    const len = str.length;
+    if (len === 0) continue;
+
+    const spanW = Math.max(0.5, a.right - a.left);
+    let startIdx = -1;
+    let endIdx = -1;
+    for (let k = 0; k < len; k++) {
+      const charMidX = a.left + ((k + 0.5) / len) * spanW;
+      if (charMidX >= rLeft && charMidX <= rRight) {
+        if (startIdx === -1) startIdx = k;
+        endIdx = k;
+      }
+    }
+
+    if (startIdx === -1 || endIdx < startIdx) {
+      continue;
+    }
+
+    const rawSlice = str.slice(startIdx, endIdx + 1);
+    const leadWs = /^\s*/.exec(rawSlice)?.[0].length ?? 0;
+    const trailWs = /\s*$/.exec(rawSlice)?.[0].length ?? 0;
+    const finalStart = startIdx + leadWs;
+    const finalEnd = endIdx - trailWs;
+    if (finalEnd < finalStart) {
+      continue;
+    }
+
+    const clippedText = str.slice(finalStart, finalEnd + 1);
+    const clippedLeft = a.left + (finalStart / len) * spanW;
+    const clippedRight = a.left + ((finalEnd + 1) / len) * spanW;
+    const clippedWidth = Math.max(0.5, clippedRight - clippedLeft);
+
+    const fontH = Math.max(
+      4,
+      typeof a.fontSizePt === 'number' && Number.isFinite(a.fontSizePt) && a.fontSizePt > 0
+        ? a.fontSizePt
+        : a.height
+    );
+    const prefixHasNonWs = finalStart > 0 && /\S/.test(str.slice(0, finalStart));
+    const isSpillover =
+      Boolean(a.isSpillover) || (prefixHasNonWs && origLeft < rLeft - 1.5 * fontH);
+
+    hit.push({
+      ...a,
+      left: clippedLeft,
+      right: clippedRight,
+      midX: (clippedLeft + clippedRight) / 2,
+      width: clippedWidth,
+      text: clippedText,
+      origLeft,
+      origRight,
+      isSpillover,
+      precededBySpace:
+        finalStart > 0 ? /\s/.test(str[finalStart - 1]) : a.precededBySpace,
+      clippedRect: {
+        left: clippedLeft,
+        top: a.top,
+        right: clippedRight,
+        bottom: a.bottom,
+      },
+    });
   }
   return hit;
 }
@@ -573,11 +827,35 @@ export function extractRowsFromAtoms(
     const colorWeights = new Map<string, number>();
     let defaultColorWeight = 0;
 
+    let rowMinLeft = Infinity;
+    let rowMaxRight = -Infinity;
+    const capturedAtoms: ColumnCapturedAtom[] = [];
+
     for (let i = 0; i < rowAtoms.length; i++) {
       const cur = rowAtoms[i];
       if (cur.source === 'native') hasNative = true;
       else hasOcr = true;
       if (cur.confidence < minConf) minConf = cur.confidence;
+
+      const cr = cur.clippedRect ?? {
+        left: cur.left,
+        top: cur.top,
+        right: cur.right,
+        bottom: cur.bottom,
+      };
+      if (cr.left < rowMinLeft) rowMinLeft = cr.left;
+      if (cr.right > rowMaxRight) rowMaxRight = cr.right;
+      capturedAtoms.push({
+        text: cur.text,
+        left: cr.left,
+        top: cr.top,
+        right: cr.right,
+        bottom: cr.bottom,
+        ...(cur.isSpillover ? { isSpillover: true } : {}),
+        ...(cur.precededBySpace ? { precededBySpace: true } : {}),
+        source: cur.source,
+        confidence: cur.confidence,
+      });
 
       const w = Math.max(1, cur.text.replace(/\s+/g, '').length);
       totalStyleWeight += w;
@@ -636,7 +914,7 @@ export function extractRowsFromAtoms(
     const source: 'native' | 'ocr' | 'mixed' =
       hasNative && hasOcr ? 'mixed' : hasOcr ? 'ocr' : 'native';
 
-    return {
+    const extractedRow: ColumnExtractedRowWithAtoms = {
       id: `${boxIdPrefix}-r${idx}`,
       yPt,
       topPt: bucket.topPt,
@@ -645,12 +923,16 @@ export function extractRowsFromAtoms(
       rawText: joined.trim(),
       source,
       minConfidence: minConf,
+      capturedAtoms,
+      ...(Number.isFinite(rowMinLeft) ? { leftPt: rowMinLeft } : {}),
+      ...(Number.isFinite(rowMaxRight) ? { rightPt: rowMaxRight } : {}),
       ...(dominantFamily ? { fontFamily: dominantFamily } : {}),
       ...(dominantFontSizePt !== undefined ? { fontSizePt: dominantFontSizePt } : {}),
       ...(isBold ? { isBold: true } : {}),
       ...(isItalic ? { isItalic: true } : {}),
       ...(dominantColor ? { color: dominantColor } : {}),
     };
+    return extractedRow;
   });
 }
 
@@ -954,65 +1236,152 @@ export function detectMultiColumnSplits(
   });
 }
 
+const SPACE_SEPARATED_UNIT_RE =
+  /^(?:sq\.?\s*ft\.?|sq\.?\s*in\.?|sq\.?\s*yd\.?s?|sq\.?\s*m\.?|cu\.?\s*ft\.?|cu\.?\s*yd\.?s?|cu\.?\s*m\.?|lin\.?\s*ft\.?|\/?(?:ea|each|ft|lf|sf|sy|cy|in|mm|cm|m|km|yd|yds|mi|lb|lbs|oz|kg|g|mg|ton|tons|pc|pcs|pkt|pkg|box|boxes|case|cases|set|sets|pair|pairs|roll|rolls|bag|bags|gal|gals|qt|pt|l|ml|hr|hrs|min|mins|sec|secs|day|days|wk|wks|mo|mos|yr|yrs|psi|cfm|gpm|btu|kw|kwh|hp|amp|amps|v|w)\.?|["'″′°]+(?:[CF])?)$/i;
+
 /**
- * Auto-cleans OCR/PDF numbers for Excel:
- * 1) Removes stray spaces around decimal periods between digits (e.g. `12 . 50` -> `12.50`)
- *    without touching numbered lists like `1. Item`.
- * 2) Inside numeric-looking tokens: fixes OCR confusions (`O`/`o` -> `0`, `l`/`I` -> `1` when
- *    adjacent to digits/decimals), strips leading currency symbols (`$`, `€`, `£`), strips
- *    thousands commas, and converts accounting parentheses `(123.45)` -> `-123.45`.
+ * Strips trailing measurement/quantity units attached to numeric values
+ * (e.g. "1.6ea" -> "1.6", "500ft" -> "500", "25 lbs" -> "25", "100lf" -> "100",
+ * "12\"" -> "12") while leaving alphanumeric codes/words starting with letters
+ * (like "A101" or "Model 5B") and multi-word addresses/dimensions untouched.
  */
-export function cleanNumericCellText(rawText: string): string {
+export function stripTrailingUnitsFromNumber(rawText: string): string {
   const trimmed = rawText.trim();
   if (!trimmed) return '';
 
-  // Step 1: Delete stray spaces around decimal periods between digits (safe for "1. Item")
-  const decimalFixed = trimmed.replace(/(\d)\s*\.\s*(?=\d)/g, '$1.');
+  // Never touch strings that start with a letter (e.g. "A101", "Model 5B")
+  if (/^[A-Za-z]/.test(trimmed)) {
+    return trimmed;
+  }
 
-  // Check whether the entire cell is a numeric-looking token (contains >=1 real digit
-  // and only numeric / currency / accounting / OCR-confusable characters).
-  const hasRealDigit = /\d/.test(decimalFixed);
-  const onlyNumericLikeChars = /^[\s$€£()+\-−–.,0-9OolI]+$/.test(decimalFixed);
+  // Handle accounting parentheses with a trailing unit inside or outside, e.g. "(25 lbs)" or "(1.6ea)"
+  const parenMatch = /^\s*([$€£])?\s*\(\s*([$€£])?\s*([^()]+?)\s*\)\s*$/.exec(trimmed);
+  if (parenMatch) {
+    const innerStripped = stripTrailingUnitsFromNumber(parenMatch[3]);
+    if (innerStripped !== parenMatch[3].trim()) {
+      const leadCurr = parenMatch[1] || '';
+      const innerCurr = parenMatch[2] || '';
+      return `${leadCurr}(${innerCurr}${innerStripped})`;
+    }
+    return trimmed;
+  }
+
+  // Match leading optional currency/sign + numeric core + trailing unit suffix (no digits allowed in unit)
+  const m =
+    /^(\s*[$€£+\-−–]*\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\s*[$€£+\-−–]*\s*\.\d+)(\s*)(.+)$/.exec(
+      trimmed
+    );
+  if (!m) return trimmed;
+
+  const numCore = m[1].trim();
+  const sepSpace = m[2];
+  const suffix = m[3].trim();
+  if (!suffix || /\d/.test(suffix)) {
+    // Reject suffixes containing digits (e.g. "12x24", "10/12/2026", "12-3456")
+    return trimmed;
+  }
+
+  if (sepSpace.length === 0) {
+    // Directly attached unit letters or quote/prime/degree symbols (e.g. "1.6ea", "500ft", "100lf", "12\"", "45/ea")
+    if (
+      /^(?:\/?[A-Za-z]{1,6}\.?|["'″′°]+(?:[CF])?)$/.test(suffix) ||
+      SPACE_SEPARATED_UNIT_RE.test(suffix)
+    ) {
+      return numCore;
+    }
+    return trimmed;
+  }
+
+  // Space-separated unit must match a recognized unit token/symbol (so "100 Main St" is left intact)
+  if (SPACE_SEPARATED_UNIT_RE.test(suffix)) {
+    return numCore;
+  }
+  return trimmed;
+}
+
+/**
+ * Applies the selected Clean checklist rules to a single extracted cell string.
+ */
+export function cleanCellTextWithRules(
+  rawText: string,
+  rules: ColumnCleanRules = DEFAULT_COLUMN_CLEAN_RULES
+): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return '';
+
+  // Step 1: Fix stray spaces around decimal periods between digits (safe for "1. Item")
+  let working = rules.fixDecimalSpaces
+    ? trimmed.replace(/(\d)\s*\.\s*(?=\d)/g, '$1.')
+    : trimmed;
+
+  // Step 2: Strip trailing units from numbers (e.g. "1.6ea" -> "1.6", "25 lbs" -> "25", "12\"" -> "12")
+  if (rules.stripTrailingUnits) {
+    working = stripTrailingUnitsFromNumber(working);
+  }
+
+  // Check whether the remaining cell is a numeric-looking token
+  const hasRealDigit = /\d/.test(working);
+  const onlyNumericLikeChars = /^[\s$€£()+\-−–.,0-9OolI]+$/.test(working);
 
   if (!hasRealDigit || !onlyNumericLikeChars) {
-    return decimalFixed;
+    return working;
   }
 
-  // Fix OCR confusions (O/o -> 0, l/I -> 1) when adjacent to digits, decimals, or commas
-  // Iteratively propagate so patterns like `1,2OO.OO` or `l,250.OO` clean completely.
-  let token = decimalFixed.replace(/[−–]/g, '-');
-  let prev = '';
-  let guard = 0;
-  while (token !== prev && guard < 12) {
-    prev = token;
-    guard++;
-    // Fix stray spaces around decimal period between digits/OCR-digits
-    token = token.replace(/([\dOolI])\s*\.\s*(?=[\dOolI])/g, '$1.');
-    // O/o adjacent to digit, decimal point, or comma
-    token = token.replace(/([0-9.,])[Oo]/g, '$10');
-    token = token.replace(/[Oo]([0-9.,])/g, '0$1');
-    // l/I adjacent to digit, decimal point, or comma
-    token = token.replace(/([0-9.,])[lI]/g, '$11');
-    token = token.replace(/[lI]([0-9.,])/g, '1$1');
+  let token = working.replace(/[−–]/g, '-');
+
+  // Step 3: Fix OCR digit confusions (O/o -> 0, l/I -> 1 adjacent to digits/decimals/commas)
+  if (rules.fixOcrDigits) {
+    let prev = '';
+    let guard = 0;
+    while (token !== prev && guard < 12) {
+      prev = token;
+      guard++;
+      if (rules.fixDecimalSpaces) {
+        token = token.replace(/([\dOolI])\s*\.\s*(?=[\dOolI])/g, '$1.');
+      }
+      token = token.replace(/([0-9.,])[Oo]/g, '$10');
+      token = token.replace(/[Oo]([0-9.,])/g, '0$1');
+      token = token.replace(/([0-9.,])[lI]/g, '$11');
+      token = token.replace(/[lI]([0-9.,])/g, '1$1');
+    }
   }
 
-  // Handle accounting parentheses: e.g. `(1,234.50)`, `$(1,234.50)`, `($ 1,234.50)`
+  // Reject if non-digit OCR letters remain after optional fixOcrDigits
+  if (/[OolI]/.test(token)) {
+    return working;
+  }
+
   let isNegative = false;
   let core = token.trim();
+  let hadAccountingParens = false;
+  let preservedCurrency = '';
+
   const acctMatch = /^\s*([$€£])?\s*\(\s*([$€£])?\s*([^()]+?)\s*\)\s*$/.exec(core);
   if (acctMatch) {
-    isNegative = true;
-    core = acctMatch[3].trim();
+    hadAccountingParens = true;
+    preservedCurrency = acctMatch[1] || acctMatch[2] || '';
+    if (rules.convertAccountingParens) {
+      isNegative = true;
+      core = acctMatch[3].trim();
+    } else {
+      core = acctMatch[3].trim();
+    }
   }
 
-  // Strip leading signs and leading currency symbols (`$`, `€`, `£`)
+  // Extract leading signs and currency symbols
   let leadGuard = 0;
+  let leadingSign = '';
   while (leadGuard < 6) {
     leadGuard++;
     const before = core;
-    core = core.replace(/^\s*[$€£]+\s*/, '');
+    const currMatch = /^\s*([$€£]+)\s*/.exec(core);
+    if (currMatch) {
+      if (!preservedCurrency) preservedCurrency = currMatch[1];
+      core = core.slice(currMatch[0].length);
+    }
     if (core.startsWith('-')) {
       isNegative = !isNegative;
+      leadingSign = isNegative ? '-' : '';
       core = core.slice(1).trim();
     } else if (core.startsWith('+')) {
       core = core.slice(1).trim();
@@ -1020,19 +1389,33 @@ export function cleanNumericCellText(rawText: string): string {
     if (core === before) break;
   }
 
-  // Remove stray spaces between digits/commas/periods inside the numeric token
   const compact = core.replace(/\s+/g, '');
-
-  // Strip thousands commas (e.g. `1,234,567.89` -> `1234567.89`)
   const noCommas = compact.replace(/,/g, '');
 
-  // Only commit the numeric normalization if the result is a valid clean number
   if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(noCommas)) {
-    const normalizedDigits = noCommas.startsWith('.') ? `0${noCommas}` : noCommas;
-    return isNegative ? `-${normalizedDigits}` : normalizedDigits;
+    const normalizedDigits = rules.stripCurrencyAndCommas
+      ? noCommas.startsWith('.')
+        ? `0${noCommas}`
+        : noCommas
+      : compact.startsWith('.')
+      ? `0${compact}`
+      : compact;
+
+    const currOut = rules.stripCurrencyAndCommas ? '' : preservedCurrency;
+    if (hadAccountingParens && !rules.convertAccountingParens) {
+      return `${currOut}(${leadingSign}${normalizedDigits})`;
+    }
+    return isNegative ? `-${currOut}${normalizedDigits}` : `${currOut}${normalizedDigits}`;
   }
 
-  return decimalFixed;
+  return working;
+}
+
+/**
+ * Auto-cleans OCR/PDF numbers for Excel using all default Clean rules.
+ */
+export function cleanNumericCellText(rawText: string): string {
+  return cleanCellTextWithRules(rawText, DEFAULT_COLUMN_CLEAN_RULES);
 }
 
 /**
@@ -1112,19 +1495,121 @@ function detectSuspectReason(
   return undefined;
 }
 
+function joinCapturedAtomsText(atoms: ColumnCapturedAtom[], avgHeightPt: number): string {
+  if (atoms.length === 0) return '';
+  const avgCharWidth = Math.max(2.5, avgHeightPt * 0.44);
+  let out = atoms[0].text;
+  for (let i = 1; i < atoms.length; i++) {
+    const prev = atoms[i - 1];
+    const cur = atoms[i];
+    const gap = cur.left - prev.right;
+    const needsSpace = cur.precededBySpace || gap > Math.max(0.85, avgCharWidth * 0.22);
+    out += needsSpace ? ` ${cur.text}` : cur.text;
+  }
+  return out.trim();
+}
+
 /**
  * Aligns one or more ColumnSelectionBoxes into a Y-band grid with optional synthetic
- * blank-row insertion (`gap >= 1.8 * medianPitchPt`), number cleaning, user-locked
- * manual edits, suspect detection, and live Count & Sum aggregation.
+ * blank-row insertion (`gap >= 1.8 * medianPitchPt`), granular Clean checklist rules
+ * (including geometric spillover dropping and trailing unit stripping), user-locked
+ * manual edits, suspect detection, live Count & Sum aggregation, and surviving
+ * clipped highlight rectangles for live visual feedback.
  */
 export function buildAlignedColumnGrid(
   selection: Pick<
     ColumnSelectionState,
     'columns' | 'cleanNumbers' | 'keepBlankRows' | 'manualEdits' | 'dismissedBlankKeys'
-  >
+  > & { mode?: 'single' | 'multi' },
+  options?: Partial<ColumnCopyOptions>
 ): AlignedColumnGrid {
-  const { columns, cleanNumbers, keepBlankRows, manualEdits, dismissedBlankKeys } =
-    selection;
+  const persisted = getColumnCopyOptions();
+  const isSingleArea =
+    selection.columns.length === 1 && selection.mode !== 'multi';
+  const cleanEnabled =
+    typeof options?.cleanEnabled === 'boolean'
+      ? options.cleanEnabled
+      : selection.cleanNumbers;
+  const cleanRules: ColumnCleanRules = options?.cleanRules
+    ? { ...DEFAULT_COLUMN_CLEAN_RULES, ...options.cleanRules }
+    : persisted.cleanRules;
+  const lineHandling: AreaSelectLineHandling = isSingleArea
+    ? options?.lineHandling ??
+      (selection.keepBlankRows ? 'blanks' : persisted.lineHandling === 'wrap' ? 'wrap' : 'no-blanks')
+    : selection.keepBlankRows
+    ? 'blanks'
+    : 'no-blanks';
+  const effectiveKeepBlankRows = isSingleArea
+    ? lineHandling === 'blanks'
+    : selection.keepBlankRows;
+
+  const { columns: rawColumns, manualEdits, dismissedBlankKeys } = selection;
+
+  // 0. Apply geometric spillover filtering per column when Clean + dropSpillover are ON,
+  // ONLY if the column has at least one normal non-spillover row starting inside the box
+  // (so intentionally selecting the middle of a single prose paragraph is never wiped out).
+  const shouldDropSpillover = cleanEnabled && cleanRules.dropSpillover;
+  const columns: ColumnSelectionBox[] = rawColumns.map((col) => {
+    if (!shouldDropSpillover || col.rows.length === 0) return col;
+
+    let nonSpilloverRowCount = 0;
+    let hasAnySpillover = false;
+    for (let r = 0; r < col.rows.length; r++) {
+      const row = col.rows[r] as ColumnExtractedRowWithAtoms;
+      const atoms = row.capturedAtoms;
+      if (!atoms || atoms.length === 0) {
+        nonSpilloverRowCount++;
+        continue;
+      }
+      let rowHasNormal = false;
+      for (let a = 0; a < atoms.length; a++) {
+        if (atoms[a].isSpillover) hasAnySpillover = true;
+        else rowHasNormal = true;
+      }
+      if (rowHasNormal) nonSpilloverRowCount++;
+    }
+
+    if (!hasAnySpillover || nonSpilloverRowCount === 0) {
+      return col;
+    }
+
+    const filteredRows: ColumnExtractedRowWithAtoms[] = [];
+    for (let r = 0; r < col.rows.length; r++) {
+      const row = col.rows[r] as ColumnExtractedRowWithAtoms;
+      const isUserLocked = Object.prototype.hasOwnProperty.call(manualEdits, row.id);
+      const atoms = row.capturedAtoms;
+      if (!atoms || atoms.length === 0 || isUserLocked) {
+        filteredRows.push(row);
+        continue;
+      }
+      const surviving = atoms.filter((a) => !a.isSpillover);
+      if (surviving.length === 0) {
+        continue;
+      }
+      if (surviving.length === atoms.length) {
+        filteredRows.push(row);
+      } else {
+        let minL = Infinity;
+        let maxR = -Infinity;
+        for (let k = 0; k < surviving.length; k++) {
+          if (surviving[k].left < minL) minL = surviving[k].left;
+          if (surviving[k].right > maxR) maxR = surviving[k].right;
+        }
+        filteredRows.push({
+          ...row,
+          rawText: joinCapturedAtomsText(surviving, row.heightPt),
+          capturedAtoms: surviving,
+          ...(Number.isFinite(minL) ? { leftPt: minL } : {}),
+          ...(Number.isFinite(maxR) ? { rightPt: maxR } : {}),
+        });
+      }
+    }
+
+    return {
+      ...col,
+      rows: filteredRows,
+    };
+  });
 
   // 1. Compute median vertical row pitch across all active columns
   const pitches: number[] = [];
@@ -1156,8 +1641,8 @@ export function buildAlignedColumnGrid(
       const hasManual = Object.prototype.hasOwnProperty.call(manualEdits, row.id);
       const txt = hasManual
         ? manualEdits[row.id]
-        : cleanNumbers
-        ? cleanNumericCellText(row.rawText)
+        : cleanEnabled
+        ? cleanCellTextWithRules(row.rawText, cleanRules)
         : row.rawText;
       if (txt.trim().length > 0) {
         nonEmpty++;
@@ -1176,14 +1661,14 @@ export function buildAlignedColumnGrid(
     sumY: number;
     count: number;
     maxH: number;
-    entries: Map<string, ColumnExtractedRow>;
+    entries: Map<string, ColumnExtractedRowWithAtoms>;
   }
 
-  const allEntries: Array<{ colId: string; row: ColumnExtractedRow }> = [];
+  const allEntries: Array<{ colId: string; row: ColumnExtractedRowWithAtoms }> = [];
   for (let c = 0; c < columns.length; c++) {
     const col = columns[c];
     for (let r = 0; r < col.rows.length; r++) {
-      allEntries.push({ colId: col.id, row: col.rows[r] });
+      allEntries.push({ colId: col.id, row: col.rows[r] as ColumnExtractedRowWithAtoms });
     }
   }
   allEntries.sort((a, b) => a.row.yPt - b.row.yPt);
@@ -1216,7 +1701,7 @@ export function buildAlignedColumnGrid(
       targetBand.count += 1;
       targetBand.maxH = Math.max(targetBand.maxH, row.heightPt);
     } else {
-      const entries = new Map<string, ColumnExtractedRow>();
+      const entries = new Map<string, ColumnExtractedRowWithAtoms>();
       entries.set(colId, row);
       rawBands.push({
         key: row.id,
@@ -1229,6 +1714,8 @@ export function buildAlignedColumnGrid(
   }
 
   rawBands.sort((a, b) => a.sumY / a.count - b.sumY / b.count);
+
+  const capturedHighlightRects: ColumnSelectRectPt[] = [];
 
   // Assign deterministic keys to real bands so blank gap keys remain stable across toggles
   const realBands: AlignedColumnRowBand[] = rawBands.map((rb) => {
@@ -1246,8 +1733,8 @@ export function buildAlignedColumnGrid(
         const isUserLocked = Object.prototype.hasOwnProperty.call(manualEdits, row.id);
         const displayText = isUserLocked
           ? manualEdits[row.id]
-          : cleanNumbers
-          ? cleanNumericCellText(row.rawText)
+          : cleanEnabled
+          ? cleanCellTextWithRules(row.rawText, cleanRules)
           : row.rawText;
         const numericValue = parseNumericValue(displayText);
         const suspectReason = isUserLocked
@@ -1259,6 +1746,30 @@ export function buildAlignedColumnGrid(
               numericValue
             );
 
+        let cellRects: ColumnSelectRectPt[] | undefined;
+        if (displayText.trim().length > 0) {
+          if (row.capturedAtoms && row.capturedAtoms.length > 0) {
+            cellRects = row.capturedAtoms.map((ca) => ({
+              left: ca.left,
+              top: ca.top,
+              right: ca.right,
+              bottom: ca.bottom,
+            }));
+          } else {
+            cellRects = [
+              {
+                left: row.leftPt ?? col.rectPt.left,
+                top: row.topPt,
+                right: row.rightPt ?? col.rectPt.right,
+                bottom: row.bottomPt,
+              },
+            ];
+          }
+          for (let h = 0; h < cellRects.length; h++) {
+            capturedHighlightRects.push(cellRects[h]);
+          }
+        }
+
         cellsByColId[col.id] = {
           colId: col.id,
           rowId: row.id,
@@ -1266,6 +1777,8 @@ export function buildAlignedColumnGrid(
           displayText,
           yPt: row.yPt,
           heightPt: row.heightPt,
+          ...(row.leftPt !== undefined ? { leftPt: row.leftPt } : {}),
+          ...(row.rightPt !== undefined ? { rightPt: row.rightPt } : {}),
           source: row.source,
           minConfidence: row.minConfidence,
           isUserLocked,
@@ -1273,6 +1786,7 @@ export function buildAlignedColumnGrid(
           suspectReason,
           numericValue,
           isMissingSlot: false,
+          ...(cellRects ? { capturedRects: cellRects } : {}),
           ...(row.fontFamily ? { fontFamily: row.fontFamily } : {}),
           ...(row.fontSizePt !== undefined ? { fontSizePt: row.fontSizePt } : {}),
           ...(row.isBold ? { isBold: true } : {}),
@@ -1313,13 +1827,13 @@ export function buildAlignedColumnGrid(
     };
   });
 
-  // 4. Insert synthetic blank rows where vertical gap >= 1.8 * medianPitchPt when keepBlankRows is ON
+  // 4. Insert synthetic blank rows where vertical gap >= 1.8 * medianPitchPt when Blanks mode is ON
   const finalBands: AlignedColumnRowBand[] = [];
   const blankThresholdPt = 1.8 * medianPitchPt;
 
   for (let i = 0; i < realBands.length; i++) {
     const cur = realBands[i];
-    if (i > 0 && keepBlankRows) {
+    if (i > 0 && effectiveKeepBlankRows) {
       const prev = realBands[i - 1];
       const gap = cur.yPt - prev.yPt;
       if (gap >= blankThresholdPt) {
@@ -1409,6 +1923,10 @@ export function buildAlignedColumnGrid(
     formattedSum: formatNumericSum(sum),
     isNumericColumnById,
     columnStatsById,
+    capturedHighlightRects,
+    lineHandling,
+    cleanEnabled,
+    cleanRules,
   };
 }
 
@@ -1416,9 +1934,54 @@ function sanitizeTsvCell(value: string): string {
   return value.replace(/[\t\r\n]+/g, ' ').trim();
 }
 
+function buildSingleColumnLineInputs(
+  grid: AlignedColumnGrid,
+  colId: string
+): Array<{ input: NormalizedLineJoinInput; cell: AlignedColumnCell }> {
+  const out: Array<{ input: NormalizedLineJoinInput; cell: AlignedColumnCell }> = [];
+  for (let i = 0; i < grid.bands.length; i++) {
+    const band = grid.bands[i];
+    if (band.isSyntheticBlank) continue;
+    const cell = band.cellsByColId[colId];
+    const txt = sanitizeTsvCell(cell?.displayText || '');
+    if (!txt || !cell) continue;
+    out.push({
+      cell,
+      input: {
+        text: txt,
+        pageNumber: 1,
+        avgY: cell.yPt,
+        avgH: cell.heightPt,
+        leftX: cell.leftPt,
+        endX: cell.rightPt,
+      },
+    });
+  }
+  return out;
+}
+
 export function buildPlainExcelTsv(grid: AlignedColumnGrid): string {
   const { columns, bands } = grid;
   if (columns.length === 0 || bands.length === 0) return '';
+
+  if (columns.length === 1) {
+    const colId = columns[0].id;
+    if (grid.lineHandling === 'wrap') {
+      const entries = buildSingleColumnLineInputs(grid, colId);
+      if (entries.length === 0) return '';
+      return joinNormalizedOcrLines(entries.map((e) => e.input));
+    }
+    if (grid.lineHandling === 'no-blanks') {
+      return bands
+        .filter((band) => !band.isSyntheticBlank)
+        .map((band) => sanitizeTsvCell(band.cellsByColId[colId]?.displayText || ''))
+        .filter((line) => line.length > 0)
+        .join('\r\n');
+    }
+    return bands
+      .map((band) => sanitizeTsvCell(band.cellsByColId[colId]?.displayText || ''))
+      .join('\r\n');
+  }
 
   return bands
     .map((band) =>
@@ -1435,6 +1998,18 @@ export function buildSingleColumnPlainText(
 ): string {
   const { bands } = grid;
   if (bands.length === 0) return '';
+  if (grid.columns.length === 1 && grid.lineHandling === 'wrap') {
+    const entries = buildSingleColumnLineInputs(grid, colId);
+    if (entries.length === 0) return '';
+    return joinNormalizedOcrLines(entries.map((e) => e.input));
+  }
+  if (grid.columns.length === 1 && grid.lineHandling === 'no-blanks') {
+    return bands
+      .filter((band) => !band.isSyntheticBlank)
+      .map((band) => sanitizeTsvCell(band.cellsByColId[colId]?.displayText || ''))
+      .filter((line) => line.length > 0)
+      .join('\r\n');
+  }
   return bands
     .map((band) => sanitizeTsvCell(band.cellsByColId[colId]?.displayText || ''))
     .join('\r\n');
@@ -1453,11 +2028,114 @@ function sanitizeCssFontFamily(raw: string): string {
   return raw.replace(/[;"<>\\]/g, '').trim();
 }
 
+function renderStyledInlineSpan(text: string, cell: AlignedColumnCell): string {
+  const styles: string[] = [];
+  if (cell.fontFamily) {
+    const safeFam = sanitizeCssFontFamily(cell.fontFamily);
+    if (safeFam) styles.push(`font-family:${safeFam}`);
+  }
+  if (
+    typeof cell.fontSizePt === 'number' &&
+    Number.isFinite(cell.fontSizePt) &&
+    cell.fontSizePt > 0
+  ) {
+    const clampedPt = Math.max(6, Math.min(48, Math.round(cell.fontSizePt * 10) / 10));
+    styles.push(`font-size:${clampedPt}pt`);
+  }
+  if (cell.isBold) styles.push('font-weight:700');
+  if (cell.isItalic) styles.push('font-style:italic');
+  if (cell.color && /^#[0-9a-f]{6}$/i.test(cell.color)) {
+    styles.push(`color:${cell.color}`);
+  }
+  let inner = escapeHtml(text);
+  if (inner) {
+    if (cell.isItalic) inner = `<i>${inner}</i>`;
+    if (cell.isBold) inner = `<b>${inner}</b>`;
+  }
+  return styles.length > 0 ? `<span style="${styles.join(';')};">${inner}</span>` : inner;
+}
+
 export function buildRichHtmlTable(grid: AlignedColumnGrid): string {
   const { columns, bands } = grid;
   if (columns.length === 0 || bands.length === 0) return '';
 
-  const rowsHtml = bands
+  // Single-column Wrap mode: emit clean unwrapped rich paragraphs using the same line-boundary rules
+  if (columns.length === 1 && grid.lineHandling === 'wrap') {
+    const colId = columns[0].id;
+    const entries = buildSingleColumnLineInputs(grid, colId);
+    if (entries.length === 0) return '';
+
+    // Compute median line step and local margins so evaluateLineBoundary matches joinNormalizedOcrLines
+    const stepSamples: number[] = [];
+    const lefts: number[] = [];
+    const rights: number[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const cur = entries[i].input;
+      if (typeof cur.leftX === 'number') lefts.push(cur.leftX);
+      if (typeof cur.endX === 'number') rights.push(cur.endX);
+      if (i + 1 < entries.length) {
+        const next = entries[i + 1].input;
+        const step = (next.avgY ?? 0) - (cur.avgY ?? 0);
+        const refH = Math.max(cur.avgH ?? 10, next.avgH ?? 10, 1);
+        if (step >= refH * 0.5 && step <= refH * 2.35) {
+          stepSamples.push(step);
+        }
+      }
+    }
+    stepSamples.sort((a, b) => a - b);
+    lefts.sort((a, b) => a - b);
+    rights.sort((a, b) => a - b);
+    const medianStep =
+      stepSamples.length > 0 ? stepSamples[Math.floor(stepSamples.length * 0.4)] : undefined;
+    const colLeftX = lefts.length > 0 ? lefts[Math.floor(lefts.length * 0.2)] : undefined;
+    const colRightX =
+      rights.length > 0
+        ? rights[Math.min(rights.length - 1, Math.floor(rights.length * 0.85))]
+        : undefined;
+
+    const paragraphs: string[] = [];
+    let currentHtml = '';
+    for (let i = 0; i < entries.length; i++) {
+      const cur = entries[i];
+      let curText = cur.input.text;
+      let nextJoinMode: ReturnType<typeof evaluateLineBoundary>['mode'] | null = null;
+      if (i + 1 < entries.length) {
+        const next = entries[i + 1];
+        nextJoinMode = evaluateLineBoundary(
+          { ...cur.input, medianStep, colLeftX, colRightX },
+          next.input
+        ).mode;
+        if (nextJoinMode === 'soft-hyphen-strip') {
+          curText = curText.replace(/[-\u2010]$/, '');
+        }
+      }
+
+      currentHtml += renderStyledInlineSpan(curText, cur.cell);
+
+      if (nextJoinMode === 'newline') {
+        paragraphs.push(currentHtml);
+        currentHtml = '';
+      } else if (nextJoinMode === 'space') {
+        currentHtml += ' ';
+      }
+    }
+    if (currentHtml) paragraphs.push(currentHtml);
+
+    return `<!DOCTYPE html><html><body><!--StartFragment--><div>${paragraphs.join('<br>')}</div><!--EndFragment--></body></html>`;
+  }
+
+  const effectiveBands =
+    columns.length === 1 && grid.lineHandling === 'no-blanks'
+      ? bands.filter(
+          (band) =>
+            !band.isSyntheticBlank &&
+            sanitizeTsvCell(band.cellsByColId[columns[0].id]?.displayText || '').length > 0
+        )
+      : bands;
+
+  if (effectiveBands.length === 0) return '';
+
+  const rowsHtml = effectiveBands
     .map((band) => {
       const tds = columns
         .map((col) => {
