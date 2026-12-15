@@ -148,11 +148,13 @@ import {
   detectMultiColumnSplits,
   extractColumnBoxFromRect,
   getColumnCopyOptions,
+  orderColumnsForCopy,
   saveColumnCopyOptions,
   type AreaSelectLineHandling,
   type ColumnCleanRules,
   type ColumnCopyOptions,
   type ColumnExtractedRowWithAtoms,
+  type ColumnOrderMode,
   type ColumnTextAtom,
 } from '../utils/columnSelect';
 import {
@@ -2422,6 +2424,7 @@ interface ColumnSelectionOverlayProps {
   onCopyRich?: (options?: {
     silentToast?: boolean;
     copyOptions?: ColumnCopyOptions;
+    previewLeftByColId?: Record<string, number>;
   }) => Promise<boolean>;
   onRunColumnOcr?: () => Promise<void>;
   getPageColumnAtoms?: () => ColumnTextAtom[];
@@ -2429,7 +2432,8 @@ interface ColumnSelectionOverlayProps {
   onToast?: (msg: string) => void;
 }
 
-const MIN_SIDECAR_WIDTH_PX = 140;
+const MIN_SIDECAR_UNSELECTED_PX = 56;
+const MIN_SIDECAR_ACTIVE_PX = 128;
 
 const CLEAN_RULE_ITEMS: Array<{
   key: keyof ColumnCleanRules;
@@ -2471,22 +2475,44 @@ const CLEAN_RULE_ITEMS: Array<{
 const LINE_HANDLING_ITEMS: Array<{
   value: AreaSelectLineHandling;
   label: string;
-  hint: string;
+  explainer: string;
 }> = [
   {
     value: 'wrap',
     label: 'Wrap',
-    hint: 'Join soft-wrapped lines into flowing paragraphs',
+    explainer: '(removes line breaks from text that appears to be the same paragraph)',
   },
   {
     value: 'no-blanks',
     label: 'No Blanks',
-    hint: 'Keep line breaks, skip blank row gaps',
+    explainer: '(removes blank rows so there is text on every row)',
   },
   {
     value: 'blanks',
     label: 'Blanks',
-    hint: 'Keep line breaks and blank row gaps',
+    explainer: '(preserves blank rows if possible)',
+  },
+];
+
+const COLUMN_ORDER_ITEMS: Array<{
+  value: ColumnOrderMode;
+  label: string;
+  explainer: string;
+}> = [
+  {
+    value: 'left-to-right',
+    label: 'Left to Right',
+    explainer: '(matches column position on the page)',
+  },
+  {
+    value: 'drawn',
+    label: 'Drawn Order',
+    explainer: '(order you selected each column)',
+  },
+  {
+    value: 'preview',
+    label: 'Preview Order',
+    explainer: '(drag previews to set order)',
   },
 ];
 
@@ -2528,7 +2554,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       );
     }, [selection.cleanNumbers]);
 
-    const grid = useMemo(
+    const baseGrid = useMemo(
       () => buildAlignedColumnGrid(selection, copyOptions),
       [selection, copyOptions]
     );
@@ -2549,14 +2575,29 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     const [copyMenuOpen, setCopyMenuOpen] = useState<boolean>(false);
     const [copyMenuFlipUp, setCopyMenuFlipUp] = useState<boolean>(false);
     const [copyState, setCopyState] = useState<'idle' | 'copied'>('idle');
+    const [showSortNudge, setShowSortNudge] = useState<boolean>(false);
+    const [highlightColumnOrderSection, setHighlightColumnOrderSection] = useState<boolean>(false);
+    const sortNudgeTimerRef = useRef<number | null>(null);
+    const highlightOrderTimerRef = useRef<number | null>(null);
     const copiedClipboardSeqRef = useRef<number | null>(null);
+
+    useEffect(() => {
+      return () => {
+        if (sortNudgeTimerRef.current !== null) {
+          window.clearTimeout(sortNudgeTimerRef.current);
+        }
+        if (highlightOrderTimerRef.current !== null) {
+          window.clearTimeout(highlightOrderTimerRef.current);
+        }
+      };
+    }, []);
 
     useLayoutEffect(() => {
       if (!copyMenuOpen) return;
       const wrap = copyMenuWrapRef.current;
       if (!wrap) return;
       const rect = wrap.getBoundingClientRect();
-      const estimatedMenuHeight = 360;
+      const estimatedMenuHeight = 420;
       const spaceBelow = window.innerHeight - rect.bottom - 12;
       const spaceAbove = rect.top - 12;
       setCopyMenuFlipUp(spaceBelow < estimatedMenuHeight && spaceAbove > spaceBelow);
@@ -2574,6 +2615,8 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       startClientX: number;
       startLeftPx: number;
       sidecarWidthPx: number;
+      startCenterX: number;
+      otherCentersAtStart: Array<{ colId: string; centerX: number }>;
     } | null>(null);
     const [resizingSidecar, setResizingSidecar] = useState<{
       colId: string;
@@ -2594,33 +2637,36 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       atoms: ColumnTextAtom[];
     } | null>(null);
     const restorePreviewAfterNextColumnRef = useRef<boolean>(false);
-    const prevColumnCountRef = useRef<number>(selection.columns.length);
+    const prevColIdsRef = useRef<Set<string>>(new Set(selection.columns.map((c) => c.id)));
+    const lastAutoSideByColRef = useRef<Record<string, 'left' | 'right'>>({});
+    const latestPreviewLeftByColIdRef = useRef<Record<string, number>>({});
+    const latestSidecarWidthByColIdRef = useRef<Record<string, number>>({});
+    const latestStripBoundsRef = useRef<{ top: number; bottom: number }>({ top: 0, bottom: 0 });
+    const latestSelectionRef = useRef<ColumnSelectionState>(selection);
+    latestSelectionRef.current = selection;
 
-    const { columns, bands } = grid;
+    const { columns: baseColumns, bands } = baseGrid;
     const isMulti = selection.mode === 'multi';
-    const isColumnsOutOfOrder =
-      isMulti &&
-      columns.length >= 2 &&
-      columns.some((col, i) => i > 0 && col.rectPt.left < columns[i - 1].rectPt.left - 1);
-    const showLineHandlingSection = !isMulti && columns.length === 1;
-    const showPillStatsBadge = !selection.compareOpen && !isMulti && grid.numericCount > 0;
+    const showColumnOrderSection = baseColumns.length >= 2;
+    const showLineHandlingSection = !isMulti && baseColumns.length === 1;
+    const showPillStatsBadge = !selection.compareOpen && !isMulti && baseGrid.numericCount > 0;
     const canMergeLastSplit = Boolean(
       isMulti &&
         selection.lastSplitGroup &&
         selection.lastSplitGroup.boxIds.filter((id) =>
-          columns.some((c) => c.id === id)
+          baseColumns.some((c) => c.id === id)
         ).length >= 2
     );
 
     const columnsGeomSig = useMemo(
       () =>
-        columns
+        baseColumns
           .map(
             (c) =>
               `${c.id}:${c.rectPt.left.toFixed(1)},${c.rectPt.top.toFixed(1)},${c.rectPt.right.toFixed(1)},${c.rectPt.bottom.toFixed(1)}`
           )
           .join('|'),
-      [columns]
+      [baseColumns]
     );
 
     const executeCopy = useCallback(
@@ -2632,10 +2678,20 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           silentToast?: boolean;
           gridOverride?: ReturnType<typeof buildAlignedColumnGrid>;
           copyOptionsOverride?: ColumnCopyOptions;
+          previewLeftByColIdOverride?: Record<string, number>;
         }
       ): Promise<boolean> => {
-        const targetGrid = options?.gridOverride ?? grid;
         const targetCopyOpts = options?.copyOptionsOverride ?? copyOptions;
+        const previewMap =
+          options?.previewLeftByColIdOverride ?? latestPreviewLeftByColIdRef.current;
+        const targetGrid =
+          options?.gridOverride ??
+          (targetCopyOpts.columnOrderMode === 'preview'
+            ? {
+                ...baseGrid,
+                columns: orderColumnsForCopy(baseGrid.columns, 'preview', previewMap),
+              }
+            : baseGrid);
         const plainContent = buildPlainExcelTsv(targetGrid).trim();
         if (targetGrid.rowCount === 0 || plainContent.length === 0) {
           return false;
@@ -2649,6 +2705,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
             ok = await onCopyRich({
               silentToast: options?.silentToast,
               copyOptions: targetCopyOpts,
+              previewLeftByColId: previewMap,
             });
           } else {
             const res = await copyColumnSelectionToClipboard(
@@ -2700,7 +2757,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         }
         return false;
       },
-      [grid, copyOptions, onCopyRich, onToast]
+      [baseGrid, copyOptions, onCopyRich, onToast]
     );
 
     // Handle instant auto-copy triggered on Area Select release (pointerup)
@@ -2723,20 +2780,63 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     const executeCopyRef = useRef(executeCopy);
     executeCopyRef.current = executeCopy;
 
-    // Auto-restore Preview & re-run smart sidecar placement when an additional column is drawn in multi-select
+    // Preserve untouched manual sidecar positions when adding a new column;
+    // only reset manualLeftPtByCol / sidePrefByCol for sidecars directly overlapped by newly added column(s).
     useEffect(() => {
-      const prevCount = prevColumnCountRef.current;
-      const nextCount = selection.columns.length;
-      prevColumnCountRef.current = nextCount;
-      if (selection.mode === 'multi' && nextCount > prevCount) {
-        setManualLeftPtByCol({});
-        setSidePrefByCol({});
+      const prevIds = prevColIdsRef.current;
+      const addedCols = selection.columns.filter((c) => !prevIds.has(c.id));
+      prevColIdsRef.current = new Set(selection.columns.map((c) => c.id));
+
+      if (selection.mode === 'multi' && addedCols.length > 0) {
+        const stripBounds = latestStripBoundsRef.current;
+        const widths = latestSidecarWidthByColIdRef.current;
+
+        setManualLeftPtByCol((prevManual) => {
+          const collidedIds: string[] = [];
+          for (const [colId, leftPt] of Object.entries(prevManual)) {
+            const sLeft = leftPt * scale;
+            const sw = widths[colId] ?? MIN_SIDECAR_UNSELECTED_PX;
+            const sRight = sLeft + sw;
+            const sTop = stripBounds.top;
+            const sBottom = stripBounds.bottom;
+            const collides = addedCols.some((added) => {
+              const aL = added.rectPt.left * scale - 2;
+              const aR = added.rectPt.right * scale + 2;
+              const aT = added.rectPt.top * scale - 2;
+              const aB = added.rectPt.bottom * scale + 2;
+              const overlapsX = sLeft < aR && sRight > aL;
+              const overlapsY = sBottom <= sTop ? true : sTop < aB && sBottom > aT;
+              return overlapsX && overlapsY;
+            });
+            if (collides) {
+              collidedIds.push(colId);
+            }
+          }
+          if (collidedIds.length === 0) return prevManual;
+          const next = { ...prevManual };
+          for (const id of collidedIds) {
+            delete next[id];
+          }
+          setSidePrefByCol((prevPref) => {
+            let changed = false;
+            const nextPref = { ...prevPref };
+            for (const id of collidedIds) {
+              if (Object.prototype.hasOwnProperty.call(nextPref, id)) {
+                delete nextPref[id];
+                changed = true;
+              }
+            }
+            return changed ? nextPref : prevPref;
+          });
+          return next;
+        });
+
         if (restorePreviewAfterNextColumnRef.current) {
           restorePreviewAfterNextColumnRef.current = false;
           onChangeSelection((prev) => (prev ? { ...prev, compareOpen: true } : prev));
         }
       }
-    }, [selection.mode, selection.columns.length, onChangeSelection]);
+    }, [selection.mode, selection.columns, scale, onChangeSelection]);
 
     // Window-level resize handler for Area Select / Column Select 8-handle box resizing
     useEffect(() => {
@@ -2781,6 +2881,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         const updatedBox = extractColumnBoxFromRect(resizingCol.atoms, nextRectPt, {
           boxId: resizingCol.colId,
           splitGroupId: resizingCol.splitGroupId,
+          wholeWords: latestCopyOptionsRef.current.wholeWords,
         });
         hasMoved = true;
 
@@ -2799,13 +2900,18 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         setResizingCol(null);
         if (hasMoved && latestSelectionSnapshot) {
           const finalOpts = latestCopyOptionsRef.current;
-          const finalGrid = buildAlignedColumnGrid(latestSelectionSnapshot, finalOpts);
+          const previewMap = latestPreviewLeftByColIdRef.current;
+          const finalGrid = buildAlignedColumnGrid(latestSelectionSnapshot, {
+            ...finalOpts,
+            previewLeftByColId: previewMap,
+          });
           pendingAutoCopyGuardRef.current = true;
           void executeCopyRef
             .current(latestFormatRef.current, {
               silentToast: true,
               gridOverride: finalGrid,
               copyOptionsOverride: finalOpts,
+              previewLeftByColIdOverride: previewMap,
             })
             .finally(() => {
               pendingAutoCopyGuardRef.current = false;
@@ -2826,7 +2932,9 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
 
     const copyOptionsSig = useMemo(
       () =>
-        `${copyOptions.lineHandling}|${copyOptions.cleanEnabled ? 1 : 0}|${
+        `${copyOptions.lineHandling}|${copyOptions.columnOrderMode}|${
+          copyOptions.wholeWords ? 1 : 0
+        }|${copyOptions.cleanEnabled ? 1 : 0}|${
           copyOptions.cleanRules.dropSpillover ? 1 : 0
         }${copyOptions.cleanRules.stripTrailingUnits ? 1 : 0}${
           copyOptions.cleanRules.stripCurrencyAndCommas ? 1 : 0
@@ -3000,15 +3108,16 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       }
       return undefined;
     }, [
-      columns.length,
+      baseColumns.length,
       isMulti,
-      isColumnsOutOfOrder,
+      showColumnOrderSection,
       showLineHandlingSection,
       showPillStatsBadge,
+      showSortNudge,
       canMergeLastSplit,
-      grid.numericCount,
-      grid.rowCount,
-      grid.formattedSum,
+      baseGrid.numericCount,
+      baseGrid.rowCount,
+      baseGrid.formattedSum,
       selection.compareOpen,
       selection.cleanNumbers,
       selection.keepBlankRows,
@@ -3019,17 +3128,21 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       effectiveCopyFormat,
     ]);
 
-    // Window-level horizontal-only drag handler for sidecar headers
+    // Window-level horizontal-only drag handler for sidecar headers (with drag-past order nudge / preview re-copy)
     useEffect(() => {
       if (!draggingSidecar) return;
       const prevUserSelect = document.body.style.userSelect;
       document.body.style.userSelect = 'none';
+      let latestLeftPx = draggingSidecar.startLeftPx;
+      let hasMoved = false;
 
       const onPointerMove = (ev: PointerEvent) => {
         ev.preventDefault();
         const deltaX = ev.clientX - draggingSidecar.startClientX;
+        if (Math.abs(deltaX) > 1) hasMoved = true;
         const maxLeft = Math.max(4, widthPx - draggingSidecar.sidecarWidthPx - 4);
         const clampedPx = Math.max(4, Math.min(maxLeft, draggingSidecar.startLeftPx + deltaX));
+        latestLeftPx = clampedPx;
         const nextPt = clampedPx / Math.max(0.05, scale);
         setManualLeftPtByCol((prev) => ({
           ...prev,
@@ -3038,7 +3151,50 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       };
 
       const onPointerEnd = () => {
+        const endCenterX = latestLeftPx + draggingSidecar.sidecarWidthPx / 2;
+        const crossedAnother =
+          hasMoved &&
+          draggingSidecar.otherCentersAtStart.some(
+            (other) =>
+              (draggingSidecar.startCenterX - other.centerX) * (endCenterX - other.centerX) < 0
+          );
+
         setDraggingSidecar(null);
+
+        if (crossedAnother) {
+          const curOpts = latestCopyOptionsRef.current;
+          if (curOpts.columnOrderMode !== 'preview') {
+            setShowSortNudge(true);
+            if (sortNudgeTimerRef.current !== null) {
+              window.clearTimeout(sortNudgeTimerRef.current);
+            }
+            sortNudgeTimerRef.current = window.setTimeout(() => {
+              setShowSortNudge(false);
+              sortNudgeTimerRef.current = null;
+            }, 4000);
+          } else {
+            const nextPreviewMap: Record<string, number> = {
+              ...latestPreviewLeftByColIdRef.current,
+              [draggingSidecar.colId]: latestLeftPx,
+            };
+            latestPreviewLeftByColIdRef.current = nextPreviewMap;
+            const nextGrid = buildAlignedColumnGrid(latestSelectionRef.current, {
+              ...curOpts,
+              previewLeftByColId: nextPreviewMap,
+            });
+            pendingAutoCopyGuardRef.current = true;
+            void executeCopyRef
+              .current(latestFormatRef.current, {
+                silentToast: true,
+                gridOverride: nextGrid,
+                copyOptionsOverride: curOpts,
+                previewLeftByColIdOverride: nextPreviewMap,
+              })
+              .finally(() => {
+                pendingAutoCopyGuardRef.current = false;
+              });
+          }
+        }
       };
 
       window.addEventListener('pointermove', onPointerMove, { passive: false });
@@ -3061,15 +3217,15 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       const onPointerMove = (ev: PointerEvent) => {
         ev.preventDefault();
         const deltaX = ev.clientX - resizingSidecar.startClientX;
-        const maxAllowedWidth = Math.max(MIN_SIDECAR_WIDTH_PX, widthPx - 8);
+        const maxAllowedWidth = Math.max(MIN_SIDECAR_ACTIVE_PX, widthPx - 8);
 
         if (resizingSidecar.edge === 'right') {
           const maxRightWidth = Math.max(
-            MIN_SIDECAR_WIDTH_PX,
+            MIN_SIDECAR_ACTIVE_PX,
             Math.min(maxAllowedWidth, widthPx - resizingSidecar.startLeftPx - 4)
           );
           const nextWidthPx = Math.max(
-            MIN_SIDECAR_WIDTH_PX,
+            MIN_SIDECAR_ACTIVE_PX,
             Math.min(maxRightWidth, resizingSidecar.startWidthPx + deltaX)
           );
           setManualLeftPtByCol((prev) => ({
@@ -3084,14 +3240,14 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           const minLeftPx = 4;
           const maxLeftPx = Math.max(
             minLeftPx,
-            resizingSidecar.anchorRightPx - MIN_SIDECAR_WIDTH_PX
+            resizingSidecar.anchorRightPx - MIN_SIDECAR_ACTIVE_PX
           );
           const nextLeftPx = Math.max(
             minLeftPx,
             Math.min(maxLeftPx, resizingSidecar.startLeftPx + deltaX)
           );
           const nextWidthPx = Math.max(
-            MIN_SIDECAR_WIDTH_PX,
+            MIN_SIDECAR_ACTIVE_PX,
             Math.min(maxAllowedWidth, resizingSidecar.anchorRightPx - nextLeftPx)
           );
           setManualLeftPtByCol((prev) => ({
@@ -3120,19 +3276,26 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       };
     }, [resizingSidecar, scale, widthPx]);
 
-    // Auto-fit each column's Preview sidecar width to its longest visible cell value, clamped to [140, widthPx - 8]px
+    // Compact content-fit sidecar widths: min 56px unselected, expands to at least 128px when selected/active
     const sidecarWidthByColId = useMemo(() => {
       const ctx = getSharedMeasureCanvasCtx();
       const map: Record<string, number> = {};
-      const maxViewportW = Math.max(MIN_SIDECAR_WIDTH_PX, widthPx - 8);
-      for (let c = 0; c < columns.length; c++) {
-        const col = columns[c];
+      const maxViewportW = Math.max(MIN_SIDECAR_ACTIVE_PX, widthPx - 8);
+      for (let c = 0; c < baseColumns.length; c++) {
+        const col = baseColumns[c];
+        const isSelected =
+          activeColId === col.id ||
+          draggingSidecar?.colId === col.id ||
+          resizingSidecar?.colId === col.id ||
+          resizingCol?.colId === col.id;
+        const minW = isSelected ? MIN_SIDECAR_ACTIVE_PX : MIN_SIDECAR_UNSELECTED_PX;
+
         if (
           typeof manualWidthPxByCol[col.id] === 'number' &&
           Number.isFinite(manualWidthPxByCol[col.id])
         ) {
           map[col.id] = Math.max(
-            MIN_SIDECAR_WIDTH_PX,
+            minW,
             Math.min(maxViewportW, Math.round(manualWidthPxByCol[col.id]))
           );
           continue;
@@ -3164,32 +3327,34 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           const measured = ctx ? ctx.measureText(txt).width : txt.length * fontPx * 0.58;
           if (measured > maxTextPx) maxTextPx = measured;
         }
-        const fitted = Math.ceil(maxTextPx) + 12;
-        map[col.id] = Math.max(
-          MIN_SIDECAR_WIDTH_PX,
-          Math.min(Math.min(240, maxViewportW), fitted)
-        );
+        const fitted = Math.ceil(maxTextPx) + 16;
+        map[col.id] = Math.max(minW, Math.min(Math.min(240, maxViewportW), fitted));
       }
       return map;
     }, [
-      columns,
+      baseColumns,
       bands,
+      activeColId,
+      draggingSidecar?.colId,
+      resizingSidecar?.colId,
+      resizingCol?.colId,
       selection.keepBlankRows,
       manualWidthPxByCol,
       scale,
       effectiveCopyFormat,
       widthPx,
     ]);
+    latestSidecarWidthByColIdRef.current = sidecarWidthByColId;
 
-    if (columns.length === 0) return null;
+    if (baseColumns.length === 0) return null;
 
     let unionLeftPx = Infinity;
     let unionTopPx = Infinity;
     let unionRightPx = -Infinity;
     let unionBottomPx = -Infinity;
 
-    for (let i = 0; i < columns.length; i++) {
-      const r = columns[i].rectPt;
+    for (let i = 0; i < baseColumns.length; i++) {
+      const r = baseColumns[i].rectPt;
       unionLeftPx = Math.min(unionLeftPx, r.left * scale);
       unionTopPx = Math.min(unionTopPx, r.top * scale);
       unionRightPx = Math.max(unionRightPx, r.right * scale);
@@ -3208,37 +3373,45 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
 
     const applyCopyOptionsChange = (
       nextOpts: ColumnCopyOptions,
-      formatOverride?: TextSelectCopyFormat
+      formatOverride?: TextSelectCopyFormat,
+      selectionOverride?: ColumnSelectionState
     ) => {
       const saved = saveColumnCopyOptions(nextOpts);
       setCopyOptions(saved);
       const nextKeepBlanks = saved.lineHandling === 'blanks';
+      const baseSel = selectionOverride ?? selection;
       const nextSelectionSnapshot: ColumnSelectionState = {
-        ...selection,
+        ...baseSel,
         cleanNumbers: saved.cleanEnabled,
         keepBlankRows: nextKeepBlanks,
       };
       if (
+        selectionOverride ||
         selection.cleanNumbers !== saved.cleanEnabled ||
         selection.keepBlankRows !== nextKeepBlanks
       ) {
         onChangeSelection((prev) =>
           prev
             ? {
-                ...prev,
+                ...(selectionOverride ?? prev),
                 cleanNumbers: saved.cleanEnabled,
                 keepBlankRows: nextKeepBlanks,
               }
             : prev
         );
       }
-      const nextGrid = buildAlignedColumnGrid(nextSelectionSnapshot, saved);
+      const previewMap = latestPreviewLeftByColIdRef.current;
+      const nextGrid = buildAlignedColumnGrid(nextSelectionSnapshot, {
+        ...saved,
+        previewLeftByColId: previewMap,
+      });
       const targetFormat = formatOverride ?? effectiveCopyFormat;
       pendingAutoCopyGuardRef.current = true;
       void executeCopy(targetFormat, {
         silentToast: true,
         gridOverride: nextGrid,
         copyOptionsOverride: saved,
+        previewLeftByColIdOverride: previewMap,
       }).finally(() => {
         pendingAutoCopyGuardRef.current = false;
       });
@@ -3250,11 +3423,20 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         setLocalCopyFormat(nextFormat);
         onChangeCopyFormat?.(nextFormat);
       }
+      const previewMap = latestPreviewLeftByColIdRef.current;
+      const targetGrid =
+        copyOptions.columnOrderMode === 'preview'
+          ? {
+              ...baseGrid,
+              columns: orderColumnsForCopy(baseGrid.columns, 'preview', previewMap),
+            }
+          : baseGrid;
       pendingAutoCopyGuardRef.current = true;
       void executeCopy(nextFormat, {
         silentToast: true,
-        gridOverride: grid,
+        gridOverride: targetGrid,
         copyOptionsOverride: copyOptions,
+        previewLeftByColIdOverride: previewMap,
       }).finally(() => {
         pendingAutoCopyGuardRef.current = false;
       });
@@ -3267,6 +3449,41 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         lineHandling: nextLineHandling,
         cleanRules: { ...copyOptions.cleanRules },
       });
+    };
+
+    const handleSelectColumnOrderOption = (nextOrder: ColumnOrderMode) => {
+      if (nextOrder === copyOptions.columnOrderMode) return;
+      setShowSortNudge(false);
+      applyCopyOptionsChange({
+        ...copyOptions,
+        columnOrderMode: nextOrder,
+        cleanRules: { ...copyOptions.cleanRules },
+      });
+    };
+
+    const handleToggleWholeWords = () => {
+      const nextWholeWords = !copyOptions.wholeWords;
+      const nextOpts: ColumnCopyOptions = {
+        ...copyOptions,
+        wholeWords: nextWholeWords,
+        cleanRules: { ...copyOptions.cleanRules },
+      };
+      const atoms = getPageColumnAtoms ? getPageColumnAtoms() : [];
+      if (atoms.length > 0) {
+        const reextractedColumns = selection.columns.map((col) =>
+          extractColumnBoxFromRect(atoms, col.rectPt, {
+            boxId: col.id,
+            splitGroupId: col.splitGroupId,
+            wholeWords: nextWholeWords,
+          })
+        );
+        applyCopyOptionsChange(nextOpts, undefined, {
+          ...selection,
+          columns: reextractedColumns,
+        });
+      } else {
+        applyCopyOptionsChange(nextOpts);
+      }
     };
 
     const handleToggleCleanMaster = () => {
@@ -3307,20 +3524,6 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           lastSplitGroup: nextLastSplit,
         };
       });
-    };
-
-    const handleSortLeftToRight = () => {
-      onChangeSelection((prev) => {
-        if (!prev || prev.columns.length < 2) return prev;
-        const sorted = [...prev.columns].sort(
-          (a, b) => a.rectPt.left - b.rectPt.left || a.rectPt.top - b.rectPt.top
-        );
-        return {
-          ...prev,
-          columns: sorted,
-        };
-      });
-      onToast?.('Columns sorted left to right.');
     };
 
     const handleAddColumn = () => {
@@ -3394,8 +3597,8 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     // Exact Y-anchored row geometry with zero padding so tight PDF rows stay aligned 1-to-1
     const resolveBandRowHeightPx = (band: (typeof bands)[number]): number => {
       let maxFontSizePt = 0;
-      for (let c = 0; c < columns.length; c++) {
-        const cell = band.cellsByColId[columns[c].id];
+      for (let c = 0; c < baseColumns.length; c++) {
+        const cell = band.cellsByColId[baseColumns[c].id];
         if (
           cell &&
           typeof cell.fontSizePt === 'number' &&
@@ -3439,102 +3642,23 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       }
     }
     const effectiveStripHeightPx = Math.max(stripHeightPx, Math.ceil(maxBandBottomInStrip));
-
-    // Resolve per-column sidecar horizontal position, always clamped to [4, widthPx - sw - 4]
-    const resolveColumnSidecarLayout = (col: (typeof columns)[number]) => {
-      const sw = sidecarWidthByColId[col.id] ?? MIN_SIDECAR_WIDTH_PX;
-      const colLeftPx = col.rectPt.left * scale;
-      const colRightPx = col.rectPt.right * scale;
-      const maxLeftPx = Math.max(4, widthPx - sw - 4);
-      const clampX = (x: number) => Math.max(4, Math.min(maxLeftPx, x));
-
-      const rightRaw = colRightPx + 6;
-      const leftRaw = colLeftPx - sw - 6;
-      const fitsInPage = (x: number) => x >= 4 && x + sw <= widthPx - 4;
-      const overlapsOtherColumn = (x: number) => {
-        for (let i = 0; i < columns.length; i++) {
-          const other = columns[i];
-          if (other.id === col.id) continue;
-          const oL = other.rectPt.left * scale - 2;
-          const oR = other.rectPt.right * scale + 2;
-          if (x < oR && x + sw > oL) return true;
-        }
-        return false;
-      };
-
-      const explicitSide = sidePrefByCol[col.id];
-      let resolvedSide: 'left' | 'right' = 'right';
-      let defaultLeftPx: number;
-
-      if (explicitSide === 'left') {
-        resolvedSide = 'left';
-        defaultLeftPx = clampX(leftRaw);
-      } else if (explicitSide === 'right') {
-        resolvedSide = 'right';
-        defaultLeftPx = clampX(rightRaw);
-      } else {
-        const rightFits = fitsInPage(rightRaw);
-        const leftFits = fitsInPage(leftRaw);
-        const rightClean = rightFits && (!isMulti || !overlapsOtherColumn(rightRaw));
-        const leftClean = leftFits && (!isMulti || !overlapsOtherColumn(leftRaw));
-
-        if (rightClean) {
-          resolvedSide = 'right';
-          defaultLeftPx = clampX(rightRaw);
-        } else if (leftClean) {
-          resolvedSide = 'left';
-          defaultLeftPx = clampX(leftRaw);
-        } else if (isMulti && fitsInPage(unionRightPx + 6) && !overlapsOtherColumn(unionRightPx + 6)) {
-          resolvedSide = 'right';
-          defaultLeftPx = clampX(unionRightPx + 6);
-        } else if (isMulti && fitsInPage(unionLeftPx - sw - 6) && !overlapsOtherColumn(unionLeftPx - sw - 6)) {
-          resolvedSide = 'left';
-          defaultLeftPx = clampX(unionLeftPx - sw - 6);
-        } else if (!rightFits) {
-          resolvedSide = 'left';
-          defaultLeftPx = clampX(leftRaw);
-        } else {
-          resolvedSide = 'right';
-          defaultLeftPx = clampX(rightRaw);
-        }
-      }
-
-      const hasManualOffset = Object.prototype.hasOwnProperty.call(manualLeftPtByCol, col.id);
-      const leftPx = hasManualOffset
-        ? clampX(manualLeftPtByCol[col.id] * scale)
-        : defaultLeftPx;
-
-      const colCenterX = (colLeftPx + colRightPx) / 2;
-      const sidecarCenterX = leftPx + sw / 2;
-      const effectiveSide: 'left' | 'right' = sidecarCenterX < colCenterX ? 'left' : 'right';
-
-      return {
-        widthPx: sw,
-        leftPx,
-        defaultLeftPx,
-        hasManualOffset,
-        effectiveSide,
-      };
+    latestStripBoundsRef.current = {
+      top: stripTopPx,
+      bottom: stripTopPx + effectiveStripHeightPx,
     };
 
-    const sidecarLayouts = columns.map((col) => ({
-      col,
-      layout: resolveColumnSidecarLayout(col),
-    }));
-
-    // Floating Master Action Bar positioning — applies identical collision avoidance / offset
-    // whether the Preview sidecar is OPEN or MINIMIZED so it never covers minimized sidecar buttons.
+    // Floating Master Action Bar positioning — computed before sidecar layout so sidecars avoid it cleanly.
     const hasOpenPreviewSidecar =
       selection.compareOpen &&
       bands.length > 0 &&
-      columns.some((c) => !collapsedByCol[c.id]);
+      baseColumns.some((c) => !collapsedByCol[c.id]);
     const hasMinimizedPreviewSidecar =
       selection.compareOpen &&
       bands.length > 0 &&
-      columns.some((c) => Boolean(collapsedByCol[c.id]));
+      baseColumns.some((c) => Boolean(collapsedByCol[c.id]));
 
     // Compute bounding boxes of all minimized sidecar button strips (and multi-col top badges)
-    const minimizedButtonBoxes = columns
+    const minimizedButtonBoxes = baseColumns
       .filter(
         (col) =>
           (selection.compareOpen && bands.length > 0 && Boolean(collapsedByCol[col.id])) ||
@@ -3573,14 +3697,14 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
 
     // Verify bounding-box clearance against minimized sidecar button strips (e.g. near top edge)
     if (minimizedButtonBoxes.length > 0) {
-      const pillVisualTop = flipPillBelow ? pillTopPx : pillTopPx - pillDims.height;
-      const pillVisualBottom = flipPillBelow ? pillTopPx + pillDims.height : pillTopPx;
-      const pillVisualRight = pillLeftPx + pillDims.width;
+      const pillVisualTopCheck = flipPillBelow ? pillTopPx : pillTopPx - pillDims.height;
+      const pillVisualBottomCheck = flipPillBelow ? pillTopPx + pillDims.height : pillTopPx;
+      const pillVisualRightCheck = pillLeftPx + pillDims.width;
 
       for (let i = 0; i < minimizedButtonBoxes.length; i++) {
         const mb = minimizedButtonBoxes[i];
-        const overlapsX = pillLeftPx < mb.right + 4 && pillVisualRight > mb.left - 4;
-        const overlapsY = pillVisualTop < mb.bottom + 4 && pillVisualBottom > mb.top - 4;
+        const overlapsX = pillLeftPx < mb.right + 4 && pillVisualRightCheck > mb.left - 4;
+        const overlapsY = pillVisualTopCheck < mb.bottom + 4 && pillVisualBottomCheck > mb.top - 4;
         if (overlapsX && overlapsY) {
           if (!flipPillBelow && mb.top - 6 >= pillDims.height + 4) {
             pillTopPx = mb.top - 6;
@@ -3592,6 +3716,262 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         }
       }
     }
+
+    const pillRectPx = {
+      left: pillLeftPx,
+      right: pillLeftPx + pillDims.width,
+      top: flipPillBelow ? pillTopPx : pillTopPx - pillDims.height,
+      bottom: flipPillBelow ? pillTopPx + pillDims.height : pillTopPx,
+    };
+
+    // Sequential obstacle-aware smart sidecar placement with left-side bias on middle/tight columns and resize hysteresis
+    type SidecarLayoutResult = {
+      widthPx: number;
+      leftPx: number;
+      defaultLeftPx: number;
+      hasManualOffset: boolean;
+      effectiveSide: 'left' | 'right';
+    };
+
+    const overlap1D = (aL: number, aR: number, bL: number, bR: number): number =>
+      Math.max(0, Math.min(aR, bR) - Math.max(aL, bL));
+
+    const pillOverlapsSidecarY =
+      stripTopPx - 38 < pillRectPx.bottom + 4 &&
+      stripTopPx + effectiveStripHeightPx > pillRectPx.top - 4;
+
+    const placedSidecars: Array<{ colId: string; left: number; right: number }> = [];
+    const layoutByColId: Record<string, SidecarLayoutResult> = {};
+
+    // First pass: lock in manually positioned sidecars so auto-placed sidecars avoid them
+    for (let i = 0; i < baseColumns.length; i++) {
+      const col = baseColumns[i];
+      if (!Object.prototype.hasOwnProperty.call(manualLeftPtByCol, col.id)) continue;
+      const sw = sidecarWidthByColId[col.id] ?? MIN_SIDECAR_UNSELECTED_PX;
+      const maxLeftPx = Math.max(4, widthPx - sw - 4);
+      const leftPx = Math.max(4, Math.min(maxLeftPx, manualLeftPtByCol[col.id] * scale));
+      const colLeftPx = col.rectPt.left * scale;
+      const colRightPx = col.rectPt.right * scale;
+      const effectiveSide: 'left' | 'right' =
+        leftPx + sw / 2 < (colLeftPx + colRightPx) / 2 ? 'left' : 'right';
+      layoutByColId[col.id] = {
+        widthPx: sw,
+        leftPx,
+        defaultLeftPx: leftPx,
+        hasManualOffset: true,
+        effectiveSide,
+      };
+      if (!collapsedByCol[col.id]) {
+        placedSidecars.push({ colId: col.id, left: leftPx, right: leftPx + sw });
+      }
+    }
+
+    // Second pass: sequentially auto-place remaining columns in left-to-right spatial order
+    const spatialCols = [...baseColumns].sort(
+      (a, b) => a.rectPt.left - b.rectPt.left || a.rectPt.top - b.rectPt.top
+    );
+    const isLiveResizing = resizingCol !== null;
+
+    for (let i = 0; i < spatialCols.length; i++) {
+      const col = spatialCols[i];
+      if (layoutByColId[col.id]) continue;
+
+      const sw = sidecarWidthByColId[col.id] ?? MIN_SIDECAR_UNSELECTED_PX;
+      const colLeftPx = col.rectPt.left * scale;
+      const colRightPx = col.rectPt.right * scale;
+      const colCenterX = (colLeftPx + colRightPx) / 2;
+      const maxLeftPx = Math.max(4, widthPx - sw - 4);
+      const clampX = (x: number) => Math.max(4, Math.min(maxLeftPx, x));
+
+      const leftRaw = colLeftPx - sw - 6;
+      const rightRaw = colRightPx + 6;
+      const explicitSide = sidePrefByCol[col.id];
+
+      const scoreSlot = (rawX: number) => {
+        const x = clampX(rawX);
+        const xR = x + sw;
+        const ownOverlap = overlap1D(x, xR, colLeftPx - 2, colRightPx + 2);
+        let otherColOverlap = 0;
+        for (let j = 0; j < baseColumns.length; j++) {
+          const other = baseColumns[j];
+          if (other.id === col.id) continue;
+          otherColOverlap += overlap1D(
+            x,
+            xR,
+            other.rectPt.left * scale - 3,
+            other.rectPt.right * scale + 3
+          );
+        }
+        let sidecarOverlap = 0;
+        for (let j = 0; j < placedSidecars.length; j++) {
+          const ps = placedSidecars[j];
+          if (ps.colId === col.id) continue;
+          sidecarOverlap += overlap1D(x, xR, ps.left - 3, ps.right + 3);
+        }
+        const pillOverlap = pillOverlapsSidecarY
+          ? overlap1D(x, xR, pillRectPx.left - 4, pillRectPx.right + 4)
+          : 0;
+        const overlapScore =
+          ownOverlap * 10 + otherColOverlap * 6 + sidecarOverlap * 2.5 + pillOverlap * 2;
+        const distPx =
+          x >= colRightPx ? x - colRightPx : xR <= colLeftPx ? colLeftPx - xR : 0;
+        const side: 'left' | 'right' = x + sw / 2 < colCenterX ? 'left' : 'right';
+        return {
+          x,
+          side,
+          overlapScore,
+          totalScore: overlapScore + distPx * 0.015,
+        };
+      };
+
+      let chosenX: number;
+      let chosenSide: 'left' | 'right';
+
+      if (explicitSide === 'left') {
+        chosenX = clampX(leftRaw);
+        chosenSide = 'left';
+      } else if (explicitSide === 'right') {
+        chosenX = clampX(rightRaw);
+        chosenSide = 'right';
+      } else {
+        const leftEval = scoreSlot(leftRaw);
+        const rightEval = scoreSlot(rightRaw);
+
+        const hasColToLeft = baseColumns.some(
+          (other) => other.id !== col.id && other.rectPt.right * scale <= colCenterX
+        );
+        const hasColToRight = baseColumns.some(
+          (other) => other.id !== col.id && other.rectPt.left * scale >= colCenterX
+        );
+        const isMiddleColumn = hasColToLeft && hasColToRight;
+
+        const candidates = [leftEval, rightEval];
+        if (leftEval.overlapScore > 0 && rightEval.overlapScore > 0) {
+          const extraXs = [
+            unionLeftPx - sw - 6,
+            unionRightPx + 6,
+            4,
+            maxLeftPx,
+            ...placedSidecars.flatMap((ps) => [ps.left - sw - 6, ps.right + 6]),
+            ...baseColumns.flatMap((other) => [
+              other.rectPt.left * scale - sw - 6,
+              other.rectPt.right * scale + 6,
+            ]),
+          ];
+          const seen = new Set<number>([Math.round(leftEval.x), Math.round(rightEval.x)]);
+          for (let k = 0; k < extraXs.length; k++) {
+            const cx = clampX(extraXs[k]);
+            const key = Math.round(cx);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            candidates.push(scoreSlot(cx));
+          }
+        }
+
+        // Split best candidate on LEFT vs RIGHT so we can apply left-side bias cleanly
+        let bestLeft: (typeof candidates)[number] | null = null;
+        let bestRight: (typeof candidates)[number] | null = null;
+        for (let k = 0; k < candidates.length; k++) {
+          const cand = candidates[k];
+          if (cand.side === 'left') {
+            if (!bestLeft || cand.totalScore < bestLeft.totalScore) bestLeft = cand;
+          } else {
+            if (!bestRight || cand.totalScore < bestRight.totalScore) bestRight = cand;
+          }
+        }
+
+        let bestCand: (typeof candidates)[number];
+        if (bestLeft && bestRight) {
+          const bothTightOrOverlapping =
+            bestLeft.overlapScore > 0 && bestRight.overlapScore > 0;
+          if (
+            (bothTightOrOverlapping || isMiddleColumn) &&
+            bestLeft.overlapScore <= bestRight.overlapScore * 1.15
+          ) {
+            bestCand = bestLeft;
+          } else if (
+            bestLeft.overlapScore === 0 &&
+            bestRight.overlapScore === 0 &&
+            isMiddleColumn
+          ) {
+            bestCand = bestLeft;
+          } else if (bestLeft.overlapScore < bestRight.overlapScore) {
+            bestCand = bestLeft;
+          } else if (bestRight.overlapScore < bestLeft.overlapScore) {
+            bestCand = bestRight;
+          } else if (bestLeft.overlapScore > 0) {
+            // Equal non-zero overlap: prefer LEFT
+            bestCand = bestLeft;
+          } else {
+            // Both completely clear (0 overlap) on non-middle column: prefer right if immediate right fits cleanly, else closest
+            bestCand =
+              rightEval.overlapScore === 0 && rightRaw + sw <= widthPx - 4
+                ? rightEval
+                : bestLeft.totalScore < bestRight.totalScore
+                ? bestLeft
+                : bestRight;
+          }
+        } else {
+          bestCand = bestLeft ?? bestRight ?? rightEval;
+        }
+
+        // Hysteresis during live column box resizes so sidecars do not flip left/right violently per pixel
+        const prevAutoSide = lastAutoSideByColRef.current[col.id];
+        if (isLiveResizing && prevAutoSide && bestCand.side !== prevAutoSide) {
+          const stayCand = prevAutoSide === 'left' ? bestLeft ?? leftEval : bestRight ?? rightEval;
+          if (
+            stayCand.overlapScore === 0 ||
+            bestCand.overlapScore >= stayCand.overlapScore * 0.65
+          ) {
+            bestCand = stayCand;
+          }
+        }
+
+        chosenX = bestCand.x;
+        chosenSide = bestCand.side;
+        if (!isLiveResizing) {
+          lastAutoSideByColRef.current[col.id] = chosenSide;
+        }
+      }
+
+      const effectiveSide: 'left' | 'right' =
+        chosenX + sw / 2 < colCenterX ? 'left' : 'right';
+
+      layoutByColId[col.id] = {
+        widthPx: sw,
+        leftPx: chosenX,
+        defaultLeftPx: chosenX,
+        hasManualOffset: false,
+        effectiveSide,
+      };
+      if (!collapsedByCol[col.id]) {
+        placedSidecars.push({ colId: col.id, left: chosenX, right: chosenX + sw });
+      }
+    }
+
+    const previewLeftByColId: Record<string, number> = {};
+    for (let i = 0; i < baseColumns.length; i++) {
+      const col = baseColumns[i];
+      previewLeftByColId[col.id] = layoutByColId[col.id]?.leftPx ?? col.rectPt.left * scale;
+    }
+    latestPreviewLeftByColIdRef.current = previewLeftByColId;
+
+    // Final ordered columns respecting columnOrderMode (including 'preview' order by sidecar left X)
+    const columns =
+      copyOptions.columnOrderMode === 'preview'
+        ? orderColumnsForCopy(baseColumns, 'preview', previewLeftByColId)
+        : baseColumns;
+    const grid =
+      copyOptions.columnOrderMode === 'preview' ? { ...baseGrid, columns } : baseGrid;
+    const colNumberById: Record<string, number> = {};
+    for (let i = 0; i < columns.length; i++) {
+      colNumberById[columns[i].id] = i + 1;
+    }
+
+    const sidecarLayouts = columns.map((col) => ({
+      col,
+      layout: layoutByColId[col.id],
+    }));
 
     const renderToggleIndicator = (active: boolean) => (
       <span
@@ -3826,6 +4206,12 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
             <div
               key={col.id}
               data-column-selection-box={col.id}
+              onPointerDown={(e) => {
+                if (e.button === 0 && !e.altKey) {
+                  e.stopPropagation();
+                  bringSidecarToFront(col.id);
+                }
+              }}
               onPointerEnter={() => setHoveredColId(col.id)}
               onPointerLeave={() =>
                 setHoveredColId((cur) => (cur === col.id ? null : cur))
@@ -3840,7 +4226,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
               className={`absolute rounded-[2px] border-[1.5px] pointer-events-auto transition-shadow ${
                 isActiveCol
                   ? 'border-blue-600 bg-blue-500/15 ring-2 ring-blue-400/45'
-                  : 'border-blue-600/85 bg-blue-500/10'
+                  : 'border-blue-600/85 hover:border-blue-500 bg-blue-500/10'
               }`}
             >
               {/* Hover-Only 8 Rectangle-Style Resize Handles */}
@@ -4088,6 +4474,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           bands.length > 0 &&
           sidecarLayouts.map(({ col, layout }, colIdx) => {
             if (collapsedByCol[col.id]) return null;
+            const colNum = colNumberById[col.id] ?? colIdx + 1;
             const zRank = sidecarZOrder.indexOf(col.id);
             const sidecarZ =
               overlayZ + 4 + (zRank >= 0 ? zRank + 1 : 0);
@@ -4128,7 +4515,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                 className={`pointer-events-auto absolute rounded-b-md bg-white/95 backdrop-blur-[2px] border shadow-lg p-0 m-0 transition-shadow ${
                   isActiveCol
                     ? 'border-blue-500 ring-1 ring-blue-400/40 shadow-xl'
-                    : 'border-slate-300'
+                    : 'border-slate-300 hover:border-blue-400'
                 }`}
               >
                 {/* Left Horizontal-Only Resize Handle (~6px hit strip) */}
@@ -4196,10 +4583,10 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                   }}
                   title={
                     colStats.numericCount > 0
-                      ? `Column #${colIdx + 1}: ${colStats.rowCount} ${
+                      ? `Column #${colNum}: ${colStats.rowCount} ${
                           colStats.rowCount === 1 ? 'row' : 'rows'
                         } · ${colStats.numericCount} numeric · Sum ${colStats.formattedSum}`
-                      : `Column #${colIdx + 1}: ${colStats.rowCount} ${
+                      : `Column #${colNum}: ${colStats.rowCount} ${
                           colStats.rowCount === 1 ? 'row' : 'rows'
                         }`
                   }
@@ -4220,7 +4607,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                   )}
                 </div>
 
-                {/* Compact Horizontal-Only Drag Header Bar */}
+                {/* Compact Horizontal-Only Drag Header Bar (Unselected: Grip + #N + blue caret; Active: expanded with inline actions) */}
                 <div
                   onPointerDown={(e) => {
                     if (e.button !== 0) return;
@@ -4228,11 +4615,19 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                     e.preventDefault();
                     e.stopPropagation();
                     bringSidecarToFront(col.id);
+                    const otherCentersAtStart = sidecarLayouts
+                      .filter((item) => item.col.id !== col.id && !collapsedByCol[item.col.id])
+                      .map((item) => ({
+                        colId: item.col.id,
+                        centerX: item.layout.leftPx + item.layout.widthPx / 2,
+                      }));
                     setDraggingSidecar({
                       colId: col.id,
                       startClientX: e.clientX,
                       startLeftPx: layout.leftPx,
                       sidecarWidthPx: layout.widthPx,
+                      startCenterX: layout.leftPx + layout.widthPx / 2,
+                      otherCentersAtStart,
                     });
                   }}
                   onMouseDown={(e) => e.stopPropagation()}
@@ -4252,69 +4647,73 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                 >
                   <span className="inline-flex items-center gap-0.5 pointer-events-none">
                     <GripHorizontal className="w-2.5 h-2.5 opacity-75 shrink-0" />
-                    <span>#{colIdx + 1}</span>
+                    <span>#{colNum}</span>
                   </span>
 
-                  <span className="inline-flex items-center gap-0.5 shrink-0">
+                  {isActiveCol ? (
+                    <span className="inline-flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        title={`Flip Preview sidecar to ${layout.effectiveSide === 'right' ? 'left' : 'right'} side`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleFlipSide(col.id, layout.effectiveSide);
+                        }}
+                        className="flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-white/20 transition-colors cursor-pointer"
+                      >
+                        <ArrowLeftRight className="w-2.5 h-2.5" />
+                      </button>
+                      <button
+                        type="button"
+                        title={`Copy Column #${colNum} only`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleCopy('plain', col.id, colNum);
+                        }}
+                        className="flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-white/20 transition-colors cursor-pointer"
+                      >
+                        <Copy className="w-2.5 h-2.5" />
+                      </button>
+                      <button
+                        type="button"
+                        title={`Collapse Column #${colNum} Preview sidecar to badge`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleCollapseCol(col.id, true);
+                        }}
+                        className="flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-white/20 transition-colors cursor-pointer"
+                      >
+                        <Minus className="w-2.5 h-2.5" />
+                      </button>
+                      <button
+                        type="button"
+                        title={isMulti ? `Remove Column #${colNum}` : 'Clear selection'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isMulti) {
+                            handleRemoveColumn(col.id);
+                          } else {
+                            handleClearDone();
+                          }
+                        }}
+                        className="flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-red-500/90 transition-colors cursor-pointer"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    </span>
+                  ) : (
                     <button
                       type="button"
-                      title={`Flip Preview sidecar to ${layout.effectiveSide === 'right' ? 'left' : 'right'} side`}
+                      title={`Expand Column #${colNum} controls`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleFlipSide(col.id, layout.effectiveSide);
+                        bringSidecarToFront(col.id);
                       }}
-                      className={`flex items-center justify-center w-[15px] h-[15px] rounded transition-colors cursor-pointer ${
-                        isActiveCol ? 'hover:bg-white/20' : 'hover:bg-slate-300/70'
-                      }`}
+                      className="flex items-center justify-center w-[15px] h-[15px] rounded text-blue-600 hover:bg-blue-100/80 transition-colors cursor-pointer shrink-0"
                     >
-                      <ArrowLeftRight className="w-2.5 h-2.5" />
+                      <ChevronDown className="w-3 h-3 stroke-[2.25]" />
                     </button>
-                    <button
-                      type="button"
-                      title={`Collapse Column #${colIdx + 1} Preview sidecar to badge`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleToggleCollapseCol(col.id, true);
-                      }}
-                      className={`flex items-center justify-center w-[15px] h-[15px] rounded transition-colors cursor-pointer ${
-                        isActiveCol ? 'hover:bg-white/20' : 'hover:bg-slate-300/70'
-                      }`}
-                    >
-                      <Minus className="w-2.5 h-2.5" />
-                    </button>
-                    <button
-                      type="button"
-                      title={`Copy Column #${colIdx + 1} only`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleCopy('plain', col.id, colIdx + 1);
-                      }}
-                      className={`flex items-center justify-center w-[15px] h-[15px] rounded transition-colors cursor-pointer ${
-                        isActiveCol ? 'hover:bg-white/20' : 'hover:bg-slate-300/70'
-                      }`}
-                    >
-                      <Copy className="w-2.5 h-2.5" />
-                    </button>
-                    <button
-                      type="button"
-                      title={isMulti ? `Remove Column #${colIdx + 1}` : 'Clear selection'}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (isMulti) {
-                          handleRemoveColumn(col.id);
-                        } else {
-                          handleClearDone();
-                        }
-                      }}
-                      className={`flex items-center justify-center w-[15px] h-[15px] rounded transition-colors cursor-pointer ${
-                        isActiveCol
-                          ? 'hover:bg-red-500/90'
-                          : 'hover:bg-red-100 hover:text-red-600'
-                      }`}
-                    >
-                      <X className="w-2.5 h-2.5" />
-                    </button>
-                  </span>
+                  )}
                 </div>
 
                 {/* Y-Locked Row Inputs (Zero inner/outer padding) */}
@@ -4340,13 +4739,23 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
               : copyOptions.lineHandling === 'blanks'
               ? 'Blanks'
               : 'No Blanks';
+          const activeColumnOrderLabel =
+            copyOptions.columnOrderMode === 'drawn'
+              ? 'Drawn Order'
+              : copyOptions.columnOrderMode === 'preview'
+              ? 'Preview Order'
+              : 'Left to Right';
           const hasNonDefaultCopyCue =
             effectiveCopyFormat === 'rich' ||
             (showLineHandlingSection && copyOptions.lineHandling !== 'no-blanks') ||
+            (showColumnOrderSection && copyOptions.columnOrderMode !== 'left-to-right') ||
+            copyOptions.wholeWords ||
             isCleanActive;
           const copySummaryParts = [
             effectiveCopyFormat === 'rich' ? 'Rich Text' : 'Plain Text',
             ...(showLineHandlingSection ? [activeLineHandlingLabel] : []),
+            ...(showColumnOrderSection ? [activeColumnOrderLabel] : []),
+            ...(copyOptions.wholeWords ? ['Whole Words'] : []),
             isCleanActive
               ? enabledCleanRuleCount === CLEAN_RULE_ITEMS.length
                 ? 'Clean ON'
@@ -4389,7 +4798,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                 </button>
                 <button
                   type="button"
-                  aria-label="Copy options (Format, Line Handling, Clean)"
+                  aria-label="Copy options"
                   aria-expanded={copyMenuOpen}
                   title={`Copy options: ${copySummaryParts.join(' · ')}`}
                   onMouseDown={(e) => e.preventDefault()}
@@ -4423,7 +4832,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                     style={{ zIndex: pillZ + 20 }}
                     className={`absolute left-0 ${
                       copyMenuFlipUp ? 'bottom-full mb-1' : 'top-full mt-1'
-                    } w-[240px] max-h-[70vh] overflow-y-auto rounded-md bg-white border border-slate-200 shadow-xl py-1.5 text-[11px] text-slate-700 select-none`}
+                    } w-[288px] max-h-[72vh] overflow-y-auto rounded-md bg-white border border-slate-200 shadow-xl py-1.5 text-[11px] text-slate-700 select-none whitespace-normal`}
                   >
                     {/* Section 1: Format */}
                     <div className="px-2.5 pt-0.5 pb-1 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
@@ -4484,7 +4893,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                       </span>
                     </button>
 
-                    {/* Section 2: Line Handling (Single-Column Area Select ONLY) */}
+                    {/* Section 2a: Line Handling (Single-Column Area Select ONLY) */}
                     {showLineHandlingSection && (
                       <>
                         <div className="my-1.5 border-t border-slate-100" />
@@ -4499,26 +4908,30 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                               type="button"
                               role="menuitemradio"
                               aria-checked={selected}
-                              title={item.hint}
                               onMouseDown={(e) => e.preventDefault()}
                               onClick={() => handleSelectLineHandlingOption(item.value)}
-                              className={`w-full px-2.5 py-1 flex items-center justify-between gap-2 text-left transition-colors ${
+                              className={`w-full px-2.5 py-1 flex items-start gap-2 text-left transition-colors ${
                                 selected
-                                  ? 'bg-slate-100 text-slate-900 font-semibold'
-                                  : 'hover:bg-slate-50 text-slate-700 font-medium'
+                                  ? 'bg-slate-100 text-slate-900'
+                                  : 'hover:bg-slate-50 text-slate-700'
                               }`}
                             >
-                              <span className="inline-flex items-center gap-2">
-                                <span
-                                  className={`w-3 h-3 rounded-full border flex items-center justify-center shrink-0 ${
-                                    selected ? 'border-blue-600' : 'border-slate-300'
-                                  }`}
-                                >
-                                  {selected && (
-                                    <span className="w-1.5 h-1.5 rounded-full bg-blue-600" />
-                                  )}
+                              <span
+                                className={`mt-[2px] w-3 h-3 rounded-full border flex items-center justify-center shrink-0 ${
+                                  selected ? 'border-blue-600' : 'border-slate-300'
+                                }`}
+                              >
+                                {selected && (
+                                  <span className="w-1.5 h-1.5 rounded-full bg-blue-600" />
+                                )}
+                              </span>
+                              <span className="leading-snug">
+                                <span className={selected ? 'font-semibold' : 'font-medium'}>
+                                  {item.label}
+                                </span>{' '}
+                                <span className="text-[10px] font-normal text-slate-400">
+                                  {item.explainer}
                                 </span>
-                                <span>{item.label}</span>
                               </span>
                             </button>
                           );
@@ -4526,7 +4939,88 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                       </>
                     )}
 
-                    {/* Section 3: Clean (Master toggle + 6 granular rules) */}
+                    {/* Section 2b: Column Order (Multi-Column Mode ONLY, >= 2 columns) */}
+                    {showColumnOrderSection && (
+                      <>
+                        <div className="my-1.5 border-t border-slate-100" />
+                        <div
+                          className={`mx-1 rounded transition-all duration-300 ${
+                            highlightColumnOrderSection
+                              ? 'ring-2 ring-blue-400 bg-blue-50/70 py-0.5'
+                              : ''
+                          }`}
+                        >
+                          <div className="px-1.5 pt-0.5 pb-1 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
+                            Column Order
+                          </div>
+                          {COLUMN_ORDER_ITEMS.map((item) => {
+                            const selected = copyOptions.columnOrderMode === item.value;
+                            return (
+                              <button
+                                key={item.value}
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={selected}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => handleSelectColumnOrderOption(item.value)}
+                                className={`w-full px-1.5 py-1 rounded flex items-start gap-2 text-left transition-colors ${
+                                  selected
+                                    ? 'bg-slate-100 text-slate-900'
+                                    : 'hover:bg-slate-50 text-slate-700'
+                                }`}
+                              >
+                                <span
+                                  className={`mt-[2px] w-3 h-3 rounded-full border flex items-center justify-center shrink-0 ${
+                                    selected ? 'border-blue-600' : 'border-slate-300'
+                                  }`}
+                                >
+                                  {selected && (
+                                    <span className="w-1.5 h-1.5 rounded-full bg-blue-600" />
+                                  )}
+                                </span>
+                                <span className="leading-snug">
+                                  <span className={selected ? 'font-semibold' : 'font-medium'}>
+                                    {item.label}
+                                  </span>{' '}
+                                  <span className="text-[10px] font-normal text-slate-400">
+                                    {item.explainer}
+                                  </span>
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
+
+                    {/* Section 3: Whole Words (Directly above Clean) */}
+                    <div className="my-1.5 border-t border-slate-100" />
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={copyOptions.wholeWords}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={handleToggleWholeWords}
+                      className="w-full px-2.5 py-1 flex items-start gap-2 text-left hover:bg-slate-50 transition-colors"
+                    >
+                      <span
+                        className={`mt-[2px] w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 transition-colors ${
+                          copyOptions.wholeWords
+                            ? 'bg-blue-600 border-blue-600 text-white'
+                            : 'bg-white border-slate-300'
+                        }`}
+                      >
+                        {copyOptions.wholeWords && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                      </span>
+                      <span className="leading-snug">
+                        <span className="font-semibold text-slate-800">Whole Words</span>{' '}
+                        <span className="text-[10px] font-normal text-slate-400">
+                          (Selecting any part of a word copies the whole word)
+                        </span>
+                      </span>
+                    </button>
+
+                    {/* Section 4: Clean (Master toggle + 6 granular rules) */}
                     <div className="my-1.5 border-t border-slate-100" />
                     <button
                       type="button"
@@ -4593,6 +5087,35 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                 )}
               </div>
 
+              {/* Temporary Drag-Past Nudge Pill (shown ~4s when sidecar dragged past another while not in Preview Order) */}
+              {showSortNudge && showColumnOrderSection && (
+                <button
+                  type="button"
+                  title="Choose how columns are ordered when copying"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowSortNudge(false);
+                    if (sortNudgeTimerRef.current !== null) {
+                      window.clearTimeout(sortNudgeTimerRef.current);
+                      sortNudgeTimerRef.current = null;
+                    }
+                    setCopyMenuOpen(true);
+                    setHighlightColumnOrderSection(true);
+                    if (highlightOrderTimerRef.current !== null) {
+                      window.clearTimeout(highlightOrderTimerRef.current);
+                    }
+                    highlightOrderTimerRef.current = window.setTimeout(() => {
+                      setHighlightColumnOrderSection(false);
+                      highlightOrderTimerRef.current = null;
+                    }, 1500);
+                  }}
+                  className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-[10.5px] font-medium transition-colors whitespace-nowrap shrink-0"
+                >
+                  Sort options →
+                </button>
+              )}
+
               <span className="h-3.5 w-px bg-slate-200 mx-0.5 shrink-0" />
 
               {/* Add Column Button (enters/stays in multi-column mode; temporarily hides Preview while drawing) */}
@@ -4633,20 +5156,6 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                 {renderToggleIndicator(selection.compareOpen)}
                 <span>Preview</span>
               </button>
-
-              {/* Sort (Multi-Column Mode, ONLY when columns are out of left-to-right order) */}
-              {isColumnsOutOfOrder && (
-                <button
-                  type="button"
-                  title="Copy order currently matches the order you drew these columns. Click to reorder them left-to-right for copying."
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={handleSortLeftToRight}
-                  className={getNeutralToggleClass(false)}
-                >
-                  <ArrowLeftRight className="w-3 h-3 shrink-0 text-slate-500" />
-                  <span>Sort</span>
-                </button>
-              )}
 
               {/* Merge (Multi-Column Mode when applicable) */}
               {canMergeLastSplit && (
@@ -15614,13 +16123,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     async (options?: {
       silentToast?: boolean;
       copyOptions?: ColumnCopyOptions;
+      previewLeftByColId?: Record<string, number>;
     }): Promise<boolean> => {
       const hydratedSelection = await hydrateSelectionRichStyles();
       if (!hydratedSelection || hydratedSelection.columns.length === 0) {
         return false;
       }
 
-      const richGrid = buildAlignedColumnGrid(hydratedSelection, options?.copyOptions);
+      const richGrid = buildAlignedColumnGrid(hydratedSelection, {
+        ...options?.copyOptions,
+        previewLeftByColId: options?.previewLeftByColId,
+      });
       const res = await copyColumnSelectionToClipboard(richGrid, 'rich');
       if (!res.ok) {
         if (!options?.silentToast) {
