@@ -362,6 +362,8 @@ interface RibbonToolbarProps {
   onSelectColumnMode?: (mode: ColumnSelectMode) => void;
   textSelectIncludeTextAnnots?: boolean;
   onToggleTextSelectIncludeTextAnnots?: () => void;
+  showNearTextAltHint?: boolean;
+  onToggleShowNearTextAltHint?: () => void;
   textSelectCopyFormat?: TextSelectCopyFormat;
   onChangeTextSelectCopyFormat?: (format: TextSelectCopyFormat) => void;
   printMarginSettings?: DocumentPrintMarginSettings;
@@ -1166,6 +1168,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onSelectColumnMode,
   textSelectIncludeTextAnnots = false,
   onToggleTextSelectIncludeTextAnnots,
+  showNearTextAltHint = true,
+  onToggleShowNearTextAltHint,
   textSelectCopyFormat = 'plain',
   onChangeTextSelectCopyFormat,
   printMarginSettings = DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
@@ -4989,6 +4993,31 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           </div>
                           <div className="mt-0.5 text-[10px] leading-snug text-slate-400">
                             Applies to Standard Text &amp; Area Select
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={showNearTextAltHint}
+                        title='Show floating "Hold Alt for Area Select" hint when hovering near text'
+                        onClick={() => {
+                          onToggleShowNearTextAltHint?.();
+                        }}
+                        className="w-full px-2.5 py-1.5 flex items-start gap-2 text-left transition-colors hover:bg-slate-50 text-slate-700"
+                      >
+                        <span
+                          className={`mt-0.5 flex items-center justify-center w-3.5 h-3.5 rounded-[3px] border shrink-0 transition-colors ${
+                            showNearTextAltHint
+                              ? 'bg-blue-600 border-blue-600 text-white'
+                              : 'bg-white border-slate-300 text-transparent'
+                          }`}
+                        >
+                          <Check className="w-2.5 h-2.5 stroke-[3]" />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[11.5px] font-medium leading-tight text-slate-700">
+                            Show &ldquo;Hold Alt for Area Select&rdquo; hint
                           </div>
                         </div>
                       </button>

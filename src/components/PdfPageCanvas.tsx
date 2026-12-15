@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import {
@@ -152,6 +153,7 @@ import {
   type ColumnCleanRules,
   type ColumnCopyOptions,
   type ColumnExtractedRowWithAtoms,
+  type ColumnTextAtom,
 } from '../utils/columnSelect';
 import {
   getStrokeDashArray,
@@ -476,6 +478,7 @@ export interface PdfPageCanvasProps {
   onSelectColumnMode?: (mode: ColumnSelectMode) => void;
   onColumnSelectionToast?: (msg: string) => void;
   textSelectIncludeTextAnnots?: boolean;
+  showNearTextAltHint?: boolean;
   textSelectCopyFormat?: TextSelectCopyFormat;
   onChangeTextSelectCopyFormat?: (format: TextSelectCopyFormat) => void;
   onHoveredAnnotChange?: (pageNumber: number, annotId: string | null) => void;
@@ -2403,6 +2406,8 @@ interface ColumnSelectionOverlayProps {
   scale: number;
   widthPx: number;
   heightPx: number;
+  pageWidthPt: number;
+  pageHeightPt: number;
   copyFormat: TextSelectCopyFormat;
   onChangeCopyFormat?: (format: TextSelectCopyFormat) => void;
   autoCopyNonce?: number;
@@ -2419,6 +2424,7 @@ interface ColumnSelectionOverlayProps {
     copyOptions?: ColumnCopyOptions;
   }) => Promise<boolean>;
   onRunColumnOcr?: () => Promise<void>;
+  getPageColumnAtoms?: () => ColumnTextAtom[];
   isRunningOcr?: boolean;
   onToast?: (msg: string) => void;
 }
@@ -2490,6 +2496,8 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     scale,
     widthPx,
     heightPx,
+    pageWidthPt,
+    pageHeightPt,
     copyFormat,
     onChangeCopyFormat,
     autoCopyNonce = 0,
@@ -2498,6 +2506,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     onMergeLastSplit,
     onCopyRich,
     onRunColumnOcr,
+    getPageColumnAtoms,
     isRunningOcr = false,
     onToast,
   }) => {
@@ -2574,6 +2583,18 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       startWidthPx: number;
       anchorRightPx: number;
     } | null>(null);
+    const [hoveredColId, setHoveredColId] = useState<string | null>(null);
+    const [resizingCol, setResizingCol] = useState<{
+      colId: string;
+      splitGroupId?: string;
+      dir: 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+      startClientX: number;
+      startClientY: number;
+      origRect: ColumnSelectRectPt;
+      atoms: ColumnTextAtom[];
+    } | null>(null);
+    const restorePreviewAfterNextColumnRef = useRef<boolean>(false);
+    const prevColumnCountRef = useRef<number>(selection.columns.length);
 
     const { columns, bands } = grid;
     const isMulti = selection.mode === 'multi';
@@ -2694,6 +2715,114 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         });
       }
     }, [autoCopyNonce, effectiveCopyFormat, executeCopy]);
+
+    const latestCopyOptionsRef = useRef(copyOptions);
+    latestCopyOptionsRef.current = copyOptions;
+    const latestFormatRef = useRef(effectiveCopyFormat);
+    latestFormatRef.current = effectiveCopyFormat;
+    const executeCopyRef = useRef(executeCopy);
+    executeCopyRef.current = executeCopy;
+
+    // Auto-restore Preview & re-run smart sidecar placement when an additional column is drawn in multi-select
+    useEffect(() => {
+      const prevCount = prevColumnCountRef.current;
+      const nextCount = selection.columns.length;
+      prevColumnCountRef.current = nextCount;
+      if (selection.mode === 'multi' && nextCount > prevCount) {
+        setManualLeftPtByCol({});
+        setSidePrefByCol({});
+        if (restorePreviewAfterNextColumnRef.current) {
+          restorePreviewAfterNextColumnRef.current = false;
+          onChangeSelection((prev) => (prev ? { ...prev, compareOpen: true } : prev));
+        }
+      }
+    }, [selection.mode, selection.columns.length, onChangeSelection]);
+
+    // Window-level resize handler for Area Select / Column Select 8-handle box resizing
+    useEffect(() => {
+      if (!resizingCol) return;
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.userSelect = 'none';
+      const MIN_COL_PT = 8;
+      let hasMoved = false;
+      let latestSelectionSnapshot: ColumnSelectionState | null = null;
+
+      const onPointerMove = (ev: PointerEvent) => {
+        ev.preventDefault();
+        const dxPt = (ev.clientX - resizingCol.startClientX) / Math.max(0.05, scale);
+        const dyPt = (ev.clientY - resizingCol.startClientY) / Math.max(0.05, scale);
+        if (Math.abs(dxPt) < 0.05 && Math.abs(dyPt) < 0.05) return;
+
+        let left = resizingCol.origRect.left;
+        let top = resizingCol.origRect.top;
+        let right = resizingCol.origRect.right;
+        let bottom = resizingCol.origRect.bottom;
+
+        if (resizingCol.dir.includes('w')) {
+          left = Math.max(0, Math.min(right - MIN_COL_PT, resizingCol.origRect.left + dxPt));
+        }
+        if (resizingCol.dir.includes('e')) {
+          right = Math.min(
+            pageWidthPt,
+            Math.max(left + MIN_COL_PT, resizingCol.origRect.right + dxPt)
+          );
+        }
+        if (resizingCol.dir.includes('n')) {
+          top = Math.max(0, Math.min(bottom - MIN_COL_PT, resizingCol.origRect.top + dyPt));
+        }
+        if (resizingCol.dir.includes('s')) {
+          bottom = Math.min(
+            pageHeightPt,
+            Math.max(top + MIN_COL_PT, resizingCol.origRect.bottom + dyPt)
+          );
+        }
+
+        const nextRectPt: ColumnSelectRectPt = { left, top, right, bottom };
+        const updatedBox = extractColumnBoxFromRect(resizingCol.atoms, nextRectPt, {
+          boxId: resizingCol.colId,
+          splitGroupId: resizingCol.splitGroupId,
+        });
+        hasMoved = true;
+
+        onChangeSelection((prev) => {
+          if (!prev) return prev;
+          const nextSel: ColumnSelectionState = {
+            ...prev,
+            columns: prev.columns.map((c) => (c.id === resizingCol.colId ? updatedBox : c)),
+          };
+          latestSelectionSnapshot = nextSel;
+          return nextSel;
+        });
+      };
+
+      const onPointerEnd = () => {
+        setResizingCol(null);
+        if (hasMoved && latestSelectionSnapshot) {
+          const finalOpts = latestCopyOptionsRef.current;
+          const finalGrid = buildAlignedColumnGrid(latestSelectionSnapshot, finalOpts);
+          pendingAutoCopyGuardRef.current = true;
+          void executeCopyRef
+            .current(latestFormatRef.current, {
+              silentToast: true,
+              gridOverride: finalGrid,
+              copyOptionsOverride: finalOpts,
+            })
+            .finally(() => {
+              pendingAutoCopyGuardRef.current = false;
+            });
+        }
+      };
+
+      window.addEventListener('pointermove', onPointerMove, { passive: false });
+      window.addEventListener('pointerup', onPointerEnd);
+      window.addEventListener('pointercancel', onPointerEnd);
+      return () => {
+        document.body.style.userSelect = prevUserSelect;
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerEnd);
+        window.removeEventListener('pointercancel', onPointerEnd);
+      };
+    }, [resizingCol, scale, pageWidthPt, pageHeightPt, onChangeSelection]);
 
     const copyOptionsSig = useMemo(
       () =>
@@ -3194,34 +3323,25 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       onToast?.('Columns sorted left to right.');
     };
 
-    const handleToggleMultiColumn = () => {
-      if (!isMulti) {
-        onChangeSelection((prev) =>
-          prev
-            ? {
-                ...prev,
-                mode: 'multi',
-                compareOpen: true,
-              }
-            : prev
-        );
-        onSelectColumnMode?.('multi');
-      } else {
-        onChangeSelection((prev) =>
-          prev
-            ? {
-                ...prev,
-                mode: 'single',
-                columns: prev.columns.length > 0 ? [prev.columns[0]] : prev.columns,
-                lastSplitGroup: null,
-              }
-            : prev
-        );
-        onSelectColumnMode?.('single');
+    const handleAddColumn = () => {
+      const shouldTemporarilyHidePreview = selection.compareOpen;
+      if (shouldTemporarilyHidePreview) {
+        restorePreviewAfterNextColumnRef.current = true;
       }
+      onChangeSelection((prev) =>
+        prev
+          ? {
+              ...prev,
+              mode: 'multi',
+              compareOpen: shouldTemporarilyHidePreview ? false : prev.compareOpen,
+            }
+          : prev
+      );
+      onSelectColumnMode?.('multi');
     };
 
     const handleClearDone = () => {
+      restorePreviewAfterNextColumnRef.current = false;
       onChangeSelection(null);
       onSelectColumnMode?.('none');
     };
@@ -3364,6 +3484,12 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         } else if (leftClean) {
           resolvedSide = 'left';
           defaultLeftPx = clampX(leftRaw);
+        } else if (isMulti && fitsInPage(unionRightPx + 6) && !overlapsOtherColumn(unionRightPx + 6)) {
+          resolvedSide = 'right';
+          defaultLeftPx = clampX(unionRightPx + 6);
+        } else if (isMulti && fitsInPage(unionLeftPx - sw - 6) && !overlapsOtherColumn(unionLeftPx - sw - 6)) {
+          resolvedSide = 'left';
+          defaultLeftPx = clampX(unionLeftPx - sw - 6);
         } else if (!rightFits) {
           resolvedSide = 'left';
           defaultLeftPx = clampX(leftRaw);
@@ -3688,7 +3814,10 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           const isActiveCol =
             activeColId === col.id ||
             draggingSidecar?.colId === col.id ||
-            resizingSidecar?.colId === col.id;
+            resizingSidecar?.colId === col.id ||
+            resizingCol?.colId === col.id;
+          const showResizeHandles =
+            hoveredColId === col.id || resizingCol?.colId === col.id;
           const showCollapsedBadge = selection.compareOpen && bands.length > 0 && isCollapsed;
           const showMultiNoPreviewBadge = isMulti && (!selection.compareOpen || bands.length === 0);
           const showAnchorTag = selection.compareOpen && bands.length > 0 && !isCollapsed && isMulti;
@@ -3696,19 +3825,77 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           return (
             <div
               key={col.id}
+              data-column-selection-box={col.id}
+              onPointerEnter={() => setHoveredColId(col.id)}
+              onPointerLeave={() =>
+                setHoveredColId((cur) => (cur === col.id ? null : cur))
+              }
               style={{
                 left: `${leftPx}px`,
                 top: `${topPx}px`,
                 width: `${boxW}px`,
                 height: `${boxH}px`,
-                zIndex: isActiveCol ? overlayZ + 2 : overlayZ,
+                zIndex: isActiveCol || showResizeHandles ? overlayZ + 2 : overlayZ,
               }}
-              className={`absolute rounded-[2px] border-[1.5px] pointer-events-none transition-shadow ${
+              className={`absolute rounded-[2px] border-[1.5px] pointer-events-auto transition-shadow ${
                 isActiveCol
                   ? 'border-blue-600 bg-blue-500/15 ring-2 ring-blue-400/45'
                   : 'border-blue-600/85 bg-blue-500/10'
               }`}
             >
+              {/* Hover-Only 8 Rectangle-Style Resize Handles */}
+              {showResizeHandles &&
+                (['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as const).map((dir) => {
+                  const posStyle: React.CSSProperties = {};
+                  if (dir.includes('n')) posStyle.top = '-5px';
+                  else if (dir.includes('s')) posStyle.bottom = '-5px';
+                  else posStyle.top = 'calc(50% - 5px)';
+
+                  if (dir.includes('w')) posStyle.left = '-5px';
+                  else if (dir.includes('e')) posStyle.right = '-5px';
+                  else posStyle.left = 'calc(50% - 5px)';
+
+                  const cur =
+                    dir === 'nw' || dir === 'se'
+                      ? 'nwse-resize'
+                      : dir === 'ne' || dir === 'sw'
+                      ? 'nesw-resize'
+                      : dir === 'n' || dir === 's'
+                      ? 'ns-resize'
+                      : 'ew-resize';
+
+                  return (
+                    <div
+                      key={dir}
+                      data-column-resize-handle={dir}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        setActiveColId(col.id);
+                        const atoms = getPageColumnAtoms ? getPageColumnAtoms() : [];
+                        setResizingCol({
+                          colId: col.id,
+                          splitGroupId: col.splitGroupId,
+                          dir,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          origRect: { ...col.rectPt },
+                          atoms,
+                        });
+                      }}
+                      onMouseDown={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                      }}
+                      className="absolute w-2.5 h-2.5 bg-white border border-blue-600 rounded-[2px] shadow-sm pointer-events-auto"
+                      style={{
+                        ...posStyle,
+                        cursor: cur,
+                        zIndex: overlayZ + 8,
+                      }}
+                    />
+                  );
+                })}
               {/* Collapsed Preview Sidecar Badge — click to re-expand */}
               {showCollapsedBadge && (
                 <div
@@ -4408,16 +4595,18 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
 
               <span className="h-3.5 w-px bg-slate-200 mx-0.5 shrink-0" />
 
-              {/* Add Column Toggle (renamed from Multiple Column; consistent neutral on/off style) */}
+              {/* Add Column Button (enters/stays in multi-column mode; temporarily hides Preview while drawing) */}
               <button
                 type="button"
                 title={
                   isMulti
-                    ? 'Add Column mode ON — drag to add or auto-split columns (click to return to single Area Select)'
+                    ? selection.compareOpen
+                      ? 'Temporarily hide Preview and draw another column'
+                      : 'Drag on the page to add another column or auto-split a table'
                     : 'Add another column or auto-split a table into multiple columns'
                 }
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={handleToggleMultiColumn}
+                onClick={handleAddColumn}
                 className={getNeutralToggleClass(isMulti)}
               >
                 {renderToggleIndicator(isMulti)}
@@ -4433,11 +4622,12 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                     : 'Show Y-anchored Preview sidecar to inspect & edit rows 1-to-1'
                 }
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() =>
+                onClick={() => {
+                  restorePreviewAfterNextColumnRef.current = false;
                   onChangeSelection((prev) =>
                     prev ? { ...prev, compareOpen: !prev.compareOpen } : prev
-                  )
-                }
+                  );
+                }}
                 className={getNeutralToggleClass(selection.compareOpen)}
               >
                 {renderToggleIndicator(selection.compareOpen)}
@@ -5010,6 +5200,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onSelectColumnMode,
   onColumnSelectionToast,
   textSelectIncludeTextAnnots = false,
+  showNearTextAltHint = true,
   textSelectCopyFormat = 'plain',
   onChangeTextSelectCopyFormat,
   onHoveredAnnotChange,
@@ -13783,7 +13974,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               pageNumber,
               mode: 'multi',
               columns: [...existingCols, ...newBoxes],
-              compareOpen: true,
+              compareOpen:
+                samePagePrev && samePagePrev.mode === 'multi'
+                  ? samePagePrev.compareOpen
+                  : true,
               cleanNumbers: persistedCopyOpts.cleanEnabled,
               keepBlankRows: persistedCopyOpts.lineHandling === 'blanks',
               manualEdits: samePagePrev ? samePagePrev.manualEdits : {},
@@ -14327,9 +14521,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const [autoCopyNonce, setAutoCopyNonce] = useState<number>(0);
   const [textSelectHitZone, setTextSelectHitZone] = useState<'direct' | 'near' | 'none'>('none');
   const [nearTextHintVisible, setNearTextHintVisible] = useState<boolean>(false);
+  const nearTextHintVisibleRef = useRef<boolean>(false);
   const [nearTextHintPos, setNearTextHintPos] = useState<{ x: number; y: number } | null>(null);
   const nearTextHintTimerRef = useRef<number | null>(null);
   const nearTextHintClientRef = useRef<{ x: number; y: number } | null>(null);
+  const lastCanvasPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const prevAltPressedRef = useRef<boolean>(altPressed);
 
   const hideNearTextHint = useCallback(() => {
     if (nearTextHintTimerRef.current !== null) {
@@ -14337,14 +14534,21 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       nearTextHintTimerRef.current = null;
     }
     nearTextHintClientRef.current = null;
+    nearTextHintVisibleRef.current = false;
     setNearTextHintVisible((prev) => (prev ? false : prev));
   }, []);
 
   useEffect(() => {
-    if (activeTool !== 'text-select' || columnSelectMode !== 'none' || altPressed || drawDraft) {
+    if (
+      !showNearTextAltHint ||
+      activeTool !== 'text-select' ||
+      columnSelectMode !== 'none' ||
+      altPressed ||
+      drawDraft
+    ) {
       hideNearTextHint();
     }
-  }, [activeTool, columnSelectMode, altPressed, drawDraft, hideNearTextHint]);
+  }, [showNearTextAltHint, activeTool, columnSelectMode, altPressed, drawDraft, hideNearTextHint]);
 
   useEffect(() => {
     return () => {
@@ -14361,83 +14565,49 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       clientY: number,
       targetEl: HTMLElement | null
     ): 'direct' | 'near' | 'none' => {
-      if (targetEl?.closest('.pdf-text-layer span[data-text-span]')) {
+      const directSpan = targetEl?.closest('.pdf-text-layer span[data-text-span]');
+      if (directSpan && directSpan.textContent && directSpan.textContent.trim().length > 0) {
         return 'direct';
       }
       if (textSelectIncludeTextAnnots && targetEl?.closest('[contenteditable]')) {
         return 'direct';
       }
 
-      const { xPt, yPt } = clientToPt(clientX, clientY);
-      const nearBufferPt = 14 / Math.max(0.1, scale);
       let isNear = false;
+      let checkedDomSpans = 0;
 
-      const hubData = getPageUniversalData(docKey, docRevision, pageNumber);
-      const textItems = hubData?.textItems;
-      if (textItems && textItems.length > 0) {
-        for (let i = 0; i < textItems.length; i++) {
-          const item = textItems[i];
-          if (!item || !item.str || !item.str.trim()) continue;
-          const fontHeight = Math.max(4, Number.isFinite(item.height) ? item.height : 10);
-          const rawLeft = Number.isFinite(item.x) ? item.x : 0;
-          const rawTop = (Number.isFinite(item.y) ? item.y : 0) - fontHeight * 0.85;
-          const totalWidth =
-            item.rawWidth > 0
-              ? item.rawWidth
-              : Math.max(2, item.str.length * fontHeight * 0.52);
-          const rawRight = rawLeft + totalWidth;
-          const bottom = rawTop + fontHeight * 1.05;
-          const directPadX = Math.max(2, fontHeight * 0.25);
-          const directPadY = Math.max(1.5, fontHeight * 0.15);
+      // Primary check: inspect all rendered text spans (both native embedded & OCR spans,
+      // regardless of PDFium vs PDF.js rendering) using screen-space bounding rects.
+      if (textLayerRef.current) {
+        const spans = textLayerRef.current.querySelectorAll('span[data-text-span]');
+        for (let i = 0; i < spans.length; i++) {
+          const span = spans[i];
+          if (!span.textContent || !span.textContent.trim()) continue;
+          const r = span.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          checkedDomSpans++;
           if (
-            xPt >= rawLeft - directPadX &&
-            xPt <= rawRight + directPadX &&
-            yPt >= rawTop - directPadY &&
-            yPt <= bottom + directPadY
+            clientX >= r.left &&
+            clientX <= r.right &&
+            clientY >= r.top &&
+            clientY <= r.bottom
           ) {
             return 'direct';
           }
           if (
             !isNear &&
-            xPt >= rawLeft - nearBufferPt &&
-            xPt <= rawRight + nearBufferPt &&
-            yPt >= rawTop - nearBufferPt &&
-            yPt <= bottom + nearBufferPt
+            clientX >= r.left - 14 &&
+            clientX <= r.right + 14 &&
+            clientY >= r.top - 14 &&
+            clientY <= r.bottom + 14
           ) {
             isNear = true;
           }
         }
       }
 
-      for (let i = 0; i < ocrBlocks.length; i++) {
-        const b = ocrBlocks[i];
-        if (!b || b.pageNumber !== pageNumber || !b.text || !b.text.trim()) continue;
-        const left = b.x * baseSize.width;
-        const top = b.y * baseSize.height;
-        const width = Math.max(2, b.width * baseSize.width);
-        const height = Math.max(4, b.height * baseSize.height);
-        const right = left + width;
-        const bottom = top + height;
-        const directPadX = Math.max(2, height * 0.25);
-        const directPadY = Math.max(1.5, height * 0.15);
-        if (
-          xPt >= left - directPadX &&
-          xPt <= right + directPadX &&
-          yPt >= top - directPadY &&
-          yPt <= bottom + directPadY
-        ) {
-          return 'direct';
-        }
-        if (
-          !isNear &&
-          xPt >= left - nearBufferPt &&
-          xPt <= right + nearBufferPt &&
-          yPt >= top - nearBufferPt &&
-          yPt <= bottom + nearBufferPt
-        ) {
-          isNear = true;
-        }
-      }
+      const { xPt, yPt } = clientToPt(clientX, clientY);
+      const nearBufferPt = 14 / Math.max(0.1, scale);
 
       if (textSelectIncludeTextAnnots) {
         for (let i = 0; i < pageAnnotations.length; i++) {
@@ -14452,7 +14622,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           const top = annot.y * baseSize.height;
           const right = left + Math.max(4, annot.width * baseSize.width);
           const bottom = top + Math.max(4, annot.height * baseSize.height);
-          if (xPt >= left - 2 && xPt <= right + 2 && yPt >= top - 1.5 && yPt <= bottom + 1.5) {
+          if (xPt >= left && xPt <= right && yPt >= top && yPt <= bottom) {
             return 'direct';
           }
           if (
@@ -14467,24 +14637,54 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
       }
 
-      if ((!textItems || textItems.length === 0) && textLayerRef.current) {
-        const spans = textLayerRef.current.querySelectorAll('span[data-text-span]');
-        for (let i = 0; i < spans.length; i++) {
-          const r = spans[i].getBoundingClientRect();
-          if (
-            clientX >= r.left - 2 &&
-            clientX <= r.right + 2 &&
-            clientY >= r.top - 1.5 &&
-            clientY <= r.bottom + 1.5
-          ) {
+      // Fallback when DOM text spans haven't mounted yet: inspect universal textItems + OCR blocks
+      if (checkedDomSpans === 0) {
+        const hubData = getPageUniversalData(docKey, docRevision, pageNumber);
+        const textItems = hubData?.textItems;
+        if (textItems && textItems.length > 0) {
+          for (let i = 0; i < textItems.length; i++) {
+            const item = textItems[i];
+            if (!item || !item.str || !item.str.trim()) continue;
+            const fontHeight = Math.max(4, Number.isFinite(item.height) ? item.height : 10);
+            const rawLeft = Number.isFinite(item.x) ? item.x : 0;
+            const rawTop = (Number.isFinite(item.y) ? item.y : 0) - fontHeight * 0.85;
+            const totalWidth =
+              item.rawWidth > 0
+                ? item.rawWidth
+                : Math.max(2, item.str.length * fontHeight * 0.52);
+            const rawRight = rawLeft + totalWidth;
+            const bottom = rawTop + fontHeight * 1.05;
+            if (xPt >= rawLeft && xPt <= rawRight && yPt >= rawTop && yPt <= bottom) {
+              return 'direct';
+            }
+            if (
+              !isNear &&
+              xPt >= rawLeft - nearBufferPt &&
+              xPt <= rawRight + nearBufferPt &&
+              yPt >= rawTop - nearBufferPt &&
+              yPt <= bottom + nearBufferPt
+            ) {
+              isNear = true;
+            }
+          }
+        }
+
+        for (let i = 0; i < ocrBlocks.length; i++) {
+          const b = ocrBlocks[i];
+          if (!b || b.pageNumber !== pageNumber || !b.text || !b.text.trim()) continue;
+          const left = b.x * baseSize.width;
+          const top = b.y * baseSize.height;
+          const right = left + Math.max(2, b.width * baseSize.width);
+          const bottom = top + Math.max(4, b.height * baseSize.height);
+          if (xPt >= left && xPt <= right && yPt >= top && yPt <= bottom) {
             return 'direct';
           }
           if (
             !isNear &&
-            clientX >= r.left - 14 &&
-            clientX <= r.right + 14 &&
-            clientY >= r.top - 14 &&
-            clientY <= r.bottom + 14
+            xPt >= left - nearBufferPt &&
+            xPt <= right + nearBufferPt &&
+            yPt >= top - nearBufferPt &&
+            yPt <= bottom + nearBufferPt
           ) {
             isNear = true;
           }
@@ -14508,8 +14708,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   );
 
   const updateNearTextHintForHover = useCallback(
-    (zone: 'direct' | 'near' | 'none', clientX: number, clientY: number, targetEl: HTMLElement | null) => {
+    (
+      zone: 'direct' | 'near' | 'none',
+      clientX: number,
+      clientY: number,
+      targetEl: HTMLElement | null
+    ) => {
       if (
+        !showNearTextAltHint ||
         zone !== 'near' ||
         activeTool !== 'text-select' ||
         columnSelectMode !== 'none' ||
@@ -14522,20 +14728,48 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
 
       nearTextHintClientRef.current = { x: clientX, y: clientY };
-      if (nearTextHintVisible) {
+      if (nearTextHintVisibleRef.current) {
         setNearTextHintPos({ x: clientX, y: clientY });
       } else if (nearTextHintTimerRef.current === null) {
         nearTextHintTimerRef.current = window.setTimeout(() => {
           nearTextHintTimerRef.current = null;
           const pos = nearTextHintClientRef.current;
           if (!pos) return;
+          nearTextHintVisibleRef.current = true;
           setNearTextHintPos(pos);
           setNearTextHintVisible(true);
         }, 150);
       }
     },
-    [activeTool, columnSelectMode, altPressed, drawDraft, nearTextHintVisible, hideNearTextHint]
+    [showNearTextAltHint, activeTool, columnSelectMode, altPressed, drawDraft, hideNearTextHint]
   );
+
+  // Immediately re-evaluate hit zone & restore I-beam cursor when Alt is released over the page
+  useEffect(() => {
+    const wasAltPressed = prevAltPressedRef.current;
+    prevAltPressedRef.current = altPressed;
+    if (
+      wasAltPressed &&
+      !altPressed &&
+      activeTool === 'text-select' &&
+      columnSelectMode === 'none' &&
+      !drawDraft &&
+      lastCanvasPointerRef.current
+    ) {
+      const { clientX, clientY } = lastCanvasPointerRef.current;
+      const el = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+      const zone = hitTestSelectableTextAt(clientX, clientY, el);
+      setTextSelectHitZone(zone);
+      updateNearTextHintForHover(zone, clientX, clientY, el);
+    }
+  }, [
+    altPressed,
+    activeTool,
+    columnSelectMode,
+    drawDraft,
+    hitTestSelectableTextAt,
+    updateNearTextHintForHover,
+  ]);
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -15155,6 +15389,30 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const isColumnSelectArmed =
     activeTool === 'text-select' &&
     (columnSelectMode !== 'none' || altPressed || drawDraft?.kind === 'column-select');
+
+  const getPageColumnAtoms = useCallback((): ColumnTextAtom[] => {
+    const hubData = getPageUniversalData(docKey, docRevision, pageNumber);
+    const pageOcr = ocrBlocks.filter((b) => b.pageNumber === pageNumber);
+    const includeTextAnnots = textSelectIncludeTextAnnots
+      ? pageAnnotations.filter((a) => a.type === 'typewriter' || a.type === 'textbox')
+      : undefined;
+    return collectColumnTextAtoms(
+      hubData?.textItems,
+      pageOcr,
+      baseSize.width,
+      baseSize.height,
+      includeTextAnnots
+    );
+  }, [
+    docKey,
+    docRevision,
+    pageNumber,
+    ocrBlocks,
+    textSelectIncludeTextAnnots,
+    pageAnnotations,
+    baseSize.width,
+    baseSize.height,
+  ]);
 
   const handleMergeLastSplit = useCallback(() => {
     if (!columnSelection || columnSelection.pageNumber !== pageNumber) return;
@@ -15812,6 +16070,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     'pdf-text-layer',
     activeTool === 'hand' ? 'hand-mode' : '',
     activeTool === 'highlight' ? 'highlight-mode' : '',
+    activeTool === 'text-select' && columnSelectMode === 'none' && !altPressed && !drawDraft
+      ? textSelectHitZone !== 'none'
+        ? 'cursor-text'
+        : 'cursor-crosshair'
+      : '',
     isHandTextModeActive ? 'hand-text-ready' : '',
     isTextSelectingInHand && isHandTextModeActive ? 'selecting' : '',
     isHandTextSelectionPreserved ? 'has-selection' : '',
@@ -15912,6 +16175,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         onPageContextMenu(e, pageNumber, normX, normY);
       }}
       onPointerOver={(e) => {
+        lastCanvasPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
         handleHandTextPointerEvent(e);
         if (
           activeTool === 'text-select' &&
@@ -15929,6 +16193,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
       }}
       onPointerMove={(e) => {
+        lastCanvasPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
         handleHandTextPointerEvent(e);
         if (
           activeTool === 'text-select' &&
@@ -15987,6 +16252,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
       }}
       onPointerLeave={() => {
+        lastCanvasPointerRef.current = null;
         cancelHandTextHover(!isTextSelectingInHandRef.current);
         hideNearTextHint();
         if (textSelectHitZone !== 'none') {
@@ -22019,6 +22285,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             scale={scale}
             widthPx={widthPx}
             heightPx={heightPx}
+            pageWidthPt={baseSize.width}
+            pageHeightPt={baseSize.height}
             copyFormat={textSelectCopyFormat}
             onChangeCopyFormat={onChangeTextSelectCopyFormat}
             autoCopyNonce={autoCopyNonce}
@@ -22027,6 +22295,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             onMergeLastSplit={handleMergeLastSplit}
             onCopyRich={handleCopyRichColumnSelection}
             onRunColumnOcr={handleRunColumnOcr}
+            getPageColumnAtoms={getPageColumnAtoms}
             isRunningOcr={isRunningColumnOcr}
             onToast={onColumnSelectionToast}
           />
@@ -22291,26 +22560,30 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           onBeginTabOrderEdit={onBeginAnnotationEdit}
         />
       )}
-      {nearTextHintVisible &&
+      {showNearTextAltHint &&
+        nearTextHintVisible &&
         nearTextHintPos &&
         activeTool === 'text-select' &&
         columnSelectMode === 'none' &&
         !altPressed &&
-        !drawDraft && (
+        !drawDraft &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
             style={{
-              left: `${Math.min(window.innerWidth - 170, Math.max(8, nearTextHintPos.x + 14))}px`,
-              top: `${Math.min(window.innerHeight - 32, Math.max(8, nearTextHintPos.y + 14))}px`,
-              zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 120,
+              left: `${Math.min(window.innerWidth - 165, Math.max(8, nearTextHintPos.x + 14))}px`,
+              top: `${Math.min(window.innerHeight - 28, Math.max(8, nearTextHintPos.y + 14))}px`,
+              zIndex: 99990,
             }}
-            className="fixed pointer-events-none select-none whitespace-nowrap bg-slate-900/85 text-white text-[10.5px] px-2 py-0.5 rounded shadow-sm"
+            className="fixed pointer-events-none select-none whitespace-nowrap bg-sky-50/90 text-sky-800 border border-sky-200/80 backdrop-blur-[2px] text-[10px] leading-tight px-1.5 py-0.5 rounded shadow-xs"
           >
             Hold{' '}
-            <kbd className="px-1 py-[0.5px] mx-0.5 rounded bg-white/20 font-sans text-[10px] font-semibold">
+            <kbd className="px-1 py-0 text-[9.5px] font-semibold bg-white/80 text-sky-900 border border-sky-200 rounded-[3px]">
               Alt
             </kbd>{' '}
             for Area Select
-          </div>
+          </div>,
+          document.body
         )}
     </div>
   );
