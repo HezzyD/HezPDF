@@ -414,6 +414,743 @@ export interface RecognizePdfRegionRequest {
   signal?: AbortSignal;
 }
 
+const NATIVE_WINRT_DEFAULT_CONFIDENCE = 0.92;
+
+interface NativeWinRtOcrMappedWord {
+  text: string;
+  xPx: number;
+  yPx: number;
+  widthPx: number;
+  heightPx: number;
+  xPt: number;
+  yPt: number;
+  widthPt: number;
+  heightPt: number;
+}
+
+interface NativeWinRtOcrMappedLine {
+  text: string;
+  xPx: number;
+  yPx: number;
+  widthPx: number;
+  heightPx: number;
+  xPt: number;
+  yPt: number;
+  widthPt: number;
+  heightPt: number;
+  confidence: number;
+  lineIndex: number;
+  words: NativeWinRtOcrMappedWord[];
+}
+
+interface NativeWinRtOcrResult {
+  engine: 'windows-winrt';
+  languageTag?: string;
+  elapsedMs: number;
+  lines: NativeWinRtOcrMappedLine[];
+  blocks: OcrResultBlock[];
+}
+
+async function tryRunNativeWinRtOcr(params: {
+  context: 'canvas-crop' | 'page-fast' | 'page-fast-tile' | 'pdf-region';
+  rgba: Uint8Array;
+  width: number;
+  height: number;
+  pageNumber: number;
+  pageWidthPt: number;
+  pageHeightPt: number;
+  padPx?: number;
+  upscaleFactor?: number;
+  languageTag?: string;
+  signal?: AbortSignal;
+}): Promise<NativeWinRtOcrResult | null> {
+  const {
+    context,
+    rgba,
+    width,
+    height,
+    pageNumber,
+    pageWidthPt,
+    pageHeightPt,
+    padPx,
+    upscaleFactor,
+    languageTag,
+    signal,
+  } = params;
+  if (signal?.aborted) return null;
+
+  const desktop = getDesktopBridge();
+  if (!desktop?.ocrRgbaNative) {
+    console.info(
+      '[OCR] Falling back to PaddleOCR (ONNX) (' +
+        context +
+        '): desktop.ocrRgbaNative bridge unavailable'
+    );
+    return null;
+  }
+
+  let res: Awaited<ReturnType<NonNullable<typeof desktop.ocrRgbaNative>>>;
+  try {
+    res = await desktop.ocrRgbaNative({
+      rgba,
+      width,
+      height,
+      languageTag,
+      padPx,
+      upscaleFactor,
+    });
+  } catch (err) {
+    console.warn('[OCR] Falling back to PaddleOCR (ONNX) (' + context + '): WinRT error', err);
+    return null;
+  }
+
+  if (signal?.aborted) return null;
+
+  if (!res || !res.available) {
+    console.info(
+      '[OCR] Falling back to PaddleOCR (ONNX) (' +
+        context +
+        '): WinRT unavailable (engine=' +
+        (res?.engine ?? 'none') +
+        ')'
+    );
+    return null;
+  }
+
+  const rawLines = Array.isArray(res.lines) ? res.lines : [];
+  if (rawLines.length === 0) {
+    console.info(
+      '[OCR] Falling back to PaddleOCR (ONNX) (' +
+        context +
+        '): WinRT returned 0 lines in ' +
+        res.elapsedMs +
+        'ms'
+    );
+    return null;
+  }
+
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const safePageW = Math.max(1, pageWidthPt);
+  const safePageH = Math.max(1, pageHeightPt);
+  const scaleX = safePageW / safeW;
+  const scaleY = safePageH / safeH;
+
+  const mappedLines: NativeWinRtOcrMappedLine[] = [];
+  const blocks: OcrResultBlock[] = [];
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const cleanText =
+      typeof line?.text === 'string' ? line.text.trim().replace(/\s+/g, ' ') : '';
+    if (!cleanText) continue;
+
+    const xPx = Math.max(0, Math.min(safeW, Number.isFinite(line.x) ? line.x : 0));
+    const yPx = Math.max(0, Math.min(safeH, Number.isFinite(line.y) ? line.y : 0));
+    const widthPx = Math.max(
+      1,
+      Math.min(safeW - xPx, Number.isFinite(line.width) ? line.width : 1)
+    );
+    const heightPx = Math.max(
+      1,
+      Math.min(safeH - yPx, Number.isFinite(line.height) ? line.height : 1)
+    );
+
+    const xPt = Math.max(0, Math.min(safePageW, xPx * scaleX));
+    const yPt = Math.max(0, Math.min(safePageH, yPx * scaleY));
+    const widthPt = Math.max(0.5, Math.min(safePageW - xPt, widthPx * scaleX));
+    const heightPt = Math.max(0.5, Math.min(safePageH - yPt, heightPx * scaleY));
+
+    const mappedWords: NativeWinRtOcrMappedWord[] = [];
+    if (Array.isArray(line.words)) {
+      for (let wIdx = 0; wIdx < line.words.length; wIdx++) {
+        const w = line.words[wIdx];
+        const wText = typeof w?.text === 'string' ? w.text.trim() : '';
+        if (!wText) continue;
+        const wxPx = Math.max(0, Math.min(safeW, Number.isFinite(w.x) ? w.x : xPx));
+        const wyPx = Math.max(0, Math.min(safeH, Number.isFinite(w.y) ? w.y : yPx));
+        const wwPx = Math.max(
+          1,
+          Math.min(safeW - wxPx, Number.isFinite(w.width) ? w.width : 1)
+        );
+        const whPx = Math.max(
+          1,
+          Math.min(safeH - wyPx, Number.isFinite(w.height) ? w.height : 1)
+        );
+        const wxPt = Math.max(0, Math.min(safePageW, wxPx * scaleX));
+        const wyPt = Math.max(0, Math.min(safePageH, wyPx * scaleY));
+        const wwPt = Math.max(0.5, Math.min(safePageW - wxPt, wwPx * scaleX));
+        const whPt = Math.max(0.5, Math.min(safePageH - wyPt, whPx * scaleY));
+        mappedWords.push({
+          text: wText,
+          xPx: wxPx,
+          yPx: wyPx,
+          widthPx: wwPx,
+          heightPx: whPx,
+          xPt: wxPt,
+          yPt: wyPt,
+          widthPt: wwPt,
+          heightPt: whPt,
+        });
+      }
+    }
+
+    const lineIndex = mappedLines.length;
+    mappedLines.push({
+      text: cleanText,
+      xPx,
+      yPx,
+      widthPx,
+      heightPx,
+      xPt,
+      yPt,
+      widthPt,
+      heightPt,
+      confidence: NATIVE_WINRT_DEFAULT_CONFIDENCE,
+      lineIndex,
+      words: mappedWords,
+    });
+
+    const normX = Math.max(0, Math.min(1, xPt / safePageW));
+    const normY = Math.max(0, Math.min(1, yPt / safePageH));
+    const normW = Math.max(0.002, Math.min(1 - normX, widthPt / safePageW));
+    const normH = Math.max(0.004, Math.min(1 - normY, heightPt / safePageH));
+
+    blocks.push({
+      id: `winrt-${pageNumber}-${lineIndex}-${Math.random().toString(36).slice(2, 6)}`,
+      pageNumber,
+      text: cleanText,
+      x: normX,
+      y: normY,
+      width: normW,
+      height: normH,
+      confidence: NATIVE_WINRT_DEFAULT_CONFIDENCE,
+      angleDeg: 0,
+      source: 'tauri-native',
+      lineIndex,
+    });
+  }
+
+  if (mappedLines.length === 0) {
+    console.info(
+      '[OCR] Falling back to PaddleOCR (ONNX) (' +
+        context +
+        '): WinRT returned 0 lines in ' +
+        res.elapsedMs +
+        'ms'
+    );
+    return null;
+  }
+
+  console.info(
+    '[OCR] Windows Native OCR (WinRT) succeeded (' +
+      context +
+      '): ' +
+      mappedLines.length +
+      ' lines in ' +
+      res.elapsedMs +
+      'ms'
+  );
+
+  return {
+    engine: 'windows-winrt',
+    languageTag: res.languageTag,
+    elapsedMs: res.elapsedMs,
+    lines: mappedLines,
+    blocks,
+  };
+}
+
+const LARGE_FORMAT_MIN_LONG_EDGE_PT = 1224; // > 17 inches triggers tiled-OCR eligibility check
+const TILED_OCR_OVERLAP_PT = 48;
+const TILED_OCR_MAX_TILES = 12;
+
+interface BlueprintTileSpec {
+  index: number;
+  row: number;
+  col: number;
+  tileXPt: number;
+  tileYPt: number;
+  tileWPt: number;
+  tileHPt: number;
+}
+
+interface BlueprintTileGridPlan {
+  cols: number;
+  rows: number;
+  targetTileDpi: number;
+  maxTileDimPx: number;
+  tileScale: number;
+  achievedDpi: number;
+  tiles: BlueprintTileSpec[];
+}
+
+function planBlueprintOcrTileGrid(
+  pageWidthPt: number,
+  pageHeightPt: number,
+  speedMode: OcrSpeedMode
+): BlueprintTileGridPlan {
+  const targetTileDpi = speedMode === 'fast' ? 150 : 190;
+  const maxTileDimPx = speedMode === 'fast' ? 2200 : 2400;
+  const targetScale = targetTileDpi / 72;
+
+  const tileSpanPt = (pageSpanPt: number, count: number): number => {
+    if (count <= 1) return pageSpanPt;
+    const base = pageSpanPt / count;
+    const extra = count === 2 ? TILED_OCR_OVERLAP_PT : TILED_OCR_OVERLAP_PT * 2;
+    return Math.min(pageSpanPt, base + extra);
+  };
+
+  let cols = Math.max(1, Math.ceil((pageWidthPt * targetScale) / maxTileDimPx));
+  let rows = Math.max(1, Math.ceil((pageHeightPt * targetScale) / maxTileDimPx));
+
+  // Expand grid if overlap margin pushes a tile past maxTileDimPx (within 12-tile cap)
+  while (cols * rows < TILED_OCR_MAX_TILES) {
+    const wPx = tileSpanPt(pageWidthPt, cols) * targetScale;
+    const hPx = tileSpanPt(pageHeightPt, rows) * targetScale;
+    const needCols = wPx > maxTileDimPx && (cols + 1) * rows <= TILED_OCR_MAX_TILES;
+    const needRows = hPx > maxTileDimPx && cols * (rows + 1) <= TILED_OCR_MAX_TILES;
+    if (!needCols && !needRows) break;
+    if (needCols && (!needRows || wPx >= hPx)) {
+      cols += 1;
+    } else if (needRows) {
+      rows += 1;
+    } else {
+      break;
+    }
+  }
+
+  // Enforce maximum total tiles cap (12) for extreme sheet sizes while keeping tiles balanced
+  while (cols * rows > TILED_OCR_MAX_TILES) {
+    if (cols > 1 && rows > 1) {
+      const nextWPxIfDropCol = tileSpanPt(pageWidthPt, cols - 1) * targetScale;
+      const nextHPxIfDropRow = tileSpanPt(pageHeightPt, rows - 1) * targetScale;
+      if (nextWPxIfDropCol <= nextHPxIfDropRow) {
+        cols -= 1;
+      } else {
+        rows -= 1;
+      }
+    } else if (cols > 1) {
+      cols -= 1;
+    } else if (rows > 1) {
+      rows -= 1;
+    } else {
+      break;
+    }
+  }
+
+  const maxTileWPt = Math.max(1, tileSpanPt(pageWidthPt, cols));
+  const maxTileHPt = Math.max(1, tileSpanPt(pageHeightPt, rows));
+  const tileScale = Math.min(
+    targetScale,
+    maxTileDimPx / maxTileWPt,
+    maxTileDimPx / maxTileHPt
+  );
+  const achievedDpi = Number((tileScale * 72).toFixed(2));
+
+  const tiles: BlueprintTileSpec[] = [];
+  let idx = 0;
+  for (let row = 0; row < rows; row++) {
+    const baseTop = (row * pageHeightPt) / rows;
+    const baseBottom = ((row + 1) * pageHeightPt) / rows;
+    const tileYPt = row > 0 ? Math.max(0, baseTop - TILED_OCR_OVERLAP_PT) : 0;
+    const tileBottomPt =
+      row + 1 < rows ? Math.min(pageHeightPt, baseBottom + TILED_OCR_OVERLAP_PT) : pageHeightPt;
+    const tileHPt = Math.max(1, tileBottomPt - tileYPt);
+
+    for (let col = 0; col < cols; col++) {
+      const baseLeft = (col * pageWidthPt) / cols;
+      const baseRight = ((col + 1) * pageWidthPt) / cols;
+      const tileXPt = col > 0 ? Math.max(0, baseLeft - TILED_OCR_OVERLAP_PT) : 0;
+      const tileRightPt =
+        col + 1 < cols ? Math.min(pageWidthPt, baseRight + TILED_OCR_OVERLAP_PT) : pageWidthPt;
+      const tileWPt = Math.max(1, tileRightPt - tileXPt);
+
+      tiles.push({
+        index: idx++,
+        row,
+        col,
+        tileXPt,
+        tileYPt,
+        tileWPt,
+        tileHPt,
+      });
+    }
+  }
+
+  return {
+    cols,
+    rows,
+    targetTileDpi,
+    maxTileDimPx,
+    tileScale,
+    achievedDpi,
+    tiles,
+  };
+}
+
+interface RenderedTileRgbaResult {
+  blank: boolean;
+  rgbaBuffer: ArrayBuffer;
+  width: number;
+  height: number;
+  tileXPt: number;
+  tileYPt: number;
+  tileWPt: number;
+  tileHPt: number;
+  rasterMs: number;
+}
+
+async function renderPdfTileToImageData(params: {
+  docKey: string;
+  page: PDFPageProxy;
+  pageWidthPt: number;
+  pageHeightPt: number;
+  tile: BlueprintTileSpec;
+  tileScale: number;
+  signal?: AbortSignal;
+}): Promise<RenderedTileRgbaResult> {
+  const { docKey, page, pageWidthPt, pageHeightPt, tile, tileScale, signal } = params;
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const tStart = performance.now();
+  let scratchCanvas: HTMLCanvasElement | null = null;
+  let pdfiumBitmap: ImageBitmap | null = null;
+
+  try {
+    // Fast path: desktop PDFium clipped region rendering (zero full-sheet allocation)
+    if (pageRenderCache.isPdfiumAvailable()) {
+      const pdfiumRev = pageRenderCache.getPdfiumDocRevision(docKey, 1);
+      const isRegistered = pageRenderCache.isPdfiumDocRegistered(docKey, pdfiumRev);
+      const knownDim = pageRenderCache.getKnownPageDimensions(docKey, page.pageNumber);
+      const dimsMatch =
+        !knownDim ||
+        (Math.abs(knownDim.width - pageWidthPt) <= 2 &&
+          Math.abs(knownDim.height - pageHeightPt) <= 2);
+
+      if (isRegistered && dimsMatch) {
+        try {
+          const fullPageW = Math.max(1, Math.round(pageWidthPt * tileScale));
+          const fullPageH = Math.max(1, Math.round(pageHeightPt * tileScale));
+          const clipX = Math.max(0, Math.min(fullPageW - 1, Math.floor(tile.tileXPt * tileScale)));
+          const clipY = Math.max(0, Math.min(fullPageH - 1, Math.floor(tile.tileYPt * tileScale)));
+          const clipRight = Math.min(
+            fullPageW,
+            Math.ceil((tile.tileXPt + tile.tileWPt) * tileScale)
+          );
+          const clipBottom = Math.min(
+            fullPageH,
+            Math.ceil((tile.tileYPt + tile.tileHPt) * tileScale)
+          );
+          const clipW = Math.max(1, clipRight - clipX);
+          const clipH = Math.max(1, clipBottom - clipY);
+
+          pdfiumBitmap = await pageRenderCache.renderPageToImageBitmapViaPdfium({
+            docKey,
+            revision: pdfiumRev,
+            pageIndex: Math.max(0, page.pageNumber - 1),
+            widthPx: fullPageW,
+            heightPx: fullPageH,
+            clipX,
+            clipY,
+            clipW,
+            clipH,
+            tier: 'l2',
+          });
+          pageRenderCache.recordPdfiumRender();
+
+          if (signal?.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+
+          // Rust 1x1 solid-white sentinel for completely blank clipped tiles
+          if (pdfiumBitmap.width <= 1 && pdfiumBitmap.height <= 1 && (clipW > 2 || clipH > 2)) {
+            return {
+              blank: true,
+              rgbaBuffer: new ArrayBuffer(0),
+              width: clipW,
+              height: clipH,
+              tileXPt: clipX / tileScale,
+              tileYPt: clipY / tileScale,
+              tileWPt: clipW / tileScale,
+              tileHPt: clipH / tileScale,
+              rasterMs: Math.round(performance.now() - tStart),
+            };
+          }
+
+          const isFullPageBitmap =
+            pdfiumBitmap.width >= fullPageW - 2 &&
+            pdfiumBitmap.height >= fullPageH - 2 &&
+            (clipW < fullPageW - 2 || clipH < fullPageH - 2);
+          const srcX = isFullPageBitmap ? clipX : 0;
+          const srcY = isFullPageBitmap ? clipY : 0;
+          const outW = isFullPageBitmap
+            ? Math.max(1, Math.min(clipW, pdfiumBitmap.width - srcX))
+            : Math.max(1, pdfiumBitmap.width);
+          const outH = isFullPageBitmap
+            ? Math.max(1, Math.min(clipH, pdfiumBitmap.height - srcY))
+            : Math.max(1, pdfiumBitmap.height);
+
+          scratchCanvas = document.createElement('canvas');
+          scratchCanvas.width = outW;
+          scratchCanvas.height = outH;
+          const ctx = scratchCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+          if (ctx) {
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, outW, outH);
+            ctx.drawImage(pdfiumBitmap, srcX, srcY, outW, outH, 0, 0, outW, outH);
+            const imgData = ctx.getImageData(0, 0, outW, outH);
+            const copy = new Uint8ClampedArray(imgData.data.length);
+            copy.set(imgData.data);
+            return {
+              blank: false,
+              rgbaBuffer: copy.buffer,
+              width: outW,
+              height: outH,
+              tileXPt: clipX / tileScale,
+              tileYPt: clipY / tileScale,
+              tileWPt: outW / tileScale,
+              tileHPt: outH / tileScale,
+              rasterMs: Math.round(performance.now() - tStart),
+            };
+          }
+        } catch (err) {
+          if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+            throw err;
+          }
+          // Fall through to PDF.js clipped viewport transform
+          if (pdfiumBitmap) {
+            try {
+              pdfiumBitmap.close();
+            } catch {
+              // ignore
+            }
+            pdfiumBitmap = null;
+          }
+          if (scratchCanvas) {
+            scratchCanvas.width = 0;
+            scratchCanvas.height = 0;
+            scratchCanvas = null;
+          }
+        }
+      }
+    }
+
+    // Fallback / web path: PDF.js clipped viewport translation (allocates only this tile)
+    const tileW = Math.max(16, Math.round(tile.tileWPt * tileScale));
+    const tileH = Math.max(16, Math.round(tile.tileHPt * tileScale));
+    scratchCanvas = document.createElement('canvas');
+    scratchCanvas.width = tileW;
+    scratchCanvas.height = tileH;
+    const ctx = scratchCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    if (!ctx) {
+      throw new Error('Could not create offscreen 2D canvas for tiled blueprint OCR.');
+    }
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, tileW, tileH);
+
+    const vp = page.getViewport({
+      scale: tileScale,
+      offsetX: -tile.tileXPt * tileScale,
+      offsetY: -tile.tileYPt * tileScale,
+    });
+    const renderTask = page.render({
+      canvas: scratchCanvas,
+      canvasContext: ctx,
+      viewport: vp,
+    });
+    const abortListener = () => {
+      try {
+        renderTask.cancel();
+      } catch {
+        // ignore
+      }
+    };
+    signal?.addEventListener('abort', abortListener, { once: true });
+    try {
+      await renderTask.promise;
+    } finally {
+      signal?.removeEventListener('abort', abortListener);
+    }
+
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const imgData = ctx.getImageData(0, 0, tileW, tileH);
+    const copy = new Uint8ClampedArray(imgData.data.length);
+    copy.set(imgData.data);
+    return {
+      blank: false,
+      rgbaBuffer: copy.buffer,
+      width: tileW,
+      height: tileH,
+      tileXPt: tile.tileXPt,
+      tileYPt: tile.tileYPt,
+      tileWPt: tileW / tileScale,
+      tileHPt: tileH / tileScale,
+      rasterMs: Math.round(performance.now() - tStart),
+    };
+  } finally {
+    if (pdfiumBitmap) {
+      try {
+        pdfiumBitmap.close();
+      } catch {
+        // ignore
+      }
+      pdfiumBitmap = null;
+    }
+    if (scratchCanvas) {
+      scratchCanvas.width = 0;
+      scratchCanvas.height = 0;
+      scratchCanvas = null;
+    }
+  }
+}
+
+interface TiledOcrCandidateBlock {
+  tileIndex: number;
+  block: OcrResultBlock;
+  leftPt: number;
+  topPt: number;
+  rightPt: number;
+  bottomPt: number;
+  areaPt: number;
+  normText: string;
+  compactText: string;
+}
+
+function computeCharSimilarity(a: string, b: string): number {
+  if (a === b) return 1;
+  const maxLen = Math.max(a.length, b.length);
+  if (maxLen === 0) return 1;
+  const s1 = a.length > 160 ? a.slice(0, 160) : a;
+  const s2 = b.length > 160 ? b.slice(0, 160) : b;
+  const m = s1.length;
+  const n = s2.length;
+  // Quick length-ratio prune before DP
+  if (Math.abs(m - n) / Math.max(m, n) > 0.35) {
+    return 0;
+  }
+  const prev = new Uint16Array(n + 1);
+  const curr = new Uint16Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const c1 = s1.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = c1 === s2.charCodeAt(j - 1) ? 0 : 1;
+      const del = prev[j] + 1;
+      const ins = curr[j - 1] + 1;
+      const sub = prev[j - 1] + cost;
+      curr[j] = del < ins ? (del < sub ? del : sub) : ins < sub ? ins : sub;
+    }
+    for (let j = 0; j <= n; j++) prev[j] = curr[j];
+  }
+  return 1 - prev[n] / Math.max(m, n);
+}
+
+function areTiledSeamBlocksDuplicate(
+  kept: TiledOcrCandidateBlock,
+  cand: TiledOcrCandidateBlock
+): boolean {
+  if (kept.tileIndex === cand.tileIndex) return false;
+
+  const interW = Math.min(kept.rightPt, cand.rightPt) - Math.max(kept.leftPt, cand.leftPt);
+  if (interW <= 0) return false;
+  const interH = Math.min(kept.bottomPt, cand.bottomPt) - Math.max(kept.topPt, cand.topPt);
+  if (interH <= 0) return false;
+
+  const interArea = interW * interH;
+  const minArea = Math.max(1e-6, Math.min(kept.areaPt, cand.areaPt));
+  const unionArea = Math.max(1e-6, kept.areaPt + cand.areaPt - interArea);
+  const iou = interArea / unionArea;
+  const minAreaRatio = interArea / minArea;
+
+  if (iou < 0.45 && minAreaRatio < 0.65) {
+    return false;
+  }
+
+  // Normalized text match: exact, substring, or high character similarity
+  if (kept.normText === cand.normText) return true;
+  if (kept.compactText.length > 0 && kept.compactText === cand.compactText) return true;
+
+  const shorterNormLen = Math.min(kept.normText.length, cand.normText.length);
+  if (
+    shorterNormLen >= 2 &&
+    (kept.normText.includes(cand.normText) || cand.normText.includes(kept.normText))
+  ) {
+    return true;
+  }
+
+  const shorterCompactLen = Math.min(kept.compactText.length, cand.compactText.length);
+  if (
+    shorterCompactLen >= 2 &&
+    (kept.compactText.includes(cand.compactText) || cand.compactText.includes(kept.compactText))
+  ) {
+    return true;
+  }
+
+  if (shorterCompactLen === 1 && minAreaRatio >= 0.75) {
+    if (kept.compactText.includes(cand.compactText) || cand.compactText.includes(kept.compactText)) {
+      return true;
+    }
+  }
+
+  const sim =
+    kept.compactText.length > 0 && cand.compactText.length > 0
+      ? computeCharSimilarity(kept.compactText, cand.compactText)
+      : computeCharSimilarity(kept.normText, cand.normText);
+  return sim >= 0.72;
+}
+
+function deduplicateTiledOcrBlocks(candidates: TiledOcrCandidateBlock[]): OcrResultBlock[] {
+  if (candidates.length === 0) return [];
+
+  // Prefer longer complete text first, then higher confidence, then larger area
+  const priority = [...candidates].sort((a, b) => {
+    const lenDiff = b.normText.length - a.normText.length;
+    if (lenDiff !== 0) return lenDiff;
+    const confDiff = b.block.confidence - a.block.confidence;
+    if (Math.abs(confDiff) > 1e-4) return confDiff;
+    return b.areaPt - a.areaPt;
+  });
+
+  const kept: TiledOcrCandidateBlock[] = [];
+  for (let i = 0; i < priority.length; i++) {
+    const cand = priority[i];
+    let isDup = false;
+    for (let j = 0; j < kept.length; j++) {
+      if (areTiledSeamBlocksDuplicate(kept[j], cand)) {
+        isDup = true;
+        break;
+      }
+    }
+    if (!isDup) {
+      kept.push(cand);
+    }
+  }
+
+  // Re-order merged blocks into natural top-to-bottom, left-to-right reading order
+  kept.sort((a, b) => {
+    const cyA = (a.topPt + a.bottomPt) * 0.5;
+    const cyB = (b.topPt + b.bottomPt) * 0.5;
+    const rowTol = Math.max(4, Math.min(a.bottomPt - a.topPt, b.bottomPt - b.topPt) * 0.5);
+    if (Math.abs(cyA - cyB) <= rowTol) {
+      return a.leftPt - b.leftPt;
+    }
+    return cyA - cyB;
+  });
+
+  return kept.map((item, idx) => ({
+    ...item.block,
+    lineIndex: idx,
+  }));
+}
+
 export interface OcrGeometryEngine {
   readonly runtimeId: 'browser-onnx' | 'tauri-native';
   triagePage(page: PDFPageProxy, context?: PageTriageContext): Promise<PageTriageInfo>;
@@ -813,6 +1550,32 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
 
     const tTotalStart = performance.now();
     const tier = getOcrTierConfig(req.speedMode);
+
+    // Detect large-format blueprint pages (> 17") whose effective DPI would be crushed by single-pass cap
+    const baseVp = req.page.getViewport({ scale: 1 });
+    const pageWidthPt = Math.max(1, baseVp.width);
+    const pageHeightPt = Math.max(1, baseVp.height);
+    const maxPageDimPt = Math.max(pageWidthPt, pageHeightPt);
+    if (maxPageDimPt > LARGE_FORMAT_MIN_LONG_EDGE_PT) {
+      const targetTileDpi = req.speedMode === 'fast' ? 150 : 190;
+      const singlePassRawScale = tier.targetDpi / 72;
+      const singlePassScale =
+        maxPageDimPt * singlePassRawScale > tier.maxDimPx
+          ? tier.maxDimPx / maxPageDimPt
+          : singlePassRawScale;
+      const singlePassEffectiveDpi = singlePassScale * 72;
+      if (singlePassEffectiveDpi < targetTileDpi * 0.85) {
+        return await this.recognizeLargePageTiled({
+          req,
+          cacheKey,
+          reqMultiplier,
+          pageWidthPt,
+          pageHeightPt,
+          tTotalStart,
+        });
+      }
+    }
+
     const raster = await renderPdfPageToImageData(
       req.page,
       tier.targetDpi,
@@ -826,6 +1589,88 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
     req.signal?.addEventListener('abort', abortHandler, { once: true });
 
     try {
+      // Fast mode: try Windows Native OCR (WinRT) first; keep Accurate mode strictly on PaddleOCR (ONNX)
+      if (req.speedMode === 'fast') {
+        const nativeRes = await tryRunNativeWinRtOcr({
+          context: 'page-fast',
+          rgba: new Uint8Array(raster.rgbaBuffer),
+          width: raster.width,
+          height: raster.height,
+          pageNumber: req.page.pageNumber,
+          pageWidthPt: raster.pageWidthPt,
+          pageHeightPt: raster.pageHeightPt,
+          signal: req.signal,
+        });
+        if (req.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        if (nativeRes && nativeRes.blocks.length > 0) {
+          const totalMs = Math.round(performance.now() - tTotalStart);
+          const nativeElapsedMs = Math.round(nativeRes.elapsedMs);
+          const nativeDiag: OcrRunDiagnostics = {
+            pageNumber: req.page.pageNumber,
+            requestedMode: 'fast',
+            targetDpi: raster.targetDpi,
+            effectiveDpi: raster.effectiveDpi,
+            renderScale: raster.renderScale,
+            maxDimPxCap: raster.maxDimPxCap,
+            pageWidthPt: raster.pageWidthPt,
+            pageHeightPt: raster.pageHeightPt,
+            renderedWidthPx: raster.width,
+            renderedHeightPx: raster.height,
+            detMaxSide: Math.max(raster.width, raster.height),
+            detWidthPx: raster.width,
+            detHeightPx: raster.height,
+            detProbMapWidth: 0,
+            detProbMapHeight: 0,
+            rawBoxCount: nativeRes.lines.length,
+            recognizedBlockCount: nativeRes.blocks.length,
+            recTargetH: 0,
+            recMaxW: 0,
+            recMinTensorW: null,
+            recMaxTensorW: null,
+            recAvgTensorW: null,
+            recMinCropPx: null,
+            recMaxCropPx: null,
+            rasterMs: raster.rasterMs,
+            modelLoadMs: 0,
+            detMs: 0,
+            recMs: nativeElapsedMs,
+            workerTotalMs: nativeElapsedMs,
+            totalMs,
+            engineRuntimeId: 'tauri-native',
+            backendProvider: 'windows-winrt',
+            wasmUrl: '',
+            wasmNumThreads: 0,
+            wasmSimd: false,
+            wasmProxy: false,
+            assetVersion: 'windows-winrt',
+            dictLength: 0,
+            recVocabSize: null,
+            hasTrailingSpaceToken: null,
+            spaceTokenIndex: null,
+            blocksWithSpacesCount: nativeRes.blocks.filter((b) => b.text.includes(' ')).length,
+            spaceGapMultiplier: reqMultiplier,
+            spaceBaseRatioThreshold: 0.45,
+            spaceEffectiveRatioThreshold: Number((0.45 * reqMultiplier).toFixed(3)),
+            spaceEstimatedCharWidthPx: null,
+            spaceAvgGlyphHeightPx: null,
+            spaceOverSplitMergedCount: 0,
+            modelAssets: [],
+            cacheHit: false,
+            timestamp: Date.now(),
+          };
+          this.lastDiagnosticsByPage.set(cacheKey, nativeDiag);
+          this.lastRunByDoc.set(req.docKey, nativeDiag);
+          this.ocrCache.set(cacheKey, {
+            speedMode: 'fast',
+            blocks: nativeRes.blocks,
+            diagnostics: nativeDiag,
+          });
+          return nativeRes.blocks;
+        }
+      }
+
       const res = await this.postToWorker(
         {
           type: 'recognizePage',
@@ -881,6 +1726,288 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
     }
   }
 
+  private async recognizeLargePageTiled(params: {
+    req: OcrRecognizePageRequest;
+    cacheKey: string;
+    reqMultiplier: number;
+    pageWidthPt: number;
+    pageHeightPt: number;
+    tTotalStart: number;
+  }): Promise<OcrResultBlock[]> {
+    const { req, cacheKey, reqMultiplier, pageWidthPt, pageHeightPt, tTotalStart } = params;
+    const plan = planBlueprintOcrTileGrid(pageWidthPt, pageHeightPt, req.speedMode);
+
+    let activeTileJobId: string | null = null;
+    const abortHandler = () => {
+      this.cancelJob(req.jobId);
+      if (activeTileJobId) {
+        this.cancelJob(activeTileJobId);
+      }
+    };
+    req.signal?.addEventListener('abort', abortHandler, { once: true });
+
+    const allCandidates: TiledOcrCandidateBlock[] = [];
+    let totalRasterMs = 0;
+    let totalDetMs = 0;
+    let totalRecMs = 0;
+    let totalWorkerMs = 0;
+    let totalRawBoxCount = 0;
+    let winRtTileCount = 0;
+    let onnxTileCount = 0;
+    let lastOnnxDiag: WorkerOcrDiagnostics | undefined;
+
+    try {
+      for (let tIdx = 0; tIdx < plan.tiles.length; tIdx++) {
+        if (req.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+
+        const tile = plan.tiles[tIdx];
+        const rendered = await renderPdfTileToImageData({
+          docKey: req.docKey,
+          page: req.page,
+          pageWidthPt,
+          pageHeightPt,
+          tile,
+          tileScale: plan.tileScale,
+          signal: req.signal,
+        });
+        totalRasterMs += rendered.rasterMs;
+
+        if (req.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        if (rendered.blank || rendered.rgbaBuffer.byteLength === 0) {
+          continue;
+        }
+
+        let tileBlocks: OcrResultBlock[] | null = null;
+
+        if (req.speedMode === 'fast') {
+          const nativeRes = await tryRunNativeWinRtOcr({
+            context: 'page-fast-tile',
+            rgba: new Uint8Array(rendered.rgbaBuffer),
+            width: rendered.width,
+            height: rendered.height,
+            pageNumber: req.page.pageNumber,
+            pageWidthPt: rendered.tileWPt,
+            pageHeightPt: rendered.tileHPt,
+            padPx: 12,
+            signal: req.signal,
+          });
+          if (req.signal?.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          if (nativeRes && nativeRes.blocks.length > 0) {
+            tileBlocks = nativeRes.blocks;
+            winRtTileCount += 1;
+            const elapsed = Math.round(nativeRes.elapsedMs);
+            totalRecMs += elapsed;
+            totalWorkerMs += elapsed;
+            totalRawBoxCount += nativeRes.lines.length;
+          }
+        }
+
+        if (!tileBlocks) {
+          const tileJobId = `${req.jobId}-tile-${tIdx}`;
+          activeTileJobId = tileJobId;
+          try {
+            const res = await this.postToWorker(
+              {
+                type: 'recognizePage',
+                jobId: tileJobId,
+                pageNumber: req.page.pageNumber,
+                width: rendered.width,
+                height: rendered.height,
+                pageWidthPt: rendered.tileWPt,
+                pageHeightPt: rendered.tileHPt,
+                speedMode: req.speedMode,
+                spaceGapMultiplier: reqMultiplier,
+                rgbaBuffer: rendered.rgbaBuffer,
+              },
+              [rendered.rgbaBuffer]
+            );
+            if (res.cancelled || req.signal?.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            tileBlocks = res.blocks || [];
+            onnxTileCount += 1;
+            if (res.diagnostics) {
+              lastOnnxDiag = res.diagnostics;
+              totalDetMs += res.diagnostics.detMs || 0;
+              totalRecMs += res.diagnostics.recMs || 0;
+              totalWorkerMs += res.diagnostics.workerTotalMs || 0;
+              totalRawBoxCount += res.diagnostics.rawBoxCount || tileBlocks.length;
+            } else {
+              totalRawBoxCount += tileBlocks.length;
+            }
+          } finally {
+            if (activeTileJobId === tileJobId) {
+              activeTileJobId = null;
+            }
+          }
+        }
+
+        for (let bIdx = 0; bIdx < tileBlocks.length; bIdx++) {
+          const b = tileBlocks[bIdx];
+          const text = typeof b.text === 'string' ? b.text.trim().replace(/\s+/g, ' ') : '';
+          if (!text) continue;
+
+          // Offset tile-local PDF points by (+tileXPt, +tileYPt) into full-page PDF point coords
+          const localLeftPt = b.x * rendered.tileWPt;
+          const localTopPt = b.y * rendered.tileHPt;
+          const localWidthPt = b.width * rendered.tileWPt;
+          const localHeightPt = b.height * rendered.tileHPt;
+
+          const fullLeftPt = Math.max(0, Math.min(pageWidthPt, rendered.tileXPt + localLeftPt));
+          const fullTopPt = Math.max(0, Math.min(pageHeightPt, rendered.tileYPt + localTopPt));
+          const fullRightPt = Math.max(
+            fullLeftPt + 0.5,
+            Math.min(pageWidthPt, rendered.tileXPt + localLeftPt + localWidthPt)
+          );
+          const fullBottomPt = Math.max(
+            fullTopPt + 0.5,
+            Math.min(pageHeightPt, rendered.tileYPt + localTopPt + localHeightPt)
+          );
+
+          const normX = Math.max(0, Math.min(1, fullLeftPt / pageWidthPt));
+          const normY = Math.max(0, Math.min(1, fullTopPt / pageHeightPt));
+          const normW = Math.max(
+            0.001,
+            Math.min(1 - normX, (fullRightPt - fullLeftPt) / pageWidthPt)
+          );
+          const normH = Math.max(
+            0.001,
+            Math.min(1 - normY, (fullBottomPt - fullTopPt) / pageHeightPt)
+          );
+
+          const normText = text.toUpperCase();
+          const compactText = normText.replace(/[^A-Z0-9]/g, '');
+
+          allCandidates.push({
+            tileIndex: tIdx,
+            leftPt: fullLeftPt,
+            topPt: fullTopPt,
+            rightPt: fullRightPt,
+            bottomPt: fullBottomPt,
+            areaPt: Math.max(0.25, (fullRightPt - fullLeftPt) * (fullBottomPt - fullTopPt)),
+            normText,
+            compactText,
+            block: {
+              ...b,
+              id: `tile-${req.page.pageNumber}-${tIdx}-${bIdx}-${Math.random().toString(36).slice(2, 6)}`,
+              pageNumber: req.page.pageNumber,
+              text,
+              x: normX,
+              y: normY,
+              width: normW,
+              height: normH,
+              confidence: Number.isFinite(b.confidence) ? Math.max(0, Math.min(1, b.confidence)) : 0,
+            },
+          });
+        }
+      }
+
+      if (req.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
+      const mergedBlocks = deduplicateTiledOcrBlocks(allCandidates);
+      const elapsedMs = Math.round(performance.now() - tTotalStart);
+      const usedWinRtOnly = winRtTileCount > 0 && onnxTileCount === 0;
+      const backendProvider = usedWinRtOnly
+        ? 'windows-winrt-tiled'
+        : winRtTileCount > 0 && onnxTileCount > 0
+        ? 'hybrid-winrt-onnx-tiled'
+        : lastOnnxDiag?.backendProvider
+        ? `${lastOnnxDiag.backendProvider}-tiled`
+        : 'onnx-tiled';
+
+      const tiledDiag: OcrRunDiagnostics = {
+        pageNumber: req.page.pageNumber,
+        requestedMode: req.speedMode,
+        targetDpi: plan.targetTileDpi,
+        effectiveDpi: plan.achievedDpi,
+        renderScale: Number(plan.tileScale.toFixed(4)),
+        maxDimPxCap: plan.maxTileDimPx,
+        pageWidthPt,
+        pageHeightPt,
+        renderedWidthPx: Math.round(pageWidthPt * plan.tileScale),
+        renderedHeightPx: Math.round(pageHeightPt * plan.tileScale),
+        detMaxSide: lastOnnxDiag?.detMaxSide ?? plan.maxTileDimPx,
+        detWidthPx: lastOnnxDiag?.detWidthPx ?? Math.round(pageWidthPt * plan.tileScale),
+        detHeightPx: lastOnnxDiag?.detHeightPx ?? Math.round(pageHeightPt * plan.tileScale),
+        detProbMapWidth: lastOnnxDiag?.detProbMapWidth ?? 0,
+        detProbMapHeight: lastOnnxDiag?.detProbMapHeight ?? 0,
+        rawBoxCount: totalRawBoxCount,
+        recognizedBlockCount: mergedBlocks.length,
+        recTargetH: lastOnnxDiag?.recTargetH ?? 0,
+        recMaxW: lastOnnxDiag?.recMaxW ?? 0,
+        recMinTensorW: lastOnnxDiag?.recMinTensorW ?? null,
+        recMaxTensorW: lastOnnxDiag?.recMaxTensorW ?? null,
+        recAvgTensorW: lastOnnxDiag?.recAvgTensorW ?? null,
+        recMinCropPx: lastOnnxDiag?.recMinCropPx ?? null,
+        recMaxCropPx: lastOnnxDiag?.recMaxCropPx ?? null,
+        rasterMs: totalRasterMs,
+        modelLoadMs: lastOnnxDiag?.modelLoadMs ?? 0,
+        detMs: totalDetMs,
+        recMs: totalRecMs,
+        workerTotalMs: totalWorkerMs,
+        totalMs: elapsedMs,
+        engineRuntimeId: usedWinRtOnly ? 'tauri-native' : this.runtimeId,
+        backendProvider,
+        wasmUrl: lastOnnxDiag?.wasmUrl ?? '',
+        wasmNumThreads: lastOnnxDiag?.wasmNumThreads ?? 0,
+        wasmSimd: lastOnnxDiag?.wasmSimd ?? false,
+        wasmProxy: lastOnnxDiag?.wasmProxy ?? false,
+        assetVersion: usedWinRtOnly ? 'windows-winrt' : lastOnnxDiag?.assetVersion ?? 'onnx-tiled',
+        dictLength: lastOnnxDiag?.dictLength ?? 0,
+        recVocabSize: lastOnnxDiag?.recVocabSize ?? null,
+        hasTrailingSpaceToken: lastOnnxDiag?.hasTrailingSpaceToken ?? null,
+        spaceTokenIndex: lastOnnxDiag?.spaceTokenIndex ?? null,
+        blocksWithSpacesCount: mergedBlocks.filter((b) => b.text.includes(' ')).length,
+        spaceGapMultiplier: reqMultiplier,
+        spaceBaseRatioThreshold: lastOnnxDiag?.spaceBaseRatioThreshold ?? 0.45,
+        spaceEffectiveRatioThreshold:
+          lastOnnxDiag?.spaceEffectiveRatioThreshold ?? Number((0.45 * reqMultiplier).toFixed(3)),
+        spaceEstimatedCharWidthPx: lastOnnxDiag?.spaceEstimatedCharWidthPx ?? null,
+        spaceAvgGlyphHeightPx: lastOnnxDiag?.spaceAvgGlyphHeightPx ?? null,
+        spaceOverSplitMergedCount: lastOnnxDiag?.spaceOverSplitMergedCount ?? 0,
+        modelAssets: lastOnnxDiag?.modelAssets ?? [],
+        cacheHit: false,
+        timestamp: Date.now(),
+      };
+
+      this.lastDiagnosticsByPage.set(cacheKey, tiledDiag);
+      this.lastRunByDoc.set(req.docKey, tiledDiag);
+      this.ocrCache.set(cacheKey, {
+        speedMode: req.speedMode,
+        blocks: mergedBlocks,
+        diagnostics: tiledDiag,
+      });
+
+      console.info(
+        '[OCR] Tiled blueprint OCR (' +
+          req.speedMode +
+          '): ' +
+          plan.cols +
+          'x' +
+          plan.rows +
+          ' tiles at ' +
+          Math.round(plan.achievedDpi) +
+          ' DPI -> ' +
+          mergedBlocks.length +
+          ' blocks in ' +
+          elapsedMs +
+          'ms'
+      );
+
+      return mergedBlocks;
+    } finally {
+      req.signal?.removeEventListener('abort', abortHandler);
+    }
+  }
+
   public async recognizeCanvasCrop(
     req: RecognizeCanvasCropRequest
   ): Promise<RecognizeCanvasCropResult> {
@@ -897,6 +2024,42 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
     req.signal?.addEventListener('abort', abortHandler, { once: true });
 
     try {
+      // Try Windows Native OCR (WinRT) first with 24px padding and auto-upscale before waking ONNX worker
+      const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+      let nativeRgba: Uint8Array | null = null;
+      if (srcCtx) {
+        const srcImg = srcCtx.getImageData(0, 0, srcCanvas.width, srcCanvas.height);
+        nativeRgba = new Uint8Array(srcImg.data.buffer, srcImg.data.byteOffset, srcImg.data.byteLength);
+      }
+      if (nativeRgba) {
+        const nativeRes = await tryRunNativeWinRtOcr({
+          context: 'canvas-crop',
+          rgba: nativeRgba,
+          width: srcCanvas.width,
+          height: srcCanvas.height,
+          pageNumber: 0,
+          pageWidthPt: srcCanvas.width,
+          pageHeightPt: srcCanvas.height,
+          padPx: 24,
+          signal: req.signal,
+        });
+        if (req.signal?.aborted) return empty;
+        if (nativeRes && nativeRes.lines.length > 0) {
+          const sortedLines = [...nativeRes.lines].sort(
+            (a, b) => a.yPx + a.heightPx * 0.5 - (b.yPx + b.heightPx * 0.5) || a.xPx - b.xPx
+          );
+          const outLines = sortedLines.map((l) => ({
+            text: l.text,
+            confidence: l.confidence,
+          }));
+          return {
+            text: outLines.map((l) => l.text).join('\n'),
+            lines: outLines,
+            avgConfidence: NATIVE_WINRT_DEFAULT_CONFIDENCE,
+          };
+        }
+      }
+
       // Add a small clean white border so DBNet has receptive-field margin around edge glyphs
       const padPx = 20;
       const maxDimPx = 1280;
@@ -1187,33 +2350,54 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
         }
       }
 
-      // Release offscreen canvas before awaiting ONNX worker
+      // Release offscreen canvas before awaiting OCR
       canvas.width = 0;
       canvas.height = 0;
       canvas = null;
 
-      const res = await this.postToWorker(
-        {
-          type: 'recognizePage',
-          jobId,
-          pageNumber: req.pageNumber,
-          width: canvasW,
-          height: canvasH,
-          pageWidthPt: canvasW,
-          pageHeightPt: canvasH,
-          speedMode: 'accurate',
-          spaceGapMultiplier: 0.72,
-          rgbaBuffer: outRgba.buffer,
-        },
-        [outRgba.buffer]
-      );
-
-      if (res.cancelled || req.signal?.aborted) {
+      let rawBlocks: OcrResultBlock[] | null = null;
+      const nativeRes = await tryRunNativeWinRtOcr({
+        context: 'pdf-region',
+        rgba: new Uint8Array(outRgba.buffer, outRgba.byteOffset, outRgba.byteLength),
+        width: canvasW,
+        height: canvasH,
+        pageNumber: req.pageNumber,
+        pageWidthPt: canvasW,
+        pageHeightPt: canvasH,
+        padPx: 24,
+        signal: req.signal,
+      });
+      if (req.signal?.aborted) {
         throw new DOMException('Aborted', 'AbortError');
+      }
+      if (nativeRes && nativeRes.blocks.length > 0) {
+        rawBlocks = nativeRes.blocks;
+      }
+
+      if (!rawBlocks) {
+        const res = await this.postToWorker(
+          {
+            type: 'recognizePage',
+            jobId,
+            pageNumber: req.pageNumber,
+            width: canvasW,
+            height: canvasH,
+            pageWidthPt: canvasW,
+            pageHeightPt: canvasH,
+            speedMode: 'accurate',
+            spaceGapMultiplier: 0.72,
+            rgbaBuffer: outRgba.buffer,
+          },
+          [outRgba.buffer]
+        );
+
+        if (res.cancelled || req.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        rawBlocks = res.blocks || [];
       }
 
       const mapped: OcrResultBlock[] = [];
-      const rawBlocks = res.blocks || [];
       for (let i = 0; i < rawBlocks.length; i++) {
         const b = rawBlocks[i];
         const text = typeof b.text === 'string' ? b.text.trim() : '';
@@ -1245,6 +2429,8 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
           height: Math.max(0.001, (ptBottom - ptTop) / pageH),
           confidence: Number.isFinite(b.confidence) ? Math.max(0, Math.min(1, b.confidence)) : 0,
           angleDeg: b.angleDeg,
+          source: b.source,
+          lineIndex: b.lineIndex,
         });
       }
 

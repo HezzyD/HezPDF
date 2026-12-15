@@ -207,6 +207,31 @@ export interface DesktopPageVectorLinesResult {
   vectorLines: DesktopVectorLine[];
 }
 
+export interface DesktopNativeOcrWord {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopNativeOcrLine {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  words: DesktopNativeOcrWord[];
+}
+
+export interface DesktopNativeOcrResult {
+  available: boolean;
+  engine: 'windows-winrt' | 'unavailable';
+  languageTag?: string;
+  elapsedMs: number;
+  lines: DesktopNativeOcrLine[];
+}
+
 export type NativeDialogOverlayState = {
   kind: 'open' | 'save-as' | 'folder';
   phase: 'picking' | 'writing';
@@ -396,6 +421,16 @@ export interface HezPdfDesktopBridge {
   onSearchIndexProgress?: (
     cb: (payload: DesktopSearchIndexProgress) => void
   ) => Promise<() => void>;
+  // TODO(cross-platform-audit): native OCR currently backed by Windows WinRT; Linux/macOS fall back to ONNX
+  // TODO(linux): falls back to PaddleOCR ONNX when desktop.ocrRgbaNative reports available: false
+  ocrRgbaNative?: (opts: {
+    rgba: Uint8Array;
+    width: number;
+    height: number;
+    languageTag?: string;
+    padPx?: number;
+    upscaleFactor?: number;
+  }) => Promise<DesktopNativeOcrResult>;
   // TODO(linux): fallback when clipboard sequence tracking is unavailable
   getClipboardSequenceNumber?: () => Promise<number | null>;
   showTabDetachGhost?: (fileName: string) => Promise<void>;
