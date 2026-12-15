@@ -1,6 +1,7 @@
 mod desktop_email;
 mod desktop_fs;
 mod desktop_hw;
+mod desktop_ocr;
 mod desktop_print;
 mod desktop_render;
 mod pdfium_worker;
@@ -2513,6 +2514,32 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     });
   }
 
+  async function ocrRgbaNative(params) {
+    const p = params || {};
+    let rgba;
+    if (p.rgba instanceof Uint8Array) {
+      rgba = p.rgba;
+    } else if (p.rgba instanceof Uint8ClampedArray) {
+      rgba = new Uint8Array(p.rgba.buffer, p.rgba.byteOffset, p.rgba.byteLength);
+    } else if (p.rgba instanceof ArrayBuffer) {
+      rgba = new Uint8Array(p.rgba);
+    } else {
+      rgba = new Uint8Array(p.rgba || []);
+    }
+    const meta = {
+      width: Number(p.width) >>> 0,
+      height: Number(p.height) >>> 0,
+      languageTag: typeof p.languageTag === 'string' && p.languageTag.trim() ? p.languageTag.trim() : null,
+      padPx: p.padPx != null && Number.isFinite(Number(p.padPx)) ? (Number(p.padPx) >>> 0) : null,
+      upscaleFactor: p.upscaleFactor != null && Number.isFinite(Number(p.upscaleFactor)) ? Number(p.upscaleFactor) : null,
+    };
+    return await tauriInvoke('desktop_ocr_rgba', rgba, {
+      headers: {
+        'x-ocr-payload': encodeURIComponent(JSON.stringify(meta)),
+      },
+    });
+  }
+
   function onSearchIndexProgress(cb) {
     if (typeof cb !== 'function') {
       return function () {};
@@ -2650,6 +2677,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     prewarmSearchIndex,
     searchDocument,
     onSearchIndexProgress,
+    ocrRgbaNative,
   });
 })();
 "#;
@@ -2856,6 +2884,7 @@ pub fn run() {
             desktop_email::desktop_pick_any_files_dialog,
             desktop_hw::desktop_get_hardware_info,
             desktop_hw::get_system_hardware_info,
+            desktop_ocr::desktop_ocr_rgba,
             desktop_render::desktop_get_render_engine_status,
             desktop_render::desktop_render_register_doc_path,
             desktop_render::desktop_render_register_doc_bytes,
