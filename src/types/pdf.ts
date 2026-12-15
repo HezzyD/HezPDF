@@ -138,6 +138,7 @@ export type ToolId =
   | 'form-dropdown'
   | 'form-listbox'
   | 'form-button'
+  | 'form-signature'
   | 'signature'
   | 'stamp';
 
@@ -181,6 +182,7 @@ export type AnnotationType =
   | 'form-dropdown'
   | 'form-listbox'
   | 'form-button'
+  | 'form-signature'
   | 'signature'
   | 'image-stamp'
   | 'ink';
@@ -281,6 +283,7 @@ export interface FormFieldConfig {
   multiline?: boolean; // PDF /Ff bit 13 (4096)
   password?: boolean; // PDF /Ff bit 14 (8192)
   readOnly?: boolean; // PDF /Ff bit 1 (1)
+  isSigned?: boolean; // true only when an imported /FT /Sig already contains a /V signature dictionary
   required?: boolean; // PDF /Ff bit 2 (2)
   noExport?: boolean; // PDF /Ff bit 3 (4)
   noToggleToOff?: boolean; // PDF /Ff bit 15 (16384), radio
@@ -1185,7 +1188,8 @@ export type FormFieldToolId =
   | 'form-radio'
   | 'form-dropdown'
   | 'form-listbox'
-  | 'form-button';
+  | 'form-button'
+  | 'form-signature';
 
 export type ToolFormFieldDefaultsMap = Partial<
   Record<FormFieldToolId, Partial<FormFieldConfig>>

@@ -3,6 +3,7 @@ import {
   PDFDict,
   PDFDocument,
   PDFName,
+  PDFNull,
   PDFNumber,
   PDFRawStream,
   PDFRef,
@@ -620,6 +621,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
 
         const nextId = () => `ingested-${baseTime}-${pageNumber}-${seq++}`;
         let created: PdfAnnotation | null = null;
+        let preserveRawWidgetEntry = false;
 
         if (subtype === 'FreeText' && baseRect) {
           const clNums = readNumArray(dict.get(PDFName.of('CL')));
@@ -1868,8 +1870,57 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               createdAt: baseTime + seq,
             };
           } else if (ft === 'Sig') {
-            // Preserve digital signature widgets untouched in the PDF
-            hasRemainingSigWidget = true;
+            const rawSigV = getInheritable(dict, 'V') ?? dict.get(PDFName.of('V'));
+            const resolvedSigV = rawSigV !== undefined ? resolve(rawSigV) : undefined;
+            const isSigned =
+              resolvedSigV !== undefined && resolvedSigV !== PDFNull;
+            const widgetCcw =
+              mkRotCcw !== undefined
+                ? normalizeOrthoDeg(mkRotCcw)
+                : isNoRotate && pageRot !== 0
+                ? pageRot
+                : 0;
+            const widgetCwRot = normalizeOrthoDeg(-widgetCcw);
+
+            const formField: FormFieldConfig = {
+              readOnly: isSigned ? true : Boolean(ffFlags & (1 << 0)),
+              ...(isSigned ? { isSigned: true } : {}),
+              required: Boolean(ffFlags & (1 << 1)),
+              noExport: Boolean(ffFlags & (1 << 2)),
+              ...annotVisibilityFlags,
+              ...widgetBorderMeta,
+              ...widgetAaMeta,
+              ...(tooltipVal ? { tooltip: tooltipVal } : {}),
+              ...(mappingNameVal ? { mappingName: mappingNameVal, mappingNameAutoSync: false } : {}),
+            };
+
+            created = {
+              id: nextId(),
+              type: 'form-signature',
+              pageNumber,
+              ...baseRect,
+              ...(widgetCwRot !== 0 ? { rotation: widgetCwRot } : {}),
+              fieldName: fieldName || `Signature_${seq}`,
+              formField,
+              style: makeStyle({
+                strokeColor: resolvedStrokeColor,
+                fillColor: resolvedFillColor,
+                borderOpacity:
+                  resolvedStrokeColor === 'transparent' || resolvedStrokeWidth === 0 ? 0 : 1,
+                fillOpacity: resolvedFillColor === 'transparent' ? 0 : 1,
+                strokeWidth: resolvedStrokeWidth,
+                lineStyle: resolvedFormBorderStyle === 'dashed' ? 'dashed' : 'solid',
+                ...(resolvedFormBorderStyle ? { formBorderStyle: resolvedFormBorderStyle } : {}),
+              }),
+              createdAt: baseTime + seq,
+            };
+
+            if (isSigned) {
+              // Preserve already-signed digital signature widgets untouched in the base PDF
+              // so their existing visible signature appearance and cryptographic /V dictionary remain intact.
+              hasRemainingSigWidget = true;
+              preserveRawWidgetEntry = true;
+            }
           }
         }
 
@@ -1957,9 +2008,17 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               };
             }
             ingested.push(finalAnnot);
-            pageModified = true;
+            if (preserveRawWidgetEntry) {
+              remainingRefs.push(rawEntry);
+            } else {
+              pageModified = true;
+            }
           } else {
-            pageModified = true;
+            if (preserveRawWidgetEntry) {
+              remainingRefs.push(rawEntry);
+            } else {
+              pageModified = true;
+            }
           }
         } else {
           remainingRefs.push(rawEntry);
@@ -1980,7 +2039,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
     if (!modifiedPdf) {
       return {
         cleanedBytes: pdfBytes,
-        ingestedAnnotations: [],
+        ingestedAnnotations: ingested,
         hasXfaForm,
         pageTabOrders,
         ...(calculationOrder.length > 0 ? { calculationOrder } : {}),
@@ -1998,7 +2057,13 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             if (!(obj instanceof PDFDict) || visitedSigScan.has(obj)) continue;
             visitedSigScan.add(obj);
             const ftHere = readNameStr(obj.get(PDFName.of('FT'))) || inheritedFt;
-            if (ftHere === 'Sig') return true;
+            if (ftHere === 'Sig') {
+              const rawV = obj.get(PDFName.of('V'));
+              const resolvedV = rawV !== undefined ? resolve(rawV) : undefined;
+              if (resolvedV !== undefined && resolvedV !== PDFNull) {
+                return true;
+              }
+            }
             const kids = resolve(obj.get(PDFName.of('Kids')));
             if (kids instanceof PDFArray && scanArrayForSig(kids, ftHere)) {
               return true;

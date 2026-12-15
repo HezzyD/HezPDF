@@ -9,6 +9,7 @@ import {
   PDFFont,
   PDFHexString,
   PDFName,
+  PDFNull,
   PDFNumber,
   PDFOperator,
   PDFOperatorNames,
@@ -4121,6 +4122,12 @@ export async function flattenAnnotationsToPdf(
         break;
       }
 
+      case 'form-signature': {
+        // Do not draw "Sign here" placeholder or blue tint when flattening —
+        // only stamped ink `signature` annotations are flattened onto the page.
+        break;
+      }
+
       case 'signature':
       case 'image-stamp': {
         const symbolDef = annot.stampSymbolId ? getStampSymbolById(annot.stampSymbolId) : undefined;
@@ -4766,10 +4773,10 @@ export async function writeAcroFormFieldsToPdf(
   const pages = pdfDoc.getPages();
   const form = pdfDoc.getForm();
 
-  // Helper to resolve inheritable /FT and /Ff walking /Parent with cycle guard
+  // Helper to resolve inheritable /FT, /Ff, and /V walking /Parent with cycle guard
   const resolveInheritableFieldProp = (
     dict: PDFDict,
-    key: 'FT' | 'Ff'
+    key: 'FT' | 'Ff' | 'V'
   ): unknown => {
     let curr: PDFDict | undefined = dict;
     const visited = new Set<PDFDict>();
@@ -4834,6 +4841,12 @@ export async function writeAcroFormFieldsToPdf(
         return inspectManagedPdfPushbutton(fieldOrWidgetDict, pdfDoc, pages).managed;
       }
       return true;
+    }
+    if (ft === 'Sig') {
+      // Treat unsigned /FT /Sig widgets (no /V dictionary) as managed so re-saving doesn't duplicate them;
+      // leave already-signed /FT /Sig widgets untouched on the base PDF.
+      const vObj = resolveInheritableFieldProp(fieldOrWidgetDict, 'V');
+      return vObj === undefined || vObj === PDFNull;
     }
     return false;
   };
@@ -4928,13 +4941,17 @@ export async function writeAcroFormFieldsToPdf(
   const dropdownFields = formAnnotations.filter((a) => a.type === 'form-dropdown');
   const listboxFields = formAnnotations.filter((a) => a.type === 'form-listbox');
   const buttonFields = formAnnotations.filter((a) => a.type === 'form-button');
+  const signatureFields = formAnnotations.filter(
+    (a) => a.type === 'form-signature' && !a.formField?.isSigned
+  );
   const totalFormFields =
     textFields.length +
     checkboxFields.length +
     radioFields.length +
     dropdownFields.length +
     listboxFields.length +
-    buttonFields.length;
+    buttonFields.length +
+    signatureFields.length;
   if (totalFormFields === 0) {
     reconcileUntouchedWidgetsIntoAcroForm(pdfDoc);
     log('No form field annotations to write to AcroForm');
@@ -6332,6 +6349,133 @@ export async function writeAcroFormFieldsToPdf(
     }
   }
 
+  // Write Unsigned Digital Signature Fields (/FT /Sig)
+  const signatureFieldNamesWritten = new Set<string>();
+  if (signatureFields.length > 0) {
+    const existingAcroFields = pdfDoc.context.lookup(form.acroForm.dict.get(PDFName.of('Fields')));
+    const acroFieldsArr =
+      existingAcroFields instanceof PDFArray
+        ? existingAcroFields
+        : PDFArray.withContext(pdfDoc.context);
+    if (!(existingAcroFields instanceof PDFArray)) {
+      form.acroForm.dict.set(PDFName.of('Fields'), acroFieldsArr);
+    }
+
+    for (const rawAnnot of signatureFields) {
+      const pageIndex = rawAnnot.pageNumber - 1;
+      if (pageIndex < 0 || pageIndex >= pages.length) continue;
+      const page = pages[pageIndex];
+
+      const pageRot = normalizeDeg(page.getRotation().angle);
+      const rawCwRot = normalizeAngleDeg(rawAnnot.rotation || 0);
+      const relCw = normalizeAngleDeg(rawCwRot - pageRot);
+      const ccwDeg = normalizeAngleDeg(-relCw);
+
+      const annot =
+        pageRot !== 0
+          ? rotateAnnotationsForPages([rawAnnot], [rawAnnot.pageNumber], -pageRot)[0]
+          : rawAnnot;
+
+      const { width: pw, height: ph } = page.getSize();
+      const x = annot.x * pw;
+      const w = Math.max(4, annot.width * pw);
+      const h = Math.max(4, annot.height * ph);
+      const topY = ph - annot.y * ph;
+      const bottomY = topY - h;
+
+      const rawName = (annot.fieldName || '').trim();
+      let resolvedName = rawName || nextFallbackFieldName();
+      if (signatureFieldNamesWritten.has(resolvedName)) {
+        let suffix = 2;
+        while (signatureFieldNamesWritten.has(`${resolvedName}_${suffix}`)) {
+          suffix++;
+        }
+        resolvedName = `${resolvedName}_${suffix}`;
+      }
+      signatureFieldNamesWritten.add(resolvedName);
+      usedNames.add(resolvedName);
+
+      const resolvedBorderW = annot.formField?.borderWidth ?? annot.style.strokeWidth ?? 0;
+      const hasExplicitBorder =
+        Boolean(annot.style.strokeColor) &&
+        annot.style.strokeColor !== 'transparent' &&
+        resolvedBorderW > 0 &&
+        (annot.style.borderOpacity ?? 1) > 0;
+      const hasExplicitFill =
+        Boolean(annot.style.fillColor) &&
+        annot.style.fillColor !== 'transparent' &&
+        (annot.style.fillOpacity ?? 0) > 0;
+
+      let ffBits = 0;
+      if (annot.formField?.readOnly) ffBits |= 1 << 0;
+      if (annot.formField?.required) ffBits |= 1 << 1;
+      if (annot.formField?.noExport) ffBits |= 1 << 2;
+
+      const sigWidgetDict = pdfDoc.context.obj({
+        Type: PDFName.of('Annot'),
+        Subtype: PDFName.of('Widget'),
+        FT: PDFName.of('Sig'),
+        T: PDFHexString.fromText(resolvedName),
+        Rect: pdfDoc.context.obj([
+          PDFNumber.of(x),
+          PDFNumber.of(bottomY),
+          PDFNumber.of(x + w),
+          PDFNumber.of(bottomY + h),
+        ]),
+        P: page.ref,
+        Ff: PDFNumber.of(ffBits),
+      });
+
+      const rawTooltip = (annot.formField?.tooltip || '').trim();
+      if (rawTooltip.length > 0) {
+        sigWidgetDict.set(PDFName.of('TU'), PDFHexString.fromText(rawTooltip));
+      }
+      const rawMappingName = (annot.formField?.mappingName || '').trim();
+      if (rawMappingName.length > 0) {
+        sigWidgetDict.set(PDFName.of('TM'), PDFHexString.fromText(rawMappingName));
+      }
+
+      const mkDict = pdfDoc.context.obj({});
+      if (ccwDeg !== 0) {
+        mkDict.set(PDFName.of('R'), PDFNumber.of(ccwDeg));
+      }
+      if (hasExplicitBorder) {
+        const bc = hexToRgb(annot.style.strokeColor);
+        mkDict.set(
+          PDFName.of('BC'),
+          pdfDoc.context.obj([PDFNumber.of(bc.red), PDFNumber.of(bc.green), PDFNumber.of(bc.blue)])
+        );
+      }
+      if (hasExplicitFill) {
+        const bg = hexToRgb(annot.style.fillColor);
+        mkDict.set(
+          PDFName.of('BG'),
+          pdfDoc.context.obj([PDFNumber.of(bg.red), PDFNumber.of(bg.green), PDFNumber.of(bg.blue)])
+        );
+      }
+      if (mkDict.keys().length > 0) {
+        sigWidgetDict.set(PDFName.of('MK'), mkDict);
+      }
+
+      applyWidgetFlagsAndBorderStyle(sigWidgetDict, annot, hasExplicitBorder, hasExplicitFill);
+
+      const widgetRef = pdfDoc.context.register(sigWidgetDict);
+      const pageAnnots = page.node.Annots();
+      if (pageAnnots instanceof PDFArray) {
+        pageAnnots.push(widgetRef);
+      } else {
+        page.node.set(PDFName.of('Annots'), pdfDoc.context.obj([widgetRef]));
+      }
+      acroFieldsArr.push(widgetRef);
+      newWidgetRefByAnnotId.set(rawAnnot.id, widgetRef);
+      newWidgetRefSet.add(widgetRef);
+    }
+
+    if (!form.acroForm.dict.get(PDFName.of('SigFlags'))) {
+      form.acroForm.dict.set(PDFName.of('SigFlags'), PDFNumber.of(1));
+    }
+  }
+
   // Register used fonts in /AcroForm /DR /Font and write exact /DA strings (preserving `0 Tf` for Auto-size)
   const existingDr = pdfDoc.context.lookup(form.acroForm.dict.get(PDFName.of('DR')));
   let drDict: PDFDict;
@@ -6623,7 +6767,8 @@ export async function writeAcroFormFieldsToPdf(
     checkBoxByName.size +
     radioGroupByName.size +
     choiceByName.size +
-    buttonByName.size;
+    buttonByName.size +
+    signatureFieldNamesWritten.size;
   log(`Wrote ${totalDistinctFields} AcroForm field(s) across ${totalFormFields} widget(s)`);
 }
 

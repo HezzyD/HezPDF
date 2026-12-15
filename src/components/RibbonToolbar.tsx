@@ -933,6 +933,7 @@ function getContextRelevance(
     'form-dropdown',
     'form-listbox',
     'form-button',
+    'form-signature',
   ]);
 
   const showFillColor = has([
@@ -950,6 +951,7 @@ function getContextRelevance(
     'form-dropdown',
     'form-listbox',
     'form-button',
+    'form-signature',
   ]);
 
   const showLineWidth = has([
@@ -970,6 +972,7 @@ function getContextRelevance(
     'form-dropdown',
     'form-listbox',
     'form-button',
+    'form-signature',
   ]);
 
   const showLineStyle = has([
@@ -989,6 +992,7 @@ function getContextRelevance(
     'form-dropdown',
     'form-listbox',
     'form-button',
+    'form-signature',
   ]);
 
   const showLineCaps = types.some((t) => isLineCapToolOrType(t));
@@ -2437,6 +2441,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           icon: <MousePointerClick className="w-[17px] h-[17px]" />,
           label: 'Button',
           title: 'Form Pushbutton — Click to activate, double-click to lock sticky mode',
+        };
+      case 'form-signature':
+        return {
+          icon: <PenTool className="w-[17px] h-[17px]" />,
+          label: 'Signature Field',
+          title: 'Form Signature Field — Click to activate, double-click to lock sticky mode',
         };
       case 'signature':
         return {
@@ -10606,6 +10616,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     onSelectTool('form-button', e.detail >= 2, { keepCurrentTab: true })
                   }
                   onDoubleClick={() => onLockTool('form-button', { keepCurrentTab: true })}
+                />
+                <SmallRibbonButton
+                  icon={<PenTool className="w-3.5 h-3.5" />}
+                  label="Signature"
+                  title="Create Interactive Signature Field (/FT /Sig; double-click to lock)"
+                  active={activeTool === 'form-signature'}
+                  locked={lockedTool === 'form-signature'}
+                  onClick={(e) =>
+                    onSelectTool('form-signature', e.detail >= 2, { keepCurrentTab: true })
+                  }
+                  onDoubleClick={() => onLockTool('form-signature', { keepCurrentTab: true })}
                 />
               </div>
             </RibbonGroup>
