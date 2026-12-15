@@ -14,6 +14,7 @@ import {
 } from './ocrTextLayout';
 
 export type AreaSelectLineHandling = 'wrap' | 'no-blanks' | 'blanks';
+export type ColumnOrderMode = 'left-to-right' | 'drawn' | 'preview';
 
 export interface ColumnCleanRules {
   dropSpillover: boolean;
@@ -26,6 +27,8 @@ export interface ColumnCleanRules {
 
 export interface ColumnCopyOptions {
   lineHandling: AreaSelectLineHandling;
+  columnOrderMode: ColumnOrderMode;
+  wholeWords: boolean;
   cleanEnabled: boolean;
   cleanRules: ColumnCleanRules;
 }
@@ -41,6 +44,8 @@ export const DEFAULT_COLUMN_CLEAN_RULES: ColumnCleanRules = {
 
 export const DEFAULT_COLUMN_COPY_OPTIONS: ColumnCopyOptions = {
   lineHandling: 'no-blanks',
+  columnOrderMode: 'left-to-right',
+  wholeWords: false,
   cleanEnabled: true,
   cleanRules: { ...DEFAULT_COLUMN_CLEAN_RULES },
 };
@@ -54,6 +59,16 @@ function sanitizeColumnCopyOptions(raw: Partial<ColumnCopyOptions> | null | unde
     raw?.lineHandling === 'wrap' || raw?.lineHandling === 'blanks' || raw?.lineHandling === 'no-blanks'
       ? raw.lineHandling
       : DEFAULT_COLUMN_COPY_OPTIONS.lineHandling;
+  const columnOrderMode: ColumnOrderMode =
+    raw?.columnOrderMode === 'left-to-right' ||
+    raw?.columnOrderMode === 'drawn' ||
+    raw?.columnOrderMode === 'preview'
+      ? raw.columnOrderMode
+      : DEFAULT_COLUMN_COPY_OPTIONS.columnOrderMode;
+  const wholeWords =
+    typeof raw?.wholeWords === 'boolean'
+      ? raw.wholeWords
+      : DEFAULT_COLUMN_COPY_OPTIONS.wholeWords;
   const cleanEnabled =
     typeof raw?.cleanEnabled === 'boolean'
       ? raw.cleanEnabled
@@ -85,13 +100,15 @@ function sanitizeColumnCopyOptions(raw: Partial<ColumnCopyOptions> | null | unde
         ? r.fixOcrDigits
         : DEFAULT_COLUMN_CLEAN_RULES.fixOcrDigits,
   };
-  return { lineHandling, cleanEnabled, cleanRules };
+  return { lineHandling, columnOrderMode, wholeWords, cleanEnabled, cleanRules };
 }
 
 export function getColumnCopyOptions(): ColumnCopyOptions {
   if (cachedColumnCopyOptions) {
     return {
       lineHandling: cachedColumnCopyOptions.lineHandling,
+      columnOrderMode: cachedColumnCopyOptions.columnOrderMode,
+      wholeWords: cachedColumnCopyOptions.wholeWords,
       cleanEnabled: cachedColumnCopyOptions.cleanEnabled,
       cleanRules: { ...cachedColumnCopyOptions.cleanRules },
     };
@@ -104,6 +121,8 @@ export function getColumnCopyOptions(): ColumnCopyOptions {
         cachedColumnCopyOptions = sanitizeColumnCopyOptions(parsed);
         return {
           lineHandling: cachedColumnCopyOptions.lineHandling,
+          columnOrderMode: cachedColumnCopyOptions.columnOrderMode,
+          wholeWords: cachedColumnCopyOptions.wholeWords,
           cleanEnabled: cachedColumnCopyOptions.cleanEnabled,
           cleanRules: { ...cachedColumnCopyOptions.cleanRules },
         };
@@ -115,6 +134,8 @@ export function getColumnCopyOptions(): ColumnCopyOptions {
   cachedColumnCopyOptions = sanitizeColumnCopyOptions(DEFAULT_COLUMN_COPY_OPTIONS);
   return {
     lineHandling: cachedColumnCopyOptions.lineHandling,
+    columnOrderMode: cachedColumnCopyOptions.columnOrderMode,
+    wholeWords: cachedColumnCopyOptions.wholeWords,
     cleanEnabled: cachedColumnCopyOptions.cleanEnabled,
     cleanRules: { ...cachedColumnCopyOptions.cleanRules },
   };
@@ -132,9 +153,39 @@ export function saveColumnCopyOptions(next: ColumnCopyOptions): ColumnCopyOption
   }
   return {
     lineHandling: sanitized.lineHandling,
+    columnOrderMode: sanitized.columnOrderMode,
+    wholeWords: sanitized.wholeWords,
     cleanEnabled: sanitized.cleanEnabled,
     cleanRules: { ...sanitized.cleanRules },
   };
+}
+
+export function orderColumnsForCopy(
+  columns: ColumnSelectionBox[],
+  mode: ColumnOrderMode,
+  previewLeftByColId?: Record<string, number>
+): ColumnSelectionBox[] {
+  if (columns.length < 2 || mode === 'drawn') {
+    return columns;
+  }
+  const indexed = columns.map((col, idx) => ({ col, idx }));
+  if (mode === 'left-to-right') {
+    indexed.sort(
+      (a, b) =>
+        a.col.rectPt.left - b.col.rectPt.left ||
+        a.col.rectPt.top - b.col.rectPt.top ||
+        a.idx - b.idx
+    );
+    return indexed.map((item) => item.col);
+  }
+  // mode === 'preview'
+  indexed.sort((a, b) => {
+    const aX = previewLeftByColId?.[a.col.id] ?? a.col.rectPt.left;
+    const bX = previewLeftByColId?.[b.col.id] ?? b.col.rectPt.left;
+    if (Math.abs(aX - bX) > 0.5) return aX - bX;
+    return a.col.rectPt.left - b.col.rectPt.left || a.idx - b.idx;
+  });
+  return indexed.map((item) => item.col);
 }
 
 export interface ColumnCapturedAtom {
@@ -611,16 +662,48 @@ export function collectColumnTextAtoms(
  * center inside box OR >= 40% vertical overlap). Preserves original baseline Y and font
  * height, stores exact clipped bounding rects, and flags left-edge geometric spillover.
  */
+function isWholeWordDelimiter(ch: string | undefined): boolean {
+  if (!ch) return true;
+  return /\s/.test(ch) || ch === '|';
+}
+
+function getAtomFontHeight(a: ColumnTextAtom): number {
+  return Math.max(
+    4,
+    typeof a.fontSizePt === 'number' && Number.isFinite(a.fontSizePt) && a.fontSizePt > 0
+      ? a.fontSizePt
+      : a.height
+  );
+}
+
+function atomsShareBaseline(a: ColumnTextAtom, b: ColumnTextAtom): boolean {
+  const minH = Math.min(a.height, b.height);
+  const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+  const distY = Math.abs(a.midY - b.midY);
+  return overlapY >= minH * 0.32 || distY <= Math.max(2.2, minH * 0.46);
+}
+
 export function filterAtomsIntersectingRect(
   atoms: ColumnTextAtom[],
-  rectPt: ColumnSelectRectPt
+  rectPt: ColumnSelectRectPt,
+  options?: { wholeWords?: boolean }
 ): ColumnTextAtom[] {
   const rLeft = Math.min(rectPt.left, rectPt.right);
   const rRight = Math.max(rectPt.left, rectPt.right);
   const rTop = Math.min(rectPt.top, rectPt.bottom);
   const rBottom = Math.max(rectPt.top, rectPt.bottom);
+  const wholeWords = Boolean(options?.wholeWords);
 
-  const hit: ColumnTextAtom[] = [];
+  interface CapturedSliceEntry {
+    idx: number;
+    atom: ColumnTextAtom;
+    start: number;
+    end: number;
+    isSpillover: boolean;
+  }
+
+  const capturedByIdx = new Map<number, CapturedSliceEntry>();
+
   for (let i = 0; i < atoms.length; i++) {
     const a = atoms[i];
     if (a.right <= rLeft || a.left >= rRight || a.bottom <= rTop || a.top >= rBottom) {
@@ -634,31 +717,31 @@ export function filterAtomsIntersectingRect(
       continue;
     }
 
+    const str = a.text;
+    const len = str.length;
+    if (len === 0) continue;
+
     const origLeft = a.origLeft ?? a.left;
-    const origRight = a.origRight ?? a.right;
+    const fontH = getAtomFontHeight(a);
 
     // Fast path: atom sits completely inside [rLeft, rRight]
     if (a.left >= rLeft - 0.5 && a.right <= rRight + 0.5) {
-      hit.push({
-        ...a,
-        origLeft,
-        origRight,
+      const leadWs = /^\s*/.exec(str)?.[0].length ?? 0;
+      const trailWs = /\s*$/.exec(str)?.[0].length ?? 0;
+      const finalStart = leadWs;
+      const finalEnd = len - 1 - trailWs;
+      if (finalEnd < finalStart) continue;
+      capturedByIdx.set(i, {
+        idx: i,
+        atom: a,
+        start: finalStart,
+        end: finalEnd,
         isSpillover: Boolean(a.isSpillover),
-        clippedRect: {
-          left: a.left,
-          top: a.top,
-          right: a.right,
-          bottom: a.bottom,
-        },
       });
       continue;
     }
 
     // Character-level clipping along X by interpolated character X-centers inside [rLeft, rRight]
-    const str = a.text;
-    const len = str.length;
-    if (len === 0) continue;
-
     const spanW = Math.max(0.5, a.right - a.left);
     let startIdx = -1;
     let endIdx = -1;
@@ -677,26 +760,150 @@ export function filterAtomsIntersectingRect(
     const rawSlice = str.slice(startIdx, endIdx + 1);
     const leadWs = /^\s*/.exec(rawSlice)?.[0].length ?? 0;
     const trailWs = /\s*$/.exec(rawSlice)?.[0].length ?? 0;
-    const finalStart = startIdx + leadWs;
-    const finalEnd = endIdx - trailWs;
+    let finalStart = startIdx + leadWs;
+    let finalEnd = endIdx - trailWs;
     if (finalEnd < finalStart) {
       continue;
     }
 
-    const clippedText = str.slice(finalStart, finalEnd + 1);
-    const clippedLeft = a.left + (finalStart / len) * spanW;
-    const clippedRight = a.left + ((finalEnd + 1) / len) * spanW;
-    const clippedWidth = Math.max(0.5, clippedRight - clippedLeft);
-
-    const fontH = Math.max(
-      4,
-      typeof a.fontSizePt === 'number' && Number.isFinite(a.fontSizePt) && a.fontSizePt > 0
-        ? a.fontSizePt
-        : a.height
-    );
+    // Evaluate geometric spillover FIRST on the original unclipped span before any whole-word expansion
     const prefixHasNonWs = finalStart > 0 && /\S/.test(str.slice(0, finalStart));
     const isSpillover =
       Boolean(a.isSpillover) || (prefixHasNonWs && origLeft < rLeft - 1.5 * fontH);
+
+    // Expand to whole-word boundaries within the same span (only for non-spillover spans)
+    if (wholeWords && !isSpillover) {
+      while (finalStart > 0 && !isWholeWordDelimiter(str[finalStart - 1])) {
+        finalStart--;
+      }
+      while (finalEnd + 1 < len && !isWholeWordDelimiter(str[finalEnd + 1])) {
+        finalEnd++;
+      }
+    }
+
+    capturedByIdx.set(i, {
+      idx: i,
+      atom: a,
+      start: finalStart,
+      end: finalEnd,
+      isSpillover,
+    });
+  }
+
+  // Whole Words pass across immediately touching spans on the same baseline (gap < 0.25 * fontHeight)
+  if (wholeWords && capturedByIdx.size > 0) {
+    // Pre-filter atoms overlapping the vertical range of the selection box so baseline scans stay fast
+    const verticalCandidates: Array<{ idx: number; atom: ColumnTextAtom }> = [];
+    for (let i = 0; i < atoms.length; i++) {
+      const a = atoms[i];
+      if (!a.text || a.text.length === 0) continue;
+      if (a.bottom <= rTop - 2 || a.top >= rBottom + 2) continue;
+      verticalCandidates.push({ idx: i, atom: a });
+    }
+    verticalCandidates.sort((a, b) => a.atom.left - b.atom.left);
+
+    const mergeSlice = (idx: number, atom: ColumnTextAtom, start: number, end: number) => {
+      if (end < start) return;
+      const existing = capturedByIdx.get(idx);
+      if (existing) {
+        existing.start = Math.min(existing.start, start);
+        existing.end = Math.max(existing.end, end);
+      } else {
+        capturedByIdx.set(idx, {
+          idx,
+          atom,
+          start,
+          end,
+          isSpillover: false,
+        });
+      }
+    };
+
+    const seedEntries = Array.from(capturedByIdx.values()).filter((e) => !e.isSpillover);
+    for (let s = 0; s < seedEntries.length; s++) {
+      const seed = seedEntries[s];
+      const seedAtom = seed.atom;
+      const seedStr = seedAtom.text;
+      const seedFontH = getAtomFontHeight(seedAtom);
+      const maxTouchGap = 0.25 * seedFontH;
+
+      // Build ordered list of atoms sharing this seed's baseline
+      const baselinePeers: Array<{ idx: number; atom: ColumnTextAtom }> = [];
+      for (let p = 0; p < verticalCandidates.length; p++) {
+        const cand = verticalCandidates[p];
+        if (cand.idx === seed.idx || atomsShareBaseline(seedAtom, cand.atom)) {
+          baselinePeers.push(cand);
+        }
+      }
+      const seedPos = baselinePeers.findIndex((p) => p.idx === seed.idx);
+      if (seedPos < 0) continue;
+
+      // Walk leftward if the captured slice touches the start of its span with a non-delimiter char
+      if (
+        seed.start === 0 &&
+        !isWholeWordDelimiter(seedStr[0]) &&
+        !seedAtom.precededBySpace
+      ) {
+        let curAtom = seedAtom;
+        for (let p = seedPos - 1; p >= 0; p--) {
+          const prev = baselinePeers[p];
+          const gap = curAtom.left - prev.atom.right;
+          if (gap >= maxTouchGap || gap < -seedFontH * 0.6) break;
+          const prevStr = prev.atom.text;
+          const prevLen = prevStr.length;
+          if (prevLen === 0 || isWholeWordDelimiter(prevStr[prevLen - 1])) break;
+
+          let wordStart = prevLen - 1;
+          while (wordStart > 0 && !isWholeWordDelimiter(prevStr[wordStart - 1])) {
+            wordStart--;
+          }
+          mergeSlice(prev.idx, prev.atom, wordStart, prevLen - 1);
+          if (wordStart > 0 || prev.atom.precededBySpace) break;
+          curAtom = prev.atom;
+        }
+      }
+
+      // Walk rightward if the captured slice touches the end of its span with a non-delimiter char
+      if (
+        seed.end === seedStr.length - 1 &&
+        !isWholeWordDelimiter(seedStr[seed.end])
+      ) {
+        let curAtom = seedAtom;
+        for (let p = seedPos + 1; p < baselinePeers.length; p++) {
+          const next = baselinePeers[p];
+          if (next.atom.precededBySpace) break;
+          const gap = next.atom.left - curAtom.right;
+          if (gap >= maxTouchGap || gap < -seedFontH * 0.6) break;
+          const nextStr = next.atom.text;
+          const nextLen = nextStr.length;
+          if (nextLen === 0 || isWholeWordDelimiter(nextStr[0])) break;
+
+          let wordEnd = 0;
+          while (wordEnd + 1 < nextLen && !isWholeWordDelimiter(nextStr[wordEnd + 1])) {
+            wordEnd++;
+          }
+          mergeSlice(next.idx, next.atom, 0, wordEnd);
+          if (wordEnd < nextLen - 1) break;
+          curAtom = next.atom;
+        }
+      }
+    }
+  }
+
+  const hit: ColumnTextAtom[] = [];
+  for (const entry of capturedByIdx.values()) {
+    const a = entry.atom;
+    const str = a.text;
+    const len = str.length;
+    const spanW = Math.max(0.5, a.right - a.left);
+    const origLeft = a.origLeft ?? a.left;
+    const origRight = a.origRight ?? a.right;
+
+    const clippedText = str.slice(entry.start, entry.end + 1);
+    if (!clippedText.trim()) continue;
+    const clippedLeft = a.left + (entry.start / len) * spanW;
+    const clippedRight = a.left + ((entry.end + 1) / len) * spanW;
+    const clippedWidth = Math.max(0.5, clippedRight - clippedLeft);
 
     hit.push({
       ...a,
@@ -707,9 +914,9 @@ export function filterAtomsIntersectingRect(
       text: clippedText,
       origLeft,
       origRight,
-      isSpillover,
+      isSpillover: entry.isSpillover,
       precededBySpace:
-        finalStart > 0 ? /\s/.test(str[finalStart - 1]) : a.precededBySpace,
+        entry.start > 0 ? /\s/.test(str[entry.start - 1]) : a.precededBySpace,
       clippedRect: {
         left: clippedLeft,
         top: a.top,
@@ -718,6 +925,7 @@ export function filterAtomsIntersectingRect(
       },
     });
   }
+
   return hit;
 }
 
@@ -939,7 +1147,7 @@ export function extractRowsFromAtoms(
 export function extractColumnBoxFromRect(
   allAtoms: ColumnTextAtom[],
   rectPt: ColumnSelectRectPt,
-  options?: { boxId?: string; splitGroupId?: string }
+  options?: { boxId?: string; splitGroupId?: string; wholeWords?: boolean }
 ): ColumnSelectionBox {
   const normalizedRect: ColumnSelectRectPt = {
     left: Math.min(rectPt.left, rectPt.right),
@@ -950,7 +1158,13 @@ export function extractColumnBoxFromRect(
   const id =
     options?.boxId ||
     `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const hitAtoms = filterAtomsIntersectingRect(allAtoms, normalizedRect);
+  const useWholeWords =
+    typeof options?.wholeWords === 'boolean'
+      ? options.wholeWords
+      : getColumnCopyOptions().wholeWords;
+  const hitAtoms = filterAtomsIntersectingRect(allAtoms, normalizedRect, {
+    wholeWords: useWholeWords,
+  });
   const rows = extractRowsFromAtoms(hitAtoms, id);
   return {
     id,
@@ -1521,7 +1735,7 @@ export function buildAlignedColumnGrid(
     ColumnSelectionState,
     'columns' | 'cleanNumbers' | 'keepBlankRows' | 'manualEdits' | 'dismissedBlankKeys'
   > & { mode?: 'single' | 'multi' },
-  options?: Partial<ColumnCopyOptions>
+  options?: Partial<ColumnCopyOptions> & { previewLeftByColId?: Record<string, number> }
 ): AlignedColumnGrid {
   const persisted = getColumnCopyOptions();
   const isSingleArea =
@@ -1542,8 +1756,15 @@ export function buildAlignedColumnGrid(
   const effectiveKeepBlankRows = isSingleArea
     ? lineHandling === 'blanks'
     : selection.keepBlankRows;
+  const columnOrderMode: ColumnOrderMode =
+    options?.columnOrderMode ?? persisted.columnOrderMode;
 
-  const { columns: rawColumns, manualEdits, dismissedBlankKeys } = selection;
+  const { columns: unsortedColumns, manualEdits, dismissedBlankKeys } = selection;
+  const rawColumns = orderColumnsForCopy(
+    unsortedColumns,
+    columnOrderMode,
+    options?.previewLeftByColId
+  );
 
   // 0. Apply geometric spillover filtering per column when Clean + dropSpillover are ON,
   // ONLY if the column has at least one normal non-spillover row starting inside the box
