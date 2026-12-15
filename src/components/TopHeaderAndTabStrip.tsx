@@ -871,11 +871,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
 
             <OverlayPortal id="active-tab-mode-menu" open={Boolean(tabModeMenu)}>
               {({ zIndex }) =>
-                tabModeMenu ? (() => {
-                  const desktopReveal = getDesktopBridge()?.revealInExplorer;
-                  const menuTab = docTabs.find((t) => t.id === tabModeMenu.tabId);
-                  const revealPath = menuTab?.filePath;
-                  return (
+                tabModeMenu ? (
                     <div
                       ref={tabModeMenuRef}
                       role="menu"
@@ -960,26 +956,8 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                           </span>
                         </span>
                       </button>
-                      {desktopReveal && revealPath && (
-                        <>
-                          <div className="my-1 border-t border-slate-100" />
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setTabModeMenu(null);
-                              void desktopReveal(revealPath);
-                            }}
-                            className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors"
-                          >
-                            <FolderOpen className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                            <span>Reveal in Folder</span>
-                          </button>
-                        </>
-                      )}
                     </div>
-                  );
-                })() : null
+                  ) : null
               }
             </OverlayPortal>
 
