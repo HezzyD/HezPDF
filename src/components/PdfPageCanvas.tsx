@@ -4557,6 +4557,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   docRevisionRef.current = docRevision;
   const [contextRecoveryNonce, setContextRecoveryNonce] = useState<number>(0);
   const [pdfiumFallbackNonce, setPdfiumFallbackNonce] = useState<number>(0);
+  const [visibilityRenderNonce, setVisibilityRenderNonce] = useState<number>(0);
+  const renderDeferredRef = useRef<boolean>(false);
+  const isCanvasRenderInFlightRef = useRef<boolean>(false);
+  const isNeighborDelayWaitingRef = useRef<boolean>(false);
   const needsPdfJsFallbackAfterHydrationRef = useRef<boolean>(false);
   const lastNonNullDocRef = useRef<{ pageKey: string; doc: PDFDocumentProxy } | null>(null);
   const nonNullDocChangeCountRef = useRef<number>(0);
@@ -6344,13 +6348,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
       const isPaintedForCurrentDoc = () => {
         if (hasPaintedPageKeyRef.current !== pageKey) return false;
+        if (canvas.width === 0 || canvas.height === 0) return false;
         const curDoc = pdfDocRef.current;
         if (hasPaintedDocRef.current === null && curDoc !== null) {
           hasPaintedDocRef.current = curDoc;
         }
         if (
-          canvas.width > 0 &&
-          canvas.height > 0 &&
           baseSizeRef.current.width > 0 &&
           baseSizeRef.current.height > 0
         ) {
@@ -6410,6 +6413,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       let pdfiumBitmap: ImageBitmap | null = null;
       let releaseForegroundSlot: (() => void) | null = null;
       let pdfiumRegistrationFailed = false;
+      isCanvasRenderInFlightRef.current = true;
       try {
         let page: pdfjsLib.PDFPageProxy | null = null;
         let baseVp: { width: number; height: number } = {
@@ -6626,22 +6630,24 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
         // 3. Prevent ±2 neighbor pages from fighting the active page in PDF.js worker
         if (!isPrimaryPageRef.current) {
-          // If zoomed in (>1.5x), already painted for this pdfDoc, and off-screen (>240px outside viewport),
-          // skip heavy zoomed full-page re-renders until scrolled near view or made primary.
+          // If zoomed in (>1.5x) and off-screen (>240px outside viewport), defer heavy zoomed
+          // full-page renders until scrolled near view or promoted to primary.
           if (
-            isPaintedForCurrentDoc() &&
             effectiveRenderScale > 1.5 &&
             computeVisiblePageSlicePt(240) === null
           ) {
+            renderDeferredRef.current = true;
             return;
           }
 
-          const delayMs = effectiveRenderScale > 1.5 ? 420 : 110;
+          const delayMs = effectiveRenderScale > 1.5 ? 280 : 110;
+          isNeighborDelayWaitingRef.current = true;
           const abortedDuringWait = await new Promise<boolean>((resolve) => {
             const vpEl = containerRef.current?.closest(
               '[data-pdf-viewport="true"]'
             ) as HTMLElement | null;
             let done = false;
+            let timer = 0;
             const finish = (aborted: boolean) => {
               if (done) return;
               done = true;
@@ -6653,11 +6659,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               resolve(aborted);
             };
             const onActivity = () => {
-              if (effectiveRenderScale > 1.5) {
+              if (effectiveRenderScale <= 1.5) return;
+              // Abort only if this page scrolled off-screen; while visible/nearby, debounce
+              // the wait so scrolling onto a page never permanently drops its render.
+              if (computeVisiblePageSlicePt(320) === null) {
                 finish(true);
+              } else {
+                window.clearTimeout(timer);
+                timer = window.setTimeout(() => finish(false), delayMs);
               }
             };
-            const timer = window.setTimeout(() => finish(false), delayMs);
+            timer = window.setTimeout(() => finish(false), delayMs);
             if (effectiveRenderScale > 1.5 && vpEl) {
               vpEl.addEventListener('scroll', onActivity, { passive: true });
               vpEl.addEventListener('hez-viewport-pan', onActivity);
@@ -6665,8 +6677,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             }
             cleanupWaitListeners = () => finish(true);
           });
-          if (cancelSignal.cancelled || abortedDuringWait) return;
+          isNeighborDelayWaitingRef.current = false;
+          if (cancelSignal.cancelled) return;
+          if (abortedDuringWait) {
+            renderDeferredRef.current = true;
+            return;
+          }
         }
+        renderDeferredRef.current = false;
 
         // 4. Serialized foreground render lock (1 visible page at a time; primary page jumps queue)
         releaseForegroundSlot = await pageRenderCache.acquireForegroundRenderSlot(
@@ -6899,6 +6917,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           notifyRenderProblem(`Page ${pageNumber} failed to render: ${msg}`);
         }
       } finally {
+        isCanvasRenderInFlightRef.current = false;
+        isNeighborDelayWaitingRef.current = false;
         if (pdfiumBitmap) {
           try {
             pdfiumBitmap.close();
@@ -6924,6 +6944,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     void renderPageCanvas();
     return () => {
       cancelSignal.cancelled = true;
+      isCanvasRenderInFlightRef.current = false;
+      isNeighborDelayWaitingRef.current = false;
       cleanupWaitListeners?.();
       try {
         renderTask?.cancel();
@@ -6934,6 +6956,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   }, [
     renderDocDep,
     pdfiumFallbackNonce,
+    visibilityRenderNonce,
     pageNumber,
     effectiveRenderScale,
     baseMaxDimPx,
@@ -6948,6 +6971,56 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     prefetchAdjacentPagesAtZoom,
     contextRecoveryNonce,
   ]);
+
+  // Wake up any unrendered, canvas-evicted, or scroll-deferred page as soon as it enters/approaches the viewport
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const pageKey = `${docKey}:${docRevision}:${pageNumber}`;
+    const rootEl = el.closest('[data-pdf-viewport="true"]') as HTMLElement | null;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          if (isCanvasRenderInFlightRef.current) break;
+          const canvas = canvasRef.current;
+          const isCanvasMissingPixels = !canvas || canvas.width === 0 || canvas.height === 0;
+          const isUnpaintedForPage = hasPaintedPageKeyRef.current !== pageKey;
+          if (isUnpaintedForPage || isCanvasMissingPixels || renderDeferredRef.current) {
+            setVisibilityRenderNonce((n) => n + 1);
+          }
+          break;
+        }
+      },
+      {
+        root: rootEl,
+        rootMargin: '400px 0px',
+        threshold: 0,
+      }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [docKey, docRevision, pageNumber]);
+
+  // Immediately wake up an unpainted, deferred, or neighbor-waiting page when scrolling promotes it to primary
+  const prevPrimaryForWakeRef = useRef<boolean>(isPrimaryPage);
+  useEffect(() => {
+    const becamePrimary = isPrimaryPage && !prevPrimaryForWakeRef.current;
+    prevPrimaryForWakeRef.current = isPrimaryPage;
+    if (!becamePrimary) return;
+    const pageKey = `${docKey}:${docRevision}:${pageNumber}`;
+    const canvas = canvasRef.current;
+    const isCanvasMissingPixels = !canvas || canvas.width === 0 || canvas.height === 0;
+    const isUnpaintedForPage = hasPaintedPageKeyRef.current !== pageKey;
+    if (
+      renderDeferredRef.current ||
+      isNeighborDelayWaitingRef.current ||
+      (!isCanvasRenderInFlightRef.current && (isUnpaintedForPage || isCanvasMissingPixels))
+    ) {
+      setVisibilityRenderNonce((n) => n + 1);
+    }
+  }, [isPrimaryPage, docKey, docRevision, pageNumber]);
 
   // Recover automatically if Chromium ever resets/drops the 2D canvas GPU context
   useEffect(() => {
