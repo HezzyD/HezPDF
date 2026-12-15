@@ -541,11 +541,6 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
         const isNoRotate = (annotFlags & 16) !== 0;
 
         const ft = readNameStr(getInheritable(dict, 'FT'));
-        if (ft === 'Sig') {
-          hasRemainingSigWidget = true;
-          remainingRefs.push(rawEntry);
-          continue;
-        }
 
         const rectNums = readNumArray(dict.get(PDFName.of('Rect')));
         if (rectNums.length >= 4) {
