@@ -52,6 +52,7 @@ import {
   Unlock,
   ChevronDown,
   Magnet,
+  Search,
   Settings,
   SlidersHorizontal,
   ALargeSmall,
@@ -290,6 +291,7 @@ interface RibbonToolbarProps {
   shiftPressed: boolean;
   lastCreationTool: ToolId | null;
   onOpenSnapSettings: () => void;
+  onOpenCommandPalette?: () => void;
   isBusy: boolean;
   toolCapLinkSettings: ToolCapLinkSettingsMap;
   onUpdateToolCapLinkSettings: (tools: ToolId[], patch: Partial<LineCapLinkSettings>) => void;
@@ -466,6 +468,7 @@ interface SmallButtonProps {
   indicatorDotTitle?: string;
   disabled?: boolean;
   title?: string;
+  onMouseDown?: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onDoubleClick?: () => void;
 }
@@ -480,6 +483,7 @@ const SmallRibbonButton: React.FC<SmallButtonProps> = ({
   indicatorDotTitle,
   disabled,
   title,
+  onMouseDown,
   onClick,
   onDoubleClick,
 }) => (
@@ -487,6 +491,7 @@ const SmallRibbonButton: React.FC<SmallButtonProps> = ({
     type="button"
     disabled={disabled}
     title={title || label}
+    onMouseDown={onMouseDown}
     onClick={onClick}
     onDoubleClick={onDoubleClick}
     className={`relative flex items-center gap-1.5 px-2 h-[21px] rounded text-[11px] font-medium transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
@@ -1097,6 +1102,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   shiftPressed,
   lastCreationTool,
   onOpenSnapSettings,
+  onOpenCommandPalette,
   isBusy,
   toolCapLinkSettings,
   onUpdateToolCapLinkSettings,
@@ -4484,6 +4490,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             <Settings className="w-4 h-4" />
           </button>
 
+          {/* Search Tools & Settings Command Palette Trigger (Ctrl+K) */}
+          {onOpenCommandPalette && (
+            <button
+              type="button"
+              onClick={onOpenCommandPalette}
+              title="Search Tools & Settings (Ctrl+K)"
+              aria-label="Search Tools & Settings"
+              className="flex items-center justify-center w-6 h-6 p-0 rounded border bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors shrink-0"
+            >
+              <Search className="w-3.5 h-3.5" />
+            </button>
+          )}
+
           {/* Nudge Settings Popover Button */}
           <div ref={nudgeWrapRef} className="relative">
             <button
@@ -5009,38 +5028,33 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               ) : (
                 renderSignaturesStampsTagBlock()
               )}
-              <LargeRibbonButton
-                icon={<Highlighter className="w-[18px] h-[18px]" />}
-                label="Highlight"
-                title="Text Highlight — Drag over text (double-click to lock)"
-                active={activeTool === 'highlight'}
-                locked={lockedTool === 'highlight'}
-                onClick={(e) => onSelectTool('highlight', e.detail >= 2)}
-                onDoubleClick={() => onLockTool('highlight')}
-              />
-
               <div className="flex flex-col justify-center gap-0.5 pl-0.5">
+                <SmallRibbonButton
+                  icon={<Highlighter className="w-3.5 h-3.5" />}
+                  label="Text Highlight"
+                  title="Text Highlight — Highlight selected text, or drag over text (double-click to lock)"
+                  active={activeTool === 'highlight'}
+                  locked={lockedTool === 'highlight'}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={(e) => onSelectTool('highlight', e.detail >= 2)}
+                  onDoubleClick={() => onLockTool('highlight')}
+                />
                 <SmallRibbonButton
                   icon={<SquareDashed className="w-3.5 h-3.5" />}
                   label="Area Highlight"
-                  title="Area Highlight — Drag translucent box (double-click to lock)"
+                  title="Area Highlight — Box selected text, or drag translucent box (double-click to lock)"
                   active={activeTool === 'area-highlight'}
                   locked={lockedTool === 'area-highlight'}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={(e) => onSelectTool('area-highlight', e.detail >= 2)}
                   onDoubleClick={() => onLockTool('area-highlight')}
                 />
                 <SmallRibbonButton
                   icon={<SearchCheck className="w-3.5 h-3.5" />}
-                  label="Search"
+                  label="Search & Highlight"
                   title="Search text and highlight matches (Ctrl+F)"
                   active={searchBarOpen}
                   onClick={onToggleSearchBar}
-                />
-                <SmallRibbonButton
-                  icon={<Sparkles className="w-3.5 h-3.5" />}
-                  label="Future"
-                  title="Reserved slot for a future feature"
-                  onClick={() => onFutureButtonClick?.()}
                 />
               </div>
 

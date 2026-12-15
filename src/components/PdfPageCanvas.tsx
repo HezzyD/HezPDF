@@ -2082,6 +2082,186 @@ const MemoizedTextSpanList = React.memo<MemoizedTextSpanListProps>(
   )
 );
 
+export interface NormalizedHighlightRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ActivePdfTextSelectionPageData {
+  pageNumber: number;
+  text: string;
+  mergedRects: NormalizedHighlightRect[];
+  bounds: NormalizedHighlightRect;
+}
+
+export function convertClientRectsToNormalizedHighlightRects(
+  rawRects: DOMRect[],
+  containerRect: DOMRect,
+  widthPx: number,
+  heightPx: number
+): NormalizedHighlightRect[] {
+  const safeW = Math.max(1, widthPx);
+  const safeH = Math.max(1, heightPx);
+  const sorted = rawRects
+    .filter((r) => r.width > 1 && r.height > 2)
+    .map((r) => {
+      const left = Math.max(0, Math.min(1, (r.left - containerRect.left) / safeW));
+      const top = Math.max(0, Math.min(1, (r.top - containerRect.top) / safeH));
+      const right = Math.max(left, Math.min(1, (r.right - containerRect.left) / safeW));
+      const bottom = Math.max(top, Math.min(1, (r.bottom - containerRect.top) / safeH));
+      return {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+      };
+    })
+    .filter((r) => r.width > 0.0005 && r.height > 0.0005)
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+
+  const merged: NormalizedHighlightRect[] = [];
+  for (const r of sorted) {
+    const last = merged[merged.length - 1];
+    const horizontalSameLine =
+      last &&
+      Math.abs(last.y - r.y) < Math.max(last.height, r.height) * 0.45 &&
+      r.x <= last.x + last.width + 0.015;
+    const verticalSameLine =
+      last &&
+      r.height > r.width * 1.5 &&
+      last.height > last.width * 1.5 &&
+      Math.abs(last.x - r.x) < Math.max(last.width, r.width) * 0.45 &&
+      Math.abs(last.width - r.width) < Math.max(last.width, r.width) * 0.4 &&
+      r.y <= last.y + last.height + 0.015 &&
+      r.y + r.height >= last.y;
+    if (horizontalSameLine || verticalSameLine) {
+      const minX = Math.min(last.x, r.x);
+      const maxX = Math.max(last.x + last.width, r.x + r.width);
+      const minY = Math.min(last.y, r.y);
+      const maxY = Math.max(last.y + last.height, r.y + r.height);
+      last.x = minX;
+      last.y = minY;
+      last.width = maxX - minX;
+      last.height = maxY - minY;
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return merged;
+}
+
+export function extractActivePdfTextSelectionGeometry(
+  viewportEl?: HTMLElement | null
+): ActivePdfTextSelectionPageData[] {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return [];
+
+  const root: ParentNode = viewportEl ?? document;
+  const textLayers = Array.from(root.querySelectorAll<HTMLElement>('.pdf-text-layer'));
+  if (textLayers.length === 0) return [];
+
+  const matchedLayers: Array<{
+    layerEl: HTMLElement;
+    containerEl: HTMLElement;
+    pageNumber: number;
+    ranges: Range[];
+  }> = [];
+
+  for (const layerEl of textLayers) {
+    const containerEl =
+      layerEl.parentElement && layerEl.parentElement.hasAttribute('data-page-number')
+        ? layerEl.parentElement
+        : layerEl.closest<HTMLElement>('[data-page-number]');
+    if (!containerEl) continue;
+    const pageNumber = Number(containerEl.getAttribute('data-page-number'));
+    if (!Number.isFinite(pageNumber) || pageNumber < 1) continue;
+
+    const layerRanges: Range[] = [];
+    for (let i = 0; i < sel.rangeCount; i++) {
+      const range = sel.getRangeAt(i);
+      if (range.collapsed) continue;
+      try {
+        const intersects =
+          layerEl.contains(range.startContainer) ||
+          layerEl.contains(range.endContainer) ||
+          range.intersectsNode(layerEl);
+        if (!intersects) continue;
+        if (layerEl.contains(range.commonAncestorContainer)) {
+          layerRanges.push(range);
+        } else {
+          const clipped = document.createRange();
+          clipped.selectNodeContents(layerEl);
+          if (range.compareBoundaryPoints(Range.START_TO_START, clipped) > 0) {
+            clipped.setStart(range.startContainer, range.startOffset);
+          }
+          if (range.compareBoundaryPoints(Range.END_TO_END, clipped) < 0) {
+            clipped.setEnd(range.endContainer, range.endOffset);
+          }
+          if (!clipped.collapsed) {
+            layerRanges.push(clipped);
+          }
+        }
+      } catch {
+        // Ignore detached range nodes
+      }
+    }
+    if (layerRanges.length > 0) {
+      matchedLayers.push({ layerEl, containerEl, pageNumber, ranges: layerRanges });
+    }
+  }
+
+  if (matchedLayers.length === 0) return [];
+
+  const singlePageNormalizedText =
+    matchedLayers.length === 1
+      ? (extractNormalizedTextLayerSelection(sel) ?? sel.toString()).trim()
+      : null;
+
+  const results: ActivePdfTextSelectionPageData[] = [];
+  for (const entry of matchedLayers) {
+    const containerRect = entry.containerEl.getBoundingClientRect();
+    if (containerRect.width <= 1 || containerRect.height <= 1) continue;
+    const rawRects: DOMRect[] = [];
+    const textParts: string[] = [];
+    for (const r of entry.ranges) {
+      rawRects.push(...Array.from(r.getClientRects()));
+      const txt = r.toString().trim();
+      if (txt) textParts.push(txt);
+    }
+    const mergedRects = convertClientRectsToNormalizedHighlightRects(
+      rawRects,
+      containerRect,
+      containerRect.width,
+      containerRect.height
+    );
+    if (mergedRects.length === 0) continue;
+
+    const minX = Math.min(...mergedRects.map((m) => m.x));
+    const minY = Math.min(...mergedRects.map((m) => m.y));
+    const maxX = Math.max(...mergedRects.map((m) => m.x + m.width));
+    const maxY = Math.max(...mergedRects.map((m) => m.y + m.height));
+
+    const text =
+      singlePageNormalizedText !== null ? singlePageNormalizedText : textParts.join(' ').trim();
+
+    results.push({
+      pageNumber: entry.pageNumber,
+      text,
+      mergedRects,
+      bounds: {
+        x: minX,
+        y: minY,
+        width: Math.max(0.005, maxX - minX),
+        height: Math.max(0.005, maxY - minY),
+      },
+    });
+  }
+
+  return results.sort((a, b) => a.pageNumber - b.pageNumber);
+}
+
 interface MemoizedPdfTextLayerProps {
   textLayerRef: React.RefObject<HTMLDivElement | null>;
   className: string;
@@ -11946,49 +12126,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
     if (activeTool === 'highlight') {
       const containerRect = containerEl.getBoundingClientRect();
-      const rawRects = Array.from(range.getClientRects()).filter(
-        (r) => r.width > 1 && r.height > 2
+      const merged = convertClientRectsToNormalizedHighlightRects(
+        Array.from(range.getClientRects()),
+        containerRect,
+        widthPx,
+        heightPx
       );
-      if (rawRects.length === 0) return;
-
-      // Merge rects on the same visual line
-      const sorted = rawRects
-        .map((r) => ({
-          x: Math.max(0, (r.left - containerRect.left) / Math.max(1, widthPx)),
-          y: Math.max(0, (r.top - containerRect.top) / Math.max(1, heightPx)),
-          width: Math.min(1, r.width / Math.max(1, widthPx)),
-          height: Math.min(1, r.height / Math.max(1, heightPx)),
-        }))
-        .sort((a, b) => a.y - b.y || a.x - b.x);
-
-      const merged: Array<{ x: number; y: number; width: number; height: number }> = [];
-      for (const r of sorted) {
-        const last = merged[merged.length - 1];
-        const horizontalSameLine =
-          last &&
-          Math.abs(last.y - r.y) < Math.max(last.height, r.height) * 0.45 &&
-          r.x <= last.x + last.width + 0.015;
-        const verticalSameLine =
-          last &&
-          r.height > r.width * 1.5 &&
-          last.height > last.width * 1.5 &&
-          Math.abs(last.x - r.x) < Math.max(last.width, r.width) * 0.45 &&
-          Math.abs(last.width - r.width) < Math.max(last.width, r.width) * 0.4 &&
-          r.y <= last.y + last.height + 0.015 &&
-          r.y + r.height >= last.y;
-        if (horizontalSameLine || verticalSameLine) {
-          const minX = Math.min(last.x, r.x);
-          const maxX = Math.max(last.x + last.width, r.x + r.width);
-          const minY = Math.min(last.y, r.y);
-          const maxY = Math.max(last.y + last.height, r.y + r.height);
-          last.x = minX;
-          last.y = minY;
-          last.width = maxX - minX;
-          last.height = maxY - minY;
-        } else {
-          merged.push({ ...r });
-        }
-      }
+      if (merged.length === 0) return;
 
       const minX = Math.min(...merged.map((m) => m.x));
       const minY = Math.min(...merged.map((m) => m.y));
