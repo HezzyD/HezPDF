@@ -84,6 +84,7 @@ import {
   buildNormalizedOcrTextLayout,
   extractNormalizedTextLayerSelection,
   type SelectableTextSpan,
+  type VerticalBarrierLine,
 } from '../utils/ocrTextLayout';
 import {
   computeClippedLineEndpoints,
@@ -134,6 +135,8 @@ import {
   ensurePageTextColors,
   fetchPageUniversalDataViaDesktop,
   getPageUniversalData,
+  setPageVerticalBarrierLines,
+  type PageUniversalData,
 } from '../utils/pageDataHub';
 import {
   buildAlignedColumnGrid,
@@ -143,6 +146,12 @@ import {
   copyColumnSelectionToClipboard,
   detectMultiColumnSplits,
   extractColumnBoxFromRect,
+  getColumnCopyOptions,
+  saveColumnCopyOptions,
+  type AreaSelectLineHandling,
+  type ColumnCleanRules,
+  type ColumnCopyOptions,
+  type ColumnExtractedRowWithAtoms,
 } from '../utils/columnSelect';
 import {
   getStrokeDashArray,
@@ -490,8 +499,73 @@ interface TextSpanItem {
   widthPct?: number;
   hasEOL?: boolean;
   lineIdx?: number;
+  blockIdx?: number;
   isSeparator?: boolean;
   isLineBreak?: boolean;
+}
+
+function buildTextSpansFromHubData(
+  hubData: PageUniversalData,
+  pageNumber: number
+): TextSpanItem[] {
+  const pageW = Math.max(1, hubData.width);
+  const pageH = Math.max(1, hubData.height);
+  const measureCtx = getSharedMeasureCanvasCtx();
+  let lastMeasureFont = '';
+  const nextSpans: TextSpanItem[] = [];
+
+  for (let idx = 0; idx < hubData.textItems.length; idx++) {
+    const item = hubData.textItems[idx];
+    if (!item.str) continue;
+    const angleDeg = Number.isFinite(item.angleDeg) ? item.angleDeg : 0;
+    const isRotated = Math.abs(angleDeg) > 1;
+    const fontHeight = Math.max(
+      4,
+      isRotated && item.fontSizePt > 0 ? item.fontSizePt : item.height
+    );
+    const targetWidthPt =
+      item.rawWidth > 0 ? item.rawWidth : item.width > 0 ? item.width : 0;
+
+    let scaleX = 1;
+    let measuredWidth = 0;
+    if (measureCtx) {
+      const fontSpec = `${fontHeight}px sans-serif`;
+      if (fontSpec !== lastMeasureFont) {
+        measureCtx.font = fontSpec;
+        lastMeasureFont = fontSpec;
+      }
+      if (targetWidthPt > 0) {
+        measuredWidth = measureCtx.measureText(item.str).width;
+        if (measuredWidth > 0.5) {
+          scaleX = targetWidthPt / measuredWidth;
+        }
+      }
+    }
+
+    const clampedScaleX = Math.max(0.2, Math.min(12, scaleX));
+    const renderedWidthPt =
+      targetWidthPt > 0
+        ? targetWidthPt
+        : measureCtx
+        ? (measuredWidth || measureCtx.measureText(item.str).width) * clampedScaleX
+        : item.str.length * fontHeight * 0.52;
+
+    nextSpans.push({
+      key: `span-${pageNumber}-${idx}`,
+      itemIdx: idx,
+      str: item.str,
+      leftPct: (item.x / pageW) * 100,
+      topPct: ((item.y - (isRotated ? fontHeight : fontHeight * 0.85)) / pageH) * 100,
+      fontSizePt: fontHeight,
+      scaleX: clampedScaleX,
+      angleDeg,
+      widthPct: (renderedWidthPt / pageW) * 100,
+      hasEOL: item.hasEOL,
+      blockIdx: item.layoutBlockId,
+    });
+  }
+
+  return nextSpans;
 }
 
 type HandleDir = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'p1' | 'p2' | 'ptr';
@@ -2010,6 +2084,7 @@ const MemoizedTextSpanList = React.memo<MemoizedTextSpanListProps>(
             data-page-number={pageNumber}
             data-item-idx={sp.itemIdx}
             data-line-idx={sp.lineIdx}
+            data-block-idx={sp.blockIdx}
             style={{
               left: `${sp.leftPct}%`,
               top: `${sp.topPct}%`,
@@ -2055,6 +2130,7 @@ const MemoizedTextSpanList = React.memo<MemoizedTextSpanListProps>(
             data-text-span="ocr"
             data-page-number={pageNumber}
             data-line-idx={sp.lineIdx}
+            data-block-idx={sp.blockIdx}
             data-join-next={sp.joinNextCleanly ? 'clean' : undefined}
             style={{
               left: `${sp.leftPct}%`,
@@ -2338,13 +2414,75 @@ interface ColumnSelectionOverlayProps {
   ) => void;
   onSelectColumnMode?: (mode: ColumnSelectMode) => void;
   onMergeLastSplit: () => void;
-  onCopyRich?: (options?: { silentToast?: boolean }) => Promise<boolean>;
+  onCopyRich?: (options?: {
+    silentToast?: boolean;
+    copyOptions?: ColumnCopyOptions;
+  }) => Promise<boolean>;
   onRunColumnOcr?: () => Promise<void>;
   isRunningOcr?: boolean;
   onToast?: (msg: string) => void;
 }
 
 const MIN_SIDECAR_WIDTH_PX = 140;
+
+const CLEAN_RULE_ITEMS: Array<{
+  key: keyof ColumnCleanRules;
+  label: string;
+  hint: string;
+}> = [
+  {
+    key: 'dropSpillover',
+    label: 'Drop spillover text',
+    hint: 'Drop clipped text from a column to the left that crosses into the left box edge',
+  },
+  {
+    key: 'stripTrailingUnits',
+    label: 'Strip trailing units from numbers',
+    hint: 'Remove trailing measurement units like 1.6ea, 500ft, 25 lbs, 100lf, 12"',
+  },
+  {
+    key: 'stripCurrencyAndCommas',
+    label: 'Strip currency & commas',
+    hint: 'Remove $, €, £, ¥, and thousands commas from numeric values',
+  },
+  {
+    key: 'convertAccountingParens',
+    label: 'Convert accounting parens',
+    hint: 'Convert negative accounting numbers like (1,234.50) to -1234.50',
+  },
+  {
+    key: 'fixDecimalSpaces',
+    label: 'Fix decimal spaces',
+    hint: 'Fix broken OCR decimal spacing like 12 . 34 → 12.34',
+  },
+  {
+    key: 'fixOcrDigits',
+    label: 'Fix OCR digit confusions',
+    hint: 'Fix O→0 and l/I→1 inside numeric values',
+  },
+];
+
+const LINE_HANDLING_ITEMS: Array<{
+  value: AreaSelectLineHandling;
+  label: string;
+  hint: string;
+}> = [
+  {
+    value: 'wrap',
+    label: 'Wrap',
+    hint: 'Join soft-wrapped lines into flowing paragraphs',
+  },
+  {
+    value: 'no-blanks',
+    label: 'No Blanks',
+    hint: 'Keep line breaks, skip blank row gaps',
+  },
+  {
+    value: 'blanks',
+    label: 'Blanks',
+    hint: 'Keep line breaks and blank row gaps',
+  },
+];
 
 const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
   ({
@@ -2363,7 +2501,28 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     isRunningOcr = false,
     onToast,
   }) => {
-    const grid = useMemo(() => buildAlignedColumnGrid(selection), [selection]);
+    const [copyOptions, setCopyOptions] = useState<ColumnCopyOptions>(() => {
+      const saved = getColumnCopyOptions();
+      return {
+        ...saved,
+        cleanEnabled: selection.cleanNumbers,
+        cleanRules: { ...saved.cleanRules },
+      };
+    });
+
+    // Keep cleanEnabled synced if selection.cleanNumbers changes externally
+    useEffect(() => {
+      setCopyOptions((prev) =>
+        prev.cleanEnabled === selection.cleanNumbers
+          ? prev
+          : { ...prev, cleanEnabled: selection.cleanNumbers }
+      );
+    }, [selection.cleanNumbers]);
+
+    const grid = useMemo(
+      () => buildAlignedColumnGrid(selection, copyOptions),
+      [selection, copyOptions]
+    );
     const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
     const pillRef = useRef<HTMLDivElement | null>(null);
     const copyMenuWrapRef = useRef<HTMLDivElement | null>(null);
@@ -2379,8 +2538,20 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     const effectiveCopyFormat = localCopyFormat;
 
     const [copyMenuOpen, setCopyMenuOpen] = useState<boolean>(false);
+    const [copyMenuFlipUp, setCopyMenuFlipUp] = useState<boolean>(false);
     const [copyState, setCopyState] = useState<'idle' | 'copied'>('idle');
     const copiedClipboardSeqRef = useRef<number | null>(null);
+
+    useLayoutEffect(() => {
+      if (!copyMenuOpen) return;
+      const wrap = copyMenuWrapRef.current;
+      if (!wrap) return;
+      const rect = wrap.getBoundingClientRect();
+      const estimatedMenuHeight = 360;
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      const spaceAbove = rect.top - 12;
+      setCopyMenuFlipUp(spaceBelow < estimatedMenuHeight && spaceAbove > spaceBelow);
+    }, [copyMenuOpen, selection.mode, selection.columns.length]);
 
     // Per-column sidecar UI state (X-only manual position in PDF pts, manual width, side flip, collapse, z-order)
     const [manualLeftPtByCol, setManualLeftPtByCol] = useState<Record<string, number>>({});
@@ -2410,7 +2581,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       isMulti &&
       columns.length >= 2 &&
       columns.some((col, i) => i > 0 && col.rectPt.left < columns[i - 1].rectPt.left - 1);
-    const showBlanksButton = !isMulti && columns.length === 1;
+    const showLineHandlingSection = !isMulti && columns.length === 1;
     const showPillStatsBadge = !selection.compareOpen && !isMulti && grid.numericCount > 0;
     const canMergeLastSplit = Boolean(
       isMulti &&
@@ -2434,21 +2605,36 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     const executeCopy = useCallback(
       async (
         format: TextSelectCopyFormat,
-        options?: { singleColId?: string; colNum?: number; silentToast?: boolean }
+        options?: {
+          singleColId?: string;
+          colNum?: number;
+          silentToast?: boolean;
+          gridOverride?: ReturnType<typeof buildAlignedColumnGrid>;
+          copyOptionsOverride?: ColumnCopyOptions;
+        }
       ): Promise<boolean> => {
-        const plainContent = buildPlainExcelTsv(grid).trim();
-        if (grid.rowCount === 0 || plainContent.length === 0) {
+        const targetGrid = options?.gridOverride ?? grid;
+        const targetCopyOpts = options?.copyOptionsOverride ?? copyOptions;
+        const plainContent = buildPlainExcelTsv(targetGrid).trim();
+        if (targetGrid.rowCount === 0 || plainContent.length === 0) {
           return false;
         }
         try {
           let ok = false;
-          let rowCount = grid.rowCount;
-          let colCount = options?.singleColId ? 1 : grid.columns.length;
+          let rowCount = targetGrid.rowCount;
+          let colCount = options?.singleColId ? 1 : targetGrid.columns.length;
 
           if (format === 'rich' && !options?.singleColId && onCopyRich) {
-            ok = await onCopyRich({ silentToast: options?.silentToast });
+            ok = await onCopyRich({
+              silentToast: options?.silentToast,
+              copyOptions: targetCopyOpts,
+            });
           } else {
-            const res = await copyColumnSelectionToClipboard(grid, format, options?.singleColId);
+            const res = await copyColumnSelectionToClipboard(
+              targetGrid,
+              format,
+              options?.singleColId
+            );
             ok = res.ok;
             rowCount = res.rowCount;
             colCount = res.colCount;
@@ -2493,7 +2679,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         }
         return false;
       },
-      [grid, onCopyRich, onToast]
+      [grid, copyOptions, onCopyRich, onToast]
     );
 
     // Handle instant auto-copy triggered on Area Select release (pointerup)
@@ -2509,6 +2695,18 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       }
     }, [autoCopyNonce, effectiveCopyFormat, executeCopy]);
 
+    const copyOptionsSig = useMemo(
+      () =>
+        `${copyOptions.lineHandling}|${copyOptions.cleanEnabled ? 1 : 0}|${
+          copyOptions.cleanRules.dropSpillover ? 1 : 0
+        }${copyOptions.cleanRules.stripTrailingUnits ? 1 : 0}${
+          copyOptions.cleanRules.stripCurrencyAndCommas ? 1 : 0
+        }${copyOptions.cleanRules.convertAccountingParens ? 1 : 0}${
+          copyOptions.cleanRules.fixDecimalSpaces ? 1 : 0
+        }${copyOptions.cleanRules.fixOcrDigits ? 1 : 0}`,
+      [copyOptions]
+    );
+
     // Revert copyState to 'idle' when any setting changes or selection box is resized/changed
     const prevSettingsRef = useRef({
       cleanNumbers: selection.cleanNumbers,
@@ -2517,6 +2715,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       manualEdits: selection.manualEdits,
       dismissedBlankKeys: selection.dismissedBlankKeys,
       copyFormat: effectiveCopyFormat,
+      copyOptionsSig,
       columnsGeomSig,
     });
 
@@ -2529,6 +2728,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         prev.manualEdits !== selection.manualEdits ||
         prev.dismissedBlankKeys !== selection.dismissedBlankKeys ||
         prev.copyFormat !== effectiveCopyFormat ||
+        prev.copyOptionsSig !== copyOptionsSig ||
         prev.columnsGeomSig !== columnsGeomSig;
 
       prevSettingsRef.current = {
@@ -2538,6 +2738,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         manualEdits: selection.manualEdits,
         dismissedBlankKeys: selection.dismissedBlankKeys,
         copyFormat: effectiveCopyFormat,
+        copyOptionsSig,
         columnsGeomSig,
       };
 
@@ -2551,6 +2752,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       selection.manualEdits,
       selection.dismissedBlankKeys,
       effectiveCopyFormat,
+      copyOptionsSig,
       columnsGeomSig,
     ]);
 
@@ -2672,7 +2874,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       columns.length,
       isMulti,
       isColumnsOutOfOrder,
-      showBlanksButton,
+      showLineHandlingSection,
       showPillStatsBadge,
       canMergeLastSplit,
       grid.numericCount,
@@ -2681,6 +2883,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       selection.compareOpen,
       selection.cleanNumbers,
       selection.keepBlankRows,
+      copyOptionsSig,
       isRunningOcr,
       widthPx,
       copyState,
@@ -2868,16 +3071,95 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     const pillZ = overlayZ + 60;
 
     const handleCopy = async (format: TextSelectCopyFormat, singleColId?: string, colNum?: number) => {
+      if (!singleColId) {
+        setCopyMenuOpen(false);
+      }
       await executeCopy(format, { singleColId, colNum, silentToast: false });
     };
 
+    const applyCopyOptionsChange = (
+      nextOpts: ColumnCopyOptions,
+      formatOverride?: TextSelectCopyFormat
+    ) => {
+      const saved = saveColumnCopyOptions(nextOpts);
+      setCopyOptions(saved);
+      const nextKeepBlanks = saved.lineHandling === 'blanks';
+      const nextSelectionSnapshot: ColumnSelectionState = {
+        ...selection,
+        cleanNumbers: saved.cleanEnabled,
+        keepBlankRows: nextKeepBlanks,
+      };
+      if (
+        selection.cleanNumbers !== saved.cleanEnabled ||
+        selection.keepBlankRows !== nextKeepBlanks
+      ) {
+        onChangeSelection((prev) =>
+          prev
+            ? {
+                ...prev,
+                cleanNumbers: saved.cleanEnabled,
+                keepBlankRows: nextKeepBlanks,
+              }
+            : prev
+        );
+      }
+      const nextGrid = buildAlignedColumnGrid(nextSelectionSnapshot, saved);
+      const targetFormat = formatOverride ?? effectiveCopyFormat;
+      pendingAutoCopyGuardRef.current = true;
+      void executeCopy(targetFormat, {
+        silentToast: true,
+        gridOverride: nextGrid,
+        copyOptionsOverride: saved,
+      }).finally(() => {
+        pendingAutoCopyGuardRef.current = false;
+      });
+    };
+
     const handleSelectCopyFormatOption = (nextFormat: TextSelectCopyFormat) => {
-      setCopyMenuOpen(false);
+      // Keep popover open and silently re-copy with the newly selected format
       if (nextFormat !== effectiveCopyFormat) {
         setLocalCopyFormat(nextFormat);
         onChangeCopyFormat?.(nextFormat);
-        setCopyState('idle');
       }
+      pendingAutoCopyGuardRef.current = true;
+      void executeCopy(nextFormat, {
+        silentToast: true,
+        gridOverride: grid,
+        copyOptionsOverride: copyOptions,
+      }).finally(() => {
+        pendingAutoCopyGuardRef.current = false;
+      });
+    };
+
+    const handleSelectLineHandlingOption = (nextLineHandling: AreaSelectLineHandling) => {
+      if (nextLineHandling === copyOptions.lineHandling) return;
+      applyCopyOptionsChange({
+        ...copyOptions,
+        lineHandling: nextLineHandling,
+        cleanRules: { ...copyOptions.cleanRules },
+      });
+    };
+
+    const handleToggleCleanMaster = () => {
+      applyCopyOptionsChange({
+        ...copyOptions,
+        cleanEnabled: !copyOptions.cleanEnabled,
+        cleanRules: { ...copyOptions.cleanRules },
+      });
+    };
+
+    const handleToggleCleanRule = (ruleKey: keyof ColumnCleanRules) => {
+      const nextVal = !copyOptions.cleanRules[ruleKey];
+      const nextRules: ColumnCleanRules = {
+        ...copyOptions.cleanRules,
+        [ruleKey]: nextVal,
+      };
+      const nextCleanEnabled = nextVal ? true : copyOptions.cleanEnabled;
+      applyCopyOptionsChange({
+        ...copyOptions,
+        cleanEnabled: nextCleanEnabled,
+        cleanRules: nextRules,
+      });
     };
 
     const handleRemoveColumn = (colId: string) => {
@@ -3531,6 +3813,33 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           );
         })}
 
+        {/* 1a. Live Visual Highlight of Exact Captured Words/Characters */}
+        {grid.capturedHighlightRects.length > 0 && (
+          <div
+            className="absolute inset-0 pointer-events-none"
+            style={{ zIndex: overlayZ + 1 }}
+          >
+            {grid.capturedHighlightRects.map((hr, idx) => {
+              const leftPx = hr.left * scale;
+              const topPx = hr.top * scale;
+              const rectW = Math.max(1.5, (hr.right - hr.left) * scale);
+              const rectH = Math.max(2, (hr.bottom - hr.top) * scale);
+              return (
+                <div
+                  key={`cap-hl-${idx}`}
+                  style={{
+                    left: `${leftPx}px`,
+                    top: `${topPx}px`,
+                    width: `${rectW}px`,
+                    height: `${rectH}px`,
+                  }}
+                  className="absolute bg-blue-500/25 border-b border-blue-500/40 rounded-[1px] pointer-events-none"
+                />
+              );
+            })}
+          </div>
+        )}
+
         {/* 1b. Connector Lines linking focused or moved sidecars back to their source column boxes */}
         {selection.compareOpen && bands.length > 0 && (
           <svg
@@ -3832,244 +4141,386 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           })}
 
         {/* 3. Master Floating Selection Action Bar */}
-        <div
-          ref={pillRef}
-          onPointerDown={(e) => e.stopPropagation()}
-          onMouseDown={(e) => e.stopPropagation()}
-          style={{
-            left: `${pillLeftPx}px`,
-            top: `${pillTopPx}px`,
-            transform: flipPillBelow ? undefined : 'translateY(-100%)',
-            zIndex: pillZ,
-          }}
-          className="pointer-events-auto absolute inline-flex flex-nowrap items-center gap-1 px-1.5 py-0.5 rounded-lg bg-white/98 text-slate-700 border border-slate-300 shadow-lg text-[11px] whitespace-nowrap select-none"
-        >
-          {/* Split Copy / Copied ✓ Button (Far Left, Primary Focal Point) + Format Caret Menu */}
-          <div ref={copyMenuWrapRef} className="relative inline-flex items-stretch shrink-0">
-            <button
-              type="button"
-              title={
-                effectiveCopyFormat === 'rich'
-                  ? 'Copy formatted Rich Text table + TSV (Ctrl+C)'
-                  : 'Copy Plain Text (tab-separated for Excel, Ctrl+C)'
-              }
-              onClick={() => void handleCopy(effectiveCopyFormat)}
-              className={`inline-flex items-center gap-1 pl-2 pr-1.5 py-0.5 rounded-l font-semibold transition-colors whitespace-nowrap ${
-                copyState === 'copied'
-                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                  : 'bg-blue-600 hover:bg-blue-700 text-white'
-              }`}
-            >
-              <Copy className="w-3 h-3 shrink-0" />
-              <span>{copyState === 'copied' ? 'Copied ✓' : 'Copy'}</span>
-            </button>
-            <button
-              type="button"
-              aria-label="Select copy format (Rich Text or Plain Text)"
-              title="Choose copy format: Rich Text or Plain Text"
-              onClick={(e) => {
+        {(() => {
+          const enabledCleanRuleCount = CLEAN_RULE_ITEMS.reduce(
+            (acc, item) => acc + (copyOptions.cleanRules[item.key] ? 1 : 0),
+            0
+          );
+          const isCleanActive = copyOptions.cleanEnabled && enabledCleanRuleCount > 0;
+          const activeLineHandlingLabel =
+            copyOptions.lineHandling === 'wrap'
+              ? 'Wrap'
+              : copyOptions.lineHandling === 'blanks'
+              ? 'Blanks'
+              : 'No Blanks';
+          const hasNonDefaultCopyCue =
+            effectiveCopyFormat === 'rich' ||
+            (showLineHandlingSection && copyOptions.lineHandling !== 'no-blanks') ||
+            isCleanActive;
+          const copySummaryParts = [
+            effectiveCopyFormat === 'rich' ? 'Rich Text' : 'Plain Text',
+            ...(showLineHandlingSection ? [activeLineHandlingLabel] : []),
+            isCleanActive
+              ? enabledCleanRuleCount === CLEAN_RULE_ITEMS.length
+                ? 'Clean ON'
+                : `Clean (${enabledCleanRuleCount}/${CLEAN_RULE_ITEMS.length})`
+              : 'Clean OFF',
+          ];
+          const copyButtonTooltip = `Copy (${copySummaryParts.join(' · ')}) — Ctrl+C`;
+
+          return (
+            <div
+              ref={pillRef}
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => {
+                e.preventDefault();
                 e.stopPropagation();
-                setCopyMenuOpen((v) => !v);
               }}
-              className={`inline-flex items-center justify-center px-1 py-0.5 rounded-r border-l font-semibold transition-colors ${
-                copyState === 'copied'
-                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-500/80'
-                  : 'bg-blue-600 hover:bg-blue-700 text-white border-blue-500/80'
-              }`}
+              style={{
+                left: `${pillLeftPx}px`,
+                top: `${pillTopPx}px`,
+                transform: flipPillBelow ? undefined : 'translateY(-100%)',
+                zIndex: pillZ,
+              }}
+              className="pointer-events-auto absolute inline-flex flex-nowrap items-center gap-1 px-1.5 py-0.5 rounded-lg bg-white/98 text-slate-700 border border-slate-300 shadow-lg text-[11px] whitespace-nowrap select-none"
             >
-              <ChevronDown className="w-3 h-3 shrink-0" />
-            </button>
+              {/* Split Copy / Copied ✓ Button (Far Left, Primary Focal Point) + Grouped Options Popover */}
+              <div ref={copyMenuWrapRef} className="relative inline-flex items-stretch shrink-0">
+                <button
+                  type="button"
+                  title={copyButtonTooltip}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void handleCopy(effectiveCopyFormat)}
+                  className={`inline-flex items-center gap-1 pl-2 pr-1.5 py-0.5 rounded-l font-semibold transition-colors whitespace-nowrap ${
+                    copyState === 'copied'
+                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                      : 'bg-blue-600 hover:bg-blue-700 text-white'
+                  }`}
+                >
+                  <Copy className="w-3 h-3 shrink-0" />
+                  <span>{copyState === 'copied' ? 'Copied ✓' : 'Copy'}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="Copy options (Format, Line Handling, Clean)"
+                  aria-expanded={copyMenuOpen}
+                  title={`Copy options: ${copySummaryParts.join(' · ')}`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setCopyMenuOpen((v) => !v);
+                  }}
+                  className={`relative inline-flex items-center justify-center px-1.5 py-0.5 rounded-r border-l font-semibold transition-colors ${
+                    copyState === 'copied'
+                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-500/80'
+                      : 'bg-blue-600 hover:bg-blue-700 text-white border-blue-500/80'
+                  }`}
+                >
+                  <ChevronDown className="w-3 h-3 shrink-0" />
+                  {hasNonDefaultCopyCue && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-[2px] right-[2px] w-[4.5px] h-[4.5px] rounded-full bg-white/90 ring-1 ring-black/15"
+                    />
+                  )}
+                </button>
 
-            {copyMenuOpen && (
-              <div
-                onPointerDown={(e) => e.stopPropagation()}
-                onMouseDown={(e) => e.stopPropagation()}
-                style={{ zIndex: pillZ + 20 }}
-                className="absolute left-0 top-full mt-1 w-[148px] rounded-md bg-white border border-slate-200 shadow-xl py-1 text-[11px] text-slate-700 select-none"
-              >
-                <button
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={effectiveCopyFormat === 'rich'}
-                  onClick={() => handleSelectCopyFormatOption('rich')}
-                  className={`w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left transition-colors ${
-                    effectiveCopyFormat === 'rich'
-                      ? 'bg-slate-100 text-slate-900 font-semibold'
-                      : 'hover:bg-slate-50 text-slate-700 font-medium'
-                  }`}
-                >
-                  <span>Rich Text</span>
-                  {effectiveCopyFormat === 'rich' && (
-                    <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={effectiveCopyFormat === 'plain'}
-                  onClick={() => handleSelectCopyFormatOption('plain')}
-                  className={`w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left transition-colors ${
-                    effectiveCopyFormat === 'plain'
-                      ? 'bg-slate-100 text-slate-900 font-semibold'
-                      : 'hover:bg-slate-50 text-slate-700 font-medium'
-                  }`}
-                >
-                  <span>Plain Text</span>
-                  {effectiveCopyFormat === 'plain' && (
-                    <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                  )}
-                </button>
+                {copyMenuOpen && (
+                  <div
+                    role="menu"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    style={{ zIndex: pillZ + 20 }}
+                    className={`absolute left-0 ${
+                      copyMenuFlipUp ? 'bottom-full mb-1' : 'top-full mt-1'
+                    } w-[240px] max-h-[70vh] overflow-y-auto rounded-md bg-white border border-slate-200 shadow-xl py-1.5 text-[11px] text-slate-700 select-none`}
+                  >
+                    {/* Section 1: Format */}
+                    <div className="px-2.5 pt-0.5 pb-1 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
+                      Format
+                    </div>
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={effectiveCopyFormat === 'plain'}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handleSelectCopyFormatOption('plain')}
+                      className={`w-full px-2.5 py-1 flex items-center justify-between gap-2 text-left transition-colors ${
+                        effectiveCopyFormat === 'plain'
+                          ? 'bg-slate-100 text-slate-900 font-semibold'
+                          : 'hover:bg-slate-50 text-slate-700 font-medium'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <span
+                          className={`w-3 h-3 rounded-full border flex items-center justify-center shrink-0 ${
+                            effectiveCopyFormat === 'plain'
+                              ? 'border-blue-600'
+                              : 'border-slate-300'
+                          }`}
+                        >
+                          {effectiveCopyFormat === 'plain' && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-blue-600" />
+                          )}
+                        </span>
+                        <span>Plain Text</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={effectiveCopyFormat === 'rich'}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handleSelectCopyFormatOption('rich')}
+                      className={`w-full px-2.5 py-1 flex items-center justify-between gap-2 text-left transition-colors ${
+                        effectiveCopyFormat === 'rich'
+                          ? 'bg-slate-100 text-slate-900 font-semibold'
+                          : 'hover:bg-slate-50 text-slate-700 font-medium'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <span
+                          className={`w-3 h-3 rounded-full border flex items-center justify-center shrink-0 ${
+                            effectiveCopyFormat === 'rich'
+                              ? 'border-blue-600'
+                              : 'border-slate-300'
+                          }`}
+                        >
+                          {effectiveCopyFormat === 'rich' && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-blue-600" />
+                          )}
+                        </span>
+                        <span>Rich Text</span>
+                      </span>
+                    </button>
+
+                    {/* Section 2: Line Handling (Single-Column Area Select ONLY) */}
+                    {showLineHandlingSection && (
+                      <>
+                        <div className="my-1.5 border-t border-slate-100" />
+                        <div className="px-2.5 pt-0.5 pb-1 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
+                          Line Handling
+                        </div>
+                        {LINE_HANDLING_ITEMS.map((item) => {
+                          const selected = copyOptions.lineHandling === item.value;
+                          return (
+                            <button
+                              key={item.value}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={selected}
+                              title={item.hint}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => handleSelectLineHandlingOption(item.value)}
+                              className={`w-full px-2.5 py-1 flex items-center justify-between gap-2 text-left transition-colors ${
+                                selected
+                                  ? 'bg-slate-100 text-slate-900 font-semibold'
+                                  : 'hover:bg-slate-50 text-slate-700 font-medium'
+                              }`}
+                            >
+                              <span className="inline-flex items-center gap-2">
+                                <span
+                                  className={`w-3 h-3 rounded-full border flex items-center justify-center shrink-0 ${
+                                    selected ? 'border-blue-600' : 'border-slate-300'
+                                  }`}
+                                >
+                                  {selected && (
+                                    <span className="w-1.5 h-1.5 rounded-full bg-blue-600" />
+                                  )}
+                                </span>
+                                <span>{item.label}</span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </>
+                    )}
+
+                    {/* Section 3: Clean (Master toggle + 6 granular rules) */}
+                    <div className="my-1.5 border-t border-slate-100" />
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={copyOptions.cleanEnabled}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={handleToggleCleanMaster}
+                      className="w-full px-2.5 py-1 flex items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-2 font-semibold text-slate-800">
+                        <span
+                          className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 transition-colors ${
+                            copyOptions.cleanEnabled
+                              ? 'bg-blue-600 border-blue-600 text-white'
+                              : 'bg-white border-slate-300'
+                          }`}
+                        >
+                          {copyOptions.cleanEnabled && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                        </span>
+                        <span>Clean</span>
+                      </span>
+                      <span className="text-[10px] text-slate-400 font-medium">
+                        {copyOptions.cleanEnabled
+                          ? `${enabledCleanRuleCount}/${CLEAN_RULE_ITEMS.length}`
+                          : 'Off'}
+                      </span>
+                    </button>
+
+                    <div
+                      className={`pl-3 pr-1 pt-0.5 space-y-0.5 transition-opacity ${
+                        copyOptions.cleanEnabled ? 'opacity-100' : 'opacity-55'
+                      }`}
+                    >
+                      {CLEAN_RULE_ITEMS.map((rule) => {
+                        const checked = copyOptions.cleanRules[rule.key];
+                        return (
+                          <button
+                            key={rule.key}
+                            type="button"
+                            role="menuitemcheckbox"
+                            aria-checked={checked}
+                            title={rule.hint}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => handleToggleCleanRule(rule.key)}
+                            className="w-full px-2 py-1 rounded flex items-center gap-2 text-left hover:bg-slate-50 text-slate-700 transition-colors"
+                          >
+                            <span
+                              className={`w-3 h-3 rounded-[3px] border flex items-center justify-center shrink-0 transition-colors ${
+                                checked
+                                  ? 'bg-blue-600 border-blue-600 text-white'
+                                  : 'bg-white border-slate-300'
+                              }`}
+                            >
+                              {checked && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                            </span>
+                            <span className="truncate text-[10.5px] leading-tight">
+                              {rule.label}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
 
-          <span className="h-3.5 w-px bg-slate-200 mx-0.5 shrink-0" />
+              <span className="h-3.5 w-px bg-slate-200 mx-0.5 shrink-0" />
 
-          {/* Cleaned Toggle (no icon; text + shared on/off indicator only) */}
-          <button
-            type="button"
-            title={
-              selection.cleanNumbers
-                ? 'Cleaned Numbers ON (fixes decimal spaces, OCR O/l, $, commas, accounting parens) — click to disable'
-                : 'Cleaned Numbers OFF (raw extracted text) — click to enable Cleaned Numbers for Excel'
-            }
-            onClick={() =>
-              onChangeSelection((prev) =>
-                prev ? { ...prev, cleanNumbers: !prev.cleanNumbers } : prev
-              )
-            }
-            className={getNeutralToggleClass(selection.cleanNumbers)}
-          >
-            {renderToggleIndicator(selection.cleanNumbers)}
-            <span>Cleaned</span>
-          </button>
+              {/* Add Column Toggle (renamed from Multiple Column; consistent neutral on/off style) */}
+              <button
+                type="button"
+                title={
+                  isMulti
+                    ? 'Add Column mode ON — drag to add or auto-split columns (click to return to single Area Select)'
+                    : 'Add another column or auto-split a table into multiple columns'
+                }
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleToggleMultiColumn}
+                className={getNeutralToggleClass(isMulti)}
+              >
+                {renderToggleIndicator(isMulti)}
+                <span>Add Column</span>
+              </button>
 
-          {/* Multiple Column Toggle (consistent neutral on/off style) */}
-          <button
-            type="button"
-            title={
-              isMulti
-                ? 'Multiple Column mode ON — drag to add or auto-split columns (click to return to single Area Select)'
-                : 'Enable Multiple Column mode to auto-split tables or add columns'
-            }
-            onClick={handleToggleMultiColumn}
-            className={getNeutralToggleClass(isMulti)}
-          >
-            {renderToggleIndicator(isMulti)}
-            <span>Multiple Column</span>
-          </button>
+              {/* Preview Toggle (consistent neutral on/off style) */}
+              <button
+                type="button"
+                title={
+                  selection.compareOpen
+                    ? 'Hide Y-anchored Preview sidecar'
+                    : 'Show Y-anchored Preview sidecar to inspect & edit rows 1-to-1'
+                }
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  onChangeSelection((prev) =>
+                    prev ? { ...prev, compareOpen: !prev.compareOpen } : prev
+                  )
+                }
+                className={getNeutralToggleClass(selection.compareOpen)}
+              >
+                {renderToggleIndicator(selection.compareOpen)}
+                <span>Preview</span>
+              </button>
 
-          {/* Preview Toggle (formerly Compare; consistent neutral on/off style) */}
-          <button
-            type="button"
-            title={
-              selection.compareOpen
-                ? 'Hide Y-anchored Preview sidecar'
-                : 'Show Y-anchored Preview sidecar to inspect & edit rows 1-to-1'
-            }
-            onClick={() =>
-              onChangeSelection((prev) =>
-                prev ? { ...prev, compareOpen: !prev.compareOpen } : prev
-              )
-            }
-            className={getNeutralToggleClass(selection.compareOpen)}
-          >
-            {renderToggleIndicator(selection.compareOpen)}
-            <span>Preview</span>
-          </button>
-
-          {/* Blanks Toggle (Single-Column mode only; consistent neutral on/off style) */}
-          {showBlanksButton && (
-            <button
-              type="button"
-              title={
-                selection.keepBlankRows
-                  ? 'Blank Rows: Keep (inserts blank slots for gaps >= 1.8× median pitch) — click to Skip'
-                  : 'Blank Rows: Skip — click to Keep blank row gaps'
-              }
-              onClick={() =>
-                onChangeSelection((prev) =>
-                  prev ? { ...prev, keepBlankRows: !prev.keepBlankRows } : prev
-                )
-              }
-              className={getNeutralToggleClass(selection.keepBlankRows)}
-            >
-              {renderToggleIndicator(selection.keepBlankRows)}
-              <span>Blanks</span>
-            </button>
-          )}
-
-          {/* Sort (Multi-Column Mode, ONLY when columns are out of left-to-right order) */}
-          {isColumnsOutOfOrder && (
-            <button
-              type="button"
-              title="Copy order currently matches the order you drew these columns. Click to reorder them left-to-right for copying."
-              onClick={handleSortLeftToRight}
-              className={getNeutralToggleClass(false)}
-            >
-              <ArrowLeftRight className="w-3 h-3 shrink-0 text-slate-500" />
-              <span>Sort</span>
-            </button>
-          )}
-
-          {/* Merge (Multi-Column Mode when applicable) */}
-          {canMergeLastSplit && (
-            <button
-              type="button"
-              title="Merge last auto-split drag back into a single column"
-              onClick={onMergeLastSplit}
-              className={getNeutralToggleClass(false)}
-            >
-              <Layers className="w-3 h-3 shrink-0 text-slate-500" />
-              <span>Merge</span>
-            </button>
-          )}
-
-          {/* High-Accuracy Cropped Area/Column OCR */}
-          {onRunColumnOcr && (
-            <button
-              type="button"
-              disabled={isRunningOcr}
-              title={
-                isRunningOcr
-                  ? 'Running high-accuracy OCR on selected area...'
-                  : 'Run high-accuracy OCR on the selected area box(es) (great for scans or garbled PDF text)'
-              }
-              onClick={() => void onRunColumnOcr()}
-              className={`${getNeutralToggleClass(isRunningOcr)} disabled:opacity-60 disabled:cursor-wait`}
-            >
-              {isRunningOcr ? (
-                <Loader2 className="w-3 h-3 shrink-0 animate-spin text-slate-600" />
-              ) : (
-                <ScanText className="w-3 h-3 shrink-0 text-slate-500" />
+              {/* Sort (Multi-Column Mode, ONLY when columns are out of left-to-right order) */}
+              {isColumnsOutOfOrder && (
+                <button
+                  type="button"
+                  title="Copy order currently matches the order you drew these columns. Click to reorder them left-to-right for copying."
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={handleSortLeftToRight}
+                  className={getNeutralToggleClass(false)}
+                >
+                  <ArrowLeftRight className="w-3 h-3 shrink-0 text-slate-500" />
+                  <span>Sort</span>
+                </button>
               )}
-              <span>{isRunningOcr ? 'OCR…' : 'OCR'}</span>
-            </button>
-          )}
 
-          {/* Compact Live Count · Sum Badge (shown in Single-Column mode while Preview is closed) */}
-          {showPillStatsBadge && (
-            <span
-              title={`${grid.rowCount} rows · ${grid.numericCount} numeric values · Sum: ${grid.formattedSum}`}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 font-medium tabular-nums whitespace-nowrap"
-            >
-              <span>{grid.rowCount}</span>
-              <span className="text-slate-400">·</span>
-              <span>Σ {grid.formattedSum}</span>
-            </span>
-          )}
+              {/* Merge (Multi-Column Mode when applicable) */}
+              {canMergeLastSplit && (
+                <button
+                  type="button"
+                  title="Merge last auto-split drag back into a single column"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={onMergeLastSplit}
+                  className={getNeutralToggleClass(false)}
+                >
+                  <Layers className="w-3 h-3 shrink-0 text-slate-500" />
+                  <span>Merge</span>
+                </button>
+              )}
 
-          {/* Clear (×) */}
-          <button
-            type="button"
-            aria-label="Clear area selection"
-            title="Clear selection & exit Area Select mode (Esc)"
-            onClick={handleClearDone}
-            className="inline-flex items-center justify-center w-5 h-5 rounded text-slate-500 hover:bg-red-50 hover:text-red-600 transition-colors shrink-0"
-          >
-            <X className="w-3 h-3" />
-          </button>
-        </div>
+              {/* High-Accuracy Cropped Area/Column OCR */}
+              {onRunColumnOcr && (
+                <button
+                  type="button"
+                  disabled={isRunningOcr}
+                  title={
+                    isRunningOcr
+                      ? 'Running high-accuracy OCR on selected area...'
+                      : 'Run high-accuracy OCR on the selected area box(es) (great for scans or garbled PDF text)'
+                  }
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void onRunColumnOcr()}
+                  className={`${getNeutralToggleClass(isRunningOcr)} disabled:opacity-60 disabled:cursor-wait`}
+                >
+                  {isRunningOcr ? (
+                    <Loader2 className="w-3 h-3 shrink-0 animate-spin text-slate-600" />
+                  ) : (
+                    <ScanText className="w-3 h-3 shrink-0 text-slate-500" />
+                  )}
+                  <span>{isRunningOcr ? 'OCR…' : 'OCR'}</span>
+                </button>
+              )}
+
+              {/* Compact Live Count · Sum Badge (shown in Single-Column mode while Preview is closed) */}
+              {showPillStatsBadge && (
+                <span
+                  title={`${grid.rowCount} rows · ${grid.numericCount} numeric values · Sum: ${grid.formattedSum}`}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 font-medium tabular-nums whitespace-nowrap"
+                >
+                  <span>{grid.rowCount}</span>
+                  <span className="text-slate-400">·</span>
+                  <span>Σ {grid.formattedSum}</span>
+                </span>
+              )}
+
+              {/* Clear (×) */}
+              <button
+                type="button"
+                aria-label="Clear area selection"
+                title="Clear selection & exit Area Select mode (Esc)"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleClearDone}
+                className="inline-flex items-center justify-center w-5 h-5 rounded text-slate-500 hover:bg-red-50 hover:text-red-600 transition-colors shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          );
+        })()}
       </div>
     );
   }
@@ -5155,6 +5606,45 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     [allPageOcrBlocks, showPostOcrHeadsUp, showOcrOverlay]
   );
 
+  const pageVerticalBarrierLines = useMemo<VerticalBarrierLine[]>(() => {
+    const hasRaster = Boolean(detectedRasterLines && detectedRasterLines.length > 0);
+    const combined = hasRaster
+      ? deduplicateVectorLineSnapTargets([
+          ...baseSnapTargets.vectorLines,
+          ...(detectedRasterLines || []),
+        ])
+      : baseSnapTargets.vectorLines;
+    if (combined.length === 0) return [];
+    const filtered =
+      isBlueprintMode && combined.length >= 5 ? filterCadHatchLines(combined) : combined;
+    const out: VerticalBarrierLine[] = [];
+    for (let i = 0; i < filtered.length; i++) {
+      const vl = filtered[i];
+      if (vl.orientation !== 'v') continue;
+      const y1 = Math.min(vl.startPt, vl.endPt);
+      const y2 = Math.max(vl.startPt, vl.endPt);
+      if (y2 - y1 < 8) continue;
+      out.push({ x: vl.posPt, y1, y2 });
+    }
+    return out;
+  }, [baseSnapTargets.vectorLines, detectedRasterLines, isBlueprintMode]);
+
+  useEffect(() => {
+    if (pageVerticalBarrierLines.length === 0) return;
+    const didReOrder = setPageVerticalBarrierLines(
+      docKey,
+      docRevision,
+      pageNumber,
+      pageVerticalBarrierLines
+    );
+    if (didReOrder) {
+      const updatedHub = getPageUniversalData(docKey, docRevision, pageNumber);
+      if (updatedHub && !updatedHub.isTitleBlockOnly) {
+        setTextSpans(buildTextSpansFromHubData(updatedHub, pageNumber));
+      }
+    }
+  }, [docKey, docRevision, pageNumber, pageVerticalBarrierLines]);
+
   const { ocrSpans: ocrTextSpans, suppressedNativeKeys } = useMemo(() => {
     if (allPageOcrBlocks.length === 0) {
       return { ocrSpans: [] as SelectableTextSpan[], suppressedNativeKeys: new Set<string>() };
@@ -5174,8 +5664,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       pageHeightPt: Math.max(1, baseSize.height),
       nativeTextSpans: textSpans,
       measureTextWidthPt,
+      verticalLines: pageVerticalBarrierLines,
     });
-  }, [allPageOcrBlocks, baseSize.height, baseSize.width, pageNumber, textSpans]);
+  }, [
+    allPageOcrBlocks,
+    baseSize.height,
+    baseSize.width,
+    pageNumber,
+    pageVerticalBarrierLines,
+    textSpans,
+  ]);
 
   const visibleNativeSpans = useMemo<TextSpanItem[]>(() => {
     const selectedKeys = new Set<string>();
@@ -5219,15 +5717,23 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       const next = filtered[i + 1];
       const curTopPt = (cur.topPct / 100) * safeH;
       const nextTopPt = (next.topPct / 100) * safeH;
+      const curLeftPt = (cur.leftPct / 100) * safeW;
+      const nextLeftPt = (next.leftPct / 100) * safeW;
       const minFontPt = Math.min(cur.fontSizePt, next.fontSizePt);
+      const sameBlock =
+        cur.blockIdx === undefined ||
+        next.blockIdx === undefined ||
+        cur.blockIdx === next.blockIdx;
+      const isBackwardXJump = nextLeftPt < curLeftPt - Math.max(4, minFontPt * 0.5);
       const sameHorizontalLine =
+        sameBlock &&
+        !cur.hasEOL &&
+        !isBackwardXJump &&
         Math.abs(cur.angleDeg) < 15 &&
         Math.abs(next.angleDeg) < 15 &&
         Math.abs(curTopPt - nextTopPt) <= Math.max(3, minFontPt * 0.55);
 
       if (sameHorizontalLine) {
-        const curLeftPt = (cur.leftPct / 100) * safeW;
-        const nextLeftPt = (next.leftPct / 100) * safeW;
         const curWidthPt = ((cur.widthPct ?? 0) / 100) * safeW;
         const curRightPt = curLeftPt + curWidthPt;
         const gapPt = nextLeftPt - curRightPt;
@@ -5246,10 +5752,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             scaleX: 1,
             angleDeg: 0,
             lineIdx: nativeLineIdx,
+            blockIdx: cur.blockIdx,
             isSeparator: true,
           });
         }
-      } else if (cur.hasEOL || Math.abs(nextTopPt - curTopPt) > Math.max(4, minFontPt * 0.6)) {
+      } else if (
+        !sameBlock ||
+        cur.hasEOL ||
+        isBackwardXJump ||
+        Math.abs(nextTopPt - curTopPt) > Math.max(4, minFontPt * 0.6)
+      ) {
         out.push({
           key: `${cur.key}-eol`,
           str: '\n',
@@ -5259,6 +5771,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           scaleX: 1,
           angleDeg: 0,
           lineIdx: nativeLineIdx,
+          blockIdx: cur.blockIdx,
           isSeparator: true,
           isLineBreak: true,
         });
@@ -5720,8 +6233,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           }
         }
 
-        const pageW = Math.max(1, hubData.width);
-        const pageH = Math.max(1, hubData.height);
         setBaseSize((prev) =>
           Math.abs(prev.width - hubData.width) > 0.25 ||
           Math.abs(prev.height - hubData.height) > 0.25
@@ -5730,61 +6241,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         );
         onPageDimensions(pageNumber, hubData.width, hubData.height, hubData.rotation);
 
-        const measureCtx = getSharedMeasureCanvasCtx();
-        let lastMeasureFont = '';
-        const nextSpans: TextSpanItem[] = [];
-
-        for (let idx = 0; idx < hubData.textItems.length; idx++) {
-          const item = hubData.textItems[idx];
-          if (!item.str) continue;
-          const angleDeg = Number.isFinite(item.angleDeg) ? item.angleDeg : 0;
-          const isRotated = Math.abs(angleDeg) > 1;
-          const fontHeight = Math.max(
-            4,
-            isRotated && item.fontSizePt > 0 ? item.fontSizePt : item.height
-          );
-          const targetWidthPt =
-            item.rawWidth > 0 ? item.rawWidth : item.width > 0 ? item.width : 0;
-
-          let scaleX = 1;
-          let measuredWidth = 0;
-          if (measureCtx) {
-            const fontSpec = `${fontHeight}px sans-serif`;
-            if (fontSpec !== lastMeasureFont) {
-              measureCtx.font = fontSpec;
-              lastMeasureFont = fontSpec;
-            }
-            if (targetWidthPt > 0) {
-              measuredWidth = measureCtx.measureText(item.str).width;
-              if (measuredWidth > 0.5) {
-                scaleX = targetWidthPt / measuredWidth;
-              }
-            }
-          }
-
-          const clampedScaleX = Math.max(0.2, Math.min(12, scaleX));
-          const renderedWidthPt =
-            targetWidthPt > 0
-              ? targetWidthPt
-              : measureCtx
-              ? (measuredWidth || measureCtx.measureText(item.str).width) * clampedScaleX
-              : item.str.length * fontHeight * 0.52;
-
-          nextSpans.push({
-            key: `span-${pageNumber}-${idx}`,
-            itemIdx: idx,
-            str: item.str,
-            leftPct: (item.x / pageW) * 100,
-            topPct: ((item.y - (isRotated ? fontHeight : fontHeight * 0.85)) / pageH) * 100,
-            fontSizePt: fontHeight,
-            scaleX: clampedScaleX,
-            angleDeg,
-            widthPct: (renderedWidthPt / pageW) * 100,
-            hasEOL: item.hasEOL,
-          });
-        }
-
-        setTextSpans(nextSpans);
+        setTextSpans(buildTextSpansFromHubData(hubData, pageNumber));
 
         // Triage & size-gated background raster line detection (auto-run only <= 9" x 14.5")
         if (!page && (hubData.hasNativeText || isDesktopPdfiumActiveForDoc(docKey, docRevision))) {
@@ -13203,10 +13660,34 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           bottom: Math.min(baseSize.height, Math.max(drawDraft.startYPt, drawDraft.curYPt)),
         };
         const dragMode = drawDraft.mode;
+        const clickStartXPt = drawDraft.startXPt;
+        const clickStartYPt = drawDraft.startYPt;
         setDrawDraft(null);
 
         const boxWidthPx = (rectPt.right - rectPt.left) * scale;
         const boxHeightPx = (rectPt.bottom - rectPt.top) * scale;
+        const dragDistPx = Math.hypot(boxWidthPx, boxHeightPx);
+        if (dragDistPx < 4) {
+          const curSel = columnSelectionRef.current;
+          if (
+            curSel &&
+            curSel.pageNumber === pageNumber &&
+            curSel.mode === 'single' &&
+            curSel.columns.length === 1 &&
+            columnSelectMode !== 'multi'
+          ) {
+            const r = curSel.columns[0].rectPt;
+            const clickedOutsideBox =
+              clickStartXPt < r.left ||
+              clickStartXPt > r.right ||
+              clickStartYPt < r.top ||
+              clickStartYPt > r.bottom;
+            if (clickedOutsideBox) {
+              onChangeColumnSelection?.(null);
+            }
+          }
+          return;
+        }
         if (boxWidthPx <= 6 || boxHeightPx <= 6) {
           return;
         }
@@ -13260,22 +13741,22 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             baseSize.height,
             includeTextAnnots
           );
+          const persistedCopyOpts = getColumnCopyOptions();
 
           if (dragMode === 'single') {
             const box = extractColumnBoxFromRect(atoms, rectPt);
-            const prevSel = columnSelectionRef.current;
             const nextSelection: ColumnSelectionState = {
               pageNumber,
               mode: 'single',
               columns: [box],
               compareOpen: false,
-              cleanNumbers: prevSel ? prevSel.cleanNumbers : true,
-              keepBlankRows: prevSel ? prevSel.keepBlankRows : false,
+              cleanNumbers: persistedCopyOpts.cleanEnabled,
+              keepBlankRows: persistedCopyOpts.lineHandling === 'blanks',
               manualEdits: {},
               dismissedBlankKeys: {},
               lastSplitGroup: null,
             };
-            const immediateGrid = buildAlignedColumnGrid(nextSelection);
+            const immediateGrid = buildAlignedColumnGrid(nextSelection, persistedCopyOpts);
             const hasNonEmptyText =
               immediateGrid.rowCount > 0 && buildPlainExcelTsv(immediateGrid).trim().length > 0;
             onChangeColumnSelection?.(nextSelection);
@@ -13303,8 +13784,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               mode: 'multi',
               columns: [...existingCols, ...newBoxes],
               compareOpen: true,
-              cleanNumbers: prevSel ? prevSel.cleanNumbers : true,
-              keepBlankRows: prevSel ? prevSel.keepBlankRows : false,
+              cleanNumbers: persistedCopyOpts.cleanEnabled,
+              keepBlankRows: persistedCopyOpts.lineHandling === 'blanks',
               manualEdits: samePagePrev ? samePagePrev.manualEdits : {},
               dismissedBlankKeys: samePagePrev ? samePagePrev.dismissedBlankKeys : {},
               lastSplitGroup:
@@ -13317,7 +13798,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   : samePagePrev?.lastSplitGroup ?? null,
             };
 
-            const immediateGrid = buildAlignedColumnGrid(nextSelection);
+            const immediateGrid = buildAlignedColumnGrid(nextSelection, persistedCopyOpts);
             const hasNonEmptyText =
               newBoxes.some((b) => b.rows.some((r) => r.rawText.trim().length > 0)) &&
               immediateGrid.rowCount > 0 &&
@@ -13844,18 +14325,53 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   ]);
 
   const [autoCopyNonce, setAutoCopyNonce] = useState<number>(0);
-  const [isTextSelectOverText, setIsTextSelectOverText] = useState<boolean>(false);
+  const [textSelectHitZone, setTextSelectHitZone] = useState<'direct' | 'near' | 'none'>('none');
+  const [nearTextHintVisible, setNearTextHintVisible] = useState<boolean>(false);
+  const [nearTextHintPos, setNearTextHintPos] = useState<{ x: number; y: number } | null>(null);
+  const nearTextHintTimerRef = useRef<number | null>(null);
+  const nearTextHintClientRef = useRef<{ x: number; y: number } | null>(null);
+
+  const hideNearTextHint = useCallback(() => {
+    if (nearTextHintTimerRef.current !== null) {
+      window.clearTimeout(nearTextHintTimerRef.current);
+      nearTextHintTimerRef.current = null;
+    }
+    nearTextHintClientRef.current = null;
+    setNearTextHintVisible((prev) => (prev ? false : prev));
+  }, []);
+
+  useEffect(() => {
+    if (activeTool !== 'text-select' || columnSelectMode !== 'none' || altPressed || drawDraft) {
+      hideNearTextHint();
+    }
+  }, [activeTool, columnSelectMode, altPressed, drawDraft, hideNearTextHint]);
+
+  useEffect(() => {
+    return () => {
+      if (nearTextHintTimerRef.current !== null) {
+        window.clearTimeout(nearTextHintTimerRef.current);
+        nearTextHintTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const hitTestSelectableTextAt = useCallback(
-    (clientX: number, clientY: number, targetEl: HTMLElement | null): boolean => {
+    (
+      clientX: number,
+      clientY: number,
+      targetEl: HTMLElement | null
+    ): 'direct' | 'near' | 'none' => {
       if (targetEl?.closest('.pdf-text-layer span[data-text-span]')) {
-        return true;
+        return 'direct';
       }
       if (textSelectIncludeTextAnnots && targetEl?.closest('[contenteditable]')) {
-        return true;
+        return 'direct';
       }
 
       const { xPt, yPt } = clientToPt(clientX, clientY);
+      const nearBufferPt = 14 / Math.max(0.1, scale);
+      let isNear = false;
+
       const hubData = getPageUniversalData(docKey, docRevision, pageNumber);
       const textItems = hubData?.textItems;
       if (textItems && textItems.length > 0) {
@@ -13869,17 +14385,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             item.rawWidth > 0
               ? item.rawWidth
               : Math.max(2, item.str.length * fontHeight * 0.52);
+          const rawRight = rawLeft + totalWidth;
           const bottom = rawTop + fontHeight * 1.05;
-          // Slight natural horizontal & vertical padding so gaps between words don't flicker
-          const padX = Math.max(4.5, fontHeight * 0.5);
-          const padY = Math.max(2, fontHeight * 0.22);
+          const directPadX = Math.max(2, fontHeight * 0.25);
+          const directPadY = Math.max(1.5, fontHeight * 0.15);
           if (
-            xPt >= rawLeft - padX &&
-            xPt <= rawLeft + totalWidth + padX &&
-            yPt >= rawTop - padY &&
-            yPt <= bottom + padY
+            xPt >= rawLeft - directPadX &&
+            xPt <= rawRight + directPadX &&
+            yPt >= rawTop - directPadY &&
+            yPt <= bottom + directPadY
           ) {
-            return true;
+            return 'direct';
+          }
+          if (
+            !isNear &&
+            xPt >= rawLeft - nearBufferPt &&
+            xPt <= rawRight + nearBufferPt &&
+            yPt >= rawTop - nearBufferPt &&
+            yPt <= bottom + nearBufferPt
+          ) {
+            isNear = true;
           }
         }
       }
@@ -13891,15 +14416,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const top = b.y * baseSize.height;
         const width = Math.max(2, b.width * baseSize.width);
         const height = Math.max(4, b.height * baseSize.height);
-        const padX = Math.max(4.5, height * 0.5);
-        const padY = Math.max(2, height * 0.22);
+        const right = left + width;
+        const bottom = top + height;
+        const directPadX = Math.max(2, height * 0.25);
+        const directPadY = Math.max(1.5, height * 0.15);
         if (
-          xPt >= left - padX &&
-          xPt <= left + width + padX &&
-          yPt >= top - padY &&
-          yPt <= top + height + padY
+          xPt >= left - directPadX &&
+          xPt <= right + directPadX &&
+          yPt >= top - directPadY &&
+          yPt <= bottom + directPadY
         ) {
-          return true;
+          return 'direct';
+        }
+        if (
+          !isNear &&
+          xPt >= left - nearBufferPt &&
+          xPt <= right + nearBufferPt &&
+          yPt >= top - nearBufferPt &&
+          yPt <= bottom + nearBufferPt
+        ) {
+          isNear = true;
         }
       }
 
@@ -13914,10 +14450,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           if (!rawText.trim()) continue;
           const left = annot.x * baseSize.width;
           const top = annot.y * baseSize.height;
-          const width = Math.max(4, annot.width * baseSize.width);
-          const height = Math.max(4, annot.height * baseSize.height);
-          if (xPt >= left - 3 && xPt <= left + width + 3 && yPt >= top - 2 && yPt <= top + height + 2) {
-            return true;
+          const right = left + Math.max(4, annot.width * baseSize.width);
+          const bottom = top + Math.max(4, annot.height * baseSize.height);
+          if (xPt >= left - 2 && xPt <= right + 2 && yPt >= top - 1.5 && yPt <= bottom + 1.5) {
+            return 'direct';
+          }
+          if (
+            !isNear &&
+            xPt >= left - nearBufferPt &&
+            xPt <= right + nearBufferPt &&
+            yPt >= top - nearBufferPt &&
+            yPt <= bottom + nearBufferPt
+          ) {
+            isNear = true;
           }
         }
       }
@@ -13927,20 +14472,30 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         for (let i = 0; i < spans.length; i++) {
           const r = spans[i].getBoundingClientRect();
           if (
-            clientX >= r.left - 6 &&
-            clientX <= r.right + 6 &&
-            clientY >= r.top - 3 &&
-            clientY <= r.bottom + 3
+            clientX >= r.left - 2 &&
+            clientX <= r.right + 2 &&
+            clientY >= r.top - 1.5 &&
+            clientY <= r.bottom + 1.5
           ) {
-            return true;
+            return 'direct';
+          }
+          if (
+            !isNear &&
+            clientX >= r.left - 14 &&
+            clientX <= r.right + 14 &&
+            clientY >= r.top - 14 &&
+            clientY <= r.bottom + 14
+          ) {
+            isNear = true;
           }
         }
       }
 
-      return false;
+      return isNear ? 'near' : 'none';
     },
     [
       clientToPt,
+      scale,
       docKey,
       docRevision,
       pageNumber,
@@ -13952,8 +14507,40 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     ]
   );
 
+  const updateNearTextHintForHover = useCallback(
+    (zone: 'direct' | 'near' | 'none', clientX: number, clientY: number, targetEl: HTMLElement | null) => {
+      if (
+        zone !== 'near' ||
+        activeTool !== 'text-select' ||
+        columnSelectMode !== 'none' ||
+        altPressed ||
+        drawDraft ||
+        Boolean(targetEl?.closest('[data-column-selection-overlay]'))
+      ) {
+        hideNearTextHint();
+        return;
+      }
+
+      nearTextHintClientRef.current = { x: clientX, y: clientY };
+      if (nearTextHintVisible) {
+        setNearTextHintPos({ x: clientX, y: clientY });
+      } else if (nearTextHintTimerRef.current === null) {
+        nearTextHintTimerRef.current = window.setTimeout(() => {
+          nearTextHintTimerRef.current = null;
+          const pos = nearTextHintClientRef.current;
+          if (!pos) return;
+          setNearTextHintPos(pos);
+          setNearTextHintVisible(true);
+        }, 150);
+      }
+    },
+    [activeTool, columnSelectMode, altPressed, drawDraft, nearTextHintVisible, hideNearTextHint]
+  );
+
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
+
+    hideNearTextHint();
 
     if (focusedFillFormFieldId) {
       onChangeFocusedFillFormFieldId?.(null);
@@ -13991,10 +14578,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
     if (activeTool === 'text-select') {
       const targetEl = e.target as HTMLElement | null;
-      const overSelectableText =
+      const hitZone: 'direct' | 'near' | 'none' =
         columnSelectMode === 'none' && !e.altKey
           ? hitTestSelectableTextAt(e.clientX, e.clientY, targetEl)
-          : false;
+          : 'none';
+      const overSelectableText = hitZone !== 'none';
       const effectiveColumnMode: 'none' | 'single' | 'multi' =
         columnSelectMode !== 'none'
           ? columnSelectMode
@@ -14004,7 +14592,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       if (effectiveColumnMode !== 'none') {
         e.preventDefault();
         e.stopPropagation();
-        setIsTextSelectOverText(false);
+        setTextSelectHitZone('none');
         window.getSelection()?.removeAllRanges();
         if (selectedAnnotationIds.length > 0) {
           onSelectAnnotations([]);
@@ -14020,7 +14608,45 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         });
         return;
       }
-      setIsTextSelectOverText(true);
+
+      // Single-click dismiss when clicking on/near text outside an active single-box Area Selection
+      const curSel = columnSelectionRef.current;
+      if (
+        curSel &&
+        curSel.pageNumber === pageNumber &&
+        curSel.mode === 'single' &&
+        curSel.columns.length === 1 &&
+        columnSelectMode !== 'multi' &&
+        !targetEl?.closest('[data-column-selection-overlay]')
+      ) {
+        const boxRect = curSel.columns[0].rectPt;
+        const clickedOutsideBox =
+          xPt < boxRect.left ||
+          xPt > boxRect.right ||
+          yPt < boxRect.top ||
+          yPt > boxRect.bottom;
+        if (clickedOutsideBox) {
+          const downClientX = e.clientX;
+          const downClientY = e.clientY;
+          const onPointerUpDismiss = (upEv: PointerEvent) => {
+            const dist = Math.hypot(upEv.clientX - downClientX, upEv.clientY - downClientY);
+            if (dist < 4) {
+              const latest = columnSelectionRef.current;
+              if (
+                latest &&
+                latest.pageNumber === pageNumber &&
+                latest.mode === 'single' &&
+                latest.columns.length === 1
+              ) {
+                onChangeColumnSelection?.(null);
+              }
+            }
+          };
+          window.addEventListener('pointerup', onPointerUpDismiss, { once: true });
+        }
+      }
+
+      setTextSelectHitZone(hitZone);
       return;
     }
 
@@ -14654,7 +15280,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         return {
           ...col,
           rows: col.rows.map((oldRow, rIdx) => {
-            const fresh = reextracted.rows[rIdx];
+            const fresh = reextracted.rows[rIdx] as ColumnExtractedRowWithAtoms;
+            const oldWithAtoms = oldRow as ColumnExtractedRowWithAtoms;
             const nextFam = fresh.fontFamily || oldRow.fontFamily;
             const nextSize = fresh.fontSizePt ?? oldRow.fontSizePt;
             const nextBold = Boolean(fresh.isBold || oldRow.isBold);
@@ -14669,14 +15296,24 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             ) {
               changed = true;
             }
-            return {
+            const nextRow: ColumnExtractedRowWithAtoms = {
               ...oldRow,
               ...(nextFam ? { fontFamily: nextFam } : {}),
               ...(nextSize !== undefined ? { fontSizePt: nextSize } : {}),
               ...(nextBold ? { isBold: true } : {}),
               ...(nextItalic ? { isItalic: true } : {}),
               ...(nextColor ? { color: nextColor } : {}),
+              ...(fresh.capturedAtoms ?? oldWithAtoms.capturedAtoms
+                ? { capturedAtoms: fresh.capturedAtoms ?? oldWithAtoms.capturedAtoms }
+                : {}),
+              ...((fresh.leftPt ?? oldWithAtoms.leftPt) !== undefined
+                ? { leftPt: fresh.leftPt ?? oldWithAtoms.leftPt }
+                : {}),
+              ...((fresh.rightPt ?? oldWithAtoms.rightPt) !== undefined
+                ? { rightPt: fresh.rightPt ?? oldWithAtoms.rightPt }
+                : {}),
             };
+            return nextRow;
           }),
         };
       }
@@ -14716,13 +15353,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   }, [textSelectCopyFormat, columnSelection?.pageNumber, pageNumber, hydrateSelectionRichStyles]);
 
   const handleCopyRichColumnSelection = useCallback(
-    async (options?: { silentToast?: boolean }): Promise<boolean> => {
+    async (options?: {
+      silentToast?: boolean;
+      copyOptions?: ColumnCopyOptions;
+    }): Promise<boolean> => {
       const hydratedSelection = await hydrateSelectionRichStyles();
       if (!hydratedSelection || hydratedSelection.columns.length === 0) {
         return false;
       }
 
-      const richGrid = buildAlignedColumnGrid(hydratedSelection);
+      const richGrid = buildAlignedColumnGrid(hydratedSelection, options?.copyOptions);
       const res = await copyColumnSelectionToClipboard(richGrid, 'rich');
       if (!res.ok) {
         if (!options?.silentToast) {
@@ -15157,7 +15797,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     inspectorPickActive || pendingCursorPaste || isColumnSelectArmed
       ? 'cursor-crosshair'
       : activeTool === 'text-select'
-      ? isTextSelectOverText
+      ? textSelectHitZone !== 'none'
         ? 'cursor-text'
         : 'cursor-crosshair'
       : activeTool === 'highlight'
@@ -15280,14 +15920,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           !drawDraft &&
           (e.buttons & 1) === 0
         ) {
-          const over = hitTestSelectableTextAt(
-            e.clientX,
-            e.clientY,
-            e.target as HTMLElement | null
-          );
-          if (over !== isTextSelectOverText) {
-            setIsTextSelectOverText(over);
+          const targetEl = e.target as HTMLElement | null;
+          const zone = hitTestSelectableTextAt(e.clientX, e.clientY, targetEl);
+          if (zone !== textSelectHitZone) {
+            setTextSelectHitZone(zone);
           }
+          updateNearTextHintForHover(zone, e.clientX, e.clientY, targetEl);
         }
       }}
       onPointerMove={(e) => {
@@ -15299,14 +15937,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           !drawDraft &&
           (e.buttons & 1) === 0
         ) {
-          const over = hitTestSelectableTextAt(
-            e.clientX,
-            e.clientY,
-            e.target as HTMLElement | null
-          );
-          if (over !== isTextSelectOverText) {
-            setIsTextSelectOverText(over);
+          const targetEl = e.target as HTMLElement | null;
+          const zone = hitTestSelectableTextAt(e.clientX, e.clientY, targetEl);
+          if (zone !== textSelectHitZone) {
+            setTextSelectHitZone(zone);
           }
+          updateNearTextHintForHover(zone, e.clientX, e.clientY, targetEl);
+        } else {
+          hideNearTextHint();
         }
         if (
           (isHoverSnapTool(activeTool) || Boolean(pendingCursorPaste)) &&
@@ -15350,8 +15988,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }}
       onPointerLeave={() => {
         cancelHandTextHover(!isTextSelectingInHandRef.current);
-        if (isTextSelectOverText) {
-          setIsTextSelectOverText(false);
+        hideNearTextHint();
+        if (textSelectHitZone !== 'none') {
+          setTextSelectHitZone('none');
         }
         if (cursorMoveRafRef.current !== null) {
           cancelAnimationFrame(cursorMoveRafRef.current);
@@ -21652,6 +22291,27 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           onBeginTabOrderEdit={onBeginAnnotationEdit}
         />
       )}
+      {nearTextHintVisible &&
+        nearTextHintPos &&
+        activeTool === 'text-select' &&
+        columnSelectMode === 'none' &&
+        !altPressed &&
+        !drawDraft && (
+          <div
+            style={{
+              left: `${Math.min(window.innerWidth - 170, Math.max(8, nearTextHintPos.x + 14))}px`,
+              top: `${Math.min(window.innerHeight - 32, Math.max(8, nearTextHintPos.y + 14))}px`,
+              zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 120,
+            }}
+            className="fixed pointer-events-none select-none whitespace-nowrap bg-slate-900/85 text-white text-[10.5px] px-2 py-0.5 rounded shadow-sm"
+          >
+            Hold{' '}
+            <kbd className="px-1 py-[0.5px] mx-0.5 rounded bg-white/20 font-sans text-[10px] font-semibold">
+              Alt
+            </kbd>{' '}
+            for Area Select
+          </div>
+        )}
     </div>
   );
 };

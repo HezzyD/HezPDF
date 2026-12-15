@@ -556,11 +556,6 @@ async function tryRunNativeWinRtOcr(params: {
       Math.min(safeH - yPx, Number.isFinite(line.height) ? line.height : 1)
     );
 
-    const xPt = Math.max(0, Math.min(safePageW, xPx * scaleX));
-    const yPt = Math.max(0, Math.min(safePageH, yPx * scaleY));
-    const widthPt = Math.max(0.5, Math.min(safePageW - xPt, widthPx * scaleX));
-    const heightPt = Math.max(0.5, Math.min(safePageH - yPt, heightPx * scaleY));
-
     const mappedWords: NativeWinRtOcrMappedWord[] = [];
     if (Array.isArray(line.words)) {
       for (let wIdx = 0; wIdx < line.words.length; wIdx++) {
@@ -595,40 +590,133 @@ async function tryRunNativeWinRtOcr(params: {
       }
     }
 
-    const lineIndex = mappedLines.length;
-    mappedLines.push({
-      text: cleanText,
-      xPx,
-      yPx,
-      widthPx,
-      heightPx,
-      xPt,
-      yPt,
-      widthPt,
-      heightPt,
-      confidence: NATIVE_WINRT_DEFAULT_CONFIDENCE,
-      lineIndex,
-      words: mappedWords,
-    });
+    const wordSegments: NativeWinRtOcrMappedWord[][] = [];
+    if (mappedWords.length > 1) {
+      const sortedWords = [...mappedWords].sort((a, b) => a.xPx - b.xPx || a.yPx - b.yPx);
+      const wordMinX = sortedWords[0].xPx;
+      const wordMaxX = sortedWords.reduce((mx, w) => Math.max(mx, w.xPx + w.widthPx), 0);
+      const wordMinY = sortedWords.reduce((mn, w) => Math.min(mn, w.yPx), Infinity);
+      const wordMaxY = sortedWords.reduce((mx, w) => Math.max(mx, w.yPx + w.heightPx), 0);
+      const horizontalSpan = Math.max(1, wordMaxX - wordMinX);
+      const verticalSpan = Math.max(1, wordMaxY - wordMinY);
 
-    const normX = Math.max(0, Math.min(1, xPt / safePageW));
-    const normY = Math.max(0, Math.min(1, yPt / safePageH));
-    const normW = Math.max(0.002, Math.min(1 - normX, widthPt / safePageW));
-    const normH = Math.max(0.004, Math.min(1 - normY, heightPt / safePageH));
+      if (horizontalSpan >= verticalSpan * 0.7) {
+        const heights = sortedWords.map((w) => w.heightPx).sort((a, b) => a - b);
+        const medianWordH = heights[Math.floor(heights.length * 0.5)] || heightPx;
+        const splitRefH = Math.max(4, Math.min(heightPx, medianWordH * 1.25));
+        const wordGapThresholdPx = splitRefH * 2.5;
+        const majorColumnBreakPx = Math.max(splitRefH * 2.1, safeW * 0.08);
 
-    blocks.push({
-      id: `winrt-${pageNumber}-${lineIndex}-${Math.random().toString(36).slice(2, 6)}`,
-      pageNumber,
-      text: cleanText,
-      x: normX,
-      y: normY,
-      width: normW,
-      height: normH,
-      confidence: NATIVE_WINRT_DEFAULT_CONFIDENCE,
-      angleDeg: 0,
-      source: 'tauri-native',
-      lineIndex,
-    });
+        let currentSeg: NativeWinRtOcrMappedWord[] = [sortedWords[0]];
+        for (let wIdx = 1; wIdx < sortedWords.length; wIdx++) {
+          const prevW = sortedWords[wIdx - 1];
+          const curW = sortedWords[wIdx];
+          const gapPx = curW.xPx - (prevW.xPx + prevW.widthPx);
+          const prevCy = prevW.yPx + prevW.heightPx * 0.5;
+          const curCy = curW.yPx + curW.heightPx * 0.5;
+          const isColumnBreak =
+            gapPx > wordGapThresholdPx ||
+            (widthPx > splitRefH * 8 && gapPx > majorColumnBreakPx) ||
+            (Math.abs(curCy - prevCy) > splitRefH * 1.15 && gapPx > splitRefH * 1.5);
+
+          if (isColumnBreak) {
+            wordSegments.push(currentSeg);
+            currentSeg = [curW];
+          } else {
+            currentSeg.push(curW);
+          }
+        }
+        wordSegments.push(currentSeg);
+      } else {
+        wordSegments.push(mappedWords);
+      }
+    } else if (mappedWords.length === 1) {
+      wordSegments.push(mappedWords);
+    }
+
+    const emitSegment = (
+      segText: string,
+      segXPx: number,
+      segYPx: number,
+      segWPx: number,
+      segHPx: number,
+      segWords: NativeWinRtOcrMappedWord[]
+    ) => {
+      const trimmedSegText = segText.trim().replace(/\s+/g, ' ');
+      if (!trimmedSegText) return;
+
+      const segXPt = Math.max(0, Math.min(safePageW, segXPx * scaleX));
+      const segYPt = Math.max(0, Math.min(safePageH, segYPx * scaleY));
+      const segWPt = Math.max(0.5, Math.min(safePageW - segXPt, segWPx * scaleX));
+      const segHPt = Math.max(0.5, Math.min(safePageH - segYPt, segHPx * scaleY));
+
+      const lineIndex = mappedLines.length;
+      mappedLines.push({
+        text: trimmedSegText,
+        xPx: segXPx,
+        yPx: segYPx,
+        widthPx: segWPx,
+        heightPx: segHPx,
+        xPt: segXPt,
+        yPt: segYPt,
+        widthPt: segWPt,
+        heightPt: segHPt,
+        confidence: NATIVE_WINRT_DEFAULT_CONFIDENCE,
+        lineIndex,
+        words: segWords,
+      });
+
+      const normX = Math.max(0, Math.min(1, segXPt / safePageW));
+      const normY = Math.max(0, Math.min(1, segYPt / safePageH));
+      const normW = Math.max(0.002, Math.min(1 - normX, segWPt / safePageW));
+      const normH = Math.max(0.004, Math.min(1 - normY, segHPt / safePageH));
+
+      blocks.push({
+        id: `winrt-${pageNumber}-${lineIndex}-${Math.random().toString(36).slice(2, 6)}`,
+        pageNumber,
+        text: trimmedSegText,
+        x: normX,
+        y: normY,
+        width: normW,
+        height: normH,
+        confidence: NATIVE_WINRT_DEFAULT_CONFIDENCE,
+        angleDeg: 0,
+        source: 'tauri-native',
+        lineIndex,
+      });
+    };
+
+    if (wordSegments.length > 1) {
+      for (let sIdx = 0; sIdx < wordSegments.length; sIdx++) {
+        const seg = wordSegments[sIdx];
+        let segMinX = Infinity;
+        let segMinY = Infinity;
+        let segMaxX = -Infinity;
+        let segMaxY = -Infinity;
+        const parts: string[] = [];
+        for (let wIdx = 0; wIdx < seg.length; wIdx++) {
+          const w = seg[wIdx];
+          if (w.xPx < segMinX) segMinX = w.xPx;
+          if (w.yPx < segMinY) segMinY = w.yPx;
+          if (w.xPx + w.widthPx > segMaxX) segMaxX = w.xPx + w.widthPx;
+          if (w.yPx + w.heightPx > segMaxY) segMaxY = w.yPx + w.heightPx;
+          parts.push(w.text);
+        }
+        const segXPx = Math.max(0, Math.min(safeW, Number.isFinite(segMinX) ? segMinX : xPx));
+        const segYPx = Math.max(0, Math.min(safeH, Number.isFinite(segMinY) ? segMinY : yPx));
+        const segWPx = Math.max(
+          1,
+          Math.min(safeW - segXPx, Number.isFinite(segMaxX) ? segMaxX - segXPx : widthPx)
+        );
+        const segHPx = Math.max(
+          1,
+          Math.min(safeH - segYPx, Number.isFinite(segMaxY) ? segMaxY - segYPx : heightPx)
+        );
+        emitSegment(parts.join(' '), segXPx, segYPx, segWPx, segHPx, seg);
+      }
+    } else {
+      emitSegment(cleanText, xPx, yPx, widthPx, heightPx, mappedWords);
+    }
   }
 
   if (mappedLines.length === 0) {

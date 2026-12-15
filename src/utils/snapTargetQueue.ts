@@ -8,6 +8,7 @@ import {
   getPageUniversalData,
   getSharedOperatorList,
   setCachedPageHasImages,
+  setPageVerticalBarrierLines,
 } from './pageDataHub';
 
 const DEFAULT_MAX_RAM_PAGES_PER_DOC = 12;
@@ -645,6 +646,20 @@ async function drainNextTask(): Promise<void> {
     }
 
     if (!next.cancelled) {
+      if (extracted.vectorLines.length > 0) {
+        const verticalBarriers = [];
+        for (let i = 0; i < extracted.vectorLines.length; i++) {
+          const vl = extracted.vectorLines[i];
+          if (vl.orientation !== 'v') continue;
+          const y1 = Math.min(vl.startPt, vl.endPt);
+          const y2 = Math.max(vl.startPt, vl.endPt);
+          if (y2 - y1 < 8) continue;
+          verticalBarriers.push({ x: vl.posPt, y1, y2 });
+        }
+        if (verticalBarriers.length > 0) {
+          setPageVerticalBarrierLines(next.docKey, next.revision, next.pageNumber, verticalBarriers);
+        }
+      }
       setCacheEntry(next.key, next.docKey, next.revision, next.pageNumber, extracted);
       next.resolve(extracted);
     } else {
