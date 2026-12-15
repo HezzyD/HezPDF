@@ -339,6 +339,7 @@ import {
   type DesktopHardwareInfo,
   type DesktopOpenedFile,
   type DesktopRenderEngineStatus,
+  type NativeDialogOverlayState,
   dirnameFromPath,
   getDesktopBridge,
   startCurrentWindowDragging,
@@ -9934,22 +9935,28 @@ export default function App() {
     void desktop.reportOpenFiles(paths);
   }, [docTabs]);
 
+  const [nativeDialogOverlay, setNativeDialogOverlay] = useState<NativeDialogOverlayState>(null);
+
   // Open File trigger: uses native desktop dialog when available, else hidden <input type="file">
   const handleTriggerOpenFile = async () => {
     const desktop = getDesktopBridge();
     if (desktop?.openFileDialog) {
       const activeTab = docTabsRef.current.find((t) => t.id === activeDocTabIdRef.current);
+      setNativeDialogOverlay({ kind: 'open', phase: 'picking' });
       try {
         const picked = await desktop.openFileDialog({
           multiple: true,
           defaultDir: dirnameFromPath(activeTab?.filePath),
         });
+        setNativeDialogOverlay(null);
         if (picked && picked.length > 0) {
           await handleOpenDesktopFiles(picked, 'import');
         }
       } catch (err) {
         console.error('Desktop openFileDialog failed:', err);
         showToast('Failed to open file dialog.');
+      } finally {
+        setNativeDialogOverlay(null);
       }
       return;
     }
@@ -10075,6 +10082,7 @@ export default function App() {
     persistTabFilePath,
     markTabClean,
     awaitTabSanitizationIfPending,
+    setNativeDialogOverlay,
     showToast,
   });
 
@@ -11321,6 +11329,7 @@ export default function App() {
     markTabClean,
     triggerDownload,
     buildExportDiagnosticReport,
+    setNativeDialogOverlay,
   });
 
   // Annotations CRUD + Smart Contextual Ribbon Flow
@@ -16644,6 +16653,44 @@ export default function App() {
           );
         })()}
       <UiSnapSeamOverlay />
+      {nativeDialogOverlay &&
+        createPortal(
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed inset-0 z-[9999] bg-slate-900/35 backdrop-blur-[2px] flex items-center justify-center select-none"
+          >
+            <div className="w-full max-w-sm mx-4 rounded-xl border border-slate-200/90 bg-white/95 shadow-2xl px-6 py-5 text-center">
+              {nativeDialogOverlay.phase === 'writing' ? (
+                <>
+                  <Loader2 className="w-5 h-5 text-indigo-600 animate-spin mx-auto mb-2.5" />
+                  <div className="text-sm font-semibold text-slate-900">Finishing save…</div>
+                  <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                    Writing your PDF to disk.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="text-sm font-semibold text-slate-900">
+                    {nativeDialogOverlay.kind === 'save-as'
+                      ? 'Save As window is open'
+                      : nativeDialogOverlay.kind === 'open'
+                      ? 'Open File window is open'
+                      : 'Select Folder window is open'}
+                  </div>
+                  <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                    {nativeDialogOverlay.kind === 'save-as'
+                      ? 'Choose where to save your PDF, or close the Save As window to return to HezPDF.'
+                      : nativeDialogOverlay.kind === 'open'
+                      ? 'Select a PDF to open, or close the Open window to return to HezPDF.'
+                      : 'Choose a folder, or close the folder dialog to return to HezPDF.'}
+                  </p>
+                </>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
       </div>
     </OverlayStackProvider>
   );

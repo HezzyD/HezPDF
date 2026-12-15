@@ -207,6 +207,11 @@ export interface DesktopPageVectorLinesResult {
   vectorLines: DesktopVectorLine[];
 }
 
+export type NativeDialogOverlayState = {
+  kind: 'open' | 'save-as' | 'folder';
+  phase: 'picking' | 'writing';
+} | null;
+
 export interface HezPdfDesktopBridge {
   isDesktop: true;
   platform?: 'windows' | 'macos' | 'linux';
@@ -223,6 +228,10 @@ export interface HezPdfDesktopBridge {
     defaultDir?: string;
     bytes: Uint8Array;
   }) => Promise<{ path: string; name: string } | null>;
+  pickSavePathDialog?: (opts: {
+    defaultName: string;
+    defaultDir?: string;
+  }) => Promise<{ filePath: string; fileName: string } | null>;
   pickFolderDialog?: (options?: { defaultDir?: string; title?: string }) => Promise<string | null>;
   writeFilesToFolder?: (
     folderPath: string,

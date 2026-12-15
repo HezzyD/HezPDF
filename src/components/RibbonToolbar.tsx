@@ -10282,7 +10282,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   type="button"
                   title="Exit Form Mode and return to filling form fields (no forced save)"
                   onClick={() => onExitFormMode?.()}
-                  className="flex items-center gap-1.5 px-2 h-[19px] rounded bg-indigo-600 text-white hover:bg-indigo-700 active:bg-indigo-800 text-[10.5px] font-semibold leading-none whitespace-nowrap transition-colors cursor-pointer"
+                  className="flex items-center gap-1.5 px-2 h-[19px] rounded bg-blue-600 text-white hover:bg-blue-700 active:bg-blue-800 text-[10.5px] font-semibold leading-none whitespace-nowrap transition-colors cursor-pointer"
                 >
                   <ArrowLeft className="w-3 h-3 shrink-0" />
                   <span>Back to Fill Form</span>
@@ -10292,7 +10292,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   disabled={isBusy}
                   title="Save PDF with interactive AcroForm fields preserved so others can fill out the form"
                   onClick={() => onSaveFormForOthers?.()}
-                  className="flex items-center gap-1.5 px-2 h-[19px] rounded border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 hover:border-indigo-300 active:bg-indigo-200/80 disabled:opacity-40 text-[10.5px] font-semibold leading-none whitespace-nowrap transition-colors cursor-pointer"
+                  className="flex items-center gap-1.5 px-2 h-[19px] rounded bg-indigo-600 text-white hover:bg-indigo-700 active:bg-indigo-800 disabled:opacity-40 text-[10.5px] font-semibold leading-none whitespace-nowrap transition-colors cursor-pointer"
                 >
                   <Save className="w-3 h-3 shrink-0" />
                   <span>Save Form for Others</span>

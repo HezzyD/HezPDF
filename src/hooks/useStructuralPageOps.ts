@@ -82,6 +82,7 @@ import {
 import { clearPageDataHubRevision } from '../utils/pageDataHub';
 import {
   type DesktopOpenedFile,
+  type NativeDialogOverlayState,
   dirnameFromPath,
   getDesktopBridge,
 } from '../utils/desktopBridge';
@@ -245,6 +246,7 @@ export interface UseStructuralPageOpsParams {
       annotations: PdfAnnotation[];
     }
   ) => ExportDiagnosticReport;
+  setNativeDialogOverlay?: React.Dispatch<React.SetStateAction<NativeDialogOverlayState>>;
 }
 
 export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
@@ -339,6 +341,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     markTabClean,
     triggerDownload,
     buildExportDiagnosticReport,
+    setNativeDialogOverlay,
   } = params;
 
   const shiftAuxiliaryMetadataOnInsert = (
@@ -1584,10 +1587,16 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
 
       // Native desktop folder picker + batch file writer (progressive enhancement)
       if (desktop?.pickFolderDialog && desktop?.writeFilesToFolder) {
-        const folderPath = await desktop.pickFolderDialog({
-          defaultDir: dirnameFromPath(activeTab?.filePath),
-          title: 'Select Export Folder',
-        });
+        setNativeDialogOverlay?.({ kind: 'folder', phase: 'picking' });
+        let folderPath: string | null = null;
+        try {
+          folderPath = await desktop.pickFolderDialog({
+            defaultDir: dirnameFromPath(activeTab?.filePath),
+            title: 'Select Export Folder',
+          });
+        } finally {
+          setNativeDialogOverlay?.(null);
+        }
         if (!folderPath) {
           return { cancelled: true, exportedCount: 0, mode: 'tauri' };
         }
@@ -2317,11 +2326,17 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       let finalSavedName = outName;
       if (desktop?.saveFileAsDialog) {
         stepLogs.push(`[${new Date().toISOString()}] Opening native Save As dialog (${outName})`);
-        const savedResult = await desktop.saveFileAsDialog({
-          defaultName: outName,
-          defaultDir: dirnameFromPath(activeTab?.filePath),
-          bytes: outBytes,
-        });
+        setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+        let savedResult: { path: string; name: string } | null = null;
+        try {
+          savedResult = await desktop.saveFileAsDialog({
+            defaultName: outName,
+            defaultDir: dirnameFromPath(activeTab?.filePath),
+            bytes: outBytes,
+          });
+        } finally {
+          setNativeDialogOverlay?.(null);
+        }
         if (!savedResult) {
           return;
         }
