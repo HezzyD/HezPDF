@@ -1201,6 +1201,25 @@ export default function App() {
       return next;
     });
   }, []);
+  const [showNearTextAltHint, setShowNearTextAltHint] = useState<boolean>(() => {
+    try {
+      const stored = localStorage.getItem('hezpdf_show_near_text_alt_hint');
+      return stored === null ? true : stored !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const handleToggleShowNearTextAltHint = useCallback(() => {
+    setShowNearTextAltHint((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('hezpdf_show_near_text_alt_hint', String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
   const [textSelectCopyFormat, setTextSelectCopyFormat] = useState<TextSelectCopyFormat>(() => {
     try {
       const stored = localStorage.getItem('hezpdf_text_select_copy_format');
@@ -14967,6 +14986,8 @@ export default function App() {
         onSelectColumnMode={handleSelectColumnMode}
         textSelectIncludeTextAnnots={textSelectIncludeTextAnnots}
         onToggleTextSelectIncludeTextAnnots={handleToggleTextSelectIncludeTextAnnots}
+        showNearTextAltHint={showNearTextAltHint}
+        onToggleShowNearTextAltHint={handleToggleShowNearTextAltHint}
         textSelectCopyFormat={textSelectCopyFormat}
         onChangeTextSelectCopyFormat={handleChangeTextSelectCopyFormat}
         zoomMode={zoomMode}
@@ -15874,6 +15895,7 @@ export default function App() {
                                 onSelectColumnMode={handleSelectColumnMode}
                                 onColumnSelectionToast={showToast}
                                 textSelectIncludeTextAnnots={textSelectIncludeTextAnnots}
+                                showNearTextAltHint={showNearTextAltHint}
                                 textSelectCopyFormat={textSelectCopyFormat}
                                 onChangeTextSelectCopyFormat={handleChangeTextSelectCopyFormat}
                                 onHoveredAnnotChange={handleHoveredAnnotChange}
