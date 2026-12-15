@@ -160,6 +160,7 @@ export interface FormSavedTextPopupProps {
   savedTextEntries: SavedTextEntry[];
   recentFormValues: string[];
   savedSignatures?: PredefinedStamp[];
+  forceSignatureMode?: boolean;
   dropdownOptions?: FormChoiceOption[];
   currentDropdownValue?: string;
   onSelectDropdownOption?: (value: string) => void;
@@ -198,6 +199,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
       savedTextEntries,
       recentFormValues,
       savedSignatures = [],
+      forceSignatureMode = false,
       dropdownOptions,
       currentDropdownValue,
       onSelectDropdownOption,
@@ -245,7 +247,9 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
       [dropdownOptions, fieldMeta]
     );
 
-    const effectiveSigMode: FormFieldSignatureMode = preferSavedTextMode
+    const effectiveSigMode: FormFieldSignatureMode = forceSignatureMode
+      ? 'signature'
+      : preferSavedTextMode
       ? null
       : detectedSigMode;
 
@@ -563,11 +567,17 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
             setActiveNavIdx((prev) => (prev <= 0 ? navItems.length - 1 : prev - 1));
             return true;
           }
-          if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
-            if (activeNavIdx >= 0 && activeNavIdx < navItems.length) {
+          if ((e.key === 'Enter' || (!forceSignatureMode && e.key === 'Tab')) && !e.shiftKey) {
+            const targetIdx =
+              activeNavIdx >= 0 && activeNavIdx < navItems.length
+                ? activeNavIdx
+                : forceSignatureMode && e.key === 'Enter' && navItems.length > 0
+                ? 0
+                : -1;
+            if (targetIdx >= 0 && targetIdx < navItems.length) {
               e.preventDefault();
               e.stopPropagation();
-              const target = navItems[activeNavIdx];
+              const target = navItems[targetIdx];
               if (target.kind === 'signature' && target.signature) {
                 onStampSignature?.(target.signature);
               } else if (target.kind === 'dropdown-option') {
@@ -584,9 +594,10 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
               return true;
             }
           }
-          // In Signature / Initials mode, typing any printable key (or Backspace/Delete) dismisses
-          // the popup while letting the keystroke flow normally into the input field.
+          // In Signature / Initials mode on text fields, typing any printable key (or Backspace/Delete)
+          // dismisses the popup while letting the keystroke flow normally into the input field.
           if (
+            !forceSignatureMode &&
             (effectiveSigMode === 'signature' || effectiveSigMode === 'initials') &&
             !e.ctrlKey &&
             !e.metaKey &&
@@ -603,6 +614,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
         activeNavIdx,
         effectiveSigMode,
         fieldMeta,
+        forceSignatureMode,
         navItems,
         onDismiss,
         onInsertText,
@@ -1347,20 +1359,36 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
           {effectiveSigMode === 'signature' || effectiveSigMode === 'initials' ? (
             <>
               <div className="flex items-center gap-1 min-w-0">
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setPreferSavedTextMode(true);
-                  }}
-                  className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium text-slate-500 hover:text-blue-700 hover:bg-blue-50 transition-colors"
-                >
-                  <FileText className="w-3 h-3 shrink-0" />
-                  <span>Switch to saved text</span>
-                </button>
+                {forceSignatureMode ? (
+                  onOpenSignaturesModal && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenSignaturesModal();
+                      }}
+                      className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium text-slate-600 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+                    >
+                      <PenTool className="w-3 h-3 shrink-0" />
+                      <span>Manage signatures</span>
+                    </button>
+                  )
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPreferSavedTextMode(true);
+                    }}
+                    className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium text-slate-500 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+                  >
+                    <FileText className="w-3 h-3 shrink-0" />
+                    <span>Switch to saved text</span>
+                  </button>
+                )}
               </div>
               <span className="text-[10px] text-slate-400 truncate">
-                Type to enter text • Esc
+                {forceSignatureMode ? 'Click or Enter to sign • Esc' : 'Type to enter text • Esc'}
               </span>
             </>
           ) : (

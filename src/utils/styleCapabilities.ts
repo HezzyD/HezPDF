@@ -272,6 +272,17 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     fontSize: 11,
     textAlign: 'center',
   },
+  'form-signature': {
+    ...DEFAULT_STYLE,
+    strokeColor: 'transparent',
+    fillColor: 'transparent',
+    borderOpacity: 0,
+    fillOpacity: 0,
+    textColor: '#0F172A',
+    textOpacity: 1,
+    strokeWidth: 1,
+    fontSize: 11,
+  },
   signature: {
     ...DEFAULT_STYLE,
     strokeColor: 'transparent',
@@ -324,7 +335,8 @@ export type FormFieldToolKey =
   | 'form-radio'
   | 'form-dropdown'
   | 'form-listbox'
-  | 'form-button';
+  | 'form-button'
+  | 'form-signature';
 
 function makeLockedFormPreset(prefix: string, variant: 'clear' | 'gray-button'): FormatPreset {
   if (variant === 'gray-button') {
@@ -400,6 +412,7 @@ export const LOCKED_FORM_TOOL_PRESETS: Record<FormFieldToolKey, FormatPreset> = 
   'form-dropdown': makeLockedFormPreset('dropdown', 'clear'),
   'form-listbox': makeLockedFormPreset('listbox', 'clear'),
   'form-button': makeLockedFormPreset('button', 'gray-button'),
+  'form-signature': makeLockedFormPreset('signature', 'clear'),
 };
 
 export function getLockedPresetForTool(tool: ToolId | null | undefined): FormatPreset | null {
@@ -800,6 +813,7 @@ export const DEFAULT_TOOL_PRESETS: ToolPresetsMap = {
   'form-dropdown': makeFormFieldPresets('dropdown', 'form-dropdown'),
   'form-listbox': makeFormFieldPresets('listbox', 'form-listbox'),
   'form-button': makeFormFieldPresets('button', 'form-button'),
+  'form-signature': makeFormFieldPresets('signature', 'form-signature'),
   checkmark: makeLinePresets('check'),
   stamp: makeLinePresets('stamp'),
 };
@@ -875,6 +889,7 @@ export function formatToolOrTypeLabel(raw: string): string {
   if (raw === 'form-dropdown') return 'Dropdown';
   if (raw === 'form-listbox') return 'List Box';
   if (raw === 'form-button') return 'Button';
+  if (raw === 'form-signature') return 'Signature Field';
   if (raw === 'text-select') return 'Text Select';
   if (raw === 'annot-select') return 'Annot Select';
   if (raw === 'stamp') return 'Stamp';
@@ -891,7 +906,8 @@ export function isFormFieldType(type?: string | null): boolean {
     type === 'form-radio' ||
     type === 'form-dropdown' ||
     type === 'form-listbox' ||
-    type === 'form-button'
+    type === 'form-button' ||
+    type === 'form-signature'
   );
 }
 

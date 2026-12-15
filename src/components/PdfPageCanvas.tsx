@@ -13,6 +13,7 @@ import {
   Loader2,
   Lock,
   Minus,
+  PenTool,
   Plus,
   ScanText,
   Unlock,
@@ -514,6 +515,7 @@ const BOX_CREATION_TOOLS = new Set<ToolId>([
   'form-dropdown',
   'form-listbox',
   'form-button',
+  'form-signature',
   'snapshot',
 ]);
 
@@ -532,6 +534,7 @@ const FIRST_POINT_SNAP_HOVER_TOOLS = new Set<ToolId>([
   'form-dropdown',
   'form-listbox',
   'form-button',
+  'form-signature',
   'line',
   'arrow',
   'distance',
@@ -5127,8 +5130,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     const pageW = Math.max(1, baseSize.width);
     const pageH = Math.max(1, baseSize.height);
     for (const annot of pageAnnotations) {
-      if (annot.type !== 'form-textfield') continue;
-      if (annot.text && annot.text.trim().length > 0) continue;
+      const isEmptyTextField =
+        annot.type === 'form-textfield' && (!annot.text || annot.text.trim().length === 0);
+      const isUnsignedSigField =
+        annot.type === 'form-signature' && !annot.formField?.isSigned;
+      if (!isEmptyTextField && !isUnsignedSigField) continue;
       const ax1 = annot.x;
       const ay1 = annot.y;
       const ax2 = annot.x + annot.width;
@@ -5163,7 +5169,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       if (isFormMode && formModeOtherMarkupsMode === 'locked' && !isFormFieldType(annot.type)) {
         return true;
       }
-      if (!isFormMode && annot.type === 'form-textfield') {
+      if (!isFormMode && (annot.type === 'form-textfield' || annot.type === 'form-signature')) {
         const coveringSigs = coveringSignaturesByFieldId.get(annot.id);
         if (coveringSigs && coveringSigs.length > 0) {
           const isPointerOverCoveringSig =
@@ -10673,6 +10679,84 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         };
       }
 
+      if (tool === 'form-signature') {
+        const twSnap = solveSmartTypewriterSnap({
+          rawXPt,
+          rawYPt,
+          pageWidthPt: baseSize.width,
+          pageHeightPt: baseSize.height,
+          scale,
+          fontSizePt: 11,
+          fontFamily: activeStyle.fontFamily,
+          fontWeight: activeStyle.fontWeight,
+          fontStyle: activeStyle.fontStyle,
+          lineHeight: 1,
+          defaultTextAlign: 'left',
+          strokeWidth: effStrokeW,
+          borderPt: hasAuthorBorder && !isUnderlineBorder ? effStrokeW : 0,
+          targets: effectiveTargets,
+          useBaseline: true,
+          useBelowText: cfg.snapBelowText,
+          useTopOfText: cfg.snapTopOfText,
+          useLineSnap: true,
+          useHorizontalLines: cfg.snapHorizontalLines,
+          useCellCenter: cfg.snapCellCenter,
+          smartAlign: cfg.smartAlign,
+          proximity: snapProximity,
+          snapOffsetSettings,
+          visibleBoundsPt: getVisibleBoundsPt(),
+        });
+
+        let boxWidthPt = Math.min(180, Math.max(40, baseSize.width));
+        let boxHeightPt = 28;
+        let boxLeftPt = 0;
+        if (twSnap.gridCellRect) {
+          const cell = twSnap.gridCellRect;
+          boxLeftPt = Math.max(0, cell.leftX);
+          boxWidthPt = Math.max(24, Math.min(baseSize.width - boxLeftPt, cell.rightX - cell.leftX));
+          const cellH = cell.bottomY - cell.topY;
+          if (cellH >= 14 && cellH <= 44) {
+            boxHeightPt = cellH;
+          }
+        } else if (
+          twSnap.targetLineStartPt !== undefined &&
+          twSnap.targetLineEndPt !== undefined
+        ) {
+          const resolvedStartXPt =
+            twSnap.zone === 'tab'
+              ? Math.max(twSnap.targetLineStartPt, twSnap.anchorXPt)
+              : twSnap.targetLineStartPt;
+          boxLeftPt = Math.max(0, resolvedStartXPt);
+          boxWidthPt = Math.max(
+            36,
+            Math.min(baseSize.width - boxLeftPt, twSnap.targetLineEndPt - boxLeftPt)
+          );
+        } else {
+          boxLeftPt = Math.max(0, Math.min(baseSize.width - boxWidthPt, twSnap.anchorXPt));
+        }
+
+        const boxTopPt = Math.max(
+          0,
+          Math.min(baseSize.height - boxHeightPt, twSnap.baselineYPt - boxHeightPt + 2)
+        );
+
+        return {
+          tool,
+          boxLeftPt,
+          boxTopPt,
+          boxWidthPt,
+          boxHeightPt,
+          textAlign: 'center',
+          snapped: twSnap.snapped,
+          snappedX: twSnap.guides.some((g) => g.kind === 'v' || g.kind === 'point'),
+          snappedY: twSnap.guides.some(
+            (g) => g.kind === 'h' || g.kind === 'target-line' || g.kind === 'point'
+          ),
+          isPointMode: false,
+          guides: twSnap.guides,
+        };
+      }
+
       // form-listbox / form-button: point-snapped top-left placement preview
       const thickOff = getToolBorderOffsetPt(tool, activeStyle.strokeWidth ?? 1, scale);
       const boxInsetPt =
@@ -13102,8 +13186,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const isCheckboxOrRadioTool =
           drawDraft.tool === 'form-checkbox' || drawDraft.tool === 'form-radio';
         const isButtonTool = drawDraft.tool === 'form-button';
+        const isSignatureFieldTool = drawDraft.tool === 'form-signature';
 
-        if (!isClick || isTextual || isCheckboxOrRadioTool || isButtonTool) {
+        if (!isClick || isTextual || isCheckboxOrRadioTool || isButtonTool || isSignatureFieldTool) {
           const upCfg = resolveEffectiveSnapConfig({
             tool: drawDraft.tool,
             settingsMap: toolSnapSettings,
@@ -13129,6 +13214,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               ? 14
               : isButtonTool
               ? 96
+              : isSignatureFieldTool
+              ? 180
               : isSquareTextboxDrop
               ? 80
               : 160
@@ -13148,6 +13235,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               ? 14
               : isButtonTool
               ? 26
+              : isSignatureFieldTool
+              ? 28
               : isClickSingleLineAutoTextField
               ? computeBoxHeightPtForAutoMaxFont(
                   activeStyle.fontSize && activeStyle.fontSize > 0 ? activeStyle.fontSize : 11,
@@ -13393,6 +13482,32 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     },
                   };
                 })()
+              : drawDraft.tool === 'form-signature'
+              ? (() => {
+                  const docAnnots = allAnnotationsRef?.current ?? annotations;
+                  const existingNames = new Set<string>();
+                  for (const a of docAnnots) {
+                    if (isFormFieldType(a.type) && a.fieldName) {
+                      existingNames.add(a.fieldName.trim());
+                    }
+                  }
+                  let nextIdx = 1;
+                  while (existingNames.has(`Signature_${nextIdx}`)) {
+                    nextIdx++;
+                  }
+                  const fn = `Signature_${nextIdx}`;
+                  const toolDef = toolFormFieldDefaults?.['form-signature'] || {};
+                  return {
+                    fieldName: fn,
+                    formField: {
+                      ...toolDef,
+                      borderWidth: formBorderWidthValue,
+                      borderStyle: formBorderStyleValue,
+                      mappingName: toExcelSafeMappingName(fn),
+                      mappingNameAutoSync: true,
+                    },
+                  };
+                })()
               : {}),
             style: {
               ...activeStyle,
@@ -13450,7 +13565,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             drawDraft.tool === 'form-textfield' ||
             drawDraft.tool === 'form-dropdown' ||
             drawDraft.tool === 'form-listbox' ||
-            drawDraft.tool === 'form-button'
+            drawDraft.tool === 'form-button' ||
+            drawDraft.tool === 'form-signature'
           ) {
             onRevertToolStyleToActivePreset?.(drawDraft.tool);
           }
@@ -16428,6 +16544,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const isDropdownField = annot.type === 'form-dropdown';
         const isListboxField = annot.type === 'form-listbox';
         const isButtonField = annot.type === 'form-button';
+        const isSignatureField = annot.type === 'form-signature';
         const symbolDef = annot.stampSymbolId ? getStampSymbolById(annot.stampSymbolId) : undefined;
         const fillOp = (annot.style.fillOpacity ?? 0) * opacity;
         const isTextFieldCurrentlyFocused =
@@ -16547,7 +16664,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             ? 'flex-start'
             : 'center'
           : undefined;
-        const formJustifyContent = isCheckboxOrRadio || isButtonField ? 'center' : undefined;
+        const formJustifyContent =
+          isCheckboxOrRadio || isButtonField || isSignatureField ? 'center' : undefined;
 
         const trimmedFieldName = isFormField ? (annot.fieldName || '').trim() : '';
         const fieldLinkCount =
@@ -16623,9 +16741,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
         let formFieldStyleOverrides: React.CSSProperties = {};
         if (isFormField) {
-          const isReadOnly = Boolean(annot.formField?.readOnly);
+          const isReadOnly = Boolean(
+            annot.formField?.readOnly || (isSignatureField && annot.formField?.isSigned)
+          );
           const hasTextVal = isCheckboxOrRadio
             ? Boolean(annot.formField?.checked)
+            : isSignatureField
+            ? Boolean(annot.formField?.isSigned || signatureCoveredTextFieldIds.has(annot.id))
             : isListboxField
             ? Boolean(
                 (annot.formField?.multiSelect &&
@@ -18854,6 +18976,132 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               );
             })()}
 
+            {isSignatureField && (() => {
+              const isSigned = Boolean(annot.formField?.isSigned);
+              const isReadOnly = Boolean(annot.formField?.readOnly || isSigned);
+              const isCoveredBySig = !isFormMode && signatureCoveredTextFieldIds.has(annot.id);
+              const hideSignHereCue = isCoveredBySig && !isFormFieldFocused && !isFormFieldHovered;
+              const boxWidthPx = annot.width * widthPx;
+              const boxHeightPx = annot.height * heightPx;
+              const iconPx = Math.max(9, Math.min(14, Math.min(boxHeightPx * 0.48, 12 * scale)));
+              const labelPx = Math.max(8, Math.min(12, Math.min(boxHeightPx * 0.42, 10.5 * scale)));
+              const showLabelText = boxWidthPx >= 44 && boxHeightPx >= 12;
+
+              if (isFormMode) {
+                return (
+                  <div
+                    className="w-full h-full flex items-center justify-center gap-1 px-1.5 overflow-clip pointer-events-none select-none"
+                    style={{
+                      color:
+                        toRgba(tempFormFieldColor, 0.88 * opacity) || 'rgba(37, 99, 235, 0.88)',
+                    }}
+                  >
+                    <PenTool
+                      className="shrink-0"
+                      style={{ width: `${iconPx}px`, height: `${iconPx}px` }}
+                    />
+                    {showLabelText && (
+                      <span
+                        className="truncate font-medium"
+                        style={{ fontSize: `${labelPx}px`, lineHeight: 1 }}
+                      >
+                        Signature
+                      </span>
+                    )}
+                  </div>
+                );
+              }
+
+              if (isSigned) {
+                return (
+                  <div
+                    className="w-full h-full pointer-events-none select-none"
+                    title="Signed"
+                  />
+                );
+              }
+
+              return (
+                <div
+                  role="button"
+                  data-form-field-id={annot.id}
+                  tabIndex={isReadOnly ? -1 : 0}
+                  aria-label={annot.formField?.tooltip || annot.fieldName || 'Sign here'}
+                  title={annot.formField?.tooltip || annot.fieldName || 'Click to sign'}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (isReadOnly) return;
+                    (e.currentTarget as HTMLElement).focus({ preventScroll: true });
+                    setFocusedFormFieldId(annot.id);
+                    onChangeFocusedFillFormFieldId?.(annot.id);
+                    setFormPopupManualFilterQuery('');
+                    setFormPopupDismissedForFocus(false);
+                  }}
+                  onFocus={() => {
+                    if (isReadOnly) return;
+                    setFocusedFormFieldId(annot.id);
+                    onChangeFocusedFillFormFieldId?.(annot.id);
+                    setFormPopupManualFilterQuery('');
+                    setFormPopupDismissedForFocus(false);
+                  }}
+                  onBlur={(e) => {
+                    const nextTarget = e.relatedTarget as HTMLElement | null;
+                    if (nextTarget && nextTarget.closest('[data-form-saved-text-popup="true"]')) {
+                      return;
+                    }
+                    setFocusedFormFieldId((prev) => (prev === annot.id ? null : prev));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Tab') {
+                      if (onFillFormTabNavigate?.(annot.id, e.shiftKey)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                      }
+                      return;
+                    }
+                    if (formSavedTextPopupRef.current?.handleKeyDown(e)) {
+                      return;
+                    }
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setFormPopupDismissedForFocus(true);
+                    }
+                  }}
+                  className={`w-full h-full flex items-center justify-center gap-1 px-1.5 overflow-clip outline-none select-none ${
+                    isReadOnly ? 'cursor-default' : 'cursor-pointer'
+                  }`}
+                >
+                  {!isReadOnly && !hideSignHereCue && (
+                    <span
+                      className="inline-flex items-center gap-1 min-w-0 max-w-full pointer-events-none"
+                      style={{
+                        color: isFormFieldFocused
+                          ? toRgba(tempFormFieldColor, 0.92 * opacity) || 'rgba(37, 99, 235, 0.92)'
+                          : toRgba(tempFormFieldColor, 0.72 * opacity) || 'rgba(37, 99, 235, 0.72)',
+                      }}
+                    >
+                      <PenTool
+                        className="shrink-0"
+                        style={{ width: `${iconPx}px`, height: `${iconPx}px` }}
+                      />
+                      {showLabelText && (
+                        <span
+                          className="truncate font-medium italic"
+                          style={{ fontSize: `${labelPx}px`, lineHeight: 1 }}
+                        >
+                          Sign here
+                        </span>
+                      )}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
+
             {(annot.type === 'signature' || annot.type === 'image-stamp') && (
               <div className="w-full h-full flex items-center justify-center overflow-clip">
                 {symbolDef ? (
@@ -18943,7 +19191,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   activeAnnot.type === 'form-dropdown' &&
                   !activeAnnot.formField?.readOnly &&
                   Boolean(activeAnnot.formField?.allowCustomText);
-                if (!isEligibleTextField && !isEligibleEditableDropdown) return null;
+                const isEligibleSignatureField =
+                  activeAnnot.type === 'form-signature' &&
+                  !activeAnnot.formField?.readOnly &&
+                  !activeAnnot.formField?.isSigned;
+                if (
+                  !isEligibleTextField &&
+                  !isEligibleEditableDropdown &&
+                  !isEligibleSignatureField
+                )
+                  return null;
 
                 const fieldRectPx = {
                   left: activeAnnot.x * widthPx,
@@ -19340,6 +19597,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     savedTextEntries={savedTextEntries}
                     recentFormValues={recentFormValues}
                     savedSignatures={savedSignatures}
+                    forceSignatureMode={isEligibleSignatureField}
                     dropdownOptions={
                       isEligibleEditableDropdown
                         ? activeAnnot.formField?.sortOptions
@@ -20399,6 +20657,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const isDropdown = formPreview.tool === 'form-dropdown';
         const isListbox = formPreview.tool === 'form-listbox';
         const isButton = formPreview.tool === 'form-button';
+        const isSignatureField = formPreview.tool === 'form-signature';
         const fsPx = (activeStyle.fontSize && activeStyle.fontSize > 0 ? activeStyle.fontSize : 12) * scale;
         const padX = Math.max(0.5, 2 * scale);
         const padY = Math.max(0.5, 1.5 * scale);
@@ -20448,7 +20707,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               outlineOffset: hasAuthorBorder ? '0px' : undefined,
               alignItems: isListbox ? 'flex-start' : 'center',
               justifyContent:
-                isCheckbox || isRadio || isButton ? 'center' : undefined,
+                isCheckbox || isRadio || isButton || isSignatureField ? 'center' : undefined,
               opacity: 0.82,
             }}
           >
@@ -20550,6 +20809,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     {lbl}
                   </div>
                 ))}
+              </div>
+            )}
+            {isSignatureField && (
+              <div
+                className="inline-flex items-center gap-1 truncate"
+                style={{
+                  padding: `0 ${padX}px`,
+                  color: ringColor,
+                  fontSize: `${Math.max(8, Math.min(12, 10.5 * scale))}px`,
+                  lineHeight: 1,
+                }}
+              >
+                <PenTool
+                  className="shrink-0"
+                  style={{
+                    width: `${Math.max(9, Math.min(13, 11 * scale))}px`,
+                    height: `${Math.max(9, Math.min(13, 11 * scale))}px`,
+                  }}
+                />
+                <span className="truncate font-medium italic">Sign here</span>
               </div>
             )}
             {isButton && (

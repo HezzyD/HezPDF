@@ -10095,7 +10095,7 @@ export default function App() {
 
   const handleSetFormDefaults = useCallback(() => {
     const formFieldCount = annotationsRef.current.filter(
-      (a) => isFormFieldType(a.type) && a.type !== 'form-button'
+      (a) => isFormFieldType(a.type) && a.type !== 'form-button' && a.type !== 'form-signature'
     ).length;
     if (formFieldCount === 0) {
       showToast('No form fields found in this document.');
@@ -10103,7 +10103,12 @@ export default function App() {
     }
     commitAnnotationsEdit((prev) =>
       prev.map((annot) => {
-        if (!isFormFieldType(annot.type) || annot.type === 'form-button') return annot;
+        if (
+          !isFormFieldType(annot.type) ||
+          annot.type === 'form-button' ||
+          annot.type === 'form-signature'
+        )
+          return annot;
         if (annot.type === 'form-checkbox' || annot.type === 'form-radio') {
           return {
             ...annot,
@@ -10151,7 +10156,12 @@ export default function App() {
           ? new Set(filter.fieldNames.map((n) => n.trim()).filter(Boolean))
           : null;
       const shouldReset = (a: PdfAnnotation): boolean => {
-        if (!isFormFieldType(a.type) || a.type === 'form-button' || a.formField?.readOnly) {
+        if (
+          !isFormFieldType(a.type) ||
+          a.type === 'form-button' ||
+          a.type === 'form-signature' ||
+          a.formField?.readOnly
+        ) {
           return false;
         }
         if (!targetNameSet || targetNameSet.size === 0) return true;
@@ -12013,7 +12023,8 @@ export default function App() {
         tool !== 'form-textfield' &&
         tool !== 'form-dropdown' &&
         tool !== 'form-listbox' &&
-        tool !== 'form-button'
+        tool !== 'form-button' &&
+        tool !== 'form-signature'
       ) {
         return false;
       }

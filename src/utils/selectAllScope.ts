@@ -31,6 +31,7 @@ const FORM_TOOL_TO_TYPE: Partial<Record<ToolId, AnnotationType>> = {
   'form-dropdown': 'form-dropdown',
   'form-listbox': 'form-listbox',
   'form-button': 'form-button',
+  'form-signature': 'form-signature',
 };
 
 const ANNOT_TOOL_TO_TYPE: Partial<Record<ToolId, AnnotationType>> = {
@@ -71,6 +72,7 @@ const TYPE_LABELS: Record<AnnotationType, [string, string]> = {
   'form-dropdown': ['dropdown', 'dropdowns'],
   'form-listbox': ['list box', 'list boxes'],
   'form-button': ['button', 'buttons'],
+  'form-signature': ['signature field', 'signature fields'],
   ink: ['ink stroke', 'ink strokes'],
 };
 

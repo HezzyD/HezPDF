@@ -321,6 +321,23 @@ const ENTITY_ANCHOR_PATTERNS: Array<{ re: RegExp; prefix: string }> = [
 ];
 
 const SIGNATURE_LABEL_RE = /\b(?:signature|signed)\b/i;
+const SIGNATURE_FIELD_EXCLUDE_RE =
+  /\b(?:signature\s+date|date\s+signed|date\s+of\s+signature|sign\s+date|signed\s+date|print(?:ed)?\s+name|name\s+printed)\b/i;
+const SIGNATURE_FIELD_SIGNED_BY_DATE_RE = /\bsigned\s+by\b.*\bdate\b/i;
+
+function isTrueSignatureFieldLabel(rawLabel: string): boolean {
+  const norm = rawLabel
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_\-/\\]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!norm) return false;
+  if (SIGNATURE_FIELD_EXCLUDE_RE.test(norm) || SIGNATURE_FIELD_SIGNED_BY_DATE_RE.test(norm)) {
+    return false;
+  }
+  return SIGNATURE_LABEL_RE.test(norm);
+}
+
 const ATTESTATION_PROSE_RE = /\b(?:certify|undersigned|declare|warrant|perjury|acknowledge)\b/i;
 const DOC_TITLE_WORD_RE = /\b(?:report|form|sheet|certificate|application|record)\b/i;
 
@@ -3925,6 +3942,10 @@ export async function recognizeFormFieldsOnPage(
         nearbyFontPt = Math.max(6, Math.floor(availCapH / 0.72));
       }
 
+      const isSignatureWritingLine = Boolean(
+        resolvedLabelText && isTrueSignatureFieldLabel(resolvedLabelText)
+      );
+
       const textFieldBorderWidthPt = getEffectiveFieldBorderWidthPt(toolStyles.textFieldStyle);
       const calibratedHeightPt = computeBoxHeightPtForAutoMaxFont(
         nearbyFontPt,
@@ -3942,8 +3963,19 @@ export async function recognizeFormFieldsOnPage(
         toolStyles.textFieldStyle.fontStyle,
         adjLabelBaselineY
       );
-      const fieldY2 = Math.min(pageH - 2, targetBaselineY + baselineOffsetFromBottomPt);
-      const fieldY1 = Math.max(2, fieldY2 - calibratedHeightPt);
+      let fieldY2: number;
+      let fieldY1: number;
+      if (isSignatureWritingLine) {
+        // Size signature fields comfortably above the writing line (~24-32pt, clamped to clear text/cores above)
+        // with bottom edge resting just below the writing line so stamped ink lands cleanly on the line.
+        const maxClearH = Number.isFinite(availCapH) ? Math.max(18, availCapH) : 32;
+        const sigBoxH = Math.max(18, Math.min(32, Math.min(28, maxClearH)));
+        fieldY2 = Math.min(pageH - 2, cand.posPt + 2);
+        fieldY1 = Math.max(2, fieldY2 - sigBoxH);
+      } else {
+        fieldY2 = Math.min(pageH - 2, targetBaselineY + baselineOffsetFromBottomPt);
+        fieldY1 = Math.max(2, fieldY2 - calibratedHeightPt);
+      }
 
       let fieldRect: RectPt = {
         x1: Math.max(2, lineStart),
@@ -4097,43 +4129,74 @@ export async function recognizeFormFieldsOnPage(
           : undefined;
 
       reserveRect(fieldRect);
-      placedTextFieldCores.push({
-        x1: fieldRect.x1,
-        y1: Math.max(2, targetBaselineY - nearbyFontPt * 0.72),
-        x2: fieldRect.x2,
-        y2: Math.min(pageH - 2, targetBaselineY + nearbyFontPt * 0.15),
-      });
-      const annot: PdfAnnotation = {
-        id: `form-rec-${createdAtBase}-${pageNumber}-txt-${seqId++}`,
-        type: 'form-textfield',
-        pageNumber,
-        x: fieldRect.x1 / pageW,
-        y: fieldRect.y1 / pageH,
-        width: (fieldRect.x2 - fieldRect.x1) / pageW,
-        height: (fieldRect.y2 - fieldRect.y1) / pageH,
-        fieldName: '',
-        text: '',
-        style: {
-          ...toolStyles.textFieldStyle,
-          fontSize: Math.round(nearbyFontPt),
-          textAlign: lineTextAlign,
-        },
-        formField: {
-          mappingName: '',
-          mappingNameAutoSync: true,
-          multiline: false,
-          shrinkToFit: true,
-          scrollLongText: false,
-          tooltip: resolvedLabelText || undefined,
-        },
-        createdAt: createdAtBase + seqId,
-      };
+      placedTextFieldCores.push(
+        isSignatureWritingLine
+          ? {
+              x1: fieldRect.x1,
+              y1: fieldRect.y1,
+              x2: fieldRect.x2,
+              y2: fieldRect.y2,
+            }
+          : {
+              x1: fieldRect.x1,
+              y1: Math.max(2, targetBaselineY - nearbyFontPt * 0.72),
+              x2: fieldRect.x2,
+              y2: Math.min(pageH - 2, targetBaselineY + nearbyFontPt * 0.15),
+            }
+      );
+      const annot: PdfAnnotation = isSignatureWritingLine
+        ? {
+            id: `form-rec-${createdAtBase}-${pageNumber}-sig-${seqId++}`,
+            type: 'form-signature',
+            pageNumber,
+            x: fieldRect.x1 / pageW,
+            y: fieldRect.y1 / pageH,
+            width: (fieldRect.x2 - fieldRect.x1) / pageW,
+            height: (fieldRect.y2 - fieldRect.y1) / pageH,
+            fieldName: '',
+            style: {
+              ...toolStyles.textFieldStyle,
+              textAlign: lineTextAlign,
+            },
+            formField: {
+              mappingName: '',
+              mappingNameAutoSync: true,
+              tooltip: resolvedLabelText || undefined,
+            },
+            createdAt: createdAtBase + seqId,
+          }
+        : {
+            id: `form-rec-${createdAtBase}-${pageNumber}-txt-${seqId++}`,
+            type: 'form-textfield',
+            pageNumber,
+            x: fieldRect.x1 / pageW,
+            y: fieldRect.y1 / pageH,
+            width: (fieldRect.x2 - fieldRect.x1) / pageW,
+            height: (fieldRect.y2 - fieldRect.y1) / pageH,
+            fieldName: '',
+            text: '',
+            style: {
+              ...toolStyles.textFieldStyle,
+              fontSize: Math.round(nearbyFontPt),
+              textAlign: lineTextAlign,
+            },
+            formField: {
+              mappingName: '',
+              mappingNameAutoSync: true,
+              multiline: false,
+              shrinkToFit: true,
+              scrollLongText: false,
+              tooltip: resolvedLabelText || undefined,
+            },
+            createdAt: createdAtBase + seqId,
+          };
       created.push(annot);
+      const stage2FallbackPrefix = isSignatureWritingLine ? 'Signature' : 'TextField';
       pendingNamingEntries.push({
         annotations: [annot],
-        fallbackPrefix: 'TextField',
+        fallbackPrefix: stage2FallbackPrefix,
         rawBaseName: resolvedLabelText || '',
-        baseName: toFriendlyFieldName(resolvedLabelText, 'TextField', 64),
+        baseName: toFriendlyFieldName(resolvedLabelText, stage2FallbackPrefix, 64),
         rect: fieldRect,
         labelXMin,
         sectionBanner,
