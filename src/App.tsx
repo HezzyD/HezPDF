@@ -285,7 +285,16 @@ import {
 } from './utils/richText';
 import { RibbonToolbar, isCreationToolId } from './components/RibbonToolbar';
 import { TopHeaderAndTabStrip } from './components/TopHeaderAndTabStrip';
-import { PdfPageCanvas } from './components/PdfPageCanvas';
+import {
+  PdfPageCanvas,
+  extractActivePdfTextSelectionGeometry,
+} from './components/PdfPageCanvas';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
+import {
+  SETTINGS_SEARCH_CATALOG,
+  type CommandItem,
+  type SettingsTabId,
+} from './utils/commandSearch';
 import { BlankPageSetupPanel } from './components/BlankPageSetupPanel';
 import { CachedGroupThumbnail, PagesFloatingPanel } from './components/PagesFloatingPanel';
 import { RevisionDateModal } from './components/RevisionDateModal';
@@ -9936,6 +9945,34 @@ export default function App() {
   }, [docTabs]);
 
   const [nativeDialogOverlay, setNativeDialogOverlay] = useState<NativeDialogOverlayState>(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [commandPaletteInitialQuery, setCommandPaletteInitialQuery] = useState('');
+  const [recentCommandIds, setRecentCommandIds] = useState<string[]>([]);
+
+  const openCommandPalette = useCallback((initialQuery = '') => {
+    setCommandPaletteInitialQuery(initialQuery);
+    setCommandPaletteOpen(true);
+  }, []);
+
+  const openSettingsTab = useCallback(
+    (tab: SettingsTabId) => {
+      setSnapModalTab(tab);
+      setSnapSettingsOpen(true);
+    },
+    [setSnapSettingsOpen]
+  );
+
+  const handleExecuteCommand = useCallback((item: CommandItem) => {
+    setRecentCommandIds((prev) => [item.id, ...prev.filter((id) => id !== item.id)].slice(0, 8));
+    item.run();
+  }, []);
+
+  const handleCrossLinkSearchInPdf = useCallback((q: string) => {
+    if (!hasActiveDocNow()) return;
+    setSearchQuery(q);
+    setSearchOpen(true);
+    setSearchFocusNonce((n) => n + 1);
+  }, []);
 
   // Open File trigger: uses native desktop dialog when available, else hidden <input type="file">
   const handleTriggerOpenFile = async () => {
@@ -11391,6 +11428,72 @@ export default function App() {
       setPendingCursorPaste(null);
       const keepTab = Boolean(options?.keepCurrentTab);
 
+      // Instant Text Highlight or Area Highlight when PDF text is currently selected
+      if ((tool === 'highlight' || tool === 'area-highlight') && !isMultiClick) {
+        const selectionPages = extractActivePdfTextSelectionGeometry(viewportRef.current);
+        if (selectionPages.length > 0) {
+          if (viewModeRef.current === 'form') {
+            maybeAutoUnlockNonFormMarkups(tool);
+          }
+          const now = Date.now();
+          const createdAnnotations: PdfAnnotation[] =
+            tool === 'highlight'
+              ? selectionPages.map((selPage, idx) => ({
+                  id: `hl-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+                  type: 'highlight' as const,
+                  pageNumber: selPage.pageNumber,
+                  x: selPage.bounds.x,
+                  y: selPage.bounds.y,
+                  width: selPage.bounds.width,
+                  height: selPage.bounds.height,
+                  rects: selPage.mergedRects,
+                  text: selPage.text,
+                  style: {
+                    ...(toolStyles.highlight || INITIAL_TOOL_STYLES.highlight || DEFAULT_STYLE),
+                  },
+                  createdAt: now,
+                }))
+              : selectionPages.map((selPage, idx) => {
+                  const dim = pageDimensionsRef.current[selPage.pageNumber];
+                  const pageW = Math.max(1, dim?.width || 612);
+                  const pageH = Math.max(1, dim?.height || 792);
+                  const padXPt = 2;
+                  const padYPt = 1.5;
+                  const x1Pt = Math.max(0, selPage.bounds.x * pageW - padXPt);
+                  const y1Pt = Math.max(0, selPage.bounds.y * pageH - padYPt);
+                  const x2Pt = Math.min(
+                    pageW,
+                    (selPage.bounds.x + selPage.bounds.width) * pageW + padXPt
+                  );
+                  const y2Pt = Math.min(
+                    pageH,
+                    (selPage.bounds.y + selPage.bounds.height) * pageH + padYPt
+                  );
+                  return {
+                    id: `area-hl-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+                    type: 'area-highlight' as const,
+                    pageNumber: selPage.pageNumber,
+                    x: x1Pt / pageW,
+                    y: y1Pt / pageH,
+                    width: Math.max(0.005, (x2Pt - x1Pt) / pageW),
+                    height: Math.max(0.005, (y2Pt - y1Pt) / pageH),
+                    style: {
+                      ...(toolStyles['area-highlight'] ||
+                        INITIAL_TOOL_STYLES['area-highlight'] ||
+                        DEFAULT_STYLE),
+                    },
+                    createdAt: now,
+                  };
+                });
+
+          recordHistory();
+          setAnnotations((prev) => [...prev, ...createdAnnotations]);
+          setSelectedAnnotationIds(createdAnnotations.map((a) => a.id));
+          window.getSelection()?.removeAllRanges();
+          return;
+        }
+      }
+
       // Clicking Typewriter while an empty untyped typewriter box is active deletes the empty box,
       // starts a fresh Typewriter flow, and stays on the current tab preserving formatting settings.
       if (tool === 'typewriter' && activeEmptyTypewriter) {
@@ -11516,10 +11619,13 @@ export default function App() {
       dismissContextualTab,
       maybeAutoUnlockNonFormMarkups,
       pendingTypewriterText,
+      recordHistory,
       savedTextWidget.isDetached,
       savedTextPins.detached,
       savedTextPins.docked,
+      setAnnotations,
       setSelectedAnnotationIds,
+      toolStyles,
     ]
   );
 
@@ -13089,7 +13195,15 @@ export default function App() {
         Boolean(exportDiagnostic) ||
         Boolean(exportSanitizationNotice) ||
         printModalOpen ||
-        insertionModalOpen;
+        insertionModalOpen ||
+        commandPaletteOpen;
+
+      if (isMod && lowerKey === 'k' && !e.shiftKey) {
+        e.preventDefault();
+        setCommandPaletteInitialQuery('');
+        setCommandPaletteOpen((v) => !v);
+        return;
+      }
 
       if (isMod && lowerKey === 'p' && !e.shiftKey) {
         if (printModalOpen) {
@@ -13355,6 +13469,7 @@ export default function App() {
     printModalOpen,
     isRenderingExactPrint,
     insertionModalOpen,
+    commandPaletteOpen,
     isBusy,
     activeDocTabId,
     deskewJobsByTab,
@@ -14032,6 +14147,682 @@ export default function App() {
     );
   };
 
+  const commandPaletteItems = useMemo<CommandItem[]>(() => {
+    const requireDoc = (fn: () => void) => () => {
+      if (!pdfBytes && numPages <= 0) {
+        showToast('Open a PDF first to use this command.');
+        return;
+      }
+      fn();
+    };
+    const selectFormTool = (tool: ToolId) => () => {
+      if (!pdfBytes && numPages <= 0) {
+        showToast('Open a PDF first to add form fields.');
+        return;
+      }
+      if (viewModeRef.current !== 'form') {
+        handleEnterFormMode();
+      }
+      handleSelectTool(tool);
+    };
+
+    const items: CommandItem[] = [
+      // --- Core File & Document Actions ---
+      {
+        id: 'action-open-pdf',
+        title: 'Open PDF File',
+        category: 'Action',
+        location: 'File → Open',
+        shortcut: 'Ctrl+O',
+        popular: true,
+        keywords: ['open', 'load', 'browse', 'import pdf', 'file', 'document'],
+        run: () => void handleTriggerOpenFile(),
+      },
+      {
+        id: 'action-new-blank-pdf',
+        title: 'New Blank PDF',
+        category: 'Action',
+        location: 'File → New Blank Page',
+        keywords: ['blank page', 'new page', 'create pdf', 'empty pdf', 'new document'],
+        run: () => void handleCreateNewBlankDocument(),
+      },
+      {
+        id: 'action-save-pdf',
+        title: 'Save PDF',
+        category: 'Action',
+        location: 'Quick Access → Save',
+        shortcut: 'Ctrl+S',
+        popular: true,
+        keywords: ['save', 'write', 'overwrite', 'keep changes', 'store'],
+        run: requireDoc(() => void handleSavePdf()),
+      },
+      {
+        id: 'action-save-as-pdf',
+        title: 'Save As PDF',
+        category: 'Action',
+        location: 'Quick Access → Save As',
+        shortcut: 'Ctrl+Shift+S',
+        keywords: ['save as', 'save copy', 'rename', 'duplicate file', 'export'],
+        run: requireDoc(() => void handleSaveAsPdf()),
+      },
+      {
+        id: 'action-export-pdf',
+        title: 'Export PDF',
+        category: 'Action',
+        location: 'Quick Access → Export',
+        keywords: ['export', 'download', 'hez project', 'save copy'],
+        run: requireDoc(() => void handleExportPdf()),
+      },
+      {
+        id: 'action-print-pdf',
+        title: 'Print PDF',
+        category: 'Action',
+        location: 'Quick Access → Print',
+        shortcut: 'Ctrl+P',
+        popular: true,
+        keywords: ['print', 'printer', 'print studio', 'paper', 'hard copy', 'margins'],
+        run: requireDoc(() => void handlePrintPdf()),
+      },
+      {
+        id: 'action-email-compress',
+        title: 'Email & Compress PDF',
+        category: 'Action',
+        location: 'Home → Email & Compress',
+        popular: true,
+        keywords: [
+          'shrink',
+          'smaller',
+          'make smaller',
+          'reduce size',
+          'file size',
+          'mb',
+          'compress',
+          'attach',
+          'send',
+          'email',
+          'gmail',
+          'outlook',
+          'flatten',
+          'optimize',
+        ],
+        run: requireDoc(() => handleRequestOpenEmailModal()),
+      },
+      {
+        id: 'action-search-pdf',
+        title: 'Search & Highlight in PDF',
+        category: 'Action',
+        location: 'Home → Comment → Search & Highlight',
+        shortcut: 'Ctrl+F',
+        popular: true,
+        keywords: ['find', 'search text', 'search pdf', 'lookup', 'highlight all', 'matches'],
+        run: requireDoc(() => {
+          setSearchOpen(true);
+          setSearchFocusNonce((n) => n + 1);
+        }),
+      },
+      {
+        id: 'action-deskew-fix-scan',
+        title: 'Deskew Page / Fix Scan',
+        category: 'Action',
+        location: 'Home → Scan & OCR → Fix Scan',
+        popular: true,
+        keywords: [
+          'deskew',
+          'straighten',
+          'tilt',
+          'crooked',
+          'level',
+          'rotate',
+          'scan',
+          'fix scan',
+          'clean scan',
+          'skew',
+          'align page',
+        ],
+        run: requireDoc(() => {
+          setFixScanModalInitialMode('run');
+          setFixScanModalOpen(true);
+        }),
+      },
+      {
+        id: 'action-run-ocr',
+        title: 'Run OCR (Recognize Text)',
+        category: 'Action',
+        location: 'Home → Scan & OCR → OCR',
+        popular: true,
+        keywords: [
+          'ocr',
+          'optical character recognition',
+          'recognize text',
+          'searchable pdf',
+          'scan text',
+          'extract text',
+          'read scan',
+        ],
+        run: requireDoc(() => setOcrOptionsModalOpen(true)),
+      },
+
+      // --- Page Operations ---
+      {
+        id: 'action-rotate-pages',
+        title: 'Rotate Pages',
+        category: 'Action',
+        location: 'Home → Pages → Rotate',
+        keywords: ['rotate', 'turn', 'orientation', 'clockwise', '90 degrees', 'upside down', 'pages'],
+        run: requireDoc(() => setRotateModalOpen(true)),
+      },
+      {
+        id: 'action-insert-merge-pages',
+        title: 'Insert / Merge Pages',
+        category: 'Action',
+        location: 'Home → Pages → Insert',
+        keywords: ['pages', 'combine', 'merge', 'insert', 'append', 'add pages', 'join pdf'],
+        run: requireDoc(() => setPageModalMode('insert')),
+      },
+      {
+        id: 'action-delete-pages',
+        title: 'Delete Pages',
+        category: 'Action',
+        location: 'Home → Pages → Delete',
+        keywords: ['pages', 'remove', 'delete', 'trim', 'drop pages', 'cut pages'],
+        run: requireDoc(() => setPageModalMode('delete')),
+      },
+      {
+        id: 'action-extract-pages',
+        title: 'Extract / Split Pages',
+        category: 'Action',
+        location: 'Home → Pages → Extract',
+        keywords: ['pages', 'split', 'separate', 'extract', 'subset', 'pull out pages'],
+        run: requireDoc(() => setPageModalMode('extract')),
+      },
+      {
+        id: 'action-export-individual-pdfs',
+        title: 'Export Individual PDFs',
+        category: 'Action',
+        location: 'Home → Pages → Export Individual PDFs',
+        keywords: ['split', 'separate', 'pages', 'batch export', 'folder', 'individual', 'one per page'],
+        run: requireDoc(() => setExportIndividualModalState({ open: true })),
+      },
+
+      // --- Comment & Markup Tools ---
+      {
+        id: 'tool-hand',
+        title: 'Hand / Pan Tool',
+        category: 'Tool',
+        location: 'Home → Tools → Hand',
+        keywords: ['hand', 'pan', 'scroll', 'move view', 'drag page', 'default cursor'],
+        run: () => handleSelectTool('hand'),
+      },
+      {
+        id: 'tool-text-select',
+        title: 'Select Text',
+        category: 'Tool',
+        location: 'Home → Tools → Select Text',
+        keywords: ['select text', 'copy text', 'cursor', 'i-beam', 'text selection'],
+        run: () => handleSelectTool('text-select'),
+      },
+      {
+        id: 'tool-annot-select',
+        title: 'Select Annotations',
+        category: 'Tool',
+        location: 'Home → Tools → Select Annotations',
+        keywords: ['select', 'pointer', 'move markup', 'edit annotation', 'marquee'],
+        run: () => handleSelectTool('annot-select'),
+      },
+      {
+        id: 'tool-typewriter',
+        title: 'Typewriter (Add Text)',
+        category: 'Tool',
+        location: 'Home → Comment → Typewriter',
+        popular: true,
+        keywords: ['type', 'add text', 'write', 'text', 'typewriter', 'fill text'],
+        run: () => handleSelectTool('typewriter'),
+      },
+      {
+        id: 'tool-textbox',
+        title: 'Text Box',
+        category: 'Tool',
+        location: 'Home → Comment → Text Box',
+        keywords: ['textbox', 'text box', 'bordered text', 'note box', 'box'],
+        run: () => handleSelectTool('textbox'),
+      },
+      {
+        id: 'tool-callout',
+        title: 'Callout',
+        category: 'Tool',
+        location: 'Home → Comment → Callout',
+        keywords: ['callout', 'leader', 'arrow text', 'pointer note', 'label'],
+        run: () => handleSelectTool('callout'),
+      },
+      {
+        id: 'tool-text-highlight',
+        title: 'Text Highlight',
+        category: 'Tool',
+        location: 'Home → Comment → Text Highlight',
+        popular: true,
+        keywords: ['highlight', 'marker', 'yellow', 'highlighter', 'hl', 'mark text', 'text highlight'],
+        run: () => handleSelectTool('highlight'),
+      },
+      {
+        id: 'tool-area-highlight',
+        title: 'Area Highlight',
+        category: 'Tool',
+        location: 'Home → Comment → Area Highlight',
+        keywords: ['area highlight', 'box highlight', 'marker', 'yellow', 'highlighter', 'hl', 'shade', 'region'],
+        run: () => handleSelectTool('area-highlight'),
+      },
+      {
+        id: 'tool-rect',
+        title: 'Rectangle',
+        category: 'Tool',
+        location: 'Home → Comment → Rectangle',
+        keywords: ['rectangle', 'square', 'box', 'shape', 'draw box', 'frame'],
+        run: () => handleSelectTool('rect'),
+      },
+      {
+        id: 'tool-oval',
+        title: 'Oval / Circle',
+        category: 'Tool',
+        location: 'Home → Comment → Oval',
+        keywords: ['circle', 'ellipse', 'oval', 'round', 'shape'],
+        run: () => handleSelectTool('oval'),
+      },
+      {
+        id: 'tool-line',
+        title: 'Line',
+        category: 'Tool',
+        location: 'Home → Comment → Line',
+        keywords: ['line', 'straight line', 'draw line', 'strike', 'underline', 'rule'],
+        run: () => handleSelectTool('line'),
+      },
+      {
+        id: 'tool-arrow',
+        title: 'Arrow',
+        category: 'Tool',
+        location: 'Home → Comment → Arrow',
+        keywords: ['arrow', 'pointer', 'direction', 'line arrow'],
+        run: () => handleSelectTool('arrow'),
+      },
+      {
+        id: 'tool-cloud',
+        title: 'Cloud (Revision Cloud)',
+        category: 'Tool',
+        location: 'Home → Comment → Cloud',
+        keywords: ['cloud', 'revision cloud', 'callout cloud', 'shape', 'bubble'],
+        run: () => handleSelectTool('cloud'),
+      },
+      {
+        id: 'tool-checkmark',
+        title: 'Checkmark / Tick Tool',
+        category: 'Tool',
+        location: 'Home → Comment → Checkmark',
+        keywords: ['checkmark', 'check', 'tick', 'x mark', 'mark', 'symbol'],
+        run: () => handleSelectTool('checkmark'),
+      },
+      {
+        id: 'tool-distance',
+        title: 'Measure Distance',
+        category: 'Tool',
+        location: 'Home → Comment → Measure',
+        keywords: ['measure', 'ruler', 'distance', 'length', 'scale', 'blueprint', 'dimensions', 'feet', 'inches'],
+        run: () => handleSelectTool('distance'),
+      },
+      {
+        id: 'tool-snapshot',
+        title: 'Snapshot (Copy Region)',
+        category: 'Tool',
+        location: 'Home → Tools → Snapshot',
+        keywords: ['snapshot', 'screenshot', 'snip', 'crop copy', 'copy image', 'capture'],
+        run: () => handleSelectTool('snapshot'),
+      },
+      {
+        id: 'action-signatures',
+        title: 'Signatures',
+        category: 'Action',
+        location: 'Home → Comment → Signatures',
+        popular: true,
+        keywords: ['sign', 'signature', 'initials', 'autograph', 'draw signature', 'esig'],
+        run: () => setSignatureStampsModalScope('signature'),
+      },
+      {
+        id: 'action-stamps',
+        title: 'Stamps & Checkmarks',
+        category: 'Action',
+        location: 'Home → Comment → Stamps',
+        keywords: ['stamp', 'checkmark', 'check', 'approved', 'x mark', 'symbol', 'custom stamp'],
+        run: () => setSignatureStampsModalScope('stamp'),
+      },
+      {
+        id: 'action-saved-text',
+        title: 'Saved Text & Quick Fill',
+        category: 'Action',
+        location: 'Home → Comment → Saved Text',
+        keywords: ['saved text', 'autofill', 'quick fill', 'snippets', 'canned text', 'templates', 'date'],
+        run: () => setSavedTextModalOpen(true),
+      },
+      {
+        id: 'action-clipboard',
+        title: 'Clipboard & Paste History',
+        category: 'Action',
+        location: 'Home → Clipboard',
+        keywords: ['clipboard', 'paste', 'history', 'copied items', 'snapshots'],
+        run: () => setClipboardModalOpen(true),
+      },
+      {
+        id: 'action-snap-offsets',
+        title: 'Snap Offsets',
+        category: 'Setting',
+        location: 'Snapping → Adjust Snap Offsets',
+        popular: true,
+        keywords: [
+          'snap offsets',
+          'align',
+          'magnet',
+          'baseline',
+          'writing line',
+          'padding',
+          'gap',
+          'border',
+          'margin',
+          'sig snap',
+          'signature snap',
+          'typewriter offset',
+        ],
+        run: () => setAdjustSnapModalState({ open: true, initialTool: 'typewriter' }),
+      },
+      {
+        id: 'action-toggle-snap',
+        title: globalSnapEnabled ? 'Disable Snapping (Turn Off Magnet)' : 'Enable Snapping (Turn On Magnet)',
+        category: 'Setting',
+        location: 'Ribbon → Snapping',
+        keywords: ['snap', 'magnet', 'toggle snap', 'align', 'disable snap', 'enable snap'],
+        run: () => handleToggleGlobalSnap(),
+      },
+
+      // --- Form Mode & Interactive AcroForm Tools ---
+      {
+        id: 'form-enter-mode',
+        title: viewMode === 'form' ? 'Back to Fill Form (Exit Form Mode)' : 'Enter Form Mode (Create / Edit Form)',
+        category: 'Form',
+        location: 'Form Fields',
+        popular: true,
+        keywords: [
+          'create form',
+          'fillable',
+          'acroform',
+          'form mode',
+          'edit form',
+          'form designer',
+          'fill form',
+          'exit form mode',
+        ],
+        run: requireDoc(() => {
+          if (viewModeRef.current === 'form') {
+            exitFormMode();
+          } else {
+            handleEnterFormMode();
+          }
+        }),
+      },
+      {
+        id: 'form-auto-recognize',
+        title: 'Auto Form Recognition (Detect Fields)',
+        category: 'Form',
+        location: 'Form Fields → Auto Recognize',
+        popular: true,
+        keywords: [
+          'create form',
+          'fillable',
+          'acroform',
+          'detect fields',
+          'auto rec',
+          'auto form recognition',
+          'recognize fields',
+          'find fields',
+          'checkbox',
+          'radio',
+          'signature field',
+        ],
+        run: requireDoc(() => {
+          if (viewModeRef.current !== 'form') {
+            handleEnterFormMode();
+          }
+          void handleRunFormRecognitionWithPresetRevert();
+        }),
+      },
+      {
+        id: 'form-fix-fields',
+        title: 'Fix Form Fields',
+        category: 'Form',
+        location: 'Form Fields → Fix Form',
+        keywords: ['fix form', 'repair form', 'normalize fields', 'clean form', 'acroform', 'fillable'],
+        run: requireDoc(() => setShowFixFormModal(true)),
+      },
+      {
+        id: 'form-save-for-others',
+        title: 'Save Form for Others',
+        category: 'Form',
+        location: 'Form Fields → Save Form for Others',
+        popular: true,
+        keywords: [
+          'save form',
+          'fillable',
+          'interactive',
+          'acroform',
+          'share form',
+          'keep fields',
+          'send form',
+        ],
+        run: requireDoc(() => void handleSaveFormForOthers()),
+      },
+      {
+        id: 'form-flatten-save',
+        title: 'Flatten & Save As',
+        category: 'Form',
+        location: 'Form Fields → Flatten & Save As',
+        keywords: [
+          'flatten',
+          'bake',
+          'burn',
+          'lock',
+          'merge',
+          'permanent',
+          'read only',
+          'finalize',
+          'flatten form',
+        ],
+        run: requireDoc(() => handleExitAndFlattenForm()),
+      },
+      {
+        id: 'form-reset-clear',
+        title: 'Reset / Clear Form Fields',
+        category: 'Form',
+        location: 'Form Fields → Form Data',
+        keywords: ['reset form', 'clear form', 'empty fields', 'wipe form', 'defaults'],
+        run: requireDoc(() => handleClearFormFields()),
+      },
+      {
+        id: 'form-tool-textfield',
+        title: 'Form Text Field',
+        category: 'Form',
+        location: 'Form Fields → Text Field',
+        keywords: ['text field', 'form box', 'input box', 'fillable', 'acroform', 'field'],
+        run: selectFormTool('form-textfield'),
+      },
+      {
+        id: 'form-tool-checkbox',
+        title: 'Form Checkbox',
+        category: 'Form',
+        location: 'Form Fields → Checkbox',
+        keywords: ['checkbox', 'check box', 'tick box', 'form box', 'acroform', 'fillable'],
+        run: selectFormTool('form-checkbox'),
+      },
+      {
+        id: 'form-tool-radio',
+        title: 'Form Radio Button',
+        category: 'Form',
+        location: 'Form Fields → Radio Button',
+        keywords: ['radio', 'radio button', 'option', 'choice', 'acroform', 'fillable'],
+        run: selectFormTool('form-radio'),
+      },
+      {
+        id: 'form-tool-dropdown',
+        title: 'Form Dropdown',
+        category: 'Form',
+        location: 'Form Fields → Dropdown',
+        keywords: ['dropdown', 'select', 'combo box', 'menu', 'list', 'acroform'],
+        run: selectFormTool('form-dropdown'),
+      },
+      {
+        id: 'form-tool-listbox',
+        title: 'Form Listbox',
+        category: 'Form',
+        location: 'Form Fields → Listbox',
+        keywords: ['listbox', 'list box', 'multi select', 'acroform'],
+        run: selectFormTool('form-listbox'),
+      },
+      {
+        id: 'form-tool-signature',
+        title: 'Form Signature Field',
+        category: 'Form',
+        location: 'Form Fields → Signature Field',
+        keywords: ['signature field', 'sign box', 'digital signature', 'acroform', 'fillable'],
+        run: selectFormTool('form-signature'),
+      },
+      {
+        id: 'form-tool-button',
+        title: 'Form Push Button',
+        category: 'Form',
+        location: 'Form Fields → Button',
+        keywords: ['form button', 'push button', 'submit', 'reset button', 'acroform'],
+        run: selectFormTool('form-button'),
+      },
+
+      // --- View & Navigation ---
+      {
+        id: 'view-pages-panel',
+        title: 'Toggle Pages Panel (Thumbnails & Queues)',
+        category: 'View',
+        location: 'Workspace → Pages Panel',
+        keywords: ['pages', 'thumbnails', 'sidebar', 'reorder pages', 'page queues', 'overview'],
+        run: requireDoc(() => {
+          const btn = document.querySelector<HTMLElement>('[data-pages-panel-trigger="true"]');
+          const rect = btn?.getBoundingClientRect();
+          handleTogglePagesPanel(
+            rect && rect.width > 0
+              ? { left: rect.left, top: rect.bottom + 4 }
+              : { left: 16, top: 120 }
+          );
+        }),
+      },
+      {
+        id: 'view-fit-width',
+        title: 'Zoom: Fit Width',
+        category: 'View',
+        location: 'View → Zoom → Fit Width',
+        keywords: ['zoom', 'fit width', 'fill width', 'scale'],
+        run: requireDoc(() => applyZoomMode('fit-width')),
+      },
+      {
+        id: 'view-fit-page',
+        title: 'Zoom: Fit Whole Page',
+        category: 'View',
+        location: 'View → Zoom → Fit Page',
+        keywords: ['zoom', 'fit page', 'whole page', 'full page', 'scale'],
+        run: requireDoc(() => applyZoomMode('fit-page')),
+      },
+      {
+        id: 'view-actual-size',
+        title: 'Zoom: Actual Size (100%)',
+        category: 'View',
+        location: 'View → Zoom → 100%',
+        keywords: ['zoom', '100%', 'actual size', 'reset zoom'],
+        run: requireDoc(() => applyZoomMode('actual')),
+      },
+      {
+        id: 'view-zoom-in',
+        title: 'Zoom In',
+        category: 'View',
+        location: 'View → Zoom In',
+        keywords: ['zoom in', 'magnify', 'enlarge', 'bigger'],
+        run: requireDoc(() => handleZoomStep(1)),
+      },
+      {
+        id: 'view-zoom-out',
+        title: 'Zoom Out',
+        category: 'View',
+        location: 'View → Zoom Out',
+        keywords: ['zoom out', 'shrink view', 'smaller view'],
+        run: requireDoc(() => handleZoomStep(-1)),
+      },
+      {
+        id: 'view-mode-blueprint',
+        title: 'Switch to Blueprint Mode',
+        category: 'View',
+        location: 'Tab → View Mode → Blueprint',
+        keywords: ['blueprint', 'cad', 'plans', 'drawings', 'architectural', 'engineering', 'view mode'],
+        run: requireDoc(() => handleSelectTabViewMode('blueprint')),
+      },
+      {
+        id: 'view-mode-default',
+        title: 'Switch to Default Document Mode',
+        category: 'View',
+        location: 'Tab → View Mode → Default',
+        keywords: ['default mode', 'standard mode', 'normal view', 'document mode'],
+        run: requireDoc(() => handleSelectTabViewMode('default')),
+      },
+
+      // --- Settings Tabs & Sections ---
+      ...SETTINGS_SEARCH_CATALOG.map((entry) => ({
+        id: entry.id,
+        title: entry.title,
+        category: 'Setting' as const,
+        location: entry.location,
+        keywords: entry.keywords,
+        settingsTabId: entry.settingsTabId,
+        popular: entry.popular,
+        run: () => openSettingsTab(entry.settingsTabId),
+      })),
+    ];
+
+    return items;
+  }, [
+    applyZoomMode,
+    exitFormMode,
+    globalSnapEnabled,
+    handleClearFormFields,
+    handleCreateNewBlankDocument,
+    handleEnterFormMode,
+    handleExitAndFlattenForm,
+    handleExportPdf,
+    handlePrintPdf,
+    handleRequestOpenEmailModal,
+    handleRunFormRecognitionWithPresetRevert,
+    handleSaveAsPdf,
+    handleSaveFormForOthers,
+    handleSavePdf,
+    handleSelectTabViewMode,
+    handleSelectTool,
+    handleToggleGlobalSnap,
+    handleTogglePagesPanel,
+    handleTriggerOpenFile,
+    handleZoomStep,
+    numPages,
+    openSettingsTab,
+    pdfBytes,
+    setAdjustSnapModalState,
+    setClipboardModalOpen,
+    setExportIndividualModalState,
+    setFixScanModalOpen,
+    setOcrOptionsModalOpen,
+    setPageModalMode,
+    setRotateModalOpen,
+    setSavedTextModalOpen,
+    setSignatureStampsModalScope,
+    showToast,
+    viewMode,
+  ]);
+
   return (
     <OverlayStackProvider>
       <div
@@ -14340,6 +15131,7 @@ export default function App() {
           setSnapModalTab(defaultTab);
           setSnapSettingsOpen(true);
         }}
+        onOpenCommandPalette={() => openCommandPalette('')}
         isBusy={isBusy || Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId])}
         toolLineCapLists={toolLineCapLists}
         onOpenCapListModal={(tool) => setCapListModalTool(tool)}
@@ -14648,6 +15440,10 @@ export default function App() {
               activeTabId={activeDocTabId}
               docRevision={pdfDocRevision}
               onConvertMatchesToHighlights={handleConvertMatchesToHighlights}
+              onSearchToolsAndSettings={(q) => {
+                setSearchOpen(false);
+                openCommandPalette(q);
+              }}
               onClose={() => setSearchOpen(false)}
             />
           )}
@@ -16023,6 +16819,10 @@ export default function App() {
               setActiveDebugHighlight(null);
             }
           }}
+          onOpenCommandPaletteWithQuery={(q) => {
+            setSnapSettingsOpen(false);
+            openCommandPalette(q);
+          }}
           generalSettings={generalSettings}
           onChangeGeneralSettings={handleUpdateGeneralSettings}
           onResetGeneralSettings={() =>
@@ -16653,6 +17453,16 @@ export default function App() {
           );
         })()}
       <UiSnapSeamOverlay />
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        items={commandPaletteItems}
+        initialQuery={commandPaletteInitialQuery}
+        recentCommandIds={recentCommandIds}
+        hasActiveDoc={Boolean(pdfBytes || numPages > 0)}
+        onExecuteCommand={handleExecuteCommand}
+        onSearchInPdf={handleCrossLinkSearchInPdf}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
       {nativeDialogOverlay &&
         createPortal(
           <div

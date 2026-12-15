@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   X,
+  ArrowRight,
   RotateCw,
   RotateCcw,
   RefreshCw,
@@ -127,6 +128,12 @@ import { getOcrModelConfig, inspectOcrAssetCache } from '../utils/ocrModelConfig
 import { buildNormalizedOcrTextLayout } from '../utils/ocrTextLayout';
 import { formatPageGroupRanges } from '../utils/pageGroups';
 import { computeScaledDistanceLabel, parsePageRange } from '../utils/pdfOperations';
+import {
+  SETTINGS_SEARCH_CATALOG,
+  searchCommands,
+  type CommandItem,
+  type SettingsTabId,
+} from '../utils/commandSearch';
 import {
   type CompressPdfResult,
   type PdfAttachmentInspection,
@@ -2062,6 +2069,7 @@ export const SearchHighlightBar: React.FC<{
   onRunOcrForSearch?: () => void;
   onRunOcrModeForSearch?: (mode: OcrSpeedMode) => void;
   ocrRunningForSearch?: boolean;
+  onSearchToolsAndSettings?: (query: string) => void;
 }> = ({
   query,
   onQueryChange,
@@ -2087,6 +2095,7 @@ export const SearchHighlightBar: React.FC<{
   onRunOcrForSearch,
   onRunOcrModeForSearch,
   ocrRunningForSearch = false,
+  onSearchToolsAndSettings,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const dropdownWrapRef = useRef<HTMLDivElement | null>(null);
@@ -2441,6 +2450,24 @@ export const SearchHighlightBar: React.FC<{
           </div>
         )}
       </div>
+
+      {onSearchToolsAndSettings &&
+        query.trim().length >= 2 &&
+        effectiveMatchCount === 0 &&
+        !isSearchInFlight && (
+          <button
+            type="button"
+            onClick={() => onSearchToolsAndSettings(query.trim())}
+            className="flex items-center gap-1.5 bg-white/95 hover:bg-indigo-50 border border-slate-300 hover:border-indigo-300 shadow-md rounded-md px-2.5 py-1.5 text-[11px] text-slate-700 hover:text-indigo-800 transition-colors cursor-pointer"
+          >
+            <Search className="w-3 h-3 text-indigo-600 shrink-0" />
+            <span>
+              No matches in PDF — Search HezPDF tools &amp; settings for{' '}
+              <strong className="font-semibold">&ldquo;{query.trim()}&rdquo;</strong>
+            </span>
+            <ArrowRight className="w-3 h-3 text-indigo-600 shrink-0" />
+          </button>
+        )}
 
       {showScannedOcrPrompt && (
         <div className="flex items-center justify-between gap-2 bg-amber-50 border border-amber-300 shadow-md rounded-md px-2.5 py-1.5 text-[11px] text-amber-950">
@@ -2958,6 +2985,8 @@ export const SnapSettingsModal: React.FC<{
   distanceScale?: DistanceScale;
   showUnsnappedCrosshairs?: boolean;
   onToggleUnsnappedCrosshairs?: () => void;
+  initialTab?: SettingsTabId;
+  onOpenCommandPaletteWithQuery?: (query: string) => void;
 }> = ({
   proximity,
   onChange,
@@ -3013,7 +3042,62 @@ export const SnapSettingsModal: React.FC<{
   distanceScale,
   showUnsnappedCrosshairs = true,
   onToggleUnsnappedCrosshairs,
+  initialTab,
+  onOpenCommandPaletteWithQuery,
 }) => {
+  const [settingsSearchQuery, setSettingsSearchQuery] = useState<string>('');
+  const [settingsSearchOpen, setSettingsSearchOpen] = useState<boolean>(false);
+  const [settingsSearchIdx, setSettingsSearchIdx] = useState<number>(0);
+  const settingsSearchWrapRef = useRef<HTMLDivElement | null>(null);
+  const settingsSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const appliedInitialTabRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (initialTab && !appliedInitialTabRef.current) {
+      appliedInitialTabRef.current = true;
+      onTabChange(initialTab);
+    }
+  }, [initialTab, onTabChange]);
+
+  const settingsSearchItems = useMemo<CommandItem[]>(
+    () =>
+      SETTINGS_SEARCH_CATALOG.map((entry) => ({
+        id: entry.id,
+        title: entry.title,
+        category: 'Setting' as const,
+        location: entry.location,
+        keywords: entry.keywords,
+        settingsTabId: entry.settingsTabId,
+        popular: entry.popular,
+        run: () => onTabChange(entry.settingsTabId),
+      })),
+    [onTabChange]
+  );
+
+  const settingsSearchResults = useMemo(
+    () =>
+      searchCommands(settingsSearchItems, settingsSearchQuery, {
+        category: 'Setting',
+        limit: 8,
+      }),
+    [settingsSearchItems, settingsSearchQuery]
+  );
+
+  useEffect(() => {
+    setSettingsSearchIdx(0);
+  }, [settingsSearchQuery]);
+
+  useEffect(() => {
+    if (!settingsSearchOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (target && settingsSearchWrapRef.current?.contains(target)) return;
+      setSettingsSearchOpen(false);
+    };
+    window.addEventListener('mousedown', handleOutside);
+    return () => window.removeEventListener('mousedown', handleOutside);
+  }, [settingsSearchOpen]);
+
   const [debugFilter, setDebugFilter] = useState<DebugFilterMode>('all');
   const [debugSearch, setDebugSearch] = useState<string>('');
   const [snapshot, setSnapshot] = useState<PageDebugSnapshot | null>(null);
@@ -3524,7 +3608,7 @@ export const SnapSettingsModal: React.FC<{
 
   const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
-    if ((e.target as HTMLElement).closest('button')) return;
+    if ((e.target as HTMLElement).closest('button, input, [data-settings-search]')) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = settingsWindowRef.current?.getBoundingClientRect();
     const origX = rect ? rect.left : windowRect.x;
@@ -7732,22 +7816,166 @@ export const SnapSettingsModal: React.FC<{
             onPointerMove={handleHeaderPointerMove}
             onPointerUp={handleHeaderPointerUp}
             onPointerCancel={handleHeaderPointerUp}
-            onDoubleClick={handleHeaderDoubleClick}
+            onDoubleClick={(e) => {
+              if ((e.target as HTMLElement).closest('button, input, [data-settings-search]')) return;
+              handleHeaderDoubleClick(e);
+            }}
             title="Drag to move · Double-click to reset position and size"
-            className="shrink-0 flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
+            className="relative z-20 shrink-0 flex items-center justify-between gap-2.5 px-4 py-2.5 border-b border-slate-200 bg-slate-50 cursor-grab active:cursor-grabbing select-none"
           >
             <div className="flex items-center gap-2 min-w-0">
               <GripHorizontal className="w-4 h-4 text-slate-400 shrink-0" />
               <h3 className="text-sm font-semibold text-slate-900 truncate">{windowTitle}</h3>
             </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close settings"
-              className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70 transition-colors shrink-0"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {/* Compact Settings Search Input + Jump Dropdown */}
+              <div
+                ref={settingsSearchWrapRef}
+                data-settings-search="true"
+                className="relative cursor-default"
+              >
+                <div className="flex items-center gap-1.5 px-2 h-7 w-44 sm:w-52 rounded-md border border-slate-300 bg-white focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-400/40">
+                  <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <input
+                    ref={settingsSearchInputRef}
+                    type="text"
+                    value={settingsSearchQuery}
+                    onFocus={() => setSettingsSearchOpen(true)}
+                    onChange={(e) => {
+                      setSettingsSearchQuery(e.target.value);
+                      setSettingsSearchOpen(true);
+                    }}
+                    onKeyDown={(e) => {
+                      const trimmed = settingsSearchQuery.trim();
+                      const hasCrossLink = Boolean(trimmed && onOpenCommandPaletteWithQuery);
+                      const totalRows = settingsSearchResults.length + (hasCrossLink ? 1 : 0);
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setSettingsSearchOpen(true);
+                        if (totalRows > 0) {
+                          setSettingsSearchIdx((prev) => (prev + 1) % totalRows);
+                        }
+                      } else if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setSettingsSearchOpen(true);
+                        if (totalRows > 0) {
+                          setSettingsSearchIdx((prev) => (prev - 1 + totalRows) % totalRows);
+                        }
+                      } else if (e.key === 'Enter') {
+                        e.preventDefault();
+                        if (settingsSearchIdx < settingsSearchResults.length) {
+                          const target = settingsSearchResults[settingsSearchIdx];
+                          if (target) {
+                            target.run();
+                            setSettingsSearchOpen(false);
+                            setSettingsSearchQuery('');
+                            settingsSearchInputRef.current?.blur();
+                          }
+                        } else if (hasCrossLink && onOpenCommandPaletteWithQuery) {
+                          setSettingsSearchOpen(false);
+                          onOpenCommandPaletteWithQuery(trimmed);
+                        }
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (settingsSearchOpen || settingsSearchQuery) {
+                          setSettingsSearchOpen(false);
+                          setSettingsSearchQuery('');
+                        } else {
+                          settingsSearchInputRef.current?.blur();
+                        }
+                      }
+                    }}
+                    placeholder="Search settings…"
+                    aria-label="Search settings"
+                    className="w-full min-w-0 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none select-text"
+                  />
+                  {settingsSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsSearchQuery('');
+                        settingsSearchInputRef.current?.focus();
+                      }}
+                      aria-label="Clear settings search"
+                      className="p-0.5 text-slate-400 hover:text-slate-700 rounded shrink-0"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+
+                {settingsSearchOpen && (settingsSearchQuery.trim().length > 0 || settingsSearchResults.length > 0) && (
+                  <div className="absolute right-0 top-full mt-1.5 w-72 rounded-lg border border-slate-300 bg-white shadow-xl overflow-hidden z-50">
+                    <div className="max-h-60 overflow-y-auto py-1">
+                      {settingsSearchResults.length === 0 ? (
+                        <div className="px-3 py-2.5 text-[11px] text-slate-500 text-center">
+                          No matching settings for &ldquo;{settingsSearchQuery.trim()}&rdquo;
+                        </div>
+                      ) : (
+                        settingsSearchResults.map((item, idx) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onMouseEnter={() => setSettingsSearchIdx(idx)}
+                            onClick={() => {
+                              item.run();
+                              setSettingsSearchOpen(false);
+                              setSettingsSearchQuery('');
+                            }}
+                            className={`w-full px-3 py-1.5 flex flex-col text-left transition-colors cursor-pointer ${
+                              settingsSearchIdx === idx
+                                ? 'bg-blue-50 text-slate-950'
+                                : 'text-slate-800 hover:bg-slate-50'
+                            }`}
+                          >
+                            <span className="text-xs font-semibold text-slate-900 truncate">
+                              {item.title}
+                            </span>
+                            <span className="text-[10px] text-slate-500 truncate">
+                              {item.location}
+                            </span>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                    {settingsSearchQuery.trim().length > 0 && onOpenCommandPaletteWithQuery && (
+                      <div className="border-t border-slate-200 bg-slate-50 p-1">
+                        <button
+                          type="button"
+                          onMouseEnter={() => setSettingsSearchIdx(settingsSearchResults.length)}
+                          onClick={() => {
+                            const q = settingsSearchQuery.trim();
+                            setSettingsSearchOpen(false);
+                            onOpenCommandPaletteWithQuery(q);
+                          }}
+                          className={`w-full px-2.5 py-1.5 rounded flex items-center justify-between gap-2 text-left text-[11px] font-medium transition-colors cursor-pointer ${
+                            settingsSearchIdx === settingsSearchResults.length
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-indigo-700 hover:bg-indigo-50'
+                          }`}
+                        >
+                          <span className="truncate">
+                            Search all tools &amp; ribbon actions for &ldquo;
+                            {settingsSearchQuery.trim()}&rdquo; (Ctrl+K)
+                          </span>
+                          <ArrowRight className="w-3 h-3 shrink-0" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close settings"
+                className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70 transition-colors shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           {/* Pinned 5-Tab Switcher */}
