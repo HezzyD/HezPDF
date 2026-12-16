@@ -650,6 +650,7 @@ async function drainNextTask(): Promise<void> {
         const verticalBarriers = [];
         for (let i = 0; i < extracted.vectorLines.length; i++) {
           const vl = extracted.vectorLines[i];
+          if (vl.source === 'text-grid' || vl.origin === 'text-grid') continue;
           if (vl.orientation !== 'v') continue;
           const y1 = Math.min(vl.startPt, vl.endPt);
           const y2 = Math.max(vl.startPt, vl.endPt);

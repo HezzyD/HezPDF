@@ -500,6 +500,7 @@ interface TextSpanItem {
   leftPct: number;
   topPct: number;
   fontSizePt: number;
+  fontFamily?: 'monospace' | 'serif' | 'sans-serif';
   scaleX: number;
   angleDeg: number;
   widthPct?: number;
@@ -508,6 +509,35 @@ interface TextSpanItem {
   blockIdx?: number;
   isSeparator?: boolean;
   isLineBreak?: boolean;
+}
+
+function resolveSpanCssFontFamily(
+  item: { fontName?: string; fontFamily?: string },
+  textStyles?: PageUniversalData['textStyles']
+): 'monospace' | 'serif' | 'sans-serif' {
+  const rawFamily =
+    (item.fontName && textStyles?.[item.fontName]?.fontFamily) ||
+    item.fontFamily ||
+    '';
+  if (!rawFamily) return 'sans-serif';
+  const lower = rawFamily.toLowerCase();
+  if (
+    lower.includes('mono') ||
+    lower.includes('courier') ||
+    lower.includes('consolas') ||
+    lower.includes('fixed')
+  ) {
+    return 'monospace';
+  }
+  if (
+    (lower.includes('serif') && !lower.includes('sans-serif') && !lower.includes('sans serif')) ||
+    lower.includes('times') ||
+    lower.includes('georgia') ||
+    lower.includes('garamond')
+  ) {
+    return 'serif';
+  }
+  return 'sans-serif';
 }
 
 function buildTextSpansFromHubData(
@@ -529,13 +559,14 @@ function buildTextSpansFromHubData(
       4,
       isRotated && item.fontSizePt > 0 ? item.fontSizePt : item.height
     );
+    const cssFontFamily = resolveSpanCssFontFamily(item, hubData.textStyles);
     const targetWidthPt =
       item.rawWidth > 0 ? item.rawWidth : item.width > 0 ? item.width : 0;
 
     let scaleX = 1;
     let measuredWidth = 0;
     if (measureCtx) {
-      const fontSpec = `${fontHeight}px sans-serif`;
+      const fontSpec = `${fontHeight}px ${cssFontFamily}`;
       if (fontSpec !== lastMeasureFont) {
         measureCtx.font = fontSpec;
         lastMeasureFont = fontSpec;
@@ -563,6 +594,7 @@ function buildTextSpansFromHubData(
       leftPct: (item.x / pageW) * 100,
       topPct: ((item.y - (isRotated ? fontHeight : fontHeight * 0.85)) / pageH) * 100,
       fontSizePt: fontHeight,
+      fontFamily: cssFontFamily,
       scaleX: clampedScaleX,
       angleDeg,
       widthPct: (renderedWidthPt / pageW) * 100,
@@ -2095,7 +2127,7 @@ const MemoizedTextSpanList = React.memo<MemoizedTextSpanListProps>(
               left: `${sp.leftPct}%`,
               top: `${sp.topPct}%`,
               fontSize: `${sp.fontSizePt}px`,
-              fontFamily: 'sans-serif',
+              fontFamily: sp.fontFamily || 'sans-serif',
               ...(Math.abs(sp.angleDeg) > 1
                 ? {
                     height: `${sp.fontSizePt}px`,
@@ -6312,19 +6344,23 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   );
 
   const pageVerticalBarrierLines = useMemo<VerticalBarrierLine[]>(() => {
+    const physicalVectorLines = baseSnapTargets.vectorLines.filter(
+      (vl) => vl.source !== 'text-grid' && vl.origin !== 'text-grid'
+    );
     const hasRaster = Boolean(detectedRasterLines && detectedRasterLines.length > 0);
     const combined = hasRaster
       ? deduplicateVectorLineSnapTargets([
-          ...baseSnapTargets.vectorLines,
+          ...physicalVectorLines,
           ...(detectedRasterLines || []),
         ])
-      : baseSnapTargets.vectorLines;
+      : physicalVectorLines;
     if (combined.length === 0) return [];
     const filtered =
       isBlueprintMode && combined.length >= 5 ? filterCadHatchLines(combined) : combined;
     const out: VerticalBarrierLine[] = [];
     for (let i = 0; i < filtered.length; i++) {
       const vl = filtered[i];
+      if (vl.source === 'text-grid' || vl.origin === 'text-grid') continue;
       if (vl.orientation !== 'v') continue;
       const y1 = Math.min(vl.startPt, vl.endPt);
       const y2 = Math.max(vl.startPt, vl.endPt);
