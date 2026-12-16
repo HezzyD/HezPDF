@@ -1487,6 +1487,10 @@ export default function App() {
   const diskSyncedBytesByTabRef = useRef<
     Record<string, { filePath: string; bytes: Uint8Array; isCleanHezPath?: boolean }>
   >({});
+  const rustDocAheadByTabRef = useRef<Set<string>>(new Set());
+  const rustStructuralDirtySinceSaveRef = useRef<Set<string>>(new Set());
+  const rustSyncInFlightByTabRef = useRef<Record<string, Promise<Uint8Array | null>>>({});
+  const [rustDocAheadVersion, setRustDocAheadVersion] = useState(0);
 
   const registerTabWithPdfium = useCallback(
     (
@@ -1497,6 +1501,8 @@ export default function App() {
       hasEmbeddedHez?: boolean
     ) => {
       if (!tabId || !workingBytes || workingBytes.byteLength === 0) return;
+      // Rust already owns the latest structural revision for this tab; never overwrite it with stale JS bytes
+      if (rustDocAheadByTabRef.current.has(tabId)) return;
       const tabObj = docTabsRef.current.find((t) => t.id === tabId);
       const isHezTab = Boolean(hasEmbeddedHez || tabObj?.hasEmbeddedHez);
       const diskEntry = diskSyncedBytesByTabRef.current[tabId];
@@ -2063,6 +2069,86 @@ export default function App() {
   const docTabsRef = useRef<PdfDocumentTab[]>(docTabs);
   docTabsRef.current = docTabs;
 
+  const markTabRustDocAhead = useCallback((tabId: string) => {
+    if (!tabId) return;
+    rustDocAheadByTabRef.current.add(tabId);
+    rustStructuralDirtySinceSaveRef.current.add(tabId);
+    delete diskSyncedBytesByTabRef.current[tabId];
+    dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [tabId]: true };
+    setDirtyTabIds((prev) => (prev[tabId] ? prev : { ...prev, [tabId]: true }));
+    setRustDocAheadVersion((v) => v + 1);
+  }, []);
+
+  const ensureTabBytesSyncedFromRust = useCallback(
+    async (tabId: string | null): Promise<Uint8Array | null> => {
+      if (!tabId) return pdfBytesRef.current;
+      const isActive = tabId === activeDocTabIdRef.current;
+      const currentTabBytes = isActive
+        ? pdfBytesRef.current
+        : docTabsRef.current.find((t) => t.id === tabId)?.pdfBytes ?? null;
+      if (!rustDocAheadByTabRef.current.has(tabId)) {
+        return currentTabBytes;
+      }
+      const existingInFlight = rustSyncInFlightByTabRef.current[tabId];
+      if (existingInFlight) {
+        return existingInFlight;
+      }
+      const syncPromise: Promise<Uint8Array | null> = (async (): Promise<Uint8Array | null> => {
+        try {
+          const desktop = getDesktopBridge();
+          if (!desktop?.structuralGetDocBytes) {
+            return currentTabBytes;
+          }
+          const bytes = await desktop.structuralGetDocBytes(tabId);
+          if (!bytes || bytes.byteLength === 0) {
+            return currentTabBytes;
+          }
+          rustDocAheadByTabRef.current.delete(tabId);
+          if (activeDocTabIdRef.current === tabId) {
+            const prevBytes = pdfBytesRef.current;
+            const shouldUpdateOrig =
+              Boolean(prevBytes) && originalRawPdfBytesRef.current === prevBytes;
+            if (shouldUpdateOrig) {
+              originalRawPdfBytesRef.current = bytes;
+              setOriginalRawPdfBytes(bytes);
+            }
+            silentSanitizedBytesRef.current = bytes;
+            pdfBytesRef.current = bytes;
+            pdfDocForBytesRef.current = bytes;
+            setPdfBytes(bytes);
+          }
+          setDocTabs((prevTabs) => {
+            const nextTabs = prevTabs.map((t) => {
+              if (t.id !== tabId) return t;
+              const shouldUpdateTabOrig =
+                Boolean(t.pdfBytes) && t.originalRawPdfBytes === t.pdfBytes;
+              return {
+                ...t,
+                pdfBytes: bytes,
+                ...(shouldUpdateTabOrig ? { originalRawPdfBytes: bytes } : {}),
+              };
+            });
+            docTabsRef.current = nextTabs;
+            return nextTabs;
+          });
+          setRustDocAheadVersion((v) => v + 1);
+          return bytes;
+        } catch (err) {
+          console.warn(`[HezPDF] structuralGetDocBytes failed for ${tabId}:`, err);
+          return currentTabBytes;
+        }
+      })();
+      rustSyncInFlightByTabRef.current[tabId] = syncPromise;
+      void syncPromise.finally(() => {
+        if (rustSyncInFlightByTabRef.current[tabId] === syncPromise) {
+          delete rustSyncInFlightByTabRef.current[tabId];
+        }
+      });
+      return syncPromise;
+    },
+    []
+  );
+
   const isDesktopPdfiumActive = Boolean(
     getDesktopBridge() &&
       (renderEngineStatus?.pdfiumAvailable ||
@@ -2103,6 +2189,9 @@ export default function App() {
       if (isTargetActive && pdfDocRef.current && !isPdfDocDestroyed(pdfDocRef.current)) {
         return pdfDocRef.current;
       }
+      if (rustDocAheadByTabRef.current.has(targetTabId)) {
+        await ensureTabBytesSyncedFromRust(targetTabId);
+      }
       const targetTab = docTabsRef.current.find((t) => t.id === targetTabId) || null;
       const revision = isTargetActive
         ? pdfDocRevisionRef.current
@@ -2131,7 +2220,7 @@ export default function App() {
         },
       });
     },
-    []
+    [ensureTabBytesSyncedFromRust]
   );
 
   useEffect(() => {
@@ -2315,9 +2404,17 @@ export default function App() {
           return finalized;
         }
       }
-      return pdfBytesRef.current;
+      if (rustDocAheadByTabRef.current.has(tabId)) {
+        const synced = await ensureTabBytesSyncedFromRust(tabId);
+        if (synced) {
+          return synced;
+        }
+      }
+      return tabId === activeDocTabIdRef.current
+        ? pdfBytesRef.current
+        : docTabsRef.current.find((t) => t.id === tabId)?.pdfBytes ?? pdfBytesRef.current;
     },
-    [showToast]
+    [showToast, ensureTabBytesSyncedFromRust]
   );
 
   const annotationActionsDelegatesRef = useRef<AnnotationActionsDelegates | null>(null);
@@ -2460,6 +2557,8 @@ export default function App() {
     savedTextModalOpen,
     showToast,
     delegatesRef: annotationActionsDelegatesRef,
+    ensureTabBytesSyncedFromRust,
+    markTabRustDocAhead,
   });
 
   const hasBlockingModalForInspectZoom =
@@ -2921,6 +3020,8 @@ export default function App() {
         pageQueuesKey: JSON.stringify(queuesVal || []),
         printMarginSettingsKey: JSON.stringify(sanitizeDocumentPrintMarginSettings(marginsVal)),
       };
+      rustDocAheadByTabRef.current.delete(tabId);
+      rustStructuralDirtySinceSaveRef.current.delete(tabId);
       dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [tabId]: false };
       setDirtyTabIds((prev) => {
         if (!prev[tabId]) return prev;
@@ -3431,6 +3532,7 @@ export default function App() {
       return;
     }
     const isDirty =
+      rustDocAheadByTabRef.current.has(activeDocTabId) ||
       baseline.pdfBytes !== pdfBytes ||
       baseline.annotations !== annotations ||
       baseline.ocrBlocks !== ocrBlocks ||
@@ -3449,6 +3551,7 @@ export default function App() {
     ocrBlocks,
     pageQueues,
     printMarginSettings,
+    rustDocAheadVersion,
   ]);
 
   useEffect(() => {
@@ -3476,7 +3579,9 @@ export default function App() {
         const serializedFiles: DesktopDropTabFilePayload[] = [];
         for (const tab of openTabs) {
           const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
-          const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+          const syncedBytes = await ensureTabBytesSyncedFromRust(tab.id);
+          const workingBytes =
+            (pendingSanitize ? await pendingSanitize : null) ?? syncedBytes ?? tab.pdfBytes;
           const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
           const bytesToSend = workingBytes && workingBytes.byteLength > 0 ? workingBytes : null;
           if (!bytesToSend && !hasSavedPath) continue;
@@ -6058,6 +6163,9 @@ export default function App() {
     awaitTabSanitizationIfPending,
     pushStructuralUndoPoint,
     rollbackStructuralUndoPoint,
+    ensureTabBytesSyncedFromRust,
+    markTabRustDocAhead,
+    bgSanitizePromisesRef,
   });
 
   // Shared per-tab resource cleanup for single and batch tab closes
@@ -6075,6 +6183,9 @@ export default function App() {
         pageRenderCache.invalidateTab(tabId);
         pageRenderCache.unregisterPdfiumDocument(tabId);
         delete diskSyncedBytesByTabRef.current[tabId];
+        rustDocAheadByTabRef.current.delete(tabId);
+        rustStructuralDirtySinceSaveRef.current.delete(tabId);
+        delete rustSyncInFlightByTabRef.current[tabId];
         void deleteUndoBlobsForTab(tabId);
         clearBlueprintSheetMetaCache(tabId);
         clearPageDataHubTab(tabId);
@@ -9590,6 +9701,8 @@ export default function App() {
           persistTabFilePath(tabId, source.filePath);
         }
         if (restoredTabState?.isDirty === true) {
+          rustDocAheadByTabRef.current.delete(tabId);
+          rustStructuralDirtySinceSaveRef.current.delete(tabId);
           cleanBaselineByTabRef.current[tabId] = {
             pdfBytes: null,
             annotations: [],
@@ -10146,6 +10259,9 @@ export default function App() {
     persistTabFilePath,
     markTabClean,
     awaitTabSanitizationIfPending,
+    ensureTabBytesSyncedFromRust,
+    markTabRustDocAhead,
+    rustStructuralDirtySinceSaveRef,
     setNativeDialogOverlay,
     showToast,
   });
@@ -11394,6 +11510,9 @@ export default function App() {
     triggerDownload,
     buildExportDiagnosticReport,
     setNativeDialogOverlay,
+    ensureTabBytesSyncedFromRust,
+    markTabRustDocAhead,
+    bgSanitizePromisesRef,
   });
 
   // Annotations CRUD + Smart Contextual Ribbon Flow

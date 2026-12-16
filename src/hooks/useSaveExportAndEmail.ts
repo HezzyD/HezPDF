@@ -147,6 +147,9 @@ export interface UseSaveExportAndEmailParams {
     tabId: string | null,
     actionLabel: string
   ) => Promise<Uint8Array | null>;
+  ensureTabBytesSyncedFromRust?: (tabId: string | null) => Promise<Uint8Array | null>;
+  markTabRustDocAhead?: (tabId: string) => void;
+  rustStructuralDirtySinceSaveRef?: React.MutableRefObject<Set<string>>;
   setNativeDialogOverlay?: React.Dispatch<React.SetStateAction<NativeDialogOverlayState>>;
   showToast: (msg: string, action?: { label: string; onClick: () => void } | null) => void;
 }
@@ -280,6 +283,8 @@ export function useSaveExportAndEmail({
   persistTabFilePath,
   markTabClean,
   awaitTabSanitizationIfPending,
+  ensureTabBytesSyncedFromRust,
+  rustStructuralDirtySinceSaveRef,
   setNativeDialogOverlay,
   showToast,
 }: UseSaveExportAndEmailParams) {
@@ -676,7 +681,11 @@ export function useSaveExportAndEmail({
 
     try {
       const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
-      const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+      const sanitizedBytes = pendingSanitize ? await pendingSanitize : null;
+      const syncedBytes = ensureTabBytesSyncedFromRust
+        ? await ensureTabBytesSyncedFromRust(tab.id)
+        : null;
+      const workingBytes = syncedBytes ?? sanitizedBytes ?? tab.pdfBytes;
       const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
       if ((!workingBytes || workingBytes.byteLength === 0) && !hasSavedPath) {
         if (!targetLabel) {
@@ -849,7 +858,11 @@ export function useSaveExportAndEmail({
   // Save a single dirty tab during desktop window-close confirmation (returns false if cancelled or failed)
   const saveDirtyTabForClose = async (tab: PdfDocumentTab): Promise<boolean> => {
     const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
-    const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+    const sanitizedBytes = pendingSanitize ? await pendingSanitize : null;
+    const syncedBytes = ensureTabBytesSyncedFromRust
+      ? await ensureTabBytesSyncedFromRust(tab.id)
+      : null;
+    const workingBytes = syncedBytes ?? sanitizedBytes ?? tab.pdfBytes;
     if (!workingBytes) return true;
 
     const desktop = getDesktopBridge();
@@ -1152,7 +1165,11 @@ export function useSaveExportAndEmail({
     setIsBusy(true);
     const stepLogs: string[] = [];
     try {
-      const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'exporting');
+      const sanitizedBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'exporting');
+      const syncedBytes = ensureTabBytesSyncedFromRust
+        ? await ensureTabBytesSyncedFromRust(activeDocTabId)
+        : null;
+      const freshBytes = syncedBytes ?? sanitizedBytes;
       if (!freshBytes) return;
       const outName = resolveOutputPdfFilename(
         generalSettings.exportFilenameTemplate,
@@ -1216,7 +1233,11 @@ export function useSaveExportAndEmail({
         });
         const buildPromise = (async () => {
           await new Promise<void>((resolve) => setTimeout(resolve, 750));
-          const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+          const sanitizedBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+          const syncedBytes = ensureTabBytesSyncedFromRust
+            ? await ensureTabBytesSyncedFromRust(tabId)
+            : null;
+          const freshBytes = syncedBytes ?? sanitizedBytes;
           if (!freshBytes) return { ok: true as const, value: null, freshBytes: null };
           const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
           const tabSnapshot = snapshotTabs.find((t) => t.id === tabId);
@@ -1322,7 +1343,11 @@ export function useSaveExportAndEmail({
       beginSaveUi(suggestedName);
       const stepLogs: string[] = [];
       try {
-        const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+        const sanitizedBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+        const syncedBytes = ensureTabBytesSyncedFromRust
+          ? await ensureTabBytesSyncedFromRust(tabId)
+          : null;
+        const freshBytes = syncedBytes ?? sanitizedBytes;
         if (!freshBytes) {
           resetSaveUi();
           return { saved: false };
@@ -1439,7 +1464,11 @@ export function useSaveExportAndEmail({
     beginSaveUi(outName);
     const stepLogs: string[] = [];
     try {
-      const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+      const sanitizedBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+      const syncedBytes = ensureTabBytesSyncedFromRust
+        ? await ensureTabBytesSyncedFromRust(tabId)
+        : null;
+      const freshBytes = syncedBytes ?? sanitizedBytes;
       if (!freshBytes) {
         resetSaveUi();
         return { saved: false };
@@ -1535,10 +1564,18 @@ export function useSaveExportAndEmail({
       try {
         let freshBytes: Uint8Array | null = null;
         if (isActive) {
-          freshBytes = await awaitTabSanitizationIfPending(tabId, 'preparing email attachment');
+          const sanitized = await awaitTabSanitizationIfPending(tabId, 'preparing email attachment');
+          const synced = ensureTabBytesSyncedFromRust
+            ? await ensureTabBytesSyncedFromRust(tabId)
+            : null;
+          freshBytes = synced ?? sanitized;
         } else {
           const pending = bgSanitizePromisesRef.current[tabId];
-          freshBytes = (pending ? await pending : null) ?? tabObj?.pdfBytes ?? null;
+          const sanitized = pending ? await pending : null;
+          const synced = ensureTabBytesSyncedFromRust
+            ? await ensureTabBytesSyncedFromRust(tabId)
+            : null;
+          freshBytes = synced ?? sanitized ?? tabObj?.pdfBytes ?? null;
         }
         if (!freshBytes) return null;
 
@@ -1762,10 +1799,18 @@ export function useSaveExportAndEmail({
       try {
         let freshBytes: Uint8Array | null = null;
         if (isActive) {
-          freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+          const sanitized = await awaitTabSanitizationIfPending(tabId, 'saving');
+          const synced = ensureTabBytesSyncedFromRust
+            ? await ensureTabBytesSyncedFromRust(tabId)
+            : null;
+          freshBytes = synced ?? sanitized;
         } else {
           const pending = bgSanitizePromisesRef.current[tabId];
-          freshBytes = (pending ? await pending : null) ?? tabObj?.pdfBytes ?? null;
+          const sanitized = pending ? await pending : null;
+          const synced = ensureTabBytesSyncedFromRust
+            ? await ensureTabBytesSyncedFromRust(tabId)
+            : null;
+          freshBytes = synced ?? sanitized ?? tabObj?.pdfBytes ?? null;
         }
         if (!freshBytes) return { saved: false, error: 'Document bytes unavailable.' };
 
@@ -2029,6 +2074,9 @@ export function useSaveExportAndEmail({
 
       setIsBusy(true);
       try {
+        if (ensureTabBytesSyncedFromRust) {
+          await ensureTabBytesSyncedFromRust(tabId);
+        }
         const built = await handleBuildEmailScopeBytes({
           tabId,
           pages,
@@ -2152,6 +2200,9 @@ export function useSaveExportAndEmail({
         : undefined;
 
       try {
+        if (activeDocTabId && ensureTabBytesSyncedFromRust) {
+          await ensureTabBytesSyncedFromRust(activeDocTabId);
+        }
         if (desktop?.saveFileAsDialog) {
           setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
           let savedResult: { path: string; name: string } | null = null;
@@ -2253,7 +2304,11 @@ export function useSaveExportAndEmail({
       beginSaveUi(outName);
       const stepLogs: string[] = [];
       try {
-        const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+        const sanitizedBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+        const syncedBytes = ensureTabBytesSyncedFromRust
+          ? await ensureTabBytesSyncedFromRust(tabId)
+          : null;
+        const freshBytes = syncedBytes ?? sanitizedBytes;
         if (!freshBytes) {
           resetSaveUi();
           return { saved: false };
@@ -2264,13 +2319,19 @@ export function useSaveExportAndEmail({
         const resolvedFlattenFormFields = options?.flattenFormFields ?? (liveViewMode !== 'form');
         const hasLastSavedRecord = tabId in lastSavedPdfBytesRef.current;
         const lastSavedBytes = lastSavedPdfBytesRef.current[tabId];
+        const hadRustStructuralEdit = Boolean(
+          rustStructuralDirtySinceSaveRef?.current.has(tabId)
+        );
         const hasNeverMutatedPdfBytesSinceOpen =
           !hasLastSavedRecord &&
+          !hadRustStructuralEdit &&
           Boolean(originalRawPdfBytesRef.current) &&
           freshBytes === originalRawPdfBytesRef.current;
-        const hasStructuralPdfChange = hasLastSavedRecord
-          ? freshBytes !== lastSavedBytes
-          : !hasNeverMutatedPdfBytesSinceOpen;
+        const hasStructuralPdfChange =
+          hadRustStructuralEdit ||
+          (hasLastSavedRecord
+            ? freshBytes !== lastSavedBytes
+            : !hasNeverMutatedPdfBytesSinceOpen);
 
         // Fast Rust incremental save path for annotation/metadata edits (with automatic full JS fallback)
         if (
@@ -2461,7 +2522,11 @@ export function useSaveExportAndEmail({
     beginSaveUi(outName);
     const stepLogs: string[] = [];
     try {
-      const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+      const sanitizedBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
+      const syncedBytes = ensureTabBytesSyncedFromRust
+        ? await ensureTabBytesSyncedFromRust(tabId)
+        : null;
+      const freshBytes = syncedBytes ?? sanitizedBytes;
       if (!freshBytes) {
         resetSaveUi();
         return { saved: false };
@@ -2526,6 +2591,9 @@ export function useSaveExportAndEmail({
 
   // Explicit helper for "Save Form for Others" (always preserves interactive AcroForm fields)
   const handleSaveFormForOthers = async (): Promise<EmailSaveActionResult> => {
+    if (activeDocTabId && ensureTabBytesSyncedFromRust) {
+      await ensureTabBytesSyncedFromRust(activeDocTabId);
+    }
     return handleSavePdf({ flattenFormFields: false });
   };
 
@@ -2544,7 +2612,11 @@ export function useSaveExportAndEmail({
     setIsBusy(true);
     try {
       const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
-      const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+      const sanitizedBytes = pendingSanitize ? await pendingSanitize : null;
+      const syncedBytes = ensureTabBytesSyncedFromRust
+        ? await ensureTabBytesSyncedFromRust(tab.id)
+        : null;
+      const workingBytes = syncedBytes ?? sanitizedBytes ?? tab.pdfBytes;
       if (!workingBytes) return { saved: false };
 
       const suggestedName = resolveOutputPdfFilename(
@@ -2769,7 +2841,11 @@ export function useSaveExportAndEmail({
     setIsBusy(true);
     try {
       const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
-      const workingBytes = (pendingSanitize ? await pendingSanitize : null) ?? tab.pdfBytes;
+      const sanitizedBytes = pendingSanitize ? await pendingSanitize : null;
+      const syncedBytes = ensureTabBytesSyncedFromRust
+        ? await ensureTabBytesSyncedFromRust(tab.id)
+        : null;
+      const workingBytes = syncedBytes ?? sanitizedBytes ?? tab.pdfBytes;
       if (!workingBytes) return { saved: false };
 
       const cleanSnapshot = {

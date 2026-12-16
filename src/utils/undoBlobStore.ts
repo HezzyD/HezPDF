@@ -5,6 +5,8 @@
  * full PDF Uint8Array copies in RAM.
  */
 
+import { getDesktopBridge } from './desktopBridge';
+
 const OPFS_SUBDIR_NAME = 'hezpdf_undo_blobs';
 const IDB_NAME = 'hezpdf_undo_blobs_db';
 const IDB_VERSION = 1;
@@ -18,6 +20,7 @@ const MEMORY_CACHE_MAX_BYTES = 350 * 1024 * 1024;
 const BACKGROUND_PERSIST_THRESHOLD_BYTES = 8 * 1024 * 1024;
 
 const memoryUndoCache = new Map<string, Uint8Array>();
+const rustResidentKeys = new Set<string>();
 let memoryUndoCacheBytes = 0;
 const pendingWrites = new Map<string, Promise<void>>();
 
@@ -63,6 +66,17 @@ interface UndoBlobIdbRecord {
 export function makeUndoBlobKey(tabId: string): string {
   const randomSuffix = Math.random().toString(36).slice(2, 10);
   return `undo_${tabId}_${Date.now()}_${randomSuffix}`;
+}
+
+export function markRustUndoSnapshot(blobKey: string): void {
+  if (!blobKey) return;
+  liveSessionKeys.add(blobKey);
+  rustResidentKeys.add(blobKey);
+}
+
+export function isRustUndoSnapshot(blobKey: string): boolean {
+  if (!blobKey) return false;
+  return rustResidentKeys.has(blobKey);
 }
 
 function isQuotaError(err: unknown): boolean {
@@ -452,6 +466,16 @@ export async function deleteUndoBlob(blobKey: string): Promise<void> {
   evictMemoryCacheKey(blobKey);
   pendingWrites.delete(blobKey);
 
+  if (rustResidentKeys.has(blobKey)) {
+    rustResidentKeys.delete(blobKey);
+    void getDesktopBridge()
+      ?.structuralDeleteSnapshots?.([blobKey])
+      .catch(() => {
+        // ignore Rust snapshot cleanup error
+      });
+    return;
+  }
+
   const dir = await getOpfsDir();
   if (dir) {
     try {
@@ -478,17 +502,35 @@ export async function deleteUndoBlobs(blobKeys: string[]): Promise<void> {
   const uniqueKeys = Array.from(new Set(blobKeys.filter(Boolean)));
   if (uniqueKeys.length === 0) return;
 
+  const rustKeysToDelete: string[] = [];
+  const diskKeys: string[] = [];
   for (let i = 0; i < uniqueKeys.length; i++) {
     const key = uniqueKeys[i];
     liveSessionKeys.delete(key);
     evictMemoryCacheKey(key);
     pendingWrites.delete(key);
+    if (rustResidentKeys.has(key)) {
+      rustResidentKeys.delete(key);
+      rustKeysToDelete.push(key);
+    } else {
+      diskKeys.push(key);
+    }
   }
+
+  if (rustKeysToDelete.length > 0) {
+    void getDesktopBridge()
+      ?.structuralDeleteSnapshots?.(rustKeysToDelete)
+      .catch(() => {
+        // ignore Rust snapshot cleanup error
+      });
+  }
+
+  if (diskKeys.length === 0) return;
 
   const dir = await getOpfsDir();
   if (dir) {
     await Promise.all(
-      uniqueKeys.map(async (key) => {
+      diskKeys.map(async (key) => {
         try {
           await dir.removeEntry(key);
         } catch {
@@ -500,7 +542,7 @@ export async function deleteUndoBlobs(blobKeys: string[]): Promise<void> {
 
   if (idbUsedInSession || !opfsAvailable) {
     try {
-      await deleteKeysFromIdb(uniqueKeys);
+      await deleteKeysFromIdb(diskKeys);
     } catch {
       // ignore
     }
@@ -528,6 +570,20 @@ export async function deleteUndoBlobsForTab(tabId: string): Promise<void> {
     if (key.startsWith(prefix)) {
       pendingWrites.delete(key);
     }
+  }
+  const matchingRustKeys: string[] = [];
+  for (const key of Array.from(rustResidentKeys)) {
+    if (key.startsWith(prefix)) {
+      rustResidentKeys.delete(key);
+      matchingRustKeys.push(key);
+    }
+  }
+  if (matchingRustKeys.length > 0) {
+    void getDesktopBridge()
+      ?.structuralDeleteSnapshots?.(matchingRustKeys)
+      .catch(() => {
+        // ignore Rust snapshot cleanup error
+      });
   }
 
   const dir = await getOpfsDir();
