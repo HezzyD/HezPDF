@@ -25,7 +25,7 @@ import {
   type ZoomMode,
 } from '../types/pdf';
 import { resolveOutputPdfFilename } from '../utils/settingsPersistence';
-import { exportPdfWithHezProject } from '../utils/hezProject';
+import { buildIncrementalHezSavePayload, exportPdfWithHezProject } from '../utils/hezProject';
 import { pageRenderCache } from '../utils/pageRenderCache';
 import { extractTabStateForStorage } from '../utils/workspacePersistence';
 import { PdfFlattenError, extractPdfPages } from '../utils/pdfOperations';
@@ -149,6 +149,65 @@ export interface UseSaveExportAndEmailParams {
   ) => Promise<Uint8Array | null>;
   setNativeDialogOverlay?: React.Dispatch<React.SetStateAction<NativeDialogOverlayState>>;
   showToast: (msg: string, action?: { label: string; onClick: () => void } | null) => void;
+}
+
+function hashStringDeterministic(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${input.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
+function computePageAnnotationHashes(
+  annots: PdfAnnotation[],
+  defaultMeasureSettings?: MeasureSettings
+): Record<number, string> {
+  const byPage = new Map<number, PdfAnnotation[]>();
+  for (const annot of annots) {
+    const p = annot.pageNumber;
+    let list = byPage.get(p);
+    if (!list) {
+      list = [];
+      byPage.set(p, list);
+    }
+    list.push(annot);
+  }
+  const measureSig = defaultMeasureSettings ? JSON.stringify(defaultMeasureSettings) : '';
+  const result: Record<number, string> = {};
+  byPage.forEach((list, pageNum) => {
+    const usesDefaultMeasure = list.some((a) => a.type === 'distance' && !a.measureSettings);
+    const serialized = usesDefaultMeasure
+      ? `${JSON.stringify(list)}|m:${measureSig}`
+      : JSON.stringify(list);
+    result[pageNum] = hashStringDeterministic(serialized);
+  });
+  return result;
+}
+
+function computeDirtyPageNumbers(
+  prevHashes: Record<number, string>,
+  currentHashes: Record<number, string>
+): number[] {
+  const dirty = new Set<number>();
+  for (const key of Object.keys(prevHashes)) {
+    const pageNum = Number(key);
+    if (prevHashes[pageNum] !== currentHashes[pageNum]) {
+      dirty.add(pageNum);
+    }
+  }
+  for (const key of Object.keys(currentHashes)) {
+    const pageNum = Number(key);
+    if (prevHashes[pageNum] !== currentHashes[pageNum]) {
+      dirty.add(pageNum);
+    }
+  }
+  return Array.from(dirty).sort((a, b) => a - b);
 }
 
 export function useSaveExportAndEmail({
@@ -283,6 +342,56 @@ export function useSaveExportAndEmail({
       clearSaveUiTimers();
     };
   }, [clearSaveUiTimers]);
+
+  // Per-tab baseline tracking for Rust incremental fast-save (dirty page detection + structural edit detection)
+  const lastSavedPageAnnotHashesRef = useRef<Record<string, Record<number, string>>>({});
+  const lastSavedPdfBytesRef = useRef<Record<string, Uint8Array | null>>({});
+
+  const recordTabSaveSnapshot = useCallback(
+    (
+      tabId: string,
+      savedPdfBytes: Uint8Array | null,
+      savedAnnotations: PdfAnnotation[],
+      savedMeasureSettings: MeasureSettings | undefined,
+      isFlattened = true
+    ) => {
+      if (!isFlattened || !savedPdfBytes) {
+        // After an interactive AcroForm save (flattenFormFields === false), require one full rewrite
+        // before resuming incremental flattened saves so form fields are cleanly flattened.
+        lastSavedPdfBytesRef.current[tabId] = null;
+        delete lastSavedPageAnnotHashesRef.current[tabId];
+        return;
+      }
+      lastSavedPdfBytesRef.current[tabId] = savedPdfBytes;
+      lastSavedPageAnnotHashesRef.current[tabId] = computePageAnnotationHashes(
+        savedAnnotations,
+        savedMeasureSettings
+      );
+    },
+    []
+  );
+
+  const activeTabIsLoading = Boolean(
+    activeDocTabId && docTabsRef.current.find((t) => t.id === activeDocTabId)?.isLoading
+  );
+
+  useEffect(() => {
+    const openIds = new Set(docTabsRef.current.map((t) => t.id));
+    for (const id of Object.keys(lastSavedPdfBytesRef.current)) {
+      if (!openIds.has(id)) {
+        delete lastSavedPdfBytesRef.current[id];
+        delete lastSavedPageAnnotHashesRef.current[id];
+      }
+    }
+    if (!activeDocTabId || !pdfBytes || activeTabIsLoading) return;
+    if (!(activeDocTabId in lastSavedPdfBytesRef.current) && !dirtyTabIdsRef.current[activeDocTabId]) {
+      lastSavedPdfBytesRef.current[activeDocTabId] = pdfBytes;
+      lastSavedPageAnnotHashesRef.current[activeDocTabId] = computePageAnnotationHashes(
+        annotationsRef.current,
+        measureSettings
+      );
+    }
+  }, [activeDocTabId, pdfBytes, activeTabIsLoading, measureSettings]);
 
   // Download helper
   const triggerDownload = (bytes: Uint8Array, outName: string) => {
@@ -1107,7 +1216,7 @@ export function useSaveExportAndEmail({
         const buildPromise = (async () => {
           await new Promise<void>((resolve) => setTimeout(resolve, 0));
           const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
-          if (!freshBytes) return { ok: true as const, value: null };
+          if (!freshBytes) return { ok: true as const, value: null, freshBytes: null };
           const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
           const tabSnapshot = snapshotTabs.find((t) => t.id === tabId);
           const built = tabSnapshot
@@ -1119,7 +1228,7 @@ export function useSaveExportAndEmail({
                 options
               )
             : await buildExportPdfBytes(suggestedName, stepLogs, freshBytes, options);
-          return { ok: true as const, value: built };
+          return { ok: true as const, value: built, freshBytes };
         })().catch((error: unknown) => ({ ok: false as const, error }));
 
         const picked = await pickPromise;
@@ -1165,6 +1274,13 @@ export function useSaveExportAndEmail({
           docTabsRef.current = nextTabs;
           return nextTabs;
         });
+        recordTabSaveSnapshot(
+          tabId,
+          buildResult.freshBytes,
+          annotationsRef.current,
+          measureSettings,
+          flattenFormFields
+        );
         markTabClean(tabId);
         markSaveUiSaved(nextName, 1500);
         notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary, flattenFormFields);
@@ -1249,6 +1365,13 @@ export function useSaveExportAndEmail({
           docTabsRef.current = nextTabs;
           return nextTabs;
         });
+        recordTabSaveSnapshot(
+          tabId,
+          freshBytes,
+          annotationsRef.current,
+          measureSettings,
+          flattenFormFields
+        );
         markTabClean(tabId);
         markSaveUiSaved(nextName, 1500);
         notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary, flattenFormFields);
@@ -1332,6 +1455,13 @@ export function useSaveExportAndEmail({
         stepLogs.push(`[${new Date().toISOString()}] Triggering browser download (${outName})`);
         triggerDownload(outBytes, outName);
       }
+      recordTabSaveSnapshot(
+        tabId,
+        freshBytes,
+        annotationsRef.current,
+        measureSettings,
+        flattenFormFields
+      );
       markTabClean(tabId);
       markSaveUiSaved(outName, 1500);
       notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields);
@@ -1666,6 +1796,13 @@ export function useSaveExportAndEmail({
             await desktop.saveFileInPlace(newPath, outBytes);
           }
           updateTabIdentity(safeName, newPath, cleanSnapshot);
+          recordTabSaveSnapshot(
+            tabId,
+            freshBytes,
+            isActive ? annotationsRef.current : tabObj?.annotations || [],
+            isActive ? measureSettings : tabObj?.measureSettings || measureSettings,
+            true
+          );
           notifyExportSanitizationAndToast('Saved', safeName, sanitizationSummary);
           return {
             saved: true,
@@ -1730,6 +1867,13 @@ export function useSaveExportAndEmail({
           const { outBytes, sanitizationSummary } = await buildForName(safeName);
           await desktop.saveFileInPlace(targetPath, outBytes);
           updateTabIdentity(safeName, targetPath, cleanSnapshot);
+          recordTabSaveSnapshot(
+            tabId,
+            freshBytes,
+            isActive ? annotationsRef.current : tabObj?.annotations || [],
+            isActive ? measureSettings : tabObj?.measureSettings || measureSettings,
+            true
+          );
           notifyExportSanitizationAndToast('Saved', safeName, sanitizationSummary);
           return {
             saved: true,
@@ -1745,6 +1889,13 @@ export function useSaveExportAndEmail({
             const outName = tabObj.fileName || safeName;
             const { outBytes, sanitizationSummary } = await buildForName(outName);
             await desktop.saveFileInPlace(tabObj.filePath, outBytes);
+            recordTabSaveSnapshot(
+              tabId,
+              freshBytes,
+              isActive ? annotationsRef.current : tabObj?.annotations || [],
+              isActive ? measureSettings : tabObj?.measureSettings || measureSettings,
+              true
+            );
             markTabClean(tabId, cleanSnapshot);
             notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
             return {
@@ -1773,6 +1924,13 @@ export function useSaveExportAndEmail({
                 throw writeErr;
               }
             }
+            recordTabSaveSnapshot(
+              tabId,
+              freshBytes,
+              isActive ? annotationsRef.current : tabObj?.annotations || [],
+              isActive ? measureSettings : tabObj?.measureSettings || measureSettings,
+              true
+            );
             markTabClean(tabId, cleanSnapshot);
             notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary);
             return {
@@ -1801,6 +1959,13 @@ export function useSaveExportAndEmail({
           if (!savedResult) return { saved: false };
           const nextName = savedResult.name || safeName;
           updateTabIdentity(nextName, savedResult.path, cleanSnapshot);
+          recordTabSaveSnapshot(
+            tabId,
+            freshBytes,
+            isActive ? annotationsRef.current : tabObj?.annotations || [],
+            isActive ? measureSettings : tabObj?.measureSettings || measureSettings,
+            true
+          );
           notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary);
           return {
             saved: true,
@@ -1813,6 +1978,13 @@ export function useSaveExportAndEmail({
         const browserRes = await saveViaBrowserPickerOrDownload(outBytes, safeName, true);
         if (!browserRes.saved) return { saved: false };
         updateTabIdentity(browserRes.outName, null, cleanSnapshot);
+        recordTabSaveSnapshot(
+          tabId,
+          freshBytes,
+          isActive ? annotationsRef.current : tabObj?.annotations || [],
+          isActive ? measureSettings : tabObj?.measureSettings || measureSettings,
+          true
+        );
         notifyExportSanitizationAndToast('Saved', browserRes.outName, sanitizationSummary);
         return {
           saved: true,
@@ -2079,6 +2251,145 @@ export function useSaveExportAndEmail({
           resetSaveUi();
           return { saved: false };
         }
+        const targetFilePath = activeTab.filePath.trim();
+        const liveAnnotations = annotationsRef.current;
+        const liveViewMode = viewModeRef.current || viewMode;
+        const resolvedFlattenFormFields = options?.flattenFormFields ?? (liveViewMode !== 'form');
+        const hasLastSavedRecord = tabId in lastSavedPdfBytesRef.current;
+        const lastSavedBytes = lastSavedPdfBytesRef.current[tabId];
+        const hasNeverMutatedPdfBytesSinceOpen =
+          !hasLastSavedRecord &&
+          Boolean(originalRawPdfBytesRef.current) &&
+          freshBytes === originalRawPdfBytesRef.current &&
+          !activeTab.hasEmbeddedHez;
+        const hasStructuralPdfChange = hasLastSavedRecord
+          ? freshBytes !== lastSavedBytes
+          : !hasNeverMutatedPdfBytesSinceOpen;
+
+        // Fast Rust incremental save path for annotation/metadata edits (with automatic full JS fallback)
+        if (
+          desktop.incrementalSavePdf &&
+          targetFilePath.length > 0 &&
+          resolvedFlattenFormFields === true &&
+          !hasStructuralPdfChange
+        ) {
+          const currentHashes = computePageAnnotationHashes(liveAnnotations, measureSettings);
+          const prevHashes = lastSavedPageAnnotHashesRef.current[tabId] ?? {};
+          const dirtyPageNumbers = computeDirtyPageNumbers(prevHashes, currentHashes);
+          const liveNumPages = Math.max(1, numPagesRef.current || numPages);
+          const liveFileName = fileNameRef.current || fileName;
+          const liveCurrentPage = currentPageRef.current || currentPage;
+          const vp = viewportRef.current;
+          const activeScroll =
+            vp && !pendingScrollRestoreRef.current
+              ? { left: globalPanXRef.current, top: vp.scrollTop }
+              : (activeDocTabId && tabScrollMapRef.current[activeDocTabId]) || { left: 0, top: 0 };
+          const exportGroups = normalizeImportedPageGroups(
+            importedPageGroupsRef.current,
+            liveNumPages,
+            liveFileName || 'document.pdf'
+          );
+          const incrementalSanitizationSummary: ExportSanitizationSummary = {
+            operation: 'export-pdf',
+            fileName: outName,
+            totalAffectedAnnotations: 0,
+            allStrippedOutliers: [],
+            allDiacriticFallbacks: [],
+            totalStrippedControls: 0,
+            totalTypographicNormalized: 0,
+            entries: [],
+            layoutWarnings: [],
+          };
+
+          try {
+            stepLogs.push(
+              `[${new Date().toISOString()}] Attempting incremental desktop save (${targetFilePath}, ${dirtyPageNumbers.length} dirty page(s))`
+            );
+            const { donorPdfBytes, donorPageMap, hezProjectJson } =
+              await buildIncrementalHezSavePayload({
+                dirtyPageNumbers,
+                pageDimensions: pageDimensionsRef.current,
+                annotations: liveAnnotations,
+                ocrBlocks: ocrBlocksRef.current,
+                ocrPageMeta: ocrPageMetaRef.current,
+                detectedLinesByPage: detectedLinesByPageRef.current,
+                importedPageGroups: exportGroups,
+                pageQueues: pageQueuesRef.current,
+                activePageQueueId: activePageQueueIdRef.current,
+                printHistory: printHistoryRef.current,
+                printMarginSettings: printMarginSettingsRef.current,
+                pageTabOrders: activeTab.pageTabOrders,
+                calculationOrder: activeTab.calculationOrder,
+                hasCustomFormJs: activeTab.hasCustomFormJs,
+                userModifications: {
+                  currentPage: liveCurrentPage,
+                  scale,
+                  fitMode,
+                  zoomMode,
+                  scrollLeft: activeScroll.left,
+                  scrollTop: activeScroll.top,
+                  pageDimensions: pageDimensionsRef.current,
+                  distanceScale,
+                  measureSettings,
+                  importedPageGroups: exportGroups,
+                  pageQueues: pageQueuesRef.current,
+                  activePageQueueId: activePageQueueIdRef.current,
+                  printHistory: printHistoryRef.current,
+                  printMarginSettings: printMarginSettingsRef.current,
+                  viewMode: liveViewMode,
+                  viewModeUserOverridden,
+                  previousViewMode: previousViewModeRef?.current ?? previousViewMode,
+                  modifiedAt: Date.now(),
+                },
+                fileName: liveFileName,
+                numPages: liveNumPages,
+                stepLogs,
+                exportSanitizationOut: incrementalSanitizationSummary,
+              });
+
+            const incRes = await desktop.incrementalSavePdf({
+              filePath: targetFilePath,
+              expectedPageCount: liveNumPages,
+              dirtyPageNumbers,
+              donorPageMap,
+              donorPdfBytes,
+              hezProjectJson,
+              clearAcroForm: true,
+            });
+
+            if (incRes?.ok === true) {
+              stepLogs.push(
+                `[${new Date().toISOString()}] Incremental save succeeded (${incRes.bytesAppended ?? 0} bytes appended in ${incRes.elapsedMs ?? 0}ms)`
+              );
+              lastSavedPageAnnotHashesRef.current[tabId] = currentHashes;
+              lastSavedPdfBytesRef.current[tabId] = freshBytes;
+              markTabClean(tabId);
+              markSaveUiSaved(outName, 1500);
+              notifyExportSanitizationAndToast(
+                'Saved',
+                outName,
+                incrementalSanitizationSummary,
+                true,
+                { suppressRoutineToast: true }
+              );
+              return {
+                saved: true,
+                fileName: outName,
+                filePath: activeTab.filePath,
+              };
+            }
+
+            stepLogs.push(
+              `[${new Date().toISOString()}] Incremental save fallback (${incRes?.fallbackReason || 'unknown reason'}); falling back to full JS save`
+            );
+          } catch (incErr) {
+            const errMsg = incErr instanceof Error ? incErr.message : String(incErr);
+            stepLogs.push(
+              `[${new Date().toISOString()}] Incremental save threw (${errMsg}); falling back to full JS save`
+            );
+          }
+        }
+
         const { outBytes, sanitizationSummary, flattenFormFields } = await buildExportPdfBytes(
           outName,
           stepLogs,
@@ -2089,6 +2400,13 @@ export function useSaveExportAndEmail({
           `[${new Date().toISOString()}] Saving in-place via desktop bridge (${activeTab.filePath})`
         );
         await desktop.saveFileInPlace(activeTab.filePath, outBytes);
+        recordTabSaveSnapshot(
+          tabId,
+          freshBytes,
+          annotationsRef.current,
+          measureSettings,
+          flattenFormFields
+        );
         markTabClean(tabId);
         markSaveUiSaved(outName, 1500);
         notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields, {
@@ -2164,6 +2482,13 @@ export function useSaveExportAndEmail({
           throw writeErr;
         }
       }
+      recordTabSaveSnapshot(
+        tabId,
+        freshBytes,
+        annotationsRef.current,
+        measureSettings,
+        flattenFormFields
+      );
       markTabClean(tabId);
       markSaveUiSaved(outName, 1500);
       notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields, {

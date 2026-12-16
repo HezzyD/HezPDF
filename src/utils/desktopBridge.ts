@@ -248,6 +248,20 @@ export interface HezPdfDesktopBridge {
   readFileFromPath?: (path: string) => Promise<DesktopOpenedFile | null>;
   readPdfFile?: (path: string) => Promise<Uint8Array | ArrayBuffer | DesktopOpenedFile | null>;
   saveFileInPlace?: (path: string, bytes: Uint8Array) => Promise<void>;
+  incrementalSavePdf?: (payload: {
+    filePath: string;
+    expectedPageCount: number;
+    dirtyPageNumbers: number[];
+    donorPageMap: Array<{ targetPageNumber: number; donorPageIndex: number }>;
+    donorPdfBytes: Uint8Array;
+    hezProjectJson: string;
+    clearAcroForm: boolean;
+  }) => Promise<{
+    ok: boolean;
+    bytesAppended?: number;
+    elapsedMs?: number;
+    fallbackReason?: string;
+  }>;
   saveFileAsDialog?: (options: {
     defaultName: string;
     defaultDir?: string;
