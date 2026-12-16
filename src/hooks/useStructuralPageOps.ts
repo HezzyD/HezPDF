@@ -1487,9 +1487,8 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
         const undoBlobKey = makeUndoBlobKey(activeDocTabId);
         const expectedNextRev = pageRenderCache.getTabRevision(activeDocTabId) + 1;
         let rustSucceeded = false;
-        let rustNextPageCount = 0;
         try {
-          rustNextPageCount = await desktop.structuralDeleteDoc({
+          await desktop.structuralDeleteDoc({
             docKey: activeDocTabId,
             nextRevision: expectedNextRev,
             undoSnapshotKey: undoBlobKey,
@@ -1500,10 +1499,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           console.warn('[HezPDF] structuralDeleteDoc failed, falling back to bytes path:', rustErr);
         }
         if (rustSucceeded) {
-          const nextTotal =
-            typeof rustNextPageCount === 'number' && rustNextPageCount >= 1
-              ? rustNextPageCount
-              : Math.max(1, prevTotal - sortedTargets.length);
+          const nextTotal = Math.max(1, prevTotal - sortedTargets.length);
           pushedUndo = await pushStructuralUndoPoint({
             tabId: activeDocTabId,
             label: sortedTargets.length === 1 ? 'Delete Page' : 'Delete Pages',
