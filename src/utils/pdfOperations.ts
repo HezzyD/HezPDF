@@ -43,6 +43,7 @@ import {
   setWordSpacing,
 } from 'pdf-lib';
 import { sanitizeAndNormalizePdf } from './pdfSanitizer';
+import { getDesktopBridge } from './desktopBridge';
 import {
   AnnotationStyle,
   AnnotationType,
@@ -556,6 +557,22 @@ export async function rotatePdfPages(
   pageNumbers: number[],
   deltaDegrees: number
 ): Promise<Uint8Array> {
+  if (pageNumbers.length === 0 || deltaDegrees % 360 === 0) {
+    return pdfBytes;
+  }
+
+  const desktop = getDesktopBridge();
+  if (desktop?.rotatePdfPagesNative) {
+    try {
+      const nativeBytes = await desktop.rotatePdfPagesNative(pdfBytes, pageNumbers, deltaDegrees);
+      if (nativeBytes && nativeBytes.byteLength > 0) {
+        return nativeBytes;
+      }
+    } catch (err) {
+      console.warn('[HezPDF] Native rotatePdfPages failed; falling back to pdf-lib:', err);
+    }
+  }
+
   const pdfDoc = await loadNormalizedPdfDocument(pdfBytes);
   const pages = pdfDoc.getPages();
   pageNumbers.forEach((pNum) => {
@@ -711,17 +728,38 @@ export async function mergeExternalPdfsAtPosition(
  * Deletes specified 1-indexed pages from the document.
  */
 export async function deletePdfPages(pdfBytes: Uint8Array, pageNumbers: number[]): Promise<Uint8Array> {
+  const uniqueSortedDesc = Array.from(
+    new Set(pageNumbers.map((n) => Math.floor(n)).filter((n) => Number.isFinite(n) && n >= 1))
+  ).sort((a, b) => b - a);
+  if (uniqueSortedDesc.length === 0) {
+    return pdfBytes;
+  }
+
+  const desktop = getDesktopBridge();
+  if (desktop?.deletePdfPagesNative) {
+    try {
+      const nativeBytes = await desktop.deletePdfPagesNative(pdfBytes, uniqueSortedDesc);
+      if (nativeBytes && nativeBytes.byteLength > 0) {
+        return nativeBytes;
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (/cannot delete all pages/i.test(errMsg)) {
+        throw err;
+      }
+      console.warn('[HezPDF] Native deletePdfPages failed; falling back to pdf-lib:', err);
+    }
+  }
+
   const pdfDoc = await loadNormalizedPdfDocument(pdfBytes);
   const total = pdfDoc.getPageCount();
-  const uniqueSortedDesc = Array.from(new Set(pageNumbers))
-    .filter((n) => n >= 1 && n <= total)
-    .sort((a, b) => b - a);
+  const validSortedDesc = uniqueSortedDesc.filter((n) => n >= 1 && n <= total);
 
-  if (uniqueSortedDesc.length >= total) {
+  if (validSortedDesc.length >= total) {
     throw new Error('Cannot delete all pages from the document.');
   }
 
-  uniqueSortedDesc.forEach((pNum) => {
+  validSortedDesc.forEach((pNum) => {
     pdfDoc.removePage(pNum - 1);
   });
 
@@ -758,6 +796,32 @@ export async function reorderPdfPages(
   pdfBytes: Uint8Array,
   newOrderOldPages: number[]
 ): Promise<Uint8Array> {
+  if (newOrderOldPages.length === 0) {
+    throw new Error('Invalid page permutation length.');
+  }
+  const seenFast = new Set<number>();
+  const normalizedOrder: number[] = [];
+  for (const oldPage of newOrderOldPages) {
+    const p = Math.floor(oldPage);
+    if (!Number.isFinite(p) || p < 1 || p > newOrderOldPages.length || seenFast.has(p)) {
+      throw new Error('Invalid page permutation indices.');
+    }
+    seenFast.add(p);
+    normalizedOrder.push(p);
+  }
+
+  const desktop = getDesktopBridge();
+  if (desktop?.reorderPdfPagesNative) {
+    try {
+      const nativeBytes = await desktop.reorderPdfPagesNative(pdfBytes, normalizedOrder);
+      if (nativeBytes && nativeBytes.byteLength > 0) {
+        return nativeBytes;
+      }
+    } catch (err) {
+      console.warn('[HezPDF] Native reorderPdfPages failed; falling back to pdf-lib:', err);
+    }
+  }
+
   const sourceDoc = await loadNormalizedPdfDocument(pdfBytes);
   const total = sourceDoc.getPageCount();
   if (newOrderOldPages.length !== total) {

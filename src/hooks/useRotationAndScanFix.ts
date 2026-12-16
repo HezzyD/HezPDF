@@ -923,14 +923,6 @@ export function useRotationAndScanFix({
             const tCoarseStart = performance.now();
             const orient = await engine.detectPageOrientation(transient.page, abortCtrl.signal);
             if (abortCtrl.signal.aborted) break;
-            console.info('[OrientDebug][Page]', {
-              pageNumber: pNum,
-              pdfPageRotate: transient.page.rotate,
-              recommendedDeltaDeg: orient.recommendedDeltaDeg,
-              confidence: orient.confidence,
-              reason: orient.reason,
-              checkedOrientations: orient.checkedOrientations,
-            });
             if (orient.recommendedDeltaDeg !== 0) {
               coarseDelta = orient.recommendedDeltaDeg;
               const doc = await ensureWorkingPdfDoc();

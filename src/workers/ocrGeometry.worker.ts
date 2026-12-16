@@ -1914,21 +1914,6 @@ async function detectPageOrientationOnnx(params: {
   let boxes90: DetectedTextBox[] | null = null;
   let lastEval0: OrientationEvalCandidate | null = null;
   let lastEval90: OrientationEvalCandidate | null = null;
-  const samplesByAngle: Partial<
-    Record<
-      0 | 90 | 180 | 270,
-      Array<{
-        x0: number;
-        y0: number;
-        bw: number;
-        bh: number;
-        cropSrcW: number;
-        scaledW: number;
-        text: string;
-        conf: number;
-      }>
-    >
-  > = {};
   const isCleanHorizSample = (b: DetectedTextBox, strictHeight: boolean) => {
     const bw = b.x1 - b.x0;
     const bh = b.y1 - b.y0;
@@ -2031,7 +2016,6 @@ async function detectPageOrientationOnnx(params: {
       .slice(0, ORIENTATION_SAMPLE_LIMIT);
 
     if (sampleBoxes.length === 0) {
-      samplesByAngle[deltaDeg] = [];
       return {
         deltaDeg,
         score: 0,
@@ -2099,7 +2083,7 @@ async function detectPageOrientationOnnx(params: {
       }
       const recW = Math.ceil(scaledW / 32) * 32;
       const resized = resizeRgbaBilinear(cropRgba, cropSrcW, bh, scaledW, targetRecH);
-      return { x0: box.x0, y0: box.y0, bw, bh, cropSrcW, scaledW, recW, resized };
+      return { scaledW, recW, resized };
     });
 
     const maxBatchW = Math.max(...prepSamples.map((s) => s.recW));
@@ -2131,39 +2115,9 @@ async function detectPageOrientationOnnx(params: {
     let totalAlphaLetters = 0;
     let totalAlphaNum = 0;
 
-    const sampleLogs: Array<{
-      x0: number;
-      y0: number;
-      bw: number;
-      bh: number;
-      cropSrcW: number;
-      scaledW: number;
-      text: string;
-      conf: number;
-    }> = [];
-    samplesByAngle[deltaDeg] = sampleLogs;
-
-    const scoreDecoded = (
-      logits: Float32Array,
-      steps: number,
-      vocabSize: number,
-      sampleIndex: number
-    ) => {
+    const scoreDecoded = (logits: Float32Array, steps: number, vocabSize: number) => {
       const extracted = extractCropSpacingCandidates(logits, steps, vocabSize, dict);
       const text = extracted.transitions.map((t) => t.ch).join('').trim();
-      const sampleMeta = prepSamples[sampleIndex];
-      if (sampleMeta) {
-        sampleLogs.push({
-          x0: sampleMeta.x0,
-          y0: sampleMeta.y0,
-          bw: sampleMeta.bw,
-          bh: sampleMeta.bh,
-          cropSrcW: sampleMeta.cropSrcW,
-          scaledW: sampleMeta.scaledW,
-          text,
-          conf: Number(extracted.confidence.toFixed(3)),
-        });
-      }
       if (!text) return;
       const alphaNum = (text.match(/[A-Za-z0-9]/g) || []).length;
       const letters = (text.match(/[A-Za-z]/g) || []).length;
@@ -2235,18 +2189,11 @@ async function detectPageOrientationOnnx(params: {
         const rawOut = outTensor.data as Float32Array;
         const itemStride = steps * vocabSize;
         for (let bIdx = 0; bIdx < bSize; bIdx++) {
-          scoreDecoded(
-            rawOut.subarray(bIdx * itemStride, (bIdx + 1) * itemStride),
-            steps,
-            vocabSize,
-            bIdx
-          );
+          scoreDecoded(rawOut.subarray(bIdx * itemStride, (bIdx + 1) * itemStride), steps, vocabSize);
         }
       }
     } catch {
-      sampleLogs.length = 0;
-      for (let bIdx = 0; bIdx < prepSamples.length; bIdx++) {
-        const s = prepSamples[bIdx];
+      for (const s of prepSamples) {
         const plane = targetRecH * s.recW;
         const recData = new Float32Array(3 * plane);
         for (let y = 0; y < targetRecH; y++) {
@@ -2264,7 +2211,7 @@ async function detectPageOrientationOnnx(params: {
         const steps = outTensor.dims[1] ?? 0;
         const vocabSize = outTensor.dims[2] ?? 0;
         if (steps > 0 && vocabSize > 0) {
-          scoreDecoded(outTensor.data as Float32Array, steps, vocabSize, bIdx);
+          scoreDecoded(outTensor.data as Float32Array, steps, vocabSize);
         }
       }
     }
@@ -2370,23 +2317,6 @@ async function detectPageOrientationOnnx(params: {
       avgConf: c.avgConf,
       sampleCount: c.sampleCount,
     }));
-
-  console.info(
-    '[OrientDebug][Worker]',
-    JSON.stringify({
-      raster: { width, height },
-      boxes0Count: boxes0.length,
-      horizCount,
-      vertCount,
-      horizWeight: Math.round(horizWeight),
-      vertWeight: Math.round(vertWeight),
-      layoutHint,
-      candidates,
-      evaluated: evaluatedResults,
-      samplesByAngle,
-      selection,
-    })
-  );
 
   return {
     recommendedDeltaDeg: selection.recommendedDeltaDeg,
