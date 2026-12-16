@@ -7061,7 +7061,14 @@ export default function App() {
       const autoScanModifiedPages =
         res.straightenedCount > 0 || res.coarseRotatedCount > 0 || res.colorCleanedCount > 0;
 
-      if (assessment.numPages <= 5) {
+      const desktop = getDesktopBridge();
+      const isWindowsDesktopOcr = Boolean(
+        desktop?.ocrRgbaNative ||
+          (desktop?.isDesktop && (!desktop.platform || desktop.platform === 'windows'))
+      );
+      const autoOcrPageLimit = isWindowsDesktopOcr ? 100 : 5;
+
+      if (assessment.numPages <= autoOcrPageLimit) {
         void startBackgroundOcrJob(tab.id, allPages, 'fast', res.workingBytes, {
           fromAutoScan: autoScanModifiedPages,
         });

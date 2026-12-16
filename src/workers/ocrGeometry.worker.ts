@@ -1895,12 +1895,15 @@ async function detectPageOrientationOnnx(params: {
       ? 'horizontal'
       : 'mixed';
 
+  const keepOrthogonalCandidates =
+    layoutHint === 'horizontal' && (height > width * 1.15 || vertCount >= 3);
+
   const candidates: Array<0 | 90 | 180 | 270> =
     boxes0.length < 4
       ? [0, 90, 180, 270]
       : layoutHint === 'vertical'
       ? [90, 270]
-      : layoutHint === 'horizontal'
+      : layoutHint === 'horizontal' && !keepOrthogonalCandidates
       ? [0, 180]
       : [0, 90, 180, 270];
 
@@ -1955,10 +1958,17 @@ async function detectPageOrientationOnnx(params: {
     }
 
     const strictBoxes = boxes.filter((b) => isCleanHorizSample(b, true));
-    const eligibleBoxes =
+    const baseEligibleBoxes =
       strictBoxes.length >= 2 ? strictBoxes : boxes.filter((b) => isCleanHorizSample(b, false));
 
-    const maxReasonableLineH = Math.max(64, Math.round(rot.height * 0.08));
+    const maxReasonableLineH = Math.max(48, Math.round(rot.height * 0.045));
+    const wideSingleLineBoxes = baseEligibleBoxes.filter((b) => {
+      const bw = b.x1 - b.x0;
+      const bh = b.y1 - b.y0;
+      return bw / Math.max(1, bh) >= 1.65;
+    });
+    const eligibleBoxes =
+      wideSingleLineBoxes.length >= 3 ? wideSingleLineBoxes : baseEligibleBoxes;
     const sampleBoxes = eligibleBoxes
       .sort((a, b) => {
         const aw = a.x1 - a.x0;

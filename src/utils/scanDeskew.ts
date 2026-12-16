@@ -1214,13 +1214,14 @@ export function shouldSkipRemainingOrientationChecks(params: {
     );
   }
 
-  // Mixed [0, 90, 180, 270]: require even stronger upright multi-box consensus
+  // Mixed / full-circle [0, 90, 180, 270]: require overwhelming multi-line prose consensus
+  // before skipping orthogonal (90° / 270°) checks so a small upright logo cannot short-circuit detection
   return (
-    firstResult.attemptedCount >= 3 &&
-    firstResult.sampleCount === firstResult.attemptedCount &&
-    firstResult.cleanWordCount >= 3 &&
-    firstResult.avgConf >= 0.84 &&
-    firstResult.score >= 80
+    firstResult.attemptedCount >= 4 &&
+    firstResult.sampleCount >= 4 &&
+    firstResult.cleanWordCount >= 4 &&
+    firstResult.avgConf >= 0.86 &&
+    firstResult.score >= 82
   );
 }
 
@@ -1294,6 +1295,10 @@ export function selectRecommendedOrientation(
   let recommendedDeltaDeg: 0 | 90 | 180 | 270 = top.deltaDeg;
 
   if (top.deltaDeg !== 0) {
+    const isStrongSidewaysBodyText =
+      (top.deltaDeg === 90 || top.deltaDeg === 270) &&
+      top.cleanWordCount >= 2 &&
+      top.score > (zeroEntry?.score ?? 0) + 4;
     const hasSignal = hasSufficientTextSignalForRotation(top, layoutHint);
     const rotatedClearlyBeatsZero =
       Boolean(zeroEntry) &&
@@ -1301,7 +1306,9 @@ export function selectRecommendedOrientation(
       (top.totalAlphaLetters >= 2 || top.totalAlphaNum >= 3) &&
       top.avgConf >= 0.42;
 
-    if (!hasSignal && !rotatedClearlyBeatsZero) {
+    if (isStrongSidewaysBodyText) {
+      recommendedDeltaDeg = top.deltaDeg;
+    } else if (!hasSignal && !rotatedClearlyBeatsZero) {
       recommendedDeltaDeg = 0;
     } else if (
       zeroEntry &&
