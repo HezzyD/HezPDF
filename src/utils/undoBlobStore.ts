@@ -13,9 +13,42 @@ const IDB_STORE_NAME = 'blobs';
 const SESSION_BOOT_MS = Date.now();
 const liveSessionKeys = new Set<string>();
 
+const MEMORY_CACHE_MAX_ENTRIES = 3;
+const MEMORY_CACHE_MAX_BYTES = 350 * 1024 * 1024;
+const BACKGROUND_PERSIST_THRESHOLD_BYTES = 8 * 1024 * 1024;
+
+const memoryUndoCache = new Map<string, Uint8Array>();
+let memoryUndoCacheBytes = 0;
+const pendingWrites = new Map<string, Promise<void>>();
+
 let opfsAvailable = true;
 let opfsDirPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
 let idbUsedInSession = false;
+
+function evictMemoryCacheKey(blobKey: string): void {
+  const existing = memoryUndoCache.get(blobKey);
+  if (existing) {
+    memoryUndoCache.delete(blobKey);
+    memoryUndoCacheBytes = Math.max(0, memoryUndoCacheBytes - existing.byteLength);
+  }
+}
+
+function setMemoryCacheEntry(blobKey: string, bytes: Uint8Array): void {
+  evictMemoryCacheKey(blobKey);
+  if (bytes.byteLength > MEMORY_CACHE_MAX_BYTES) {
+    return;
+  }
+  while (
+    memoryUndoCache.size >= MEMORY_CACHE_MAX_ENTRIES ||
+    (memoryUndoCache.size > 0 && memoryUndoCacheBytes + bytes.byteLength > MEMORY_CACHE_MAX_BYTES)
+  ) {
+    const oldestKey = memoryUndoCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    evictMemoryCacheKey(oldestKey);
+  }
+  memoryUndoCache.set(blobKey, bytes);
+  memoryUndoCacheBytes += bytes.byteLength;
+}
 
 interface UndoBlobIdbRecord {
   blobKey: string;
@@ -261,17 +294,11 @@ async function listKeysFromOpfs(dir: FileSystemDirectoryHandle): Promise<string[
   return names;
 }
 
-/**
- * Persists a binary PDF undo snapshot to OPFS (primary) with transparent IndexedDB fallback.
- * Never throws on disk quota or storage errors; reports failures via optional onError callback.
- */
-export async function putUndoBlob(
+async function persistUndoBlobToDisk(
   blobKey: string,
   bytes: Uint8Array,
   onError?: (error: unknown) => void
 ): Promise<void> {
-  if (!blobKey || !bytes || bytes.byteLength === 0) return;
-
   // 1. Primary backend: OPFS
   const dir = await getOpfsDir();
   if (dir) {
@@ -282,7 +309,14 @@ export async function putUndoBlob(
       await writable.write(bytes as unknown as BufferSource);
       await writable.close();
       writable = null;
-      liveSessionKeys.add(blobKey);
+      // If the key was deleted while this background write was in flight, clean up the file
+      if (!liveSessionKeys.has(blobKey)) {
+        try {
+          await dir.removeEntry(blobKey);
+        } catch {
+          // ignore
+        }
+      }
       return;
     } catch (opfsErr) {
       if (writable) {
@@ -309,10 +343,17 @@ export async function putUndoBlob(
   }
 
   // 2. Fallback backend: IndexedDB
+  if (!liveSessionKeys.has(blobKey)) return;
   try {
     const saved = await putInIdb(blobKey, bytes);
     if (saved) {
-      liveSessionKeys.add(blobKey);
+      if (!liveSessionKeys.has(blobKey)) {
+        try {
+          await deleteKeysFromIdb([blobKey]);
+        } catch {
+          // ignore
+        }
+      }
       return;
     }
     onError?.(new Error('Could not persist structural undo snapshot to storage.'));
@@ -322,10 +363,64 @@ export async function putUndoBlob(
 }
 
 /**
- * Reads a binary PDF undo snapshot from OPFS (primary) or IndexedDB (fallback).
+ * Persists a binary PDF undo snapshot to an in-memory LRU cache and OPFS (primary) with
+ * transparent IndexedDB fallback. Large blobs (>= 8 MB) persist to disk asynchronously in
+ * the background so structural PDF ops return immediately without blocking on OPFS I/O.
+ * Never throws on disk quota or storage errors; reports failures via optional onError callback.
+ */
+export async function putUndoBlob(
+  blobKey: string,
+  bytes: Uint8Array,
+  onError?: (error: unknown) => void
+): Promise<void> {
+  if (!blobKey || !bytes || bytes.byteLength === 0) return;
+
+  liveSessionKeys.add(blobKey);
+  setMemoryCacheEntry(blobKey, bytes);
+
+  const writePromise = persistUndoBlobToDisk(blobKey, bytes, onError).finally(() => {
+    if (pendingWrites.get(blobKey) === writePromise) {
+      pendingWrites.delete(blobKey);
+    }
+  });
+  pendingWrites.set(blobKey, writePromise);
+
+  if (bytes.byteLength >= BACKGROUND_PERSIST_THRESHOLD_BYTES) {
+    void writePromise;
+    return;
+  }
+
+  await writePromise;
+}
+
+/**
+ * Reads a binary PDF undo snapshot from the in-memory LRU cache (instant), or from
+ * OPFS (primary) / IndexedDB (fallback), awaiting any in-flight background write first.
  */
 export async function getUndoBlob(blobKey: string): Promise<Uint8Array | null> {
   if (!blobKey) return null;
+
+  const cached = memoryUndoCache.get(blobKey);
+  if (cached) {
+    memoryUndoCache.delete(blobKey);
+    memoryUndoCache.set(blobKey, cached);
+    return cached;
+  }
+
+  const inFlight = pendingWrites.get(blobKey);
+  if (inFlight) {
+    try {
+      await inFlight;
+    } catch {
+      // ignore write failure and still attempt read
+    }
+    const cachedAfterWait = memoryUndoCache.get(blobKey);
+    if (cachedAfterWait) {
+      memoryUndoCache.delete(blobKey);
+      memoryUndoCache.set(blobKey, cachedAfterWait);
+      return cachedAfterWait;
+    }
+  }
 
   const dir = await getOpfsDir();
   if (dir) {
@@ -349,11 +444,13 @@ export async function getUndoBlob(blobKey: string): Promise<Uint8Array | null> {
 }
 
 /**
- * Deletes a single undo snapshot blob from scratch storage.
+ * Deletes a single undo snapshot blob from scratch storage and memory cache.
  */
 export async function deleteUndoBlob(blobKey: string): Promise<void> {
   if (!blobKey) return;
   liveSessionKeys.delete(blobKey);
+  evictMemoryCacheKey(blobKey);
+  pendingWrites.delete(blobKey);
 
   const dir = await getOpfsDir();
   if (dir) {
@@ -374,7 +471,7 @@ export async function deleteUndoBlob(blobKey: string): Promise<void> {
 }
 
 /**
- * Deletes multiple undo snapshot blobs from scratch storage.
+ * Deletes multiple undo snapshot blobs from scratch storage and memory cache.
  */
 export async function deleteUndoBlobs(blobKeys: string[]): Promise<void> {
   if (!blobKeys || blobKeys.length === 0) return;
@@ -382,7 +479,10 @@ export async function deleteUndoBlobs(blobKeys: string[]): Promise<void> {
   if (uniqueKeys.length === 0) return;
 
   for (let i = 0; i < uniqueKeys.length; i++) {
-    liveSessionKeys.delete(uniqueKeys[i]);
+    const key = uniqueKeys[i];
+    liveSessionKeys.delete(key);
+    evictMemoryCacheKey(key);
+    pendingWrites.delete(key);
   }
 
   const dir = await getOpfsDir();
@@ -417,6 +517,16 @@ export async function deleteUndoBlobsForTab(tabId: string): Promise<void> {
   for (const key of Array.from(liveSessionKeys)) {
     if (key.startsWith(prefix)) {
       liveSessionKeys.delete(key);
+    }
+  }
+  for (const key of Array.from(memoryUndoCache.keys())) {
+    if (key.startsWith(prefix)) {
+      evictMemoryCacheKey(key);
+    }
+  }
+  for (const key of Array.from(pendingWrites.keys())) {
+    if (key.startsWith(prefix)) {
+      pendingWrites.delete(key);
     }
   }
 

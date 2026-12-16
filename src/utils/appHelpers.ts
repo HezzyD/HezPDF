@@ -97,6 +97,14 @@ export async function inspectPdfPageCountAndDimensionsFromBytes(
   numPages: number;
   pageDimensions: Record<number, PageDimension>;
 }> {
+  if (bytes.byteLength > 10 * 1024 * 1024) {
+    console.warn(
+      '[HezPDF][Perf] inspectPdfPageCountAndDimensionsFromBytes loading large PDF in pdf-lib:',
+      (bytes.byteLength / (1024 * 1024)).toFixed(1),
+      'MB',
+      { pageCount: options?.pageNumbers?.length ?? 'all' }
+    );
+  }
   const pdfLibDoc = await PDFDocument.load(bytes, {
     ignoreEncryption: true,
     throwOnInvalidObject: false,
