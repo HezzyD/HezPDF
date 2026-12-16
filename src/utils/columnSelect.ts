@@ -662,7 +662,7 @@ export function collectColumnTextAtoms(
  */
 function isWholeWordDelimiter(ch: string | undefined): boolean {
   if (!ch) return true;
-  return /\s/.test(ch) || ch === '|';
+  return /\s/.test(ch) || ch === '|' || ch === '\t';
 }
 
 function getAtomFontHeight(a: ColumnTextAtom): number {
@@ -779,9 +779,10 @@ export function filterAtomsIntersectingRect(
 
   // Helper: compute effective unbroken token left edge by walking immediately touching
   // non-whitespace sibling spans leftward (handles PDF kerning/TJ splits of one unbroken word/URL).
+  // Never walks across whitespace, hard delimiters, vertical gridlines, or gaps > 0.25 * fontH.
   const resolveUnbrokenTokenOrigLeft = (atomIdx: number, atom: ColumnTextAtom): number => {
     let effLeft = atom.origLeft ?? atom.left;
-    if (atom.precededBySpace || isWholeWordDelimiter(atom.text[0])) {
+    if (atom.precededBySpace || !atom.text || isWholeWordDelimiter(atom.text[0])) {
       return effLeft;
     }
     const fontH = getAtomFontHeight(atom);
@@ -800,10 +801,29 @@ export function filterAtomsIntersectingRect(
     for (let p = pos - 1; p >= 0; p--) {
       const prev = peers[p].atom;
       if (prev.followedBySpace) break;
-      const gap = (cur.origLeft ?? cur.left) - (prev.origRight ?? prev.right);
-      if (gap >= maxTouchGap || gap < -fontH * 0.6) break;
-      const prevLast = prev.text[prev.text.length - 1];
-      if (isWholeWordDelimiter(prevLast)) break;
+      const prevOrigR = prev.origRight ?? prev.right;
+      const curOrigL = cur.origLeft ?? cur.left;
+      const gap = curOrigL - prevOrigR;
+      if (gap > maxTouchGap || gap < -fontH * 0.6) break;
+      if (
+        hasVerticalGridlineBetween(
+          prevOrigR - 0.5,
+          curOrigL + 0.5,
+          cur.top,
+          cur.bottom,
+          verticalLines
+        )
+      ) {
+        break;
+      }
+      if (
+        !prev.text ||
+        prev.text.length === 0 ||
+        /\s/.test(prev.text) ||
+        isWholeWordDelimiter(prev.text[prev.text.length - 1])
+      ) {
+        break;
+      }
       effLeft = Math.min(effLeft, prev.origLeft ?? prev.left);
       if (prev.precededBySpace) break;
       cur = prev;
@@ -925,8 +945,9 @@ export function filterAtomsIntersectingRect(
     });
   }
 
-  // Whole Words pass across immediately touching spans on the same baseline (gap < 0.25 * fontHeight),
-  // never expanding spillover words and never crossing a column gutter or vertical gridline.
+  // Whole Words pass across immediately touching spans on the same baseline (gap <= 0.32 * fontHeight),
+  // handling slight PDF kerning around hyphens/slashes/mixed alphanumeric characters inside model numbers,
+  // while never expanding spillover words and never crossing whitespace, hard delimiters, or vertical gridlines.
   if (wholeWords && capturedByIdx.size > 0) {
     const mergeSlice = (idx: number, atom: ColumnTextAtom, start: number, end: number) => {
       if (end < start) return;
@@ -952,7 +973,7 @@ export function filterAtomsIntersectingRect(
       const seedAtom = seed.atom;
       const seedStr = seedAtom.text;
       const seedFontH = getAtomFontHeight(seedAtom);
-      const maxTouchGap = 0.25 * seedFontH;
+      const maxTouchGap = 0.32 * seedFontH;
 
       const baselinePeers: Array<{ idx: number; atom: ColumnTextAtom }> = [];
       for (let p = 0; p < verticalCandidates.length; p++) {
@@ -975,7 +996,7 @@ export function filterAtomsIntersectingRect(
           const prev = baselinePeers[p];
           if (prev.atom.followedBySpace) break;
           const gap = curAtom.left - prev.atom.right;
-          if (gap >= maxTouchGap || gap < -seedFontH * 0.6) break;
+          if (gap > maxTouchGap || gap < -seedFontH * 0.6) break;
           if (
             hasVerticalGridlineBetween(
               prev.atom.right - 0.5,
@@ -1012,7 +1033,7 @@ export function filterAtomsIntersectingRect(
           const next = baselinePeers[p];
           if (next.atom.precededBySpace) break;
           const gap = next.atom.left - curAtom.right;
-          if (gap >= maxTouchGap || gap < -seedFontH * 0.6) break;
+          if (gap > maxTouchGap || gap < -seedFontH * 0.6) break;
           if (
             hasVerticalGridlineBetween(
               curAtom.right - 0.5,
@@ -1243,7 +1264,9 @@ export function extractRowsFromAtoms(
         const prev = rowAtoms[i - 1];
         const gap = cur.left - prev.right;
         const needsSpace =
-          cur.precededBySpace || gap > Math.max(0.85, avgCharWidth * 0.22);
+          cur.precededBySpace ||
+          prev.followedBySpace ||
+          gap > Math.max(1.2, avgCharWidth * 0.36);
         joined += needsSpace ? ` ${cur.text}` : cur.text;
       }
     }
@@ -1319,14 +1342,43 @@ function rowSharesBaselineWithAtom(
 }
 
 /**
- * Border-Gated Spillover Scorer with Heavyweight Tri-Anchor X-Edge Lock and 4 Light Clues.
- * Evaluates spillover consistently per row inside `rectPt`:
+ * Returns the set of `rowIdx` values that belong to any tight horizontal cluster of
+ * at least `minClusterSize` rows whose X coordinates span <= `maxSpreadPt`.
+ */
+function findTightClusterRowIndices(
+  entries: Array<{ rowIdx: number; value: number }>,
+  maxSpreadPt = 3.5,
+  minClusterSize = 2
+): Set<number> {
+  const aligned = new Set<number>();
+  if (entries.length < minClusterSize) return aligned;
+  const sorted = [...entries].sort((a, b) => a.value - b.value);
+  let left = 0;
+  for (let right = 0; right < sorted.length; right++) {
+    while (sorted[right].value - sorted[left].value > maxSpreadPt) {
+      left++;
+    }
+    if (right - left + 1 >= minClusterSize) {
+      for (let k = left; k <= right; k++) {
+        aligned.add(sorted[k].rowIdx);
+      }
+    }
+  }
+  return aligned;
+}
+
+/**
+ * Border-Gated Spillover Scorer with Column-Boundary Alignment Guard, Heavyweight Tri-Anchor
+ * X-Edge Lock, and Light Clues. Evaluates spillover consistently per row inside `rectPt`:
  * - Rows that fail the strict Border-Crossing Gate ((a) single-token left-edge crossing,
- *   (b) vertical gridline crossing, (c) multi-word pre-box continuity) are ALWAYS kept.
+ *   (b1) single-token vertical gridline crossing, (c) multi-word pre-box continuity) are ALWAYS kept.
+ * - Column-Boundary Alignment Guard protects adjacent table columns whose prevWord right edges
+ *   or firstAtom left edges cluster tightly (>= 2 rows within 3.5pt).
  * - Requires at least 1 clean non-border-crossing row in the column before rejecting anything.
- * - Hard spillover ((a) or (b)) is rejected immediately when >= 1 clean row exists.
- * - Multi-word pre-box continuity ((c) only) requires >= 4 clean rows and uses Tri-Anchor
- *   X-Edge Lock + 4 Light Clues (font size, font style, content type, orphan Y-baseline).
+ * - Hard spillover ((a) or (b1)) is rejected immediately when >= 1 clean row exists.
+ * - Multi-word pre-box continuity ((c), including ragged multi-word flow across a vertical gridline)
+ *   requires >= 4 clean rows and uses Tri-Anchor X-Edge Lock + Light Clues (font size, font style,
+ *   content type, orphan Y-baseline, and vertical gridline crossing).
  */
 function annotateRowSpilloverVerdicts(
   rows: ColumnExtractedRowWithAtoms[],
@@ -1354,11 +1406,14 @@ function annotateRowSpilloverVerdicts(
     row: ColumnExtractedRowWithAtoms;
     fontH: number;
     signalA: boolean;
-    signalB: boolean;
+    signalB1: boolean;
     signalC: boolean;
+    crossedVerticalGridline: boolean;
     isHardSpillover: boolean;
     isBorderCrossing: boolean;
     phraseLeftBoundPt: number;
+    firstOrigLeft: number;
+    prevWordRight: number | null;
   }
 
   const gateInfos: RowGateInfo[] = new Array(rows.length);
@@ -1392,8 +1447,35 @@ function annotateRowSpilloverVerdicts(
       }
     }
 
-    // Find pre-box word atoms on the same Y-baseline immediately to the left of firstAtom
-    const maxWordGap = 1.5 * fontH;
+    // Signal (b1): Hard single-token vertical gridline crossing near/inside the box's left edge
+    // ONLY when a single continuous non-whitespace word atom physically starts left of vl.x - 1.5
+    // and extends right of vl.x + 1.5 into the box.
+    let signalB1 = false;
+    const minLineX = boxLeft - Math.max(10, 1.2 * fontH);
+    const maxLineX = Math.min(
+      boxRight - 2,
+      boxLeft + Math.min(Math.max(18, 2.2 * fontH), boxWidth * 0.35)
+    );
+    if (verticalLines && verticalLines.length > 0 && atoms.length > 0) {
+      for (let v = 0; v < verticalLines.length; v++) {
+        const vl = verticalLines[v];
+        if (vl.x < minLineX || vl.x > maxLineX) continue;
+        if (vl.top > row.yPt + 2 || vl.bottom < row.yPt - 2) continue;
+
+        for (let k = 0; k < atoms.length; k++) {
+          const ca = atoms[k];
+          const oL = ca.origLeft ?? ca.left;
+          const oR = ca.origRight ?? ca.right;
+          if (oL < vl.x - 1.5 && oR > vl.x + 1.5 && oR > boxLeft) {
+            signalB1 = true;
+            break;
+          }
+        }
+        if (signalB1) break;
+      }
+    }
+
+    // Find pre-box word atom on the same Y-baseline immediately to the left of firstAtom
     let prevWord: ColumnTextAtom | null = null;
     for (let p = sameLinePageAtoms.length - 1; p >= 0; p--) {
       const pa = sameLinePageAtoms[p];
@@ -1408,14 +1490,44 @@ function annotateRowSpilloverVerdicts(
       }
     }
 
-    const preBoxGap =
-      prevWord !== null ? firstOrigLeft - (prevWord.origRight ?? prevWord.right) : Infinity;
-    const hasPreBoxWordFlow =
-      prevWord !== null && preBoxGap >= -fontH * 0.5 && preBoxGap < maxWordGap;
+    const prevWordLeft = prevWord !== null ? (prevWord.origLeft ?? prevWord.left) : null;
+    const prevWordRight = prevWord !== null ? (prevWord.origRight ?? prevWord.right) : null;
 
-    // Trace the full continuous leftward phrase flowing into this row (for Signal (b) & Orphan check)
+    // Check whether a vertical gridline lies between prevWord.right and firstOrigLeft
+    let hasSeparatingGridline = false;
+    if (
+      prevWordLeft !== null &&
+      prevWordRight !== null &&
+      verticalLines &&
+      verticalLines.length > 0
+    ) {
+      for (let v = 0; v < verticalLines.length; v++) {
+        const vl = verticalLines[v];
+        if (vl.top > row.yPt + 2 || vl.bottom < row.yPt - 2) continue;
+        if (
+          vl.x >= prevWordRight - 1.5 &&
+          vl.x <= firstOrigLeft + 1.5 &&
+          vl.x > prevWordLeft + 0.5 &&
+          vl.x < firstOrigRight - 0.5
+        ) {
+          hasSeparatingGridline = true;
+          break;
+        }
+      }
+    }
+
+    // Tighten pre-box continuity gap thresholds:
+    // - Across a vertical gridline: <= 0.75 * fontH (normal single-space prose only)
+    // - Without a vertical gridline: <= 1.1 * fontH
+    const preBoxGap = prevWordRight !== null ? firstOrigLeft - prevWordRight : Infinity;
+    const maxPreBoxGap = hasSeparatingGridline ? 0.75 * fontH : 1.1 * fontH;
+    const hasPreBoxWordFlow =
+      prevWord !== null && preBoxGap >= -fontH * 0.5 && preBoxGap <= maxPreBoxGap;
+
+    // Trace the full continuous leftward phrase flowing into this row (for Orphan Y-baseline check)
     let phraseLeftBoundPt = firstOrigLeft;
     if (hasPreBoxWordFlow && prevWord) {
+      const maxPhraseGap = 1.1 * fontH;
       let curL = prevWord.origLeft ?? prevWord.left;
       phraseLeftBoundPt = Math.min(phraseLeftBoundPt, curL);
       for (let p = sameLinePageAtoms.length - 1; p >= 0; p--) {
@@ -1424,67 +1536,61 @@ function annotateRowSpilloverVerdicts(
         const paR = pa.origRight ?? pa.right;
         if (paL >= curL - 0.5) continue;
         const gap = curL - paR;
-        if (gap >= -fontH * 0.5 && gap < maxWordGap) {
+        if (gap >= -fontH * 0.5 && gap <= maxPhraseGap) {
           curL = paL;
           phraseLeftBoundPt = Math.min(phraseLeftBoundPt, curL);
-        } else if (gap >= maxWordGap) {
+        } else if (gap > maxPhraseGap) {
           break;
         }
       }
     }
 
-    // Signal (b): Hard vertical gridline crossing near/inside the box's left edge
-    let signalB = false;
-    if (verticalLines && verticalLines.length > 0 && atoms.length > 0) {
-      const minLineX = boxLeft - Math.max(10, 1.2 * fontH);
-      const maxLineX = Math.min(
-        boxRight - 2,
-        boxLeft + Math.min(Math.max(18, 2.2 * fontH), boxWidth * 0.35)
-      );
-      for (let v = 0; v < verticalLines.length; v++) {
-        const vl = verticalLines[v];
-        if (vl.x < minLineX || vl.x > maxLineX) continue;
-        if (vl.top > row.yPt + 2 || vl.bottom < row.yPt - 2) continue;
-
-        // (b1) Any single word on this row originates left of vl.x and crosses across vl.x into the box
-        for (let k = 0; k < atoms.length; k++) {
-          const ca = atoms[k];
-          const oL = ca.origLeft ?? ca.left;
-          const oR = ca.origRight ?? ca.right;
-          if (oL < vl.x - 1.5 && oR > vl.x + 1.5 && oR > boxLeft) {
-            signalB = true;
-            break;
-          }
-        }
-        if (signalB) break;
-
-        // (b2) Continuous same-baseline text originates left of vl.x and flows across vl.x into the box
-        if (
-          hasPreBoxWordFlow &&
-          phraseLeftBoundPt < vl.x - 1.5 &&
-          firstOrigRight > Math.max(boxLeft, vl.x + 1.5)
-        ) {
-          signalB = true;
-          break;
-        }
-      }
-    }
-
-    // Signal (c): Multi-word pre-box continuity with normal word spacing (< 1.5 * fontHeight)
+    // Soft border-crossing candidate: multi-word pre-box continuity (including across a gridline)
     const signalC = hasPreBoxWordFlow;
-    const isHardSpillover = signalA || signalB;
+    const crossedVerticalGridline = hasPreBoxWordFlow && hasSeparatingGridline;
+    const isHardSpillover = signalA || signalB1;
     const isBorderCrossing = isHardSpillover || signalC;
 
     gateInfos[r] = {
       row,
       fontH,
       signalA,
-      signalB,
+      signalB1,
       signalC,
+      crossedVerticalGridline,
       isHardSpillover,
       isBorderCrossing,
       phraseLeftBoundPt,
+      firstOrigLeft,
+      prevWordRight,
     };
+  }
+
+  // Column-Boundary Alignment Guard:
+  // Across all non-hard-spillover rows that have a prevWord to the left of boxLeft, check if
+  // prevWord.right clusters tightly (>= 2 rows within 3.5pt, e.g. right-aligned Qty column) OR
+  // firstOrigLeft clusters tightly (>= 2 rows within 3.5pt, e.g. left-aligned Description column).
+  // Rows belonging to an aligned column boundary are table column dividers, NOT multi-word spillover.
+  const prevRightEntries: Array<{ rowIdx: number; value: number }> = [];
+  const firstLeftEntries: Array<{ rowIdx: number; value: number }> = [];
+  for (let r = 0; r < gateInfos.length; r++) {
+    const info = gateInfos[r];
+    if (info.isHardSpillover || info.prevWordRight === null) continue;
+    prevRightEntries.push({ rowIdx: r, value: info.prevWordRight });
+    firstLeftEntries.push({ rowIdx: r, value: info.firstOrigLeft });
+  }
+
+  const alignedPrevRightRows = findTightClusterRowIndices(prevRightEntries, 3.5, 2);
+  const alignedFirstLeftRows = findTightClusterRowIndices(firstLeftEntries, 3.5, 2);
+
+  for (let r = 0; r < gateInfos.length; r++) {
+    const info = gateInfos[r];
+    if (info.isHardSpillover || !info.signalC) continue;
+    if (alignedPrevRightRows.has(r) || alignedFirstLeftRows.has(r)) {
+      info.signalC = false;
+      info.crossedVerticalGridline = false;
+      info.isBorderCrossing = false;
+    }
   }
 
   const cleanInfos = gateInfos.filter((g) => !g.isBorderCrossing);
@@ -1624,6 +1730,8 @@ function annotateRowSpilloverVerdicts(
   }
 
   // Apply per-row verdict cleanly
+  const droppedSummary: Array<{ text: string; reason: string }> = [];
+
   for (let r = 0; r < gateInfos.length; r++) {
     const info = gateInfos[r];
     if (!info.isBorderCrossing) {
@@ -1633,14 +1741,14 @@ function annotateRowSpilloverVerdicts(
     }
 
     if (info.isHardSpillover) {
+      const reason = info.signalB1 ? 'hard-gridline-token' : 'hard-single-token';
       info.row.isSpilloverRow = true;
-      info.row.spilloverReason = info.signalA
-        ? 'Single token crossing left box edge'
-        : 'Text crossing left vertical table line';
+      info.row.spilloverReason = reason;
+      droppedSummary.push({ text: info.row.rawText, reason });
       continue;
     }
 
-    // Signal (c) only (multi-word pre-box continuity)
+    // Signal (c) only (multi-word pre-box continuity, optionally crossing a vertical gridline)
     if (!canRunConsensus) {
       info.row.isSpilloverRow = false;
       info.row.spilloverReason = undefined;
@@ -1657,7 +1765,7 @@ function annotateRowSpilloverVerdicts(
       xEdgeDeviated = Math.abs(rowAnchorVal - lockMedian) > 7;
     }
 
-    // Evaluate 4 Light Clues
+    // Evaluate Light Clues (4 content/style/layout clues + 1 vertical-gridline crossing clue)
     let lightClues = 0;
 
     // Clue 1: Font size mismatch (>= 15% or >= 1.5pt)
@@ -1686,21 +1794,44 @@ function annotateRowSpilloverVerdicts(
       lightClues++;
     }
 
+    // Clue 5: Ragged multi-word prose crossed a vertical table gridline
+    if (info.crossedVerticalGridline) {
+      lightClues++;
+    }
+
     const rejectByTightLock = xEdgeDeviated && lockVeryTight;
     const rejectByLockPlusClue = xEdgeDeviated && lightClues >= 1;
     const rejectByLightClues = lightClues >= 2;
 
     if (rejectByTightLock || rejectByLockPlusClue || rejectByLightClues) {
+      const reason =
+        xEdgeDeviated && info.crossedVerticalGridline
+          ? 'x-edge-lock+gridline'
+          : rejectByTightLock
+          ? 'x-edge-lock'
+          : rejectByLockPlusClue
+          ? 'x-edge-lock+clue'
+          : 'consensus-2-clues';
       info.row.isSpilloverRow = true;
-      info.row.spilloverReason = rejectByTightLock
-        ? 'Pre-box continuity with tight X-edge deviation'
-        : rejectByLockPlusClue
-        ? 'Pre-box continuity with X-edge deviation and style/content mismatch'
-        : 'Pre-box continuity with multiple consensus mismatches';
+      info.row.spilloverReason = reason;
+      droppedSummary.push({ text: info.row.rawText, reason });
     } else {
       info.row.isSpilloverRow = false;
       info.row.spilloverReason = undefined;
     }
+  }
+
+  if (droppedSummary.length > 0) {
+    console.debug('[ColumnSelect] Spillover rows dropped:', {
+      box: {
+        left: Math.round(boxLeft * 10) / 10,
+        top: Math.round(rectPt.top * 10) / 10,
+        right: Math.round(boxRight * 10) / 10,
+        bottom: Math.round(rectPt.bottom * 10) / 10,
+      },
+      cleanRowCount: cleanInfos.length,
+      dropped: droppedSummary,
+    });
   }
 }
 
