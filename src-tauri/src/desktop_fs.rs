@@ -189,6 +189,9 @@ pub async fn desktop_pick_save_path_dialog(
     default_name: String,
     default_dir: Option<String>,
 ) -> Result<Option<PickedSavePath>, String> {
+    #[cfg(debug_assertions)]
+    let start = std::time::Instant::now();
+
     let builder = apply_default_dir(window.dialog().file(), default_dir)
         .set_parent(&window)
         .add_filter("PDF Document", &["pdf"])
@@ -202,6 +205,12 @@ pub async fn desktop_pick_save_path_dialog(
     let path = rx
         .await
         .map_err(|_| "Save file dialog closed unexpectedly".to_string())?;
+
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[HezPDF][SaveAsDialog] elapsed={:.1}ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
 
     match path {
         Some(path) => {
