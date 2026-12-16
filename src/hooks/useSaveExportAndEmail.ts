@@ -1214,7 +1214,7 @@ export function useSaveExportAndEmail({
           defaultDir,
         });
         const buildPromise = (async () => {
-          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          await new Promise<void>((resolve) => setTimeout(resolve, 100));
           const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
           if (!freshBytes) return { ok: true as const, value: null, freshBytes: null };
           const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
@@ -2260,8 +2260,7 @@ export function useSaveExportAndEmail({
         const hasNeverMutatedPdfBytesSinceOpen =
           !hasLastSavedRecord &&
           Boolean(originalRawPdfBytesRef.current) &&
-          freshBytes === originalRawPdfBytesRef.current &&
-          !activeTab.hasEmbeddedHez;
+          freshBytes === originalRawPdfBytesRef.current;
         const hasStructuralPdfChange = hasLastSavedRecord
           ? freshBytes !== lastSavedBytes
           : !hasNeverMutatedPdfBytesSinceOpen;
@@ -2561,7 +2560,7 @@ export function useSaveExportAndEmail({
             defaultDir: dirnameFromPath(tab.filePath),
           });
           const buildPromise = (async () => {
-            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            await new Promise<void>((resolve) => setTimeout(resolve, 100));
             const built = await buildExportPdfBytesForTab(
               tab,
               suggestedName,
