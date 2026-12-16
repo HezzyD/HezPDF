@@ -262,6 +262,13 @@ export interface HezPdfDesktopBridge {
     elapsedMs?: number;
     fallbackReason?: string;
   }>;
+  rotatePdfPagesNative?: (
+    bytes: Uint8Array,
+    pageNumbers: number[],
+    deltaDegrees: number
+  ) => Promise<Uint8Array>;
+  deletePdfPagesNative?: (bytes: Uint8Array, pageNumbers: number[]) => Promise<Uint8Array>;
+  reorderPdfPagesNative?: (bytes: Uint8Array, newOrderOldPages: number[]) => Promise<Uint8Array>;
   saveFileAsDialog?: (options: {
     defaultName: string;
     defaultDir?: string;
