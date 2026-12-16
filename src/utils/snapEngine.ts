@@ -122,6 +122,15 @@ export const INITIAL_TOOL_SNAP_SETTINGS: ToolSnapSettingsMap = {
     angleSnapEnabled: false,
     angleStep: 45,
   },
+  'area-select': {
+    snapBaseline: true,
+    snapBelowText: true,
+    snapTopOfText: true,
+    lineSnapEnabled: true,
+    snapUnderscoreLines: true,
+    angleSnapEnabled: false,
+    angleStep: 45,
+  },
   line: {
     snapBaseline: true,
     snapBelowText: true,
@@ -407,6 +416,7 @@ export function getPrintMarginHalfStrokePt(
   if (
     tool === 'snapshot' ||
     tool === 'area-highlight' ||
+    tool === 'area-select' ||
     tool === 'highlight' ||
     tool === 'checkmark' ||
     tool === 'hand' ||

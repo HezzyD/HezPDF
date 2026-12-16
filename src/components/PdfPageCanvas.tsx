@@ -635,6 +635,7 @@ const LINE_CREATION_TOOLS = new Set<ToolId>(['line', 'arrow', 'distance']);
 
 const FIRST_POINT_SNAP_HOVER_TOOLS = new Set<ToolId>([
   'area-highlight',
+  'area-select',
   'rect',
   'oval',
   'cloud',
@@ -3257,11 +3258,11 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
 
         if (resizingSidecar.edge === 'right') {
           const maxRightWidth = Math.max(
-            MIN_SIDECAR_ACTIVE_PX,
+            MIN_SIDECAR_UNSELECTED_PX,
             Math.min(maxAllowedWidth, widthPx - resizingSidecar.startLeftPx - 4)
           );
           const nextWidthPx = Math.max(
-            MIN_SIDECAR_ACTIVE_PX,
+            MIN_SIDECAR_UNSELECTED_PX,
             Math.min(maxRightWidth, resizingSidecar.startWidthPx + deltaX)
           );
           setManualLeftPtByCol((prev) => ({
@@ -3276,14 +3277,14 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           const minLeftPx = 4;
           const maxLeftPx = Math.max(
             minLeftPx,
-            resizingSidecar.anchorRightPx - MIN_SIDECAR_ACTIVE_PX
+            resizingSidecar.anchorRightPx - MIN_SIDECAR_UNSELECTED_PX
           );
           const nextLeftPx = Math.max(
             minLeftPx,
             Math.min(maxLeftPx, resizingSidecar.startLeftPx + deltaX)
           );
           const nextWidthPx = Math.max(
-            MIN_SIDECAR_ACTIVE_PX,
+            MIN_SIDECAR_UNSELECTED_PX,
             Math.min(maxAllowedWidth, resizingSidecar.anchorRightPx - nextLeftPx)
           );
           setManualLeftPtByCol((prev) => ({
@@ -3312,30 +3313,13 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       };
     }, [resizingSidecar, scale, widthPx]);
 
-    // Compact content-fit sidecar widths: min 56px unselected, expands to at least 128px when selected/active
-    const sidecarWidthByColId = useMemo(() => {
+    // Natural content-fit sidecar width per column before active/gap/manual width rules are applied
+    const sidecarContentFitWidthByColId = useMemo(() => {
       const ctx = getSharedMeasureCanvasCtx();
       const map: Record<string, number> = {};
       const maxViewportW = Math.max(MIN_SIDECAR_ACTIVE_PX, widthPx - 8);
       for (let c = 0; c < baseColumns.length; c++) {
         const col = baseColumns[c];
-        const isSelected =
-          activeColId === col.id ||
-          draggingSidecar?.colId === col.id ||
-          resizingSidecar?.colId === col.id ||
-          resizingCol?.colId === col.id;
-        const minW = isSelected ? MIN_SIDECAR_ACTIVE_PX : MIN_SIDECAR_UNSELECTED_PX;
-
-        if (
-          typeof manualWidthPxByCol[col.id] === 'number' &&
-          Number.isFinite(manualWidthPxByCol[col.id])
-        ) {
-          map[col.id] = Math.max(
-            minW,
-            Math.min(maxViewportW, Math.round(manualWidthPxByCol[col.id]))
-          );
-          continue;
-        }
         let maxTextPx = 0;
         for (let b = 0; b < bands.length; b++) {
           const band = bands[b];
@@ -3363,24 +3347,20 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           const measured = ctx ? ctx.measureText(txt).width : txt.length * fontPx * 0.58;
           if (measured > maxTextPx) maxTextPx = measured;
         }
-        const fitted = Math.ceil(maxTextPx) + 16;
-        map[col.id] = Math.max(minW, Math.min(Math.min(240, maxViewportW), fitted));
+        map[col.id] = Math.max(
+          MIN_SIDECAR_UNSELECTED_PX,
+          Math.min(maxViewportW, Math.min(240, Math.ceil(maxTextPx) + 16))
+        );
       }
       return map;
     }, [
       baseColumns,
       bands,
-      activeColId,
-      draggingSidecar?.colId,
-      resizingSidecar?.colId,
-      resizingCol?.colId,
       selection.keepBlankRows,
-      manualWidthPxByCol,
       scale,
       effectiveCopyFormat,
       widthPx,
     ]);
-    latestSidecarWidthByColIdRef.current = sidecarWidthByColId;
 
     if (baseColumns.length === 0) return null;
 
@@ -3761,7 +3741,8 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       bottom: flipPillBelow ? pillTopPx + pillDims.height : pillTopPx,
     };
 
-    // Sequential obstacle-aware smart sidecar placement with left-side bias on middle/tight columns and resize hysteresis
+    // Strictly column-adjacent smart sidecar placement with gap-aware unselected auto-shrink,
+    // active auto-enlarge, manual-resize width locking, left-side bias, and resize hysteresis.
     type SidecarLayoutResult = {
       widthPx: number;
       leftPx: number;
@@ -3770,8 +3751,58 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       effectiveSide: 'left' | 'right';
     };
 
+    const SIDECAR_GAP_PX = 6;
+    const NEIGHBOR_PAD_PX = 4;
+    const maxViewportW = Math.max(MIN_SIDECAR_ACTIVE_PX, widthPx - 8);
+
     const overlap1D = (aL: number, aR: number, bL: number, bR: number): number =>
       Math.max(0, Math.min(aR, bR) - Math.max(aL, bL));
+
+    const isColActive = (colId: string): boolean =>
+      activeColId === colId ||
+      draggingSidecar?.colId === colId ||
+      resizingSidecar?.colId === colId ||
+      resizingCol?.colId === colId;
+
+    const getManualWidthPx = (colId: string): number | null => {
+      const raw = manualWidthPxByCol[colId];
+      if (typeof raw === 'number' && Number.isFinite(raw)) {
+        return Math.max(MIN_SIDECAR_UNSELECTED_PX, Math.min(maxViewportW, Math.round(raw)));
+      }
+      return null;
+    };
+
+    const getColumnClearGapsPx = (col: (typeof baseColumns)[number]) => {
+      const colLeftPx = col.rectPt.left * scale;
+      const colRightPx = col.rectPt.right * scale;
+
+      let leftBoundPx = 4;
+      let hasLeftNeighbor = false;
+      let rightBoundPx = widthPx - 4;
+      let hasRightNeighbor = false;
+
+      for (let j = 0; j < baseColumns.length; j++) {
+        const other = baseColumns[j];
+        if (other.id === col.id) continue;
+        const oLeft = other.rectPt.left * scale;
+        const oRight = other.rectPt.right * scale;
+        if (oRight <= colLeftPx + 2 && oRight > leftBoundPx) {
+          leftBoundPx = oRight;
+          hasLeftNeighbor = true;
+        }
+        if (oLeft >= colRightPx - 2 && oLeft < rightBoundPx) {
+          rightBoundPx = oLeft;
+          hasRightNeighbor = true;
+        }
+      }
+
+      const usableLeftEdge = hasLeftNeighbor ? leftBoundPx + NEIGHBOR_PAD_PX : 4;
+      const usableRightEdge = hasRightNeighbor ? rightBoundPx - NEIGHBOR_PAD_PX : widthPx - 4;
+
+      const leftGapPx = Math.max(0, colLeftPx - SIDECAR_GAP_PX - usableLeftEdge);
+      const rightGapPx = Math.max(0, usableRightEdge - (colRightPx + SIDECAR_GAP_PX));
+      return { leftGapPx, rightGapPx };
+    };
 
     const pillOverlapsSidecarY =
       stripTopPx - 38 < pillRectPx.bottom + 4 &&
@@ -3784,7 +3815,15 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     for (let i = 0; i < baseColumns.length; i++) {
       const col = baseColumns[i];
       if (!Object.prototype.hasOwnProperty.call(manualLeftPtByCol, col.id)) continue;
-      const sw = sidecarWidthByColId[col.id] ?? MIN_SIDECAR_UNSELECTED_PX;
+      const contentFitW = sidecarContentFitWidthByColId[col.id] ?? MIN_SIDECAR_UNSELECTED_PX;
+      const manualW = getManualWidthPx(col.id);
+      const active = isColActive(col.id);
+      const sw =
+        manualW !== null
+          ? manualW
+          : active
+          ? Math.min(maxViewportW, Math.max(MIN_SIDECAR_ACTIVE_PX, contentFitW))
+          : contentFitW;
       const maxLeftPx = Math.max(4, widthPx - sw - 4);
       const leftPx = Math.max(4, Math.min(maxLeftPx, manualLeftPtByCol[col.id] * scale));
       const colLeftPx = col.rectPt.left * scale;
@@ -3803,7 +3842,8 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       }
     }
 
-    // Second pass: sequentially auto-place remaining columns in left-to-right spatial order
+    // Second pass: sequentially auto-place remaining columns in left-to-right spatial order.
+    // Auto-placement ONLY considers immediate left (colLeftPx - sw - GAP) or immediate right (colRightPx + GAP).
     const spatialCols = [...baseColumns].sort(
       (a, b) => a.rectPt.left - b.rectPt.left || a.rectPt.top - b.rectPt.top
     );
@@ -3813,20 +3853,34 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       const col = spatialCols[i];
       if (layoutByColId[col.id]) continue;
 
-      const sw = sidecarWidthByColId[col.id] ?? MIN_SIDECAR_UNSELECTED_PX;
+      const contentFitW = sidecarContentFitWidthByColId[col.id] ?? MIN_SIDECAR_UNSELECTED_PX;
+      const manualW = getManualWidthPx(col.id);
+      const active = isColActive(col.id);
+      const { leftGapPx, rightGapPx } = getColumnClearGapsPx(col);
+
+      // Evaluation width used to choose left vs right side:
+      // - CASE A (manual resize): locked manual width
+      // - CASE B (active): auto-enlarged active width
+      // - CASE C (unselected): natural contentFitW so the clearer side wins before gap-shrink
+      const evalW =
+        manualW !== null
+          ? manualW
+          : active
+          ? Math.min(maxViewportW, Math.max(MIN_SIDECAR_ACTIVE_PX, contentFitW))
+          : contentFitW;
+
       const colLeftPx = col.rectPt.left * scale;
       const colRightPx = col.rectPt.right * scale;
       const colCenterX = (colLeftPx + colRightPx) / 2;
-      const maxLeftPx = Math.max(4, widthPx - sw - 4);
-      const clampX = (x: number) => Math.max(4, Math.min(maxLeftPx, x));
-
-      const leftRaw = colLeftPx - sw - 6;
-      const rightRaw = colRightPx + 6;
       const explicitSide = sidePrefByCol[col.id];
 
-      const scoreSlot = (rawX: number) => {
-        const x = clampX(rawX);
-        const xR = x + sw;
+      const clampForWidth = (x: number, w: number) =>
+        Math.max(4, Math.min(Math.max(4, widthPx - w - 4), x));
+
+      const scoreAdjacentSide = (side: 'left' | 'right', w: number) => {
+        const rawX = side === 'left' ? colLeftPx - w - SIDECAR_GAP_PX : colRightPx + SIDECAR_GAP_PX;
+        const x = clampForWidth(rawX, w);
+        const xR = x + w;
         const ownOverlap = overlap1D(x, xR, colLeftPx - 2, colRightPx + 2);
         let otherColOverlap = 0;
         for (let j = 0; j < baseColumns.length; j++) {
@@ -3850,29 +3904,21 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
           : 0;
         const overlapScore =
           ownOverlap * 10 + otherColOverlap * 6 + sidecarOverlap * 2.5 + pillOverlap * 2;
-        const distPx =
-          x >= colRightPx ? x - colRightPx : xR <= colLeftPx ? colLeftPx - xR : 0;
-        const side: 'left' | 'right' = x + sw / 2 < colCenterX ? 'left' : 'right';
         return {
-          x,
           side,
+          x,
+          rawX,
           overlapScore,
-          totalScore: overlapScore + distPx * 0.015,
         };
       };
 
-      let chosenX: number;
       let chosenSide: 'left' | 'right';
 
-      if (explicitSide === 'left') {
-        chosenX = clampX(leftRaw);
-        chosenSide = 'left';
-      } else if (explicitSide === 'right') {
-        chosenX = clampX(rightRaw);
-        chosenSide = 'right';
+      if (explicitSide === 'left' || explicitSide === 'right') {
+        chosenSide = explicitSide;
       } else {
-        const leftEval = scoreSlot(leftRaw);
-        const rightEval = scoreSlot(rightRaw);
+        const leftEval = scoreAdjacentSide('left', evalW);
+        const rightEval = scoreAdjacentSide('right', evalW);
 
         const hasColToLeft = baseColumns.some(
           (other) => other.id !== col.id && other.rectPt.right * scale <= colCenterX
@@ -3882,115 +3928,99 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         );
         const isMiddleColumn = hasColToLeft && hasColToRight;
 
-        const candidates = [leftEval, rightEval];
-        if (leftEval.overlapScore > 0 && rightEval.overlapScore > 0) {
-          const extraXs = [
-            unionLeftPx - sw - 6,
-            unionRightPx + 6,
-            4,
-            maxLeftPx,
-            ...placedSidecars.flatMap((ps) => [ps.left - sw - 6, ps.right + 6]),
-            ...baseColumns.flatMap((other) => [
-              other.rectPt.left * scale - sw - 6,
-              other.rectPt.right * scale + 6,
-            ]),
-          ];
-          const seen = new Set<number>([Math.round(leftEval.x), Math.round(rightEval.x)]);
-          for (let k = 0; k < extraXs.length; k++) {
-            const cx = clampX(extraXs[k]);
-            const key = Math.round(cx);
-            if (seen.has(key)) continue;
-            seen.add(key);
-            candidates.push(scoreSlot(cx));
-          }
-        }
-
-        // Split best candidate on LEFT vs RIGHT so we can apply left-side bias cleanly
-        let bestLeft: (typeof candidates)[number] | null = null;
-        let bestRight: (typeof candidates)[number] | null = null;
-        for (let k = 0; k < candidates.length; k++) {
-          const cand = candidates[k];
-          if (cand.side === 'left') {
-            if (!bestLeft || cand.totalScore < bestLeft.totalScore) bestLeft = cand;
-          } else {
-            if (!bestRight || cand.totalScore < bestRight.totalScore) bestRight = cand;
-          }
-        }
-
-        let bestCand: (typeof candidates)[number];
-        if (bestLeft && bestRight) {
-          const bothTightOrOverlapping =
-            bestLeft.overlapScore > 0 && bestRight.overlapScore > 0;
-          if (
-            (bothTightOrOverlapping || isMiddleColumn) &&
-            bestLeft.overlapScore <= bestRight.overlapScore * 1.15
-          ) {
-            bestCand = bestLeft;
-          } else if (
-            bestLeft.overlapScore === 0 &&
-            bestRight.overlapScore === 0 &&
-            isMiddleColumn
-          ) {
-            bestCand = bestLeft;
-          } else if (bestLeft.overlapScore < bestRight.overlapScore) {
-            bestCand = bestLeft;
-          } else if (bestRight.overlapScore < bestLeft.overlapScore) {
-            bestCand = bestRight;
-          } else if (bestLeft.overlapScore > 0) {
-            // Equal non-zero overlap: prefer LEFT
-            bestCand = bestLeft;
-          } else {
-            // Both completely clear (0 overlap) on non-middle column: prefer right if immediate right fits cleanly, else closest
-            bestCand =
-              rightEval.overlapScore === 0 && rightRaw + sw <= widthPx - 4
-                ? rightEval
-                : bestLeft.totalScore < bestRight.totalScore
-                ? bestLeft
-                : bestRight;
-          }
+        const bothOverlapping = leftEval.overlapScore > 0 && rightEval.overlapScore > 0;
+        if (
+          (bothOverlapping || isMiddleColumn) &&
+          leftEval.overlapScore <= rightEval.overlapScore * 1.15
+        ) {
+          chosenSide = 'left';
+        } else if (
+          leftEval.overlapScore === 0 &&
+          rightEval.overlapScore === 0 &&
+          isMiddleColumn
+        ) {
+          chosenSide = 'left';
+        } else if (leftEval.overlapScore < rightEval.overlapScore) {
+          chosenSide = 'left';
+        } else if (rightEval.overlapScore < leftEval.overlapScore) {
+          chosenSide = 'right';
+        } else if (leftEval.overlapScore > 0) {
+          // Equal non-zero overlap: prefer LEFT
+          chosenSide = 'left';
         } else {
-          bestCand = bestLeft ?? bestRight ?? rightEval;
+          // Both sides completely clear (0 overlap) on non-middle column: prefer right if it fits cleanly
+          chosenSide =
+            rightEval.rawX + evalW <= widthPx - 4
+              ? 'right'
+              : leftGapPx >= rightGapPx
+              ? 'left'
+              : 'right';
         }
 
         // Hysteresis during live column box resizes so sidecars do not flip left/right violently per pixel
         const prevAutoSide = lastAutoSideByColRef.current[col.id];
-        if (isLiveResizing && prevAutoSide && bestCand.side !== prevAutoSide) {
-          const stayCand = prevAutoSide === 'left' ? bestLeft ?? leftEval : bestRight ?? rightEval;
+        if (isLiveResizing && prevAutoSide && chosenSide !== prevAutoSide) {
+          const stayEval = prevAutoSide === 'left' ? leftEval : rightEval;
+          const nextEval = chosenSide === 'left' ? leftEval : rightEval;
           if (
-            stayCand.overlapScore === 0 ||
-            bestCand.overlapScore >= stayCand.overlapScore * 0.65
+            stayEval.overlapScore === 0 ||
+            nextEval.overlapScore >= stayEval.overlapScore * 0.65
           ) {
-            bestCand = stayCand;
+            chosenSide = prevAutoSide;
           }
         }
 
-        chosenX = bestCand.x;
-        chosenSide = bestCand.side;
         if (!isLiveResizing) {
           lastAutoSideByColRef.current[col.id] = chosenSide;
         }
       }
 
-      const effectiveSide: 'left' | 'right' =
-        chosenX + sw / 2 < colCenterX ? 'left' : 'right';
+      // Final rendered width for the resolved side:
+      // - CASE A: manual width override -> LOCKED (never auto-shrunk)
+      // - CASE B: active & not manually resized -> auto-enlarge to max(128, contentFitW)
+      // - CASE C: unselected & not manually resized -> keep contentFitW if it fits clear gap, else shrink to fit gap (min 56px)
+      let sw: number;
+      if (manualW !== null) {
+        sw = manualW;
+      } else if (active) {
+        sw = Math.min(maxViewportW, Math.max(MIN_SIDECAR_ACTIVE_PX, contentFitW));
+      } else {
+        const availableGapPx = chosenSide === 'left' ? leftGapPx : rightGapPx;
+        sw =
+          contentFitW <= availableGapPx
+            ? contentFitW
+            : Math.max(MIN_SIDECAR_UNSELECTED_PX, Math.min(contentFitW, Math.floor(availableGapPx)));
+      }
+
+      // Anchor strictly to the column's chosen side so growing/shrinking stays pinned to its column edge:
+      // - Right side: left edge stays at colRightPx + GAP (growing rightward, clamped to page right edge)
+      // - Left side: right edge stays at colLeftPx - GAP (growing leftward, clamped to x = 4)
+      const chosenX = clampForWidth(
+        chosenSide === 'left' ? colLeftPx - sw - SIDECAR_GAP_PX : colRightPx + SIDECAR_GAP_PX,
+        sw
+      );
 
       layoutByColId[col.id] = {
         widthPx: sw,
         leftPx: chosenX,
         defaultLeftPx: chosenX,
         hasManualOffset: false,
-        effectiveSide,
+        effectiveSide: chosenSide,
       };
       if (!collapsedByCol[col.id]) {
         placedSidecars.push({ colId: col.id, left: chosenX, right: chosenX + sw });
       }
     }
 
+    const resolvedWidthsByColId: Record<string, number> = {};
     const previewLeftByColId: Record<string, number> = {};
     for (let i = 0; i < baseColumns.length; i++) {
       const col = baseColumns[i];
+      resolvedWidthsByColId[col.id] =
+        layoutByColId[col.id]?.widthPx ?? MIN_SIDECAR_UNSELECTED_PX;
       previewLeftByColId[col.id] = layoutByColId[col.id]?.leftPx ?? col.rectPt.left * scale;
     }
+    latestSidecarWidthByColIdRef.current = resolvedWidthsByColId;
     latestPreviewLeftByColIdRef.current = previewLeftByColId;
 
     // Final ordered columns respecting columnOrderMode (including 'preview' order by sidecar left X)
@@ -4147,7 +4177,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
         <div
           key={`${colId}-${band.key}`}
           style={{ top: `${topPx}px`, height: `${rowHeightPx}px` }}
-          className="absolute inset-x-0 flex items-center p-0 m-0"
+          className="absolute inset-x-0 flex items-center p-0 m-0 overflow-hidden"
         >
           <input
             ref={(el) => {
@@ -4189,7 +4219,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                 (e.currentTarget as HTMLInputElement).blur();
               }
             }}
-            className={`w-full h-full p-0 m-0 leading-none outline-none border-b transition-colors overflow-x-auto ${
+            className={`w-full h-full min-w-0 p-0 m-0 leading-none outline-none border-b transition-colors overflow-hidden text-ellipsis whitespace-nowrap ${
               isNumericDisplay
                 ? effectiveCopyFormat === 'rich'
                   ? 'text-right tabular-nums'
@@ -4644,114 +4674,130 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                   )}
                 </div>
 
-                {/* Compact Horizontal-Only Drag Header Bar (Unselected: Grip + #N + blue caret; Active: expanded with inline actions) */}
-                <div
-                  onPointerDown={(e) => {
-                    if (e.button !== 0) return;
-                    if ((e.target as HTMLElement).closest('button')) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    bringSidecarToFront(col.id);
-                    const otherCentersAtStart = sidecarLayouts
-                      .filter((item) => item.col.id !== col.id && !collapsedByCol[item.col.id])
-                      .map((item) => ({
-                        colId: item.col.id,
-                        centerX: item.layout.leftPx + item.layout.widthPx / 2,
-                      }));
-                    setDraggingSidecar({
-                      colId: col.id,
-                      startClientX: e.clientX,
-                      startLeftPx: layout.leftPx,
-                      sidecarWidthPx: layout.widthPx,
-                      startCenterX: layout.leftPx + layout.widthPx / 2,
-                      otherCentersAtStart,
-                    });
-                  }}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  title="Drag horizontally to reposition Preview sidecar (rows stay Y-locked to PDF)"
-                  style={{
-                    top: '-20px',
-                    ...headerAnchorStyle,
-                    minWidth: 'calc(100% + 2px)',
-                  }}
-                  className={`absolute h-[20px] px-1 flex items-center justify-between gap-0.5 text-[10px] font-semibold whitespace-nowrap select-none shadow-sm transition-colors ${
-                    isDraggingThis ? 'cursor-grabbing' : 'cursor-grab'
-                  } ${
-                    isActiveCol
-                      ? 'bg-blue-600 text-white border border-blue-600'
-                      : 'bg-slate-100 text-slate-700 border border-slate-300 hover:bg-slate-200/80'
-                  }`}
-                >
-                  <span className="inline-flex items-center gap-0.5 pointer-events-none">
-                    <GripHorizontal className="w-2.5 h-2.5 opacity-75 shrink-0" />
-                    <span>#{colNum}</span>
-                  </span>
+                {/* Compact Horizontal-Only Drag Header Bar (Width-driven: inline buttons when sw >= 128px, compact caret when < 128px) */}
+                {(() => {
+                  const showInlineHeaderButtons = layout.widthPx >= MIN_SIDECAR_ACTIVE_PX;
+                  const headerActionBtnClass = isActiveCol
+                    ? 'flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-white/20 transition-colors cursor-pointer'
+                    : 'flex items-center justify-center w-[15px] h-[15px] rounded text-slate-600 hover:bg-slate-300/70 hover:text-slate-900 transition-colors cursor-pointer';
+                  const headerRemoveBtnClass = isActiveCol
+                    ? 'flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-red-500/90 transition-colors cursor-pointer'
+                    : 'flex items-center justify-center w-[15px] h-[15px] rounded text-slate-500 hover:bg-red-500 hover:text-white transition-colors cursor-pointer';
 
-                  {isActiveCol ? (
-                    <span className="inline-flex items-center gap-0.5 shrink-0">
-                      <button
-                        type="button"
-                        title={`Flip Preview sidecar to ${layout.effectiveSide === 'right' ? 'left' : 'right'} side`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleFlipSide(col.id, layout.effectiveSide);
-                        }}
-                        className="flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-white/20 transition-colors cursor-pointer"
-                      >
-                        <ArrowLeftRight className="w-2.5 h-2.5" />
-                      </button>
-                      <button
-                        type="button"
-                        title={`Copy Column #${colNum} only`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleCopy('plain', col.id, colNum);
-                        }}
-                        className="flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-white/20 transition-colors cursor-pointer"
-                      >
-                        <Copy className="w-2.5 h-2.5" />
-                      </button>
-                      <button
-                        type="button"
-                        title={`Collapse Column #${colNum} Preview sidecar to badge`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleToggleCollapseCol(col.id, true);
-                        }}
-                        className="flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-white/20 transition-colors cursor-pointer"
-                      >
-                        <Minus className="w-2.5 h-2.5" />
-                      </button>
-                      <button
-                        type="button"
-                        title={isMulti ? `Remove Column #${colNum}` : 'Clear selection'}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (isMulti) {
-                            handleRemoveColumn(col.id);
-                          } else {
-                            handleClearDone();
-                          }
-                        }}
-                        className="flex items-center justify-center w-[15px] h-[15px] rounded hover:bg-red-500/90 transition-colors cursor-pointer"
-                      >
-                        <X className="w-2.5 h-2.5" />
-                      </button>
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      title={`Expand Column #${colNum} controls`}
-                      onClick={(e) => {
+                  return (
+                    <div
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        if ((e.target as HTMLElement).closest('button')) return;
+                        e.preventDefault();
                         e.stopPropagation();
                         bringSidecarToFront(col.id);
+                        const otherCentersAtStart = sidecarLayouts
+                          .filter((item) => item.col.id !== col.id && !collapsedByCol[item.col.id])
+                          .map((item) => ({
+                            colId: item.col.id,
+                            centerX: item.layout.leftPx + item.layout.widthPx / 2,
+                          }));
+                        setDraggingSidecar({
+                          colId: col.id,
+                          startClientX: e.clientX,
+                          startLeftPx: layout.leftPx,
+                          sidecarWidthPx: layout.widthPx,
+                          startCenterX: layout.leftPx + layout.widthPx / 2,
+                          otherCentersAtStart,
+                        });
                       }}
-                      className="flex items-center justify-center w-[15px] h-[15px] rounded text-blue-600 hover:bg-blue-100/80 transition-colors cursor-pointer shrink-0"
+                      onMouseDown={(e) => e.stopPropagation()}
+                      title="Drag horizontally to reposition Preview sidecar (rows stay Y-locked to PDF)"
+                      style={{
+                        top: '-20px',
+                        ...headerAnchorStyle,
+                        minWidth: 'calc(100% + 2px)',
+                      }}
+                      className={`absolute h-[20px] px-1 flex items-center justify-between gap-0.5 text-[10px] font-semibold whitespace-nowrap select-none shadow-sm transition-colors ${
+                        isDraggingThis ? 'cursor-grabbing' : 'cursor-grab'
+                      } ${
+                        isActiveCol
+                          ? 'bg-blue-600 text-white border border-blue-600'
+                          : 'bg-slate-100 text-slate-700 border border-slate-300 hover:bg-slate-200/80'
+                      }`}
                     >
-                      <ChevronDown className="w-3 h-3 stroke-[2.25]" />
-                    </button>
-                  )}
-                </div>
+                      <span className="inline-flex items-center gap-0.5 pointer-events-none">
+                        <GripHorizontal className="w-2.5 h-2.5 opacity-75 shrink-0" />
+                        <span>#{colNum}</span>
+                      </span>
+
+                      {showInlineHeaderButtons ? (
+                        <span className="inline-flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            title={`Flip Preview sidecar to ${layout.effectiveSide === 'right' ? 'left' : 'right'} side`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleFlipSide(col.id, layout.effectiveSide);
+                            }}
+                            className={headerActionBtnClass}
+                          >
+                            <ArrowLeftRight className="w-2.5 h-2.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title={`Copy Column #${colNum} only`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCopy('plain', col.id, colNum);
+                            }}
+                            className={headerActionBtnClass}
+                          >
+                            <Copy className="w-2.5 h-2.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title={`Collapse Column #${colNum} Preview sidecar to badge`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleCollapseCol(col.id, true);
+                            }}
+                            className={headerActionBtnClass}
+                          >
+                            <Minus className="w-2.5 h-2.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title={isMulti ? `Remove Column #${colNum}` : 'Clear selection'}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (isMulti) {
+                                handleRemoveColumn(col.id);
+                              } else {
+                                handleClearDone();
+                              }
+                            }}
+                            className={headerRemoveBtnClass}
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          title={`Expand Column #${colNum} controls`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            bringSidecarToFront(col.id);
+                          }}
+                          className={`flex items-center justify-center w-[15px] h-[15px] rounded transition-colors cursor-pointer shrink-0 ${
+                            isActiveCol
+                              ? 'text-white hover:bg-white/20'
+                              : 'text-blue-600 hover:bg-blue-100/80'
+                          }`}
+                        >
+                          <ChevronDown className="w-3 h-3 stroke-[2.25]" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Y-Locked Row Inputs (Zero inner/outer padding) */}
                 <div className="relative w-full h-full p-0 m-0">
@@ -6248,6 +6294,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
   }, [cancelMarginHoldTimers]);
 
+  const restoreColumnPreviewOnDrawEndRef = useRef<boolean>(false);
+
   const [drawDraft, setDrawDraft] = useState<
     | {
         kind: 'box';
@@ -7089,6 +7137,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
   }, [pdfDoc, pageNumber, docKey, docRevision, onPageDimensions]);
 
+  const isAreaSelectSnapArmed =
+    activeTool === 'text-select' &&
+    (columnSelectMode !== 'none' || altPressed || Boolean(columnSelection));
+  const isAreaSelectSnapArmedRef = useRef<boolean>(isAreaSelectSnapArmed);
+  isAreaSelectSnapArmedRef.current = isAreaSelectSnapArmed;
+
   // Queue snap-target extraction: high priority immediately if a snap-eligible tool is active,
   // or low priority after the page canvas has painted so Page 1 renders first.
   useEffect(() => {
@@ -7098,7 +7152,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       return;
     }
 
-    const wantsHighNow = isSnapEligibleTool(activeToolRef.current) && globalSnapEnabledRef.current;
+    const wantsHighNow =
+      (isSnapEligibleTool(activeToolRef.current) || isAreaSelectSnapArmedRef.current) &&
+      globalSnapEnabledRef.current;
     if (!wantsHighNow && canvasPaintedNonce === 0) {
       return;
     }
@@ -7153,7 +7209,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   useEffect(() => {
     const needsDebugVectorTargets = showVectorLineDebugOverlay || showLineEquivDebugOverlay;
     if (
-      (!needsDebugVectorTargets && (!isSnapEligibleTool(activeTool) || !globalSnapEnabled)) ||
+      (!needsDebugVectorTargets &&
+        ((!isSnapEligibleTool(activeTool) && !isAreaSelectSnapArmed) || !globalSnapEnabled)) ||
       baseSnapTargets !== EMPTY_TARGETS
     ) {
       return;
@@ -7214,6 +7271,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     docKey,
     docRevision,
     activeTool,
+    isAreaSelectSnapArmed,
     globalSnapEnabled,
     baseSnapTargets,
     showVectorLineDebugOverlay,
@@ -12320,10 +12378,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     shiftPressed,
   ]);
 
+  const isColumnSelectArmed =
+    activeTool === 'text-select' &&
+    (columnSelectMode !== 'none' || altPressed || drawDraft?.kind === 'column-select');
+
   const firstPointHoverSnap = useMemo(() => {
+    const hoverSnapTool: ToolId | null = isColumnSelectArmed
+      ? 'area-select'
+      : FIRST_POINT_SNAP_HOVER_TOOLS.has(activeTool) && !isFormFieldType(activeTool)
+      ? activeTool
+      : null;
     if (
-      !FIRST_POINT_SNAP_HOVER_TOOLS.has(activeTool) ||
-      isFormFieldType(activeTool) ||
+      !hoverSnapTool ||
       !cursorPt ||
       drawDraft ||
       dragActionRef.current ||
@@ -12333,24 +12399,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       return null;
     }
     const cfg = resolveEffectiveSnapConfig({
-      tool: activeTool,
+      tool: hoverSnapTool,
       settingsMap: toolSnapSettings,
       globalSnapEnabled,
       ctrlPressed,
       shiftPressed,
     });
     const thickOff =
-      activeTool === 'checkmark'
+      hoverSnapTool === 'checkmark' || hoverSnapTool === 'area-select'
         ? 0
-        : getToolBorderOffsetPt(activeTool, activeStyle.strokeWidth ?? 1, scale);
+        : getToolBorderOffsetPt(hoverSnapTool, activeStyle.strokeWidth ?? 1, scale);
     const tbInsetPt =
-      activeTool === 'textbox'
+      hoverSnapTool === 'textbox'
         ? getBorderBoxCenterInsetPt('textbox', activeStyle, scale)
         : 0;
     const printMarginInsetPt =
-      activeTool === 'textbox'
+      hoverSnapTool === 'area-select'
+        ? 0
+        : hoverSnapTool === 'textbox'
         ? Math.max(getPrintMarginHalfStrokePt('textbox', activeStyle), tbInsetPt)
-        : getPrintMarginHalfStrokePt(activeTool, activeStyle, 1.5);
+        : getPrintMarginHalfStrokePt(hoverSnapTool, activeStyle, 1.5);
     return solvePointSnap({
       rawXPt: cursorPt.xPt,
       rawYPt: cursorPt.yPt,
@@ -12371,6 +12439,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     });
   }, [
     activeTool,
+    isColumnSelectArmed,
     cursorPt,
     drawDraft,
     pendingCursorPaste,
@@ -13469,7 +13538,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
   // Clear hover cursor & pending RAF when switching away from snap-hover tools and cursor paste
   useEffect(() => {
-    if (!isHoverSnapTool(activeTool) && !isArmedCursorPaste) {
+    if (!isHoverSnapTool(activeTool) && !isColumnSelectArmed && !isArmedCursorPaste) {
       if (cursorMoveRafRef.current !== null) {
         cancelAnimationFrame(cursorMoveRafRef.current);
         cursorMoveRafRef.current = null;
@@ -13477,7 +13546,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       pendingCursorClientRef.current = null;
       setCursorPt((prev) => (prev === null ? null : null));
     }
-  }, [activeTool, isArmedCursorPaste]);
+  }, [activeTool, isColumnSelectArmed, isArmedCursorPaste]);
 
   // Global window pointer move/up during drag, resize, or shape creation
   useEffect(() => {
@@ -14219,8 +14288,34 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
 
       if (drawDraft.kind === 'column-select') {
-        const clampedX = Math.max(0, Math.min(baseSize.width, xPt));
-        const clampedY = Math.max(0, Math.min(baseSize.height, yPt));
+        const areaCfg = resolveEffectiveSnapConfig({
+          tool: 'area-select',
+          settingsMap: toolSnapSettings,
+          globalSnapEnabled,
+          ctrlPressed: e.ctrlKey,
+          shiftPressed: e.shiftKey,
+        });
+        const snapRes = solvePointSnap({
+          rawXPt: xPt,
+          rawYPt: yPt,
+          pageWidthPt: baseSize.width,
+          pageHeightPt: baseSize.height,
+          scale,
+          targets: effectiveTargets,
+          useBaseline: areaCfg.snapBaseline,
+          useBelowText: areaCfg.snapBelowText,
+          useTopOfText: areaCfg.snapTopOfText,
+          useLineSnap: areaCfg.lineSnap,
+          useUnderscoreLines: areaCfg.snapUnderscoreLines,
+          thicknessOffsetPt: 0,
+          printMarginInsetPt: 0,
+          proximity: snapProximity,
+          emitPointGuide: true,
+          visibleBoundsPt: getVisibleBoundsPt(),
+        });
+        setSnapGuides(snapRes.guides);
+        const clampedX = Math.max(0, Math.min(baseSize.width, snapRes.xPt));
+        const clampedY = Math.max(0, Math.min(baseSize.height, snapRes.yPt));
         setDrawDraft((prev) =>
           prev && prev.kind === 'column-select'
             ? { ...prev, curXPt: clampedX, curYPt: clampedY }
@@ -14404,6 +14499,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
 
       if (drawDraft.kind === 'column-select') {
+        const shouldRestorePreview = restoreColumnPreviewOnDrawEndRef.current;
+        restoreColumnPreviewOnDrawEndRef.current = false;
         const rectPt: ColumnSelectRectPt = {
           left: Math.max(0, Math.min(drawDraft.startXPt, drawDraft.curXPt)),
           top: Math.max(0, Math.min(drawDraft.startYPt, drawDraft.curYPt)),
@@ -14419,6 +14516,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const boxHeightPx = (rectPt.bottom - rectPt.top) * scale;
         const dragDistPx = Math.hypot(boxWidthPx, boxHeightPx);
         if (dragDistPx < 4) {
+          let dismissedSingleBox = false;
           const curSel = columnSelectionRef.current;
           if (
             curSel &&
@@ -14434,12 +14532,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               clickStartYPt < r.top ||
               clickStartYPt > r.bottom;
             if (clickedOutsideBox) {
+              dismissedSingleBox = true;
               onChangeColumnSelection?.(null);
             }
+          }
+          if (!dismissedSingleBox && shouldRestorePreview) {
+            onChangeColumnSelection?.((prev) => (prev ? { ...prev, compareOpen: true } : prev));
           }
           return;
         }
         if (boxWidthPx <= 6 || boxHeightPx <= 6) {
+          if (shouldRestorePreview) {
+            onChangeColumnSelection?.((prev) => (prev ? { ...prev, compareOpen: true } : prev));
+          }
           return;
         }
 
@@ -14502,7 +14607,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               pageNumber,
               mode: 'single',
               columns: [box],
-              compareOpen: false,
+              compareOpen: shouldRestorePreview ? true : false,
               cleanNumbers: persistedCopyOpts.cleanEnabled,
               keepBlankRows: persistedCopyOpts.lineHandling === 'blanks',
               manualEdits: {},
@@ -14537,10 +14642,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               pageNumber,
               mode: 'multi',
               columns: [...existingCols, ...newBoxes],
-              compareOpen:
-                samePagePrev && samePagePrev.mode === 'multi'
-                  ? samePagePrev.compareOpen
-                  : true,
+              compareOpen: shouldRestorePreview
+                ? true
+                : samePagePrev && samePagePrev.mode === 'multi'
+                ? samePagePrev.compareOpen
+                : true,
               cleanNumbers: persistedCopyOpts.cleanEnabled,
               keepBlankRows: persistedCopyOpts.lineHandling === 'blanks',
               manualEdits: samePagePrev ? samePagePrev.manualEdits : {},
@@ -15034,11 +15140,25 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
     };
 
+    const handleWindowPointerCancel = () => {
+      if (drawDraft && drawDraft.kind === 'column-select') {
+        setSnapGuides([]);
+        clearMarginSnapInteraction();
+        setDrawDraft(null);
+        if (restoreColumnPreviewOnDrawEndRef.current) {
+          restoreColumnPreviewOnDrawEndRef.current = false;
+          onChangeColumnSelection?.((prev) => (prev ? { ...prev, compareOpen: true } : prev));
+        }
+      }
+    };
+
     window.addEventListener('pointermove', handleWindowPointerMove);
     window.addEventListener('pointerup', handleWindowPointerUp);
+    window.addEventListener('pointercancel', handleWindowPointerCancel);
     return () => {
       window.removeEventListener('pointermove', handleWindowPointerMove);
       window.removeEventListener('pointerup', handleWindowPointerUp);
+      window.removeEventListener('pointercancel', handleWindowPointerCancel);
     };
   }, [
     activeStyle,
@@ -15395,13 +15515,48 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           onSelectAnnotations([]);
         }
         setEditingAnnotId(null);
+        const prevColSel = columnSelectionRef.current;
+        if (prevColSel && prevColSel.compareOpen) {
+          restoreColumnPreviewOnDrawEndRef.current = true;
+          onChangeColumnSelection?.((prev) => (prev ? { ...prev, compareOpen: false } : prev));
+        } else {
+          restoreColumnPreviewOnDrawEndRef.current = false;
+        }
+        const areaCfg = resolveEffectiveSnapConfig({
+          tool: 'area-select',
+          settingsMap: toolSnapSettings,
+          globalSnapEnabled,
+          ctrlPressed: e.ctrlKey,
+          shiftPressed: e.shiftKey,
+        });
+        const startSnap = solvePointSnap({
+          rawXPt: xPt,
+          rawYPt: yPt,
+          pageWidthPt: baseSize.width,
+          pageHeightPt: baseSize.height,
+          scale,
+          targets: effectiveTargets,
+          useBaseline: areaCfg.snapBaseline,
+          useBelowText: areaCfg.snapBelowText,
+          useTopOfText: areaCfg.snapTopOfText,
+          useLineSnap: areaCfg.lineSnap,
+          useUnderscoreLines: areaCfg.snapUnderscoreLines,
+          thicknessOffsetPt: 0,
+          printMarginInsetPt: 0,
+          proximity: snapProximity,
+          emitPointGuide: true,
+          visibleBoundsPt: getVisibleBoundsPt(),
+        });
+        setSnapGuides(startSnap.guides);
+        const startX = Math.max(0, Math.min(baseSize.width, startSnap.xPt));
+        const startY = Math.max(0, Math.min(baseSize.height, startSnap.yPt));
         setDrawDraft({
           kind: 'column-select',
           mode: effectiveColumnMode,
-          startXPt: Math.max(0, Math.min(baseSize.width, xPt)),
-          startYPt: Math.max(0, Math.min(baseSize.height, yPt)),
-          curXPt: Math.max(0, Math.min(baseSize.width, xPt)),
-          curYPt: Math.max(0, Math.min(baseSize.height, yPt)),
+          startXPt: startX,
+          startYPt: startY,
+          curXPt: startX,
+          curYPt: startY,
         });
         return;
       }
@@ -15948,10 +16103,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       hasRecordedHistory: false,
     };
   };
-
-  const isColumnSelectArmed =
-    activeTool === 'text-select' &&
-    (columnSelectMode !== 'none' || altPressed || drawDraft?.kind === 'column-select');
 
   const getPageColumnAtoms = useCallback((): ColumnTextAtom[] => {
     const hubData = getPageUniversalData(docKey, docRevision, pageNumber);
@@ -16792,7 +16943,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           hideNearTextHint();
         }
         if (
-          (isHoverSnapTool(activeTool) || Boolean(pendingCursorPaste)) &&
+          (isHoverSnapTool(activeTool) || isColumnSelectArmed || Boolean(pendingCursorPaste)) &&
           !drawDraft &&
           !dragActionRef.current &&
           !inspectorPickActive
@@ -21920,7 +22071,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             if (
               drawDraft &&
               (drawDraft.kind === 'line' ||
-                (drawDraft.kind === 'box' && drawDraft.tool !== 'snapshot'))
+                (drawDraft.kind === 'box' && drawDraft.tool !== 'snapshot') ||
+                drawDraft.kind === 'column-select')
             ) {
               const cxPt = drawDraft.kind === 'line' ? drawDraft.x2Pt : drawDraft.curXPt;
               const cyPt = drawDraft.kind === 'line' ? drawDraft.y2Pt : drawDraft.curYPt;
