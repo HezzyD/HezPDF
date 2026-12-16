@@ -334,26 +334,80 @@ export function useDocumentOcrAndSearch({
         return false;
       };
 
-      if (isPageMounted) {
-        if (match.pageNumber !== currentPageRef.current) {
-          setCurrentPage(match.pageNumber);
-        }
-        if (!attemptScroll('smooth')) {
-          requestAnimationFrame(() => {
-            if (!attemptScroll('smooth')) {
-              window.setTimeout(() => attemptScroll('smooth'), 90);
+      const isCrossPageJump = match.pageNumber !== currentPageRef.current;
+
+      const isMatchVisibleInViewport = (): boolean => {
+        const matchEl = document.querySelector<HTMLElement>(selector);
+        if (!matchEl) return false;
+        const vContainer = findVerticalScrollContainer(matchEl);
+        if (!vContainer) return true;
+        const matchRect = matchEl.getBoundingClientRect();
+        const vRect = vContainer.getBoundingClientRect();
+        return matchRect.top >= vRect.top && matchRect.bottom <= vRect.bottom;
+      };
+
+      const scheduleCrossPageVerify = () => {
+        requestAnimationFrame(() => {
+          if (searchScrollNonceRef.current !== nonce) return;
+          if (!isMatchVisibleInViewport()) {
+            attemptScroll('auto');
+          }
+          window.setTimeout(() => {
+            if (searchScrollNonceRef.current !== nonce) return;
+            if (!isMatchVisibleInViewport()) {
+              attemptScroll('auto');
             }
-          });
+          }, 75);
+        });
+      };
+
+      if (isPageMounted) {
+        if (isCrossPageJump) {
+          setCurrentPage(match.pageNumber);
+          if (!attemptScroll('auto')) {
+            requestAnimationFrame(() => {
+              if (searchScrollNonceRef.current !== nonce) return;
+              if (!attemptScroll('auto')) {
+                window.setTimeout(() => {
+                  if (searchScrollNonceRef.current === nonce) {
+                    attemptScroll('auto');
+                  }
+                }, 75);
+              } else {
+                scheduleCrossPageVerify();
+              }
+            });
+          } else {
+            scheduleCrossPageVerify();
+          }
+        } else {
+          if (!attemptScroll('smooth')) {
+            requestAnimationFrame(() => {
+              if (!attemptScroll('smooth')) {
+                window.setTimeout(() => attemptScroll('smooth'), 90);
+              }
+            });
+          }
         }
       } else {
         delegatesRef.current?.jumpToPage(match.pageNumber, { skipHistory: true });
         requestAnimationFrame(() => {
+          if (searchScrollNonceRef.current !== nonce) return;
           if (!attemptScroll('auto')) {
             window.setTimeout(() => {
+              if (searchScrollNonceRef.current !== nonce) return;
               if (!attemptScroll('auto')) {
-                window.setTimeout(() => attemptScroll('auto'), 110);
+                window.setTimeout(() => {
+                  if (searchScrollNonceRef.current === nonce) {
+                    attemptScroll('auto');
+                  }
+                }, 110);
+              } else {
+                scheduleCrossPageVerify();
               }
             }, 90);
+          } else {
+            scheduleCrossPageVerify();
           }
         });
       }
