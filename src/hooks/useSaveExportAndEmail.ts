@@ -1206,6 +1206,7 @@ export function useSaveExportAndEmail({
       const defaultDir = dirnameFromPath(activeTab?.filePath);
       setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
       try {
+        const pickStartMs = performance.now();
         stepLogs.push(
           `[${new Date().toISOString()}] Opening native Save As path picker (${suggestedName})`
         );
@@ -1214,7 +1215,7 @@ export function useSaveExportAndEmail({
           defaultDir,
         });
         const buildPromise = (async () => {
-          await new Promise<void>((resolve) => setTimeout(resolve, 100));
+          await new Promise<void>((resolve) => setTimeout(resolve, 750));
           const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
           if (!freshBytes) return { ok: true as const, value: null, freshBytes: null };
           const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
@@ -1232,6 +1233,12 @@ export function useSaveExportAndEmail({
         })().catch((error: unknown) => ({ ok: false as const, error }));
 
         const picked = await pickPromise;
+        const pickElapsedMs = Math.round(performance.now() - pickStartMs);
+        stepLogs.push(
+          `[${new Date().toISOString()}] Native Save As path picker resolved in ${pickElapsedMs}ms (${
+            picked ? picked.filePath : 'cancelled'
+          })`
+        );
         if (!picked) {
           resetSaveUi();
           return { saved: false };
@@ -2555,12 +2562,13 @@ export function useSaveExportAndEmail({
       if (desktop?.pickSavePathDialog && desktop?.saveFileInPlace) {
         setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
         try {
+          const pickStartMs = performance.now();
           const pickPromise = desktop.pickSavePathDialog({
             defaultName: suggestedName,
             defaultDir: dirnameFromPath(tab.filePath),
           });
           const buildPromise = (async () => {
-            await new Promise<void>((resolve) => setTimeout(resolve, 100));
+            await new Promise<void>((resolve) => setTimeout(resolve, 750));
             const built = await buildExportPdfBytesForTab(
               tab,
               suggestedName,
@@ -2571,6 +2579,12 @@ export function useSaveExportAndEmail({
           })().catch((error: unknown) => ({ ok: false as const, error }));
 
           const picked = await pickPromise;
+          const pickElapsedMs = Math.round(performance.now() - pickStartMs);
+          stepLogs.push(
+            `[${new Date().toISOString()}] Native Save As path picker resolved in ${pickElapsedMs}ms (${
+              picked ? picked.filePath : 'cancelled'
+            })`
+          );
           if (!picked) {
             return { saved: false };
           }
