@@ -11660,12 +11660,47 @@ export default function App() {
       setColumnSelectMode(mode);
       if (mode === 'none') {
         setColumnSelection(null);
-      } else if (mode === 'single') {
-        setColumnSelection((prev) => (prev && prev.mode === 'multi' ? null : prev));
+        dismissContextualTab();
+      } else {
+        if (mode === 'single') {
+          setColumnSelection((prev) => (prev && prev.mode === 'multi' ? null : prev));
+        }
+        setActiveTab('format');
       }
     },
-    [activeEmptyTypewriter, discardEmptyTypewriter, setSelectedAnnotationIds]
+    [
+      activeEmptyTypewriter,
+      discardEmptyTypewriter,
+      dismissContextualTab,
+      setActiveTab,
+      setSelectedAnnotationIds,
+    ]
   );
+
+  const prevHasColumnSelectionRef = useRef<boolean>(false);
+  useEffect(() => {
+    const hasColSel = columnSelection !== null;
+    const prevHasColSel = prevHasColumnSelectionRef.current;
+    prevHasColumnSelectionRef.current = hasColSel;
+    if (hasColSel && !prevHasColSel && activeTool === 'text-select') {
+      setActiveTab('format');
+    } else if (
+      !hasColSel &&
+      prevHasColSel &&
+      columnSelectMode === 'none' &&
+      activeTool === 'text-select' &&
+      selectedAnnotationIds.length === 0
+    ) {
+      dismissContextualTab();
+    }
+  }, [
+    columnSelection,
+    columnSelectMode,
+    activeTool,
+    selectedAnnotationIds.length,
+    setActiveTab,
+    dismissContextualTab,
+  ]);
 
   useEffect(() => {
     setColumnSelection(null);
@@ -12804,6 +12839,7 @@ export default function App() {
     if (wasColumnSelect) {
       setColumnSelection(null);
       setColumnSelectMode('none');
+      dismissContextualTab();
     }
 
     const doSelect = () => {
@@ -13129,6 +13165,7 @@ export default function App() {
           setColumnSelection(null);
           setColumnSelectMode('none');
           clearActivePdfTextLayerSelection();
+          dismissContextualTab();
           return;
         } else if (clearActivePdfTextLayerSelection()) {
           return;
@@ -14984,6 +15021,7 @@ export default function App() {
         onLockTool={handleLockTool}
         columnSelectMode={columnSelectMode}
         onSelectColumnMode={handleSelectColumnMode}
+        hasActiveColumnSelection={Boolean(columnSelection)}
         textSelectIncludeTextAnnots={textSelectIncludeTextAnnots}
         onToggleTextSelectIncludeTextAnnots={handleToggleTextSelectIncludeTextAnnots}
         showNearTextAltHint={showNearTextAltHint}

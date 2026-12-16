@@ -118,6 +118,7 @@ export type AlignOperation =
 export type ToolId =
   | 'hand'
   | 'text-select'
+  | 'area-select'
   | 'annot-select'
   | 'snapshot'
   | 'distance'

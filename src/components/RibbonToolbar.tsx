@@ -22,6 +22,7 @@ import {
   Keyboard,
   Highlighter,
   SquareDashed,
+  Columns3,
   SearchCheck,
   Check,
   Square,
@@ -360,6 +361,7 @@ interface RibbonToolbarProps {
   onJumpToViewHistoryIndex?: (index: number) => void;
   columnSelectMode?: ColumnSelectMode;
   onSelectColumnMode?: (mode: ColumnSelectMode) => void;
+  hasActiveColumnSelection?: boolean;
   textSelectIncludeTextAnnots?: boolean;
   onToggleTextSelectIncludeTextAnnots?: () => void;
   showNearTextAltHint?: boolean;
@@ -1166,6 +1168,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onJumpToViewHistoryIndex,
   columnSelectMode = 'none',
   onSelectColumnMode,
+  hasActiveColumnSelection = false,
   textSelectIncludeTextAnnots = false,
   onToggleTextSelectIncludeTextAnnots,
   showNearTextAltHint = true,
@@ -2266,6 +2269,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const primaryCapAction = capLinkList[0]?.ribbonButtonAction ?? 'both';
   const isMixedCapTools = capScopeTools.length > 1;
 
+  const isAreaSelectFormatActive =
+    selectedAnnotations.length === 0 &&
+    !activeFillFormField &&
+    activeTool === 'text-select' &&
+    (columnSelectMode !== 'none' || Boolean(hasActiveColumnSelection));
+
   const snapToolKey: ToolId = (() => {
     if (selectedAnnotations.length > 0) {
       const t = selectedAnnotations[0].type;
@@ -2273,6 +2282,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       if (t === 'image-stamp') return 'stamp';
       if (t === 'ink') return 'rect';
       return t as ToolId;
+    }
+    if (isAreaSelectFormatActive) {
+      return 'area-select';
     }
     return activeTool;
   })();
@@ -5657,7 +5669,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     formatTool === 'signature' || formatTool === 'stamp'
                       ? 'flex items-center gap-1 h-[66px] p-0 m-0'
                       : `flex flex-col gap-0.5 h-[66px] p-0 m-0 ${
-                          formatTool === 'typewriter' ? 'min-w-[98px]' : 'justify-center min-w-[54px]'
+                          formatTool === 'typewriter'
+                            ? 'min-w-[98px]'
+                            : isAreaSelectFormatActive
+                            ? 'justify-center min-w-[66px]'
+                            : 'justify-center min-w-[54px]'
                         }`
                   }`}
                 >
@@ -5730,6 +5746,30 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       {renderSplitTypewriterButton(true)}
                       {renderStampsDropdown('large', true)}
                     </>
+                  ) : isAreaSelectFormatActive ? (
+                    <button
+                      type="button"
+                      title={
+                        columnSelectMode === 'multi'
+                          ? 'Add Column mode active — drag additional columns on the page (click to switch back to single Area Select)'
+                          : 'Add Column — switch to Multi-Column Select to add columns to your selection'
+                      }
+                      onClick={() =>
+                        onSelectColumnMode?.(columnSelectMode === 'multi' ? 'single' : 'multi')
+                      }
+                      className={`relative flex items-center justify-center h-[42px] px-1.5 m-0 rounded text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                        columnSelectMode === 'multi'
+                          ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span className="flex flex-col items-center leading-none gap-0.5 p-0 m-0">
+                        <Columns3 className="w-4 h-4 shrink-0" />
+                        <span className="text-[10px] tracking-tight leading-none">
+                          Add Column
+                        </span>
+                      </span>
+                    </button>
                   ) : (
                     /* Top: Active Tool Button (zero internal padding/margin overhead) */
                     <button
@@ -6402,7 +6442,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             </div>
 
             {/* 2. BORDER & FILL SECTION — Dense 2-High Tool-Specific Presets + Color Palette Modal Trigger */}
-            {!activeFillFormField && formatTool !== 'signature' && formatTool !== 'stamp' && (
+            {!activeFillFormField &&
+              !isAreaSelectFormatActive &&
+              formatTool !== 'signature' &&
+              formatTool !== 'stamp' && (
               <RibbonGroup label="Border & Fill" compact>
                 <div
                   className={`flex items-center gap-1 ${
@@ -6743,6 +6786,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
             {/* 3. LINE STYLE SECTION — Line Thickness (top) + Line Style (bottom) */}
             {!activeFillFormField &&
+              !isAreaSelectFormatActive &&
               !isOnlyFormFieldTarget &&
               formatTool !== 'signature' &&
               formatTool !== 'stamp' &&
