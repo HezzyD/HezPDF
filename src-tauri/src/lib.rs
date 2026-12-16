@@ -1,6 +1,7 @@
 mod desktop_email;
 mod desktop_fs;
 mod desktop_hw;
+mod desktop_incremental_save;
 mod desktop_ocr;
 mod desktop_print;
 mod desktop_render;
@@ -1774,6 +1775,48 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     });
   }
 
+  function uint8ArrayToBase64(bytes) {
+    if (!bytes || bytes.length === 0) return '';
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const chunkSize = 0x8000;
+    const chunks = [];
+    for (let i = 0; i < u8.length; i += chunkSize) {
+      const slice = u8.subarray(i, Math.min(i + chunkSize, u8.length));
+      chunks.push(String.fromCharCode.apply(null, slice));
+    }
+    return btoa(chunks.join(''));
+  }
+
+  async function incrementalSavePdf(payload) {
+    const opts = payload || {};
+    const rawDonor = opts.donorPdfBytes;
+    const donorPdfBytes = typeof rawDonor === 'string'
+      ? rawDonor
+      : (rawDonor ? uint8ArrayToBase64(rawDonor) : '');
+
+    const res = await tauriInvoke('desktop_incremental_save_pdf', {
+      filePath: String(opts.filePath || ''),
+      expectedPageCount: Number(opts.expectedPageCount || 0),
+      dirtyPageNumbers: Array.isArray(opts.dirtyPageNumbers) ? opts.dirtyPageNumbers : [],
+      donorPageMap: Array.isArray(opts.donorPageMap) ? opts.donorPageMap : [],
+      donorPdfBytes,
+      hezProjectJson: String(opts.hezProjectJson || ''),
+      clearAcroForm: Boolean(opts.clearAcroForm),
+    });
+
+    if (res && res.ok) {
+      return {
+        ok: true,
+        bytesAppended: Number(res.bytesAppended || 0),
+        elapsedMs: Number(res.elapsedMs || 0),
+      };
+    }
+    return {
+      ok: false,
+      fallbackReason: (res && res.fallbackReason) ? String(res.fallbackReason) : 'unknown-error',
+    };
+  }
+
   async function saveFileAsDialog(options) {
     const opts = options || {};
     const chosenPath = await tauriInvoke('desktop_save_file_as_dialog', {
@@ -2627,6 +2670,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     openFileDialog,
     readFileFromPath,
     saveFileInPlace,
+    incrementalSavePdf,
     saveFileAsDialog,
     pickSavePathDialog,
     pickFolderDialog,
@@ -2869,6 +2913,7 @@ pub fn run() {
             desktop_fs::desktop_open_file_dialog,
             desktop_fs::desktop_read_file_bytes,
             desktop_fs::desktop_write_file_bytes,
+            desktop_incremental_save::desktop_incremental_save_pdf,
             desktop_fs::desktop_save_file_as_dialog,
             desktop_fs::desktop_pick_save_path_dialog,
             desktop_fs::desktop_pick_folder_dialog,
